@@ -41,10 +41,12 @@ if ($Backend -eq 'vm' -and $Target -ne '') {
     exit 1
 }
 
-# Wang's GUI loads X11/GLX at runtime via dlopen("libX11.so.6")/libGL. A static musl
-# ELF cannot dlopen shared libraries, so musl GUI binaries would fail at startup.
-if ($WithGui -and ($Target -eq 'linux' -or $Target -eq 'linux-arm64' -or $Target -match 'musl')) {
-    Write-Error "Linux musl static GUI is not supported (static musl cannot dlopen libX11.so.6 / libGL.so.1). Use '-Target x86_64-unknown-linux-gnu -WithGui' for cross-compiled Linux GUI, or omit -WithGui for a static musl CLI."
+# Native editor GUI (wang-gui NativeWindow) targets Metal on macOS and Direct3D 12 on Windows.
+# GUI is always pure AOT (--no-plugins) so a single self-contained binary runs anywhere.
+$guiIsApple = ($Target -match 'apple' -or ($Target -eq '' -and -not $isLinuxHost -and -not $isWindowsHost))
+$guiIsWindows = $targetIsWindows -or ($Target -eq '' -and $isWindowsHost)
+if ($WithGui -and -not ($guiIsApple -or $guiIsWindows)) {
+    Write-Error "Native editor GUI supports macOS (Metal) and Windows (DX12) targets only; Linux ships pure AOT CLI + MCP + LSP. Omit -WithGui for Linux CLI."
     exit 1
 }
 
@@ -80,7 +82,7 @@ try {
     $cliOut = Join-Path $repoRoot $binDir
     if (Test-Path $cliOut) { Remove-Item -Recurse -Force $cliOut }
     $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
-    if ($Backend -eq 'native' -and $Plugins) { $cliArgs += '--plugins' }
+    if ($Backend -eq 'native') { if ($Plugins) { $cliArgs += '--plugins' } else { $cliArgs += '--no-plugins' } }
     if ($Target -ne '') { $cliArgs += @('--target', $Target) }
     $cliArgs += @('-o', $cliOut)
     & $wang @cliArgs
@@ -96,7 +98,7 @@ try {
         if ($Backend -ne 'native') { Write-Error "-WithGui requires '-Backend native'."; exit 1 }
         $guiOut = Join-Path $repoRoot $guiDir
         if (Test-Path $guiOut) { Remove-Item -Recurse -Force $guiOut }
-        $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native')
+        $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native', '--no-plugins')
         if ($Target -ne '') { $guiArgs += @('--target', $Target) }
         $guiArgs += @('-o', $guiOut)
         & $wang @guiArgs

@@ -8,7 +8,9 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 ## Binary lookup
 
 - Prefer `build/bin/vbuilder` in the repo. From BlackEngine it is `../vbuilder/build/bin/vbuilder`.
-- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (headless) or `-WithGui` (GUI).
+- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (CLI defaults to pure AOT; `-Plugins` builds host-only Hybrid AOT; `-WithGui` also builds pure-AOT Metal/DX12 native editor `build/bin/vbuilder-gui`).
+- Editor subcommands: `vbuilder fmt <file|-> [--check|--write]` (pure Wang formatter), `vbuilder symbols <file|-> [--json]` (outline symbols, error-tolerant), `vbuilder lsp --stdio` (LSP server used by VS Code extension in `editors/vscode/`).
+- GUI (optional, macOS Metal / Windows DX12): `vbuilder gui <file.vbuilder> [--capture out.bmp] [--json]` or `./build/bin/vbuilder-gui --preset parts --capture out.bmp --json`.
 - Always run `vbuilder spec` first for the machine spec; read `docs/spec.md` for the full
   reference.
 

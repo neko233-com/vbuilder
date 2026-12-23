@@ -104,6 +104,7 @@ function Invoke-C {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardInputEncoding = $utf8NoBom
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $hasStdin = $null -ne $StdinText
     $psi.RedirectStandardInput = $hasStdin
@@ -156,6 +157,24 @@ $r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
 Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
 $r = Invoke-C @()
 Add-Check 'bare invocation runs help cleanly' ($r.rc -eq 0 -or $r.rc -eq 2) "rc=$($r.rc)"
+
+$r = Invoke-C @('help')
+Add-Check 'help mentions fmt/symbols/lsp' ($r.out -match 'fmt' -and $r.out -match 'symbols' -and $r.out -match 'lsp') $r.out
+
+$fmtDirtyPath = Join-Path $workRoot 'dirty.vbuilder'
+[System.IO.File]::WriteAllText($fmtDirtyPath, "let a=box(10,20,5)`r`npart `"p`" = a|>material(`"steel`")`r`n", $utf8NoBom)
+$r = Invoke-C @('fmt', $fmtDirtyPath, '--check'); Assert-Rc 'fmt --check dirty returns rc1' $r 1
+$r = Invoke-C @('fmt', $fmtDirtyPath); Assert-Rc 'fmt dirty prints formatted rc0' $r 0
+$fmtOut = $r.out
+$fmtFile = Join-Path $workRoot 'formatted.vbuilder'
+[System.IO.File]::WriteAllText($fmtFile, $fmtOut, $utf8NoBom)
+$r2 = Invoke-C @('fmt', $fmtFile); Assert-Rc 'fmt idempotent rc0' $r2 0
+Add-Check 'fmt is idempotent' ($r2.out -ceq $fmtOut) "first=$fmtOut second=$($r2.out)"
+$r = Invoke-C @('fmt', $fmtFile, '--check'); Assert-Rc 'fmt --check clean returns rc0' $r 0
+$cnSrc = "let base = box(10, 20, 5)`npart `"底座`" = base`n"
+$r = Invoke-C @('symbols', '-', '--json') -StdinText $cnSrc
+$sj = Parse-JsonSafe $r.out
+Add-Check 'symbols stdin --json finds ASCII and Chinese names' ($r.rc -eq 0 -and $null -ne $sj -and ($sj.symbols | Measure-Object).Count -ge 2 -and (($sj.symbols | ForEach-Object { $_.name }) -join ',') -match '底座') ($r.out + $r.err)
 
 $r = Invoke-C @('spec'); Assert-Rc 'spec default rc0' $r 0
 $r = Invoke-C @('spec', 'cli'); Assert-Rc 'spec cli rc0' $r 0

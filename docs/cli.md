@@ -1,6 +1,6 @@
 # vbuilder CLI Reference
 
-Headless binary: `build/bin/vbuilder` (pure AOT default; hybrid AOT with `-Plugins`; also runs via `wang run src/main.wang -- ...`). GUI is currently **deferred**: all supported workflows are headless (`spec`, `eval`, `trace`, `verify`, `inspect`, `convert`, `mcp`). The `gui` subcommand in §7 is legacy compatibility only (contract `E_GUI_NOT_FOUND` preserved); a future GUI will reuse `wang-gui` native Metal (macOS) and Direct3D 12 (Windows) backends. The CLI never launches a GUI implicitly.
+CLI binary: `build/bin/vbuilder` (**pure AOT by default** — no `.whm` plugin or dynamic host runtime needed; `-Plugins` opts into host-only Hybrid AOT for hot plugins; also runs via `wang run src/main.wang -- ...`). Headless workflows (`spec`, `eval`, `trace`, `verify`, `inspect`, `convert`, `fmt`, `symbols`, `lsp`, `mcp`) never open a window. Optional native 3D editor GUI (§7): macOS Metal / Windows DX12, packaged pure AOT via `wang-gui`. Cross-compilation needs no preinstalled MSVC/Xcode/Linux sysroot on the host (Go `CGO_ENABLED=0`-style self-contained toolchain).
 
 ## Exit codes
 
@@ -170,67 +170,30 @@ one `-o` is required (exit 2 otherwise).
 
 Exits 2 if no `-o` given.
 
-## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH]` (legacy / deferred)
+## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH] [--capture OUT.bmp] [--json]`
 
-The CLI `gui` subcommand launches the separate native GUI binary; it is never called implicitly
-by headless commands.
+Launches the separate native 3D editor GUI binary (`vbuilder-gui[.exe]`, built from `src/gui.wang`).
+Never called implicitly by headless commands.
 
-**Accepted by the `vbuilder gui` subcommand only:** an optional positional script/model path and
-`--gui-exe PATH`. It does NOT accept or forward `--capture`, `--json`, `--preset`, `--scene`,
-or `--capture-delay`; those belong to the standalone GUI binary below.
+- Subcommand flags: optional positional file (`.vbuilder` / `.vb` script or `.glb`/`.obj`/`.stl`/`.ply` model),
+  `--gui-exe PATH`, `--capture OUT.bmp` (forwarded to GUI for smoke capture), `--json`.
+- Lookup order: `--gui-exe PATH` → `VB_GUI_EXE` env → `build/bin/vbuilder-gui[.exe]` →
+  `build/gui/vbuilder[.exe]` → `vbuilder-gui` / `vbuilder-gui.exe` in cwd. Missing → exit 1 `E_GUI_NOT_FOUND`.
+- Build: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (GUI is always built with `--no-plugins`
+  pure AOT regardless of CLI `-Plugins` mode).
 
-Binary lookup order: `--gui-exe PATH` → `build/bin/vbuilder-gui[.exe]` →
-`build/gui/vbuilder[.exe]` (relative to cwd; run from repo root or pass `--gui-exe` with an
-absolute path). Missing → exit 1 with `E_GUI_NOT_FOUND` and hint.
+### Standalone GUI binary (`vbuilder-gui`)
 
-Build GUI: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (places
-`build/bin/vbuilder-gui` and builds `build/gui/vbuilder`). Also
-`pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path> -Capture <path>`.
+Flags: `[file.vbuilder|model] [--preset bracket|flange|parts] [--scene] [--capture out.bmp] [--capture-delay N] [--json] [--yaw D] [--pitch D] [--zoom Z]`.
 
-### Standalone GUI binary
+UI panels:
+- Left: 3 presets, material palette (click inserts `|> material("...")` at cursor), clickable outline (jumps cursor to symbol line).
+- Center: orbit 3D viewport (CPU Z-buffer Gouraud + specular shaded into BGRA texture uploaded to GPU). Left-drag rotates, wheel zooms, right-drag pans.
+- Right: live script editor with line numbers, cursor line highlight, insert/backspace/enter indent/tab/arrow keys. Click code area to focus.
+- Bottom bar: `Re-eval`, `Strict` toggle, `Scene` toggle, `Format` (pure Wang formatter + re-eval), `Save` (`Ctrl/Cmd+S`), `Export GLB`, `Reload File`. `F5` or `Ctrl/Cmd+Enter` re-evaluates; `Esc` quits when viewport focused.
 
-The GUI binary (`build/bin/vbuilder-gui` or `build/gui/vbuilder`, entry `src/gui.wang`) accepts:
-`[file.vbuilder] [--capture out.bmp] [--preset bracket|flange|parts] [--scene] [--json]
-[--capture-delay N]`.
-
-### GUI controls
-
-- **Left panel**
-  - `All parts (N)` (`part_all`) and per-part buttons (`part_<i>`) to select a mesh.
-  - Presets: `Bracket (CSG holes)` (`preset_bracket`), `Flange pipe` (`preset_flange`),
-    `Multi-part assembly` (`preset_parts`).
-  - Camera: `Iso`, `Front`, `Right`, `Top`; `Zoom+`, `Zoom-`.
-- **Top bar**: path text field (`Open: ...`) + `Load` button. Enter a `.vbuilder` (or `.vb`)
-  script path, or a model path (`.glb` / `.obj` / `.stl` / `.ply`), then press Enter or click
-  `Load`.
-- **Bottom bar**: `Export: ...` field + `Export` button (`.glb` / `.obj` / `.stl` / `.ply`),
-  `Re-eval script`, `Strict: true/false` toggle, `Scene: true/false` toggle.
-- **Canvas**: left-mouse drag on the 3D viewport to orbit; mouse wheel to zoom; arrow keys to
-  orbit when no text field is focused; Esc to quit.
-
-### Live reload
-
-When an open `.vbuilder` / `.vb` file is loaded, the GUI polls file text every 500 ms and
-re-evaluates automatically when the file changes on disk. Loaded model files do not auto-reload.
-
-### Capture
-
-`--capture <file.bmp>` (standalone binary only) saves the OpenGL backbuffer after
-several frames (`--capture-delay N` = frame count, default 6) and exits 0; the parent
-directory is created automatically. Example:
-`./build/gui/vbuilder examples/quad_plate.vbuilder --capture cap_ok/shot.bmp --json` →
-exit 0 and `{"ok":true,"capture":"cap_ok/shot.bmp","parts":12}` (client area 1280×840).
-
-Two measured constraints of the current `wang-gui` backend:
-- **Always BMP bytes:** `wang-gui` `mac_capture` writes BMP bytes unconditionally
-  (54-byte BMP header + BGRA pixels), even if you name the file `out.png`. Always pass a
-  `.bmp` filename (`--capture out.bmp`); convert to PNG afterwards with
-  `sips -s format png out.bmp --out out.png` (or ImageMagick `magick`).
-- **Path location:** use a path relative to (or inside) the process cwd. Wang sandbox
-  file APIs reject paths outside the cwd sandbox (`SandboxViolation` ELOOP on `fs.exists`),
-  so keep `--capture` and `--export` paths inside the run directory for portable runs.
-
-BMP capture is a smoke verification aid, not a GPU or real-device validation.
+`--capture` writes BMP via the native backend (`Metal` on macOS, `D3D12` on Windows) and emits
+`{"schema":"vbuilder.gui.capture/1","ok":true,...}` with `--json`. Capture is a smoke aid; Metal and DX12 have both been verified with real on-screen renders.
 
 ## 8. `vbuilder mcp`
 
@@ -280,10 +243,10 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 # 9. Render a quick ASCII-sized preview
 ./build/bin/vbuilder eval examples/quad_plate.vbuilder --preview --render build/quad.png
 
-# 10. Launch the GUI with a script (CLI subcommand: file + --gui-exe only)
+# 10. Launch the native Metal/DX12 GUI (CLI forwards file + --capture + --gui-exe)
 ./build/bin/vbuilder gui examples/flange.vbuilder
 
-# Standalone GUI binary (--capture / --preset / --scene / --json / --capture-delay live here)
+# Standalone GUI binary (--preset / --scene / --capture-delay / --yaw / --pitch / --zoom also supported)
 ./build/bin/vbuilder-gui examples/flange.vbuilder --capture build/flange.bmp
 
 # 11. MCP server over stdio (NDJSON)
@@ -299,3 +262,45 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
   belong to it (exit 2).
 - Unknown flags and unsupported formats fail explicitly with exit 2; they are not silently
   ignored.
+
+## 9. `vbuilder fmt <file.vbuilder|-> [--check] [--write|-w] [--json]`
+
+Pure Wang source formatter: CRLF→LF, strips trailing spaces, collapses blank runs, normalizes
+2-space indentation by paren depth plus `|>` continuation indentation and spaces after commas
+(strings/comments untouched). Idempotent.
+
+- Default: prints formatted text to stdout.
+- `--write` / `-w`: overwrites the target file (not applicable to `-` stdin).
+- `--check`: exits `0` when already formatted, `1` when changes are needed (for CI/editor pre-commit).
+
+## 10. `vbuilder symbols <file.vbuilder|-> [--json]`
+
+Pure syntax-only symbol extraction (does not evaluate geometry or trigger `E_MESH_EMPTY`).
+Error-tolerant per statement: on documents with a syntax error in one statement, earlier valid
+`let` and `part` symbols are still returned.
+
+- Default output: `line:col kind name` per line.
+- `--json`: `{"schema":"vbuilder.symbols/1","ok":bool,"symbols":[{"name","kind","line","col","text"}...]}` (1-based line/col).
+
+## 11. `vbuilder lsp [--stdio]`
+
+Pure Wang LSP server over stdin/stdout using standard `Content-Length: N\r\n\r\n` framing
+(incremental `Io.ReadChunk` byte reader, handles arbitrary chunk splits and UTF-8 multibyte boundaries).
+
+Capabilities: `textDocumentSync` (Full=1, openClose), `completionProvider`, `hoverProvider`,
+`documentSymbolProvider`, `definitionProvider`, `documentFormattingProvider`, `publishDiagnostics`
+(on `didOpen` / `didChange`). Lifecycle: `initialize`, `initialized`, `shutdown` → `exit`
+(exit code 0 after shutdown, 1 otherwise); unknown requests return JSON-RPC `-32601`.
+
+### VS Code extension
+
+Source in `editors/vscode/` (language id `vbuilder-pipe`, extension `.vbuilder` only so `.vb` is not hijacked from VB.NET).
+Zero npm dependencies: talks to `vbuilder lsp --stdio` and adds a "vbuilder: Open Current File in Native 3D Editor" command.
+
+Build package (pure PowerShell 7, no `vsce`/npm/Python):
+```powershell
+pwsh -NoProfile -File ./scripts/build-vsix.ps1
+# Produces build/vsix/vbuilder-0.1.0.vsix; install via:
+code --install-extension ./build/vsix/vbuilder-0.1.0.vsix
+```
+Set `vbuilder.executablePath` in VS Code settings if `vbuilder` is not on `PATH` (point it at the pure AOT binary).

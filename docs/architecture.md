@@ -40,7 +40,7 @@ core.Mesh (Core.wang)
     +--> Formats.wang      GLB / OBJ / STL / PLY export
     +--> Render.wang       PNG preview (zero-GPU rasterizer)
     +--> Mcp.wang          JSON-RPC tools over stdio
-    +--> GuiApp.wang       OpenGL viewport (separate build)
+    +--> GuiApp.wang       native Metal/DX12 3D editor GUI on wang-gui NativeWindow (separate build)
 ```
 
 ## 3. Mesh representation
@@ -125,9 +125,9 @@ numbers rather than estimates.
 ## 9. Build and runtime boundaries
 
 - Headless binary: `build/bin/vbuilder`, entry `src/main.wang`, no GUI import.
-- GUI binary: `build/bin/vbuilder-gui` and `build/gui/vbuilder`, built with
+- GUI binary: `build/bin/vbuilder-gui` and `build/gui/vbuilder`, always built with pure AOT (`--no-plugins`) with
   `scripts/build.ps1 -WithGui`.
-- The CLI never launches the GUI; the GUI is only started on explicit `vbuilder gui` or the
+- Headless commands never launch the GUI; it starts only on explicit `vbuilder gui` or the
   `run-gui.ps1` script.
 - Fresh checkout: `wang.lock` committed, `/build/` and `/.wang-tmp/` ignored; `wang get .` +
   native build leaves tracked status clean.

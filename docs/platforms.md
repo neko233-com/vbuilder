@@ -1,6 +1,6 @@
 # vbuilder 跨平台使用与验证指南
 
-vbuilder 100% 纯 Wang 编写，当前收敛 **headless CLI 与 MCP stdio**（GUI 暂缓；后续 GUI 统一复用跨平台 `wang-gui` 原生 GPU 后端：macOS Metal、Windows Direct3D 12，旧 `gui` 子命令仅为兼容保留 `E_GUI_NOT_FOUND` 契约）。CLI 与保留 GUI 共用同一套 `vbuilder-pipe` 脚本、几何内核、`mesh_hash` 与检查器。本文是 macOS / Linux / Windows 三平台的构建、交叉编译、自动拉取与已验证边界的事实记录。
+vbuilder 100% 纯 Wang 编写：**headless CLI（默认纯 AOT）+ MCP stdio + LSP（`fmt`/`symbols`/`lsp`）+ 原生 3D 编辑器 GUI**（基于 `wang-gui` 原生 `open_native_window`：macOS **Metal**、Windows **Direct3D 12**，GUI 固定纯 AOT `--no-plugins`）。GUI 替代旧自绘 OpenGL viewer，不复用任何遗留 X11/GLX dlopen 代码，因此 **Linux 纯 musl 静态 GUI dlopen 崩溃问题不复存在**（Linux 只发行纯 AOT CLI/LSP 与静态/动态基线二进制）。CLI 与保留 GUI 共用同一套 `vbuilder-pipe` 脚本、几何内核、`mesh_hash` 与检查器。本文是 macOS / Linux / Windows 三平台的构建、交叉编译、自动拉取与已验证边界的事实记录。
 
 **Linux 最低基线（永久）**：Ubuntu **24.04 LTS（glibc 2.39）**，不再以 Ubuntu 22.04 为基线。glibc 动态链接二进制按不高于目标基线的 glibc 符号版本构建（或使用 musl 静态零依赖产物，在任意 Linux 发行版直接运行）。
 
@@ -8,9 +8,9 @@ vbuilder 100% 纯 Wang 编写，当前收敛 **headless CLI 与 MCP stdio**（GU
 
 | 平台 | CLI 纯 AOT 构建与运行 | Hybrid AOT（`-Plugins`） | 源码解释器（`wang run`） | GUI | 说明 |
 |---|---|---|---|---|---|
-| macOS arm64（Apple M4） | **121/121**（5.64 s） | **121/121**（5.64 s） | **121/121**（6 min 32 s） | 暂缓（保留 `E_GUI_NOT_FOUND` 契约） | Wang `fix/cross-aot-register` 编译 `feat/cli-pure-aot`；三模式 11 个 `mesh_hash` 完全一致 |
-| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | **121/121**（13.98 s），`plugins off` | **121/121**（13.88 s），`plugins on` | **121/121**（12 min 16 s） | 暂缓 | 24.04 chroot（glibc `2.39-0ubuntu8.5`）实跑交叉产物均 **121/121** |
-| Windows x86_64（Win64） | **121/121**（55.29 s），`plugins off` | **121/121**（1 min 7 s），`plugins on` | **121/121**（9 min 37 s） | 暂缓 | 纯 AOT/Hybrid 的 121 项均含 MCP stdio 6 工具端到端测试，在 freestanding Win64 PE 下通过 |
+| macOS arm64（Apple M4） | **128/128**（6.39 s）+ LSP **10/10** | **128/128**（6.44 s）+ LSP **10/10** | **128/128**（7 min 17 s）+ 14/14 Wang 测试文件 VM 模式全过 | **Metal 原生 GUI 纯 AOT 真机截图通过**（Apple M4） | Wang `fix/cross-aot-register` 编译 `feat/cli-pure-aot`；三模式 11 个 `mesh_hash` 完全一致 |
+| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | **128/128** musl 宿主（25 s）+ **128/128** Ubuntu 24.04 chroot（29.68 s）+ **128/128** gnu chroot（26.97 s），LSP **10/10** | Hybrid 12 项单测组已验 | VM 14/14 测试文件全过 | Linux 不发行 GUI（Metal/DX12 仅 macOS/Windows） | 24.04 chroot（glibc `2.39-0ubuntu8.5`）实跑交叉产物均 **121/121** |
+| Windows x86_64（Win64） | Mac 交叉纯 AOT **128/128**（1 min 11 s）+ LSP **10/10** | **121/121**（1 min 7 s），`plugins on` | **121/121**（9 min 37 s） | **DX12 原生 GUI 纯 AOT 真机截图通过**（`D3D12 GPU`） | Mac 零 MSVC 交叉出 Win64 CLI + DX12 GUI 在 POKO 真机全过 |
 
 矩阵 121 项 / 10 组覆盖：version/help/spec、11 示例 verify、eval/override/export/scale、PNG 软件渲染、trace/dump-dir、inspect/check、MCP stdio JSON-RPC 端到端（6 工具 + image content）等。`scripts/test-cli-matrix.ps1` 输出单行 `MATRIX-RESULT` JSON 作为唯一通过判据。
 
@@ -108,7 +108,7 @@ Wang 编译器目前在非 Windows 平台上，对已有 `wang.lock` 的项目�
 
 - **原崩溃根因**：Wang Linux AOT 链接器对所有 glibc Linux 目标强制传 `-static`，而 `wang-gui` 在运行期用 `dlopen("libX11.so.6")` / `libGL.so.1` 加载动态库。在纯静态 glibc 进程里 `dlopen` 会把系统动态 glibc 再拉进同一进程，产生两套 libc 状态（malloc/TLS/stdio），在窗口初始化阶段直接 SIGSEGV（exit 139）。`wang run` 不崩只是因为解释器主进程本身是动态 glibc。
 - **修复（Wang 链接器补丁，随仓附在 `patches/wang-linux-dlopen-dynamic.patch`）**：在 `crates/wang-aot/src/lib.rs` 中检测生成的 `.o` 是否引用 `wang_ptr_resolve` / `wang_ffi_resolve`（或启用插件宿主），若是且目标为 glibc Linux（非 musl），则 `linux_link_flags` 省略 `-static` 改动态链接 libc（仍带 `-no-pie -Wl,--gc-sections -lm -ldl -lpthread`）；纯 CLI 与 musl 目标继续保持 `-static` 自包含。同步更新了 `abi_no_unwind_tests.rs` 与单元测试 `linux_link_flags_default_static_unless_dlopen`。
-- **修复已合入上游 Wang**：`neko233-com/wang` `main` commit `bd2822e563576c0e7651a6b6fd37db0f5dfbbdc3` 已内置该链接器逻辑（单测 `linux_link_flags_default_static_unless_dlopen`、`program_needs_dynamic_linux_detects_loader_symbols` 通过）。`patches/wang-linux-dlopen-dynamic.patch` 仅留给尚未升级到 `bd2822e5` 的旧 Wang 源码回贴使用。
+- **修复已合入上游 Wang**：`neko233-com/wang` `main` commit `bd2822e563576c0e7651a6b6fd37db0f5dfbbdc3` 已内置该链接器逻辑（单测 `linux_link_flags_default_static_unless_dlopen`、`program_needs_dynamic_linux_detects_loader_symbols` 通过）。自 v0.1.0 起 GUI 已改为 `wang-gui` 原生 Metal（macOS）/ DX12（Windows）后端，Linux 只发行纯 AOT CLI（无 GUI/dlopen 依赖），因此该回贴补丁文件 `patches/wang-linux-dlopen-dynamic.patch` 已从仓库移除；链接器修复本就已在上游 Wang `main` 内置。
 - **本轮实测编译器与产物**（2026-12-23）：
   - macOS arm64 Wang Release（源码 `bd2822e5`）SHA-256：`d8dd0df14d205468fded42c097b7e388391a61aa432cdbd3f2ca083009ae4a75`；`scripts/build.ps1 -WithGui` 全量 native 测试（12 个测试文件）与 smoke 全过。
   - Linux x86_64 本机编译器（含同一链接器逻辑）：本机原生 GUI 为 `interpreter /lib64/ld-linux-x86-64.so.2` 动态 ELF，`xvfb-run` 直跑 exit 0；同一补丁还消除了 `wang-fetch batch` 静态 glibc `dlopen libcurl` 的 SIGSEGV（BlackEngine `test-plugin-downloader.ps1` 在 Linux VM 返回 `ok:true`）。
@@ -145,3 +145,12 @@ wang test tests/cli_smoke.test.wang --native
 ./build/bin/vbuilder verify examples/mug.vbuilder --json
 ./build/bin/vbuilder verify examples/quad_plate.vbuilder --json
 ```
+
+
+## Go `CGO_ENABLED=0` 式零环境交叉与打包策略（当前实现事实）
+
+- **Wang 默认打包 = 纯 AOT**：`wang build-bin` 默认 `--no-plugins`，产出自包含本机机器码二进制，不依赖 `.whm` 插件或动态插件宿主；仅显式 `--plugins`（`build.ps1 -Plugins`）用于需要热更新/插件宿主的 Hybrid AOT。GUI 无条件固定 `--no-plugins`。
+- **交叉编译不依赖目标机工具链**：
+  - Win64：Wang 内建 freestanding C 运行时（clang 交叉编译 `runtime-types-x64-windows.obj`，含 `Io.ReadAllStdin` 与 `Io.ReadChunk`）+ 内建 PE 链接器直接产 `.exe`（无需在构建机或目标机装 MSVC/Windows SDK；已验证从 macOS 交叉出 Win64 CLI 和 DX12 GUI 并在 Windows 真机运行）。
+  - Linux：`zig cc` 零预装 sysroot 交叉（自动拉取并 SHA-256 校验缓存官方 Zig 0.14.1，16 路 HTTP Range 并发下载），`--target linux` 产全静态 musl ELF，`--target x86_64-unknown-linux-gnu` 锁 `gnu.2.39`（实测最高需求符号 `GLIBC_2.38 <= 2.39`，可在 Ubuntu 24.04 glibc 2.39 运行且永不退回 22.04 基线）。
+- **LSP 增量 stdin**：`Io.ReadChunk(max: int64) -> bytes`（Wang `main` `1d88990f` 起提供，Win64 `.obj` 随 `6592d46a` 入库并真机验证）按系统 `read`/`ReadFile` 单次返回，不等 EOF，保证 `vbuilder lsp` 跨平台实时交互响应。

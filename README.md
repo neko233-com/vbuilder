@@ -1,6 +1,6 @@
 # vbuilder
 
-**Pure-Wang headless 3D modeling CLI + MCP stdio server**, driven by its own scripting language
+**Pure-Wang 3D modeling CLI + LSP + native Metal/DX12 3D editor GUI + MCP stdio server**, driven by its own scripting language
 **`vbuilder-pipe`** (`.vbuilder` files). AI agents and humans write small parametric scripts,
 verify watertightness and other invariants, trace pipeline stages to bisect geometry bugs,
 and export GLB / OBJ / STL / PLY plus PNG previews.
@@ -8,7 +8,8 @@ and export GLB / OBJ / STL / PLY plus PNG previews.
 - Language: `vbuilder-pipe` v0.1, extension `.vbuilder` (`.vb` accepted as an input alias).
 - Runtime: one native Wang binary (pure AOT by default (Wang `build-bin` defaults to pure AOT; pass `-Plugins` for hybrid AOT)), or source interpreter (`wang run src/main.wang -- ...`). No Python runtime.
 - Preview renderer: zero-GPU pure-Wang orthographic Z-buffer Gouraud software rasterizer.
-- GUI: **deferred**. Current work focuses on the CLI and MCP stdio loop. Future GUI will reuse cross-platform `wang-gui` native GPU backends (Metal on macOS, Direct3D 12 on Windows) instead of maintaining a separate OpenGL viewer. The legacy `gui` subcommand is kept only for compatibility (`E_GUI_NOT_FOUND` contract).
+- Native editor GUI: **pure Wang** on `wang-gui` native `open_native_window` — **Metal on macOS, Direct3D 12 on Windows**, always packaged **pure AOT** (`--no-plugins`). Left/right 3D orbit viewport, script editor, presets, material swatches, outline jump, format/save/re-eval/GLB export.
+- Editor tooling: pure Wang `fmt`, `symbols` and `lsp` subcommands plus a zero-npm VS Code extension (`editors/vscode`, `.vsix` built by pure PowerShell 7 `scripts/build-vsix.ps1`).
 
 vbuilder focuses on **code-driven, CAD-like parametric mesh modeling and agent loops**. It is
 not a general-purpose DCC: it has no sculpting, rigging, UV editing, animation, or video
@@ -22,7 +23,7 @@ compositing.
 | Runtime dependency | Single native Wang binary; no Python runtime | Python-based toolchain | Full Blender install with Python |
 | Debugging | Per-stage trace, deterministic `mesh_hash`, `--until-stage` bisection | See Bob repository | Scene outliner, modifiers, Python console |
 | Built-in validation | `verify` command: finite coords, degenerate tris, watertight, positive volume, non-empty | See Bob repository | Geometry checker add-ons, manual review |
-| GUI | Deferred (future: `wang-gui` Metal / DX12); headless CLI first | See Bob repository | Native full DCC application |
+| GUI | Native `wang-gui` 3D editor (macOS Metal / Windows DX12, pure AOT); headless CLI & LSP first | See Bob repository | Native full DCC application |
 | Export formats | GLB, OBJ, STL, PLY; PNG preview | See Bob repository | Wide mesh/format suite, animations, UVs |
 | Preview renderer | Zero-GPU software rasterizer (orthographic, Gouraud + specular, Z-buffer) | See Bob repository | GPU/Cycles renderer, path tracing |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | See Bob repository | Operator / Python automation |
@@ -31,6 +32,28 @@ compositing.
 vbuilder-pipe is **not** compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are only
 product/workflow inspirations. The single `|` operator is rejected by vbuilder-pipe with a hint
 to use `|>`.
+
+## Editor tooling and native GUI
+
+```powershell
+# Pure AOT CLI by default (Go CGO_ENABLED=0-style zero-toolchain cross compile via Wang):
+pwsh -NoProfile -File ./scripts/build.ps1
+# Optional native 3D editor GUI (macOS Metal / Windows DX12; always pure AOT):
+pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
+# Cross-compile Windows x64 CLI + DX12 GUI from macOS/Linux without MSVC:
+pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -WithGui -SkipTests
+
+# Code editor commands (pure Wang):
+./build/bin/vbuilder fmt examples/bracket.vbuilder --check
+./build/bin/vbuilder symbols examples/bracket.vbuilder --json
+./build/bin/vbuilder lsp --stdio
+
+# VS Code extension (.vsix built with pure pwsh 7, zero npm dependencies):
+pwsh -NoProfile -File ./scripts/build-vsix.ps1
+code --install-extension ./build/vsix/vbuilder-0.1.0.vsix
+```
+
+See [docs/cli.md](docs/cli.md#11-vbuilder-lsp---stdio) and [docs/platforms.md](docs/platforms.md).
 
 ## Architecture
 
@@ -50,12 +73,13 @@ Diagnostics.wang  (topology: boundary / non-manifold edges, loops,
     +--> Render.wang    zero-GPU orthographic Z-buffer PNG preview
     +--> Engine.wang     strict gate before any file write, report/error JSON
     +--> Mcp.wang       stdio NDJSON JSON-RPC 2.0 server
-    +--> GuiApp.wang    legacy OpenGL viewer (deferred; see docs/platforms.md)
+    +--> EditorLang.wang / Lsp.wang  fmt / symbols / LSP stdio (zero GUI dependency)
+    +--> GuiApp.wang    native Metal/DX12 3D editor GUI (src/gui.wang entry; always pure AOT)
 ```
 
 ## Quickstart
 
-Prerequisites: the sibling Wang compiler at `../wang/target/release/wang[.exe]` and pwsh 7.
+Prerequisites: Wang compiler `main >= 6592d46a` (provides `Io.ReadChunk` for LSP and updated freestanding Win64 `.obj`; default lookup `../wang/target/release/wang[.exe]` or `-WangExe` / `WANG_EXE`) and pwsh 7.
 Cross-platform build, Win64 cross-compilation and per-OS verification notes: [docs/platforms.md](docs/platforms.md).
 
 ```powershell

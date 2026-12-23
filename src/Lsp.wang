@@ -1,0 +1,352 @@
+// Language Server Protocol stdio server for vbuilder-pipe (pure Wang, pure AOT safe).
+// Transport: LSP Content-Length headers + JSON-RPC 2.0 bodies, read via Io.ReadChunk
+// byte-buffered so partial pipes, coalesced messages and UTF-8 bodies never split.
+import os;
+import "EditorLang.wang" as lang;
+
+fn int_param(params: json, path: string) -> int32 {
+    if (Json.Has(params, path)) { return Json.AsI64(Json.Get(params, path)) as int32; }
+    return 0;
+}
+
+fn str_param(params: json, path: string) -> string {
+    if (Json.Has(params, path)) { return Json.AsString(Json.Get(params, path)); }
+    return "";
+}
+
+fn pos_obj(l0: int32, ch: int32) -> json {
+    let o = Json.Object();
+    Json.Set(o, "line", Json.FromI64(l0 as int64));
+    Json.Set(o, "character", Json.FromI64(ch as int64));
+    return o;
+}
+
+pub class Docs {
+    uris: List<string>;
+    texts: List<string>;
+    shouldExit: bool;
+    exitCode: int32;
+    sawShutdown: bool;
+
+    pub fn get(uri: string) -> string {
+        for i in 0..self.uris.Len() {
+            if (self.uris.Get(i) == uri) { return self.texts.Get(i); }
+        }
+        return "";
+    }
+
+    pub fn put(uri: string, text: string) {
+        for i in 0..self.uris.Len() {
+            if (self.uris.Get(i) == uri) { self.texts.Set(i, text); return; }
+        }
+        self.uris.Push(uri);
+        self.texts.Push(text);
+    }
+
+    pub fn remove(uri: string) {
+        for i in 0..self.uris.Len() {
+            if (self.uris.Get(i) == uri) {
+                self.uris.RemoveAt(i);
+                self.texts.RemoveAt(i);
+                return;
+            }
+        }
+    }
+
+    fn resp_ok(idVal: json, result: json) -> string {
+        let o = Json.Object();
+        Json.Set(o, "jsonrpc", Json.FromString("2.0"));
+        Json.Set(o, "id", idVal);
+        Json.Set(o, "result", result);
+        return Json.Stringify(o);
+    }
+
+    fn resp_err(idVal: json, code: int32, message: string) -> string {
+        let e = Json.Object();
+        Json.Set(e, "code", Json.FromI64(code as int64));
+        Json.Set(e, "message", Json.FromString(message));
+        let o = Json.Object();
+        Json.Set(o, "jsonrpc", Json.FromString("2.0"));
+        Json.Set(o, "id", idVal);
+        Json.Set(o, "error", e);
+        return Json.Stringify(o);
+    }
+
+    fn notify(method: string, params: json) -> string {
+        let o = Json.Object();
+        Json.Set(o, "jsonrpc", Json.FromString("2.0"));
+        Json.Set(o, "method", Json.FromString(method));
+        Json.Set(o, "params", params);
+        return Json.Stringify(o);
+    }
+
+    fn diagnostics_msg(uri: string, text: string) -> string {
+        let p = Json.Object();
+        Json.Set(p, "uri", Json.FromString(uri));
+        Json.Set(p, "diagnostics", lang.diagnostics(text));
+        return self.notify("textDocument/publishDiagnostics", p);
+    }
+
+    fn body_valid(s: string) -> bool {
+        let t = s.Trim();
+        if (t.Len() < 2 || !t.StartsWith(r#"{"#) || !t.EndsWith(r#"}"#)) { return false; }
+        var depth: int32 = 0;
+        var inStr = false;
+        var esc = false;
+        for i in 0..t.Len() {
+            let ch = t.Substr(i, 1);
+            if (inStr) {
+                if (esc) { esc = false; }
+                else if (ch == "\\") { esc = true; }
+                else if (ch == "\"") { inStr = false; }
+            } else {
+                if (ch == "\"") { inStr = true; }
+                else if (ch == r#"{"#) { depth += 1; }
+                else if (ch == r#"}"#) { depth = depth - 1; if (depth < 0) { return false; } }
+            }
+        }
+        return depth == 0 && !inStr;
+    }
+
+    fn initialize_result() -> json {
+        let caps = Json.Object();
+        let sync = Json.Object();
+        Json.Set(sync, "openClose", Json.FromBool(true));
+        Json.Set(sync, "change", Json.FromI64(1));
+        Json.Set(sync, "save", Json.FromBool(true));
+        Json.Set(caps, "textDocumentSync", sync);
+        let comp = Json.Object();
+        let trig = Json.Array();
+        Json.Push(trig, Json.FromString("."));
+        Json.Push(trig, Json.FromString("\""));
+        Json.Push(trig, Json.FromString("|"));
+        Json.Push(trig, Json.FromString(" "));
+        Json.Set(comp, "triggerCharacters", trig);
+        Json.Set(comp, "resolveProvider", Json.FromBool(false));
+        Json.Set(caps, "completionProvider", comp);
+        Json.Set(caps, "hoverProvider", Json.FromBool(true));
+        Json.Set(caps, "documentSymbolProvider", Json.FromBool(true));
+        Json.Set(caps, "definitionProvider", Json.FromBool(true));
+        Json.Set(caps, "documentFormattingProvider", Json.FromBool(true));
+        let info = Json.Object();
+        Json.Set(info, "name", Json.FromString("vbuilder-lsp"));
+        Json.Set(info, "version", Json.FromString("0.1.0"));
+        let res = Json.Object();
+        Json.Set(res, "capabilities", caps);
+        Json.Set(res, "serverInfo", info);
+        return res;
+    }
+
+    // Pure dispatch returning outgoing JSON-RPC strings (testable without stdio).
+    pub fn dispatch(body: string) -> List<string> {
+        let out: List<string> = List.New();
+        if (!self.body_valid(body)) { return out; }
+        let req = Json.Parse(body);
+        let hasId = Json.Has(req, "id") && Json.Type(Json.Get(req, "id")) != "null";
+        var idVal: json = Json.Null();
+        if (hasId) { idVal = Json.Get(req, "id"); }
+        let method = str_param(req, "method");
+        var params: json = Json.Object();
+        if (Json.Has(req, "params")) { params = Json.Get(req, "params"); }
+
+        if (method == "exit") {
+            self.shouldExit = true;
+            if (self.sawShutdown) { self.exitCode = 0; } else { self.exitCode = 1; }
+            return out;
+        }
+        if (method == "shutdown") {
+            self.sawShutdown = true;
+            if (hasId) { out.Push(self.resp_ok(idVal, Json.Null())); }
+            return out;
+        }
+        if (method == "initialize") {
+            if (hasId) { out.Push(self.resp_ok(idVal, self.initialize_result())); }
+            return out;
+        }
+        if (method == "initialized" || method == "$/cancelRequest" || method == "$/setTrace" || method == "ping") {
+            if (method == "ping" && hasId) { out.Push(self.resp_ok(idVal, Json.Array())); }
+            return out;
+        }
+
+        let uri = str_param(params, "textDocument.uri");
+        if (method == "textDocument/didOpen") {
+            let txt = str_param(params, "textDocument.text");
+            self.put(uri, txt);
+            out.Push(self.diagnostics_msg(uri, txt));
+            return out;
+        }
+        if (method == "textDocument/didChange") {
+            let changes = Json.Get(params, "contentChanges");
+            let n = Json.Len(changes);
+            if (n > 0) {
+                let last = Json.Get(changes, "[" + ToString((n - 1) as int64) + "]");
+                let txt = str_param(last, "text");
+                self.put(uri, txt);
+                out.Push(self.diagnostics_msg(uri, txt));
+            }
+            return out;
+        }
+        if (method == "textDocument/didSave") {
+            if (Json.Has(params, "text")) { self.put(uri, Json.AsString(Json.Get(params, "text"))); }
+            out.Push(self.diagnostics_msg(uri, self.get(uri)));
+            return out;
+        }
+        if (method == "textDocument/didClose") {
+            self.remove(uri);
+            out.Push(self.diagnostics_msg(uri, ""));
+            return out;
+        }
+
+        if (method == "textDocument/completion") {
+            if (hasId) { out.Push(self.resp_ok(idVal, lang.completions(self.get(uri)))); }
+            return out;
+        }
+        if (method == "textDocument/hover") {
+            if (hasId) {
+                out.Push(self.resp_ok(idVal, lang.hover(self.get(uri), int_param(params, "position.line"), int_param(params, "position.character"))));
+            }
+            return out;
+        }
+        if (method == "textDocument/documentSymbol") {
+            if (hasId) { out.Push(self.resp_ok(idVal, lang.document_symbols(self.get(uri)))); }
+            return out;
+        }
+        if (method == "textDocument/definition") {
+            if (hasId) {
+                out.Push(self.resp_ok(idVal, lang.definition(uri, self.get(uri), int_param(params, "position.line"), int_param(params, "position.character"))));
+            }
+            return out;
+        }
+        if (method == "textDocument/formatting") {
+            if (hasId) {
+                let src = self.get(uri);
+                let formatted = lang.format_source(src);
+                let lines = src.Split("\n");
+                var lastL: int32 = 0;
+                var lastC: int32 = 0;
+                if (lines.Len() > 0) { lastL = lines.Len() - 1; lastC = lines[lastL].Len(); }
+                let edits = Json.Array();
+                let edit = Json.Object();
+                let r = Json.Object();
+                Json.Set(r, "start", pos_obj(0, 0));
+                Json.Set(r, "end", pos_obj(lastL, lastC));
+                Json.Set(edit, "range", r);
+                Json.Set(edit, "newText", Json.FromString(formatted));
+                Json.Push(edits, edit);
+                out.Push(self.resp_ok(idVal, edits));
+            }
+            return out;
+        }
+
+        if (hasId) {
+            out.Push(self.resp_err(idVal, -32601, "Method not found: " + method));
+        }
+        return out;
+    }
+}
+
+pub fn new_docs() -> Docs {
+    return new Docs { uris: List.New(), texts: List.New(), shouldExit: false, exitCode: 0, sawShutdown: false };
+}
+
+// Pure wrapper for unit tests.
+pub fn dispatch_lsp(body: string, d: Docs) -> List<string> {
+    return d.dispatch(body);
+}
+
+// Byte-buffered Content-Length frame reader backed by Io.ReadChunk.
+pub class FrameReader {
+    buf: bytes;
+    pos: int32;
+    endPos: int32;
+    eof: bool;
+
+    pub fn read_more() -> bool {
+        if (self.eof) { return false; }
+        if (self.pos > 65536 && self.pos == self.endPos) {
+            self.pos = 0; self.endPos = 0;
+        } else if (self.pos > 131072) {
+            let rem = self.endPos - self.pos;
+            let nb = Bytes.New(self.buf.Len() as int32);
+            for i in 0..rem { nb.Set(i, self.buf.Get(self.pos + i)); }
+            self.buf = nb;
+            self.pos = 0;
+            self.endPos = rem;
+        }
+        let chunk = Io.ReadChunk(65536);
+        let cn = chunk.Len() as int32;
+        if (cn <= 0) { self.eof = true; return false; }
+        let need = self.endPos + cn;
+        if (need > (self.buf.Len() as int32)) {
+            var cap = (self.buf.Len() as int32) * 2;
+            if (cap < need) { cap = need * 2; }
+            let nb = Bytes.New(cap);
+            for i in 0..self.endPos { nb.Set(i, self.buf.Get(i)); }
+            self.buf = nb;
+        }
+        for i in 0..cn { self.buf.Set(self.endPos + i, chunk.Get(i)); }
+        self.endPos = need;
+        return true;
+    }
+
+    fn find_header_end() -> int32 {
+        var i = self.pos;
+        while (i + 3 < self.endPos) {
+            if ((self.buf.Get(i) as int32) == 13 && (self.buf.Get(i + 1) as int32) == 10
+                && (self.buf.Get(i + 2) as int32) == 13 && (self.buf.Get(i + 3) as int32) == 10) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    pub fn next_body() -> string {
+        while (!self.eof || (self.endPos - self.pos) > 0) {
+            let sep = self.find_header_end();
+            if (sep < 0) {
+                if (!self.read_more()) {
+                    if (self.eof) { return ""; }
+                }
+                continue;
+            }
+            let header = self.buf.Slice(self.pos, sep).AsString().ToLower();
+            var cl: int32 = -1;
+            let hlines = header.Split("\r\n");
+            for li in 0..hlines.Len() {
+                let lt = hlines[li].Trim();
+                if (lt.StartsWith("content-length:")) {
+                    cl = lt.Substr(15, lt.Len() - 15).Trim().ToInt() as int32;
+                }
+            }
+            if (cl < 0 || cl > 67108864) {
+                self.pos = sep + 4;
+                continue;
+            }
+            let bodyStart = sep + 4;
+            while (self.endPos - bodyStart < cl) {
+                if (!self.read_more()) { return ""; }
+            }
+            let body = self.buf.Slice(bodyStart, bodyStart + cl).AsString();
+            self.pos = bodyStart + cl;
+            return body;
+        }
+        return "";
+    }
+}
+
+pub fn run_lsp() -> int32 {
+    let reader = new FrameReader { buf: Bytes.New(262144), pos: 0, endPos: 0, eof: false };
+    let d = new_docs();
+    while (!d.shouldExit) {
+        let body = reader.next_body();
+        if (body == "") { break; }
+        let outs = d.dispatch(body);
+        for i in 0..outs.Len() {
+            let m = outs.Get(i);
+            let blen = m.AsBytes().Len();
+            os.stdio_write("stdout", "Content-Length: " + ToString(blen) + "\r\n\r\n" + m);
+        }
+    }
+    return d.exitCode;
+}
