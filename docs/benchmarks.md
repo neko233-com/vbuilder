@@ -112,6 +112,79 @@ Supported release platforms (v0.2.0+): **Windows x86_64** and **macOS arm64**. B
 `v1.1.1` release only ships `bob-linux-x86_64`, so on Windows and macOS we publish native
 vbuilder numbers directly.
 
+### Post-0.2.1 CSG optimization on `main` (spatial-grid T-junction candidates)
+
+Same Apple M4 Mac mini, sequential runs with identical compiler and harness
+(`-SkipRender -Iterations 15 -Warmup 3`), comparing frozen `v0.2.1` CSG code
+(`build/Csg.wang.orig`) against optimized `src/Csg.wang`:
+
+- **What changed**: T-junction edge search now uses a per-pass uniform spatial hash
+  grid over boundary-candidate vertices instead of scanning all candidates for every
+  triangle edge on up to 64 passes; `CPoly.recompute`, `split_poly_plane`,
+  `polys_to_mesh` and `make_poly` are scalarized to avoid per-vertex `V3` heap objects,
+  temporary `side` lists and redundant list copies, with exact `vNorm` arithmetic order.
+- **Geometry unchanged**: all 17 benchmark tasks produce **identical `mesh_hash`**
+  to the unoptimized baseline; triangle counts and exported volumes are unchanged.
+- **Gates on optimized Mac binary**: native AOT tests **93/93**, CLI matrix **131/131**,
+  LSP **10/10**, project **26/26**, repository hygiene pass.
+- **17-task median geomean**: **108.71 ms → 69.98 ms (1.55× faster)**;
+  14 strict-pass task geomean: **58.78 ms → 41.30 ms (1.42×)**.
+  Strict pass count remains **14/17** (same 3 known open-edge cases).
+
+| Task | Before median wall (ms) | After median wall (ms) | Speedup | Triangles before → after | Strict pass |
+|---|---:|---:|---:|---|---|
+| `bolt` | 8.46 | 10.70 | 0.79× | 438 → 438 | yes → yes |
+| `cone_funnel` | 303.56 | 128.71 | 2.36× | 8000 → 8000 | yes → yes |
+| `crossed_cyls` | 19.50 | 13.66 | 1.43× | 568 → 568 | yes → yes |
+| `cup_holder` | 72.36 | 44.57 | 1.62× | 2400 → 2400 | yes → yes |
+| `flange_plate` | 510.09 | 226.35 | 2.25× | 13272 → 13272 | yes → yes |
+| `gear_blank` | 178.34 | 204.67 | 0.87× | 4862 → 4862 | yes → yes |
+| `hollow_cube` | 7.08 | 7.85 | 0.90× | 268 → 268 | yes → yes |
+| `knob` | 263.21 | 146.38 | 1.80× | 5622 → 5622 | yes → yes |
+| `l_bracket` | 54.01 | 31.20 | 1.73× | 2086 → 2086 | yes → yes |
+| `lens_cap` | 331.12 | 210.89 | 1.57× | 0 → 0 | no → no |
+| `pegboard` | 1936.07 | 1350.82 | 1.43× | 0 → 0 | no → no |
+| `pipe_tee` | 10984.72 | 1935.47 | 5.68× | 0 → 0 | no → no |
+| `slotted_block` | 38.68 | 19.96 | 1.94× | 1696 → 1696 | yes → yes |
+| `spool` | 264.88 | 122.95 | 2.15× | 8896 → 8896 | yes → yes |
+| `table_frame` | 4.82 | 7.10 | 0.68× | 140 → 140 | yes → yes |
+| `vent_panel` | 53.97 | 54.12 | 1.00× | 1308 → 1308 | yes → yes |
+| `washer` | 66.42 | 32.02 | 2.07× | 3192 → 3192 | yes → yes |
+
+### Windows x86_64 post-optimization (POKO-WINDOWS-DE, same-machine before/final)
+
+Final optimized binary cross-compiled from the exact Mac source (`-Target windows`), verified
+on Windows x86_64 hardware. Baseline is official `v0.2.1` `vbuilder.exe`; both runs use
+`15` iterations + `3` warmups sequentially on the same machine:
+
+- **17-task median geomean**: **204.43 ms → 132.23 ms (1.55× faster)**;
+  14 strict-pass task geomean: **115.20 ms → 80.84 ms (1.43×)**.
+- **`pipe_tee` median**: **16.61 s → 3.30 s (5.04× faster)**.
+- **Geometry unchanged on Windows too**: **17/17** benchmark tasks produce identical
+  `mesh_hash` vs official `v0.2.1` binary; triangle counts and volumes unchanged.
+- **Gates on final Windows binary**: CLI matrix **131/131**, LSP **10/10**,
+  project **26/26**. Strict pass count remains **14/17**.
+
+| Task | Before median wall (ms) | After median wall (ms) | Speedup | Triangles before → after | Strict pass |
+|---|---:|---:|---:|---|---|
+| `bolt` | 28.84 | 28.38 | 1.02× | 438 → 438 | yes → yes |
+| `cone_funnel` | 446.68 | 200.95 | 2.22× | 8000 → 8000 | yes → yes |
+| `crossed_cyls` | 46.28 | 35.53 | 1.30× | 568 → 568 | yes → yes |
+| `cup_holder` | 115.30 | 78.26 | 1.47× | 2400 → 2400 | yes → yes |
+| `flange_plate` | 721.96 | 316.42 | 2.28× | 13272 → 13272 | yes → yes |
+| `gear_blank` | 284.81 | 263.31 | 1.08× | 4862 → 4862 | yes → yes |
+| `hollow_cube` | 25.09 | 25.57 | 0.98× | 268 → 268 | yes → yes |
+| `knob` | 417.11 | 254.61 | 1.64× | 5622 → 5622 | yes → yes |
+| `l_bracket` | 88.97 | 54.27 | 1.64× | 2086 → 2086 | yes → yes |
+| `lens_cap` | 570.80 | 395.37 | 1.44× | 0 → 0 | no → no |
+| `pegboard` | 2769.23 | 1740.05 | 1.59× | 0 → 0 | no → no |
+| `pipe_tee` | 16611.31 | 3297.87 | 5.04× | 0 → 0 | no → no |
+| `slotted_block` | 64.24 | 42.71 | 1.50× | 1696 → 1696 | yes → yes |
+| `spool` | 383.69 | 205.89 | 1.86× | 8896 → 8896 | yes → yes |
+| `table_frame` | 23.07 | 24.35 | 0.95× | 140 → 140 | yes → yes |
+| `vent_panel` | 90.34 | 80.85 | 1.12× | 1308 → 1308 | yes → yes |
+| `washer` | 107.18 | 62.98 | 1.70× | 3192 → 3192 | yes → yes |
+
 ### macOS arm64 (Apple M4, macOS macOS 27.3.0 (Arm64) CPU=Apple M4)
 
 Source: `vbuilder.bench/1` run at `2026-12-23T16:15:38.5506920Z` with `15` iterations,

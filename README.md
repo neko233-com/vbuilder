@@ -112,6 +112,8 @@ Headline numbers (full methodology, all 17 rows, and caveats in [docs/benchmarks
 | Preview render (`640×480`, not quality-equivalent) | **~200–370 ms** zero-GPU raster | **~1,150–1,370 ms** path trace `--spp 16` | Fast orthographic feedback vs ray-traced image |
 | Strict watertight benchmark pass | **14 / 17** (3 open-edge failures kept in report) | 17 / 17 exported | `lens_cap`, `pegboard`, `pipe_tee` root causes documented |
 
+Post-0.2.1 CSG optimization on `main` (spatial-grid T-junction lookup, scalarized plane/poly math) improves native 17-task median geomean **1.55× on both macOS arm64 and Windows x86_64** (Mac M4: 108.71 → 69.98 ms; Windows: 204.43 → 132.23 ms; `pipe_tee` 5.7× / 5.04× faster) with 17/17 identical output hashes — details in [docs/benchmarks.md](docs/benchmarks.md). It is not yet a tagged release.
+
 Bottom line: **Bob currently wins CSG modeling throughput by roughly an order of magnitude.** vbuilder
 is for developers and agents who want a tiny, pure-Wang, pure-AOT CLI that runs on **Windows and macOS**
 with strict pre-export watertight guarantees, ~2 ms-class cold start on Apple Silicon, instant shaded
