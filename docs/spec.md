@@ -14,7 +14,7 @@ machine-readable spec, run `vbuilder spec --json`.
 | Report schema | `vbuilder.report/1` |
 | Spec schema | `vbuilder.spec/1` |
 | Verify schema | `vbuilder.verify/1` |
-| Product version | `0.1.0` |
+| Product version | `0.2.0` |
 
 ## 2. Files, units and coordinates
 
@@ -35,8 +35,8 @@ machine-readable spec, run `vbuilder spec --json`.
 
 ## 3. Statements and comments
 
-- Only `#` line comments, outside double-quoted strings. `"#e8f0ff"` is valid inside a string.
-  `//` comments are NOT supported.
+- Line comments `#` or `//` outside double-quoted strings. `"#e8f0ff"` is valid inside a string.
+  A single `/` stays division (e.g. `d/2`); `//` outside strings comments to end of line.
 - One statement per line; a trailing `;` is tolerated.
 - Multi-line continuation: a statement spans lines only when the current line (after stripping
   `#` comment and trimming trailing spaces) ends with `|>`, or the next trimmed line starts with

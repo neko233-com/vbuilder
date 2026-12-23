@@ -1,59 +1,121 @@
 # vbuilder
 
-**Pure-Wang 3D modeling CLI + LSP + native Metal/DX12 3D editor GUI + MCP stdio server**, driven by its own scripting language
-**`vbuilder-pipe`** (`.vbuilder` files). AI agents and humans write small parametric scripts,
-verify watertightness and other invariants, trace pipeline stages to bisect geometry bugs,
-and export GLB / OBJ / STL / PLY plus PNG previews.
+**Pure-Wang, pure-AOT parametric 3D modeling CLI** with an LSP server, MCP stdio server and
+project workflow, driven by **`vbuilder-pipe`** (`.vbuilder` files). Written 100% in Wang.
 
-- Language: `vbuilder-pipe` v0.1, extension `.vbuilder` (`.vb` accepted as an input alias).
-- Runtime: one native Wang binary (pure AOT by default (Wang `build-bin` defaults to pure AOT; pass `-Plugins` for hybrid AOT)), or source interpreter (`wang run src/main.wang -- ...`). No Python runtime.
-- Preview renderer: zero-GPU pure-Wang orthographic Z-buffer Gouraud software rasterizer.
-- Native editor GUI: **pure Wang** on `wang-gui` native `open_native_window` — **Metal on macOS, Direct3D 12 on Windows**, always packaged **pure AOT** (`--no-plugins`). Left/right 3D orbit viewport, script editor, presets, material swatches, outline jump, format/save/re-eval/GLB export.
-- Editor tooling: pure Wang `fmt`, `symbols` and `lsp` subcommands plus a zero-npm VS Code extension (`editors/vscode`, `.vsix` built by pure PowerShell 7 `scripts/build-vsix.ps1`).
+AI agents and developers write small scripts, verify watertightness before any file is
+written, trace pipeline stages to bisect geometry bugs, and export GLB / OBJ / STL / PLY
+plus zero-GPU PNG previews. A single self-contained native binary runs with **no Python,
+no C runtime toolchain, and no shared-library plugin dependency**.
 
-vbuilder focuses on **code-driven, CAD-like parametric mesh modeling and agent loops**. It is
-not a general-purpose DCC: it has no sculpting, rigging, UV editing, animation, or video
-compositing.
+- **Release & verified platforms**: **Windows (x86_64)** and **macOS (arm64)** only (v0.2.0+).
+  No Linux binaries are shipped and Linux is neither cross-compiled nor validated here.
+- **Default packaging is pure AOT** (`plugins off`, Go `CGO_ENABLED=0`-style cross compilation:
+  macOS cross-compiles a standalone Windows `.exe` with zero MSVC/sysroot dependency).
+  Hybrid AOT (`-Plugins`) and the Wang source interpreter are available for hot-reload or
+  interpreter experiments, never required for normal modeling.
+- **CLI first, GUI deferred**: `fmt`, `symbols` and `lsp --stdio` ship in the main binary plus a
+  zero-npm VS Code extension (`vbuilder-0.2.0.vsix`). The native `wang-gui` Metal (macOS) / DX12
+  (Windows) 3D editor can still be built explicitly with `-WithGui`, but is not the focus now.
+- **Previews**: orthographic Z-buffer rasterizer with 45° crease-angle corner normals (crisp
+  CAD faces, smooth bores), Gouraud shading and specular highlights.
+
+## Showcase
+
+Rendered directly by the built-in zero-GPU software rasterizer. Source scripts are in
+`examples/`, prebuilt GLB files and more renders are in [`demo/`](demo/README.md).
+
+| Anime character (`anime_character.vbuilder`, 45 parts) | Terrain blockout (`level_blockout.vbuilder`, 40 parts) |
+|---|---|
+| ![Anime character front](demo/screenshots/anime-front.jpg) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
+
+| Anime character (iso) | Clean-hole bracket (`bracket.vbuilder`) |
+|---|---|
+| ![Anime character iso](demo/screenshots/anime-iso.jpg) | ![Bracket iso](demo/screenshots/bracket-iso.jpg) |
+
+More previews: [anime iso](demo/screenshots/anime-iso.jpg) · [level top](demo/screenshots/level-top.jpg)
+Prebuilt GLBs: [`anime-character.glb`](demo/models/anime-character.glb) (3.06 MB) ·
+[`level-blockout.glb`](demo/models/level-blockout.glb) (0.91 MB) ·
+[`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb).
+
+## Downloads (Release `v0.2.0`)
+
+Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.0):
+
+| File | Contents |
+|---|---|
+| `vbuilder-v0.2.0-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.06 MB) |
+| `vbuilder-v0.2.0-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
+| `vbuilder-0.2.0.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
+| `vbuilder-v0.2.0-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
+| `SHA256SUMS` | SHA-256 checksums for all release archives |
+
+Verify downloads: `shasum -a 256 -c SHA256SUMS` (macOS) or
+`Get-FileHash -Algorithm SHA256` (Windows). On macOS, if Gatekeeper quarantines the downloaded
+binary, remove quarantine with `xattr -d com.apple.quarantine ./vbuilder`.
 
 ## Positioning
 
-| Dimension | vbuilder | Bob (reference) | Blender (reference) |
+| Dimension | vbuilder | Bob ([`Bndrwe/bob`](https://github.com/Bndrwe/bob), reference) | Blender (reference) |
 |---|---|---|---|
-| Script language | Original `vbuilder-pipe` with explicit `|>` and `check` assertions | Bob's own pipe-script language | Python / `bpy` |
-| Runtime dependency | Single native Wang binary; no Python runtime | Python-based toolchain | Full Blender install with Python |
-| Debugging | Per-stage trace, deterministic `mesh_hash`, `--until-stage` bisection | See Bob repository | Scene outliner, modifiers, Python console |
-| Built-in validation | `verify` command: finite coords, degenerate tris, watertight, positive volume, non-empty | See Bob repository | Geometry checker add-ons, manual review |
-| GUI | Native `wang-gui` 3D editor (macOS Metal / Windows DX12, pure AOT); headless CLI & LSP first | See Bob repository | Native full DCC application |
-| Export formats | GLB, OBJ, STL, PLY; PNG preview | See Bob repository | Wide mesh/format suite, animations, UVs |
-| Preview renderer | Zero-GPU software rasterizer (orthographic, Gouraud + specular, Z-buffer) | See Bob repository | GPU/Cycles renderer, path tracing |
-| Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | See Bob repository | Operator / Python automation |
-| Integration | Auto-pulls as sibling `../vbuilder` into BlackEngine | — | Imports GLB from vbuilder |
+| Script language | Original `vbuilder-pipe` with explicit `|>` and `check` assertions | Bob / Sculta pipe-script language | Python / `bpy` |
+| Runtime & binary | Pure Wang **pure AOT** single binary (1.06 MB Win exe); no interpreter / plugin runtime | `v1.1.1` release is also a single native binary (~1.16 MB); official release asset is **Linux x86_64 only** | Full Blender install with bundled Python |
+| Target release platforms | **Windows x86_64 + macOS arm64** | `v1.1.1` publishes `bob-linux-x86_64` only | Cross-platform DCC |
+| Debugging | Per-stage `trace`, deterministic `mesh_hash`, `--until-stage` bisection, `check` gate before export | `trace` / JSON eval reports | Scene outliner, modifiers, Python console |
+| Built-in validation | `verify` + strict pre-export topology gate (boundary/non-manifold edges, finite coords, positive volume) | Watertight / topology diagnostics | Geometry check add-ons, manual review |
+| Project engineering | `project init / check / build` (`vbuilder.project/1`), external model manifest + SHA-256 fetcher | `bench/` task scripts | `.blend` projects, asset browser |
+| Editor tooling | Built-in `fmt`, `symbols`, `lsp --stdio` + VS Code `.vsix` | Script files + CLI | Native full DCC UI |
+| Export formats | GLB (PBR), OBJ, STL, PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs |
+| Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer (crease-angle normals) | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
+| Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | CLI / JSON output | Operator / Python automation |
 
-vbuilder-pipe is **not** compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are only
-product/workflow inspirations. The single `|` operator is rejected by vbuilder-pipe with a hint
+vbuilder-pipe is **not** compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are product
+and workflow inspirations; `bench/tasks/bob/` contains unmodified Bob benchmark scripts under
+MIT license (see `bench/LICENSE.bob`). The single `|` pipe operator is rejected with a hint
 to use `|>`.
 
-## Editor tooling and native GUI
+## Project workflow and external test models
+
+Keep binary test meshes out of `git clone`. Curated showcase models live in `demo/`; larger
+stress and format-specific models live in GitHub Releases of
+[`neko233-com/vbuilder-open-library`](https://github.com/neko233-com/vbuilder-open-library)
+(`models-v1`) and are downloaded into `.cache/assets/` with SHA-256 verification:
 
 ```powershell
-# Pure AOT CLI by default (Go CGO_ENABLED=0-style zero-toolchain cross compile via Wang):
-pwsh -NoProfile -File ./scripts/build.ps1
-# Optional native 3D editor GUI (macOS Metal / Windows DX12; always pure AOT):
-pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
-# Cross-compile Windows x64 CLI + DX12 GUI from macOS/Linux without MSVC:
-pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -WithGui -SkipTests
+# Fetch the 5 external models (anime character GLB, level blockout GLB, 190k-face stress GLB,
+# watertight level-blockout OBJ, and an intentional open-sheet OBJ negative test):
+pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 
-# Code editor commands (pure Wang):
-./build/bin/vbuilder fmt examples/bracket.vbuilder --check
-./build/bin/vbuilder symbols examples/bracket.vbuilder --json
-./build/bin/vbuilder lsp --stdio
-
-# VS Code extension (.vsix built with pure pwsh 7, zero npm dependencies):
-pwsh -NoProfile -File ./scripts/build-vsix.ps1
-code --install-extension ./build/vsix/vbuilder-0.1.0.vsix
+# Scaffold and maintain your own model project (pure Wang):
+./build/bin/vbuilder project init my-prop --name MyProp --json
+./build/bin/vbuilder project check my-prop --json
+./build/bin/vbuilder project check my-prop --include-external --external-dir .cache/assets --json
+./build/bin/vbuilder project build my-prop --out my-prop/dist --json
 ```
 
-See [docs/cli.md](docs/cli.md#11-vbuilder-lsp---stdio) and [docs/platforms.md](docs/platforms.md).
+`scripts/fetch-assets.ps1` supports `-Only`, `-VerifyOnly` (detects tampered cache), `-Offline`,
+`-IncludeBundle`, `-Retries` (default 3) and `-TimeoutSec`, and never leaves partial files behind.
+
+## Performance vs Bob
+
+See **[docs/benchmarks.md](docs/benchmarks.md)** for full reproducible methodology, per-task
+numbers and honest limitations. Reproduce with PowerShell 7 (`pwsh scripts/bench.ps1`).
+
+Headline numbers (full methodology, all 17 rows, and caveats in [docs/benchmarks.md](docs/benchmarks.md)):
+
+| Metric | vbuilder (pure AOT) | Bob `v1.1.1` | Notes |
+|---|---|---|---|
+| Binary size | **1.06 MB** (Win `.exe`) / **1.28 MB** (macOS) | **1.16 MB** | Both are native binaries, neither needs Python |
+| Cold start (`--version`) | **1.81 ms** median on macOS M4; **8.94 ms** on shared VM | **8.49 ms** median on same shared VM | Effectively tied on the same VM |
+| CSG `eval` speed (14 strict-pass tasks geomean, same VM) | 218.28 ms | 17.95 ms | **Bob is ~12.2× faster** and emits 3–8× fewer triangles |
+| Volume accuracy on passing CSG tasks | **0.00%** diff vs Bob on all 14 | reference | vbuilder additionally blocks non-watertight export |
+| Preview render (`640×480`, not quality-equivalent) | **~200–370 ms** zero-GPU raster | **~1,150–1,370 ms** path trace `--spp 16` | Fast orthographic feedback vs ray-traced image |
+| Strict watertight benchmark pass | **14 / 17** (3 open-edge failures kept in report) | 17 / 17 exported | `lens_cap`, `pegboard`, `pipe_tee` root causes documented |
+
+Bottom line: **Bob currently wins CSG modeling throughput by roughly an order of magnitude.** vbuilder
+is for developers and agents who want a tiny, pure-Wang, pure-AOT CLI that runs on **Windows and macOS**
+with strict pre-export watertight guarantees, ~2 ms-class cold start on Apple Silicon, instant shaded
+previews, LSP/VS Code/MCP integration, and `project init/check/build` engineering.
 
 ## Architecture
 
@@ -101,9 +163,8 @@ let plate_d = 40
 let hole_r = 4
 
 part "base" = box(width=plate_w, depth=plate_d, height=8)
-    |> translate(dy=-20)
-    |> cut(cylinder(radius=hole_r, height=20, segments=24) |> translate(dx=-18, dz=-1),
-           cylinder(radius=hole_r, height=20, segments=24) |> translate(dx=18, dz=-1))
+    |> cut(cylinder(radius=hole_r, height=20, segments=32) |> translate(dx=-16),
+           cylinder(radius=hole_r, height=20, segments=32) |> translate(dx=16))
     |> material("steel")
 
 check watertight
@@ -144,6 +205,8 @@ Complete runnable scripts live in [`examples/`](examples/):
 | `variants.vbuilder` | Parametric plate driven by `let`, ready for `--set` batch variants |
 | `quad_plate.vbuilder` | Simple parametric plate for render / trace demos |
 | `gear_spur.vbuilder` | Basic trapezoidal-tooth gear (profile gear, not involute-precision; verify before use) |
+| `anime_character.vbuilder` | 45-part PBR mint twintail sailor anime character (`--scene` exports all parts; 100% watertight) |
+| `level_blockout.vbuilder` | 40-part four-quadrant canal level/terrain blockout (castle, village, forest, market; `--scene`) |
 
 ## Documentation
 
@@ -153,6 +216,9 @@ Complete runnable scripts live in [`examples/`](examples/):
 - [docs/agent-guide.md](docs/agent-guide.md) — agent closed loop, warnings, MCP client setup, BlackEngine workflow
 - [docs/architecture.md](docs/architecture.md) — module map, CSG caveats, determinism, performance notes
 - [docs/testing.md](docs/testing.md) — build/test commands, headless-first discipline, clean-checkout contract
+- [docs/platforms.md](docs/platforms.md) — platform support policy (Windows x64 + macOS arm64), pure AOT zero-toolchain cross-compilation
+- [docs/benchmarks.md](docs/benchmarks.md) — Bob head-to-head benchmark and native platform numbers
+- [demo/README.md](demo/README.md) — curated models, screenshots and reproduction commands
 - [docs/mcp.md](docs/mcp.md) — MCP protocol, tool tables, result shapes, client configs
 - [skills/vbuilder/SKILL.md](skills/vbuilder/SKILL.md) — concise agent skill and grammar cheat sheet
 - [skills/vbuilder/scenes.md](skills/vbuilder/scenes.md) — practical part recipes with verification commands

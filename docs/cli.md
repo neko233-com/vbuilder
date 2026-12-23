@@ -10,6 +10,17 @@ CLI binary: `build/bin/vbuilder` (**pure AOT by default** — no `.whm` plugin o
 | `1` | Runtime failure: script syntax/eval/check error, strict watertight gate failure, `verify` failed checks, `--set` unknown variable, inspect/convert input read failure, write/render failure, GUI launch failure. `--json` failures emit a clean JSON error/report with `ok:false`. |
 | `2` | CLI usage error: unknown subcommand, unknown flag such as `--spp`, missing flag value, invalid `--size`/`--view`/`--format`/`--set`/`--until-stage`, unknown `spec` topic, missing positional file, too many positional files, `convert` without `-o`, `--preview` without `--render`. With `--json`, usage errors emit `{"schema":"vbuilder.report/1","ok":false,"error":{"code":"E_USAGE",...}}`. |
 
+## Language & placement quick rules
+
+- Line comments: `# ...` or `// ...` outside double-quoted strings (`d/2` division is unaffected).
+- Optional numeric kwargs fall back to their documented defaults when omitted (`cylinder` `segments=32`,
+  `sphere` `segments=32, rings=16`, `scale` `sx=1, sy=1, sz=1`, `cone` etc.); omitting a required kwarg
+  fails with `E_ARGS: missing required argument '<name>'` instead of reading `0`.
+- Primitive placement kwargs apply in order `rot -> z0 -> at`: `at=(x,y,z)` translates the primitive
+  center by `(x,y,z)` (or places copies at each point when `at` is an array of positions, creating a
+  multi-shell cutter). `cut(a, b)` is equivalent to subtracting `b` then `cut` sequentially.
+- Default `eval` / `verify` without `--scene` uses only the last `part`; pass `--scene` for full assemblies.
+
 ## Global flags
 
 | Flag | Meaning |
@@ -26,7 +37,7 @@ Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder s
 The topic may also be passed as `--topic T` or `--topic=T`.
 
 `--json` emits schema `vbuilder.spec/1` with `language: "vbuilder-pipe"`,
-`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.1.0"`.
+`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.0"`.
 
 ## 2. `vbuilder eval [options] [script.vbuilder|-]`
 
@@ -205,7 +216,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.1.0`, exit 0.
+- `vbuilder version` prints `vbuilder 0.2.0`, exit 0.
 - `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
 - `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
@@ -301,7 +312,56 @@ Zero npm dependencies: talks to `vbuilder lsp --stdio` and adds a "vbuilder: Ope
 Build package (pure PowerShell 7, no `vsce`/npm/Python):
 ```powershell
 pwsh -NoProfile -File ./scripts/build-vsix.ps1
-# Produces build/vsix/vbuilder-0.1.0.vsix; install via:
-code --install-extension ./build/vsix/vbuilder-0.1.0.vsix
+# Produces build/vsix/vbuilder-0.2.0.vsix; install via:
+code --install-extension ./build/vsix/vbuilder-0.2.0.vsix
 ```
 Set `vbuilder.executablePath` in VS Code settings if `vbuilder` is not on `PATH` (point it at the pure AOT binary).
+
+## 12. `vbuilder project <init|check|build>` (and `vbuilder init` alias)
+
+Pure Wang project workflow for maintainable model repositories (schema `vbuilder.project/1`).
+Test models fetched from external Releases are cached under `.cache/assets/` and never committed.
+
+```powershell
+# Scaffold a new project (8 files: manifest, model, scene, external.json, .gitignore, README, fetch script, screenshots/README)
+vbuilder project init my-asset --name MyAsset --json
+# Short alias:
+vbuilder init my-asset
+
+# Batch verify sources + sceneSources; --include-external also audits cached external models
+# against min_faces / require_watertight from assets/external.json
+vbuilder project check my-asset --json
+vbuilder project check my-asset --include-external --json
+# Audit against an arbitrary cache directory (also enables --include-external):
+vbuilder project check my-asset --external-dir .cache/assets --json
+
+# Batch build to GLB + PNG preview (default outDir from manifest or <dir>/dist), re-inspects GLB round-trip
+vbuilder project build my-asset --out my-asset/dist --size 800x600 --json
+vbuilder project build my-asset --no-render --json
+```
+
+Exit codes & JSON errors:
+- `0`: success (`"ok":true`).
+- `1`: runtime/manifest/check/build failure (`E_EXISTS` on re-init without `--force`, `E_MANIFEST` missing/malformed manifest, `E_SCHEMA` unsupported schema, `E_CHECK` verification failed, `E_BUILD` build/round-trip failed). `--json` prints pure `vbuilder.project.*` JSON on **stdout** and a short `CODE: message` line on **stderr**.
+- `2`: usage error (`E_USAGE`, e.g. unknown `project` subcommand).
+
+## 13. External model fetcher: `scripts/fetch-assets.ps1`
+
+Pure PowerShell 7 downloader for `vbuilder.assets/1` manifests (`assets/external.json` in this repo points to public GitHub Release `models-v1` in `neko233-com/vbuilder-open-library`).
+
+```powershell
+# Download all 5 test models (anime-character.glb, level-blockout.glb, stress-highpoly.glb, level-blockout.obj, open-sheet.obj)
+pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
+
+# Useful options:
+#   -Manifest <path-or-url>  Local manifest, or remote https manifest
+#   -CacheDir <dir>          Default .cache/assets (next to manifest's project root)
+#   -Only <names-or-patterns>  Filter by item name/id (supports wildcards like 'anime-*')
+#   -VerifyOnly              Never download; verify existing cache hashes and fail if missing/tampered
+#   -Offline                 Never touch network; fail on uncached https items
+#   -IncludeBundle           Also fetch bundle zip if manifest defines bundle
+#   -Retries <N>             Max download attempts per item (default 3, backoff 1s/2s/...)
+#   -TimeoutSec <sec>        Per-attempt HTTP timeout (default 120)
+```
+
+Every item downloads to a `.<pid>.part` file, verifies SHA-256 (and `bytes` when present), then atomically moves into cache. Cache hits skip network after hash check. Project-generated projects embed an identical `scripts/fetch-assets.ps1` (kept in sync by `scripts/check-repo-hygiene.ps1`).

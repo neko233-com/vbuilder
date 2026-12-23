@@ -8,9 +8,15 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 ## Binary lookup
 
 - Prefer `build/bin/vbuilder` in the repo. From BlackEngine it is `../vbuilder/build/bin/vbuilder`.
-- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (CLI defaults to pure AOT; `-Plugins` builds host-only Hybrid AOT; `-WithGui` also builds pure-AOT Metal/DX12 native editor `build/bin/vbuilder-gui`).
-- Editor subcommands: `vbuilder fmt <file|-> [--check|--write]` (pure Wang formatter), `vbuilder symbols <file|-> [--json]` (outline symbols, error-tolerant), `vbuilder lsp --stdio` (LSP server used by VS Code extension in `editors/vscode/`).
-- GUI (optional, macOS Metal / Windows DX12): `vbuilder gui <file.vbuilder> [--capture out.bmp] [--json]` or `./build/bin/vbuilder-gui --preset parts --capture out.bmp --json`.
+- Platforms: **Windows (x86_64) and macOS (arm64) only** (v0.2.0+). Release zip contains a single pure AOT binary (~0.38 MB zip; ~1 MB Win exe). Do not build, cross-compile or test Linux targets. Ubuntu 24.04 LTS is only the floor if someone self-builds on Linux.
+- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (CLI is **pure AOT by default** — zero plugins, no C runtime/toolchain dependency, Go `CGO_ENABLED=0`-style cross-compile). `-Plugins` builds optional Hybrid AOT for plugin experiments; `-WithGui` builds optional deferred Metal/DX12 GUI (`wang-gui`).
+- Editor subcommands: `vbuilder fmt <file|-> [--check|--write]`, `vbuilder symbols <file|-> [--json]`, `vbuilder lsp --stdio`.
+- Project workflow (`project` or `init` shortcut):
+  - `vbuilder project init <dir> [--name N] [--force] --json` -> scaffolds `vbuilder.project/1` (`vbuilder.project.json`, `models/prop.vbuilder`, `scenes/main.vbuilder`, `assets/external.json`, `scripts/fetch-assets.ps1`, etc.).
+  - `vbuilder project check <dir> [--include-external] [--external-dir DIR] --json` -> batch `verify` + external model audit (`min_faces`, `require_watertight`).
+  - `vbuilder project build <dir> [--out DIR] [--no-render] [--size WxH] --json` -> batch GLB export + round-trip `inspect` + PNG previews.
+  - Fetch external test models (anime character GLB, level blockout GLB, highpoly stress GLB, level blockout OBJ, intentional open-sheet negative OBJ) with `pwsh scripts/fetch-assets.ps1 -Json` into `.cache/assets/` (cached by SHA-256, supports `-Only`, `-VerifyOnly`, `-Offline`, `-IncludeBundle`, `-Retries`; never commit binary models outside `demo/`).
+  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `anime-character.glb` / `level-blockout.glb` immediately without downloading external packs.
 - Always run `vbuilder spec` first for the machine spec; read `docs/spec.md` for the full
   reference.
 
@@ -47,6 +53,9 @@ check max_tris=3000
 
 ### Statements
 
+- Comments: `#` or `//` outside strings (single `/` stays division, e.g. `d/2`).
+- Optional numeric kwargs use documented defaults when omitted (`segments=32`, `rings=16`, `sx/sy/sz=1`); required missing kwargs raise `E_ARGS`.
+- Primitive placement order is `rot -> z0 -> at`; `at` array creates multi-shell copies (safe in `cut`/`union` — multi-shell booleans run per connected shell).
 - `units("m" | "cm" | "mm")` — length unit (default `m`).
 - `let name = expr` — private immutable binding; not in scene graph.
 - `part "name" = expr` — named scene node; also updates `s.last`.

@@ -10,7 +10,7 @@ versioned by vbuilder:
 - canonical file extension: **`.vbuilder`** (`.vb` is accepted as an input alias by some
   commands)
 - `vbuilder spec --json` reports `"schema":"vbuilder.spec/1"`, `"language":"vbuilder-pipe"`,
-  `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.1.0"`
+  `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.2.0"`
 
 The language is an original grammar. It is **not compatible** with Bob-Pipe or Sculta-Pipe.
 Bob and Sculta are only product/workflow inspirations; no Bob or Sculta source, grammar text,
@@ -145,7 +145,7 @@ first positional argument at each stage.
 
 - Comments start with `#` and run to end of line, **outside** double-quoted strings. Hex
   colors such as `"#e8f0ff"` contain `#` and are valid inside strings.
-- `//` comments are **not** supported.
+- Both `#` and `//` line comments outside strings are supported (single `/` stays division).
 - One statement per line; a trailing `;` is tolerated.
 - Identifiers: `[A-Za-z_][A-Za-z0-9_]*`.
 - Numbers are float64: `0.12`, `1e-3`, `42`. Strings use double quotes; escape sequences `\n`,

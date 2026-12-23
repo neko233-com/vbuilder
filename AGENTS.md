@@ -2,7 +2,7 @@
 
 ## Mission
 
-`vbuilder` is 100% pure Wang: headless 3D modeling CLI, MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands) and a native 3D editor GUI built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
+`vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus an optional deferred native 3D editor GUI (`-WithGui`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
 meshes, assert geometry invariants, trace pipeline stages, and export GLB / OBJ / STL / PLY
@@ -25,7 +25,9 @@ plus PNG previews.
 - Do not modify sibling repositories `../wang`, `../wang-gui`, `../BlackEngine` unless
   explicitly assigned to you.
 - Only `.vbuilder` extension is auto-associated by the VS Code extension; `.vb` is accepted by CLI commands as an input alias but must not hijack VB.NET files.
-- Linux distribution baseline is **Ubuntu 24.04 LTS (glibc 2.39)** permanently. Do not target Ubuntu 22.04. Static musl CLI remains fully portable across distros.
+- **Platform scope (v0.2.0+)**: vbuilder is a visual desktop tool and ships / verifies **only Windows (x86_64) and macOS (arm64)**. Do NOT release Linux packages, cross-compile for Linux, or validate on Linux. If someone builds from source on Linux anyway, Ubuntu **24.04 LTS (glibc 2.39)** remains the permanent minimum baseline (never target Ubuntu 22.04).
+- Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Cross-compilation from macOS to Windows x64 must work Go `CGO_ENABLED=0`-style with zero host C toolchain/sysroot (Wang built-in freestanding PE linker).
+- Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
 - Do not run `git commit` / `git push`; commit and push happen only with owner authorization.
 
 ## Build and test commands
@@ -57,6 +59,18 @@ pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
 pwsh -NoProfile -File ./scripts/test-editor-lsp.ps1 -Binary ./build/bin/vbuilder
 pwsh -NoProfile -File ./scripts/build-vsix.ps1
 
+# Project scaffolding/check/build + external asset fetcher tests (25 checks; -IncludeExternal hits public GitHub):
+pwsh -NoProfile -File ./scripts/test-project.ps1 -Binary ./build/bin/vbuilder -IncludeExternal
+
+# Repository hygiene gates (zero .py, zero binary models outside demo/, size caps, embedded fetch script sync):
+pwsh -NoProfile -File ./scripts/check-repo-hygiene.ps1
+
+# Bob head-to-head / vbuilder-only benchmark (pure pwsh 7, task pairs in bench/tasks):
+pwsh -NoProfile -File ./scripts/bench.ps1 -Binary ./build/bin/vbuilder [-BobExe /path/to/bob]
+
+# Cross-compile pure AOT Windows x64 CLI from macOS (zero MSVC, Go CGO_ENABLED=0 style):
+pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -SkipTests -WangExe /path/to/wang
+
 # Direct native build
 $w = Get-Wang
 & $w build-bin src/main.wang --backend native --no-plugins -o build/bin/vbuilder
@@ -70,8 +84,7 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
-Verification discipline: CLI matrix (129 assertions) + LSP stdio script (`scripts/test-editor-lsp.ps1`, 10 assertions) + `wang test tests/*.test.wang` (14 files, VM and `--native`), verified in pure AOT (default `build-bin`), hybrid AOT (`-Plugins`, host-only CLI) and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39; never target 22.04). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in PE linker (freestanding Win64 `.obj` / clang) and `zig cc` (16-way concurrent cached Zig bootstrap) cross-compile without host MSVC/Xcode/Linux sysroots. GUI capture smoke uses `--capture out.bmp --json`. `vbuilder gui --capture out.bmp` writes a BMP
-framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for viewing.
+Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI matrix (`scripts/test-cli-matrix.ps1`, 129 assertions) + LSP stdio (`scripts/test-editor-lsp.ps1`, 10 assertions) + `test-project.ps1` (25 assertions, plus `-IncludeExternal` public release fetch) + `wang test tests/*.test.wang --native` (15 files) + `check-repo-hygiene.ps1`, verified on the pure AOT binary (`build/bin/vbuilder` on macOS arm64 and cross-compiled `vbuilder.exe` run on Windows real hardware). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in freestanding PE linker produces a single ~1 MB static Win64 executable without MSVC, LLVM or host sysroots. Optional GUI (`-WithGui`) smoke uses `--capture out.bmp --json` (convert with `sips -s format png`).
 
 ## BlackEngine integration contract
 
@@ -119,6 +132,7 @@ framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for vie
 | `src/Formats.wang` | GLB (Z-up→Y-up + unit scale + PBR + extras), OBJ / STL / PLY readers and writers. |
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-ish specular; gradient backdrop. |
 | `src/Engine.wang` | Headless workflows (`eval`, `inspect`, `convert`), strict topology gate before any file write, report/error JSON. |
+| `src/Project.wang` / `src/ProjectTemplates.wang` | Pure Wang `project init/check/build` + `init` alias, `vbuilder.project/1` schemas, embedded pwsh `fetch-assets.ps1` template. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0). |
 | `src/GuiApp.wang` / `src/gui.wang` | Pure Wang native 3D editor GUI on `wang-gui` NativeWindow (Metal / DX12), pure AOT only; never imported or launched implicitly by headless commands. |
 | `src/EditorLang.wang` / `src/Lsp.wang` | Pure Wang formatter, symbol extraction, completion/hover/definition/diagnostics and `Content-Length` LSP stdio server (`Io.ReadChunk` framed reader). Zero GUI dependency. |

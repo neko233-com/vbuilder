@@ -1,5 +1,8 @@
 # vbuilder 跨平台使用与验证指南
 
+> **v0.2.0 起平台口径（最高优先级，覆盖下文 v0.1.0 历史矩阵）**：vbuilder 属于涉及视觉的桌面应用，**只发布并验证 Windows (x86_64) 与 macOS (arm64)** 两个平台的纯 AOT CLI 产物（原生 GUI 若用 `-WithGui` 开启则同样仅限这两平台，且 GUI 暂缓作为主打，后续统一走 `wang-gui`）。**不发布 Linux 版本，不做 Linux 交叉编译，也不做 Linux 验证**（文中 Linux 相关矩阵为 v0.1.0 历史实测记录；唯一例外是 Bob 官方只发布 Linux 二进制，性能对比中的 Bob 对拍环境如实单独标注，不作为 vbuilder Linux 支持承诺）。若有人自行从源码在 Linux 编译，**永久最低基线为 Ubuntu 24.04 LTS（glibc 2.39），绝不低于 Ubuntu 22.04**。
+
+
 vbuilder 100% 纯 Wang 编写：**headless CLI（默认纯 AOT）+ MCP stdio + LSP（`fmt`/`symbols`/`lsp`）+ 原生 3D 编辑器 GUI**（基于 `wang-gui` 原生 `open_native_window`：macOS **Metal**、Windows **Direct3D 12**，GUI 固定纯 AOT `--no-plugins`）。GUI 替代旧自绘 OpenGL viewer，不复用任何遗留 X11/GLX dlopen 代码，因此 **Linux 纯 musl 静态 GUI dlopen 崩溃问题不复存在**（Linux 只发行纯 AOT CLI/LSP 与静态/动态基线二进制）。CLI 与保留 GUI 共用同一套 `vbuilder-pipe` 脚本、几何内核、`mesh_hash` 与检查器。本文是 macOS / Linux / Windows 三平台的构建、交叉编译、自动拉取与已验证边界的事实记录。
 
 **Linux 最低基线（永久）**：Ubuntu **24.04 LTS（glibc 2.39）**，不再以 Ubuntu 22.04 为基线。glibc 动态链接二进制按不高于目标基线的 glibc 符号版本构建（或使用 musl 静态零依赖产物，在任意 Linux 发行版直接运行）。

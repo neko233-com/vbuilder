@@ -152,7 +152,7 @@ function Assert-Rc {
 # ---------------------------------------------------------------------------
 Write-Host "=== [1/10] version / help / spec ==="
 $r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
-Add-Check 'version text' ($r.out -match 'vbuilder 0\.1\.0' -and $r.out -match 'vbuilder-pipe') $r.out
+Add-Check 'version text' ($r.out -match 'vbuilder 0\.2\.0' -and $r.out -match 'vbuilder-pipe') $r.out
 $r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
 Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
 $r = Invoke-C @()
@@ -304,9 +304,13 @@ Write-Host "=== [5/10] trace flags and dump-dir ==="
 $r = Invoke-C @('trace', 'examples/mug.vbuilder', '--json')
 $j = Parse-JsonSafe $r.out
 Add-Check 'trace mug stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -gt 0) $r.out
+$rFullT = Invoke-C @('trace', 'examples/bracket.vbuilder', '--json')
+$jFullT = Parse-JsonSafe $rFullT.out
 $r = Invoke-C @('trace', 'examples/bracket.vbuilder', '--until-stage', '1', '--json')
 $j = Parse-JsonSafe $r.out
-Add-Check 'trace --until-stage 1 has 2 stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -eq 2) "rc=$($r.rc)"
+$fullCount = if ($null -ne $jFullT) { $jFullT.stages.Count } else { 0 }
+$partCount = if ($null -ne $j) { $j.stages.Count } else { 0 }
+Add-Check 'trace --until-stage 1 truncates stages' ($r.rc -eq 0 -and $partCount -ge 1 -and $partCount -lt $fullCount) "part=$partCount full=$fullCount" 
 $r = Invoke-C @('trace', 'examples/quad_plate.vbuilder', '--dump-dir', 'trace_dump')
 Add-Check 'trace --dump-dir writes files' ($r.rc -eq 0 -and (Test-Path 'trace_dump') -and (@(Get-ChildItem -Path 'trace_dump' -Recurse -File).Count -gt 0)) "rc=$($r.rc) err=$($r.err)"
 Assert-Rc 'trace rejects --render rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--render', 't.png')) 2

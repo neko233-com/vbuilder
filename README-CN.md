@@ -1,34 +1,85 @@
 # vbuilder
 
-**纯 Wang 实现的无头 3D 建模命令行 + MCP stdio 服务**，由自研脚本语言 **`vbuilder-pipe`**
-（`.vbuilder` 文件）驱动。AI 代理和人可以编写小型参数化脚本，验证水密性等几何不变量，
-逐级追踪管线以定位几何缺陷，并导出 GLB / OBJ / STL / PLY 以及 PNG 预览图。
+**100% 纯 Wang 编写的纯 AOT 参数化 3D 建模 CLI**（自带 `fmt`/`symbols`/`lsp --stdio`、MCP stdio 与工程化子命令），
+由自研脚本语言 **`vbuilder-pipe`**（`.vbuilder` 文件）驱动。单个自包含原生二进制即可运行，
+**不依赖 Python、不依赖外部 C 工具链或共享库插件宿主**。
 
-- 语言：`vbuilder-pipe` v0.1，扩展名 `.vbuilder`（`.vb` 作为部分命令的输入别名接受）。
-- 运行时：单个原生 Wang 二进制，无需安装 Python 解释器或其他依赖。
-- 预览渲染器：零 GPU 的纯 Wang 正交 Z 缓冲 Gouraud 软件光栅化器。
-- GUI：已落地为纯 Wang 原生 3D 建模编辑器（基于 `wang-gui` 原生门面 `open_native_window`，**macOS Metal / Windows DX12**，固定**纯 AOT** 打包）。支持轨道相机 3D 预览、脚本编辑、预设、材质插入、大纲跳转、格式化、保存与 GLB 导出。同时提供纯 Wang `fmt`/`symbols`/`lsp` 子命令与 VS Code 扩展（`editors/vscode`）。原 GUI 能力：
-  打开的脚本每 500 ms 轮询并实时重载。
+- **发布与验证平台**：自 v0.2.0 起**只做 Windows (x86_64) + macOS (arm64)**（涉及视觉的桌面应用定位）。
+  不发布 Linux 包，不做 Linux 交叉编译，也不做 Linux 验证。若有人自行从源码在 Linux 编译，永久最低基线为 Ubuntu **24.04 LTS**。
+- **默认纯 AOT**：CLI 和用户模型默认都是纯 AOT 打包（`plugins off`）。从 macOS 交叉出 Windows `.exe` 采用 Go `CGO_ENABLED=0` 式零环境交叉（内置 freestanding PE 链接器，无需 MSVC/sysroot）。`-Plugins`（Hybrid AOT）和源码解释器仅用于插件热更或解释执行实验。
+- **CLI 优先，GUI 暂缓**：内置 `fmt`、`symbols`、`lsp --stdio` 与零 npm 依赖的 VS Code 扩展。原生 `wang-gui` 编辑器（Mac Metal / Windows DX12）可用 `-WithGui` 显式开启，但当前不作为主打。
+- **预览渲染**：纯 CPU 正交 Z 缓冲光栅器，采用 45° 折痕角法线（平面锐利、孔洞圆滑）+ Gouraud + 高光。
 
-vbuilder 聚焦于**代码驱动、类 CAD 的参数化网格建模和代理工作流**。它不是通用 DCC：
-没有雕刻、绑定、UV 编辑、动画或视频合成功能。
+## 效果预览（内置光栅器直出，无 GPU）
+
+模型脚本在 `examples/`，预生成 GLB 与更多截图在 [`demo/`](demo/README.md)：
+
+| 二次元角色（`anime_character.vbuilder`，45 个零件） | 地编沙盘（`level_blockout.vbuilder`，40 个零件） |
+|---|---|
+| ![二次元角色正面](demo/screenshots/anime-front.jpg) | ![地编沙盘斜视图](demo/screenshots/level-iso.jpg) |
+
+| 二次元角色（斜视） | 干净内孔板件（`bracket.vbuilder`） |
+|---|---|
+| ![二次元角色斜视](demo/screenshots/anime-iso.jpg) | ![板件内孔斜视图](demo/screenshots/bracket-iso.jpg) |
+
+更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
+预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）
+
+## 下载（Release `v0.2.0`）
+
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.0) 下载：
+
+- `vbuilder-v0.2.0-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.06 MB）。
+- `vbuilder-v0.2.0-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.2.0.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.2.0-showcase.zip`：精选模型 GLB + 效果图打包。
+- `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比
 
-| 维度 | vbuilder | Bob（参考） | Blender（参考） |
+| 维度 | vbuilder | Bob（[`Bndrwe/bob`](https://github.com/Bndrwe/bob)，参考） | Blender（参考） |
 |---|---|---|---|
-| 脚本语言 | 原创 `vbuilder-pipe`，显式 `|>` 与 `check` 断言 | Bob 自有管道脚本语言 | Python / `bpy` |
-| 运行时依赖 | 单个原生 Wang 二进制，无 Python 运行时 | 基于 Python 的工具链 | 完整 Blender 安装 + Python |
-| 调试方式 | 逐级 trace、确定性 `mesh_hash`、`--until-stage` 二分定位 | 见 Bob 仓库 | 大纲视图、修改器、Python 控制台 |
-| 内置校验 | `verify` 命令：有限坐标、退化三角形、水密、体积为正、网格非空 | 见 Bob 仓库 | 几何检查插件 + 人工审查 |
-| GUI | 纯 Wang 原生编辑器（macOS Metal / Windows DX12，纯 AOT），CLI 与 LSP 优先 | 见 Bob 仓库 | 原生完整 DCC 应用 |
-| 导出格式 | GLB、OBJ、STL、PLY；PNG 预览 | 见 Bob 仓库 | 丰富的网格/格式套件，含动画、UV |
-| 预览渲染 | 零 GPU 软件光栅化（正交、Gouraud + 高光、Z 缓冲） | 见 Bob 仓库 | GPU/Cycles 渲染器、路径追踪 |
-| 代理接口 | MCP stdio 服务（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | 见 Bob 仓库 | 操作符 / Python 自动化 |
-| 集成方式 | 作为兄弟目录 `../vbuilder` 自动拉取进 BlackEngine | — | 从 vbuilder 导入 GLB |
+| 脚本语言 | 原创 `vbuilder-pipe`，显式 `|>` 与 `check` 断言 | Bob / Sculta 管道脚本语言 | Python / `bpy` |
+| 运行时与二进制 | 纯 Wang **纯 AOT** 单二进制（Win exe 约 1.06 MB），无插件宿主依赖 | `v1.1.1` 也是单原生二进制（约 1.16 MB），官方 Release **只有 Linux x86_64** | 完整 Blender + 内置 Python |
+| 发布/验证平台 | **Windows x86_64 + macOS arm64** | `v1.1.1` 仅发 `bob-linux-x86_64` | 跨平台 DCC |
+| 调试方式 | 逐级 `trace`、确定性 `mesh_hash`、`--until-stage` 二分定位、导出前 `check` 门禁 | JSON eval/trace 报告 | 大纲、修改器、Python 控制台 |
+| 内置校验 | `verify` + 严格导出前拓扑门禁（边界/非流形边、有限坐标、正体积） | 拓扑诊断 | 几何检查插件 |
+| 工程化 | `project init/check/build` + SHA-256 外置模型拉取器 | `bench/` 基准脚本 | `.blend` 工程 |
+| 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
+| 导出格式 | GLB（PBR）、OBJ、STL、PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV 格式 |
+| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光（折痕角法线） | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
+| 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 
-vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe。Bob 和 Sculta 仅是产品/工作流层面的
-启发。单竖线 `|` 会被 vbuilder-pipe 拒绝，并提示改用 `|>`。
+vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe，仅借鉴工作流。`bench/tasks/bob/` 保留了未改动的 Bob MIT 基准脚本（见 `bench/LICENSE.bob`）。单竖线 `|` 会被拒绝并提示使用 `|>`。
+
+## 工程化与外置测试模型
+
+仓库 `git clone` 不拉大体积测试模型：精选模型放在 `demo/`，其余 5 个测试模型（二次元 GLB、地编 GLB、19 万面压力模型、水密地编 OBJ、故意开放的负例 OBJ）放在外置仓 `neko233-com/vbuilder-open-library` 的 GitHub Release `models-v1`，按需拉取到 `.cache/assets/` 并逐文件校验 SHA-256：
+
+```powershell
+pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
+./build/bin/vbuilder project init my-prop --name MyProp --json
+./build/bin/vbuilder project check my-prop --include-external --external-dir .cache/assets --json
+./build/bin/vbuilder project build my-prop --out my-prop/dist --json
+```
+
+## 性能对比 Bob
+
+完整可复现脚本、逐任务实测数据与短板说明见 **[docs/benchmarks.md](docs/benchmarks.md)**，一键复现：`pwsh scripts/bench.ps1`。
+
+核心实测结论（完整 17 项数据、方法与短板见 [docs/benchmarks.md](docs/benchmarks.md)）：
+
+| 指标 | vbuilder（纯 AOT） | Bob `v1.1.1` | 说明 |
+|---|---|---|---|
+| 二进制体积 | **1.06 MB**（Win exe）/ **1.28 MB**（macOS） | **1.16 MB** | 两边都是单原生二进制，均不依赖 Python |
+| 冷启动 | macOS M4 中位 **1.81 ms**；同机 VM 中位 **8.94 ms** | 同机 VM 中位 **8.49 ms** | 同机基本打平 |
+| CSG `eval` 速度（14 项严格通过几何均值，同机 VM） | 218.28 ms | 17.95 ms | **Bob 快约 12.2 倍**，且三角面数少 3–8 倍 |
+| 通过项体积误差 | 14 项全部 **0.00%** | 基准 | vbuilder 额外强制非水密不可导出 |
+| 预览渲染（640×480，非同类画质） | **约 200–370 ms** 零 GPU 光栅 | **约 1150–1370 ms** `--spp 16` 路径追踪 | 正交预览反馈快，但不等同路径追踪画质 |
+| 严格水密基准通过 | **14 / 17**（3 项失败公开列出） | 17 / 17 导出 | `lens_cap`/`pegboard`/`pipe_tee` 根因见基准文档 |
+
+一句话：**CSG 建模吞吐目前 Bob 领先约一个数量级**，vbuilder 胜在纯 Wang 纯 AOT 单文件跨 Windows/macOS 分发、
+约 1.81 ms 级 Apple Silicon 冷启动、极快的正交预览、导出前强制水密门禁，以及 LSP / VS Code / MCP / `project` 工程化链路。
 
 ## 架构
 
