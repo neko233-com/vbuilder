@@ -2,7 +2,7 @@
 param(
     [string]$WangExe = "",
     [string]$Target = "",
-    # 'native' -> AOT machine code (pure AOT with --no-plugins by default; add -Plugins for hybrid AOT with hot-plugin host).
+    # 'native' -> AOT machine code (Wang pure AOT by default; add -Plugins for hybrid AOT with hot-plugin host).
     # 'vm'     -> Wang WBC bytecode bundle (--backend vm). Host-only (no -Target) and requires complete WBC
     #             scalar-register-graph lowering; general OOP programs such as vbuilder are not WBC-lowering-complete.
     #             For source interpreter execution run: wang run src/main.wang -- <args>
@@ -80,7 +80,7 @@ try {
     $cliOut = Join-Path $repoRoot $binDir
     if (Test-Path $cliOut) { Remove-Item -Recurse -Force $cliOut }
     $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
-    if ($Backend -eq 'native' -and -not $Plugins) { $cliArgs += '--no-plugins' }
+    if ($Backend -eq 'native' -and $Plugins) { $cliArgs += '--plugins' }
     if ($Target -ne '') { $cliArgs += @('--target', $Target) }
     $cliArgs += @('-o', $cliOut)
     & $wang @cliArgs
@@ -96,7 +96,7 @@ try {
         if ($Backend -ne 'native') { Write-Error "-WithGui requires '-Backend native'."; exit 1 }
         $guiOut = Join-Path $repoRoot $guiDir
         if (Test-Path $guiOut) { Remove-Item -Recurse -Force $guiOut }
-        $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native', '--no-plugins')
+        $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native')
         if ($Target -ne '') { $guiArgs += @('--target', $Target) }
         $guiArgs += @('-o', $guiOut)
         & $wang @guiArgs

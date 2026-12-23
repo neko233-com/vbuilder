@@ -6,28 +6,31 @@ vbuilder 100% 纯 Wang 编写，当前收敛 **headless CLI 与 MCP stdio**（GU
 
 ## 1. 平台支持矩阵（实测时间 2026-12-23）
 
-| 平台 | CLI 构建 | CLI 运行与几何确定性 | GUI 构建 | GUI 运行与截图 | 说明 |
+| 平台 | CLI 纯 AOT 构建与运行 | Hybrid AOT（`-Plugins`） | 源码解释器（`wang run`） | GUI | 说明 |
 |---|---|---|---|---|---|
-| macOS arm64（Apple Silicon） | native AOT 通过（含全量测试） | **native 直跑通过**：6 示例全部 `ok=true` 无超时；`mug=321782107`、`quad_plate=1641224250`、`hex_nut=139328182`、`gear_mount=1660686843` 与交叉 Win64/Linux 逐位一致 | native AOT 通过 | **通过**（Apple M4 OpenGL，`--capture` 出 1280×840 BMP） | Wang `bd2822e5`（SHA `d8dd0df1…`） |
-| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | native AOT 通过；macOS 交叉 gnu（动态 glibc）/ musl（静态）均通过 | **交叉 gnu 与交叉 musl 二进制实跑全部 rc=0、无超时**（`flange` 分别约 8.4 s / 10.8 s）；6 示例哈希与 Win64 交叉产物 6/6 逐位一致 | 交叉 gnu GUI native AOT 通过（动态 ELF，`ld-linux-x86-64.so.2`） | **交叉 gnu GUI native AOT 直跑通过**：Xvfb + llvmpipe，`--capture` exit 0，1280×840，像素均值 `0.160892` | musl 静态 CLI 纯自包含；musl GUI 静态不能 dlopen X11（脚本已拒绝） |
-| Windows x86_64（Win64） | macOS 交叉 `windows` 通过（PE32+，Wang 内置 PE 链接器，免 MSVC）；**Windows 本机 MSVC 原生编译通过** | **Windows 真机交叉 exe 直跑全部 rc=0**；本机 MSVC 纯 AOT / Hybrid AOT / 源码解释器均通过 | `-Target windows -WithGui` 交叉通过（PE32+） | 历史 OpenGL 窗口截图通过；当前 GUI 暂缓，后续统一用 `wang-gui` DX12 原生后端 | 已升级到 Wang `f87ff3da`+（修复 MSVC `E0425` 与 `wang get` `NUL` 路径问题） |
+| macOS arm64（Apple M4） | **121/121**（5.64 s） | **121/121**（5.64 s） | **121/121**（6 min 32 s） | 暂缓（保留 `E_GUI_NOT_FOUND` 契约） | Wang `fix/cross-aot-register` 编译 `feat/cli-pure-aot`；三模式 11 个 `mesh_hash` 完全一致 |
+| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | **121/121**（13.98 s），`plugins off` | **121/121**（13.88 s），`plugins on` | **121/121**（12 min 16 s） | 暂缓 | 24.04 chroot（glibc `2.39-0ubuntu8.5`）实跑交叉产物均 **121/121** |
+| Windows x86_64（Win64） | **121/121**（55.29 s），`plugins off` | **121/121**（1 min 7 s），`plugins on` | **121/121**（9 min 37 s） | 暂缓 | 纯 AOT/Hybrid 的 121 项均含 MCP stdio 6 工具端到端测试，在 freestanding Win64 PE 下通过 |
+
+矩阵 121 项 / 10 组覆盖：version/help/spec、11 示例 verify、eval/override/export/scale、PNG 软件渲染、trace/dump-dir、inspect/check、MCP stdio JSON-RPC 端到端（6 工具 + image content）等。`scripts/test-cli-matrix.ps1` 输出单行 `MATRIX-RESULT` JSON 作为唯一通过判据。
 
 ### Windows freestanding PE 的 MCP stdin 处理
 
-Wang 的 Win64 freestanding PE 后端把 `Io.ReadLine` 编译期桩为空串（`runtime_types.c` `wang_read_line` 的 `WANG_FREESTANDING` 分支，无 CRT stdio），直接调用会导致 MCP 启动即 EOF 退出。`src/Mcp.wang` 在 `os.platform() == "windows"` 分支改用 Win32 `ReadFile(GetStdHandle(-10))`（`Ptr.Resolve("kernel32.dll", ...)`）和固定 64 KiB 复用缓冲做行读取，支持 LF、CRLF、文件重定向与 PowerShell 管道输入（均已真机验证）。macOS / Linux 继续使用 `Io.ReadLine`（原生 AOT 已验证）。
+Wang 的 Win64 freestanding PE 后端把 `Io.ReadLine` 编译期桩为空串（`runtime_types.c` `wang_read_line` 的 `WANG_FREESTANDING` 分支，无 CRT stdio），直接调用会导致 MCP 启动即 EOF 退出。`src/Mcp.wang` 在 `os.platform() == "windows"` 分支改用 Win32 `ReadFile(GetStdHandle(-10))`（`Ptr.Resolve("kernel32.dll", ...)`）和固定 64 KiB 复用缓冲做行读取，支持 LF、CRLF、文件重定向与 PowerShell 管道输入（均已真机验证）。macOS / Linux 继续使用 `Io.ReadLine`（原生 AOT 已验证）。非 MCP 的管道输入（`pipe` 子命令）统一走 `src/main.wang` `read_stdin()` → 新增内建 `Io.ReadAllStdin() -> string`（Wang `66fee668` 起支持，freestanding Win64 用 `GetStdHandle(-10)` + `ReadFile` 读到 EOF，完整保留空行，AOT 与解释器逐字节一致）。
 
 跨平台几何与哈希口径：`diag.mesh_hash` 对 **1e-4 量化（原 `floor(x*10000)` 实现保持不变）后的顶点位置多重集 + 规范化三角形角点坐标多重集**（绕序保持循环旋转取字典序最小、再稳定字典序排序）做纯整数混合，因此与顶点编号、列表输出顺序无关，且同一二进制重复运行 100% 一致。此前纯 AOT 与源码解释器在 `extruded_profile` 上出现哈希分叉的真根因已在 Wang 编译器定位并修复：寄存器快路径 `crates/wang-core/src/interp/register.rs` 对一元负号 `UnOp::Neg` 误用整数 `u64::wrapping_neg` 处理浮点位模式，导致 `-1e-10` 阈值变成巨大负数，使耳切 `point_in_tri` 内点判定在解释器寄存器叶函数路径误判（加 `Io.Println` 不走快路径结果就正确，正是这一差异暴露的）。修复后几何源码零改动即可三模式一致。
 
-| 示例 | Win64 交叉 & Linux 交叉 gnu/musl（同一交叉编译器） | macOS arm64 native | Linux x86_64 本机编译 | 全平台一致的 `tris` / `volume` / `b` |
-|---|---|---|---|---|
-| `mug` | `321782107` | `321782107` | `321782107` | `914` / `85256.783447` / `0` |
-| `quad_plate` | `1641224250` | `1641224250` | `1641224250` | `12` / `48000.0` / `0` |
-| `hex_nut` | `139328182` | `139328182` | `139328182` | `332` / `2433.934658` / `0` |
-| `gear_mount` | `1660686843` | `1660686843` | `1660686843` | `128` / `12485.780609` / `0` |
-| `bracket` | `505606639` | `1707528876` | `1607360320` | `1072` / `18802.453947` / `0` |
-| `flange` | `1066192801` | `173298894` | `1505260139` | `9334` / `20988.406248` / `0` |
+**`mesh_hash` 跨平台分组（如实记录，不伪装成全平台单一常数）**：
 
-如实说明边界：固定量化网格（`floor(x*10000)`）在坐标恰好贴近网格边界时，跨 CPU 架构/不同指令集（如 x86_64 与 arm64 FMA 收缩差异）的极微小浮点差（~1e-9 级）仍可能让个别坐标落到相邻量化格；同一 CPU 架构下纯 AOT、Hybrid AOT、解释器在 Wang 寄存器浮点取负修复后已逐位一致。基元回归常量 `prim.box(2,3,4)` 的 `mesh_hash` 参考值保持 `20898613`（见 `tests/verify_trace.test.wang`）。
+- 三模式一致性：**同一宿主、同一 libc 下，纯 AOT、Hybrid AOT、源码解释器的 11 个示例 `mesh_hash` 全部逐位一致**（Linux 三模式全等、macOS arm64 三模式全等、Windows 纯 AOT = Hybrid AOT）。原 `extruded_profile` 跨模式分叉根因（寄存器 `UnOp::Neg` 对浮点位模式做整数取负）已修复；原 `pipe` 在 Windows 解释器与 AOT 分叉根因（`Io.ReadLine` 在 freestanding Win64 桩为空 + `ReadLine` 吞空行）已改用 `Io.ReadAllStdin()` 修复（探针输入含空行的 `alpha\n\n\nbeta\n` 解释器与纯 AOT 输出逐字节相同）。
+- 跨 libc/libm 差异：`flange`（48 段 `pipe`）与 `bracket` 含多次圆柱布尔 `cut`（BSP 共面判定对 `sin`/`cos` 末位精度敏感）。不同 C 运行时的 libm `sin/cos` 末位舍入差被几何布尔放大后落到相邻量化格，因此出现下述分组；其余 9 个示例在所有平台、所有模式下**完全相同**：
+  - 公共 9 项：`extruded_profile=`893383807`、`gear_mount=1660686843`、`gear_spur=1092545041`、`hex_nut=139328182`、`mirrored_pair=680065725`、`mug=321782107`、`quad_plate=1641224250`、`sphere_cone_stack=2102253843`、`variants=703988308`。
+  - G 组（Linux glibc：本机三模式 + Windows/macOS 交叉的 gnu ELF）：`bracket=1607360320`、`flange=1505260139`。
+  - W 组（Win64 freestanding PE 纯 AOT/Hybrid + 各宿主交叉的 musl 静态 ELF）：`bracket=505606639`、`flange=1066192801`。
+  - M 组（macOS arm64 native 三模式）：`bracket=1707528876`、`flange=173298894`。
+  - Windows UCRT 源码解释器：`bracket=505606639`、`flange=1600018410`（仅 `flange` 与 W 组不同；三模式 121 项功能矩阵仍全过）。
+
+基元回归常量 `prim.box(2,3,4)` 的 `mesh_hash` 参考值保持 `20898613`（见 `tests/verify_trace.test.wang`）。
 
 ## 2. 本机构建（在仓库根目录）
 
@@ -35,7 +38,7 @@ Wang 的 Win64 freestanding PE 后端把 `Io.ReadLine` 编译期桩为空串（`
 
 ```powershell
 # 1. 解析编译器：-WangExe 参数 > WANG_EXE 环境变量 > 兄弟目录 ../wang/target/release/wang[.exe]
-# 2. 构建 CLI（native AOT，--no-plugins），输出 build/bin/vbuilder[.exe] 并跑 tests/*.test.wang
+# 2. 构建 CLI（native AOT，默认纯 AOT 不带插件宿主），输出 build/bin/vbuilder[.exe] 并跑 tests/*.test.wang
 pwsh -NoProfile -File ./scripts/build.ps1
 
 # 3. 连同 GUI 一起构建，GUI 会被复制为 build/bin/vbuilder-gui[.exe]
@@ -63,22 +66,35 @@ Win64 交叉产物已在 Windows 真机全量验证（见 §1）。
 
 Linux 交叉编译 C 运行时需要目标 libc 头文件（`stdio.h`）与库，直接用 macOS 的 `cc --target=x86_64-unknown-linux-musl` 会因缺 musl sysroot 报 `stdio.h file not found`。
 
-Wang 编译器（`cross-aot` 修复版起）**内置零预装工具链交叉 C 编译**：对 Linux 交叉目标，若未显式设置 `TARGET_CC` / `CC_<triple>`，Wang 自动解析 `zig cc`（`WANG_ZIG`/`ZIG` 环境变量 → PATH 中的 `zig` → `~/.wang/tools/zig` 缓存的官方 Zig 0.14.1 → 首次自动从 ziglang.org 下载并用硬编码 SHA-256 校验、`tar` 解包缓存；设 `WANG_ZIG_AUTO_DOWNLOAD=0` 可禁用联网下载）。`glibc` 目标固定 `zig cc -target <arch>-linux-gnu.2.39`，把 glibc 最低版本锁在 **Ubuntu 24.04 LTS（2.39）**；`--target linux`（musl）直接产静态自包含 ELF。`build.ps1` 不再生成临时 shell wrapper（避免 Windows 宿主无法执行 shell wrapper 的问题）。
+Wang 编译器（`cross-aot` 修复版起）**内置零预装工具链交叉 C 编译**：对 Linux 交叉目标，若未显式设置 `TARGET_CC` / `CC_<triple>`，Wang 自动解析 `zig cc`（`WANG_ZIG`/`ZIG` 环境变量 → PATH 中的 `zig` → `~/.wang/tools/zig` 缓存的官方 Zig 0.14.1 → 首次自动从 ziglang.org 下载（≥4 MiB 自动启用 **16 路并发 HTTP Range 分块下载**，合并核对总长与硬编码 SHA-256，失败自动回退单流；Windows 子进程带 `CREATE_NO_WINDOW` 隐藏窗口，`tar` 解包缓存，支持 `WANG_ZIG_CACHE_DIR` 指定缓存根）；设 `WANG_ZIG_AUTO_DOWNLOAD=0` 可禁用联网下载）。`glibc` 目标固定 `zig cc -target <arch>-linux-gnu.2.39`，把 glibc 最低版本锁在 **Ubuntu 24.04 LTS（2.39）**；`--target linux`（musl）直接产静态自包含 ELF。`build.ps1` 不再生成临时 shell wrapper（避免 Windows 宿主无法执行 shell wrapper 的问题）。`build-bin` 默认纯 AOT（`plugins off`），交叉产物同样默认纯 AOT；只有显式 `-Plugins`（传 `--plugins`）才构建带插件宿主的 Hybrid 二进制。
 
 ```bash
-# 1. 交叉 Linux GUI + CLI（推荐 GUI 用这个目标：动态 glibc，支持 dlopen X11/GLX）
-#    自动调用 zig cc -target x86_64-linux-gnu，产出 PT_INTERP=/lib64/ld-linux-x86-64.so.2 的标准 ELF
-pwsh -NoProfile -File ./scripts/build.ps1 -Target x86_64-unknown-linux-gnu -WithGui
+# 1. 交叉 Linux gnu CLI（动态 glibc，锁 gnu.2.39 即 Ubuntu 24.04 LTS 基线）
+#    自动调用 zig cc -target x86_64-linux-gnu.2.39，产出 PT_INTERP=/lib64/ld-linux-x86-64.so.2 的标准 ELF
+pwsh -NoProfile -File ./scripts/build.ps1 -Target x86_64-unknown-linux-gnu
 
 # 2. 交叉纯静态 musl Linux CLI（无 GUI 需求时；零动态库依赖，任何 Linux 发行版可直跑）
 #    自动调用 zig cc -target x86_64-linux-musl，musl 目标始终保持 -static
 pwsh -NoProfile -File ./scripts/build.ps1 -Target linux -Force
 ```
 
-历史实测（2026-12-23 上午轮，目标为旧 Ubuntu 22.04；本轮已全部改为 Ubuntu 24.04 LTS chroot glibc 2.39 复验，见下方 121 项矩阵结果）：
-- `x86_64-unknown-linux-gnu`：CLI+GUI 交叉构建通过（gnu 动态 ELF，`PT_INTERP=/lib64/ld-linux-x86-64.so.2`）；6 个示例 `verify` 全部 rc=0（`flange` 8.4 s），哈希与 Win64 交叉 6/6 一致；GUI native ELF 在 `xvfb-run` 下直接运行 `--capture` exit 0（注意脚本文件与 `--capture` 路径传 cwd 内相对路径，传 `../examples/...` 会触发 Wang 沙箱拒绝导致空场景）。
-- `linux`（`x86_64-linux-musl`）：纯静态 musl CLI 交叉构建通过（`statically linked`）；6 个示例 `verify` 全部 rc=0（`flange` 10.8 s），6/6 哈希与 gnu/Win64 交叉一致。**musl 静态 GUI 不支持**（musl 静态无动态加载器，`dlopen("libX11.so.6")` 运行期必报错），`build.ps1` 对 musl `-WithGui` 直接报错并提示改用 gnu 目标。
-- `linux-arm64`：交叉 CLI+GUI 编译链接通过（静态 AArch64 ELF）；本测试环境无 arm64 Linux 机器且 VM 未装 qemu-aarch64，真机运行标为 `[blocked]`。
+2026-12-23 终验实测（Wang `fix/cross-aot-register`（含 `41d4de09` 及并发下载提交），vbuilder `feat/cli-pure-aot`（`read_stdin` 已用 `Io.ReadAllStdin()`），全部默认纯 AOT `plugins off`；Linux 产物统一在 **Ubuntu 24.04 LTS chroot（glibc `2.39-0ubuntu8.5`）** 实跑 121 项矩阵）：
+
+| 交叉宿主 | 目标三元组 / 参数 | 产物与依赖 | 在 Ubuntu 24.04 chroot 实测 |
+|---|---|---|---|
+| Windows x64（零预装 CC，Wang 自动拉 Zig） | `--target linux`（musl） | 静态 ELF（3.17 MB），`GLIBC_` 依赖 0 | **121/121**（31.73 s），hash 同 W 组 |
+| Windows x64（零预装 CC，Wang 自动拉 Zig） | `--target x86_64-unknown-linux-gnu` | 动态 ELF（1.67 MB），`PT_INTERP=/lib64/ld-linux-x86-64.so.2`，最高 `GLIBC_` 引用 `2.38`（≤2.39） | **121/121**（30.63 s），hash 同 G 组 |
+| Linux x64（全新空缓存触发新 16 路并发分块下载） | `--target linux`（musl） | 静态 ELF（自包含） | **121/121**（31.86 s），hash 同 W 组 |
+| macOS arm64（Apple M4） | `--target linux`（musl） | 静态 ELF | **121/121**（33.33 s），hash 同 W 组 |
+| macOS arm64（Apple M4） | `--target x86_64-unknown-linux-gnu` | 动态 ELF，最高 `GLIBC_` 引用 `2.34`（≤2.39） | **121/121**（30.50 s），hash 同 G 组 |
+
+基线行为核对：交叉 gnu ELF 在 Ubuntu 22.04（glibc 2.35）上运行会因 `GLIBC_2.38`/`GLIBC_2.34` 版本高于 2.35 拒绝加载——这是**永久最低基线 Ubuntu 24.04 LTS（glibc 2.39）**的预期行为；musl 静态 ELF 无 glibc 版本约束。
+
+- **零环境依赖交叉验证方法**：Windows 宿主机不设置 `TARGET_CC`/`CC`/`CC_<triple>`/`WANG_ZIG`/`ZIG`、缓存目录为全新空目录，仅传 `WANG_ZIG_CACHE_DIR`，Wang `build-bin` 自动并发下载官方 Zig 0.14.1 → SHA-256 校验 → 解压缓存 → `zig cc` 交叉编译与链接，无需目标机或宿主机预装 sysroot。对标 Go `CGO_ENABLED=0` 开箱交叉体验。
+- **Win64 交叉**：Wang 内置 freestanding COFF 运行时 + in-tree PE 链接器，免 MSVC / Windows SDK / zig；产物在 Windows 真机 121/121 通过。
+- **`linux-arm64`（`aarch64-linux-gnu` / `aarch64-linux-musl`）**：Linux x86_64 宿主交叉编译与链接通过（静态 AArch64 ELF），但当前验证环境无 arm64 Linux 真机且未安装 `qemu-aarch64`，实机运行标 **`[blocked]`（未实机运行）**。
+- **`-Backend vm`（WBC）边界**：`wang build-bin --backend vm` 因 OOP 标量寄存器图尚不能完整 lowering 报 `E_WBC_INCOMPLETE`，当前 CLI 交付以纯 AOT（默认）/ Hybrid AOT（显式 `--plugins`）与 `wang run` 解释器三路径为准。
+- **musl 静态 GUI 不支持**：musl 静态无动态加载器，`dlopen("libX11.so.6")` 运行期必报错，`build.ps1` 对 musl `-WithGui` 直接报错（GUI 暂缓，未来复用 `wang-gui`）。
 
 交叉目标产物位于 `build/<target>/bin/vbuilder[.exe]`（GUI 复制为同目录 `vbuilder-gui[.exe]`），交叉时脚本自动跳过宿主无法运行的二进制 smoke 与 native test（`smoke: "skipped-cross-target"`），必须在目标机实跑验收。
 

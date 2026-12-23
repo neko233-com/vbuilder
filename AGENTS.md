@@ -67,14 +67,14 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
-Verification discipline: Headless CLI matrix (121 assertions across 10 groups) and native unit tests first, in pure AOT (`--no-plugins`), hybrid AOT (`-Plugins`), and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39). GUI is deferred; do not spend cycles on window smoke tests unless explicitly requested. `vbuilder gui --capture out.bmp` writes a BMP
+Verification discipline: Headless CLI matrix (121 assertions across 10 groups) and native unit tests first, in pure AOT (default `build-bin`), hybrid AOT (`-Plugins`), and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39). GUI is deferred; do not spend cycles on window smoke tests unless explicitly requested. `vbuilder gui --capture out.bmp` writes a BMP
 framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for viewing.
 
 ## BlackEngine integration contract
 
 - Public repo: `https://github.com/neko233-com/vbuilder`. BlackEngine auto-pulls it as
   sibling `../vbuilder` via `ensure-vbuilder.ps1` (runs `wang get .` +
-  `wang build-bin src/main.wang --backend native --no-plugins -o build/bin`, then smoke-runs
+  `wang build-bin src/main.wang --backend native --no-plugins -o build/bin` (`--no-plugins` kept as compatible alias for default pure AOT), then smoke-runs
   bare `vbuilder spec` which must exit 0 quickly).
 - `src/main.wang` is the headless entry and must NOT import the GUI module.
 - Fresh checkout must leave `git status --porcelain --untracked-files=no` clean:

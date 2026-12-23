@@ -6,7 +6,7 @@ verify watertightness and other invariants, trace pipeline stages to bisect geom
 and export GLB / OBJ / STL / PLY plus PNG previews.
 
 - Language: `vbuilder-pipe` v0.1, extension `.vbuilder` (`.vb` accepted as an input alias).
-- Runtime: one native Wang binary (pure AOT `--no-plugins` by default, or hybrid AOT with `-Plugins`), or source interpreter (`wang run src/main.wang -- ...`). No Python runtime.
+- Runtime: one native Wang binary (pure AOT by default (Wang `build-bin` defaults to pure AOT; pass `-Plugins` for hybrid AOT)), or source interpreter (`wang run src/main.wang -- ...`). No Python runtime.
 - Preview renderer: zero-GPU pure-Wang orthographic Z-buffer Gouraud software rasterizer.
 - GUI: **deferred**. Current work focuses on the CLI and MCP stdio loop. Future GUI will reuse cross-platform `wang-gui` native GPU backends (Metal on macOS, Direct3D 12 on Windows) instead of maintaining a separate OpenGL viewer. The legacy `gui` subcommand is kept only for compatibility (`E_GUI_NOT_FOUND` contract).
 
