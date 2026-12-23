@@ -29,6 +29,13 @@ $exeExt = if ($targetIsWindows) { '.exe' } elseif ($Target -eq '') { $hostExeExt
 $isCrossTarget = ($Target -ne '' -and -not ($Target -eq 'windows' -and $isWindowsHost))
 $isLinuxHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Linux)
 
+# Wang's GUI loads X11/GLX at runtime via dlopen("libX11.so.6")/libGL. A static musl
+# ELF cannot dlopen shared libraries, so musl GUI binaries would fail at startup.
+if ($WithGui -and ($Target -eq 'linux' -or $Target -eq 'linux-arm64' -or $Target -match 'musl')) {
+    Write-Error "Linux musl static GUI is not supported (static musl cannot dlopen libX11.so.6 / libGL.so.1). Use '-Target x86_64-unknown-linux-gnu -WithGui' for cross-compiled Linux GUI, or omit -WithGui for a static musl CLI."
+    exit 1
+}
+
 $binDir = if ($Target -eq '') { 'build/bin' } else { Join-Path 'build' $Target 'bin' }
 $guiDir = if ($Target -eq '') { 'build/gui' } else { Join-Path 'build' $Target 'gui' }
 

@@ -247,21 +247,27 @@ native AOT build.
 
 - Modulus `m = 2147483647`; multiplier `65599`; initial `h = 1`.
 - Mix: `h = (h * 65599 + ((v mod m) + m) mod m) mod m`.
-- Sequence mixed in:
+- Sequence mixed in (canonical geometry view, computed on a private normalized copy of
+  coordinates only — intermediate CSG meshes are never reordered):
   1. vertex count,
-  2. for each vertex, `x`, `y`, `z` quantized to `floor(x * 10000)` (0.1 micrometer /
-     0.0001 script-unit grid; exact mathematical floor: `s = x*10000.0`, `q = s as int64`, if
-     `s < q` then `q = q - 1`),
-  3. triangle index array length,
-  4. each triangle index in stored order.
+  2. vertices sorted ascending by their `(qx, qy, qz)` quantized triple, each vertex
+     contributing `qx, qy, qz` (`q = floor(v * 10000)`, exact floor via `as int64` minus 1
+     when truncated, on the 1e-4 script-unit grid),
+  3. triangle count,
+  4. triangles sorted ascending lexicographically by a canonical 9-tuple, each triangle's
+     9 values hashed in order. A triangle's 9-tuple is its three corners' quantized
+     `(qx, qy, qz)` triples flattened; corners are cyclically rotated (winding preserved)
+     and the lexicographically smallest of the 3 rotations is chosen.
 - The hash is returned as a decimal integer string.
 
-What changes the hash: vertex coordinates at the 1e-4 unit quantization grid, triangle order
-and index array. What does **not** change the hash: material color, preset name, metallic or
-roughness — material changes are intentionally invisible to `mesh_hash`, which makes it a
-useful debugging property for geometry-only diffs.
-
-Wall-clock timings (`ms`, `elapsed_ms`) naturally vary and are **not** part of `mesh_hash`.
+What changes the hash: quantized corner positions on the 1e-4 grid or topology change.
+What does **not** change the hash: vertex numbering, vertex buffer order, triangle list
+order, cyclic corner rotation (winding is preserved), material color, preset name,
+metallic or roughness. This makes `mesh_hash` invariant to BSP polygon emission order
+while keeping material changes invisible. On different CPU architectures / compilers,
+tiny floating-point differences at exact grid boundaries can rarely move a coordinate to
+an adjacent quantization cell; verify cross-toolchain equivalence additionally with
+`watertight`/`volume`/`tris`. Wall-clock timings (`ms`, `elapsed_ms`) are never hashed.
 
 ## 7. Non-goals and explicitly unsupported features
 

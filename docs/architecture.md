@@ -74,7 +74,9 @@ core.Mesh (Core.wang)
 - Evaluation is seed-free and wall-clock free: no random builtins, no system clock read in the
   simulation path. Same initial state + same statement sequence yields the same geometry.
 - CSG traversal, edge counting, component union-find and hash computation follow fixed orders.
-- `mesh_hash` is pure integer arithmetic after `floor(x * 10000)` quantization, so it matches
+- `mesh_hash` is pure integer arithmetic after `floor(x * 10000)` quantization over a
+  canonical sorted view of vertex positions and winding-preserving triangle corner
+  9-tuples (independent of vertex numbering and polygon emission order), so it matches
   across the VM interpreter and native AOT build. Material changes do not alter the hash.
 - Timing fields (`ms`, `elapsed_ms`) naturally vary between runs and are excluded from
   `mesh_hash`.
