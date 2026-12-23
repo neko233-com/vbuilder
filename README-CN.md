@@ -1,13 +1,13 @@
 # vbuilder
 
-**纯 Wang 实现的 3D 建模命令行 + 原生 GUI**，由自研脚本语言 **`vbuilder-pipe`**
+**纯 Wang 实现的无头 3D 建模命令行 + MCP stdio 服务**，由自研脚本语言 **`vbuilder-pipe`**
 （`.vbuilder` 文件）驱动。AI 代理和人可以编写小型参数化脚本，验证水密性等几何不变量，
 逐级追踪管线以定位几何缺陷，并导出 GLB / OBJ / STL / PLY 以及 PNG 预览图。
 
 - 语言：`vbuilder-pipe` v0.1，扩展名 `.vbuilder`（`.vb` 作为部分命令的输入别名接受）。
 - 运行时：单个原生 Wang 二进制，无需安装 Python 解释器或其他依赖。
 - 预览渲染器：零 GPU 的纯 Wang 正交 Z 缓冲 Gouraud 软件光栅化器。
-- GUI：`wang-gui` 原生 OpenGL 窗口，轨道相机，支持加载 `.vbuilder`/`.vb` 脚本和模型，
+- GUI：**暂缓**。当前只收敛 CLI 与 MCP stdio 闭环；后续 GUI 统一复用跨平台 `wang-gui` 原生 GPU 后端（macOS Metal、Windows DX12），不再单独维护自绘 OpenGL 窗口。旧 `gui` 子命令仅为兼容保留（`E_GUI_NOT_FOUND` 契约不变）。原 GUI 能力：
   打开的脚本每 500 ms 轮询并实时重载。
 
 vbuilder 聚焦于**代码驱动、类 CAD 的参数化网格建模和代理工作流**。它不是通用 DCC：
@@ -21,7 +21,7 @@ vbuilder 聚焦于**代码驱动、类 CAD 的参数化网格建模和代理工�
 | 运行时依赖 | 单个原生 Wang 二进制，无 Python 运行时 | 基于 Python 的工具链 | 完整 Blender 安装 + Python |
 | 调试方式 | 逐级 trace、确定性 `mesh_hash`、`--until-stage` 二分定位 | 见 Bob 仓库 | 大纲视图、修改器、Python 控制台 |
 | 内置校验 | `verify` 命令：有限坐标、退化三角形、水密、体积为正、网格非空 | 见 Bob 仓库 | 几何检查插件 + 人工审查 |
-| GUI 技术 | `wang-gui` 原生 OpenGL | 见 Bob 仓库 | 原生完整 DCC 应用 |
+| GUI | 暂缓（后续 `wang-gui` Metal / DX12），当前 CLI 优先 | 见 Bob 仓库 | 原生完整 DCC 应用 |
 | 导出格式 | GLB、OBJ、STL、PLY；PNG 预览 | 见 Bob 仓库 | 丰富的网格/格式套件，含动画、UV |
 | 预览渲染 | 零 GPU 软件光栅化（正交、Gouraud + 高光、Z 缓冲） | 见 Bob 仓库 | GPU/Cycles 渲染器、路径追踪 |
 | 代理接口 | MCP stdio 服务（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | 见 Bob 仓库 | 操作符 / Python 自动化 |
@@ -48,7 +48,7 @@ Diagnostics.wang  (拓扑：边界/非流形边、边界环、连通分量、
     +--> Render.wang    零 GPU 正交 Z 缓冲 PNG 预览
     +--> Engine.wang    写文件前的严格拓扑门禁、报告/错误 JSON
     +--> Mcp.wang       stdio NDJSON JSON-RPC 2.0 服务
-    +--> GuiApp.wang    wang-gui OpenGL 交互查看器
+    +--> GuiApp.wang    旧 OpenGL 查看器（暂缓维护，CLI 不依赖）
 ```
 
 ## 快速开始
@@ -96,8 +96,8 @@ check max_tris=5000
 # 3. 用逐级 trace 二分定位出错部件
 ./build/bin/vbuilder trace bracket.vbuilder --dump-dir build/trace
 
-# 4. 打开原生 GUI（磁盘上的脚本改动后自动重载）
-./build/bin/vbuilder gui bracket.vbuilder
+# 4. 用源码解释器跑同一 CLI（免本地编译）
+wang run src/main.wang -- verify bracket.vbuilder --json
 ```
 
 ## 示例

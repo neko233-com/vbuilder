@@ -1,7 +1,6 @@
 # vbuilder CLI Reference
 
-Headless binary: `build/bin/vbuilder`. All subcommands are headless except `gui`, which opens
-a native window. The CLI never launches the GUI implicitly.
+Headless binary: `build/bin/vbuilder` (pure AOT default; hybrid AOT with `-Plugins`; also runs via `wang run src/main.wang -- ...`). GUI is currently **deferred**: all supported workflows are headless (`spec`, `eval`, `trace`, `verify`, `inspect`, `convert`, `mcp`). The `gui` subcommand in §7 is legacy compatibility only (contract `E_GUI_NOT_FOUND` preserved); a future GUI will reuse `wang-gui` native Metal (macOS) and Direct3D 12 (Windows) backends. The CLI never launches a GUI implicitly.
 
 ## Exit codes
 
@@ -171,7 +170,7 @@ one `-o` is required (exit 2 otherwise).
 
 Exits 2 if no `-o` given.
 
-## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH]`
+## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH]` (legacy / deferred)
 
 The CLI `gui` subcommand launches the separate native GUI binary; it is never called implicitly
 by headless commands.

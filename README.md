@@ -1,15 +1,14 @@
 # vbuilder
 
-**Pure-Wang 3D modeling CLI + native GUI**, driven by its own scripting language
+**Pure-Wang headless 3D modeling CLI + MCP stdio server**, driven by its own scripting language
 **`vbuilder-pipe`** (`.vbuilder` files). AI agents and humans write small parametric scripts,
 verify watertightness and other invariants, trace pipeline stages to bisect geometry bugs,
 and export GLB / OBJ / STL / PLY plus PNG previews.
 
 - Language: `vbuilder-pipe` v0.1, extension `.vbuilder` (`.vb` accepted as an input alias).
-- Runtime: one native Wang binary. No Python runtime, no interpreter dependency to install.
+- Runtime: one native Wang binary (pure AOT `--no-plugins` by default, or hybrid AOT with `-Plugins`), or source interpreter (`wang run src/main.wang -- ...`). No Python runtime.
 - Preview renderer: zero-GPU pure-Wang orthographic Z-buffer Gouraud software rasterizer.
-- GUI: `wang-gui` native OpenGL window, orbit camera, `.vbuilder`/`.vb` and model loading, and
-  500 ms live reload of open scripts.
+- GUI: **deferred**. Current work focuses on the CLI and MCP stdio loop. Future GUI will reuse cross-platform `wang-gui` native GPU backends (Metal on macOS, Direct3D 12 on Windows) instead of maintaining a separate OpenGL viewer. The legacy `gui` subcommand is kept only for compatibility (`E_GUI_NOT_FOUND` contract).
 
 vbuilder focuses on **code-driven, CAD-like parametric mesh modeling and agent loops**. It is
 not a general-purpose DCC: it has no sculpting, rigging, UV editing, animation, or video
@@ -23,7 +22,7 @@ compositing.
 | Runtime dependency | Single native Wang binary; no Python runtime | Python-based toolchain | Full Blender install with Python |
 | Debugging | Per-stage trace, deterministic `mesh_hash`, `--until-stage` bisection | See Bob repository | Scene outliner, modifiers, Python console |
 | Built-in validation | `verify` command: finite coords, degenerate tris, watertight, positive volume, non-empty | See Bob repository | Geometry checker add-ons, manual review |
-| GUI tech | `wang-gui` native OpenGL | See Bob repository | Native full DCC application |
+| GUI | Deferred (future: `wang-gui` Metal / DX12); headless CLI first | See Bob repository | Native full DCC application |
 | Export formats | GLB, OBJ, STL, PLY; PNG preview | See Bob repository | Wide mesh/format suite, animations, UVs |
 | Preview renderer | Zero-GPU software rasterizer (orthographic, Gouraud + specular, Z-buffer) | See Bob repository | GPU/Cycles renderer, path tracing |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | See Bob repository | Operator / Python automation |
@@ -51,7 +50,7 @@ Diagnostics.wang  (topology: boundary / non-manifold edges, loops,
     +--> Render.wang    zero-GPU orthographic Z-buffer PNG preview
     +--> Engine.wang     strict gate before any file write, report/error JSON
     +--> Mcp.wang       stdio NDJSON JSON-RPC 2.0 server
-    +--> GuiApp.wang    wang-gui OpenGL interactive viewer
+    +--> GuiApp.wang    legacy OpenGL viewer (deferred; see docs/platforms.md)
 ```
 
 ## Quickstart
@@ -100,8 +99,8 @@ Run the loop:
 # 3. Bisect a broken part with stage trace
 ./build/bin/vbuilder trace bracket.vbuilder --dump-dir build/trace
 
-# 4. Open the native GUI (auto-reloads the script when the file changes on disk)
-./build/bin/vbuilder gui bracket.vbuilder
+# 4. Run the same CLI in source interpreter mode (zero native build)
+wang run src/main.wang -- verify bracket.vbuilder --json
 ```
 
 ## Examples

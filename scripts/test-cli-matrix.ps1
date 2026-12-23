@@ -1,0 +1,446 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+  Super-complete end-to-end CLI matrix for vbuilder (pure PowerShell 7, no Python).
+.DESCRIPTION
+  Runs against a compiled vbuilder binary (-Binary) OR through Wang's source interpreter
+  (-WangExe + -InterpEntry, invoking `wang run <entry> -- <cliArgs>`).
+  Copies the CLI binary into an isolated directory without vbuilder-gui so the E_GUI_NOT_FOUND
+  contract is deterministic, and performs all file IO inside -WorkDir (under caller CWD).
+#>
+[CmdletBinding()]
+param(
+    [string]$Binary = "",
+    [string]$WangExe = "",
+    [string]$InterpEntry = "",
+    [string]$ExamplesDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'examples'),
+    [string]$WorkDir = "",
+    [string]$Label = "default",
+    [int]$TimeoutSec = 120,
+    [switch]$KeepWorkDir
+)
+
+$ErrorActionPreference = 'Stop'
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+# Resolve all caller-supplied relative paths before changing location.
+if (-not [string]::IsNullOrEmpty($Binary)) { $Binary = (Resolve-Path -LiteralPath $Binary).Path }
+if (-not [string]::IsNullOrEmpty($WangExe)) { $WangExe = (Resolve-Path -LiteralPath $WangExe).Path }
+if (-not [string]::IsNullOrEmpty($InterpEntry)) { $InterpEntry = (Resolve-Path -LiteralPath $InterpEntry).Path }
+$ExamplesDir = (Resolve-Path -Path $ExamplesDir).Path
+
+if ([string]::IsNullOrEmpty($WorkDir)) {
+    $WorkDir = Join-Path (Get-Location).Path ("build/cli-matrix/" + $Label + "-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+}
+$WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+$workRoot = $WorkDir
+Set-Location $workRoot
+
+$origExamples = $ExamplesDir
+$localExamples = Join-Path $workRoot 'examples'
+Copy-Item -Path $origExamples -Destination $localExamples -Recurse -Force
+
+$isWin = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
+$interpMode = -not [string]::IsNullOrEmpty($InterpEntry)
+
+$isoDir = Join-Path $workRoot 'isolated'
+New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
+$isoExe = Join-Path $isoDir ('vbuilder' + $(if ($isWin) { '.exe' } else { '' }))
+
+if (-not $interpMode) {
+    if ([string]::IsNullOrEmpty($Binary) -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+        throw "Binary not found: $Binary"
+    }
+    $resolvedBinary = (Resolve-Path -LiteralPath $Binary).Path
+    Copy-Item -LiteralPath $resolvedBinary -Destination $isoExe -Force
+    if (-not $isWin) { & chmod +x $isoExe }
+}
+
+$script:passCount = 0
+$script:failures = [System.Collections.Generic.List[string]]::new()
+$script:totalCmds = 0
+$script:sumMs = 0.0
+$script:hashes = [ordered]@{}
+
+function Add-Check {
+    param([string]$Name, [bool]$Ok, [string]$Detail = "")
+    if ($Ok) {
+        $script:passCount++
+    } else {
+        $short = if ($Detail.Length -gt 400) { $Detail.Substring(0, 400) } else { $Detail }
+        $script:failures.Add("$Name :: $short")
+        Write-Host "  [FAIL] $Name :: $short"
+    }
+}
+
+function Parse-JsonSafe {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    try { return ($Text | ConvertFrom-Json -Depth 40) } catch { return $null }
+}
+
+function Invoke-C {
+    param(
+        [string[]]$ClArgs,
+        [string]$StdinText = $null,
+        [int]$TimeoutOverrideSec = 0
+    )
+    $script:totalCmds++
+    $t0 = [System.Diagnostics.Stopwatch]::StartNew()
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    if ($interpMode) {
+        $psi.FileName = $WangExe
+        $psi.ArgumentList.Add('run')
+        $psi.ArgumentList.Add($InterpEntry)
+        $psi.ArgumentList.Add('--')
+    } else {
+        $psi.FileName = $isoExe
+    }
+    foreach ($a in $ClArgs) { $psi.ArgumentList.Add($a) }
+    $psi.WorkingDirectory = $workRoot
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $hasStdin = $null -ne $StdinText
+    $psi.RedirectStandardInput = $hasStdin
+
+    $p = [System.Diagnostics.Process]::new()
+    $p.StartInfo = $psi
+    $timedOut = $false
+    $rc = -999
+    $outText = ""
+    $errText = ""
+    try {
+        [void]$p.Start()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if ($hasStdin) {
+            $p.StandardInput.Write($StdinText)
+            $p.StandardInput.Close()
+        }
+        $lim = if ($TimeoutOverrideSec -gt 0) { $TimeoutOverrideSec } else { $TimeoutSec }
+        if ($p.WaitForExit($lim * 1000)) {
+            $rc = $p.ExitCode
+            $outText = $outTask.GetAwaiter().GetResult()
+            $errText = $errTask.GetAwaiter().GetResult()
+        } else {
+            $timedOut = $true
+            try { $p.Kill($true) } catch {}
+            try { [void]$p.WaitForExit(5000) } catch {}
+            try { $outText = $outTask.GetAwaiter().GetResult() } catch {}
+            try { $errText = $errTask.GetAwaiter().GetResult() } catch {}
+        }
+    } finally {
+        $t0.Stop()
+        $p.Dispose()
+    }
+    $script:sumMs += $t0.Elapsed.TotalMilliseconds
+    return @{ rc = $rc; out = $outText; err = $errText; timedOut = $timedOut }
+}
+
+function Assert-Rc {
+    param([string]$Name, $Res, [int]$WantRc)
+    $msg = "rc=$($Res.rc) timedOut=$($Res.timedOut) out=$($Res.out) err=$($Res.err)"
+    Add-Check $Name ($Res.rc -eq $WantRc -and -not $Res.timedOut) $msg
+}
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [1/10] version / help / spec ==="
+$r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
+Add-Check 'version text' ($r.out -match 'vbuilder 0\.1\.0' -and $r.out -match 'vbuilder-pipe') $r.out
+$r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
+Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
+$r = Invoke-C @()
+Add-Check 'bare invocation runs help cleanly' ($r.rc -eq 0 -or $r.rc -eq 2) "rc=$($r.rc)"
+
+$r = Invoke-C @('spec'); Assert-Rc 'spec default rc0' $r 0
+$r = Invoke-C @('spec', 'cli'); Assert-Rc 'spec cli rc0' $r 0
+Add-Check 'spec cli text mentions flags' ($r.out -match '--json' -or $r.out -match 'cli') $r.out
+$r = Invoke-C @('spec', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'spec --json schema' ($r.rc -eq 0 -and $null -ne $j -and $j.ok -eq $true -and $j.schema -eq 'vbuilder.spec/1') $r.out
+foreach ($topic in @('core', 'materials', 'scene', 'cli', 'all')) {
+    $r = Invoke-C @('spec', '--topic', $topic, '--json')
+    $j = Parse-JsonSafe $r.out
+    Add-Check "spec topic $topic" ($r.rc -eq 0 -and $null -ne $j -and $j.ok -eq $true) "rc=$($r.rc)"
+}
+$r = Invoke-C @('spec', '--topic=cli', '--json'); Add-Check 'spec --topic=cli' ($r.rc -eq 0) $r.out
+Assert-Rc 'spec bad topic rc2' (Invoke-C @('spec', 'badtopic')) 2
+Assert-Rc 'spec two topics rc2' (Invoke-C @('spec', 'core', 'cli')) 2
+Assert-Rc 'spec unknown flag rc2' (Invoke-C @('spec', '--bogus')) 2
+Assert-Rc 'spec missing --topic value rc2' (Invoke-C @('spec', '--topic')) 2
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [2/10] 11 examples verify ==="
+$exampleNames = @('bracket', 'extruded_profile', 'flange', 'gear_mount', 'gear_spur', 'hex_nut', 'mirrored_pair', 'mug', 'quad_plate', 'sphere_cone_stack', 'variants')
+foreach ($name in $exampleNames) {
+    $rel = "examples/$name.vbuilder"
+    $r = Invoke-C @('verify', $rel, '--json') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
+    $j = Parse-JsonSafe $r.out
+    Add-Check "verify $name rc0 ok" ($r.rc -eq 0 -and $null -ne $j -and $j.ok -eq $true) "rc=$($r.rc) $($r.out.Substring(0,[Math]::Min(200,$r.out.Length)))"
+    if ($null -ne $j -and $j.ok -eq $true) {
+        $script:hashes[$name] = [string]$j.mesh_hash
+        Add-Check "verify $name hash/stages/checks" ([string]$j.mesh_hash -ne '' -and $j.stages.Count -gt 0 -and ($j.checks | Where-Object { -not $_.ok }).Count -eq 0) "hash=$($j.mesh_hash) checks=$(($j.checks | Where-Object { -not $_.ok }).Count)"
+    }
+}
+# Text (non-JSON) verify
+$r = Invoke-C @('verify', 'examples/mug.vbuilder')
+Assert-Rc 'verify text rc0' $r 0
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [3/10] eval flags, overrides, exports, unit scale ==="
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--json')
+$jMug = Parse-JsonSafe $r.out
+Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.01) $r.out
+Add-Check 'eval mug unit_scale 0.001' ($null -ne $jMug -and [Math]::Abs([double]$jMug.unit_scale - 0.001) -lt 1e-9) $r.out
+
+$r = Invoke-C @('eval', 'examples/variants.vbuilder', '--set', 'width=80', '--set', 'height=12', '--json')
+$jVar = Parse-JsonSafe $r.out
+Add-Check 'eval --set overrides volume 38400' ($r.rc -eq 0 -and $null -ne $jVar -and [Math]::Abs([double]$jVar.parts.plate.volume - 38400.0) -lt 0.01) $r.out
+
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--full', '--json'); Add-Check 'eval --full' ($r.rc -eq 0) "rc=$($r.rc)"
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--scene', '--json')
+$jSc = Parse-JsonSafe $r.out; Add-Check 'eval --scene json' ($r.rc -eq 0 -and $null -ne $jSc -and $jSc.scene_mode -eq $true) $r.out
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--trace', '--json')
+$jTr = Parse-JsonSafe $r.out; Add-Check 'eval --trace stages' ($r.rc -eq 0 -and $null -ne $jTr -and $jTr.stages.Count -gt 0) $r.out
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--strict', '--json'); Assert-Rc 'eval --strict rc0' $r 0
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--quiet'); Assert-Rc 'eval --quiet rc0' $r 0
+
+New-Item -ItemType Directory -Force -Path (Join-Path $workRoot 'out') | Out-Null
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--export-scale', '1', '-o', 'out/m.glb', '-o', 'out/m.obj', '-o', 'out/m.stl', '-o', 'out/m.ply', '--json')
+$jExp = Parse-JsonSafe $r.out
+Add-Check 'eval multi -o all written' ($r.rc -eq 0 -and $null -ne $jExp -and $jExp.written.Count -eq 4 -and (Test-Path 'out/m.glb') -and (Test-Path 'out/m.obj') -and (Test-Path 'out/m.stl') -and (Test-Path 'out/m.ply')) $r.out
+
+# Also default unit scale (0.001 linear) to verify bbox scaling on OBJ
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '-o', 'out/default_scale.obj', '--json')
+Assert-Rc 'eval default scale obj' $r 0
+
+# Long --out form and --format override
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--out', 'out/long_out.stl'); Assert-Rc 'eval --out long form' $r 0
+
+# ASCII STL & PLY
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--ascii', '--export-scale', '1', '-o', 'out/ascii.stl', '-o', 'out/ascii.ply', '--json')
+Assert-Rc 'eval --ascii export' $r 0
+$stlHead = [System.IO.File]::ReadAllText((Join-Path $workRoot 'out/ascii.stl')).TrimStart()
+Add-Check 'ASCII STL starts with solid' ($stlHead.StartsWith('solid')) $stlHead.Substring(0, [Math]::Min(40, $stlHead.Length))
+$plyText = [System.IO.File]::ReadAllText((Join-Path $workRoot 'out/ascii.ply'))
+Add-Check 'ASCII PLY header has format ascii' ($plyText.StartsWith('ply') -and $plyText.Contains('format ascii')) $plyText.Substring(0, [Math]::Min(60, $plyText.Length))
+
+# Default unit scale bbox ratio: OBJ bbox_max x ~ 35 * 0.001 = 0.035
+$rObjDef = Invoke-C @('inspect', 'out/default_scale.obj', '--json')
+$jObjDef = Parse-JsonSafe $rObjDef.out
+$maxX = 0.0
+if ($null -ne $jObjDef) {
+    $p0 = $jObjDef.parts.PSObject.Properties | Select-Object -First 1
+    $maxX = [double]($p0.Value.bbox_max[0])
+}
+Add-Check 'default export linear unit scale 0.001' ([Math]::Abs($maxX - 0.035) -lt 1e-5) "bbox_max.x=$maxX"
+
+# Roundtrip inspect across GLB / OBJ / STL / PLY + ASCII variants (all exported with --export-scale 1)
+foreach ($f in @('out/m.glb', 'out/m.obj', 'out/m.stl', 'out/m.ply', 'out/ascii.stl', 'out/ascii.ply')) {
+    $r = Invoke-C @('inspect', $f, '--json')
+    $j = Parse-JsonSafe $r.out
+    $vol = 0.0
+    $trisOk = $false
+    if ($null -ne $j -and $null -ne $j.parts) {
+        $p0 = $j.parts.PSObject.Properties | Select-Object -First 1
+        if ($null -ne $p0) { $vol = [double]$p0.Value.volume }
+        $trisOk = ([int]$j.total_faces -gt 0)
+    }
+    Add-Check "roundtrip inspect $f" ($r.rc -eq 0 -and $null -ne $j -and $j.ok -eq $true -and $j.all_watertight -eq $true -and $trisOk -and [Math]::Abs($vol - 85256.783447) -lt 2.0) "rc=$($r.rc) vol=$vol out=$($r.out)"
+}
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [4/10] PNG software rendering ==="
+$r = Invoke-C @('eval', 'examples/mug.vbuilder', '--render', 'out/render640.png', '--size', '640x480', '--json')
+Add-Check 'render 640x480 rc0' ($r.rc -eq 0 -and (Test-Path 'out/render640.png')) "rc=$($r.rc)"
+$pngBytes = [System.IO.File]::ReadAllBytes((Join-Path $workRoot 'out/render640.png'))
+$magicOk = ($pngBytes.Length -gt 24 -and $pngBytes[0] -eq 0x89 -and $pngBytes[1] -eq 0x50 -and $pngBytes[2] -eq 0x4E -and $pngBytes[3] -eq 0x47)
+$pw = 0; $ph = 0
+if ($magicOk) {
+    $pw = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($pngBytes, 16))
+    $ph = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($pngBytes, 20))
+}
+Add-Check 'PNG magic + 640x480 IHDR' ($magicOk -and $pw -eq 640 -and $ph -eq 480) "w=$pw h=$ph len=$($pngBytes.Length)"
+
+$r = Invoke-C @('eval', 'examples/quad_plate.vbuilder', '--render', 'out/render_view.png', '--width', '320', '--height', '200', '--view', 'front', '--json')
+Add-Check 'render --width/--height --view rc0' ($r.rc -eq 0 -and (Test-Path 'out/render_view.png')) "rc=$($r.rc)"
+if (Test-Path (Join-Path $workRoot 'out/render_view.png')) {
+    $b2 = [System.IO.File]::ReadAllBytes((Join-Path $workRoot 'out/render_view.png'))
+    if ($b2.Length -ge 24) {
+        $w2 = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($b2, 16))
+        $h2 = [System.Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($b2, 20))
+        Add-Check 'PNG 320x200 IHDR' ($w2 -eq 320 -and $h2 -eq 200) "w=$w2 h=$h2"
+    }
+}
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [5/10] trace flags and dump-dir ==="
+$r = Invoke-C @('trace', 'examples/mug.vbuilder', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'trace mug stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -gt 0) $r.out
+$r = Invoke-C @('trace', 'examples/bracket.vbuilder', '--until-stage', '1', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'trace --until-stage 1 has 2 stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -eq 2) "rc=$($r.rc)"
+$r = Invoke-C @('trace', 'examples/quad_plate.vbuilder', '--dump-dir', 'trace_dump')
+Add-Check 'trace --dump-dir writes files' ($r.rc -eq 0 -and (Test-Path 'trace_dump') -and (@(Get-ChildItem -Path 'trace_dump' -Recurse -File).Count -gt 0)) "rc=$($r.rc) err=$($r.err)"
+Assert-Rc 'trace rejects --render rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--render', 't.png')) 2
+Assert-Rc 'trace rejects --full rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--full')) 2
+Assert-Rc 'trace rejects --ascii rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--ascii')) 2
+Assert-Rc 'trace rejects --format rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--format', 'obj')) 2
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [6/10] convert mesh/script to mesh ==="
+$r = Invoke-C @('convert', 'out/m.glb', '-o', 'conv/from_glb.obj', '--json')
+$jC = Parse-JsonSafe $r.out
+Add-Check 'convert glb->obj --json' ($r.rc -eq 0 -and (Test-Path 'conv/from_glb.obj') -and $null -ne $jC -and $jC.written.Count -eq 1) $r.out
+$r = Invoke-C @('convert', 'out/m.obj', '-o', 'conv/from_obj.stl'); Assert-Rc 'convert obj->stl' $r 0
+$r = Invoke-C @('convert', 'out/m.stl', '-o', 'conv/from_stl.ply'); Assert-Rc 'convert stl->ply' $r 0
+$r = Invoke-C @('convert', 'examples/mug.vbuilder', '-o', 'conv/from_script.glb'); Assert-Rc 'convert script->glb' $r 0
+Assert-Rc 'convert missing -o rc2' (Invoke-C @('convert', 'out/m.glb')) 2
+Assert-Rc 'convert no input rc2' (Invoke-C @('convert')) 2
+Assert-Rc 'convert bad output ext rc1' (Invoke-C @('convert', 'out/m.glb', '-o', 'out/bad.xyz')) 1
+Assert-Rc 'convert --script rejected rc2' (Invoke-C @('convert', 'out/m.glb', '--script', 'examples/mug.vbuilder', '-o', 'out/x.obj')) 2
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [7/10] inspect text & negative contracts ==="
+$r = Invoke-C @('inspect', 'out/m.glb'); Assert-Rc 'inspect text rc0' $r 0
+$r = Invoke-C @('inspect', 'out/m.glb', '--full', '--json'); Assert-Rc 'inspect --full --json rc0' $r 0
+Assert-Rc 'inspect zero args rc2' (Invoke-C @('inspect')) 2
+Assert-Rc 'inspect two files rc2' (Invoke-C @('inspect', 'out/m.glb', 'out/m.obj')) 2
+Assert-Rc 'inspect --help rc2' (Invoke-C @('inspect', '--help')) 2
+Assert-Rc 'inspect missing file rc1' (Invoke-C @('inspect', 'out/does_not_exist.glb', '--json')) 1
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [8/10] usage/runtime exit codes, isolated gui, stdin, spaces ==="
+Assert-Rc 'unknown subcommand rc2' (Invoke-C @('frobnicate')) 2
+Assert-Rc 'unknown flag rc2' (Invoke-C @('verify', 'examples/mug.vbuilder', '--nope')) 2
+$r = Invoke-C @('verify', 'examples/mug.vbuilder', '--help'); Add-Check 'verify --help rejected (exit 2)' ($r.rc -eq 2) "rc=$($r.rc)"
+$r = Invoke-C @('verify', '--script', "part `"a`" = box(1,1,1)`ncheck min_volume=999", '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'verify failing check rc1 ok:false' ($r.rc -eq 1 -and $null -ne $j -and $j.ok -eq $false) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('verify', '--script', 'part bad(', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'verify syntax error rc1 ok:false' ($r.rc -eq 1 -and $null -ne $j -and $j.ok -eq $false) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('verify', 'no_such_file.vbuilder', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'verify missing file rc1 ok:false' ($r.rc -eq 1 -and $null -ne $j -and $j.ok -eq $false) "rc=$($r.rc)"
+$r = Invoke-C @('verify')
+Add-Check 'verify empty default script rc1 E_MESH_EMPTY' ($r.rc -eq 1 -and $r.out -match 'E_MESH_EMPTY' -or ($r.rc -eq 1 -and $r.err -match 'E_MESH_EMPTY')) "rc=$($r.rc) out=$($r.out) err=$($r.err)"
+$r = Invoke-C @('eval', 'examples/variants.vbuilder', '--set', 'nope_var=5', '--json')
+Add-Check 'eval unknown --set key rc1 E_SET_UNKNOWN' ($r.rc -eq 1 -and $r.out -match 'E_SET_UNKNOWN') "rc=$($r.rc) out=$($r.out)"
+Assert-Rc 'eval invalid --size rc2' (Invoke-C @('eval', 'examples/mug.vbuilder', '--render', 'out/bad.png', '--size', 'abc')) 2
+Assert-Rc 'eval invalid --export-scale 0 rc2' (Invoke-C @('eval', 'examples/mug.vbuilder', '--export-scale', '0', '-o', 'out/bad2.stl')) 2
+Assert-Rc 'trace bad --until-stage rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--until-stage', 'abc')) 2
+
+# Isolated GUI negative contract (isoExe lives alone in isolated/ and no --gui-exe points to real GUI)
+$r = Invoke-C @('gui', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'isolated gui E_GUI_NOT_FOUND rc1' ($r.rc -eq 1 -and $null -ne $j -and $j.ok -eq $false -and $j.error.code -eq 'E_GUI_NOT_FOUND') "rc=$($r.rc) out=$($r.out) err=$($r.err)"
+$r = Invoke-C @('gui', '--gui-exe', './definitely-missing-gui', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'gui --gui-exe missing E_GUI_NOT_FOUND rc1' ($r.rc -eq 1 -and $null -ne $j -and $j.error.code -eq 'E_GUI_NOT_FOUND') "rc=$($r.rc) out=$($r.out)"
+Assert-Rc 'gui unknown flag rc2' (Invoke-C @('gui', '--bogus')) 2
+
+# Paths with spaces
+$spaceDir = Join-Path $workRoot 'dir with spaces'
+New-Item -ItemType Directory -Force -Path $spaceDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $localExamples 'mug.vbuilder') -Destination (Join-Path $spaceDir 'my model.vbuilder') -Force
+$r = Invoke-C @('verify', 'dir with spaces/my model.vbuilder', '--json')
+$j = Parse-JsonSafe $r.out
+Add-Check 'verify path with spaces same hash' ($r.rc -eq 0 -and $null -ne $j -and $j.mesh_hash -eq $script:hashes['mug']) "rc=$($r.rc)"
+$r = Invoke-C @('eval', 'dir with spaces/my model.vbuilder', '-o', 'dir with spaces/out model.glb', '--json')
+Assert-Rc 'eval path with spaces' $r 0
+$r = Invoke-C @('inspect', 'dir with spaces/out model.glb', '--json'); Assert-Rc 'inspect path with spaces' $r 0
+
+# stdin '-' input
+$boxScript = "part `"b`" = box(2.0, 3.0, 4.0)`n"
+Set-Content -Path 'box_file.vbuilder' -Value $boxScript -Encoding utf8NoBom
+$rBoxFile = Invoke-C @('verify', 'box_file.vbuilder', '--json')
+$jBoxFile = Parse-JsonSafe $rBoxFile.out
+$rStdin = Invoke-C @('verify', '-', '--json') -StdinText $boxScript
+$jStdin = Parse-JsonSafe $rStdin.out
+Add-Check 'stdin box hash matches file verify' ($rStdin.rc -eq 0 -and $null -ne $jStdin -and $jStdin.ok -eq $true -and $null -ne $jBoxFile -and $jStdin.mesh_hash -eq $jBoxFile.mesh_hash) "stdin=$($rStdin.out)"
+$rStdinBad = Invoke-C @('verify', '-', '--json') -StdinText "check min_volume=999`n"
+Add-Check 'stdin bad script rc1' ($rStdinBad.rc -eq 1) "rc=$($rStdinBad.rc)"
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [9/10] MCP stdio JSON-RPC end-to-end (6 tools + image content) ==="
+$mcpReqs = @(
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-matrix","version":"1"}}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"spec","arguments":{"topic":"cli"}}}',
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"eval","arguments":{"path":"examples/mug.vbuilder"}}}',
+    '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify","arguments":{"path":"examples/mug.vbuilder"}}}',
+    '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"trace","arguments":{"path":"examples/mug.vbuilder","until_stage":1}}}',
+    '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"render","arguments":{"path":"examples/mug.vbuilder","width":160,"height":120}}}',
+    '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"inspect","arguments":{"path":"out/m.glb","full":true}}}',
+    '{"jsonrpc":"2.0","id":99,"method":"no/such/method"}'
+)
+$mcpPayload = ($mcpReqs -join "`n") + "`n"
+$rMcp = Invoke-C @('mcp') -StdinText $mcpPayload -TimeoutOverrideSec 180
+Add-Check 'MCP EOF exit 0' ($rMcp.rc -eq 0 -and -not $rMcp.timedOut) "rc=$($rMcp.rc) err=$($rMcp.err)"
+$respLines = @($rMcp.out -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+Add-Check 'MCP 9 responses for 9 id requests (notification silent)' ($respLines.Count -eq 9) "got $($respLines.Count) lines: $($rMcp.out.Substring(0,[Math]::Min(400,$rMcp.out.Length)))"
+$byId = @{}
+$allParsed = $true
+foreach ($ln in $respLines) {
+    $obj = Parse-JsonSafe $ln
+    if ($null -eq $obj -or $null -eq $obj.id) { $allParsed = $false } else { $byId[[int]$obj.id] = $obj }
+}
+Add-Check 'MCP all stdout lines are valid JSON-RPC with id' $allParsed
+
+if ($allParsed -and $respLines.Count -eq 9) {
+    Add-Check 'MCP initialize result' ($null -ne $byId[1].result -and $byId[1].result.capabilities.tools -ne $null) ($byId[1] | ConvertTo-Json -Compress -Depth 10)
+    $toolNames = @($byId[2].result.tools | ForEach-Object { $_.name } | Sort-Object)
+    Add-Check 'MCP tools/list exact 6 tools' (($toolNames -join ',') -eq 'eval,inspect,render,spec,trace,verify') ($toolNames -join ',')
+    foreach ($id in @(3, 4, 5, 6, 7, 8)) {
+        $res = $byId[$id].result
+        $c0ok = ($null -ne $res -and $res.isError -eq $false -and @($res.content).Count -ge 1 -and $res.content[0].type -eq 'text' -and -not [string]::IsNullOrWhiteSpace($res.content[0].text))
+        Add-Check "MCP tools/call id=$id text result not error" $c0ok
+    }
+    $vresText = $byId[5].result.content[0].text
+    $vj = Parse-JsonSafe $vresText
+    Add-Check 'MCP verify payload ok & hash matches CLI verify' ($null -ne $vj -and $vj.ok -eq $true -and $vj.mesh_hash -eq $script:hashes['mug']) $vresText
+    $rresContent = @($byId[7].result.content)
+    $imgItem = $rresContent | Where-Object { $_.type -eq 'image' } | Select-Object -First 1
+    Add-Check 'MCP render returns base64 image content' ($null -ne $imgItem -and $imgItem.data.Length -gt 100) "contentTypes=$((($rresContent | ForEach-Object { $_.type }) -join ','))"
+    Add-Check 'MCP unknown method returns error or result for id 99' ($null -ne $byId[99].error -or $null -ne $byId[99].result) ($byId[99] | ConvertTo-Json -Compress -Depth 10)
+}
+
+# ---------------------------------------------------------------------------
+$elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
+$ok = ($script:failures.Count -eq 0)
+$summary = [ordered]@{
+    ok = $ok
+    suite = 'vbuilder-cli-matrix'
+    label = $Label
+    mode = $(if ($interpMode) { 'source-interpreter' } else { 'binary' })
+    passed = $script:passCount
+    failed = $script:failures.Count
+    commands_run = $script:totalCmds
+    command_time_s = $elapsedSec
+    failures = @($script:failures)
+    hashes = $script:hashes
+}
+$summaryJson = $summary | ConvertTo-Json -Depth 10 -Compress
+Write-Host ("MATRIX-RESULT " + $summaryJson)
+
+Set-Location (Split-Path -Parent $workRoot)
+if (-not $KeepWorkDir -and $ok) {
+    # Process/compiler handles on Windows can release a fraction of a second after exit; retry briefly.
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            Remove-Item -Recurse -Force $workRoot -ErrorAction Stop
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+exit $(if ($ok) { 0 } else { 1 })

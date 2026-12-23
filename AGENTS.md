@@ -2,7 +2,7 @@
 
 ## Mission
 
-`vbuilder` is a pure-Wang 3D modeling CLI and native GUI. Its self-maintained scripting
+`vbuilder` is a pure-Wang headless 3D modeling CLI and MCP stdio server. GUI work is currently deferred (the `gui` subcommand remains only for the `E_GUI_NOT_FOUND` compatibility contract; a future GUI will reuse `wang-gui` native Metal / Direct3D 12 backends, never a separate self-maintained OpenGL viewer). Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
 meshes, assert geometry invariants, trace pipeline stages, and export GLB / OBJ / STL / PLY
@@ -25,6 +25,7 @@ plus PNG previews.
 - Do not modify sibling repositories `../wang`, `../wang-gui`, `../BlackEngine` unless
   explicitly assigned to you.
 - Do not touch `wang.toml`, `wang.lock`, `.gitignore` — the integrator owns those.
+- Linux distribution baseline is **Ubuntu 24.04 LTS (glibc 2.39)** permanently. Do not target Ubuntu 22.04. Static musl CLI remains fully portable across distros.
 - Do not run `git commit` / `git push`; commit and push happen only with owner authorization.
 
 ## Build and test commands
@@ -37,7 +38,20 @@ invalid path must fail loudly, never fall back to PATH, a debug build, or anothe
 # Build headless CLI -> build/bin/vbuilder
 pwsh -NoProfile -File ./scripts/build.ps1
 
-# Build headless CLI + GUI (build/bin/vbuilder-gui and build/gui/vbuilder)
+# Build hybrid AOT (native with hot-plugin host; host-only) -> build/bin-hybrid/vbuilder
+pwsh -NoProfile -File ./scripts/build.ps1 -Backend native -Plugins
+
+# Run from source interpreter (no binary build)
+& $w run src/main.wang -- verify examples/bracket.vbuilder --json
+
+# Full 121-check CLI matrix (10 groups: spec/verify/eval/render/trace/convert/inspect/errors/MCP/hashes)
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder -Label host-pure-aot
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe $w -InterpEntry src/main.wang -Label host-interp
+
+# Note: `-Backend vm` delegates to Wang `--backend vm` (WBC bytecode bundle, host-only).
+# WBC currently requires complete scalar-register-graph lowering, so general OOP vbuilder
+# code fails with E_WBC_INCOMPLETE; use pure AOT, hybrid AOT, or source interpreter.
+# Legacy GUI (deferred; optional build):
 pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
 
 # Direct native build
@@ -53,8 +67,7 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
-Verification discipline: Headless / native tests first. Window GUI smoke evidence is recorded
-separately and only after headless passes. `vbuilder gui --capture out.bmp` writes a BMP
+Verification discipline: Headless CLI matrix (121 assertions across 10 groups) and native unit tests first, in pure AOT (`--no-plugins`), hybrid AOT (`-Plugins`), and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39). GUI is deferred; do not spend cycles on window smoke tests unless explicitly requested. `vbuilder gui --capture out.bmp` writes a BMP
 framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for viewing.
 
 ## BlackEngine integration contract
@@ -104,7 +117,7 @@ framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for vie
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-ish specular; gradient backdrop. |
 | `src/Engine.wang` | Headless workflows (`eval`, `inspect`, `convert`), strict topology gate before any file write, report/error JSON. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0). |
-| `src/GuiApp.wang` / `src/gui.wang` | `wang-gui` OpenGL interactive viewer; never launched implicitly by headless commands. |
+| `src/GuiApp.wang` / `src/gui.wang` | Legacy OpenGL viewer (deferred; future GUI reuses `wang-gui` Metal/DX12); never imported or launched implicitly by headless commands. |
 
 ## Ownership and spec sync rules
 

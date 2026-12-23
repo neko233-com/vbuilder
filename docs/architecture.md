@@ -1,7 +1,6 @@
 # Architecture
 
-vbuilder is a pure-Wang toolchain. Headless workflows never import the GUI module; the GUI is a
-separate `wang-gui` OpenGL application.
+vbuilder is a pure-Wang CLI-first toolchain. Headless workflows never import the GUI module. GUI work is currently deferred; the legacy `wang-gui` OpenGL entry (`src/gui.wang`) is kept only for compatibility, and any future GUI will be built on cross-platform `wang-gui` native GPU backends (Metal on macOS, Direct3D 12 on Windows).
 
 ## 1. Module map
 
@@ -17,7 +16,7 @@ separate `wang-gui` OpenGL application.
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-style specular; two-sided shading; gradient backdrop; view basis and 2×2 quad layout. |
 | `src/Engine.wang` | Headless `eval`, `inspect`, `convert` workflows; strict topology gate before any file write; report/error JSON; `--set` script override. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server, NDJSON JSON-RPC 2.0. |
-| `src/GuiApp.wang` / `src/gui.wang` | `wang-gui` OpenGL interactive viewer; orbit camera, presets, `.vbuilder`/`.vb` and model load, re-eval, strict/scene toggles, export, 500 ms script live reload. |
+| `src/GuiApp.wang` / `src/gui.wang` | Legacy OpenGL viewer (deferred maintenance); orbit camera, presets, 500 ms live reload. Future GUI uses `wang-gui` Metal/DX12 backends. |
 | `src/main.wang` | Headless CLI entry; no GUI import. |
 
 ## 2. Data flow
