@@ -57,6 +57,7 @@ Diagnostics.wang  (topology: boundary / non-manifold edges, loops,
 ## Quickstart
 
 Prerequisites: the sibling Wang compiler at `../wang/target/release/wang[.exe]` and pwsh 7.
+Cross-platform build, Win64 cross-compilation and per-OS verification notes: [docs/platforms.md](docs/platforms.md).
 
 ```powershell
 # Build headless CLI -> build/bin/vbuilder

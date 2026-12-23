@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$WangExe = "",
+    [string]$Target = "",
     [switch]$WithGui,
     [switch]$SkipTests,
     [switch]$Force
@@ -9,18 +10,26 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$exeExt = if ($IsWindows) { '.exe' } else { '' }
+$isWindowsHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
+$hostExeExt = if ($isWindowsHost) { '.exe' } else { '' }
 
 # Resolve the Wang Release compiler. Never fall back to PATH or a debug build.
 $wang = $WangExe
 if ([string]::IsNullOrEmpty($wang)) { $wang = $env:WANG_EXE }
 if ([string]::IsNullOrEmpty($wang)) {
-    $wang = Join-Path $PSScriptRoot '..' '..' 'wang' 'target' 'release' ('wang' + $exeExt)
+    $wang = Join-Path $PSScriptRoot '..' '..' 'wang' 'target' 'release' ('wang' + $hostExeExt)
 }
 if (-not (Test-Path -Path $wang -PathType Leaf)) {
     Write-Error "Wang Release compiler not found at $wang; pass -WangExe or set WANG_EXE"
     exit 1
 }
+
+$targetIsWindows = ($Target -match '^(windows|win32|x86_64-pc-windows.*|windows-arm64)$')
+$exeExt = if ($targetIsWindows) { '.exe' } elseif ($Target -eq '') { $hostExeExt } else { '' }
+$isCrossTarget = ($Target -ne '' -and -not ($Target -eq 'windows' -and $isWindowsHost))
+
+$binDir = if ($Target -eq '') { 'build/bin' } else { Join-Path 'build' $Target 'bin' }
+$guiDir = if ($Target -eq '') { 'build/gui' } else { Join-Path 'build' $Target 'gui' }
 
 Push-Location $repoRoot
 try {
@@ -28,22 +37,76 @@ try {
     & $wang get .
     if ($LASTEXITCODE -ne 0) { Write-Error "wang get . failed ($LASTEXITCODE)"; exit 1 }
 
-    # Build the CLI native AOT binary. The build cache is content-addressed and
-    # self-verifying; $Force is accepted but cache staleness is already rejected.
-    & $wang build-bin src/main.wang --backend native --no-plugins -o build/bin
+    $cliOut = Join-Path $repoRoot $binDir
+    $cliArgs = @('build-bin', 'src/main.wang', '--backend', 'native', '--no-plugins')
+    if ($Target -ne '') { $cliArgs += @('--target', $Target) }
+    $cliArgs += @('-o', $cliOut)
+    & $wang @cliArgs
     if ($LASTEXITCODE -ne 0) { Write-Error "CLI build failed ($LASTEXITCODE)"; exit 1 }
 
-    $cliBin = Join-Path $repoRoot ('build/bin/vbuilder' + $exeExt)
+    $cliBin = Join-Path $cliOut ('vbuilder' + $exeExt)
     if (-not (Test-Path -Path $cliBin -PathType Leaf)) {
         Write-Error "CLI binary missing: $cliBin"; exit 1
     }
 
     $guiBuilt = $false
     if ($WithGui) {
-        & $wang build-bin src/gui.wang --backend native --no-plugins -o build/gui
-        if ($LASTEXITCODE -ne 0) { Write-Error "GUI build failed ($LASTEXITCODE)"; exit 1 }
-        $guiSrc = Join-Path $repoRoot ('build/gui/vbuilder' + $exeExt)
-        $guiDst = Join-Path $repoRoot ('build/bin/vbuilder-gui' + $exeExt)
+        $guiOut = Join-Path $repoRoot $guiDir
+        $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native', '--no-plugins')
+        if ($Target -ne '') { $guiArgs += @('--target', $Target) }
+        $guiArgs += @('-o', $guiOut)
+        & $wang @guiArgs
+        if ($LASTEXITCODE -ne 0 -and -not $isWindowsHost) {
+            # Non-Windows `wang get .` does not materialize a missing typed Git cache.
+            # Resolve the locked tag in an isolated scratch dir, verify the exact commit
+            # matches wang.lock (never drifting the real lock), then retry once.
+            $lockText = Get-Content -Raw -Path (Join-Path $repoRoot 'wang.lock')
+            $guiBlock = ($lockText -split '\[\[packages\]\]' | Where-Object { $_ -match 'name\s*=\s*"gui"' } | Select-Object -First 1)
+            if (-not $guiBlock) { Write-Error 'Could not find gui block in wang.lock'; exit 1 }
+            $gmRepo = [regex]::Match($guiBlock, 'git\s*=\s*"([^"]+)"')
+            $gmTag = [regex]::Match($guiBlock, 'tag\s*=\s*"([^"]+)"')
+            $gmCommit = [regex]::Match($guiBlock, 'commit\s*=\s*"([0-9a-f]{40})"')
+            if (-not ($gmRepo.Success -and $gmTag.Success -and $gmCommit.Success)) {
+                Write-Error 'Could not parse gui git/tag/commit fields from wang.lock'; exit 1
+            }
+            $guiRepo = $gmRepo.Groups[1].Value
+            $guiTag = $gmTag.Groups[1].Value
+            $guiCommit = $gmCommit.Groups[1].Value
+
+            $bootDir = Join-Path $repoRoot 'build/.gui-dep-bootstrap'
+            if (Test-Path $bootDir) { Remove-Item -Recurse -Force $bootDir }
+            New-Item -ItemType Directory -Force -Path (Join-Path $bootDir 'src') | Out-Null
+            @"
+[package]
+name = "vb-gui-bootstrap"
+version = "0.1.0"
+entry = "src/main.wang"
+
+[dependencies]
+gui = { git = "$guiRepo", tag = "$guiTag" }
+"@ | Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'wang.toml')
+            Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'src/main.wang') -Value 'fn main() -> int { return 0; }'
+            Push-Location $bootDir
+            try {
+                & $wang get --update .
+                if ($LASTEXITCODE -ne 0) { Write-Error 'GUI dependency bootstrap get failed'; exit 1 }
+            } finally {
+                Pop-Location
+            }
+            $bootLock = Get-Content -Raw -Path (Join-Path $bootDir 'wang.lock')
+            $bm = [regex]::Match($bootLock, 'commit\s*=\s*"([0-9a-f]{40})"')
+            if (-not $bm.Success -or $bm.Groups[1].Value -cne $guiCommit) {
+                Write-Error "Bootstrapped gui commit '$($bm.Groups[1].Value)' != locked commit '$guiCommit'; refusing drift"
+                exit 1
+            }
+            Write-Host "Bootstrapped typed git cache for gui @ $guiCommit (wang.lock unchanged)"
+            & $wang @guiArgs
+            if ($LASTEXITCODE -ne 0) { Write-Error "GUI build failed after dep bootstrap ($LASTEXITCODE)"; exit 1 }
+        } elseif ($LASTEXITCODE -ne 0) {
+            Write-Error "GUI build failed ($LASTEXITCODE)"; exit 1
+        }
+        $guiSrc = Join-Path $guiOut ('vbuilder' + $exeExt)
+        $guiDst = Join-Path $cliOut ('vbuilder-gui' + $exeExt)
         if (-not (Test-Path -Path $guiSrc -PathType Leaf)) {
             Write-Error "GUI binary missing: $guiSrc"; exit 1
         }
@@ -52,7 +115,7 @@ try {
         Write-Host "GUI binary: $guiDst"
     }
 
-    if (-not $SkipTests) {
+    if (-not $SkipTests -and -not $isCrossTarget) {
         $testDir = Join-Path $repoRoot 'tests'
         $testFiles = Get-ChildItem -Path $testDir -Filter '*.test.wang' | Sort-Object Name
         $failed = 0
@@ -67,11 +130,18 @@ try {
         if ($failed -gt 0) { Write-Error "$failed test file(s) failed"; exit 1 }
     }
 
-    # Smoke check the headless spec command.
-    & $cliBin spec
-    if ($LASTEXITCODE -ne 0) { Write-Error "smoke: vbuilder spec failed ($LASTEXITCODE)"; exit 1 }
+    if (-not $isCrossTarget) {
+        & $cliBin spec
+        if ($LASTEXITCODE -ne 0) { Write-Error "smoke: vbuilder spec failed ($LASTEXITCODE)"; exit 1 }
+    }
 
-    $status = @{ ok = $true; binary = $cliBin; gui = $guiBuilt } | ConvertTo-Json -Compress
+    $status = @{
+        ok = $true
+        binary = $cliBin
+        gui = $guiBuilt
+        target = $(if ($Target -eq '') { 'host' } else { $Target })
+        smoke = $(if ($isCrossTarget) { 'skipped-cross-target' } else { 'passed' })
+    } | ConvertTo-Json -Compress
     Write-Host $status
     exit 0
 }
