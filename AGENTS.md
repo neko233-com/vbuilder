@@ -44,7 +44,7 @@ pwsh -NoProfile -File ./scripts/build.ps1 -Backend native -Plugins
 # Run from source interpreter (no binary build)
 & $w run src/main.wang -- verify examples/bracket.vbuilder --json
 
-# Full 128-check CLI matrix (includes fmt/symbols + legacy spec/verify/eval/render/trace/convert/inspect/errors/MCP)
+# Full 129-check CLI matrix (includes fmt/symbols + legacy spec/verify/eval/render/trace/convert/inspect/errors/MCP)
 pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder -Label host-pure-aot
 pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe $w -InterpEntry src/main.wang -Label host-interp
 
@@ -70,7 +70,7 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
-Verification discipline: CLI matrix (128 assertions) + LSP stdio script (`scripts/test-editor-lsp.ps1`, 10 assertions) + `wang test tests/*.test.wang` (14 files, VM and `--native`), verified in pure AOT (default `build-bin`), hybrid AOT (`-Plugins`, host-only CLI) and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39; never target 22.04). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in PE linker (freestanding Win64 `.obj` / clang) and `zig cc` (16-way concurrent cached Zig bootstrap) cross-compile without host MSVC/Xcode/Linux sysroots. GUI capture smoke uses `--capture out.bmp --json`. `vbuilder gui --capture out.bmp` writes a BMP
+Verification discipline: CLI matrix (129 assertions) + LSP stdio script (`scripts/test-editor-lsp.ps1`, 10 assertions) + `wang test tests/*.test.wang` (14 files, VM and `--native`), verified in pure AOT (default `build-bin`), hybrid AOT (`-Plugins`, host-only CLI) and source interpreter modes. Linux binaries are verified on the Ubuntu 24.04 LTS baseline (glibc 2.39; never target 22.04). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in PE linker (freestanding Win64 `.obj` / clang) and `zig cc` (16-way concurrent cached Zig bootstrap) cross-compile without host MSVC/Xcode/Linux sysroots. GUI capture smoke uses `--capture out.bmp --json`. `vbuilder gui --capture out.bmp` writes a BMP
 framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for viewing.
 
 ## BlackEngine integration contract

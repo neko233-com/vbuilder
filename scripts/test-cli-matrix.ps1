@@ -171,6 +171,8 @@ $fmtFile = Join-Path $workRoot 'formatted.vbuilder'
 $r2 = Invoke-C @('fmt', $fmtFile); Assert-Rc 'fmt idempotent rc0' $r2 0
 Add-Check 'fmt is idempotent' ($r2.out -ceq $fmtOut) "first=$fmtOut second=$($r2.out)"
 $r = Invoke-C @('fmt', $fmtFile, '--check'); Assert-Rc 'fmt --check clean returns rc0' $r 0
+$canonExample = Join-Path (Get-Location) 'examples/bracket.vbuilder'
+if (Test-Path -LiteralPath $canonExample) { $r = Invoke-C @('fmt', $canonExample, '--check'); Assert-Rc 'fmt --check canonical repo example returns rc0' $r 0 }
 $cnSrc = "let base = box(10, 20, 5)`npart `"底座`" = base`n"
 $r = Invoke-C @('symbols', '-', '--json') -StdinText $cnSrc
 $sj = Parse-JsonSafe $r.out

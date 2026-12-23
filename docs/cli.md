@@ -265,9 +265,10 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `vbuilder fmt <file.vbuilder|-> [--check] [--write|-w] [--json]`
 
-Pure Wang source formatter: CRLF→LF, strips trailing spaces, collapses blank runs, normalizes
-2-space indentation by paren depth plus `|>` continuation indentation and spaces after commas
-(strings/comments untouched). Idempotent.
+Pure Wang source formatter: CRLF→LF, strips trailing spaces, collapses blank runs, preserves
+full-line and inline `#` comments, normalizes **4-space** indentation (`|>` continuation = +1 level,
+continuation args inside pipes = +1 level), spaces after commas and around `|>` (strings untouched).
+Idempotent; all 11 repo `examples/*.vbuilder` pass `fmt --check` unchanged.
 
 - Default: prints formatted text to stdout.
 - `--write` / `-w`: overwrites the target file (not applicable to `-` stdin).

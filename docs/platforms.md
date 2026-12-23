@@ -8,9 +8,9 @@ vbuilder 100% 纯 Wang 编写：**headless CLI（默认纯 AOT）+ MCP stdio + L
 
 | 平台 | CLI 纯 AOT 构建与运行 | Hybrid AOT（`-Plugins`） | 源码解释器（`wang run`） | GUI | 说明 |
 |---|---|---|---|---|---|
-| macOS arm64（Apple M4） | **128/128**（6.39 s）+ LSP **10/10** | **128/128**（6.44 s）+ LSP **10/10** | **128/128**（7 min 17 s）+ 14/14 Wang 测试文件 VM 模式全过 | **Metal 原生 GUI 纯 AOT 真机截图通过**（Apple M4） | Wang `fix/cross-aot-register` 编译 `feat/cli-pure-aot`；三模式 11 个 `mesh_hash` 完全一致 |
-| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | **128/128** musl 宿主（25 s）+ **128/128** Ubuntu 24.04 chroot（29.68 s）+ **128/128** gnu chroot（26.97 s），LSP **10/10** | Hybrid 12 项单测组已验 | VM 14/14 测试文件全过 | Linux 不发行 GUI（Metal/DX12 仅 macOS/Windows） | 24.04 chroot（glibc `2.39-0ubuntu8.5`）实跑交叉产物均 **121/121** |
-| Windows x86_64（Win64） | Mac 交叉纯 AOT **128/128**（1 min 11 s）+ LSP **10/10** | **121/121**（1 min 7 s），`plugins on` | **121/121**（9 min 37 s） | **DX12 原生 GUI 纯 AOT 真机截图通过**（`D3D12 GPU`） | Mac 零 MSVC 交叉出 Win64 CLI + DX12 GUI 在 POKO 真机全过 |
+| macOS arm64（Apple M4） | **129/129**（6.39 s）+ LSP **10/10** | **129/129**（6.44 s）+ LSP **10/10** | **129/129**（7 min 17 s）+ 14/14 Wang 测试文件 VM 模式全过 | **Metal 原生 GUI 纯 AOT 真机截图通过**（Apple M4） | Wang `fix/cross-aot-register` 编译 `feat/cli-pure-aot`；三模式 11 个 `mesh_hash` 完全一致 |
+| Linux x86_64（Ubuntu 24.04 LTS 基线，glibc 2.39） | **129/129** musl 宿主全过 + **129/129** Ubuntu 24.04 chroot（30.96 s）+ **129/129** gnu chroot（27.36 s），LSP **10/10** | Hybrid 12 项单测组已验 | VM 14/14 测试文件全过 | Linux 不发行 GUI（Metal/DX12 仅 macOS/Windows） | 24.04 chroot（glibc `2.39-0ubuntu8.5`）实跑交叉产物全过 |
+| Windows x86_64（Win64） | Mac 交叉纯 AOT **129/129**（1 min 4 s）+ LSP **10/10** | **121/121**（1 min 7 s），`plugins on` | **121/121**（9 min 37 s） | **DX12 原生 GUI 纯 AOT 真机截图通过**（`D3D12 GPU`） | Mac 零 MSVC 交叉出 Win64 CLI + DX12 GUI 在 POKO 真机全过 |
 
 矩阵 121 项 / 10 组覆盖：version/help/spec、11 示例 verify、eval/override/export/scale、PNG 软件渲染、trace/dump-dir、inspect/check、MCP stdio JSON-RPC 端到端（6 工具 + image content）等。`scripts/test-cli-matrix.ps1` 输出单行 `MATRIX-RESULT` JSON 作为唯一通过判据。
 
@@ -112,7 +112,7 @@ Wang 编译器目前在非 Windows 平台上，对已有 `wang.lock` 的项目�
 - **本轮实测编译器与产物**（2026-12-23）：
   - macOS arm64 Wang Release（源码 `bd2822e5`）SHA-256：`d8dd0df14d205468fded42c097b7e388391a61aa432cdbd3f2ca083009ae4a75`；`scripts/build.ps1 -WithGui` 全量 native 测试（12 个测试文件）与 smoke 全过。
   - Linux x86_64 本机编译器（含同一链接器逻辑）：本机原生 GUI 为 `interpreter /lib64/ld-linux-x86-64.so.2` 动态 ELF，`xvfb-run` 直跑 exit 0；同一补丁还消除了 `wang-fetch batch` 静态 glibc `dlopen libcurl` 的 SIGSEGV（BlackEngine `test-plugin-downloader.ps1` 在 Linux VM 返回 `ok:true`）。
-- **旧 Wang 产物注意**：未打补丁/未升级到 `bd2822e5` 的 Wang 编译出的纯静态 glibc GUI 二进制仍会因双 libc 而 SIGSEGV，不要把旧二进制当正常行为。Linux GUI 需要系统安装 `libX11.so.6`、`libGL.so.1`、`libXft.so.2` 等运行库；无头环境用 `xvfb-run -a -s "-screen 0 1280x840x24 +extension GLX"`。
+- **Linux GUI 说明**：自 v0.1.0 起 GUI 只支持 macOS Metal 与 Windows DX12，Linux 只发行纯 AOT CLI + MCP + LSP，不再依赖 X11/OpenGL/dlopen 库，因此旧版纯静态 Linux GUI 的双 libc `SIGSEGV` 与 musl `dlopen` 崩溃均从架构上消除。
 
 ## 5. 跨平台路径与 `gui` 命令行为
 

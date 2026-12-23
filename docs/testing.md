@@ -90,5 +90,5 @@ Test coverage (Organizer-maintained suite):
 
 - `tests/editor_lang.test.wang`, `tests/lsp.test.wang` — pure Wang `@Test` suites (run with `wang test <file>` and `wang test <file> --native`). Full suite now has 14 `*.test.wang` files (all pass in VM and native AOT).
 - `scripts/test-editor-lsp.ps1 -Binary <path>` — pure pwsh 7 real child-process stdio test: writes `Content-Length` frames in 7-byte fragments (exercises `Io.ReadChunk` reassembly and UTF-8 boundaries), checks 10 assertions from `initialize` through `shutdown`/`exit` exit code 0.
-- `scripts/test-cli-matrix.ps1` — extended from 121 to **128** checks (`fmt` dirty/clean `--check` codes, idempotency, `symbols` stdin Chinese labels, help mentions new commands).
+- `scripts/test-cli-matrix.ps1` — extended from 121 to **129** checks (`fmt` dirty/clean `--check` codes, idempotency, `symbols` stdin Chinese labels, help mentions new commands).
 - `scripts/build-vsix.ps1` — pure pwsh 7 VSIX packager with archive read-back and `node --check` (when node exists) validation. Verified with VS Code CLI `--install-extension` into an isolated extensions directory.
