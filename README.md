@@ -15,7 +15,7 @@ no C runtime toolchain, and no shared-library plugin dependency**.
   Hybrid AOT (`-Plugins`) and the Wang source interpreter are available for hot-reload or
   interpreter experiments, never required for normal modeling.
 - **CLI first, GUI deferred**: `fmt`, `symbols` and `lsp --stdio` ship in the main binary plus a
-  zero-npm VS Code extension (`vbuilder-0.2.0.vsix`). The native `wang-gui` Metal (macOS) / DX12
+  zero-npm VS Code extension (`vbuilder-0.2.1.vsix`). The native `wang-gui` Metal (macOS) / DX12
   (Windows) 3D editor can still be built explicitly with `-WithGui`, but is not the focus now.
 - **Previews**: orthographic Z-buffer rasterizer with 45° crease-angle corner normals (crisp
   CAD faces, smooth bores), Gouraud shading and specular highlights.
@@ -38,16 +38,16 @@ Prebuilt GLBs: [`anime-character.glb`](demo/models/anime-character.glb) (3.06 MB
 [`level-blockout.glb`](demo/models/level-blockout.glb) (0.91 MB) ·
 [`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb).
 
-## Downloads (Release `v0.2.0`)
+## Downloads (Release `v0.2.1`)
 
-Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.0):
+Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.1):
 
 | File | Contents |
 |---|---|
-| `vbuilder-v0.2.0-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.06 MB) |
-| `vbuilder-v0.2.0-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
-| `vbuilder-0.2.0.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
-| `vbuilder-v0.2.0-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
+| `vbuilder-v0.2.1-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.06 MB) |
+| `vbuilder-v0.2.1-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
+| `vbuilder-0.2.1.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
+| `vbuilder-v0.2.1-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
 | `SHA256SUMS` | SHA-256 checksums for all release archives |
 
 Verify downloads: `shasum -a 256 -c SHA256SUMS` (macOS) or

@@ -10,7 +10,7 @@ versioned by vbuilder:
 - canonical file extension: **`.vbuilder`** (`.vb` is accepted as an input alias by some
   commands)
 - `vbuilder spec --json` reports `"schema":"vbuilder.spec/1"`, `"language":"vbuilder-pipe"`,
-  `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.2.0"`
+  `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.2.1"`
 
 The language is an original grammar. It is **not compatible** with Bob-Pipe or Sculta-Pipe.
 Bob and Sculta are only product/workflow inspirations; no Bob or Sculta source, grammar text,

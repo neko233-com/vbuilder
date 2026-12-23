@@ -25,14 +25,14 @@
 更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
 预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）
 
-## 下载（Release `v0.2.0`）
+## 下载（Release `v0.2.1`）
 
-从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.0) 下载：
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.1) 下载：
 
-- `vbuilder-v0.2.0-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.06 MB）。
-- `vbuilder-v0.2.0-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
-- `vbuilder-0.2.0.vsix`：VS Code 扩展（`code --install-extension` 安装）。
-- `vbuilder-v0.2.0-showcase.zip`：精选模型 GLB + 效果图打包。
+- `vbuilder-v0.2.1-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.06 MB）。
+- `vbuilder-v0.2.1-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.2.1.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.2.1-showcase.zip`：精选模型 GLB + 效果图打包。
 - `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比

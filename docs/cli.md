@@ -37,7 +37,7 @@ Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder s
 The topic may also be passed as `--topic T` or `--topic=T`.
 
 `--json` emits schema `vbuilder.spec/1` with `language: "vbuilder-pipe"`,
-`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.0"`.
+`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.1"`.
 
 ## 2. `vbuilder eval [options] [script.vbuilder|-]`
 
@@ -216,7 +216,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.2.0`, exit 0.
+- `vbuilder version` prints `vbuilder 0.2.1`, exit 0.
 - `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
 - `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
@@ -312,8 +312,8 @@ Zero npm dependencies: talks to `vbuilder lsp --stdio` and adds a "vbuilder: Ope
 Build package (pure PowerShell 7, no `vsce`/npm/Python):
 ```powershell
 pwsh -NoProfile -File ./scripts/build-vsix.ps1
-# Produces build/vsix/vbuilder-0.2.0.vsix; install via:
-code --install-extension ./build/vsix/vbuilder-0.2.0.vsix
+# Produces build/vsix/vbuilder-0.2.1.vsix; install via:
+code --install-extension ./build/vsix/vbuilder-0.2.1.vsix
 ```
 Set `vbuilder.executablePath` in VS Code settings if `vbuilder` is not on `PATH` (point it at the pure AOT binary).
 
@@ -365,3 +365,7 @@ pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 ```
 
 Every item downloads to a `.<pid>.part` file, verifies SHA-256 (and `bytes` when present), then atomically moves into cache. Cache hits skip network after hash check. Project-generated projects embed an identical `scripts/fetch-assets.ps1` (kept in sync by `scripts/check-repo-hygiene.ps1`).
+
+### Path handling
+
+Input scripts, project directories, and `-o` output paths accept both paths relative to the caller's current working directory and absolute paths outside it (including non-existent nested output directories). Path access temporarily pins the nearest existing parent directory as the sandbox root and restores the original cwd root afterwards.

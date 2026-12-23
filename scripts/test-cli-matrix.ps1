@@ -152,7 +152,7 @@ function Assert-Rc {
 # ---------------------------------------------------------------------------
 Write-Host "=== [1/10] version / help / spec ==="
 $r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
-Add-Check 'version text' ($r.out -match 'vbuilder 0\.2\.0' -and $r.out -match 'vbuilder-pipe') $r.out
+Add-Check 'version text' ($r.out -match 'vbuilder 0\.2\.1' -and $r.out -match 'vbuilder-pipe') $r.out
 $r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
 Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
 $r = Invoke-C @()
@@ -439,6 +439,30 @@ if ($allParsed -and $respLines.Count -eq 9) {
 }
 
 # ---------------------------------------------------------------------------
+# Absolute paths OUTSIDE the child process cwd (editors / LSP invoke CLI from arbitrary cwd)
+$outerDir = Join-Path $workRoot 'outside-cwd-inputs'
+$innerCwd = Join-Path $workRoot 'caller-subdir'
+New-Item -ItemType Directory -Force -Path $outerDir, $innerCwd | Out-Null
+$absScript = Join-Path $outerDir 'abs_probe.vbuilder'
+Copy-Item -LiteralPath (Join-Path $localExamples 'bracket.vbuilder') -Destination $absScript -Force
+$absOut = Join-Path $outerDir 'abs_out.glb'
+Push-Location $innerCwd
+try {
+    $absVOut = & $isoExe verify $absScript --json 2>$null
+    $absVRc = $LASTEXITCODE
+    $script:totalCmds++
+    $absV = Parse-JsonSafe $absVOut
+    Add-Check 'absolute script path outside cwd verify ok' ($absVRc -eq 0 -and $null -ne $absV -and $absV.ok -eq $true) ("rc=$absVRc out=$absVOut")
+    if (-not $interpMode) {
+        $absEOut = & $isoExe eval $absScript -o $absOut --json 2>$null
+        $absERc = $LASTEXITCODE
+        $script:totalCmds++
+        Add-Check 'absolute -o output outside cwd writes GLB' ($absERc -eq 0 -and (Test-Path -LiteralPath $absOut)) ("rc=$absERc out=$absEOut")
+    }
+} finally {
+    Pop-Location
+}
+
 $elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
 $ok = ($script:failures.Count -eq 0)
 $summary = [ordered]@{

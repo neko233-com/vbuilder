@@ -70,6 +70,14 @@ $chkJ = $null
 try { $chkJ = $chk.text | ConvertFrom-Json } catch {}
 Add-Check "project check default passes (no external needed)" ($chk.rc -eq 0 -and $null -ne $chkJ -and $chkJ.ok -eq $true -and $chkJ.schema -eq "vbuilder.project.check/1") $chk.text
 
+# Cross-cwd absolute manifest check (regression for cwd-rooted sandbox path bridge)
+$manifestAbs = (Resolve-Path $projDir).Path
+Push-Location (Split-Path $work -Parent)
+try { $chkAbs = Invoke-VB @("project", "check", $manifestAbs, "--json") }
+finally { Pop-Location }
+$chkAbsJ = $null; try { $chkAbsJ = $chkAbs.text | ConvertFrom-Json } catch {}
+Add-Check "project check abs project dir from sibling cwd ok" ($chkAbs.rc -eq 0 -and $null -ne $chkAbsJ -and $chkAbsJ.ok -eq $true) ($chkAbs.text + $chkAbs.err)
+
 $bldDir = Join-Path $work "dist-out"
 $bld = Invoke-VB @("project", "build", $projDir, "--out", $bldDir, "--size", "480x360", "--json")
 $bldJ = $null

@@ -14,7 +14,7 @@ machine-readable spec, run `vbuilder spec --json`.
 | Report schema | `vbuilder.report/1` |
 | Spec schema | `vbuilder.spec/1` |
 | Verify schema | `vbuilder.verify/1` |
-| Product version | `0.2.0` |
+| Product version | `0.2.1` |
 
 ## 2. Files, units and coordinates
 
