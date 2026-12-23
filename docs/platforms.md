@@ -8,7 +8,11 @@ vbuilder 100% 纯 Wang 编写，CLI 与 GUI 共用同一套 `vbuilder-pipe` 脚�
 |---|---|---|---|---|---|
 | macOS arm64（Apple Silicon） | native AOT 通过（约 4–6 s） | 通过；`mug` `mesh_hash=258830456`、`quad_plate` `mesh_hash=106367482` | native AOT 通过 | **通过**（Apple M4 OpenGL，`--capture` 出 1280×840 BMP，非全黑） | 主开发宿主之一 |
 | Linux x86_64（Ubuntu 22.04） | native AOT 通过（约 4.7 s） | **通过**；`mug` `mesh_hash=258830456`、`quad_plate` `mesh_hash=106367482`，与 macOS 逐位一致 | native AOT **编译通过**（23 模块） | `wang run src/gui.wang` 解释器模式在 Xvfb + llvmpipe OpenGL 下**运行与截图通过**；静态 native AOT 运行见 §4 已知限制 | 解释器运行入口可独立出窗 |
-| Windows x86_64（Win64） | 在 macOS / Linux 上用 `--target windows` 交叉编译通过（PE32+，Wang 内置链接器，无需 MSVC） | 见 BlackEngine 侧 Windows 实机复验记录（`vbuilder.exe` 原生 Win64 执行） | `--target windows` 交叉编译通过（PE32+） | 见 Windows 实机运行记录 | Windows 本机无 MSVC 也可构建，只要使用最新 Wang Release 编译器 |
+| Windows x86_64（Win64） | 在 macOS / Linux 上用 `--target windows` 交叉编译通过（PE32+，Wang 内置链接器，无需 MSVC） | **真机通过**（POKO-WINDOWS-DE 原生执行 `vbuilder.exe`）：`mug` `mesh_hash=258830456`、`quad_plate` `mesh_hash=106367482` 与 macOS/Linux 逐位一致；反斜杠/带点目录导出与 `trace --dump-dir` 通过；MCP stdio 通过 | `--target windows` 交叉编译通过（PE32+） | **真机通过**（桌面 NVIDIA RTX 5060 OpenGL，`vbuilder.exe gui` 自动找到同目录 `vbuilder-gui.exe`、开窗截图并退出码 0，约 1.1 s） | Win64 交叉 exe 可直接在 Windows 运行；MCP stdin 已适配 freestanding PE |
+
+### Windows freestanding PE 的 MCP stdin 处理
+
+Wang 的 Win64 freestanding PE 后端把 `Io.ReadLine` 编译期桩为空串（`runtime_types.c` `wang_read_line` 的 `WANG_FREESTANDING` 分支，无 CRT stdio），直接调用会导致 MCP 启动即 EOF 退出。`src/Mcp.wang` 在 `os.platform() == "windows"` 分支改用 Win32 `ReadFile(GetStdHandle(-10))`（`Ptr.Resolve("kernel32.dll", ...)`）和固定 64 KiB 复用缓冲做行读取，支持 LF、CRLF、文件重定向与 PowerShell 管道输入（均已真机验证）。macOS / Linux 继续使用 `Io.ReadLine`（原生 AOT 已验证）。
 
 跨平台几何一致性保证：脚本使用定点/双精度一致的算法路径，同一脚本在不同宿主、不同架构（arm64 vs x86_64）下 `mesh_hash`、`volume`、`bbox` 完全一致，可直接跨机器做 `verify` 对照。
 
