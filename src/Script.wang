@@ -89,6 +89,27 @@ fn ends_with_pipe(s: string) -> bool {
     return t.Len() >= 2 && t.Substr(t.Len() - 2, 2) == "|>";
 }
 
+// Count open parens/brackets outside double-quoted strings. Depth > 0 means
+// the logical statement continues onto the next physical line.
+fn paren_depth(s: string) -> int32 {
+    let q = r#"a"b"#.Substr(1, 1);
+    let bs = r#"\"#;
+    var in_str = false;
+    var esc = false;
+    var depth: int32 = 0;
+    for i in 0..s.Len() {
+        let ch = s.Substr(i, 1);
+        if (esc) { esc = false; }
+        else if (ch == bs && in_str) { esc = true; }
+        else if (ch == q) { in_str = !in_str; }
+        else if (!in_str) {
+            if (ch == "(" || ch == "[") { depth = depth + 1; }
+            else if (ch == ")" || ch == "]") { depth = depth - 1; }
+        }
+    }
+    return depth;
+}
+
 fn build_statements(src: string) -> List<StmtSrc> {
     let out: List<StmtSrc> = List.New();
     let raw_lines = src.Split("\n");
@@ -122,6 +143,7 @@ fn build_statements(src: string) -> List<StmtSrc> {
             cur = seg;
         }
 
+        if (paren_depth(cur) > 0) { continue; }
         if (ends_with_pipe(cur)) { continue; }
         let next_has_pipe = (li + 1 < raw_lines.Len()) && starts_with_pipe(strip_comment(raw_lines.Get(li + 1)));
         if (next_has_pipe) { continue; }
@@ -201,7 +223,7 @@ class StmtAst {
 
 fn new_stmt(kind: string) -> StmtAst {
     return new StmtAst {
-        kind: kind, name: "", str_arg: "", expr: make_expr("num", 0 as int32, 0 as int32),
+        kind: kind, name: "", str_arg: "", expr: make_expr("num", 1 as int32, 1 as int32),
         rule_names: List.New(), rule_exprs: List.New()
     };
 }
@@ -808,6 +830,8 @@ class Evaluator {
     names: List<string>;
     vals: List<Val>;
     failed: bool;
+    cur_line: int32;
+    cur_col: int32;
 
     fn fail(code: string, msg: string, hint: string, line: int32, col: int32) {
         if (self.failed) { return; }
@@ -854,7 +878,7 @@ class Evaluator {
         let v = self.arg_val(ev, args, kw, idx);
         if (v.kind == "num") { return v.num; }
         if (idx < 0 && ki_missing(args, kw)) { return def; }
-        ev.fail("E_ARGS", "argument '" + kw + "' for " + label + " must be a number, got " + v.kind, "pass a numeric value for " + kw, 0 as int32, 0 as int32);
+        ev.fail("E_ARGS", "argument '" + kw + "' for " + label + " must be a number, got " + v.kind, "pass a numeric value for " + kw, self.cur_line, self.cur_col);
         return def;
     }
 
@@ -984,8 +1008,10 @@ class Evaluator {
             cur = clone_expr(cur.items.Get(0));
         }
         var stages: List<Expr> = List.New();
-        for i in (raw.Len() - 1)..0 {
-            stages.Push(raw.Get(i));
+        var ri: int32 = raw.Len() - 1 as int32;
+        while (ri >= 0) {
+            stages.Push(raw.Get(ri));
+            ri = ri - 1 as int32;
         }
         let base = self.eval_expr(cur);
         if (self.failed) { return base; }
@@ -996,8 +1022,8 @@ class Evaluator {
             return current;
         }
 
-        // stage 0 trace
-        if (self.trace_on) {
+        // stage 0 trace (mesh-valued pipelines only)
+        if (self.trace_on && current.kind == "mesh") {
             let op = self.base_op_name(cur);
             let args_sum = call_args_summary(cur);
             self.record_trace(label, 0 as int32, op, args_sum, current.m, current.m, 0 as int64);
@@ -1005,14 +1031,14 @@ class Evaluator {
 
         var k: int32 = 0;
         while (k < stages.Len()) {
-            if (self.max_stage >= 0 && k > self.max_stage) { break; }
+            if (self.max_stage >= 0 && k >= self.max_stage) { break; }
             let call = stages.Get(k);
             let before = current.m.clone();
             let t0 = os.monotonic_ms();
             current = self.eval_call(call, current);
             let ms = os.monotonic_ms() - t0;
             if (self.failed) { return current; }
-            if (self.trace_on) {
+            if (self.trace_on && current.kind == "mesh") {
                 self.record_trace(label, k + 1, call.name, call_args_summary(call), before, current.m, ms);
             }
             k = k + 1;
@@ -1056,6 +1082,8 @@ class Evaluator {
     // ---- call dispatch ----
 
     fn eval_call(call: Expr, self_mesh: Val) -> Val {
+        self.cur_line = call.line;
+        self.cur_col = call.col;
         var args = self.collect_args(call, self_mesh);
         let name = call.name;
 
@@ -1100,13 +1128,13 @@ class Evaluator {
 
         // check stage: returns mesh unchanged
         if (name == "check") {
-            if (self_mesh.kind != "mesh") {
+            if (args.self_mesh.kind != "mesh") {
                 self.fail("E_CHECK", "check needs a mesh part first", "define a part \"name\" = ... before check", call.line, call.col);
                 return v_mesh(core.new_mesh(""));
             }
-            let mm = self_mesh.m.clone();
+            let mm = args.self_mesh.m.clone();
             self.eval_check(mm, call.kw_names, call.kw_args, call.line, call.col);
-            return clone_val(self_mesh);
+            return clone_val(args.self_mesh);
         }
 
         self.fail("E_UNKNOWN_FN", "unknown function '" + name + "'", "use a vbuilder-pipe constructor, operator, math function or check rule", call.line, call.col);
@@ -1151,7 +1179,9 @@ class Evaluator {
     }
 
     fn eval_query(name: string, args: Args, line: int32, col: int32) -> Val {
-        let v = self.arg_val(self, args, "", 0);
+        var v: Val = v_none();
+        if (args.self_mesh.kind == "mesh") { v = clone_val(args.self_mesh); }
+        else { v = self.arg_val(self, args, "", 0); }
         if (v.kind != "mesh") { self.fail("E_ARGS", name + "() needs a mesh", "pass a mesh part", line, col); return v_num(0.0); }
         let st = core.compute_stats(v.m);
         if (name == "volume") { return v_num(Math.Abs(st.vol)); }
@@ -1164,7 +1194,7 @@ class Evaluator {
     fn require_num(ev: Evaluator, args: Args, kw: string, idx: int32, label: string) -> float64 {
         let v = self.arg_val(ev, args, kw, idx);
         if (v.kind != "num") {
-            ev.fail("E_ARGS", label + " must be a number, got " + v.kind, "pass a numeric " + kw, 0 as int32, 0 as int32);
+            ev.fail("E_ARGS", label + " must be a number, got " + v.kind, "pass a numeric " + kw, self.cur_line, self.cur_col);
             return 0.0;
         }
         return v.num;
@@ -1172,7 +1202,7 @@ class Evaluator {
 
     fn require_positive(ev: Evaluator, x: float64, label: string, line: int32, col: int32) {
         if (x <= 0.0) {
-            ev.fail("E_VALUE", label + " must be > 0, got " + fmt_num(x), "use a positive " + label, line, col);
+            ev.fail("E_VALUE", label + " must be > 0, got " + fmt_num(x), "use a positive " + label, self.cur_line, self.cur_col);
         }
     }
 
@@ -1182,7 +1212,7 @@ class Evaluator {
         if (kw_index(args.kn, "rot") >= 0) {
             let p = self.arg_list(ev, args, "rot", -1);
             if (!is_num_point(p, 2, 3)) {
-                ev.fail("E_ARGS", "rot must be a (rx,ry,rz) point", "use rot=(0,0,90)", line, col);
+                ev.fail("E_ARGS", "rot must be a (rx,ry,rz) point", "use rot=(0,0,90)", self.cur_line, self.cur_col);
                 return out;
             }
             var rx = 0.0; var ry = 0.0; var rz = 0.0;
@@ -1205,7 +1235,7 @@ class Evaluator {
                 for i in 0..av.items.Len() {
                     let pt = av.items.Get(i);
                     if (!is_num_point(pt, 2, 3)) {
-                        ev.fail("E_ARGS", "at points must be (x,y) or (x,y,z)", "use at=[(0,0), (1,0)]", line, col);
+                        ev.fail("E_ARGS", "at points must be (x,y) or (x,y,z)", "use at=[(0,0), (1,0)]", self.cur_line, self.cur_col);
                         return out;
                     }
                     var px = pt.items.Get(0).num;
@@ -1217,7 +1247,7 @@ class Evaluator {
                 out = placed;
             } else {
                 if (!is_num_point(av, 2, 3)) {
-                    ev.fail("E_ARGS", "at must be a (x,y) or (x,y,z) point", "use at=(0.1, 0.2)", line, col);
+                    ev.fail("E_ARGS", "at must be a (x,y) or (x,y,z) point", "use at=(0.1, 0.2)", self.cur_line, self.cur_col);
                     return out;
                 }
                 var px = av.items.Get(0).num;
@@ -1235,17 +1265,17 @@ class Evaluator {
         let d = self.require_num(self, args, "depth", 1, "depth");
         let h = self.require_num(self, args, "height", 2, "height");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        self.require_positive(self, w, "width", 0 as int32, 0 as int32);
-        self.require_positive(self, d, "depth", 0 as int32, 0 as int32);
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        self.require_positive(self, w, "width", self.cur_line, self.cur_col);
+        self.require_positive(self, d, "depth", self.cur_line, self.cur_col);
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("width"); allowed.Push("depth"); allowed.Push("height");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for box", "use width, depth, height, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for box", "use width, depth, height, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.box(w, d, h);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_cylinder(args: Args) -> Val {
@@ -1253,17 +1283,17 @@ class Evaluator {
         let h = self.require_num(self, args, "height", 1, "height");
         let seg = self.arg_int(self, args, "segments", 2, 32, "segments");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
-        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        self.require_positive(self, r, "radius", self.cur_line, self.cur_col);
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", self.cur_line, self.cur_col); }
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("radius"); allowed.Push("height"); allowed.Push("segments");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cylinder", "use radius, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cylinder", "use radius, height, segments, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.cyl(r, h, seg);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_cone(args: Args) -> Val {
@@ -1272,18 +1302,18 @@ class Evaluator {
         let h = self.require_num(self, args, "height", 2, "height");
         let seg = self.arg_int(self, args, "segments", 3, 32, "segments");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        if (r1 < 0.0 || r2 < 0.0) { self.fail("E_VALUE", "cone radii must be >= 0", "use non-negative radius1 and radius2", 0 as int32, 0 as int32); }
-        if (r1 <= 0.0 && r2 <= 0.0) { self.fail("E_VALUE", "cone needs at least one positive radius", "use a positive radius1 or radius2", 0 as int32, 0 as int32); }
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
-        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (r1 < 0.0 || r2 < 0.0) { self.fail("E_VALUE", "cone radii must be >= 0", "use non-negative radius1 and radius2", self.cur_line, self.cur_col); }
+        if (r1 <= 0.0 && r2 <= 0.0) { self.fail("E_VALUE", "cone needs at least one positive radius", "use a positive radius1 or radius2", self.cur_line, self.cur_col); }
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", self.cur_line, self.cur_col); }
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("radius1"); allowed.Push("radius2"); allowed.Push("height"); allowed.Push("segments");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cone", "use radius1, radius2, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cone", "use radius1, radius2, height, segments, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.cone(r1, r2, h, seg);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_sphere(args: Args) -> Val {
@@ -1291,17 +1321,17 @@ class Evaluator {
         let seg = self.arg_int(self, args, "segments", 1, 32, "segments");
         let rings = self.arg_int(self, args, "rings", 2, 16, "rings");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
-        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
-        if (rings < 3) { self.fail("E_VALUE", "rings must be an integer >= 3, got " + ToString(rings as int64), "use rings >= 3", 0 as int32, 0 as int32); }
+        self.require_positive(self, r, "radius", self.cur_line, self.cur_col);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", self.cur_line, self.cur_col); }
+        if (rings < 3) { self.fail("E_VALUE", "rings must be an integer >= 3, got " + ToString(rings as int64), "use rings >= 3", self.cur_line, self.cur_col); }
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("radius"); allowed.Push("segments"); allowed.Push("rings");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for sphere", "use radius, segments, rings, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for sphere", "use radius, segments, rings, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.sphere(r, seg, rings);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_torus(args: Args) -> Val {
@@ -1310,18 +1340,18 @@ class Evaluator {
         let mj = self.arg_int(self, args, "major_segments", 2, 40, "major_segments");
         let mn = self.arg_int(self, args, "minor_segments", 3, 20, "minor_segments");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        if (r <= 0.0) { self.fail("E_VALUE", "minor_radius must be > 0", "use a positive minor radius", 0 as int32, 0 as int32); }
-        if (!(R > r)) { self.fail("E_VALUE", "major_radius must be > minor_radius", "increase major_radius or decrease minor_radius", 0 as int32, 0 as int32); }
-        if (mj < 6) { self.fail("E_VALUE", "major_segments must be an integer >= 6, got " + ToString(mj as int64), "use major_segments >= 6", 0 as int32, 0 as int32); }
-        if (mn < 3) { self.fail("E_VALUE", "minor_segments must be an integer >= 3, got " + ToString(mn as int64), "use minor_segments >= 3", 0 as int32, 0 as int32); }
+        if (r <= 0.0) { self.fail("E_VALUE", "minor_radius must be > 0", "use a positive minor radius", self.cur_line, self.cur_col); }
+        if (!(R > r)) { self.fail("E_VALUE", "major_radius must be > minor_radius", "increase major_radius or decrease minor_radius", self.cur_line, self.cur_col); }
+        if (mj < 6) { self.fail("E_VALUE", "major_segments must be an integer >= 6, got " + ToString(mj as int64), "use major_segments >= 6", self.cur_line, self.cur_col); }
+        if (mn < 3) { self.fail("E_VALUE", "minor_segments must be an integer >= 3, got " + ToString(mn as int64), "use minor_segments >= 3", self.cur_line, self.cur_col); }
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("major_radius"); allowed.Push("minor_radius"); allowed.Push("major_segments"); allowed.Push("minor_segments");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for torus", "use major_radius, minor_radius, major_segments, minor_segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for torus", "use major_radius, minor_radius, major_segments, minor_segments, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.torus(R, r, mj, mn);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_pipe(args: Args) -> Val {
@@ -1330,18 +1360,18 @@ class Evaluator {
         let h = self.require_num(self, args, "height", 2, "height");
         let seg = self.arg_int(self, args, "segments", 3, 32, "segments");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        if (ri <= 0.0) { self.fail("E_VALUE", "inner_radius must be > 0", "use a positive inner radius", 0 as int32, 0 as int32); }
-        if (!(ro > ri)) { self.fail("E_VALUE", "outer_radius must be > inner_radius", "increase outer_radius or decrease inner_radius", 0 as int32, 0 as int32); }
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
-        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (ri <= 0.0) { self.fail("E_VALUE", "inner_radius must be > 0", "use a positive inner radius", self.cur_line, self.cur_col); }
+        if (!(ro > ri)) { self.fail("E_VALUE", "outer_radius must be > inner_radius", "increase outer_radius or decrease inner_radius", self.cur_line, self.cur_col); }
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", self.cur_line, self.cur_col); }
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("outer_radius"); allowed.Push("inner_radius"); allowed.Push("height"); allowed.Push("segments");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for pipe", "use outer_radius, inner_radius, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for pipe", "use outer_radius, inner_radius, height, segments, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.pipe(ro, ri, h, seg);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_polygon(args: Args) -> Val {
@@ -1349,15 +1379,15 @@ class Evaluator {
         let r = self.require_num(self, args, "radius", 1, "radius");
         let h = self.require_num(self, args, "height", 2, "height");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        if (sides < 3) { self.fail("E_VALUE", "sides must be an integer >= 3, got " + ToString(sides as int64), "use sides >= 3", 0 as int32, 0 as int32); }
-        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (sides < 3) { self.fail("E_VALUE", "sides must be an integer >= 3, got " + ToString(sides as int64), "use sides >= 3", self.cur_line, self.cur_col); }
+        self.require_positive(self, r, "radius", self.cur_line, self.cur_col);
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("sides"); allowed.Push("radius"); allowed.Push("height");
         allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for polygon", "use sides, radius, height, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for polygon", "use sides, radius, height, rot, z0, at", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let flat: List<float64> = List.New();
         for k in 0..sides {
             let ang = 2.0 * core.pi() * (k as float64) / (sides as float64);
@@ -1365,16 +1395,16 @@ class Evaluator {
             flat.Push(r * Math.Sin(ang));
         }
         let m = prim.extrude2d(flat, -h / 2.0, h / 2.0);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     fn eval_extrude(args: Args) -> Val {
         let pts = self.arg_list(self, args, "points", 0);
         let h = self.require_num(self, args, "height", 1, "height");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
         if (pts.kind != "list" || pts.items.Len() < 3) {
-            self.fail("E_VALUE", "extrude needs at least 3 outline points", "pass a list like [(0,0), (1,0), (1,1)]", 0 as int32, 0 as int32);
+            self.fail("E_VALUE", "extrude needs at least 3 outline points", "pass a list like [(0,0), (1,0), (1,1)]", self.cur_line, self.cur_col);
             return v_mesh(core.new_mesh(""));
         }
         // Validate points are numbers and build flat list.
@@ -1383,7 +1413,7 @@ class Evaluator {
         for i in 0..pts.items.Len() {
             let p = pts.items.Get(i);
             if (p.kind != "list" || !is_num_point(p, 2, 3)) {
-                self.fail("E_VALUE", "extrude points must be (x,y) pairs", "use [(0,0), (1,0), (1,1)]", 0 as int32, 0 as int32);
+                self.fail("E_VALUE", "extrude points must be (x,y) pairs", "use [(0,0), (1,0), (1,1)]", self.cur_line, self.cur_col);
                 return v_mesh(core.new_mesh(""));
             }
             let px = p.items.Get(0).num;
@@ -1393,20 +1423,20 @@ class Evaluator {
         }
         if (poly_self_intersects(v3pts)) {
             if (self.strict) {
-                self.fail("E_VALUE", "extrude outline self-intersects", "fix self-intersecting outline points", 0 as int32, 0 as int32);
+                self.fail("E_VALUE", "extrude outline self-intersects", "fix self-intersecting outline points", self.cur_line, self.cur_col);
                 return v_mesh(core.new_mesh(""));
             }
             self.scene.obs.Push("warn: extrude outline self-intersects");
         }
         let m = prim.extrude2d(flat, 0.0, h);
         if (m.tcount() == 0) {
-            self.fail("E_VALUE", "extrude produced no triangles (degenerate outline)", "use a non-flat, non-collinear outline", 0 as int32, 0 as int32);
+            self.fail("E_VALUE", "extrude produced no triangles (degenerate outline)", "use a non-flat, non-collinear outline", self.cur_line, self.cur_col);
             return v_mesh(core.new_mesh(""));
         }
         let allowed: List<string> = List.New();
         allowed.Push("points"); allowed.Push("height");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for extrude", "use points, height", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for extrude", "use points, height", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         return v_mesh(m);
     }
 
@@ -1416,49 +1446,48 @@ class Evaluator {
         let h = self.require_num(self, args, "height", 2, "height");
         let bore = self.arg_num(self, args, "bore", 3, 0.0, "bore");
         if (self.failed) { return v_mesh(core.new_mesh("")); }
-        if (teeth < 3) { self.fail("E_VALUE", "teeth must be an integer >= 3, got " + ToString(teeth as int64), "use teeth >= 3", 0 as int32, 0 as int32); }
-        self.require_positive(self, module, "module", 0 as int32, 0 as int32);
-        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (teeth < 3) { self.fail("E_VALUE", "teeth must be an integer >= 3, got " + ToString(teeth as int64), "use teeth >= 3", self.cur_line, self.cur_col); }
+        self.require_positive(self, module, "module", self.cur_line, self.cur_col);
+        self.require_positive(self, h, "height", self.cur_line, self.cur_col);
         if (self.failed) { return v_mesh(core.new_mesh("")); }
         let allowed: List<string> = List.New();
         allowed.Push("teeth"); allowed.Push("module"); allowed.Push("height"); allowed.Push("bore");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for gear", "use teeth, module, height, bore", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for gear", "use teeth, module, height, bore", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         let m = prim.gear(teeth, module, h, bore);
-        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+        return v_mesh(self.apply_placement(self, m, args, self.cur_line, self.cur_col));
     }
 
     // ---- mesh operators ----
 
     fn need_mesh(args: Args, label: string) -> Val {
-        let v = self.arg_val(self, args, "", 0);
-        if (v.kind != "mesh") {
-            self.fail("E_ARGS", label + " needs a mesh, got " + v.kind, "start from a mesh part or constructor", 0 as int32, 0 as int32);
+        if (args.self_mesh.kind != "mesh") {
+            self.fail("E_ARGS", label + " needs a mesh, got " + args.self_mesh.kind, "start from a mesh part or constructor", self.cur_line, self.cur_col);
             return v_mesh(core.new_mesh(""));
         }
-        return v;
+        return clone_val(args.self_mesh);
     }
 
     fn eval_translate(args: Args) -> Val {
         let m = self.need_mesh(args, "translate");
         if (self.failed) { return m; }
-        let dx = self.arg_num(self, args, "dx", 1, 0.0, "dx");
-        let dy = self.arg_num(self, args, "dy", 2, 0.0, "dy");
-        let dz = self.arg_num(self, args, "dz", 3, 0.0, "dz");
+        let dx = self.arg_num(self, args, "dx", 0, 0.0, "dx");
+        let dy = self.arg_num(self, args, "dy", 1, 0.0, "dy");
+        let dz = self.arg_num(self, args, "dz", 2, 0.0, "dz");
         if (self.failed) { return m; }
         let allowed: List<string> = List.New();
         allowed.Push("dx"); allowed.Push("dy"); allowed.Push("dz");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for translate", "use dx, dy, dz", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for translate", "use dx, dy, dz", self.cur_line, self.cur_col); return m; }
         return v_mesh(ops.translate(m.m, dx, dy, dz));
     }
 
     fn eval_rotate(args: Args) -> Val {
         let m = self.need_mesh(args, "rotate");
         if (self.failed) { return m; }
-        let rx = self.arg_num(self, args, "rx", 1, 0.0, "rx");
-        let ry = self.arg_num(self, args, "ry", 2, 0.0, "ry");
-        let rz = self.arg_num(self, args, "rz", 3, 0.0, "rz");
+        let rx = self.arg_num(self, args, "rx", 0, 0.0, "rx");
+        let ry = self.arg_num(self, args, "ry", 1, 0.0, "ry");
+        let rz = self.arg_num(self, args, "rz", 2, 0.0, "rz");
         let ov = self.arg_list(self, args, "origin", -1);
         if (self.failed) { return m; }
         var ox = 0.0; var oy = 0.0; var oz = 0.0;
@@ -1470,7 +1499,7 @@ class Evaluator {
         let allowed: List<string> = List.New();
         allowed.Push("rx"); allowed.Push("ry"); allowed.Push("rz"); allowed.Push("origin");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for rotate", "use rx, ry, rz, origin", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for rotate", "use rx, ry, rz, origin", self.cur_line, self.cur_col); return m; }
         let t = ops.translate(m.m, -ox, -oy, -oz);
         let r = ops.rotate(t, rx, ry, rz);
         return v_mesh(ops.translate(r, ox, oy, oz));
@@ -1485,35 +1514,34 @@ class Evaluator {
             sy = self.arg_num(self, args, "sy", -1, 1.0, "sy");
             sz = self.arg_num(self, args, "sz", -1, 1.0, "sz");
         } else if (args.pos.Len() >= 3) {
-            // pos[0] is the incoming mesh; two or more mesh-free args -> non-uniform scale.
-            sx = self.arg_num(self, args, "", 1, 1.0, "sx");
-            sy = self.arg_num(self, args, "", 2, 1.0, "sy");
-            sz = self.arg_num(self, args, "", 3, 1.0, "sz");
+            sx = self.arg_num(self, args, "", 0, 1.0, "sx");
+            sy = self.arg_num(self, args, "", 1, 1.0, "sy");
+            sz = self.arg_num(self, args, "", 2, 1.0, "sz");
         } else {
-            let s = self.arg_num(self, args, "", 1, 1.0, "scale");
+            let s = self.arg_num(self, args, "", 0, 1.0, "scale");
             sx = s; sy = s; sz = s;
         }
         if (self.failed) { return m; }
         let allowed: List<string> = List.New();
         allowed.Push("sx"); allowed.Push("sy"); allowed.Push("sz");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for scale", "use scale(s), scale(sx,sy,sz) or sx=, sy=, sz=", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for scale", "use scale(s), scale(sx,sy,sz) or sx=, sy=, sz=", self.cur_line, self.cur_col); return m; }
         return v_mesh(ops.scale(m.m, sx, sy, sz));
     }
 
     fn eval_mirror(args: Args, both: bool) -> Val {
         let m = self.need_mesh(args, "mirror");
         if (self.failed) { return m; }
-        let axis = self.arg_str(self, args, "axis", 1, "x");
+        let axis = self.arg_str(self, args, "axis", 0, "x");
         var a = axis.ToLower();
         if (a != "x" && a != "y" && a != "z") {
-            self.fail("E_VALUE", "mirror axis must be \"x\", \"y\" or \"z\", got '" + axis + "'", "use axis=\"x\"|\"y\"|\"z\"", 0 as int32, 0 as int32);
+            self.fail("E_VALUE", "mirror axis must be \"x\", \"y\" or \"z\", got '" + axis + "'", "use axis=\"x\"|\"y\"|\"z\"", self.cur_line, self.cur_col);
             return m;
         }
         let allowed: List<string> = List.New();
         allowed.Push("axis");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for mirror", "use axis", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for mirror", "use axis", self.cur_line, self.cur_col); return m; }
         if (both) { return v_mesh(ops.mirror_add(m.m, a)); }
         return v_mesh(ops.mirror(m.m, a));
     }
@@ -1522,54 +1550,64 @@ class Evaluator {
         return self.arg_val(self, args, "", idx);
     }
 
-    fn eval_union(args: Args) -> Val {
-        if (args.pos.Len() < 2) { self.fail("E_ARGS", "union needs at least 2 meshes", "pass union(a, b) or join two parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var acc = self.mesh_at(args, 0);
-        if (acc.kind != "mesh") { self.fail("E_ARGS", "union first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var i: int32 = 1;
-        while (i < args.pos.Len()) {
-            let b = self.mesh_at(args, i);
-            if (b.kind != "mesh") { self.fail("E_ARGS", "union argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts to union", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-            acc = v_mesh(csg.union(acc.m, b.m));
-            i = i + 1;
+    // Fold helper: base = piped mesh (if any), then positional meshes.
+    fn fold_meshes(args: Args, op: string, need: int32) -> Val {
+        var acc: Val = v_none();
+        var start: int32 = 0;
+        if (args.self_mesh.kind == "mesh") { acc = clone_val(args.self_mesh); start = 0; }
+        else {
+            if (args.pos.Len() < 1) { self.fail("E_ARGS", op + " needs a mesh", "start from a mesh part", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+            acc = self.mesh_at(args, 0);
+            start = 1;
         }
-        return acc;
-    }
-
-    fn eval_cut(args: Args) -> Val {
-        if (args.pos.Len() < 2) { self.fail("E_ARGS", "cut needs a target and at least 1 cutter", "pass cut(body, cutter)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var acc = self.mesh_at(args, 0);
-        if (acc.kind != "mesh") { self.fail("E_ARGS", "cut first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var i: int32 = 1;
+        if (acc.kind != "mesh") { self.fail("E_ARGS", op + " first argument must be a mesh", "start from a mesh part", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+        if (args.pos.Len() - start + 1 < need) { self.fail("E_ARGS", op + " needs at least " + ToString(need as int64) + " meshes", "pass " + op + "(a, b)", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+        var i: int32 = start;
         while (i < args.pos.Len()) {
             let b = self.mesh_at(args, i);
-            if (b.kind != "mesh") { self.fail("E_ARGS", "cut cutter " + ToString(i as int64) + " must be a mesh", "pass mesh cutters", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-            if (!bbox_overlap(acc.m, b.m)) {
-                self.scene.obs.Push("warn: cut cutter does not overlap body");
+            if (b.kind != "mesh") { self.fail("E_ARGS", op + " argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts to " + op, self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+            if (op == "cut") {
+                if (!bbox_overlap(acc.m, b.m)) {
+                    self.scene.obs.Push("warn: cut cutter does not overlap body");
+                } else {
+                    acc = v_mesh(csg.cut(acc.m, b.m));
+                }
+            } else if (op == "intersect") {
+                acc = v_mesh(csg.intersect(acc.m, b.m));
             } else {
-                acc = v_mesh(csg.cut(acc.m, b.m));
+                acc = v_mesh(csg.union(acc.m, b.m));
             }
             i = i + 1;
         }
         return acc;
     }
 
+    fn eval_union(args: Args) -> Val {
+        return self.fold_meshes(args, "union", 2);
+    }
+
+    fn eval_cut(args: Args) -> Val {
+        return self.fold_meshes(args, "cut", 2);
+    }
+
     fn eval_intersect(args: Args) -> Val {
-        if (args.pos.Len() < 2) { self.fail("E_ARGS", "intersect needs 2 meshes", "pass intersect(a, b)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        let a = self.mesh_at(args, 0);
-        let b = self.mesh_at(args, 1);
-        if (a.kind != "mesh" || b.kind != "mesh") { self.fail("E_ARGS", "intersect arguments must be meshes", "pass mesh parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        return v_mesh(csg.intersect(a.m, b.m));
+        return self.fold_meshes(args, "intersect", 2);
     }
 
     fn eval_join(args: Args) -> Val {
-        if (args.pos.Len() < 2) { self.fail("E_ARGS", "join needs at least 2 meshes", "pass join(a, b)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var acc = self.mesh_at(args, 0);
-        if (acc.kind != "mesh") { self.fail("E_ARGS", "join first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
-        var i: int32 = 1;
+        var acc: Val = v_none();
+        var start: int32 = 0;
+        if (args.self_mesh.kind == "mesh") { acc = clone_val(args.self_mesh); start = 0; }
+        else {
+            if (args.pos.Len() < 2) { self.fail("E_ARGS", "join needs at least 2 meshes", "pass join(a, b)", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+            acc = self.mesh_at(args, 0);
+            start = 1;
+        }
+        if (acc.kind != "mesh") { self.fail("E_ARGS", "join first argument must be a mesh", "start from a mesh part", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
+        var i: int32 = start;
         while (i < args.pos.Len()) {
             let b = self.mesh_at(args, i);
-            if (b.kind != "mesh") { self.fail("E_ARGS", "join argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+            if (b.kind != "mesh") { self.fail("E_ARGS", "join argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
             acc.m.append(b.m);
             i = i + 1;
         }
@@ -1584,11 +1622,11 @@ class Evaluator {
         let dy = self.arg_num(self, args, "dy", 2, 0.0, "dy");
         let dz = self.arg_num(self, args, "dz", 3, 0.0, "dz");
         if (self.failed) { return m; }
-        if (count < 1) { self.fail("E_VALUE", "array count must be >= 1, got " + ToString(count as int64), "use count >= 1", 0 as int32, 0 as int32); return m; }
+        if (count < 1) { self.fail("E_VALUE", "array count must be >= 1, got " + ToString(count as int64), "use count >= 1", self.cur_line, self.cur_col); return m; }
         let allowed: List<string> = List.New();
         allowed.Push("count"); allowed.Push("dx"); allowed.Push("dy"); allowed.Push("dz");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for array", "use count, dx, dy, dz", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for array", "use count, dx, dy, dz", self.cur_line, self.cur_col); return m; }
         return v_mesh(ops.array_linear(m.m, count, dx, dy, dz));
     }
 
@@ -1598,11 +1636,11 @@ class Evaluator {
         let count = self.arg_int(self, args, "count", 0, 1, "count");
         let radius = self.arg_num(self, args, "radius", 1, 0.0, "radius");
         if (self.failed) { return m; }
-        if (count < 1) { self.fail("E_VALUE", "radial count must be >= 1, got " + ToString(count as int64), "use count >= 1", 0 as int32, 0 as int32); return m; }
+        if (count < 1) { self.fail("E_VALUE", "radial count must be >= 1, got " + ToString(count as int64), "use count >= 1", self.cur_line, self.cur_col); return m; }
         let allowed: List<string> = List.New();
         allowed.Push("count"); allowed.Push("radius");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for radial", "use count, radius", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for radial", "use count, radius", self.cur_line, self.cur_col); return m; }
         return v_mesh(ops.array_radial(m.m, count, radius));
     }
 
@@ -1614,7 +1652,7 @@ class Evaluator {
         let allowed: List<string> = List.New();
         allowed.Push("z");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for place_z0", "use z", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for place_z0", "use z", self.cur_line, self.cur_col); return m; }
         return v_mesh(ops.place_z0(m.m, z));
     }
 
@@ -1676,7 +1714,7 @@ class Evaluator {
         let pv = self.preset_values(preset);
         if (pv.Len() == 0) {
             if (!has_color) {
-                self.fail("E_VALUE", "unknown material preset '" + preset + "'", "valid presets: plastic, ceramic, steel, aluminum, brass, copper, gold, rubber, wood, concrete, glass", 0 as int32, 0 as int32);
+                self.fail("E_VALUE", "unknown material preset '" + preset + "'", "valid presets: plastic, ceramic, steel, aluminum, brass, copper, gold, rubber, wood, concrete, glass", self.cur_line, self.cur_col);
                 return m;
             }
             preset = "custom";
@@ -1689,12 +1727,12 @@ class Evaluator {
         if (has_color) {
             if (color_v.kind == "str") {
                 let rgb = self.parse_hex_rgb(color_v.str_val);
-                if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + color_v.str_val + "'", "use #rrggbb or an (r,g,b) point", 0 as int32, 0 as int32); return m; }
+                if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + color_v.str_val + "'", "use #rrggbb or an (r,g,b) point", self.cur_line, self.cur_col); return m; }
                 r = rgb.Get(0).num; g = rgb.Get(1).num; b = rgb.Get(2).num;
             } else if (color_v.kind == "list" && is_num_point(color_v, 3, 3)) {
                 r = color_v.items.Get(0).num; g = color_v.items.Get(1).num; b = color_v.items.Get(2).num;
             } else {
-                self.fail("E_ARGS", "color must be a \"#rrggbb\" string or (r,g,b) point", "use color=\"#888888\" or color=(0.8,0.8,0.8)", 0 as int32, 0 as int32);
+                self.fail("E_ARGS", "color must be a \"#rrggbb\" string or (r,g,b) point", "use color=\"#888888\" or color=(0.8,0.8,0.8)", self.cur_line, self.cur_col);
                 return m;
             }
         }
@@ -1705,7 +1743,7 @@ class Evaluator {
         let allowed: List<string> = List.New();
         allowed.Push("preset"); allowed.Push("color"); allowed.Push("metallic"); allowed.Push("roughness");
         let bad = self.check_extra_kws(args.kn, allowed);
-        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for material", "use preset, color, metallic, roughness", 0 as int32, 0 as int32); return m; }
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for material", "use preset, color, metallic, roughness", self.cur_line, self.cur_col); return m; }
 
         return v_mesh(ops.set_mat(m.m, preset, r, g, b, met, rough));
     }
@@ -1713,16 +1751,21 @@ class Evaluator {
     fn eval_color(args: Args) -> Val {
         let m = self.need_mesh(args, "color");
         if (self.failed) { return m; }
-        let v = self.arg_val(self, args, "", 1);
+        let v = self.arg_val(self, args, "", 0);
         var r = m.m.r; var g = m.m.g; var b = m.m.b;
         if (v.kind == "str") {
             let rgb = self.parse_hex_rgb(v.str_val);
-            if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + v.str_val + "'", "use #rrggbb or an (r,g,b) point", 0 as int32, 0 as int32); return m; }
+            if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + v.str_val + "'", "use #rrggbb or an (r,g,b) point", self.cur_line, self.cur_col); return m; }
             r = rgb.Get(0).num; g = rgb.Get(1).num; b = rgb.Get(2).num;
         } else if (v.kind == "list" && is_num_point(v, 3, 3)) {
             r = v.items.Get(0).num; g = v.items.Get(1).num; b = v.items.Get(2).num;
+        } else if (v.kind == "num") {
+            r = v.num;
+            if (args.pos.Len() >= 2) { g = self.arg_num(self, args, "", 1, g, "green"); }
+            if (args.pos.Len() >= 3) { b = self.arg_num(self, args, "", 2, b, "blue"); }
+            if (self.failed) { return m; }
         } else {
-            self.fail("E_ARGS", "color must be a \"#rrggbb\" string or (r,g,b) point", "use color=\"#888888\" or color=(0.8,0.8,0.8)", 0 as int32, 0 as int32);
+            self.fail("E_ARGS", "color must be a \"#rrggbb\" string, (r,g,b) point or r,g,b numbers", "use color=\"#888888\", color=(0.8,0.8,0.8) or color(0.8,0.8,0.8)", self.cur_line, self.cur_col);
             return m;
         }
         let out = m.m.clone();
@@ -1734,10 +1777,6 @@ class Evaluator {
     // ---- check rules ----
 
     fn eval_check(m: core.Mesh, names: List<string>, exprs: List<Expr>, line: int32, col: int32) {
-        if (!self.scene.has_last) {
-            self.fail("E_CHECK", "check needs a mesh part first", "define a part \"name\" = ... before check", line, col);
-            return;
-        }
         let st = core.compute_stats(m);
         let d = diag.diagnose(m);
         var i: int32 = 0;
@@ -1974,7 +2013,8 @@ fn expr_brief(e: Expr) -> string {
 fn run_script(src: string, strict: bool, max_stage: int32, trace_on: bool) -> core.Scene {
     let ev = new Evaluator {
         scene: core.new_scene(), strict: strict, max_stage: max_stage, trace_on: trace_on,
-        seq: 0 as int32, names: List.New(), vals: List.New(), failed: false
+        seq: 0 as int32, names: List.New(), vals: List.New(), failed: false,
+        cur_line: 1 as int32, cur_col: 1 as int32
     };
     let stmts = build_statements(src);
     for i in 0..stmts.Len() {
@@ -1999,4 +2039,12 @@ pub fn eval_script(src: string, strict: bool) -> core.Scene {
 
 pub fn eval_script_trace(src: string, strict: bool, max_stage: int32, trace_on: bool) -> core.Scene {
     return run_script(src, strict, max_stage, trace_on);
+}
+
+pub fn material_presets() -> List<string> {
+    let out: List<string> = List.New();
+    out.Push("plastic"); out.Push("ceramic"); out.Push("steel"); out.Push("aluminum");
+    out.Push("brass"); out.Push("copper"); out.Push("gold"); out.Push("rubber");
+    out.Push("wood"); out.Push("concrete"); out.Push("glass");
+    return out;
 }

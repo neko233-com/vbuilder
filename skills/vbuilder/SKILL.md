@@ -100,7 +100,8 @@ Queries: `volume(m)`, `area(m)`, `tris(m)`.
 - `cut` disjoint from body warns `W_CUT_MISS`; move/resize the cutter to overlap and pass
   through both faces.
 - Overlap boolean unions by an epsilon (e.g. 0.1 mm); exact coplanar touching can make slivers
-  and non-manifold edges. Separate shells use `join`.
+  and non-manifold edges. Separate shells use `join`, but keep mirrored/duplicated copies
+  disjoint (air gap) so `join` does not stitch touching faces into non-manifold edges.
 - `eval`/`convert` default strict; `trace` defaults non-strict so broken intermediates can be
   bisected.
 - Reported metrics are in script units (`volume` unit³, `area` unit²), not exported meters.

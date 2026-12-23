@@ -79,7 +79,9 @@ warn [<CODE>] (<part>): <message> (hint: <fix>)
 - Exact coplanar touching faces can create sliver triangles and non-manifold shared edges. For
   boolean unions, overlap bodies by a small epsilon (e.g. `0.1` mm) and use `union`.
 - Multi-body assemblies that should stay separate use `join` (alias `combine`); `components`
-  counts the disconnected shells.
+  counts the disconnected shells. Keep mirrored/duplicated copies disjoint (an air gap) so
+  `join` does not stitch touching coplanar faces into non-manifold edges; if bodies should fuse,
+  overlap them by an epsilon and use `union`.
 - Cutters should extend beyond both faces of the body (e.g. cutter height larger than plate
   thickness, positioned with `z0` so it breaks the far side).
 

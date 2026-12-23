@@ -253,7 +253,6 @@ vbuilder eval examples/mirrored_pair.vbuilder --render build/pair.png --view top
 and mirror as separate shells. Keep mirrored copies disjoint (an air gap) so `join` does not
 stitch touching coplanar faces into non-manifold edges. `mirror_both` uses CSG union — prefer
 the `mirror` + `join` pattern when copies should remain separate shells.
-pattern when copies touch.
 
 ## 10. Extruded L profile
 

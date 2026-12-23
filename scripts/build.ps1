@@ -13,8 +13,8 @@ $exeExt = if ($IsWindows) { '.exe' } else { '' }
 
 # Resolve the Wang Release compiler. Never fall back to PATH or a debug build.
 $wang = $WangExe
-if ($wang -eq "") { $wang = $env:WANG_EXE }
-if ($wang -eq "") {
+if ([string]::IsNullOrEmpty($wang)) { $wang = $env:WANG_EXE }
+if ([string]::IsNullOrEmpty($wang)) {
     $wang = Join-Path $PSScriptRoot '..' '..' 'wang' 'target' 'release' ('wang' + $exeExt)
 }
 if (-not (Test-Path -Path $wang -PathType Leaf)) {
