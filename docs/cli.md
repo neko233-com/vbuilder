@@ -216,9 +216,21 @@ re-evaluates automatically when the file changes on disk. Loaded model files do 
 
 ### Capture
 
-`--capture <file.bmp>` (standalone binary only) saves the OpenGL backbuffer as a BMP after
-several frames (see `--capture-delay N`) and exits 0; the parent directory is created
-automatically. Convert to PNG for viewing with `sips -s format png` (or ImageMagick `magick`).
+`--capture <file.bmp>` (standalone binary only) saves the OpenGL backbuffer after
+several frames (`--capture-delay N` = frame count, default 6) and exits 0; the parent
+directory is created automatically. Example:
+`./build/gui/vbuilder examples/quad_plate.vbuilder --capture cap_ok/shot.bmp --json` →
+exit 0 and `{"ok":true,"capture":"cap_ok/shot.bmp","parts":12}` (client area 1280×840).
+
+Two measured constraints of the current `wang-gui` backend:
+- **Always BMP bytes:** `wang-gui` `mac_capture` writes BMP bytes unconditionally
+  (54-byte BMP header + BGRA pixels), even if you name the file `out.png`. Always pass a
+  `.bmp` filename (`--capture out.bmp`); convert to PNG afterwards with
+  `sips -s format png out.bmp --out out.png` (or ImageMagick `magick`).
+- **Path location:** use a path relative to (or inside) the process cwd. Wang sandbox
+  file APIs reject paths outside the cwd sandbox (`SandboxViolation` ELOOP on `fs.exists`),
+  so keep `--capture` and `--export` paths inside the run directory for portable runs.
+
 BMP capture is a smoke verification aid, not a GPU or real-device validation.
 
 ## 8. `vbuilder mcp`
@@ -231,8 +243,9 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints the product version (`0.1.0`).
-- `vbuilder help` prints command and flag usage.
+- `vbuilder version` prints `vbuilder 0.1.0`, exit 0.
+- `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
+- `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
 ## 10. Concrete examples
 
@@ -268,8 +281,11 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 # 9. Render a quick ASCII-sized preview
 ./build/bin/vbuilder eval examples/quad_plate.vbuilder --preview --render build/quad.png
 
-# 10. Launch the GUI with a script
+# 10. Launch the GUI with a script (CLI subcommand: file + --gui-exe only)
 ./build/bin/vbuilder gui examples/flange.vbuilder
+
+# Standalone GUI binary (--capture / --preset / --scene / --json / --capture-delay live here)
+./build/bin/vbuilder-gui examples/flange.vbuilder --capture build/flange.bmp
 
 # 11. MCP server over stdio (NDJSON)
 ./build/bin/vbuilder mcp
