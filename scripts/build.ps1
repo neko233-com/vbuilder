@@ -27,9 +27,44 @@ if (-not (Test-Path -Path $wang -PathType Leaf)) {
 $targetIsWindows = ($Target -match '^(windows|win32|x86_64-pc-windows.*|windows-arm64)$')
 $exeExt = if ($targetIsWindows) { '.exe' } elseif ($Target -eq '') { $hostExeExt } else { '' }
 $isCrossTarget = ($Target -ne '' -and -not ($Target -eq 'windows' -and $isWindowsHost))
+$isLinuxHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Linux)
 
 $binDir = if ($Target -eq '') { 'build/bin' } else { Join-Path 'build' $Target 'bin' }
 $guiDir = if ($Target -eq '') { 'build/gui' } else { Join-Path 'build' $Target 'gui' }
+
+# Cross-compiling to Linux from a non-Linux host needs a real cross C compiler.
+# If TARGET_CC / CC_<target> are not set, auto-wire zig cc (bundled musl/glibc
+# sysroots) via a generated wrapper script so `cc` never hits missing musl headers.
+if ($Target -match 'linux' -and -not $isLinuxHost -and $isCrossTarget) {
+    $targetLabel = ($Target -replace '[^A-Za-z0-9]', '_')
+    $envKey = "CC_$targetLabel"
+    $hasCustomCc = -not [string]::IsNullOrWhiteSpace($env:TARGET_CC) -or -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($envKey))
+    if (-not $hasCustomCc) {
+        $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
+        $zigPath = if ($zigCmd) { $zigCmd.Source } else { '' }
+        if ([string]::IsNullOrEmpty($zigPath) -and (Test-Path '/opt/homebrew/bin/zig' -PathType Leaf)) {
+            $zigPath = '/opt/homebrew/bin/zig'
+        }
+        if ([string]::IsNullOrEmpty($zigPath)) {
+            Write-Error "Cross-compiling Linux target '$Target' requires zig on PATH (auto zig cc wrapper) or explicit TARGET_CC pointing to a cross C compiler. On macOS: brew install zig."
+            exit 1
+        }
+        # zig cc expects arch-os-abi (e.g. x86_64-linux-gnu), not Rust 4-part triples.
+        $triple = $Target -replace '-unknown-', '-'
+        if ($Target -eq 'linux') { $triple = 'x86_64-linux-musl' }
+        elseif ($Target -eq 'linux-arm64') { $triple = 'aarch64-linux-musl' }
+        $wrapperDir = Join-Path $repoRoot 'build/.cross-cc'
+        New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
+        $wrapper = Join-Path $wrapperDir "zig-$targetLabel"
+        $escapedZig = $zigPath.Replace("'", "'\''")
+        Set-Content -Encoding ASCII -NoNewline -Path $wrapper -Value "#!/bin/sh`nexec '$escapedZig' cc -target $triple `"`$@`"`n"
+        & chmod +x $wrapper
+        if ($LASTEXITCODE -ne 0) { Write-Error "chmod +x failed for cross wrapper $wrapper"; exit 1 }
+        [Environment]::SetEnvironmentVariable('TARGET_CC', $wrapper, 'Process')
+        [Environment]::SetEnvironmentVariable($envKey, $wrapper, 'Process')
+        Write-Host "Linux cross CC: $wrapper ($triple)"
+    }
+}
 
 Push-Location $repoRoot
 try {
