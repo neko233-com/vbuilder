@@ -1,0 +1,259 @@
+# vbuilder CLI Reference
+
+Headless binary: `build/bin/vbuilder`. All subcommands are headless except `gui`, which opens
+a native window. The CLI never launches the GUI implicitly.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | Runtime failure: script syntax/eval/check error, strict watertight gate failure, `verify` failed checks, `--set` unknown variable, inspect/convert input read failure, write/render failure, GUI launch failure. `--json` failures emit a clean JSON error/report with `ok:false`. |
+| `2` | CLI usage error: unknown subcommand, unknown flag such as `--spp`, missing flag value, invalid `--size`/`--view`/`--format`/`--set`/`--until-stage`, unknown `spec` topic, missing positional file, too many positional files, `convert` without `-o`, `--preview` without `--render`. With `--json`, usage errors emit `{"schema":"vbuilder.report/1","ok":false,"error":{"code":"E_USAGE",...}}`. |
+
+## Global flags
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Emit machine-readable JSON instead of human text. Still prints JSON for `-q`/`--quiet`. |
+| `-q`, `--quiet` | Suppress human text lines; `--json` still prints JSON. |
+
+## 1. `vbuilder spec [topic] [--json]`
+
+Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder spec`),
+`materials`, `scene`, `cli`, `all`. Always headless, fast, exit 0, never opens a window. Bare
+`vbuilder spec` is the BlackEngine smoke test.
+
+`--json` emits schema `vbuilder.spec/1` with `language: "vbuilder-pipe"`,
+`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.1.0"`.
+
+## 2. `vbuilder eval [options] [script.vbuilder|-]`
+
+Evaluate a `.vbuilder` script. Source: file positional, `--script TEXT` inline, or `-` / omitted
+positional for stdin. Stdin reads lines via `Io.ReadLine()` until a blank line or EOF; input
+must not contain blank lines — prefer a file or `--script` for multi-line scripts with blanks.
+
+- Without `--scene`: exports/reports the last mesh (`s.last`).
+- With `--scene`: uses all named `part` parts (`s.parts`).
+- By default `eval` only prints per-part summary and writes files ONLY when `--out` or `--render`
+  is given.
+
+| Flag | Type / default | Meaning |
+|---|---|---|
+| `--scene` | bool | Select all `part` parts. |
+| `--strict` / `--no-strict` | default strict | Strict gate fails with `E_WATERTIGHT` exit 1 BEFORE writing any output files if any selected part has open/non-manifold edges. |
+| `--out PATH`, `-o PATH` | repeatable | Mesh output: `.glb`, `.obj`, `.stl`, `.ply`. `.png` via `--out` is rejected with a hint to use `--render`. |
+| `--render PATH.png` | path | Render a PNG preview. |
+| `--size WxH` | `1200x900` | Preview resolution. |
+| `--view` | `iso` | One of `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad`. Invalid value exits 2; never silently falls back. |
+| `--preview` | bool | Sets size `400x300`; requires `--render PATH.png` else exit 2. |
+| `--ascii` | bool | ASCII output for STL/PLY. |
+| `--format glb\|obj\|stl\|ply` | — | Override output format from extension inference; unsupported formats like `3mf` exit 2. |
+| `--set name=value` | repeatable | Override the first matching `let name = ...` binding RHS in source, preserving line numbers. Exits 1 `E_SET_UNKNOWN` if `name` has no matching `let` binding; malformed `name=value` exits 1 `E_SET_FORMAT`. Values are literal RHS expressions (numbers like `--set width=20`; tuples like `--set pos="(1,2,3)"`). |
+| `--export-scale F` | number | Override export position multiplier `unit_scale`; default script `unit_scale`. |
+| `--trace` | bool | Include `"stages"` trace array in JSON and stage lines in text; enables trace records. |
+| `--until-stage N`, `--stage N` | int | Run pipe chains only through stage N. Stage 0 is the base primitive; stage k is after the k-th `|>`. |
+| `--dump-dir DIR` | dir | Write intermediate stage `.obj` meshes and final quad PNG into `DIR`; implies `--trace`. |
+
+## 3. `vbuilder trace <file.vbuilder>|- [options]`
+
+Run the script with stage trace enabled. Output includes an ordered `stages` array.
+
+Stage element fields:
+
+| Field | Type | Notes |
+|---|---|---|
+| `seq` | int | Stage sequence number. |
+| `pipeline` | string | Pipeline / part identifier. |
+| `stage` | int | Stage number: 0 base primitive/initial expression; k after k-th `|>`. |
+| `op` | string | Operator / function name. |
+| `args` | string | Argument summary. |
+| `in_v` | int | Input vertex count. |
+| `in_t` | int | Input triangle count. |
+| `v` | int | Output vertex count. |
+| `t` | int | Output triangle count. |
+| `in_bbox_min` | string | Input bbox min as `"x,y,z"` string. |
+| `mesh_hash` | string | Deterministic geometry hash. |
+| `watertight` | bool | Output closed manifold. |
+| `boundary_edges` | int | Output boundary edge count. |
+| `volume` | number | Output volume, script units³. |
+| `ms` | number | Elapsed milliseconds for the stage. |
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Emit `vbuilder.report/1` JSON with `stages`. |
+| `--until-stage N`, `--stage N` | Run only through stage N. |
+| `--dump-dir DIR` | Write per-stage mesh `.obj` files and a final quad preview PNG into DIR; listed in `written`. |
+| `--scene` | Select all `part` parts. |
+| `--strict` / `--no-strict` | **`trace` defaults to non-strict (`strict=false`) unless `--strict` is passed**, so broken intermediate pipelines can be traced and bisected. |
+| `--out PATH` | Repeatable mesh export. |
+| `--set k=v` | Repeatable binding override (same semantics as `eval`). |
+
+**Bisection workflow:** run `trace` → find the first stage where `boundary_edges` jumps > 0,
+`watertight` turns false, or volume/bbox jumps unexpectedly → re-run `trace --until-stage k-1`
+or export that stage with `-o` / `--dump-dir` and render the quad PNG.
+
+## 4. `vbuilder verify <file.vbuilder>|- [--json] [--scene] [--strict|--no-strict] [--set k=v]`
+
+Run the script AND built-in geometry validation AND every script `check` assertion. Exits `0`
+only if ALL pass; exits `1` on any failure with per-failure details and hints.
+
+Built-in checks per selected part: finite coordinates (`finite`), zero degenerate triangles
+(`degenerate == 0`), watertight closed manifold (`watertight` true / boundary edges 0 and
+non-manifold edges 0), positive volume (`volume > 0`), non-empty mesh (`tris > 0`).
+
+JSON schema `vbuilder.verify/1`:
+
+| Field | Notes |
+|---|---|
+| `schema` | `"vbuilder.verify/1"`. |
+| `ok` | bool. |
+| `elapsed_ms` | number. |
+| `unit` | string. |
+| `mesh_hash` | Deterministic hash of the combined target mesh. |
+| `parts` | Object mapping part name → diagnostics: `mesh_hash`, `watertight`, `volume`, `tris`, `boundary_edges`. |
+| `stages` | Compact `{seq, pipeline, stage, op, v, t, watertight, mesh_hash}` array. |
+| `checks` | Array of `{name, part, ok, expected, actual}`. Built-in checks carry the part name; script assertions carry the target or `"script"`. `expected`/`actual` are strings. |
+| `warnings` | Array of `{code, part, message, hint}`. |
+| `error` | Optional `{code, message, line, column, hint}` when the script itself failed to execute. |
+
+`vbuilder.verify/1` is distinct from `vbuilder.report/1` used by `eval`/`trace`/`inspect`/
+`convert`.
+
+## 5. `vbuilder inspect [options] <file>`
+
+Read `.glb`, `.obj`, `.stl`, `.ply` via `Formats.read_model` and output per-part diagnostics
+(text lines or `--json` `vbuilder.report/1` with `inspected`, `all_watertight`,
+`total_faces`, `total_verts`, `parts`).
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Emit report JSON. |
+| `--full` | Add detailed topology fields (`weld_verts`, `edges`, `inconsistent_edges`, `boundary_loops`, `euler`, `degenerate`, `signed_volume`). |
+
+Bad/unreadable file → exit 1 (with `--json`, `ok:false` error object). Note: imported GLB
+from external sources may be triangle soup / non-indexed; `diagnose` welds vertices at a
+`1e-5` tolerance before counting edges for watertightness.
+
+## 6. `vbuilder convert <input> -o <out> [options]`
+
+Input is a `.vbuilder` script OR `.glb`/`.obj`/`.stl`/`.ply` model. Repeatable `-o`/`--out`
+outputs `.glb`, `.obj`, `.stl`, `.ply`, or `.png` (`.png` renders a preview instead of a mesh).
+
+| Flag | Meaning |
+|---|---|
+| `--scene` | For script input: select all `part` parts. |
+| `--strict` / `--no-strict` | Default strict true; fail on non-watertight before writing. |
+| `--ascii` | ASCII STL/PLY. |
+| `--json` | Emit report JSON. |
+| `--size WxH` | Preview resolution for `.png`. |
+| `--view V` | Preview view. |
+| `--format glb\|obj\|stl\|ply` | Format override. |
+| `--set k=v` | Binding override. |
+| `--export-scale F` | Export scale override. |
+
+Exits 2 if no `-o` given.
+
+## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH] [--capture OUT.bmp] [--json]`
+
+Launch the separate native GUI binary; never called implicitly by headless commands.
+
+Binary lookup order: `--gui-exe PATH` → `build/bin/vbuilder-gui[.exe]` →
+`build/gui/vbuilder[.exe]` (relative to cwd; run from repo root or pass `--gui-exe` with an
+absolute path). Missing → exit 1 with `E_GUI_NOT_FOUND` and hint.
+
+Build GUI: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (places
+`build/bin/vbuilder-gui` and builds `build/gui/vbuilder`). Also
+`pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path> -Capture <path>`.
+
+GUI standalone accepts: `[file.vbuilder] [--capture out.bmp] [--preset bracket|flange|parts]
+[--scene] [--json]`.
+
+### GUI controls
+
+- **Left panel**
+  - `All parts (N)` (`part_all`) and per-part buttons (`part_<i>`) to select a mesh.
+  - Presets: `Bracket (CSG holes)` (`preset_bracket`), `Flange pipe` (`preset_flange`),
+    `Multi-part assembly` (`preset_parts`).
+  - Camera: `Iso`, `Front`, `Right`, `Top`; `Zoom+`, `Zoom-`.
+- **Top bar**: path text field (`Open: ...`) + `Load` button. Enter a `.vbuilder` (or `.vb`)
+  script path, or a model path (`.glb` / `.obj` / `.stl` / `.ply`), then press Enter or click
+  `Load`.
+- **Bottom bar**: `Export: ...` field + `Export` button (`.glb` / `.obj` / `.stl` / `.ply`),
+  `Re-eval script`, `Strict: true/false` toggle, `Scene: true/false` toggle.
+- **Canvas**: left-mouse drag on the 3D viewport to orbit; mouse wheel to zoom; arrow keys to
+  orbit when no text field is focused; Esc to quit.
+
+### Live reload
+
+When an open `.vbuilder` / `.vb` file is loaded, the GUI polls file text every 500 ms and
+re-evaluates automatically when the file changes on disk. Loaded model files do not auto-reload.
+
+### Capture
+
+`--capture <file.bmp>` saves the OpenGL backbuffer as a BMP after several frames and exits 0;
+the parent directory is created automatically. Convert to PNG for viewing with
+`sips -s format png` (or ImageMagick `magick`). BMP capture is a smoke verification aid, not a
+GPU or real-device validation.
+
+## 8. `vbuilder mcp`
+
+Start the pure Wang MCP stdio server. JSON-RPC 2.0 newline-delimited JSON (NDJSON), NOT
+`Content-Length` framing. Exits 0 cleanly when the client closes stdin (EOF) or sends a blank
+line. Never prints non-JSON noise to stdout.
+
+See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and client configs.
+
+## 9. `version` and `help`
+
+- `vbuilder version` prints the product version (`0.1.0`).
+- `vbuilder help` prints command and flag usage.
+
+## 10. Concrete examples
+
+```powershell
+# Bare spec smoke test (headless, exit 0)
+./build/bin/vbuilder spec
+
+# 1. Verify a script with JSON report
+./build/bin/vbuilder verify examples/bracket.vbuilder --json
+
+# 2. Evaluate last mesh, export GLB and render an iso preview
+./build/bin/vbuilder eval examples/bracket.vbuilder --out build/bracket.glb --render build/bracket.png --view iso
+
+# 3. Multi-part scene: export every part together
+./build/bin/vbuilder eval examples/sphere_cone_stack.vbuilder --scene --out build/stack.glb --render build/stack.png --view quad
+
+# 4. Batch variants via --set
+./build/bin/vbuilder eval examples/variants.vbuilder --set width=80 --set height=12 --out build/plate-80.glb
+./build/bin/vbuilder eval examples/variants.vbuilder --set width=100 --set height=16 --out build/plate-100.glb
+
+# 5. Trace with stage dump directory
+./build/bin/vbuilder trace examples/flange.vbuilder --dump-dir build/trace-flange
+
+# 6. Bisect a broken part at an earlier stage
+./build/bin/vbuilder trace examples/flange.vbuilder --until-stage 2 --out build/stage-2.stl
+
+# 7. Inspect an exported model
+./build/bin/vbuilder inspect build/bracket.glb --full
+
+# 8. Convert between mesh formats
+./build/bin/vbuilder convert build/bracket.glb -o build/bracket.stl -o build/bracket.obj
+
+# 9. Render a quick ASCII-sized preview
+./build/bin/vbuilder eval examples/quad_plate.vbuilder --preview --render build/quad.png
+
+# 10. Launch the GUI with a script
+./build/bin/vbuilder gui examples/flange.vbuilder
+
+# 11. MCP server over stdio (NDJSON)
+./build/bin/vbuilder mcp
+```
+
+## stdout / stderr behavior
+
+- Success: human text goes to stdout; `--json` report goes to stdout.
+- Failure: text error goes to stderr; `--json` error object goes to stdout.
+- `eval`/`verify`/`trace` do not write files unless `-o`/`--render`/`--dump-dir` are given.
+- Unknown flags and unsupported formats fail explicitly with exit 2; they are not silently
+  ignored.

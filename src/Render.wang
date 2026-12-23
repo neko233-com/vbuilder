@@ -1,0 +1,306 @@
+// Zero-GPU software studio PNG preview renderer (pure Wang).
+// Z-up world: orthographic fit per tile, two-sided flat shading, gradient backdrop.
+import "Core.wang" as core;
+import "FsUtil.wang" as fsutil;
+import png;
+
+// ---------------- camera basis ----------------
+
+class Basis {
+    back: core.V3;
+    right: core.V3;
+    up: core.V3;
+}
+
+fn make_basis(back: core.V3, up_hint: core.V3) -> Basis {
+    let right = core.vNorm(core.vCross(up_hint, back));
+    let up = core.vCross(back, right);
+    let b = core.v3(back.x, back.y, back.z);
+    return new Basis { back: b, right: right, up: up };
+}
+
+fn basis_for(view: string) -> Basis {
+    let v = view.ToLower();
+    if (v == "front") { return make_basis(core.v3(0.0, -1.0, 0.0), core.v3(0.0, 0.0, 1.0)); }
+    if (v == "back") { return make_basis(core.v3(0.0, 1.0, 0.0), core.v3(0.0, 0.0, 1.0)); }
+    if (v == "right") { return make_basis(core.v3(1.0, 0.0, 0.0), core.v3(0.0, 0.0, 1.0)); }
+    if (v == "left") { return make_basis(core.v3(-1.0, 0.0, 0.0), core.v3(0.0, 0.0, 1.0)); }
+    if (v == "top") { return make_basis(core.v3(0.0, 0.0, 1.0), core.v3(0.0, 1.0, 0.0)); }
+    if (v == "bottom") { return make_basis(core.v3(0.0, 0.0, -1.0), core.v3(0.0, 1.0, 0.0)); }
+    // iso / unknown fallback: front-right-top 3/4 view
+    return make_basis(core.vNorm(core.v3(1.2, -1.4, 1.0)), core.v3(0.0, 0.0, 1.0));
+}
+
+// ---------------- scene bounds ----------------
+
+class BBox {
+    cx: float64;
+    cy: float64;
+    cz: float64;
+    has: bool;
+}
+
+fn scene_center(parts: List<core.Mesh>) -> BBox {
+    let b = new BBox { cx: 0.0, cy: 0.0, cz: 0.0, has: false };
+    if (parts.Len() == 0) { return b; }
+    var minx = 1e30; var miny = 1e30; var minz = 1e30;
+    var maxx = -1e30; var maxy = -1e30; var maxz = -1e30;
+    for i in 0..parts.Len() {
+        let m = parts.Get(i);
+        for j in 0..m.vcount() {
+            let p = m.pt(j);
+            if (p.x < minx) { minx = p.x; } if (p.x > maxx) { maxx = p.x; }
+            if (p.y < miny) { miny = p.y; } if (p.y > maxy) { maxy = p.y; }
+            if (p.z < minz) { minz = p.z; } if (p.z > maxz) { maxz = p.z; }
+        }
+    }
+    b.cx = (minx + maxx) / 2.0;
+    b.cy = (miny + maxy) / 2.0;
+    b.cz = (minz + maxz) / 2.0;
+    b.has = true;
+    return b;
+}
+
+// ---------------- shading helpers ----------------
+
+fn clamp01(x: float64) -> float64 {
+    if (x < 0.0) { return 0.0; }
+    if (x > 1.0) { return 1.0; }
+    return x;
+}
+
+fn shade(basis: Basis, n: core.V3, baseR: float64, baseG: float64, baseB: float64, metal: float64, rough: float64) -> core.V3 {
+    let back = basis.back;
+    let up = basis.up;
+    let right = basis.right;
+    var nd = n;
+    if (core.vDot(n, back) < 0.0) { nd = core.vSub(core.v3(0.0, 0.0, 0.0), n); }
+    let l1 = core.vNorm(core.vAdd(core.vAdd(core.vMul(back, 0.7), core.vMul(up, 0.6)), core.vMul(right, -0.4)));
+    let l2 = core.vNorm(core.vAdd(core.vAdd(core.vMul(back, -0.3), core.vMul(right, 0.7)), core.vMul(up, 0.2)));
+    let d1 = Math.Max(0.0, core.vDot(nd, l1));
+    let d2 = Math.Max(0.0, core.vDot(nd, l2));
+    let light = 0.65 * d1 + 0.25 * d2 + 0.28;
+    let half = core.vNorm(core.vAdd(l1, back));
+    let ndh = Math.Max(0.0, core.vDot(nd, half));
+    let spec = Math.Pow(ndh, 24.0) * (1.0 - rough) * (0.25 + 0.75 * metal);
+    let specR = baseR * metal + (1.0 - metal) * 1.0;
+    let specG = baseG * metal + (1.0 - metal) * 1.0;
+    let specB = baseB * metal + (1.0 - metal) * 1.0;
+    let r = baseR * light + spec * specR;
+    let g = baseG * light + spec * specG;
+    let b = baseB * light + spec * specB;
+    return core.v3(clamp01(r), clamp01(g), clamp01(b));
+}
+
+// ---------------- canvas ----------------
+
+class Canvas {
+    w: int32;
+    h: int32;
+    px: bytes;
+    depth: List<float64>;
+
+    pub fn paint_bg(bx: int32, by: int32, bw: int32, bh: int32) {
+        var y = by;
+        while (y < by + bh) {
+            let t = (y - by) as float64 / bh as float64;
+            let r = 44.0 * (1.0 - t) + 24.0 * t;
+            let g = 50.0 * (1.0 - t) + 28.0 * t;
+            let b = 62.0 * (1.0 - t) + 36.0 * t;
+            var x = bx;
+            while (x < bx + bw) {
+                let i = (y * self.w + x) * 4;
+                self.px[i] = r as int32;
+                self.px[i + 1] = g as int32;
+                self.px[i + 2] = b as int32;
+                self.px[i + 3] = 255;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    pub fn paint_tile(parts: List<core.Mesh>, center: core.V3, bx: int32, by: int32, bw: int32, bh: int32, basis: Basis) {
+        self.paint_bg(bx, by, bw, bh);
+        if (parts.Len() == 0) { return; }
+
+        var uMin = 1e30; var uMax = -1e30;
+        var vMin = 1e30; var vMax = -1e30;
+        for i in 0..parts.Len() {
+            let m = parts.Get(i);
+            for j in 0..m.vcount() {
+                let p = m.pt(j);
+                let rel = core.vSub(p, center);
+                let u = core.vDot(rel, basis.right);
+                let v = core.vDot(rel, basis.up);
+                if (u < uMin) { uMin = u; } if (u > uMax) { uMax = u; }
+                if (v < vMin) { vMin = v; } if (v > vMax) { vMax = v; }
+            }
+        }
+        let span = Math.Max(Math.Max(uMax - uMin, vMax - vMin), 1e-6);
+        let scale = Math.Min(bw as float64 / (span * 1.2), bh as float64 / (span * 1.2));
+        let uc = (uMin + uMax) / 2.0;
+        let vc = (vMin + vMax) / 2.0;
+
+        for i in 0..parts.Len() {
+            let m = parts.Get(i);
+            let vnorm: List<core.V3> = List.New();
+            for j in 0..m.vcount() { vnorm.Push(core.v3(0.0, 0.0, 0.0)); }
+            for t in 0..m.tcount() {
+                let nf = m.fnormal(t);
+                let a = vnorm.Get(m.tris.Get(3 * t));
+                let b = vnorm.Get(m.tris.Get(3 * t + 1));
+                let c = vnorm.Get(m.tris.Get(3 * t + 2));
+                vnorm.Set(m.tris.Get(3 * t), core.vAdd(a, nf));
+                vnorm.Set(m.tris.Get(3 * t + 1), core.vAdd(b, nf));
+                vnorm.Set(m.tris.Get(3 * t + 2), core.vAdd(c, nf));
+            }
+            for j in 0..vnorm.Len() { vnorm.Set(j, core.vNorm(vnorm.Get(j))); }
+            for t in 0..m.tcount() {
+                let i0 = m.tris.Get(3 * t);
+                let i1 = m.tris.Get(3 * t + 1);
+                let i2 = m.tris.Get(3 * t + 2);
+                let p0 = m.pt(i0); let p1 = m.pt(i1); let p2 = m.pt(i2);
+                let rel0 = core.vSub(p0, center); let rel1 = core.vSub(p1, center); let rel2 = core.vSub(p2, center);
+                let u0 = core.vDot(rel0, basis.right); let v0 = core.vDot(rel0, basis.up); let d0 = core.vDot(rel0, basis.back);
+                let u1 = core.vDot(rel1, basis.right); let v1 = core.vDot(rel1, basis.up); let d1 = core.vDot(rel1, basis.back);
+                let u2 = core.vDot(rel2, basis.right); let v2 = core.vDot(rel2, basis.up); let d2 = core.vDot(rel2, basis.back);
+                let x0 = bx as float64 + bw as float64 / 2.0 + (u0 - uc) * scale;
+                let y0 = by as float64 + bh as float64 / 2.0 - (v0 - vc) * scale;
+                let x1 = bx as float64 + bw as float64 / 2.0 + (u1 - uc) * scale;
+                let y1 = by as float64 + bh as float64 / 2.0 - (v1 - vc) * scale;
+                let x2 = bx as float64 + bw as float64 / 2.0 + (u2 - uc) * scale;
+                let y2 = by as float64 + bh as float64 / 2.0 - (v2 - vc) * scale;
+
+                let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+                if (Math.Abs(area) < 1e-9) { continue; }
+
+                let nf = m.fnormal(t);
+                var sgn = 1.0;
+                if (core.vDot(nf, basis.back) < 0.0) { sgn = -1.0; }
+                let nv0 = core.vMul(vnorm.Get(i0), sgn);
+                let nv1 = core.vMul(vnorm.Get(i1), sgn);
+                let nv2 = core.vMul(vnorm.Get(i2), sgn);
+                let c0 = shade(basis, nv0, m.r, m.g, m.b, m.metallic, m.roughness);
+                let c1 = shade(basis, nv1, m.r, m.g, m.b, m.metallic, m.roughness);
+                let c2 = shade(basis, nv2, m.r, m.g, m.b, m.metallic, m.roughness);
+
+                var xa = Math.Floor(Math.Min(Math.Min(x0, x1), x2)) as int32;
+                var xb = Math.Ceil(Math.Max(Math.Max(x0, x1), x2)) as int32;
+                var ya = Math.Floor(Math.Min(Math.Min(y0, y1), y2)) as int32;
+                var yb = Math.Ceil(Math.Max(Math.Max(y0, y1), y2)) as int32;
+                if (xa < bx) { xa = bx; } if (xb > bx + bw) { xb = bx + bw; }
+                if (ya < by) { ya = by; } if (yb > by + bh) { yb = by + bh; }
+                if (xa >= xb || ya >= yb) { continue; }
+
+                var py = ya;
+                while (py < yb) {
+                    let cy = py as float64 + 0.5;
+                    var px = xa;
+                    while (px < xb) {
+                        let cx = px as float64 + 0.5;
+                        let e01 = (x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0);
+                        let e12 = (x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1);
+                        let e20 = (x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2);
+                        var inside = false;
+                        if (area >= 0.0) { inside = e01 >= 0.0 && e12 >= 0.0 && e20 >= 0.0; }
+                        else { inside = e01 <= 0.0 && e12 <= 0.0 && e20 <= 0.0; }
+                        if (inside) {
+                            let w0 = e12 / area;
+                            let w1 = e20 / area;
+                            let w2 = e01 / area;
+                            let depth = w0 * d0 + w1 * d1 + w2 * d2;
+                            let di = py * self.w + px;
+                            if (depth > self.depth.Get(di)) {
+                                self.depth.Set(di, depth);
+                                let rr = w0 * c0.x + w1 * c1.x + w2 * c2.x;
+                                let gg = w0 * c0.y + w1 * c1.y + w2 * c2.y;
+                                let bb = w0 * c0.z + w1 * c1.z + w2 * c2.z;
+                                let i = di * 4;
+                                self.px[i] = (rr * 255.0) as int32;
+                                self.px[i + 1] = (gg * 255.0) as int32;
+                                self.px[i + 2] = (bb * 255.0) as int32;
+                                self.px[i + 3] = 255;
+                            }
+                        }
+                        px += 1;
+                    }
+                    py += 1;
+                }
+            }
+        }
+    }
+}
+
+fn new_canvas(w: int32, h: int32) -> Canvas {
+    let px = Bytes.New(w * h * 4);
+    let depth: List<float64> = List.New();
+    for i in 0..w * h { depth.Push(-1e30); }
+    return new Canvas { w: w, h: h, px: px, depth: depth };
+}
+
+fn render_canvas(parts: List<core.Mesh>, w: int32, h: int32, view: string) -> Canvas {
+    let cv = new_canvas(w, h);
+    let center = scene_center(parts);
+    let c = core.v3(center.cx, center.cy, center.cz);
+    let v = view.ToLower();
+    if (v == "quad") {
+        let div: int32 = 2;
+        let tw = (w - div) / 2;
+        let th = (h - div) / 2;
+        cv.paint_tile(parts, c, 0, 0, tw, th, basis_for("front"));
+        cv.paint_tile(parts, c, tw + div, 0, tw, th, basis_for("right"));
+        cv.paint_tile(parts, c, 0, th + div, tw, th, basis_for("top"));
+        cv.paint_tile(parts, c, tw + div, th + div, tw, th, basis_for("iso"));
+    } else {
+        cv.paint_tile(parts, c, 0, 0, w, h, basis_for(view));
+    }
+    return cv;
+}
+
+fn clamp_dim(v: int32) -> int32 {
+    if (v < 16) { return 16; }
+    if (v > 4096) { return 4096; }
+    return v;
+}
+
+// ---------------- public API ----------------
+
+pub fn render_png(parts: List<core.Mesh>, width: int32, height: int32, view: string) -> bytes {
+    let w = clamp_dim(width);
+    let h = clamp_dim(height);
+    let cv = render_canvas(parts, w, h, view);
+    let maxBytes: int32 = 32 * 1024 * 1024;
+    let enc = png.encode_rgba8(cv.px, 0, w, h, w * 4, maxBytes);
+    if (enc.ok && enc.data.Len() > 0) { return enc.data; }
+    return Bytes.New(0);
+}
+
+pub fn render_file(parts: List<core.Mesh>, path: string, width: int32, height: int32, view: string) -> bool {
+    let data = render_png(parts, width, height, view);
+    if (data.Len() == 0) { return false; }
+    fsutil.write_bytes(path, data);
+    return true;
+}
+
+// Count pixels that differ from the per-row gradient backdrop (independent of PNG encoding).
+pub fn count_foreground_pixels(parts: List<core.Mesh>, width: int32, height: int32, view: string) -> int32 {
+    let w = clamp_dim(width);
+    let h = clamp_dim(height);
+    let cv = render_canvas(parts, w, h, view);
+    var count: int32 = 0;
+    for y in 0..h {
+        let t = y as float64 / h as float64;
+        let bgR = 44.0 * (1.0 - t) + 24.0 * t;
+        let bgG = 50.0 * (1.0 - t) + 28.0 * t;
+        let bgB = 62.0 * (1.0 - t) + 36.0 * t;
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let dr = Math.Abs(cv.px[i] as float64 - bgR);
+            let dg = Math.Abs(cv.px[i + 1] as float64 - bgG);
+            let db = Math.Abs(cv.px[i + 2] as float64 - bgB);
+            if (dr + dg + db > 24.0) { count += 1; }
+        }
+    }
+    return count;
+}

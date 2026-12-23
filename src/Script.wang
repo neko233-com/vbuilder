@@ -1,0 +1,2002 @@
+// vbuilder-pipe (v0.1): self-contained language lexer, parser, evaluator, trace and checks.
+// Language name: vbuilder-pipe, script extension .vbuilder. Not Bob-Pipe / Sculta-Pipe compatible.
+import os;
+import "Core.wang" as core;
+import "Primitives.wang" as prim;
+import "Ops.wang" as ops;
+import "Csg.wang" as csg;
+import "Diagnostics.wang" as diag;
+import "FsUtil.wang" as fsutil;
+
+pub fn mesh_hash(m: core.Mesh) -> string {
+    return diag.mesh_hash(m);
+}
+
+// ---------------------------------------------------------------------------
+// Small string / number helpers
+// ---------------------------------------------------------------------------
+
+fn fmt_num(x: float64) -> string {
+    let r = Math.Round(x * 1000000.0) / 1000000.0;
+    if (r == 0.0) { return "0"; }
+    return ToString(r);
+}
+
+fn trim_left(s: string) -> string {
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        let c = s.Substr(i, 1);
+        if (c == " " || c == "\t" || c == "\r") { i = i + 1; } else { break; }
+    }
+    return s.Substr(i, s.Len() - i);
+}
+
+fn trim_right(s: string) -> string {
+    var i: int32 = s.Len();
+    while (i > 0) {
+        let c = s.Substr(i - 1, 1);
+        if (c == " " || c == "\t" || c == "\r") { i = i - 1; } else { break; }
+    }
+    return s.Substr(0, i);
+}
+
+fn trim(s: string) -> string {
+    return trim_left(trim_right(s));
+}
+
+fn strip_comment(line: string) -> string {
+    let q = r#"a"b"#.Substr(1, 1);
+    let bs = r#"\"#;
+    var in_str = false;
+    var esc = false;
+    var endi: int32 = line.Len();
+    for i in 0..line.Len() {
+        let ch = line.Substr(i, 1);
+        if (esc) { esc = false; }
+        else if (ch == bs && in_str) { esc = true; }
+        else if (ch == q) { in_str = !in_str; }
+        else if (ch == "#" && !in_str) { endi = i; break; }
+    }
+    return line.Substr(0, endi);
+}
+
+fn f6(v: float64) -> string {
+    return fmt_num(Math.Round(v * 1000000.0) / 1000000.0);
+}
+
+fn vec_str(x: float64, y: float64, z: float64) -> string {
+    return f6(x) + "," + f6(y) + "," + f6(z);
+}
+
+// ---------------------------------------------------------------------------
+// Statement source: joined logical buffer with physical line/col mapping
+// ---------------------------------------------------------------------------
+
+class StmtSrc {
+    text: string;
+    offs: List<int32>;
+    lines: List<int32>;
+    cols: List<int32>;
+}
+
+fn starts_with_pipe(s: string) -> bool {
+    let t = trim_left(s);
+    return t.Len() >= 2 && t.Substr(0, 2) == "|>";
+}
+
+fn ends_with_pipe(s: string) -> bool {
+    let t = trim_right(s);
+    return t.Len() >= 2 && t.Substr(t.Len() - 2, 2) == "|>";
+}
+
+fn build_statements(src: string) -> List<StmtSrc> {
+    let out: List<StmtSrc> = List.New();
+    let raw_lines = src.Split("\n");
+    var cur = "";
+    var cur_off: List<int32> = List.New();
+    var cur_line: List<int32> = List.New();
+    var cur_col: List<int32> = List.New();
+
+    for li in 0..raw_lines.Len() {
+        let ln_no: int32 = (li + 1) as int32;
+        var piece = strip_comment(raw_lines.Get(li));
+        let tp = trim(piece);
+        if (cur == "" && tp == "") { continue; }
+
+        var indent: int32 = 0;
+        for k in 0..piece.Len() {
+            let c = piece.Substr(k, 1);
+            if (c == " " || c == "\t") { indent = indent + 1; } else { break; }
+        }
+        var seg = tp;
+        if (cur != "") {
+            let base_off: int32 = cur.Len() as int32;
+            cur_off.Push(base_off);
+            cur_line.Push(ln_no);
+            cur_col.Push(indent + 1);
+            cur = cur + " " + seg;
+        } else {
+            cur_off.Push(0 as int32);
+            cur_line.Push(ln_no);
+            cur_col.Push(indent + 1);
+            cur = seg;
+        }
+
+        if (ends_with_pipe(cur)) { continue; }
+        let next_has_pipe = (li + 1 < raw_lines.Len()) && starts_with_pipe(strip_comment(raw_lines.Get(li + 1)));
+        if (next_has_pipe) { continue; }
+        out.Push(new StmtSrc { text: cur, offs: cur_off, lines: cur_line, cols: cur_col });
+        cur = "";
+        cur_off = List.New();
+        cur_line = List.New();
+        cur_col = List.New();
+    }
+    if (cur != "") {
+        out.Push(new StmtSrc { text: cur, offs: cur_off, lines: cur_line, cols: cur_col });
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Tokens and AST
+// ---------------------------------------------------------------------------
+
+class Tok {
+    kind: string;
+    text: string;
+    line: int32;
+    col: int32;
+    num: float64;
+}
+
+class Expr {
+    kind: string;
+    num: float64;
+    flag: bool;
+    name: string;
+    str_val: string;
+    items: List<Expr>;
+    kw_names: List<string>;
+    kw_args: List<Expr>;
+    line: int32;
+    col: int32;
+}
+
+fn make_expr(kind: string, line: int32, col: int32) -> Expr {
+    return new Expr {
+        kind: kind, num: 0.0, flag: false, name: "", str_val: "",
+        items: List.New(), kw_names: List.New(), kw_args: List.New(),
+        line: line, col: col
+    };
+}
+
+fn clone_expr(e: Expr) -> Expr {
+    let c = make_expr(e.kind, e.line, e.col);
+    c.num = e.num; c.flag = e.flag; c.name = e.name; c.str_val = e.str_val;
+    for i in 0..e.items.Len() { c.items.Push(clone_expr(e.items.Get(i))); }
+    for i in 0..e.kw_names.Len() { c.kw_names.Push(e.kw_names.Get(i)); }
+    for i in 0..e.kw_args.Len() { c.kw_args.Push(clone_expr(e.kw_args.Get(i))); }
+    return c;
+}
+
+class CallArgs {
+    pos: List<Expr>;
+    kw_names: List<string>;
+    kw_vals: List<Expr>;
+}
+
+class CheckRules {
+    names: List<string>;
+    exprs: List<Expr>;
+}
+
+class StmtAst {
+    kind: string;
+    name: string;
+    str_arg: string;
+    expr: Expr;
+    rule_names: List<string>;
+    rule_exprs: List<Expr>;
+}
+
+fn new_stmt(kind: string) -> StmtAst {
+    return new StmtAst {
+        kind: kind, name: "", str_arg: "", expr: make_expr("num", 0 as int32, 0 as int32),
+        rule_names: List.New(), rule_exprs: List.New()
+    };
+}
+
+fn is_digit(ch: string) -> bool {
+    return ch >= "0" && ch <= "9";
+}
+
+fn is_ident_start(ch: string) -> bool {
+    return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_";
+}
+
+fn is_ident_char(ch: string) -> bool {
+    return is_ident_start(ch) || is_digit(ch);
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+class Parser {
+    tokens: List<Tok>;
+    pos: int32;
+    ok: bool;
+    code: string;
+    msg: string;
+    hint: string;
+    line: int32;
+    col: int32;
+
+    fn fail(code: string, msg: string, hint: string, line: int32, col: int32) {
+        if (!self.ok) { return; }
+        self.ok = false;
+        self.code = code;
+        self.msg = msg;
+        self.hint = hint;
+        self.line = line;
+        self.col = col;
+    }
+
+    fn err_text() -> string {
+        return "line " + ToString(self.line as int64) + " col " + ToString(self.col as int64) +
+            " [" + self.code + "]: " + self.msg + "\nhint: " + self.hint;
+    }
+
+    fn lex(st: StmtSrc) {
+        self.tokens = List.New();
+        self.pos = 0 as int32;
+        self.ok = true;
+        let s = st.text;
+        let n: int32 = s.Len();
+        let q = r#"a"b"#.Substr(1, 1);
+        let bs = r#"\"#;
+        var i: int32 = 0;
+        while (i < n) {
+            let ch = s.Substr(i, 1);
+            if (ch == " " || ch == "\t" || ch == "\r") { i = i + 1; continue; }
+
+            var line = st.lines.Get(0);
+            var col = st.cols.Get(0) + i;
+            for k in 0..st.offs.Len() {
+                if (st.offs.Get(k) <= i) {
+                    line = st.lines.Get(k);
+                    col = (i - st.offs.Get(k)) + st.cols.Get(k);
+                }
+            }
+            let ln = line as int32;
+            let cl = col as int32;
+
+            if (ch == ";") { i = i + 1; continue; }
+            if (ch == "#") {
+                self.fail("E_SYNTAX", "unexpected '#' inside expression", "use double-quoted hex colors like \"#ff8800\" and keep # comments outside strings", ln, cl);
+                return;
+            }
+            if (is_digit(ch) || (ch == "." && i + 1 < n && is_digit(s.Substr(i + 1, 1)))) {
+                let start = i;
+                while (i < n && is_digit(s.Substr(i, 1))) { i = i + 1; }
+                if (i < n && s.Substr(i, 1) == ".") {
+                    i = i + 1;
+                    while (i < n && is_digit(s.Substr(i, 1))) { i = i + 1; }
+                }
+                if (i < n && (s.Substr(i, 1) == "e" || s.Substr(i, 1) == "E")) {
+                    i = i + 1;
+                    if (i < n && (s.Substr(i, 1) == "+" || s.Substr(i, 1) == "-")) { i = i + 1; }
+                    while (i < n && is_digit(s.Substr(i, 1))) { i = i + 1; }
+                }
+                let txt = s.Substr(start, i - start);
+                self.tokens.Push(new Tok { kind: "num", text: txt, line: ln, col: cl, num: txt.ToF64() });
+                continue;
+            }
+            if (ch == q) {
+                i = i + 1;
+                var sval = "";
+                var closed = false;
+                while (i < n) {
+                    let c2 = s.Substr(i, 1);
+                    if (c2 == q) { closed = true; i = i + 1; break; }
+                    if (c2 == bs && i + 1 < n) {
+                        let nx = s.Substr(i + 1, 1);
+                        if (nx == "n") { sval = sval + "\n"; }
+                        else if (nx == "t") { sval = sval + "\t"; }
+                        else if (nx == "r") { sval = sval + "\r"; }
+                        else if (nx == q) { sval = sval + q; }
+                        else if (nx == bs) { sval = sval + bs; }
+                        else { sval = sval + nx; }
+                        i = i + 2;
+                    } else {
+                        sval = sval + c2;
+                        i = i + 1;
+                    }
+                }
+                if (!closed) {
+                    self.fail("E_SYNTAX", "unterminated string literal", "close the string with a double quote", ln, cl);
+                    return;
+                }
+                self.tokens.Push(new Tok { kind: "str", text: sval, line: ln, col: cl, num: 0.0 });
+                continue;
+            }
+            if (is_ident_start(ch)) {
+                let start = i;
+                while (i < n && is_ident_char(s.Substr(i, 1))) { i = i + 1; }
+                self.tokens.Push(new Tok { kind: "ident", text: s.Substr(start, i - start), line: ln, col: cl, num: 0.0 });
+                continue;
+            }
+            if (i + 1 < n) {
+                let two = s.Substr(i, 2);
+                if (two == "|>" || two == "==" || two == "!=" || two == "<=" || two == ">=") {
+                    self.tokens.Push(new Tok { kind: "sym", text: two, line: ln, col: cl, num: 0.0 });
+                    i = i + 2;
+                    continue;
+                }
+            }
+            if (ch == "(" || ch == ")" || ch == "[" || ch == "]" || ch == "," || ch == "=" ||
+                ch == "+" || ch == "-" || ch == "*" || ch == "/" || ch == "<" || ch == ">" || ch == "!") {
+                self.tokens.Push(new Tok { kind: "sym", text: ch, line: ln, col: cl, num: 0.0 });
+                i = i + 1;
+                continue;
+            }
+            if (ch == "|") {
+                self.fail("E_SYNTAX", "unsupported '|' operator in vbuilder-pipe", "use explicit pipe operator |> instead of single |", ln, cl);
+                return;
+            }
+            self.fail("E_SYNTAX", "unexpected character '" + ch + "'", "remove or replace this character with valid vbuilder-pipe syntax", ln, cl);
+            return;
+        }
+        let last_line = st.lines.Get(st.lines.Len() - 1);
+        let last_col = st.cols.Get(st.cols.Len() - 1) + st.text.Len() as int32;
+        self.tokens.Push(new Tok { kind: "eof", text: "", line: last_line, col: last_col, num: 0.0 });
+    }
+
+    fn peek() -> Tok {
+        let t = self.tokens.Get(self.pos);
+        return new Tok { kind: t.kind, text: t.text, line: t.line, col: t.col, num: t.num };
+    }
+
+    fn peek_sym(s: string) -> bool {
+        let t = self.peek();
+        return t.kind == "sym" && t.text == s;
+    }
+
+    fn next() -> Tok {
+        let t = self.tokens.Get(self.pos);
+        if (self.pos < self.tokens.Len() - 1) { self.pos = self.pos + 1; }
+        return new Tok { kind: t.kind, text: t.text, line: t.line, col: t.col, num: t.num };
+    }
+
+    fn accept_sym(s: string) -> bool {
+        if (self.peek_sym(s)) { self.next(); return true; }
+        return false;
+    }
+
+    fn expect_sym(s: string, hint: string) -> bool {
+        if (self.peek_sym(s)) { self.next(); return true; }
+        let t = self.peek();
+        self.fail("E_SYNTAX", "expected '" + s + "' but found '" + t.text + "'", hint, t.line, t.col);
+        return false;
+    }
+
+    fn expr_brief_text(e: Expr) -> string {
+        if (e.kind == "num") { return fmt_num(e.num); }
+        if (e.kind == "str") { return e.str_val; }
+        if (e.kind == "bool") { return ToString(e.flag); }
+        if (e.kind == "var") { return e.name; }
+        if (e.kind == "call") { return e.name + "(...)"; }
+        return e.kind;
+    }
+
+    fn parse_call_args() -> CallArgs {
+        let out = new CallArgs { pos: List.New(), kw_names: List.New(), kw_vals: List.New() };
+        if (!self.expect_sym("(", "add '(' and arguments for function call")) { return out; }
+        if (self.accept_sym(")")) { return out; }
+        var seen_kw = false;
+        while (self.ok) {
+            let t = self.peek();
+            var is_kw = false;
+            if (t.kind == "ident" && self.pos + 1 < self.tokens.Len()) {
+                let nx = self.tokens.Get(self.pos + 1);
+                if (nx.kind == "sym" && nx.text == "=") { is_kw = true; }
+            }
+            if (is_kw) {
+                seen_kw = true;
+                let name_t = self.next();
+                self.next();
+                for ki in 0..out.kw_names.Len() {
+                    if (out.kw_names.Get(ki) == name_t.text) {
+                        self.fail("E_ARGS", "duplicate keyword argument '" + name_t.text + "'", "pass each keyword argument once", name_t.line, name_t.col);
+                        return out;
+                    }
+                }
+                out.kw_names.Push(name_t.text);
+                out.kw_vals.Push(self.parse_expr());
+            } else {
+                if (seen_kw) {
+                    self.fail("E_ARGS", "positional argument after keyword argument", "put positional arguments before keyword arguments", t.line, t.col);
+                    return out;
+                }
+                out.pos.Push(self.parse_expr());
+            }
+            if (!self.ok) { return out; }
+            if (self.accept_sym(",")) {
+                if (self.accept_sym(")")) { return out; }
+                continue;
+            }
+            if (self.accept_sym(")")) { return out; }
+            self.fail("E_SYNTAX", "expected ',' or ')' in argument list", "separate arguments with commas", self.peek().line, self.peek().col);
+            return out;
+        }
+        return out;
+    }
+
+    fn parse_check_form(allow_bare: bool) -> CheckRules {
+        let out = new CheckRules { names: List.New(), exprs: List.New() };
+        var parens = false;
+        if (self.accept_sym("(")) { parens = true; }
+        else if (!allow_bare) {
+            self.fail("E_ARGS", "pipe check requires parentheses like check(watertight)", "use value |> check(watertight) or value |> check(min_volume=0.01)", self.peek().line, self.peek().col);
+            return out;
+        }
+        while (self.ok) {
+            if (parens && self.accept_sym(")")) { break; }
+            if (!parens && self.peek().kind == "eof") { break; }
+            let t = self.peek();
+            if (t.kind != "ident") {
+                self.fail("E_ARGS", "expected check rule name", "use watertight, min_volume=..., max_volume=..., max_tris=..., min_tris=... or bbox_max=(x,y,z)", t.line, t.col);
+                return out;
+            }
+            self.next();
+            let w = t.text;
+            if (w == "watertight") {
+                if (self.accept_sym("=")) {
+                    out.names.Push(w);
+                    out.exprs.Push(self.parse_expr());
+                } else {
+                    let be = make_expr("bool", t.line, t.col);
+                    be.flag = true;
+                    out.names.Push(w);
+                    out.exprs.Push(be);
+                }
+            } else if (w == "min_volume" || w == "max_volume" || w == "max_tris" || w == "min_tris" || w == "bbox_max") {
+                if (!self.expect_sym("=", "add '=' and expected value after " + w)) { return out; }
+                out.names.Push(w);
+                out.exprs.Push(self.parse_expr());
+            } else {
+                self.fail("E_ARGS", "unknown check rule '" + w + "'", "supported check rules: watertight, min_volume=..., max_volume=..., max_tris=..., min_tris=..., bbox_max=(x,y,z)", t.line, t.col);
+                return out;
+            }
+            if (self.accept_sym(",")) { continue; }
+            if (parens) {
+                if (!self.expect_sym(")", "close check(...) with ')'")) { return out; }
+                break;
+            }
+            break;
+        }
+        if (out.names.Len() == 0 && self.ok) {
+            self.fail("E_ARGS", "check requires at least one rule", "example: check watertight or check min_volume=0.0001", self.peek().line, self.peek().col);
+        }
+        return out;
+    }
+
+    fn parse_primary() -> Expr {
+        let t = self.peek();
+        if (t.kind == "num") {
+            self.next();
+            let e = make_expr("num", t.line, t.col);
+            e.num = t.num;
+            return e;
+        }
+        if (t.kind == "str") {
+            self.next();
+            let e = make_expr("str", t.line, t.col);
+            e.str_val = t.text;
+            return e;
+        }
+        if (t.kind == "ident") {
+            let nx_is_call = (self.pos + 1 < self.tokens.Len()) && self.tokens.Get(self.pos + 1).kind == "sym" && self.tokens.Get(self.pos + 1).text == "(";
+            if (!nx_is_call && (t.text == "true" || t.text == "false")) {
+                self.next();
+                let e = make_expr("bool", t.line, t.col);
+                e.flag = t.text == "true";
+                return e;
+            }
+            self.next();
+            if (nx_is_call) {
+                let e = make_expr("call", t.line, t.col);
+                e.name = t.text;
+                let ca = self.parse_call_args();
+                e.items = ca.pos;
+                e.kw_names = ca.kw_names;
+                e.kw_args = ca.kw_vals;
+                return e;
+            }
+            let e = make_expr("var", t.line, t.col);
+            e.name = t.text;
+            return e;
+        }
+        if (self.accept_sym("(")) {
+            let first = self.parse_expr();
+            if (self.accept_sym(",")) {
+                let le = make_expr("list", t.line, t.col);
+                le.items.Push(first);
+                while (self.ok && !self.peek_sym(")") && self.peek().kind != "eof") {
+                    le.items.Push(self.parse_expr());
+                    if (!self.accept_sym(",")) { break; }
+                }
+                self.expect_sym(")", "close tuple/list with ')'");
+                return le;
+            }
+            self.expect_sym(")", "close parenthesized expression with ')'");
+            return first;
+        }
+        if (self.accept_sym("[")) {
+            let le = make_expr("list", t.line, t.col);
+            if (self.accept_sym("]")) { return le; }
+            while (self.ok) {
+                le.items.Push(self.parse_expr());
+                if (self.accept_sym(",")) { continue; }
+                break;
+            }
+            self.expect_sym("]", "close list with ']'");
+            return le;
+        }
+        self.fail("E_SYNTAX", "expected an expression but found '" + t.text + "'", "expected a number, string, variable, call or (x,y,z) point", t.line, t.col);
+        return make_expr("num", t.line, t.col);
+    }
+
+    fn parse_unary() -> Expr {
+        let t = self.peek();
+        if (self.peek_sym("-") || self.peek_sym("!")) {
+            self.next();
+            let e = make_expr("unary", t.line, t.col);
+            e.name = t.text;
+            e.items.Push(self.parse_unary());
+            return e;
+        }
+        return self.parse_primary();
+    }
+
+    fn parse_mul() -> Expr {
+        var left = self.parse_unary();
+        while (self.ok && (self.peek_sym("*") || self.peek_sym("/"))) {
+            let t = self.next();
+            let e = make_expr("bin", t.line, t.col);
+            e.name = t.text;
+            e.items.Push(left);
+            e.items.Push(self.parse_unary());
+            left = e;
+        }
+        return left;
+    }
+
+    fn parse_add() -> Expr {
+        var left = self.parse_mul();
+        while (self.ok && (self.peek_sym("+") || self.peek_sym("-"))) {
+            let t = self.next();
+            let e = make_expr("bin", t.line, t.col);
+            e.name = t.text;
+            e.items.Push(left);
+            e.items.Push(self.parse_mul());
+            left = e;
+        }
+        return left;
+    }
+
+    fn parse_cmp() -> Expr {
+        var left = self.parse_add();
+        while (self.ok && (self.peek_sym("<") || self.peek_sym(">") || self.peek_sym("<=") || self.peek_sym(">=") || self.peek_sym("==") || self.peek_sym("!="))) {
+            let t = self.next();
+            let e = make_expr("bin", t.line, t.col);
+            e.name = t.text;
+            e.items.Push(left);
+            e.items.Push(self.parse_add());
+            left = e;
+        }
+        return left;
+    }
+
+    fn parse_expr() -> Expr {
+        var left = self.parse_cmp();
+        while (self.ok && self.peek_sym("|>")) {
+            self.next();
+            let t = self.peek();
+            if (t.kind != "ident") {
+                self.fail("E_SYNTAX", "expected operator name after '|>'", "example: value |> translate(dx=0.1)", t.line, t.col);
+                return left;
+            }
+            self.next();
+            let right = make_expr("call", t.line, t.col);
+            right.name = t.text;
+            if (t.text == "check") {
+                let cr = self.parse_check_form(false);
+                right.kw_names = cr.names;
+                right.kw_args = cr.exprs;
+            } else {
+                if (!self.peek_sym("(")) {
+                    self.fail("E_SYNTAX", "expected '(' after pipe operator '" + t.text + "'", "pipe stages must be calls like |> op(args)", t.line, t.col);
+                    return left;
+                }
+                let ca = self.parse_call_args();
+                right.items = ca.pos;
+                right.kw_names = ca.kw_names;
+                right.kw_args = ca.kw_vals;
+            }
+            let pe = make_expr("pipe", t.line, t.col);
+            pe.items.Push(left);
+            pe.items.Push(right);
+            left = pe;
+        }
+        return left;
+    }
+
+    fn parse_stmt() -> StmtAst {
+        let t = self.peek();
+        var st: StmtAst = new_stmt("expr");
+        if (t.kind == "ident" && t.text == "let") {
+            self.next();
+            let nt = self.peek();
+            if (nt.kind != "ident") {
+                self.fail("E_SYNTAX", "expected binding name after 'let'", "example: let w = 0.12", nt.line, nt.col);
+                return st;
+            }
+            self.next();
+            if (!self.expect_sym("=", "add '=' after binding name")) { return st; }
+            st = new_stmt("let");
+            st.name = nt.text;
+            st.expr = self.parse_expr();
+        } else if (t.kind == "ident" && t.text == "part") {
+            self.next();
+            let nt = self.peek();
+            var pname = "";
+            if (nt.kind == "str" || nt.kind == "ident") {
+                pname = nt.text;
+                self.next();
+            } else {
+                self.fail("E_SYNTAX", "expected part name after 'part'", "example: part \"body\" = cylinder(radius=0.05, height=0.1)", nt.line, nt.col);
+                return st;
+            }
+            if (pname == "") {
+                self.fail("E_ARGS", "part name cannot be empty", "give each part a non-empty name", nt.line, nt.col);
+                return st;
+            }
+            if (!self.expect_sym("=", "add '=' after part name")) { return st; }
+            st = new_stmt("part");
+            st.name = pname;
+            st.expr = self.parse_expr();
+        } else if (t.kind == "ident" && t.text == "check") {
+            self.next();
+            let cr = self.parse_check_form(true);
+            st = new_stmt("check");
+            st.rule_names = cr.names;
+            st.rule_exprs = cr.exprs;
+        } else if (t.kind == "ident" && t.text == "units") {
+            self.next();
+            if (!self.expect_sym("(", "write units(\"m\"), units(\"cm\") or units(\"mm\")")) { return st; }
+            let ut = self.peek();
+            if (ut.kind != "str") {
+                self.fail("E_UNIT", "units(...) expects a string unit name", "use units(\"m\"), units(\"cm\") or units(\"mm\")", ut.line, ut.col);
+                return st;
+            }
+            self.next();
+            st = new_stmt("units");
+            st.str_arg = ut.text;
+            if (!self.expect_sym(")", "close units(...) with ')'")) { return st; }
+        } else {
+            st = new_stmt("expr");
+            st.expr = self.parse_expr();
+        }
+        if (self.ok && self.peek().kind != "eof") {
+            let extra = self.peek();
+            self.fail("E_SYNTAX", "unexpected trailing token '" + extra.text + "' on statement", "put separate statements on separate lines or remove stray token", extra.line, extra.col);
+        }
+        return st;
+    }
+}
+
+fn lex_and_parse_line(st: StmtSrc) -> StmtAst {
+    var p = new Parser {
+        tokens: List.New(), pos: 0 as int32, ok: true, code: "", msg: "", hint: "",
+        line: 0 as int32, col: 0 as int32
+    };
+    p.lex(st);
+    if (p.ok) {
+        let ast = p.parse_stmt();
+        if (!p.ok) { return st_err_stmt(p.err_text()); }
+        return ast;
+    }
+    return st_err_stmt(p.err_text());
+}
+
+fn st_err_stmt(err: string) -> StmtAst {
+    let s = new_stmt("err");
+    s.str_arg = err;
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+class Val {
+    kind: string;
+    num: float64;
+    flag: bool;
+    str_val: string;
+    items: List<Val>;
+    m: core.Mesh;
+}
+
+fn v_num(x: float64) -> Val {
+    return new Val { kind: "num", num: x, flag: false, str_val: "", items: List.New(), m: core.new_mesh("") };
+}
+
+fn v_bool(b: bool) -> Val {
+    return new Val { kind: "bool", num: 0.0, flag: b, str_val: "", items: List.New(), m: core.new_mesh("") };
+}
+
+fn v_str(s: string) -> Val {
+    return new Val { kind: "str", num: 0.0, flag: false, str_val: s, items: List.New(), m: core.new_mesh("") };
+}
+
+fn v_mesh(m: core.Mesh) -> Val {
+    return new Val { kind: "mesh", num: 0.0, flag: false, str_val: "", items: List.New(), m: m.clone() };
+}
+
+fn v_none() -> Val {
+    return new Val { kind: "none", num: 0.0, flag: false, str_val: "", items: List.New(), m: core.new_mesh("") };
+}
+
+fn v_list(vs: List<Val>) -> Val {
+    let out: List<Val> = List.New();
+    for i in 0..vs.Len() { out.Push(clone_val(vs.Get(i))); }
+    return new Val { kind: "list", num: 0.0, flag: false, str_val: "", items: out, m: core.new_mesh("") };
+}
+
+fn clone_val(v: Val) -> Val {
+    if (v.kind == "num") { return v_num(v.num); }
+    if (v.kind == "bool") { return v_bool(v.flag); }
+    if (v.kind == "str") { return v_str(v.str_val); }
+    if (v.kind == "mesh") { return v_mesh(v.m); }
+    if (v.kind == "list") { return v_list(v.items); }
+    return v_none();
+}
+
+fn val_brief(v: Val) -> string {
+    if (v.kind == "num") { return fmt_num(v.num); }
+    if (v.kind == "str") { return "\"" + v.str_val + "\""; }
+    if (v.kind == "bool") { return ToString(v.flag); }
+    if (v.kind == "mesh") { return "<mesh>"; }
+    if (v.kind == "list") {
+        var s = "[";
+        for i in 0..v.items.Len() {
+            if (i > 0) { s = s + ","; }
+            s = s + val_brief(v.items.Get(i));
+        }
+        return s + "]";
+    }
+    return "?";
+}
+
+// Resolved call arguments (positional + keyword).
+class Args {
+    self_mesh: Val;
+    pos: List<Val>;
+    kn: List<string>;
+    kv: List<Val>;
+}
+
+fn kw_index(kn: List<string>, kw: string) -> int32 {
+    for i in 0..kn.Len() {
+        if (kn.Get(i) == kw) { return i as int32; }
+    }
+    return -1 as int32;
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator
+// ---------------------------------------------------------------------------
+
+class Evaluator {
+    scene: core.Scene;
+    strict: bool;
+    max_stage: int32;
+    trace_on: bool;
+    seq: int32;
+    names: List<string>;
+    vals: List<Val>;
+    failed: bool;
+
+    fn fail(code: string, msg: string, hint: string, line: int32, col: int32) {
+        if (self.failed) { return; }
+        self.failed = true;
+        let text = "line " + ToString(line as int64) + " col " + ToString(col as int64) +
+            " [" + code + "]: " + msg + "\nhint: " + hint;
+        self.scene.set_err(text);
+    }
+
+    fn find_val(name: string) -> Val {
+        for i in 0..self.names.Len() {
+            if (self.names.Get(i) == name) { return clone_val(self.vals.Get(i)); }
+        }
+        return v_num(0.0);
+    }
+
+    fn has_val(name: string) -> bool {
+        for i in 0..self.names.Len() {
+            if (self.names.Get(i) == name) { return true; }
+        }
+        return false;
+    }
+
+    fn bind(name: string, v: Val) {
+        let c = clone_val(v);
+        var idx: int32 = -1;
+        for i in 0..self.names.Len() {
+            if (self.names.Get(i) == name) { idx = i as int32; }
+        }
+        if (idx >= 0) { self.vals.Set(idx, c); }
+        else { self.names.Push(name); self.vals.Push(c); }
+    }
+
+    // ---- argument extraction helpers ----
+
+    fn arg_val(ev: Evaluator, args: Args, kw: string, idx: int32) -> Val {
+        let ki = kw_index(args.kn, kw);
+        if (ki >= 0) { return clone_val(args.kv.Get(ki)); }
+        if (idx >= 0 && idx < args.pos.Len()) { return clone_val(args.pos.Get(idx)); }
+        return v_num(0.0);
+    }
+
+    fn arg_num(ev: Evaluator, args: Args, kw: string, idx: int32, def: float64, label: string) -> float64 {
+        let v = self.arg_val(ev, args, kw, idx);
+        if (v.kind == "num") { return v.num; }
+        if (idx < 0 && ki_missing(args, kw)) { return def; }
+        ev.fail("E_ARGS", "argument '" + kw + "' for " + label + " must be a number, got " + v.kind, "pass a numeric value for " + kw, 0 as int32, 0 as int32);
+        return def;
+    }
+
+    fn arg_int(ev: Evaluator, args: Args, kw: string, idx: int32, def: int32, label: string) -> int32 {
+        let n = self.arg_num(ev, args, kw, idx, def as float64, label);
+        return Math.Round(n) as int32;
+    }
+
+    fn arg_str(ev: Evaluator, args: Args, kw: string, idx: int32, def: string) -> string {
+        let v = self.arg_val(ev, args, kw, idx);
+        if (v.kind == "str") { return v.str_val; }
+        return def;
+    }
+
+    fn arg_list(ev: Evaluator, args: Args, kw: string, idx: int32) -> Val {
+        let v = self.arg_val(ev, args, kw, idx);
+        return v;
+    }
+
+    fn check_extra_kws(kn: List<string>, allowed: List<string>) -> string {
+        for i in 0..kn.Len() {
+            let kw = kn.Get(i);
+            var found = false;
+            for j in 0..allowed.Len() {
+                if (allowed.Get(j) == kw) { found = true; break; }
+            }
+            if (!found) { return kw; }
+        }
+        return "";
+    }
+
+    // ---- expression evaluation ----
+
+    fn eval_expr(e: Expr) -> Val {
+        if (self.failed) { return v_num(0.0); }
+        if (e.kind == "num") { return v_num(e.num); }
+        if (e.kind == "bool") { return v_bool(e.flag); }
+        if (e.kind == "str") { return v_str(e.str_val); }
+        if (e.kind == "var") {
+            if (e.name == "pi") { return v_num(core.pi()); }
+            if (self.has_val(e.name)) { return self.find_val(e.name); }
+            self.fail("E_UNKNOWN_VAR", "undefined variable '" + e.name + "'", "add let " + e.name + " = <value> before using it", e.line, e.col);
+            return v_num(0.0);
+        }
+        if (e.kind == "list") {
+            let items: List<Val> = List.New();
+            for i in 0..e.items.Len() {
+                items.Push(self.eval_expr(e.items.Get(i)));
+                if (self.failed) { return v_list(items); }
+            }
+            return v_list(items);
+        }
+        if (e.kind == "unary") {
+            let c = self.eval_expr(e.items.Get(0));
+            if (self.failed) { return c; }
+            if (e.name == "-") {
+                if (c.kind != "num") { self.fail("E_ARGS", "unary '-' needs a number", "use -<number>", e.line, e.col); return v_num(0.0); }
+                return v_num(-c.num);
+            }
+            if (e.name == "!") {
+                if (c.kind != "bool") { self.fail("E_ARGS", "unary '!' needs a boolean", "use !<true|false>", e.line, e.col); return v_bool(false); }
+                return v_bool(!c.flag);
+            }
+            self.fail("E_SYNTAX", "unknown unary operator '" + e.name + "'", "use - or !", e.line, e.col);
+            return v_num(0.0);
+        }
+        if (e.kind == "bin") {
+            let a = self.eval_expr(e.items.Get(0));
+            if (self.failed) { return a; }
+            let b = self.eval_expr(e.items.Get(1));
+            if (self.failed) { return b; }
+            return self.eval_bin(e.name, a, b, e.line, e.col);
+        }
+        if (e.kind == "call") {
+            return self.eval_call(e, v_none());
+        }
+        if (e.kind == "pipe") {
+            // Evaluated through the pipeline runner (statements).
+            return self.eval_pipeline(e, "expr");
+        }
+        self.fail("E_SYNTAX", "unknown expression kind '" + e.kind + "'", "review the expression", e.line, e.col);
+        return v_num(0.0);
+    }
+
+    fn eval_bin(op: string, a: Val, b: Val, line: int32, col: int32) -> Val {
+        if (op == "+" || op == "-" || op == "*" || op == "/") {
+            if (a.kind != "num" || b.kind != "num") {
+                self.fail("E_ARGS", "arithmetic '" + op + "' needs numbers", "use numeric operands", line, col);
+                return v_num(0.0);
+            }
+            if (op == "+") { return v_num(a.num + b.num); }
+            if (op == "-") { return v_num(a.num - b.num); }
+            if (op == "*") { return v_num(a.num * b.num); }
+            if (b.num == 0.0) {
+                self.fail("E_VALUE", "division by zero", "use a non-zero divisor", line, col);
+                return v_num(0.0);
+            }
+            return v_num(a.num / b.num);
+        }
+        var cmp = false;
+        if (op == "<") { cmp = a.num < b.num; }
+        else if (op == ">") { cmp = a.num > b.num; }
+        else if (op == "<=") { cmp = a.num <= b.num; }
+        else if (op == ">=") { cmp = a.num >= b.num; }
+        else if (op == "==") { cmp = values_equal(a, b); }
+        else if (op == "!=") { cmp = !values_equal(a, b); }
+        else {
+            self.fail("E_SYNTAX", "unknown operator '" + op + "'", "use + - * / < > <= >= == !=", line, col);
+            return v_bool(false);
+        }
+        if (op == "<" || op == ">" || op == "<=" || op == ">=") {
+            if (a.kind != "num" || b.kind != "num") {
+                self.fail("E_ARGS", "comparison '" + op + "' needs numbers", "use numeric operands", line, col);
+                return v_bool(false);
+            }
+        }
+        return v_bool(cmp);
+    }
+
+    // ---- pipeline runner with trace and max_stage ----
+
+    fn eval_pipeline(e: Expr, label: string) -> Val {
+        var raw: List<Expr> = List.New();
+        var cur = clone_expr(e);
+        while (cur.kind == "pipe") {
+            raw.Push(clone_expr(cur.items.Get(1)));
+            cur = clone_expr(cur.items.Get(0));
+        }
+        var stages: List<Expr> = List.New();
+        for i in (raw.Len() - 1)..0 {
+            stages.Push(raw.Get(i));
+        }
+        let base = self.eval_expr(cur);
+        if (self.failed) { return base; }
+
+        var current = base;
+        if (current.kind != "mesh" && stages.Len() > 0) {
+            self.fail("E_ARGS", "pipe stage expects a mesh, got " + current.kind, "start the pipeline from a mesh constructor or part", cur.line, cur.col);
+            return current;
+        }
+
+        // stage 0 trace
+        if (self.trace_on) {
+            let op = self.base_op_name(cur);
+            let args_sum = call_args_summary(cur);
+            self.record_trace(label, 0 as int32, op, args_sum, current.m, current.m, 0 as int64);
+        }
+
+        var k: int32 = 0;
+        while (k < stages.Len()) {
+            if (self.max_stage >= 0 && k > self.max_stage) { break; }
+            let call = stages.Get(k);
+            let before = current.m.clone();
+            let t0 = os.monotonic_ms();
+            current = self.eval_call(call, current);
+            let ms = os.monotonic_ms() - t0;
+            if (self.failed) { return current; }
+            if (self.trace_on) {
+                self.record_trace(label, k + 1, call.name, call_args_summary(call), before, current.m, ms);
+            }
+            k = k + 1;
+        }
+        return current;
+    }
+
+    fn base_op_name(e: Expr) -> string {
+        if (e.kind == "call") { return e.name; }
+        if (e.kind == "var") { return e.name; }
+        return "expr";
+    }
+
+    fn record_trace(label: string, stage: int32, op: string, args_sum: string, before: core.Mesh, after: core.Mesh, ms: int64) {
+        self.seq = self.seq + 1;
+        let bs = core.compute_stats(before);
+        let as_ = core.compute_stats(after);
+        let vol = Math.Abs(as_.vol);
+        let j = r#"{"seq":"# + ToString(self.seq as int64)
+            + r#","pipeline":"# + fsutil.json_quote(label)
+            + r#","stage":"# + ToString(stage as int64)
+            + r#","op":"# + fsutil.json_quote(op)
+            + r#","args":"# + fsutil.json_quote(args_sum)
+            + r#","in_v":"# + ToString(bs.v as int64)
+            + r#","in_t":"# + ToString(bs.t as int64)
+            + r#","v":"# + ToString(as_.v as int64)
+            + r#","t":"# + ToString(as_.t as int64)
+            + r#","in_bbox_min":"# + fsutil.json_quote(vec_str(bs.minx, bs.miny, bs.minz))
+            + r#","in_bbox_max":"# + fsutil.json_quote(vec_str(bs.maxx, bs.maxy, bs.maxz))
+            + r#","out_bbox_min":"# + fsutil.json_quote(vec_str(as_.minx, as_.miny, as_.minz))
+            + r#","out_bbox_max":"# + fsutil.json_quote(vec_str(as_.maxx, as_.maxy, as_.maxz))
+            + r#","volume":"# + fmt_num(vol)
+            + r#","boundary_edges":"# + ToString(as_.boundary as int64)
+            + r#","watertight":"# + (if_bool(as_.watertight, "true", "false"))
+            + r#","mesh_hash":"# + fsutil.json_quote(diag.mesh_hash(after))
+            + r#","ms":"# + ToString(ms)
+            + r#"}"#;
+        self.scene.obs.Push("trace:" + j);
+    }
+
+    // ---- call dispatch ----
+
+    fn eval_call(call: Expr, self_mesh: Val) -> Val {
+        var args = self.collect_args(call, self_mesh);
+        let name = call.name;
+
+        // math / query functions
+        if (name == "sqrt" || name == "abs" || name == "sin" || name == "cos" || name == "tan" ||
+            name == "floor" || name == "ceil" || name == "pow" || name == "min" || name == "max") {
+            return self.eval_math(name, args, call.line, call.col);
+        }
+        if (name == "volume" || name == "area" || name == "tris") {
+            return self.eval_query(name, args, call.line, call.col);
+        }
+
+        // primitives
+        if (name == "box") { return self.eval_box(args); }
+        if (name == "cylinder" || name == "cyl") { return self.eval_cylinder(args); }
+        if (name == "cone") { return self.eval_cone(args); }
+        if (name == "sphere") { return self.eval_sphere(args); }
+        if (name == "torus") { return self.eval_torus(args); }
+        if (name == "pipe") { return self.eval_pipe(args); }
+        if (name == "polygon") { return self.eval_polygon(args); }
+        if (name == "extrude") { return self.eval_extrude(args); }
+        if (name == "gear") { return self.eval_gear(args); }
+
+        // mesh operators
+        if (name == "translate" || name == "move") { return self.eval_translate(args); }
+        if (name == "rotate") { return self.eval_rotate(args); }
+        if (name == "scale") { return self.eval_scale(args); }
+        if (name == "mirror") { return self.eval_mirror(args, false); }
+        if (name == "mirror_both") { return self.eval_mirror(args, true); }
+        if (name == "union" || name == "add") { return self.eval_union(args); }
+        if (name == "cut" || name == "subtract") { return self.eval_cut(args); }
+        if (name == "intersect") { return self.eval_intersect(args); }
+        if (name == "join" || name == "combine") { return self.eval_join(args); }
+        if (name == "array") { return self.eval_array(args); }
+        if (name == "radial") { return self.eval_radial(args); }
+        if (name == "place_z0" || name == "align_z0") { return self.eval_place_z0(args); }
+        if (name == "center") { return self.eval_center(args); }
+
+        // materials
+        if (name == "material") { return self.eval_material(args); }
+        if (name == "color") { return self.eval_color(args); }
+
+        // check stage: returns mesh unchanged
+        if (name == "check") {
+            if (self_mesh.kind != "mesh") {
+                self.fail("E_CHECK", "check needs a mesh part first", "define a part \"name\" = ... before check", call.line, call.col);
+                return v_mesh(core.new_mesh(""));
+            }
+            let mm = self_mesh.m.clone();
+            self.eval_check(mm, call.kw_names, call.kw_args, call.line, call.col);
+            return clone_val(self_mesh);
+        }
+
+        self.fail("E_UNKNOWN_FN", "unknown function '" + name + "'", "use a vbuilder-pipe constructor, operator, math function or check rule", call.line, call.col);
+        return v_mesh(core.new_mesh(""));
+    }
+
+    fn collect_args(call: Expr, self_mesh: Val) -> Args {
+        let out = new Args { self_mesh: clone_val(self_mesh), pos: List.New(), kn: List.New(), kv: List.New() };
+        for i in 0..call.items.Len() { out.pos.Push(self.eval_expr(call.items.Get(i))); }
+        for i in 0..call.kw_names.Len() {
+            out.kn.Push(call.kw_names.Get(i));
+            out.kv.Push(self.eval_expr(call.kw_args.Get(i)));
+        }
+        return out;
+    }
+
+    // ---- math / queries ----
+
+    fn eval_math(name: string, args: Args, line: int32, col: int32) -> Val {
+        let a = self.arg_val(self, args, "", 0);
+        if (a.kind != "num") { self.fail("E_ARGS", name + "() needs a number", "pass a numeric argument", line, col); return v_num(0.0); }
+        if (name == "min" || name == "max") {
+            let b = self.arg_val(self, args, "", 1);
+            if (b.kind != "num") { self.fail("E_ARGS", name + "() needs two numbers", "pass two numeric arguments", line, col); return v_num(0.0); }
+            if (name == "min") { return v_num(Math.Min(a.num, b.num)); }
+            return v_num(Math.Max(a.num, b.num));
+        }
+        if (name == "pow") {
+            let b = self.arg_val(self, args, "", 1);
+            if (b.kind != "num") { self.fail("E_ARGS", "pow() needs two numbers", "pass base and exponent", line, col); return v_num(0.0); }
+            return v_num(Math.Pow(a.num, b.num));
+        }
+        if (name == "sqrt") { return v_num(Math.Sqrt(a.num)); }
+        if (name == "abs") { return v_num(Math.Abs(a.num)); }
+        if (name == "floor") { return v_num(Math.Floor(a.num)); }
+        if (name == "ceil") { return v_num(Math.Ceil(a.num)); }
+        // trig: input in degrees
+        let k = core.deg2rad();
+        if (name == "sin") { return v_num(Math.Sin(a.num * k)); }
+        if (name == "cos") { return v_num(Math.Cos(a.num * k)); }
+        return v_num(Math.Tan(a.num * k));
+    }
+
+    fn eval_query(name: string, args: Args, line: int32, col: int32) -> Val {
+        let v = self.arg_val(self, args, "", 0);
+        if (v.kind != "mesh") { self.fail("E_ARGS", name + "() needs a mesh", "pass a mesh part", line, col); return v_num(0.0); }
+        let st = core.compute_stats(v.m);
+        if (name == "volume") { return v_num(Math.Abs(st.vol)); }
+        if (name == "area") { return v_num(st.area); }
+        return v_num(st.t as float64);
+    }
+
+    // ---- primitives ----
+
+    fn require_num(ev: Evaluator, args: Args, kw: string, idx: int32, label: string) -> float64 {
+        let v = self.arg_val(ev, args, kw, idx);
+        if (v.kind != "num") {
+            ev.fail("E_ARGS", label + " must be a number, got " + v.kind, "pass a numeric " + kw, 0 as int32, 0 as int32);
+            return 0.0;
+        }
+        return v.num;
+    }
+
+    fn require_positive(ev: Evaluator, x: float64, label: string, line: int32, col: int32) {
+        if (x <= 0.0) {
+            ev.fail("E_VALUE", label + " must be > 0, got " + fmt_num(x), "use a positive " + label, line, col);
+        }
+    }
+
+    fn apply_placement(ev: Evaluator, m: core.Mesh, args: Args, line: int32, col: int32) -> core.Mesh {
+        var out = m.clone();
+        // rot=(rx,ry,rz)
+        if (kw_index(args.kn, "rot") >= 0) {
+            let p = self.arg_list(ev, args, "rot", -1);
+            if (!is_num_point(p, 2, 3)) {
+                ev.fail("E_ARGS", "rot must be a (rx,ry,rz) point", "use rot=(0,0,90)", line, col);
+                return out;
+            }
+            var rx = 0.0; var ry = 0.0; var rz = 0.0;
+            rx = p.items.Get(0).num;
+            ry = p.items.Get(1).num;
+            if (p.items.Len() >= 3) { rz = p.items.Get(2).num; }
+            out = ops.rotate(out, rx, ry, rz);
+        }
+        // z0=<num>
+        if (kw_index(args.kn, "z0") >= 0) {
+            let z = self.require_num(ev, args, "z0", -1, "z0");
+            if (!ev.failed) { out = ops.place_z0(out, z); }
+        }
+        // at=(x,y) / at=(x,y,z) / at=[(x,y), ...]
+        if (kw_index(args.kn, "at") >= 0) {
+            let av = self.arg_list(ev, args, "at", -1);
+            if (av.kind == "list" && av.items.Len() > 0 && av.items.Get(0).kind == "list") {
+                let placed = core.new_mesh(out.name);
+                placed.copy_material_from(out);
+                for i in 0..av.items.Len() {
+                    let pt = av.items.Get(i);
+                    if (!is_num_point(pt, 2, 3)) {
+                        ev.fail("E_ARGS", "at points must be (x,y) or (x,y,z)", "use at=[(0,0), (1,0)]", line, col);
+                        return out;
+                    }
+                    var px = pt.items.Get(0).num;
+                    var py = pt.items.Get(1).num;
+                    var pz = 0.0;
+                    if (pt.items.Len() >= 3) { pz = pt.items.Get(2).num; }
+                    placed.append(ops.translate(out, px, py, pz));
+                }
+                out = placed;
+            } else {
+                if (!is_num_point(av, 2, 3)) {
+                    ev.fail("E_ARGS", "at must be a (x,y) or (x,y,z) point", "use at=(0.1, 0.2)", line, col);
+                    return out;
+                }
+                var px = av.items.Get(0).num;
+                var py = av.items.Get(1).num;
+                var pz = 0.0;
+                if (av.items.Len() >= 3) { pz = av.items.Get(2).num; }
+                out = ops.translate(out, px, py, pz);
+            }
+        }
+        return out;
+    }
+
+    fn eval_box(args: Args) -> Val {
+        let w = self.require_num(self, args, "width", 0, "width");
+        let d = self.require_num(self, args, "depth", 1, "depth");
+        let h = self.require_num(self, args, "height", 2, "height");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        self.require_positive(self, w, "width", 0 as int32, 0 as int32);
+        self.require_positive(self, d, "depth", 0 as int32, 0 as int32);
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("width"); allowed.Push("depth"); allowed.Push("height");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for box", "use width, depth, height, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.box(w, d, h);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_cylinder(args: Args) -> Val {
+        let r = self.require_num(self, args, "radius", 0, "radius");
+        let h = self.require_num(self, args, "height", 1, "height");
+        let seg = self.arg_int(self, args, "segments", 2, 32, "segments");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("radius"); allowed.Push("height"); allowed.Push("segments");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cylinder", "use radius, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.cyl(r, h, seg);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_cone(args: Args) -> Val {
+        let r1 = self.require_num(self, args, "radius1", 0, "radius1");
+        let r2 = self.require_num(self, args, "radius2", 1, "radius2");
+        let h = self.require_num(self, args, "height", 2, "height");
+        let seg = self.arg_int(self, args, "segments", 3, 32, "segments");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (r1 < 0.0 || r2 < 0.0) { self.fail("E_VALUE", "cone radii must be >= 0", "use non-negative radius1 and radius2", 0 as int32, 0 as int32); }
+        if (r1 <= 0.0 && r2 <= 0.0) { self.fail("E_VALUE", "cone needs at least one positive radius", "use a positive radius1 or radius2", 0 as int32, 0 as int32); }
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("radius1"); allowed.Push("radius2"); allowed.Push("height"); allowed.Push("segments");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for cone", "use radius1, radius2, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.cone(r1, r2, h, seg);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_sphere(args: Args) -> Val {
+        let r = self.require_num(self, args, "radius", 0, "radius");
+        let seg = self.arg_int(self, args, "segments", 1, 32, "segments");
+        let rings = self.arg_int(self, args, "rings", 2, 16, "rings");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (rings < 3) { self.fail("E_VALUE", "rings must be an integer >= 3, got " + ToString(rings as int64), "use rings >= 3", 0 as int32, 0 as int32); }
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("radius"); allowed.Push("segments"); allowed.Push("rings");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for sphere", "use radius, segments, rings, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.sphere(r, seg, rings);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_torus(args: Args) -> Val {
+        let R = self.require_num(self, args, "major_radius", 0, "major_radius");
+        let r = self.require_num(self, args, "minor_radius", 1, "minor_radius");
+        let mj = self.arg_int(self, args, "major_segments", 2, 40, "major_segments");
+        let mn = self.arg_int(self, args, "minor_segments", 3, 20, "minor_segments");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (r <= 0.0) { self.fail("E_VALUE", "minor_radius must be > 0", "use a positive minor radius", 0 as int32, 0 as int32); }
+        if (!(R > r)) { self.fail("E_VALUE", "major_radius must be > minor_radius", "increase major_radius or decrease minor_radius", 0 as int32, 0 as int32); }
+        if (mj < 6) { self.fail("E_VALUE", "major_segments must be an integer >= 6, got " + ToString(mj as int64), "use major_segments >= 6", 0 as int32, 0 as int32); }
+        if (mn < 3) { self.fail("E_VALUE", "minor_segments must be an integer >= 3, got " + ToString(mn as int64), "use minor_segments >= 3", 0 as int32, 0 as int32); }
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("major_radius"); allowed.Push("minor_radius"); allowed.Push("major_segments"); allowed.Push("minor_segments");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for torus", "use major_radius, minor_radius, major_segments, minor_segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.torus(R, r, mj, mn);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_pipe(args: Args) -> Val {
+        let ro = self.require_num(self, args, "outer_radius", 0, "outer_radius");
+        let ri = self.require_num(self, args, "inner_radius", 1, "inner_radius");
+        let h = self.require_num(self, args, "height", 2, "height");
+        let seg = self.arg_int(self, args, "segments", 3, 32, "segments");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (ri <= 0.0) { self.fail("E_VALUE", "inner_radius must be > 0", "use a positive inner radius", 0 as int32, 0 as int32); }
+        if (!(ro > ri)) { self.fail("E_VALUE", "outer_radius must be > inner_radius", "increase outer_radius or decrease inner_radius", 0 as int32, 0 as int32); }
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (seg < 6) { self.fail("E_VALUE", "segments must be an integer >= 6, got " + ToString(seg as int64), "use segments >= 6", 0 as int32, 0 as int32); }
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("outer_radius"); allowed.Push("inner_radius"); allowed.Push("height"); allowed.Push("segments");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for pipe", "use outer_radius, inner_radius, height, segments, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.pipe(ro, ri, h, seg);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_polygon(args: Args) -> Val {
+        let sides = self.arg_int(self, args, "sides", 0, 3, "sides");
+        let r = self.require_num(self, args, "radius", 1, "radius");
+        let h = self.require_num(self, args, "height", 2, "height");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (sides < 3) { self.fail("E_VALUE", "sides must be an integer >= 3, got " + ToString(sides as int64), "use sides >= 3", 0 as int32, 0 as int32); }
+        self.require_positive(self, r, "radius", 0 as int32, 0 as int32);
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("sides"); allowed.Push("radius"); allowed.Push("height");
+        allowed.Push("rot"); allowed.Push("z0"); allowed.Push("at");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for polygon", "use sides, radius, height, rot, z0, at", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let flat: List<float64> = List.New();
+        for k in 0..sides {
+            let ang = 2.0 * core.pi() * (k as float64) / (sides as float64);
+            flat.Push(r * Math.Cos(ang));
+            flat.Push(r * Math.Sin(ang));
+        }
+        let m = prim.extrude2d(flat, -h / 2.0, h / 2.0);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    fn eval_extrude(args: Args) -> Val {
+        let pts = self.arg_list(self, args, "points", 0);
+        let h = self.require_num(self, args, "height", 1, "height");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (pts.kind != "list" || pts.items.Len() < 3) {
+            self.fail("E_VALUE", "extrude needs at least 3 outline points", "pass a list like [(0,0), (1,0), (1,1)]", 0 as int32, 0 as int32);
+            return v_mesh(core.new_mesh(""));
+        }
+        // Validate points are numbers and build flat list.
+        var flat: List<float64> = List.New();
+        var v3pts: List<core.V3> = List.New();
+        for i in 0..pts.items.Len() {
+            let p = pts.items.Get(i);
+            if (p.kind != "list" || !is_num_point(p, 2, 3)) {
+                self.fail("E_VALUE", "extrude points must be (x,y) pairs", "use [(0,0), (1,0), (1,1)]", 0 as int32, 0 as int32);
+                return v_mesh(core.new_mesh(""));
+            }
+            let px = p.items.Get(0).num;
+            let py = p.items.Get(1).num;
+            flat.Push(px); flat.Push(py);
+            v3pts.Push(core.v3(px, py, 0.0));
+        }
+        if (poly_self_intersects(v3pts)) {
+            if (self.strict) {
+                self.fail("E_VALUE", "extrude outline self-intersects", "fix self-intersecting outline points", 0 as int32, 0 as int32);
+                return v_mesh(core.new_mesh(""));
+            }
+            self.scene.obs.Push("warn: extrude outline self-intersects");
+        }
+        let m = prim.extrude2d(flat, 0.0, h);
+        if (m.tcount() == 0) {
+            self.fail("E_VALUE", "extrude produced no triangles (degenerate outline)", "use a non-flat, non-collinear outline", 0 as int32, 0 as int32);
+            return v_mesh(core.new_mesh(""));
+        }
+        let allowed: List<string> = List.New();
+        allowed.Push("points"); allowed.Push("height");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for extrude", "use points, height", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        return v_mesh(m);
+    }
+
+    fn eval_gear(args: Args) -> Val {
+        let teeth = self.arg_int(self, args, "teeth", 0, 8, "teeth");
+        let module = self.require_num(self, args, "module", 1, "module");
+        let h = self.require_num(self, args, "height", 2, "height");
+        let bore = self.arg_num(self, args, "bore", 3, 0.0, "bore");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (teeth < 3) { self.fail("E_VALUE", "teeth must be an integer >= 3, got " + ToString(teeth as int64), "use teeth >= 3", 0 as int32, 0 as int32); }
+        self.require_positive(self, module, "module", 0 as int32, 0 as int32);
+        self.require_positive(self, h, "height", 0 as int32, 0 as int32);
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let allowed: List<string> = List.New();
+        allowed.Push("teeth"); allowed.Push("module"); allowed.Push("height"); allowed.Push("bore");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for gear", "use teeth, module, height, bore", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let m = prim.gear(teeth, module, h, bore);
+        return v_mesh(self.apply_placement(self, m, args, 0 as int32, 0 as int32));
+    }
+
+    // ---- mesh operators ----
+
+    fn need_mesh(args: Args, label: string) -> Val {
+        let v = self.arg_val(self, args, "", 0);
+        if (v.kind != "mesh") {
+            self.fail("E_ARGS", label + " needs a mesh, got " + v.kind, "start from a mesh part or constructor", 0 as int32, 0 as int32);
+            return v_mesh(core.new_mesh(""));
+        }
+        return v;
+    }
+
+    fn eval_translate(args: Args) -> Val {
+        let m = self.need_mesh(args, "translate");
+        if (self.failed) { return m; }
+        let dx = self.arg_num(self, args, "dx", 1, 0.0, "dx");
+        let dy = self.arg_num(self, args, "dy", 2, 0.0, "dy");
+        let dz = self.arg_num(self, args, "dz", 3, 0.0, "dz");
+        if (self.failed) { return m; }
+        let allowed: List<string> = List.New();
+        allowed.Push("dx"); allowed.Push("dy"); allowed.Push("dz");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for translate", "use dx, dy, dz", 0 as int32, 0 as int32); return m; }
+        return v_mesh(ops.translate(m.m, dx, dy, dz));
+    }
+
+    fn eval_rotate(args: Args) -> Val {
+        let m = self.need_mesh(args, "rotate");
+        if (self.failed) { return m; }
+        let rx = self.arg_num(self, args, "rx", 1, 0.0, "rx");
+        let ry = self.arg_num(self, args, "ry", 2, 0.0, "ry");
+        let rz = self.arg_num(self, args, "rz", 3, 0.0, "rz");
+        let ov = self.arg_list(self, args, "origin", -1);
+        if (self.failed) { return m; }
+        var ox = 0.0; var oy = 0.0; var oz = 0.0;
+        if (ov.kind == "list" && is_num_point(ov, 2, 3)) {
+            ox = ov.items.Get(0).num;
+            oy = ov.items.Get(1).num;
+            if (ov.items.Len() >= 3) { oz = ov.items.Get(2).num; }
+        }
+        let allowed: List<string> = List.New();
+        allowed.Push("rx"); allowed.Push("ry"); allowed.Push("rz"); allowed.Push("origin");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for rotate", "use rx, ry, rz, origin", 0 as int32, 0 as int32); return m; }
+        let t = ops.translate(m.m, -ox, -oy, -oz);
+        let r = ops.rotate(t, rx, ry, rz);
+        return v_mesh(ops.translate(r, ox, oy, oz));
+    }
+
+    fn eval_scale(args: Args) -> Val {
+        let m = self.need_mesh(args, "scale");
+        if (self.failed) { return m; }
+        var sx = 1.0; var sy = 1.0; var sz = 1.0;
+        if (kw_index(args.kn, "sx") >= 0 || kw_index(args.kn, "sy") >= 0 || kw_index(args.kn, "sz") >= 0) {
+            sx = self.arg_num(self, args, "sx", -1, 1.0, "sx");
+            sy = self.arg_num(self, args, "sy", -1, 1.0, "sy");
+            sz = self.arg_num(self, args, "sz", -1, 1.0, "sz");
+        } else if (args.pos.Len() >= 3) {
+            // pos[0] is the incoming mesh; two or more mesh-free args -> non-uniform scale.
+            sx = self.arg_num(self, args, "", 1, 1.0, "sx");
+            sy = self.arg_num(self, args, "", 2, 1.0, "sy");
+            sz = self.arg_num(self, args, "", 3, 1.0, "sz");
+        } else {
+            let s = self.arg_num(self, args, "", 1, 1.0, "scale");
+            sx = s; sy = s; sz = s;
+        }
+        if (self.failed) { return m; }
+        let allowed: List<string> = List.New();
+        allowed.Push("sx"); allowed.Push("sy"); allowed.Push("sz");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for scale", "use scale(s), scale(sx,sy,sz) or sx=, sy=, sz=", 0 as int32, 0 as int32); return m; }
+        return v_mesh(ops.scale(m.m, sx, sy, sz));
+    }
+
+    fn eval_mirror(args: Args, both: bool) -> Val {
+        let m = self.need_mesh(args, "mirror");
+        if (self.failed) { return m; }
+        let axis = self.arg_str(self, args, "axis", 1, "x");
+        var a = axis.ToLower();
+        if (a != "x" && a != "y" && a != "z") {
+            self.fail("E_VALUE", "mirror axis must be \"x\", \"y\" or \"z\", got '" + axis + "'", "use axis=\"x\"|\"y\"|\"z\"", 0 as int32, 0 as int32);
+            return m;
+        }
+        let allowed: List<string> = List.New();
+        allowed.Push("axis");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for mirror", "use axis", 0 as int32, 0 as int32); return m; }
+        if (both) { return v_mesh(ops.mirror_add(m.m, a)); }
+        return v_mesh(ops.mirror(m.m, a));
+    }
+
+    fn mesh_at(args: Args, idx: int32) -> Val {
+        return self.arg_val(self, args, "", idx);
+    }
+
+    fn eval_union(args: Args) -> Val {
+        if (args.pos.Len() < 2) { self.fail("E_ARGS", "union needs at least 2 meshes", "pass union(a, b) or join two parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var acc = self.mesh_at(args, 0);
+        if (acc.kind != "mesh") { self.fail("E_ARGS", "union first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var i: int32 = 1;
+        while (i < args.pos.Len()) {
+            let b = self.mesh_at(args, i);
+            if (b.kind != "mesh") { self.fail("E_ARGS", "union argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts to union", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+            acc = v_mesh(csg.union(acc.m, b.m));
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    fn eval_cut(args: Args) -> Val {
+        if (args.pos.Len() < 2) { self.fail("E_ARGS", "cut needs a target and at least 1 cutter", "pass cut(body, cutter)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var acc = self.mesh_at(args, 0);
+        if (acc.kind != "mesh") { self.fail("E_ARGS", "cut first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var i: int32 = 1;
+        while (i < args.pos.Len()) {
+            let b = self.mesh_at(args, i);
+            if (b.kind != "mesh") { self.fail("E_ARGS", "cut cutter " + ToString(i as int64) + " must be a mesh", "pass mesh cutters", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+            if (!bbox_overlap(acc.m, b.m)) {
+                self.scene.obs.Push("warn: cut cutter does not overlap body");
+            } else {
+                acc = v_mesh(csg.cut(acc.m, b.m));
+            }
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    fn eval_intersect(args: Args) -> Val {
+        if (args.pos.Len() < 2) { self.fail("E_ARGS", "intersect needs 2 meshes", "pass intersect(a, b)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        let a = self.mesh_at(args, 0);
+        let b = self.mesh_at(args, 1);
+        if (a.kind != "mesh" || b.kind != "mesh") { self.fail("E_ARGS", "intersect arguments must be meshes", "pass mesh parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        return v_mesh(csg.intersect(a.m, b.m));
+    }
+
+    fn eval_join(args: Args) -> Val {
+        if (args.pos.Len() < 2) { self.fail("E_ARGS", "join needs at least 2 meshes", "pass join(a, b)", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var acc = self.mesh_at(args, 0);
+        if (acc.kind != "mesh") { self.fail("E_ARGS", "join first argument must be a mesh", "start from a mesh part", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+        var i: int32 = 1;
+        while (i < args.pos.Len()) {
+            let b = self.mesh_at(args, i);
+            if (b.kind != "mesh") { self.fail("E_ARGS", "join argument " + ToString(i as int64) + " must be a mesh", "pass mesh parts", 0 as int32, 0 as int32); return v_mesh(core.new_mesh("")); }
+            acc.m.append(b.m);
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    fn eval_array(args: Args) -> Val {
+        let m = self.need_mesh(args, "array");
+        if (self.failed) { return m; }
+        let count = self.arg_int(self, args, "count", 0, 1, "count");
+        let dx = self.arg_num(self, args, "dx", 1, 0.0, "dx");
+        let dy = self.arg_num(self, args, "dy", 2, 0.0, "dy");
+        let dz = self.arg_num(self, args, "dz", 3, 0.0, "dz");
+        if (self.failed) { return m; }
+        if (count < 1) { self.fail("E_VALUE", "array count must be >= 1, got " + ToString(count as int64), "use count >= 1", 0 as int32, 0 as int32); return m; }
+        let allowed: List<string> = List.New();
+        allowed.Push("count"); allowed.Push("dx"); allowed.Push("dy"); allowed.Push("dz");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for array", "use count, dx, dy, dz", 0 as int32, 0 as int32); return m; }
+        return v_mesh(ops.array_linear(m.m, count, dx, dy, dz));
+    }
+
+    fn eval_radial(args: Args) -> Val {
+        let m = self.need_mesh(args, "radial");
+        if (self.failed) { return m; }
+        let count = self.arg_int(self, args, "count", 0, 1, "count");
+        let radius = self.arg_num(self, args, "radius", 1, 0.0, "radius");
+        if (self.failed) { return m; }
+        if (count < 1) { self.fail("E_VALUE", "radial count must be >= 1, got " + ToString(count as int64), "use count >= 1", 0 as int32, 0 as int32); return m; }
+        let allowed: List<string> = List.New();
+        allowed.Push("count"); allowed.Push("radius");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for radial", "use count, radius", 0 as int32, 0 as int32); return m; }
+        return v_mesh(ops.array_radial(m.m, count, radius));
+    }
+
+    fn eval_place_z0(args: Args) -> Val {
+        let m = self.need_mesh(args, "place_z0");
+        if (self.failed) { return m; }
+        let z = self.arg_num(self, args, "z", 0, 0.0, "z");
+        if (self.failed) { return m; }
+        let allowed: List<string> = List.New();
+        allowed.Push("z");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for place_z0", "use z", 0 as int32, 0 as int32); return m; }
+        return v_mesh(ops.place_z0(m.m, z));
+    }
+
+    fn eval_center(args: Args) -> Val {
+        let m = self.need_mesh(args, "center");
+        if (self.failed) { return m; }
+        let st = core.compute_stats(m.m);
+        let cx = (st.minx + st.maxx) / 2.0;
+        let cy = (st.miny + st.maxy) / 2.0;
+        let cz = (st.minz + st.maxz) / 2.0;
+        return v_mesh(ops.translate(m.m, -cx, -cy, -cz));
+    }
+
+    // ---- materials ----
+
+    fn preset_values(name: string) -> List<Val> {
+        let out: List<Val> = List.New();
+        var r = 0.0; var g = 0.0; var b = 0.0; var met = 0.0; var rough = 0.5;
+        if (name == "plastic") { r = 0.8; g = 0.82; b = 0.86; met = 0.0; rough = 0.45; }
+        else if (name == "ceramic") { r = 0.91; g = 0.94; b = 1.0; met = 0.0; rough = 0.22; }
+        else if (name == "steel") { r = 0.7; g = 0.73; b = 0.78; met = 0.9; rough = 0.28; }
+        else if (name == "aluminum") { r = 0.84; g = 0.86; b = 0.89; met = 0.85; rough = 0.32; }
+        else if (name == "brass") { r = 0.86; g = 0.68; b = 0.3; met = 0.88; rough = 0.3; }
+        else if (name == "copper") { r = 0.85; g = 0.48; b = 0.32; met = 0.9; rough = 0.28; }
+        else if (name == "gold") { r = 1.0; g = 0.78; b = 0.28; met = 1.0; rough = 0.22; }
+        else if (name == "rubber") { r = 0.16; g = 0.17; b = 0.19; met = 0.0; rough = 0.85; }
+        else if (name == "wood") { r = 0.58; g = 0.4; b = 0.24; met = 0.0; rough = 0.72; }
+        else if (name == "concrete") { r = 0.62; g = 0.62; b = 0.6; met = 0.0; rough = 0.9; }
+        else if (name == "glass") { r = 0.75; g = 0.88; b = 0.95; met = 0.05; rough = 0.08; }
+        else { return out; }
+        out.Push(v_num(r)); out.Push(v_num(g)); out.Push(v_num(b)); out.Push(v_num(met)); out.Push(v_num(rough));
+        return out;
+    }
+
+    fn parse_hex_rgb(s: string) -> List<Val> {
+        let out: List<Val> = List.New();
+        if (s.Len() != 7 || s.Substr(0, 1) != "#") { return out; }
+        for k in 0..3 {
+            let h1 = hex_digit(s.Substr(1 + 2 * k, 1));
+            let h2 = hex_digit(s.Substr(2 + 2 * k, 1));
+            if (h1 < 0 || h2 < 0) {
+                let bad: List<Val> = List.New();
+                return bad;
+            }
+            out.Push(v_num(((h1 * 16 + h2) as float64) / 255.0));
+        }
+        return out;
+    }
+
+    fn eval_material(args: Args) -> Val {
+        let m = self.need_mesh(args, "material");
+        if (self.failed) { return m; }
+
+        var preset = self.arg_str(self, args, "preset", 0, "plastic");
+        // explicit color argument
+        let color_v = self.arg_val(self, args, "color", -1);
+        var has_color = color_v.kind != "num" || kw_index(args.kn, "color") >= 0;
+
+        let pv = self.preset_values(preset);
+        if (pv.Len() == 0) {
+            if (!has_color) {
+                self.fail("E_VALUE", "unknown material preset '" + preset + "'", "valid presets: plastic, ceramic, steel, aluminum, brass, copper, gold, rubber, wood, concrete, glass", 0 as int32, 0 as int32);
+                return m;
+            }
+            preset = "custom";
+        }
+
+        var r = 0.72; var g = 0.74; var b = 0.78; var met = 0.15; var rough = 0.5;
+        if (pv.Len() > 0) {
+            r = pv.Get(0).num; g = pv.Get(1).num; b = pv.Get(2).num; met = pv.Get(3).num; rough = pv.Get(4).num;
+        }
+        if (has_color) {
+            if (color_v.kind == "str") {
+                let rgb = self.parse_hex_rgb(color_v.str_val);
+                if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + color_v.str_val + "'", "use #rrggbb or an (r,g,b) point", 0 as int32, 0 as int32); return m; }
+                r = rgb.Get(0).num; g = rgb.Get(1).num; b = rgb.Get(2).num;
+            } else if (color_v.kind == "list" && is_num_point(color_v, 3, 3)) {
+                r = color_v.items.Get(0).num; g = color_v.items.Get(1).num; b = color_v.items.Get(2).num;
+            } else {
+                self.fail("E_ARGS", "color must be a \"#rrggbb\" string or (r,g,b) point", "use color=\"#888888\" or color=(0.8,0.8,0.8)", 0 as int32, 0 as int32);
+                return m;
+            }
+        }
+        if (kw_index(args.kn, "metallic") >= 0) { met = self.arg_num(self, args, "metallic", -1, met, "metallic"); }
+        if (kw_index(args.kn, "roughness") >= 0) { rough = self.arg_num(self, args, "roughness", -1, rough, "roughness"); }
+        if (self.failed) { return m; }
+
+        let allowed: List<string> = List.New();
+        allowed.Push("preset"); allowed.Push("color"); allowed.Push("metallic"); allowed.Push("roughness");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for material", "use preset, color, metallic, roughness", 0 as int32, 0 as int32); return m; }
+
+        return v_mesh(ops.set_mat(m.m, preset, r, g, b, met, rough));
+    }
+
+    fn eval_color(args: Args) -> Val {
+        let m = self.need_mesh(args, "color");
+        if (self.failed) { return m; }
+        let v = self.arg_val(self, args, "", 1);
+        var r = m.m.r; var g = m.m.g; var b = m.m.b;
+        if (v.kind == "str") {
+            let rgb = self.parse_hex_rgb(v.str_val);
+            if (rgb.Len() == 0) { self.fail("E_VALUE", "bad hex color '" + v.str_val + "'", "use #rrggbb or an (r,g,b) point", 0 as int32, 0 as int32); return m; }
+            r = rgb.Get(0).num; g = rgb.Get(1).num; b = rgb.Get(2).num;
+        } else if (v.kind == "list" && is_num_point(v, 3, 3)) {
+            r = v.items.Get(0).num; g = v.items.Get(1).num; b = v.items.Get(2).num;
+        } else {
+            self.fail("E_ARGS", "color must be a \"#rrggbb\" string or (r,g,b) point", "use color=\"#888888\" or color=(0.8,0.8,0.8)", 0 as int32, 0 as int32);
+            return m;
+        }
+        let out = m.m.clone();
+        out.r = clamp01(r); out.g = clamp01(g); out.b = clamp01(b);
+        if (out.mat_name == "default") { out.mat_name = "custom"; }
+        return v_mesh(out);
+    }
+
+    // ---- check rules ----
+
+    fn eval_check(m: core.Mesh, names: List<string>, exprs: List<Expr>, line: int32, col: int32) {
+        if (!self.scene.has_last) {
+            self.fail("E_CHECK", "check needs a mesh part first", "define a part \"name\" = ... before check", line, col);
+            return;
+        }
+        let st = core.compute_stats(m);
+        let d = diag.diagnose(m);
+        var i: int32 = 0;
+        while (i < names.Len()) {
+            let rule = names.Get(i);
+            let ev = self.eval_expr(exprs.Get(i));
+            if (self.failed) { return; }
+            var passed = false;
+            var exp_str = "";
+            var act_str = "";
+            if (rule == "watertight") {
+                var expected = true;
+                if (ev.kind == "bool") { expected = ev.flag; }
+                passed = st.watertight == expected;
+                exp_str = ToString(expected);
+                act_str = ToString(st.watertight);
+            } else if (rule == "min_volume" || rule == "max_volume") {
+                if (ev.kind != "num") { self.fail("E_ARGS", rule + " needs a number", "pass a volume threshold", line, col); return; }
+                let vol = d.volume;
+                if (rule == "min_volume") { passed = vol >= ev.num; exp_str = ">= " + fmt_num(ev.num); }
+                else { passed = vol <= ev.num; exp_str = "<= " + fmt_num(ev.num); }
+                act_str = fmt_num(vol);
+            } else if (rule == "max_tris" || rule == "min_tris") {
+                if (ev.kind != "num") { self.fail("E_ARGS", rule + " needs an integer", "pass a triangle count", line, col); return; }
+                let t = st.t;
+                let exp_i = Math.Round(ev.num) as int32;
+                if (rule == "max_tris") { passed = t <= exp_i; exp_str = "<= " + ToString(exp_i as int64); }
+                else { passed = t >= exp_i; exp_str = ">= " + ToString(exp_i as int64); }
+                act_str = ToString(t as int64);
+            } else if (rule == "bbox_max") {
+                if (ev.kind != "list" || !is_num_point(ev, 3, 3)) { self.fail("E_ARGS", "bbox_max needs a (x,y,z) point", "use bbox_max=(1,1,1)", line, col); return; }
+                let ex = ev.items.Get(0).num; let ey = ev.items.Get(1).num; let ez = ev.items.Get(2).num;
+                passed = st.maxx <= ex && st.maxy <= ey && st.maxz <= ez;
+                exp_str = fmt_num(ex) + "," + fmt_num(ey) + "," + fmt_num(ez);
+                act_str = fmt_num(st.maxx) + "," + fmt_num(st.maxy) + "," + fmt_num(st.maxz);
+            } else {
+                self.fail("E_ARGS", "unknown check rule '" + rule + "'", "supported rules: watertight, min_volume, max_volume, max_tris, min_tris, bbox_max", line, col);
+                return;
+            }
+            if (passed) {
+                self.scene.obs.Push("check:ok:" + rule + "|" + exp_str + "|" + act_str);
+            } else {
+                self.scene.obs.Push("check:fail:" + rule + "|" + exp_str + "|" + act_str);
+                self.fail("E_CHECK", "check " + rule + " failed (expected " + exp_str + ", actual " + act_str + ")",
+                    "inspect stages with vbuilder trace <file> or vbuilder verify <file> --json", line, col);
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    fn eval_stmt(ast: StmtAst) {
+        if (ast.kind == "units") {
+            let u = ast.str_arg;
+            if (u == "m" || u == "cm" || u == "mm") {
+                self.scene.unit = u;
+            } else {
+                self.fail("E_UNIT", "unsupported unit '" + u + "'", "use units(\"m\"), units(\"cm\") or units(\"mm\")", ast.expr.line, ast.expr.col);
+            }
+            return;
+        }
+        if (ast.kind == "let") {
+            let v = self.eval_pipeline(ast.expr, "let:" + ast.name);
+            if (self.failed) { return; }
+            self.bind(ast.name, v);
+            if (v.kind == "mesh") {
+                self.scene.last = v.m.clone();
+                self.scene.has_last = true;
+            }
+            return;
+        }
+        if (ast.kind == "part") {
+            let v = self.eval_pipeline(ast.expr, ast.name);
+            if (self.failed) { return; }
+            if (v.kind != "mesh") {
+                self.fail("E_ARGS", "part '" + ast.name + "' expression must be a mesh", "use a mesh constructor or pipeline", ast.expr.line, ast.expr.col);
+                return;
+            }
+            self.scene.set_part(ast.name, v.m);
+            return;
+        }
+        if (ast.kind == "check") {
+            if (!self.scene.has_last) {
+                self.fail("E_CHECK", "check needs a mesh part first", "define a part \"name\" = ... before check", ast.expr.line, ast.expr.col);
+                return;
+            }
+            let m = self.scene.last.clone();
+            self.eval_check(m, ast.rule_names, ast.rule_exprs, ast.expr.line, ast.expr.col);
+            return;
+        }
+        // bare expression
+        let v = self.eval_pipeline(ast.expr, "expr");
+        if (self.failed) { return; }
+        if (v.kind == "mesh") {
+            self.scene.last = v.m.clone();
+            self.scene.has_last = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared small helpers
+// ---------------------------------------------------------------------------
+
+fn values_equal(a: Val, b: Val) -> bool {
+    if (a.kind != b.kind) { return false; }
+    if (a.kind == "num") { return a.num == b.num; }
+    if (a.kind == "bool") { return a.flag == b.flag; }
+    if (a.kind == "str") { return a.str_val == b.str_val; }
+    return false;
+}
+
+fn is_num_point(v: Val, min_n: int32, max_n: int32) -> bool {
+    if (v.kind != "list") { return false; }
+    let n = v.items.Len();
+    if (n < min_n || n > max_n) { return false; }
+    for i in 0..n {
+        if (v.items.Get(i).kind != "num") { return false; }
+    }
+    return true;
+}
+
+fn ki_missing(args: Args, kw: string) -> bool {
+    return kw_index(args.kn, kw) < 0;
+}
+
+fn clamp01(v: float64) -> float64 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+
+fn hex_digit(ch: string) -> int32 {
+    if (ch >= "0" && ch <= "9") { return ch.ToInt() as int32; }
+    let lc = ch.ToLower();
+    if (lc == "a") { return 10 as int32; }
+    if (lc == "b") { return 11 as int32; }
+    if (lc == "c") { return 12 as int32; }
+    if (lc == "d") { return 13 as int32; }
+    if (lc == "e") { return 14 as int32; }
+    if (lc == "f") { return 15 as int32; }
+    return -1 as int32;
+}
+
+fn seg_cross(o: core.V3, a: core.V3, b: core.V3) -> float64 {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+fn segs_intersect(p1: core.V3, p2: core.V3, p3: core.V3, p4: core.V3) -> bool {
+    let d1 = seg_cross(p1, p2, p3);
+    let d2 = seg_cross(p1, p2, p4);
+    let d3 = seg_cross(p3, p4, p1);
+    let d4 = seg_cross(p3, p4, p2);
+    if (((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))) {
+        return true;
+    }
+    return false;
+}
+
+fn poly_self_intersects(pts: List<core.V3>) -> bool {
+    let n = pts.Len();
+    if (n < 4) { return false; }
+    for i in 0..n {
+        let a1 = pts.Get(i);
+        let a2 = pts.Get((i + 1) % n);
+        for j in (i + 2)..n {
+            if (i == 0 && j == n - 1) { continue; }
+            let b1 = pts.Get(j);
+            let b2 = pts.Get((j + 1) % n);
+            if (segs_intersect(a1, a2, b1, b2)) { return true; }
+        }
+    }
+    return false;
+}
+
+fn bbox_overlap(a: core.Mesh, b: core.Mesh) -> bool {
+    if (a.tcount() == 0 || b.tcount() == 0) { return false; }
+    var aminx = a.x.Get(0); var amaxx = aminx; var aminy = a.y.Get(0); var amaxy = aminy; var aminz = a.z.Get(0); var amaxz = aminz;
+    for i in 1..a.vcount() {
+        let x = a.x.Get(i); let y = a.y.Get(i); let z = a.z.Get(i);
+        if (x < aminx) { aminx = x; } if (x > amaxx) { amaxx = x; }
+        if (y < aminy) { aminy = y; } if (y > amaxy) { amaxy = y; }
+        if (z < aminz) { aminz = z; } if (z > amaxz) { amaxz = z; }
+    }
+    var bminx = b.x.Get(0); var bmaxx = bminx; var bminy = b.y.Get(0); var bmaxy = bminy; var bminz = b.z.Get(0); var bmaxz = bminz;
+    for i in 1..b.vcount() {
+        let x = b.x.Get(i); let y = b.y.Get(i); let z = b.z.Get(i);
+        if (x < bminx) { bminx = x; } if (x > bmaxx) { bmaxx = x; }
+        if (y < bminy) { bminy = y; } if (y > bmaxy) { bmaxy = y; }
+        if (z < bminz) { bminz = z; } if (z > bmaxz) { bmaxz = z; }
+    }
+    let eps = 1e-9;
+    if (amaxx <= bminx + eps || bmaxx <= aminx + eps) { return false; }
+    if (amaxy <= bminy + eps || bmaxy <= aminy + eps) { return false; }
+    if (amaxz <= bminz + eps || bmaxz <= aminz + eps) { return false; }
+    return true;
+}
+
+fn if_bool(b: bool, t: string, f: string) -> string {
+    if (b) { return t; }
+    return f;
+}
+
+fn call_args_summary(call: Expr) -> string {
+    var parts: List<string> = List.New();
+    for i in 0..call.items.Len() {
+        parts.Push(expr_brief(call.items.Get(i)));
+    }
+    for i in 0..call.kw_names.Len() {
+        parts.Push(call.kw_names.Get(i) + "=" + expr_brief(call.kw_args.Get(i)));
+    }
+    var s = "";
+    for i in 0..parts.Len() {
+        if (i > 0) { s = s + ", "; }
+        s = s + parts.Get(i);
+    }
+    return s;
+}
+
+fn expr_brief(e: Expr) -> string {
+    if (e.kind == "num") { return fmt_num(e.num); }
+    if (e.kind == "str") { return "\"" + e.str_val + "\""; }
+    if (e.kind == "bool") { return ToString(e.flag); }
+    if (e.kind == "var") { return e.name; }
+    if (e.kind == "call") { return e.name + "(...)"; }
+    if (e.kind == "list") { return "[...]"; }
+    return e.kind;
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+fn run_script(src: string, strict: bool, max_stage: int32, trace_on: bool) -> core.Scene {
+    let ev = new Evaluator {
+        scene: core.new_scene(), strict: strict, max_stage: max_stage, trace_on: trace_on,
+        seq: 0 as int32, names: List.New(), vals: List.New(), failed: false
+    };
+    let stmts = build_statements(src);
+    for i in 0..stmts.Len() {
+        if (ev.failed) { break; }
+        let ast = lex_and_parse_line(stmts.Get(i));
+        if (ast.kind == "err") {
+            ev.scene.set_err(ast.str_arg);
+            ev.failed = true;
+            break;
+        }
+        ev.eval_stmt(ast);
+    }
+    if (ev.scene.ok && !ev.scene.has_last) {
+        ev.scene.set_err("line 1 col 1 [E_MESH_EMPTY]: script produced no mesh\nhint: add a part \"name\" = ... statement");
+    }
+    return ev.scene;
+}
+
+pub fn eval_script(src: string, strict: bool) -> core.Scene {
+    return eval_script_trace(src, strict, -1 as int32, false);
+}
+
+pub fn eval_script_trace(src: string, strict: bool, max_stage: int32, trace_on: bool) -> core.Scene {
+    return run_script(src, strict, max_stage, trace_on);
+}

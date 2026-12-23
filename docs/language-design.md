@@ -1,0 +1,279 @@
+# vbuilder-pipe Language Design
+
+## 1. Purpose and ownership
+
+`vbuilder-pipe` is the self-maintained scripting language of vbuilder. It is owned and
+versioned by vbuilder:
+
+- `language: "vbuilder-pipe"`
+- `language_version: "0.1"`
+- canonical file extension: **`.vbuilder`** (`.vb` is accepted as an input alias by some
+  commands)
+- `vbuilder spec --json` reports `"schema":"vbuilder.spec/1"`, `"language":"vbuilder-pipe"`,
+  `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.1.0"`
+
+The language is an original grammar. It is **not compatible** with Bob-Pipe or Sculta-Pipe.
+Bob and Sculta are only product/workflow inspirations; no Bob or Sculta source, grammar text,
+flag conventions, JSON layout, or recipe is copied into vbuilder-pipe (see
+`THIRD_PARTY_NOTICES.md`).
+
+Why a self-maintained language:
+
+- Geometry scripts need a small, deterministic evaluator that runs identically in the Wang VM
+  interpreter and native AOT build, with no hidden globals and no wall-clock or random input.
+- Named arguments with strict rejection of unknown kwargs prevent typos from silently
+  producing no-op transforms.
+- The pipeline operator, `check` invariants, stage trace and `mesh_hash` are first-class
+  language concepts that the CLI, GUI and MCP server can reason about directly.
+
+## 2. Design principles
+
+### 2.1 Explicit `|>` with left-value first argument
+
+`a |> f(x, k=v)` is exactly `f(a, x, k=v)`: the left value becomes the **first positional
+argument** of `f`. Chains are left-associative and evaluate left-to-right.
+
+- The RHS of `|>` must be a function call `name(...)`, except the special `check(...)` form.
+- There is no implicit placeholder (`$_`, `$0`, `_`), no operator overloading, and no
+  dependent syntax on pipe position.
+- The single `|` operator is a syntax error. The parser rejects it with a hint to use `|>`.
+
+### 2.2 No indentation-sensitive continuation
+
+Continuation across lines is explicit and rule-based. A statement may span multiple lines only
+when the current statement line (after stripping its `#` comment and trimming trailing spaces)
+**ends with `|>`**, or the next line (trimmed) **starts with `|>`**. Prefer keeping stages on
+one line, or trailing every continued line with `|>`.
+
+### 2.3 Immutable by default; pure transforms return new meshes
+
+- `let name = expr` creates a private immutable binding. Values use value semantics: every
+  transform and operator returns a **new** mesh; source bindings are never mutated.
+- Material and node name are carried along by transforms; boolean `union` inherits material
+  from its first operand.
+- `let` bindings do not appear in the scene graph. `part "name" = expr` registers a named
+  scene node in definition order (duplicate names replace in place) and also updates the last
+  mesh (`s.last`).
+
+### 2.4 Named arguments and strict unknown-kwarg rejection
+
+Each function declares its accepted positional and keyword names. An unknown keyword
+argument, a positional argument after a keyword argument, or a name given both positionally and
+by name is an `E_ARGS` error. Typos therefore fail loudly instead of silently no-opping.
+
+### 2.5 Script-level invariants and machine-actionable errors
+
+- `check <rule>` (or `check rule1, rule2`) asserts facts about the most recently computed
+  mesh (`s.last`). The same rules appear as a pipe stage `value |> check(rule...)`, which
+  passes the mesh through unchanged.
+- Text errors are two lines:
+
+  ```
+  line <L> col <C> [<CODE>]: <message>
+  hint: <actionable fix hint>
+  ```
+
+  `L` and `C` are 1-based. Source-independent engine gates report line/column `0`.
+- JSON failures use the `vbuilder.report/1` error object: `code`, `message`, `line`,
+  `column`, `hint`.
+
+### 2.6 Trace, hash and bisection as first-class features
+
+- `trace` records every pipeline stage: stage 0 is the base primitive / initial expression;
+  stage `k` is the result after the `k`-th `|>` operation.
+- Each stage carries a deterministic `mesh_hash`, topology counts, volume in script units and
+  elapsed milliseconds. `--until-stage N` runs only through stage `N` so a broken part can be
+  bisected without rebuilding the whole script.
+- `verify` runs built-in geometry validation plus every script `check` assertion.
+
+## 3. Grammar (EBNF-like, vbuilder-pipe notation)
+
+```ebnf
+script        := statement*
+statement     := units_stmt | let_stmt | part_stmt | check_stmt | bare_expr_stmt
+units_stmt    := "units" "(" STRING ")"
+let_stmt      := "let" IDENT "=" expression
+part_stmt     := "part" (STRING | IDENT) "=" expression
+check_stmt    := "check" check_rule ("," check_rule)*
+bare_expr_stmt := expression
+
+check_rule    := "watertight" [ "=" ("true" | "false") ]
+              |  "min_volume" "=" NUMBER
+              |  "max_volume" "=" NUMBER
+              |  "min_tris" "=" NUMBER
+              |  "max_tris" "=" NUMBER
+              |  "bbox_max" "=" point
+
+expression    := comparison
+comparison    := additive (("==" | "!=" | "<" | ">" | "<=" | ">=") additive)*
+additive      := term (("+" | "-") term)*
+term          := unary (("*" | "/") unary)*
+unary         := ("-" | "!") unary | call_primary
+call_primary  := primary ( "(" [args] ")" )*
+primary       := NUMBER | STRING | "true" | "false" | "pi" | IDENT
+              |  "(" point ")" | list
+args          := positional ("," kwarg)* | kwarg ("," kwarg)*
+positional    := expression ("," expression)*
+kwarg         := IDENT "=" expression
+point         := expression "," expression ["," expression]
+list          := "[" (expression ("," expression)*)? "]"
+```
+
+### 3.1 Pipe stage
+
+```
+pipeline := primary ("|>" call "|" check_form)*
+call     := IDENT "(" [args] ")"
+check_form := "check" "(" check_rule ("," check_rule)* ")"
+```
+
+`a |> f(args)` lowers to `f(a, args)`. In a pipe chain the accumulated mesh is supplied as the
+first positional argument at each stage.
+
+### 3.2 Precedence (lowest to highest)
+
+| Level | Operators |
+|---|---|
+| 1 | `|>` pipe (special form) |
+| 2 | `==` `!=` `<` `>` `<=` `>=` |
+| 3 | `+` `-` |
+| 4 | `*` `/` |
+| 5 | unary `-`, unary `!` |
+| 6 | call, primary (number, string, bool, `pi`, identifier, point, list) |
+
+### 3.3 Comments and strings
+
+- Comments start with `#` and run to end of line, **outside** double-quoted strings. Hex
+  colors such as `"#e8f0ff"` contain `#` and are valid inside strings.
+- `//` comments are **not** supported.
+- One statement per line; a trailing `;` is tolerated.
+- Identifiers: `[A-Za-z_][A-Za-z0-9_]*`.
+- Numbers are float64: `0.12`, `1e-3`, `42`. Strings use double quotes; escape sequences `\n`,
+  `\t`, `\r` are recognized inside string literals.
+
+## 4. Units, coordinates and placement
+
+### 4.1 Coordinate system
+
+- Coordinates are **Z-up**: X right, Y into the plane, Z up.
+- Angles are **degrees**, Euler XYZ: rotation applied X, then Y, then Z around the local
+  origin (or the `origin` point on `rotate`).
+- Lengths in the script are `units`. Supported units:
+
+| Unit | `unit_scale` |
+|---|---|
+| `m` | 1.0 |
+| `cm` | 0.01 |
+| `mm` | 0.001 |
+
+`units("mm")` is strongly recommended for small mechanical parts so numbers stay readable
+(e.g. `width=60` millimeters).
+
+### 4.2 Placement kwargs on primitives
+
+All primitives accept the common placement kwargs in this fixed order:
+
+1. `rot=(rx, ry, rz)` — degrees Euler XYZ around the local origin.
+2. `z0=<number>` — align the bottom (minimum Z) of the rotated mesh to the given Z.
+3. `at=(x, y)`, `(x, y, z)`, or a list of points `at=[(x,y,z), ...]` — translate to the
+   position(s); with a list of points, one concatenated copy is placed at each point.
+
+Except `extrude` (local Z spans `0..height`), round/box primitives are centered at local
+`(0, 0, 0)` (Z in `[-height/2, height/2]`); `z0` shifts the bottom to the specified Z.
+
+### 4.3 Transform semantics
+
+- `rotate(rx, ry, rz, origin=(0,0,0))` rotates degrees Euler XYZ about the `origin` point.
+- `scale(s)` uniform scalar, `scale(sx, sy, sz)` axis scales. A negative determinant flips
+  triangle winding so outward normals stay correct.
+- `mirror(axis="x")` returns only the mirrored copy across the coordinate plane normal to
+  `axis` (`"x"`, `"y"`, `"z"`); winding is flipped to keep outward normals.
+- `mirror_both(axis="x")` is the symmetric union of the original plus its mirror. It uses CSG
+  union; for touching or near-touching copies prefer non-overlapping `mirror` pairs or `join`.
+- `join(a, b, ...)` (alias `combine`) concatenates geometry into one mesh; shells stay
+  separate (`components` counts disconnected bodies). Watertight stays true when every input
+  shell is watertight. Use `join` for multi-body assemblies; use `union` when you want a single
+  fused solid.
+
+### 4.4 Export and report units
+
+- `.glb` converts Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by `unit_scale`
+  (overridable with `--export-scale`). It embeds PBR material color/metallic/roughness and
+  `asset.extras.unit_scale`.
+- `.obj`, `.stl`, `.ply` keep Z-up coordinates and multiply positions by `unit_scale` (a
+  `units("mm")` part therefore exports real-world meters by default; pass `--export-scale 1`
+  to preserve numeric millimeter values in STL).
+- Report metrics (`volume`, `area`, `bbox_min`, `bbox_max`) are in **script units**:
+  `volume` in `unit³`, `area` in `unit²`.
+
+## 5. `check` rules
+
+| Rule | Meaning |
+|---|---|
+| `watertight` | Assert the mesh is a closed manifold (boundary edges 0, non-manifold edges 0). |
+| `watertight=false` | Explicitly assert the mesh is open, during debugging. |
+| `min_volume=<num>` | Volume ≥ value (script units³). |
+| `max_volume=<num>` | Volume ≤ value. |
+| `max_tris=<int>` | Triangle count ≤ value. |
+| `min_tris=<int>` | Triangle count ≥ value. |
+| `bbox_max=(x, y, z)` | All three bbox maximum coordinates ≤ the given bounds (script units). |
+
+Statement form (applies to `s.last`):
+
+```vbuilder
+part "flange" = pipe(outer_radius=30, inner_radius=12, height=8, segments=48)
+    |> material("aluminum")
+check watertight
+check min_volume=10000, max_tris=5000
+```
+
+Inline pipe form (passes the mesh through unchanged):
+
+```vbuilder
+part "p" = box(width=10, depth=10, height=10) |> check(watertight, bbox_max=(5, 5, 5))
+```
+
+A failing check reports code `E_CHECK` with expected vs actual values.
+
+`verify` built-in checks per selected part: finite coordinates (`finite`), zero degenerate
+triangles (`degenerate == 0`), watertight closed manifold, positive volume, non-empty mesh
+(`tris > 0`).
+
+## 6. Deterministic `mesh_hash`
+
+`mesh_hash` is a FNV-style polynomial rolling hash computed in pure integer arithmetic after
+coordinate quantization, so it is identical across runs and across the VM interpreter and
+native AOT build.
+
+- Modulus `m = 2147483647`; multiplier `65599`; initial `h = 1`.
+- Mix: `h = (h * 65599 + ((v mod m) + m) mod m) mod m`.
+- Sequence mixed in:
+  1. vertex count,
+  2. for each vertex, `x`, `y`, `z` quantized to `floor(x * 10000)` (0.1 micrometer /
+     0.0001 script-unit grid; exact mathematical floor: `s = x*10000.0`, `q = s as int64`, if
+     `s < q` then `q = q - 1`),
+  3. triangle index array length,
+  4. each triangle index in stored order.
+- The hash is returned as a decimal integer string.
+
+What changes the hash: vertex coordinates at the 1e-4 unit quantization grid, triangle order
+and index array. What does **not** change the hash: material color, preset name, metallic or
+roughness — material changes are intentionally invisible to `mesh_hash`, which makes it a
+useful debugging property for geometry-only diffs.
+
+Wall-clock timings (`ms`, `elapsed_ms`) naturally vary and are **not** part of `mesh_hash`.
+
+## 7. Non-goals and explicitly unsupported features
+
+- No `.pipe` extension, no newline-leading `|` continuation, no Bob-Pipe or Sculta-Pipe
+  compatibility.
+- No hidden variables or globals; no mutable global state in scripts.
+- No random builtins and no wall-clock input in evaluation; scripts are deterministic.
+- No `bevel`, `shell`, `subsurf`, `loft`, `smooth` modifier; scripts referencing them fail
+  loudly.
+- No transparency or refraction rendering; the `glass` preset is a tinted shading preset only.
+- No 3MF export; unsupported formats and unknown flags (e.g. `--spp`) exit with usage error
+  instead of being silently ignored.
+- The renderer is a zero-GPU pure-Wang shaded software rasterizer (orthographic Z-up, Gouraud
+  vertex-normal shading + Blinn-Phong-style specular, Z-buffer, non-black gradient backdrop).
+  It is not a raytracer or path tracer.

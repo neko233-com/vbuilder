@@ -1,0 +1,505 @@
+// vbuilder CLI entrypoint. Headless by design: only `vbuilder gui` launches the GUI binary.
+// spec / eval / trace / verify / inspect / convert / mcp never open a window.
+import os;
+import fs;
+import "FsUtil.wang" as fsutil;
+import "Engine.wang" as eng;
+import "SpecInfo.wang" as specinfo;
+import "Mcp.wang" as mcp;
+
+// ---------- output / error helpers ----------
+
+fn report_error_json(code: string, message: string, hint: string) -> string {
+    return r#"{"schema":"vbuilder.report/1","ok":false,"error":{"code":"# + fsutil.json_quote(code)
+        + r#","message":"# + fsutil.json_quote(message)
+        + r#","line":0,"column":0,"hint":"# + fsutil.json_quote(hint)
+        + r#"}}"#;
+}
+
+fn fail_usage(message: string, hint: string, as_json: bool) -> void {
+    if (as_json) {
+        os.stdio_write("stdout", report_error_json("E_USAGE", message, hint) + "\n");
+    } else {
+        os.stdio_write("stderr", "error: " + message + "\n");
+        os.stdio_write("stderr", "hint: " + hint + "\n");
+    }
+    os.exit(2 as int64);
+}
+
+fn fail_runtime(code: string, message: string, hint: string, as_json: bool, exit_code: int32) -> void {
+    if (as_json) {
+        os.stdio_write("stdout", report_error_json(code, message, hint) + "\n");
+    } else {
+        os.stdio_write("stderr", "[" + code + "]: " + message + "\n");
+        os.stdio_write("stderr", "hint: " + hint + "\n");
+    }
+    os.exit(exit_code as int64);
+}
+
+fn emit_outcome(out: eng.Outcome) -> void {
+    if (out.text_out != "") { os.stdio_write("stdout", out.text_out); }
+    if (out.err_text != "") {
+        var e = out.err_text;
+        if (!e.EndsWith("\n")) { e = e + "\n"; }
+        os.stdio_write("stderr", e);
+    }
+    os.exit(out.exit_code as int64);
+}
+
+// ---------- shared validators ----------
+
+class ParsedEval {
+    opts: eng.EvalOptions;
+    positionals: List<string>;
+}
+
+fn valid_view(v: string) -> bool {
+    return v == "iso" || v == "front" || v == "back" || v == "left" || v == "right"
+        || v == "top" || v == "bottom" || v == "quad";
+}
+
+fn valid_format(f: string) -> bool {
+    return f == "glb" || f == "obj" || f == "stl" || f == "ply";
+}
+
+fn parse_size_flag(s: string, as_json: bool) -> List<int32> {
+    let parts = s.Split("x");
+    if (parts.Len() != 2) {
+        fail_usage("invalid --size '" + s + "'", "use WxH, for example 800x600", as_json);
+    }
+    let w = parts.Get(0).Trim().ToInt();
+    let h = parts.Get(1).Trim().ToInt();
+    if (w <= 0 || h <= 0) {
+        fail_usage("invalid --size '" + s + "'", "width and height must be positive integers", as_json);
+    }
+    let out: List<int32> = List.New();
+    out.Push(w);
+    out.Push(h);
+    return out;
+}
+
+fn parse_stage_flag(s: string, as_json: bool) -> int32 {
+    let n = s.Trim().ToInt();
+    if (n < 0) {
+        fail_usage("invalid --until-stage '" + s + "'", "stage index must be >= 0", as_json);
+    }
+    return n;
+}
+
+fn eval_flag_hint(is_trace: bool) -> string {
+    if (is_trace) {
+        return "--json --scene --strict --no-strict --out PATH --size WxH --view V --set k=v --until-stage N --stage N --dump-dir DIR";
+    }
+    return "--json --full --quiet/-q --scene --strict --no-strict --out/-o PATH --render PATH --size WxH --view V --preview --ascii --format F --set k=v --export-scale F --trace --until-stage N --stage N --dump-dir DIR";
+}
+
+fn reject_trace_only_flag(a: string, as_json: bool) -> void {
+    if (a == "--full" || a == "--quiet" || a == "-q" || a == "--preview" || a == "--ascii"
+        || a == "--format" || a == "--export-scale" || a == "--trace") {
+        fail_usage("flag " + a + " is not supported by trace", eval_flag_hint(true), as_json);
+    }
+}
+
+fn parse_eval_flags(args: List<string>, is_trace: bool, as_json: bool) -> ParsedEval {
+    let opts = eng.new_eval_options();
+    opts.strict = !is_trace;
+    opts.trace_on = is_trace;
+    let positionals: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { opts.json = true; i += 1; }
+        else if (a == "--full") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            opts.full = true; i += 1;
+        }
+        else if (a == "-q" || a == "--quiet") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            opts.quiet = true; i += 1;
+        }
+        else if (a == "--scene") { opts.scene_mode = true; i += 1; }
+        else if (a == "--strict") { opts.strict = true; i += 1; }
+        else if (a == "--no-strict") { opts.strict = false; i += 1; }
+        else if (a == "--out" || a == "-o") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for " + a, "provide an output model path", as_json); }
+            opts.outs.Push(args.Get(i + 1)); i += 2;
+        }
+        else if (a == "--render") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --render", "provide a .png path", as_json); }
+            opts.render_path = args.Get(i + 1); i += 2;
+        }
+        else if (a == "--size") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --size", "use WxH, for example 800x600", as_json); }
+            let wh = parse_size_flag(args.Get(i + 1), as_json);
+            opts.width = wh.Get(0); opts.height = wh.Get(1); i += 2;
+        }
+        else if (a == "--view") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --view", "views: iso, front, back, left, right, top, bottom, quad", as_json); }
+            let v = args.Get(i + 1);
+            if (!valid_view(v)) { fail_usage("invalid --view '" + v + "'", "views: iso, front, back, left, right, top, bottom, quad", as_json); }
+            opts.view = v; i += 2;
+        }
+        else if (a == "--preview") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            opts.width = 400 as int32; opts.height = 300 as int32; i += 1;
+        }
+        else if (a == "--ascii") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            opts.ascii = true; i += 1;
+        }
+        else if (a == "--format") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --format", "formats: glb, obj, stl, ply", as_json); }
+            let f = args.Get(i + 1);
+            if (!valid_format(f)) { fail_usage("invalid --format '" + f + "'", "supported formats: glb, obj, stl, ply", as_json); }
+            opts.format_hint = f; i += 2;
+        }
+        else if (a == "--set") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --set", "use --set name=value", as_json); }
+            let pair = args.Get(i + 1);
+            if (pair.IndexOf("=") <= 0) { fail_usage("invalid --set '" + pair + "'", "use --set name=value", as_json); }
+            opts.overrides.Push(pair); i += 2;
+        }
+        else if (a == "--export-scale") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --export-scale", "use a positive number", as_json); }
+            let sc = args.Get(i + 1).Trim().ToF64();
+            if (sc <= 0.0) { fail_usage("invalid --export-scale '" + args.Get(i + 1) + "'", "scale must be a positive number", as_json); }
+            opts.has_export_scale = true; opts.export_scale = sc; i += 2;
+        }
+        else if (a == "--trace") {
+            if (is_trace) { reject_trace_only_flag(a, as_json); }
+            opts.trace_on = true; i += 1;
+        }
+        else if (a == "--until-stage" || a == "--stage") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for " + a, "stage index must be >= 0", as_json); }
+            opts.until_stage = parse_stage_flag(args.Get(i + 1), as_json); i += 2;
+        }
+        else if (a == "--dump-dir") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --dump-dir", "provide a directory path", as_json); }
+            opts.dump_dir = args.Get(i + 1); opts.trace_on = true; i += 2;
+        }
+        else if (a.StartsWith("--")) {
+            fail_usage("unknown flag " + a, eval_flag_hint(is_trace), as_json);
+        }
+        else { positionals.Push(a); i += 1; }
+    }
+    return new ParsedEval { opts: opts, positionals: positionals };
+}
+
+// ---------- source resolution ----------
+
+fn read_stdin() -> string {
+    var src = "";
+    var line = Io.ReadLine();
+    while (line != "") {
+        src = src + line + "\n";
+        line = Io.ReadLine();
+    }
+    return src;
+}
+
+fn read_source(positionals: List<string>, inline_script: string, as_json: bool) -> string {
+    if (inline_script != "") {
+        if (positionals.Len() > 0) {
+            fail_usage("--script and a positional file are mutually exclusive", "use either --script TEXT or a script path / - for stdin", as_json);
+        }
+        return inline_script;
+    }
+    if (positionals.Len() > 1) {
+        fail_usage("more than one input file", "provide a single .vbuilder script path, or - for stdin", as_json);
+    }
+    if (positionals.Len() == 0) { return read_stdin(); }
+    let p = positionals.Get(0);
+    if (p == "-") { return read_stdin(); }
+    let rr = fs.read_text_record(fsutil.to_fs_path(p));
+    if (!rr.ok) {
+        fail_runtime("E_READ", "cannot read script file: " + p, "pass an existing .vbuilder script path or - for stdin", as_json, 1);
+    }
+    return rr.data;
+}
+
+// ---------- subcommands ----------
+
+fn cmd_spec(args: List<string>, as_json: bool) -> void {
+    var topic = "all";
+    var want_json = false;
+    let positional: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { want_json = true; i += 1; }
+        else if (a.StartsWith("--")) { fail_usage("unknown flag " + a, "supported: --json", as_json); }
+        else { positional.Push(a); i += 1; }
+    }
+    if (positional.Len() > 1) {
+        fail_usage("spec takes at most one topic", "topics: core, materials, scene, cli, all", as_json);
+    }
+    if (positional.Len() == 1) { topic = positional.Get(0); }
+    if (topic != "core" && topic != "materials" && topic != "scene" && topic != "cli" && topic != "all") {
+        fail_usage("unknown spec topic '" + topic + "'", "topics: core, materials, scene, cli, all", as_json);
+    }
+    if (want_json) {
+        var j = specinfo.spec_json(topic);
+        if (j == "") { j = specinfo.spec_json("core"); }
+        os.stdio_write("stdout", j + "\n");
+    } else {
+        var t = specinfo.spec_text(topic);
+        if (t == "") {
+            t = specinfo.spec_text("core") + "\n" + specinfo.spec_text("materials") + "\n"
+                + specinfo.spec_text("scene") + "\n" + specinfo.spec_text("cli");
+        }
+        if (!t.EndsWith("\n")) { t = t + "\n"; }
+        os.stdio_write("stdout", t);
+    }
+    os.exit(0 as int64);
+}
+
+fn cmd_eval(args: List<string>, as_json: bool, is_trace: bool) -> void {
+    let parsed = parse_eval_flags(args, is_trace, as_json);
+    let opts = parsed.opts;
+    let positionals = parsed.positionals;
+    if (args.Contains("--preview") && opts.render_path == "") {
+        fail_usage("--preview requires a render output", "add --render preview.png with --preview", as_json);
+    }
+    let src = read_source(positionals, "", as_json);
+    let out = eng.run_eval(opts, src);
+    emit_outcome(out);
+}
+
+fn cmd_verify(args: List<string>, as_json: bool) -> void {
+    let opts = eng.new_eval_options();
+    let positionals: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { opts.json = true; i += 1; }
+        else if (a == "--scene") { opts.scene_mode = true; i += 1; }
+        else if (a == "--strict") { opts.strict = true; i += 1; }
+        else if (a == "--no-strict") { opts.strict = false; i += 1; }
+        else if (a == "--set") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --set", "use --set name=value", as_json); }
+            let pair = args.Get(i + 1);
+            if (pair.IndexOf("=") <= 0) { fail_usage("invalid --set '" + pair + "'", "use --set name=value", as_json); }
+            opts.overrides.Push(pair); i += 2;
+        }
+        else if (a.StartsWith("--")) {
+            fail_usage("unknown flag " + a, "supported: --json --scene --strict --no-strict --set k=v", as_json);
+        }
+        else { positionals.Push(a); i += 1; }
+    }
+    let src = read_source(positionals, "", as_json);
+    let out = eng.run_verify(opts, src);
+    emit_outcome(out);
+}
+
+fn cmd_inspect(args: List<string>, as_json: bool) -> void {
+    let opts = eng.new_eval_options();
+    let positionals: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { opts.json = true; i += 1; }
+        else if (a == "--full") { opts.full = true; i += 1; }
+        else if (a.StartsWith("--")) {
+            fail_usage("unknown flag " + a, "supported: --json --full", as_json);
+        }
+        else { positionals.Push(a); i += 1; }
+    }
+    if (positionals.Len() != 1) {
+        fail_usage("inspect requires exactly one mesh file", "pass a .glb, .obj, .stl or .ply file", as_json);
+    }
+    let out = eng.run_inspect(positionals.Get(0), opts.json, opts.full);
+    emit_outcome(out);
+}
+
+fn cmd_convert(args: List<string>, as_json: bool) -> void {
+    let opts = eng.new_eval_options();
+    let positionals: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { opts.json = true; i += 1; }
+        else if (a == "--scene") { opts.scene_mode = true; i += 1; }
+        else if (a == "--strict") { opts.strict = true; i += 1; }
+        else if (a == "--no-strict") { opts.strict = false; i += 1; }
+        else if (a == "--ascii") { opts.ascii = true; i += 1; }
+        else if (a == "--out" || a == "-o") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for " + a, "provide an output path", as_json); }
+            opts.outs.Push(args.Get(i + 1)); i += 2;
+        }
+        else if (a == "--size") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --size", "use WxH, for example 800x600", as_json); }
+            let wh = parse_size_flag(args.Get(i + 1), as_json);
+            opts.width = wh.Get(0); opts.height = wh.Get(1); i += 2;
+        }
+        else if (a == "--view") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --view", "views: iso, front, back, left, right, top, bottom, quad", as_json); }
+            let v = args.Get(i + 1);
+            if (!valid_view(v)) { fail_usage("invalid --view '" + v + "'", "views: iso, front, back, left, right, top, bottom, quad", as_json); }
+            opts.view = v; i += 2;
+        }
+        else if (a == "--format") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --format", "formats: glb, obj, stl, ply", as_json); }
+            let f = args.Get(i + 1);
+            if (!valid_format(f)) { fail_usage("invalid --format '" + f + "'", "supported formats: glb, obj, stl, ply", as_json); }
+            opts.format_hint = f; i += 2;
+        }
+        else if (a == "--set") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --set", "use --set name=value", as_json); }
+            let pair = args.Get(i + 1);
+            if (pair.IndexOf("=") <= 0) { fail_usage("invalid --set '" + pair + "'", "use --set name=value", as_json); }
+            opts.overrides.Push(pair); i += 2;
+        }
+        else if (a == "--export-scale") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --export-scale", "use a positive number", as_json); }
+            let sc = args.Get(i + 1).Trim().ToF64();
+            if (sc <= 0.0) { fail_usage("invalid --export-scale '" + args.Get(i + 1) + "'", "scale must be a positive number", as_json); }
+            opts.has_export_scale = true; opts.export_scale = sc; i += 2;
+        }
+        else if (a.StartsWith("--")) {
+            fail_usage("unknown flag " + a, "supported: --scene --strict --no-strict --ascii --json --size WxH --view V --format F --set k=v --export-scale F --out/-o PATH", as_json);
+        }
+        else { positionals.Push(a); i += 1; }
+    }
+    if (positionals.Len() != 1) {
+        fail_usage("convert requires exactly one input", "input is a .vbuilder script or a .glb/.obj/.stl/.ply mesh", as_json);
+    }
+    if (opts.outs.Len() == 0) {
+        fail_usage("convert requires at least one -o output", "example: vbuilder convert in.glb -o out.stl", as_json);
+    }
+    let out = eng.run_convert(positionals.Get(0), opts.outs, opts);
+    emit_outcome(out);
+}
+
+fn gui_candidates() -> List<string> {
+    let cands: List<string> = List.New();
+    cands.Push("build/bin/vbuilder-gui");
+    cands.Push("build/bin/vbuilder-gui.exe");
+    cands.Push("build/gui/vbuilder");
+    cands.Push("build/gui/vbuilder.exe");
+    return cands;
+}
+
+fn cmd_gui(args: List<string>, as_json: bool) -> void {
+    var want_json = as_json;
+    var guiExe = "";
+    var capture = "";
+    var guiFile = "";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--gui-exe") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --gui-exe", "provide the GUI binary path", want_json); }
+            guiExe = args.Get(i + 1); i += 2;
+        }
+        else if (a == "--capture") {
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --capture", "provide an output image path", want_json); }
+            capture = args.Get(i + 1); i += 2;
+        }
+        else if (a == "--json") { want_json = true; i += 1; }
+        else if (a.StartsWith("--")) {
+            fail_usage("unknown flag " + a, "supported: --gui-exe PATH, --capture OUT.bmp, --json", want_json);
+        }
+        else { guiFile = a; i += 1; }
+    }
+
+    var guiPath = "";
+    if (guiExe != "") {
+        if (!fsutil.exists(guiExe)) {
+            fail_runtime("E_GUI_NOT_FOUND", "GUI binary not found: " + guiExe, "check the --gui-exe PATH", want_json, 1);
+        }
+        guiPath = guiExe;
+    } else {
+        let cands = gui_candidates();
+        var k: int32 = 0;
+        while (k < cands.Len()) {
+            if (fsutil.exists(cands.Get(k))) { guiPath = cands.Get(k); k = cands.Len(); }
+            else { k += 1; }
+        }
+    }
+    if (guiPath == "") {
+        fail_runtime("E_GUI_NOT_FOUND", "GUI binary not found", "run pwsh -NoProfile -File ./scripts/build.ps1 -WithGui or pass --gui-exe PATH", want_json, 1);
+    }
+
+    let argv: List<string> = List.New();
+    if (guiFile != "") { argv.Push(guiFile); }
+    if (capture != "") { argv.Push("--capture"); argv.Push(capture); }
+
+    let res = os.exec(guiPath, argv, os.cwd());
+    let code = Json.AsI64(Json.Get(res, "code"));
+    if (code < 0) {
+        let stderr = Json.AsString(Json.Get(res, "stderr"));
+        fail_runtime("E_GUI_LAUNCH", "failed to launch GUI: " + stderr, "check --gui-exe PATH and that the GUI binary runs", want_json, 1);
+    }
+    let childOut = Json.AsString(Json.Get(res, "stdout"));
+    let childErr = Json.AsString(Json.Get(res, "stderr"));
+    if (childOut != "") { os.stdio_write("stdout", childOut); }
+    if (childErr != "") { os.stdio_write("stderr", childErr); }
+    os.exit(code);
+}
+
+fn cmd_mcp() -> void {
+    let code = mcp.run_mcp();
+    os.exit(code as int64);
+}
+
+fn cmd_version() -> void {
+    os.stdio_write("stdout", "vbuilder 0.1.0 (language vbuilder-pipe 0.1)\n");
+    os.exit(0 as int64);
+}
+
+fn cmd_help() -> void {
+    var h = r#"vbuilder 0.1.0 — pure Wang 3D modeling CLI + GUI
+Language: vbuilder-pipe 0.1    Script extension: .vbuilder
+
+Usage:
+  vbuilder <command> [options] [input]
+
+Commands:
+  spec [topic] [--json]        Show language reference (core|materials|scene|cli|all)
+  eval [options] [script|-]     Evaluate a .vbuilder script; export models and render previews
+  trace <file|-> [options]      Trace every pipeline stage (strict gate off by default)
+  verify <file|-> [--json]      Run built-in geometry checks and script assertions
+  inspect <file> [--json] [--full]  Inspect a .glb/.obj/.stl/.ply mesh
+  convert <input> -o <out> [...]  Convert between mesh formats or render a PNG
+  gui [file] [--gui-exe PATH] [--capture OUT.bmp]  Launch the GUI app
+  mcp                           Start the MCP stdio server
+  version                       Print version
+  help                          Show this help
+
+Common options:
+  --json                        Machine-readable JSON output
+  --scene                       Select scene parts instead of the final result
+  --strict / --no-strict       Watertight gate on/off (default: on)
+  --set name=value              Override a top-level script let binding
+  --size WxH --view V           Render canvas / camera (iso|front|back|left|right|top|bottom|quad)
+
+Run `vbuilder spec cli` for the full CLI reference.
+"#;
+    os.stdio_write("stdout", h);
+    os.exit(0 as int64);
+}
+
+fn main() {
+    let args = os.args();
+    var as_json = args.Contains("--json");
+    if (args.Len() == 0) { cmd_help(); }
+    let sub = args.Get(0);
+    let rest: List<string> = List.New();
+    var i: int32 = 1;
+    while (i < args.Len()) { rest.Push(args.Get(i)); i += 1; }
+
+    if (sub == "version" || sub == "--version") { cmd_version(); }
+    else if (sub == "help" || sub == "--help" || sub == "-h") { cmd_help(); }
+    else if (sub == "spec") { cmd_spec(rest, as_json); }
+    else if (sub == "eval") { cmd_eval(rest, as_json, false); }
+    else if (sub == "trace") { cmd_eval(rest, as_json, true); }
+    else if (sub == "verify") { cmd_verify(rest, as_json); }
+    else if (sub == "inspect") { cmd_inspect(rest, as_json); }
+    else if (sub == "convert") { cmd_convert(rest, as_json); }
+    else if (sub == "gui") { cmd_gui(rest, as_json); }
+    else if (sub == "mcp") { cmd_mcp(); }
+    else { fail_usage("unknown command '" + sub + "'", "run vbuilder help for the command list", as_json); }
+}

@@ -1,0 +1,906 @@
+// vbuilder 3D mesh format import/export: GLB (glTF 2.0 binary), OBJ, STL, PLY.
+// Pure Wang, strict single-owner model. Read-only params are never mutated or escaped.
+// Coordinates are Z-up model units; writers multiply positions by unit_scale, normals unchanged.
+
+import "Core.wang" as core;
+import "FsUtil.wang" as fsutil;
+import binary;
+import binary_float;
+
+pub class FormatsResult {
+    ok: bool;
+    err: string;
+    parts: List<core.Mesh>;
+    unit_scale: float64;
+}
+
+fn fail_result(msg: string) -> FormatsResult {
+    return new FormatsResult { ok: false, err: msg, parts: List.New(), unit_scale: 1.0 };
+}
+
+fn ok_result(parts: List<core.Mesh>, scale: float64) -> FormatsResult {
+    let out: List<core.Mesh> = List.New();
+    for i in 0..parts.Len() { out.Push(parts.Get(i).clone()); }
+    return new FormatsResult { ok: true, err: "", parts: out, unit_scale: scale };
+}
+
+// ---------- shared small helpers ----------
+
+// Local JSON string quoting (json_quote in this repo strips the quote chars).
+fn json_quote(s: string) -> string {
+    let qb = Bytes.New(1);
+    qb[0] = 34;
+    let q = qb.AsString();
+    let bs = r#"\"#;
+    var out = q;
+    for i in 0..s.Len() {
+        let ch = s.Substr(i, 1);
+        if (ch == q || ch == bs) { out += bs + ch; }
+        else if (ch == "\n") { out += bs + "n"; }
+        else if (ch == "\r") { out += bs + "r"; }
+        else if (ch == "\t") { out += bs + "t"; }
+        else { out += ch; }
+    }
+    return out + q;
+}
+
+fn fallback_name(name: string, i: int32) -> string {
+    if (name == "") { return "part_" + ToString(i); }
+    return name;
+}
+
+fn sanitize_obj_name(name: string) -> string {
+    if (name.Trim() == "") { return "part"; }
+    var out = "";
+    for i in 0..name.Len() {
+        let ch = name.Substr(i, 1);
+        if (ch == " " || ch == "\t") { out += "_"; } else { out += ch; }
+    }
+    return out;
+}
+
+fn json_vec(j: json, path: string) -> List<float64> {
+    let out: List<float64> = List.New();
+    if (!Json.Has(j, path)) { return out; }
+    let v = Json.Get(j, path);
+    let n = Json.Len(v);
+    for i in 0..n { out.Push(Json.AsF64(Json.Get(v, "[" + ToString(i) + "]"))); }
+    return out;
+}
+
+// Apply node transform: matrix (column-major) if present, otherwise TRS (scale, rotate, translate).
+fn xform(px: float64, py: float64, pz: float64, t: List<float64>, q: List<float64>, s: List<float64>, m: List<float64>) -> core.V3 {
+    if (m.Len() == 16) {
+        let x = px * m.Get(0) + py * m.Get(4) + pz * m.Get(8) + m.Get(12);
+        let y = px * m.Get(1) + py * m.Get(5) + pz * m.Get(9) + m.Get(13);
+        let z = px * m.Get(2) + py * m.Get(6) + pz * m.Get(10) + m.Get(14);
+        return core.v3(x, y, z);
+    }
+    let sx = s.Get(0); let sy = s.Get(1); let sz = s.Get(2);
+    let x = px * sx; let y = py * sy; let z = pz * sz;
+    let qx = q.Get(0); let qy = q.Get(1); let qz = q.Get(2); let qw = q.Get(3);
+    let r11 = 1.0 - 2.0 * (qy * qy + qz * qz);
+    let r12 = 2.0 * (qx * qy - qw * qz);
+    let r13 = 2.0 * (qx * qz + qw * qy);
+    let r21 = 2.0 * (qx * qy + qw * qz);
+    let r22 = 1.0 - 2.0 * (qx * qx + qz * qz);
+    let r23 = 2.0 * (qy * qz - qw * qx);
+    let r31 = 2.0 * (qx * qz - qw * qy);
+    let r32 = 2.0 * (qy * qz + qw * qx);
+    let r33 = 1.0 - 2.0 * (qx * qx + qy * qy);
+    let rx = r11 * x + r12 * y + r13 * z;
+    let ry = r21 * x + r22 * y + r23 * z;
+    let rz = r31 * x + r32 * y + r33 * z;
+    return core.v3(rx + t.Get(0), ry + t.Get(1), rz + t.Get(2));
+}
+
+// ---------- GLB writer ----------
+
+pub fn write_glb(parts: List<core.Mesh>, path: string, unit_scale: float64) -> bool {
+    let kept: List<core.Mesh> = List.New();
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        if (p.tcount() > 0) { kept.Push(p.clone()); }
+    }
+
+    let posOff: List<int32> = List.New();
+    let normOff: List<int32> = List.New();
+    var off: int32 = 0;
+    for i in 0..kept.Len() {
+        let p = kept.Get(i);
+        posOff.Push(off);
+        off += 12 * 3 * p.tcount();
+        normOff.Push(off);
+        off += 12 * 3 * p.tcount();
+    }
+    let binLen = off;
+    let bin = Bytes.New(binLen);
+
+    // Per-part min/max for POSITION accessors.
+    let minX: List<float64> = List.New();
+    let minY: List<float64> = List.New();
+    let minZ: List<float64> = List.New();
+    let maxX: List<float64> = List.New();
+    let maxY: List<float64> = List.New();
+    let maxZ: List<float64> = List.New();
+
+    for i in 0..kept.Len() {
+        let p = kept.Get(i);
+        var mnx = 1e300; var mny = 1e300; var mnz = 1e300;
+        var mxx = -1e300; var mxy = -1e300; var mxz = -1e300;
+        var o = posOff.Get(i);
+        let t = p.tcount();
+        for k in 0..t {
+            let v0 = p.pt(p.tris.Get(3 * k));
+            let v1 = p.pt(p.tris.Get(3 * k + 1));
+            let v2 = p.pt(p.tris.Get(3 * k + 2));
+            // Z-up model -> glTF Y-up: gx=x, gy=z, gz=-y (pure rotation, winding preserved).
+            let ax = v0.x * unit_scale; let ay = v0.z * unit_scale; let az = -v0.y * unit_scale;
+            let bx = v1.x * unit_scale; let by = v1.z * unit_scale; let bz = -v1.y * unit_scale;
+            let cx = v2.x * unit_scale; let cy = v2.z * unit_scale; let cz = -v2.y * unit_scale;
+            if (ax < mnx) { mnx = ax; } if (bx < mnx) { mnx = bx; } if (cx < mnx) { mnx = cx; }
+            if (ay < mny) { mny = ay; } if (by < mny) { mny = by; } if (cy < mny) { mny = cy; }
+            if (az < mnz) { mnz = az; } if (bz < mnz) { mnz = bz; } if (cz < mnz) { mnz = cz; }
+            if (ax > mxx) { mxx = ax; } if (bx > mxx) { mxx = bx; } if (cx > mxx) { mxx = cx; }
+            if (ay > mxy) { mxy = ay; } if (by > mxy) { mxy = by; } if (cy > mxy) { mxy = cy; }
+            if (az > mxz) { mxz = az; } if (bz > mxz) { mxz = bz; } if (cz > mxz) { mxz = cz; }
+            binary_float.write_float32_le(bin, o, ax as float32);
+            binary_float.write_float32_le(bin, o + 4, ay as float32);
+            binary_float.write_float32_le(bin, o + 8, az as float32);
+            o += 12;
+            binary_float.write_float32_le(bin, o, bx as float32);
+            binary_float.write_float32_le(bin, o + 4, by as float32);
+            binary_float.write_float32_le(bin, o + 8, bz as float32);
+            o += 12;
+            binary_float.write_float32_le(bin, o, cx as float32);
+            binary_float.write_float32_le(bin, o + 4, cy as float32);
+            binary_float.write_float32_le(bin, o + 8, cz as float32);
+            o += 12;
+        }
+        minX.Push(mnx); minY.Push(mny); minZ.Push(mnz);
+        maxX.Push(mxx); maxY.Push(mxy); maxZ.Push(mxz);
+
+        o = normOff.Get(i);
+        for k in 0..t {
+            let n = p.fnormal(k);
+            binary_float.write_float32_le(bin, o, n.x as float32);
+            binary_float.write_float32_le(bin, o + 4, n.z as float32);
+            binary_float.write_float32_le(bin, o + 8, -n.y as float32);
+            o += 12;
+        }
+    }
+
+    // Build JSON manually (plain identifier keys; json_quote for names).
+    var j = r#"{"asset":{"version":"2.0","generator":"vbuilder","extras":{"unit_scale":"# + ToString(unit_scale) + r#"}},"scene":0,"#;
+
+    var nodes = r#"["#;
+    var meshes = r#"["#;
+    var mats = r#"["#;
+    var bvs = r#"["#;
+    var accs = r#"["#;
+    for i in 0..kept.Len() {
+        let p = kept.Get(i);
+        if (i > 0) { nodes += ","; meshes += ","; mats += ","; bvs += ","; accs += ","; }
+        let nm = fallback_name(p.name, i);
+        nodes += r#"{"name":"# + json_quote(nm) + r#","mesh":"# + ToString(i) + r#"}"#;
+        meshes += r#"{"name":"# + json_quote(nm) + r#","primitives":[{"attributes":{"POSITION":"# + ToString(2 * i) + r#","NORMAL":"# + ToString(2 * i + 1) + r#"},"material":"# + ToString(i) + r#"}]}"#;
+        mats += r#"{"name":"# + json_quote(p.mat_name) + r#","pbrMetallicRoughness":{"baseColorFactor":["# + ToString(p.r) + "," + ToString(p.g) + "," + ToString(p.b) + r#",1.0],"metallicFactor":"# + ToString(p.metallic) + r#","roughnessFactor":"# + ToString(p.roughness) + r#"},"doubleSided":false}"#;
+        let pl = 12 * 3 * p.tcount();
+        bvs += r#"{"buffer":0,"byteOffset":"# + ToString(posOff.Get(i)) + r#","byteLength":"# + ToString(pl) + r#","target":34962}"#;
+        bvs += r#",{"buffer":0,"byteOffset":"# + ToString(normOff.Get(i)) + r#","byteLength":"# + ToString(pl) + r#","target":34962}"#;
+        let cnt = 3 * p.tcount();
+        accs += r#"{"bufferView":"# + ToString(2 * i) + r#","byteOffset":0,"componentType":5126,"count":"# + ToString(cnt) + r#","type":"VEC3","min":["# + ToString(minX.Get(i)) + "," + ToString(minY.Get(i)) + "," + ToString(minZ.Get(i)) + r#"],"max":["# + ToString(maxX.Get(i)) + "," + ToString(maxY.Get(i)) + "," + ToString(maxZ.Get(i)) + r#"]}"#;
+        accs += r#",{"bufferView":"# + ToString(2 * i + 1) + r#","byteOffset":0,"componentType":5126,"count":"# + ToString(cnt) + r#","type":"VEC3"}"#;
+    }
+    nodes += r#"]"#; meshes += r#"]"#; mats += r#"]"#; bvs += r#"]"#; accs += r#"]"#;
+
+    j += r#""scenes":[{"nodes":["#;
+    for i in 0..kept.Len() {
+        if (i > 0) { j += ","; }
+        j += ToString(i);
+    }
+    j += r#"]}],"nodes":"# + nodes + r#","meshes":"# + meshes + r#","materials":"# + mats + r#","buffer":{"byteLength":"# + ToString(binLen) + r#"},"bufferViews":"# + bvs + r#","accessors":"# + accs + r#"}"#;
+
+    let jb = j.AsBytes();
+    let jsonPad = (jb.Len() + 3) / 4 * 4;
+    let binPad = (binLen + 3) / 4 * 4;
+    let total = 12 + 8 + jsonPad + 8 + binPad;
+    let out = Bytes.New(total);
+
+    binary.write_le(out, 0, 4, 0x46546C67); // "glTF" LE
+    binary.write_le(out, 4, 4, 2);
+    binary.write_le(out, 8, 4, total);
+    // Chunk 0: JSON
+    binary.write_le(out, 12, 4, jsonPad);
+    binary.write_le(out, 16, 4, 0x4E4F534A); // "JSON" LE
+    binary.copy(out, 20, jb, 0, jb.Len());
+    var pi: int32 = 20 + jb.Len();
+    while (pi < 20 + jsonPad) { out[pi] = 32; pi += 1; }
+    // Chunk 1: BIN
+    let binOff = 20 + jsonPad;
+    binary.write_le(out, binOff, 4, binPad);
+    binary.write_le(out, binOff + 4, 4, 0x004E4942); // "BIN\0" LE
+    binary.copy(out, binOff + 8, bin, 0, binLen);
+    var bi: int32 = binOff + 8 + binLen;
+    while (bi < binOff + 8 + binPad) { out[bi] = 0; bi += 1; }
+
+    fsutil.write_bytes(path, out);
+    return true;
+}
+
+// ---------- GLB reader ----------
+
+pub fn read_glb(path: string) -> FormatsResult {
+    if (!fsutil.exists(path)) { return fail_result("file not found: " + path); }
+    let b = fsutil.read_bytes(path);
+    let len = b.Len();
+    if (len < 12) { return fail_result("glb: truncated header"); }
+    if (b[0] != 0x67 || b[1] != 0x6C || b[2] != 0x54 || b[3] != 0x46) { return fail_result("glb: bad magic"); }
+    if (binary.read_le(b, 4, 4) != 2) { return fail_result("glb: unsupported version"); }
+    let total = binary.read_le(b, 8, 4);
+    if (total != len as int64) { return fail_result("glb: length mismatch"); }
+
+    let off: int32 = 12;
+    if (off + 8 > len) { return fail_result("glb: truncated chunk"); }
+    let jsonLen = binary.read_le(b, off, 4) as int32;
+    let jsonType = binary.read_le(b, off + 4, 4);
+    if (jsonType != 0x4E4F534A) { return fail_result("glb: first chunk not JSON"); }
+    if (jsonLen < 0 || off + 8 + jsonLen > len) { return fail_result("glb: json chunk out of bounds"); }
+    let jsonText = b.Slice(off + 8, off + 8 + jsonLen).AsString();
+
+    let binBase = off + 8 + jsonLen;
+    if (binBase + 8 > len) { return fail_result("glb: truncated BIN chunk"); }
+    let binLen = binary.read_le(b, binBase, 4) as int32;
+    let binType = binary.read_le(b, binBase + 4, 4);
+    if (binType != 0x004E4942) { return fail_result("glb: second chunk not BIN"); }
+    if (binLen < 0 || binBase + 8 + binLen > len) { return fail_result("glb: bin chunk out of bounds"); }
+    let binStart = binBase + 8;
+
+    let trim = jsonText.Trim();
+    if (trim.Len() == 0 || trim.Substr(0, 1) != r#"{"#) { return fail_result("glb: invalid json"); }
+    let doc = Json.Parse(jsonText);
+
+    var scale = 1.0;
+    if (Json.Has(doc, "asset.extras.unit_scale")) {
+        let sv = Json.Get(doc, "asset.extras.unit_scale");
+        let st = Json.Type(sv);
+        if (st == "float" || st == "int") {
+            let f = Json.AsF64(sv);
+            if (f > 0.0) { scale = f; }
+        }
+    }
+
+    let meshes = Json.Get(doc, "meshes");
+    let meshCount = Json.Len(meshes);
+
+    let refIds: List<int32> = List.New();
+    let nodeNames: List<string> = List.New();
+    var hasNodes = false;
+    if (Json.Has(doc, "nodes")) {
+        let nodes = Json.Get(doc, "nodes");
+        let nCount = Json.Len(nodes);
+        for i in 0..nCount {
+            let node = Json.Get(nodes, "[" + ToString(i) + "]");
+            if (Json.Has(node, "mesh")) {
+                hasNodes = true;
+                refIds.Push(Json.AsI64(Json.Get(node, "mesh")) as int32);
+                if (Json.Has(node, "name")) { nodeNames.Push(Json.AsString(Json.Get(node, "name"))); }
+                else { nodeNames.Push(""); }
+            }
+        }
+    }
+    if (!hasNodes) {
+        for i in 0..meshCount { refIds.Push(i); nodeNames.Push(""); }
+    }
+
+    let parts: List<core.Mesh> = List.New();
+
+    for ri in 0..refIds.Len() {
+        let mi = refIds.Get(ri);
+        if (mi < 0 || mi >= meshCount) { continue; }
+        let meshObj = Json.Get(meshes, "[" + ToString(mi) + "]");
+        var meshName = "mesh";
+        if (Json.Has(meshObj, "name")) { meshName = Json.AsString(Json.Get(meshObj, "name")); }
+        var partName = meshName;
+        if (ri < nodeNames.Len() && nodeNames.Get(ri) != "") { partName = nodeNames.Get(ri); }
+
+        // Node TRS / matrix.
+        var tv: List<float64> = List.New();
+        tv.Push(0.0); tv.Push(0.0); tv.Push(0.0);
+        var qv: List<float64> = List.New();
+        qv.Push(0.0); qv.Push(0.0); qv.Push(0.0); qv.Push(1.0);
+        var sv: List<float64> = List.New();
+        sv.Push(1.0); sv.Push(1.0); sv.Push(1.0);
+        var mv: List<float64> = List.New();
+        if (hasNodes && ri < nodeNames.Len()) {
+            let nodes = Json.Get(doc, "nodes");
+            let nCount = Json.Len(nodes);
+            var ni: int32 = 0;
+            var found: int32 = -1;
+            while (ni < nCount) {
+                let node = Json.Get(nodes, "[" + ToString(ni) + "]");
+                if (Json.Has(node, "mesh") && Json.AsI64(Json.Get(node, "mesh")) as int32 == mi) { found = ni; ni = nCount; }
+                else { ni += 1; }
+            }
+            if (found >= 0) {
+                let node = Json.Get(nodes, "[" + ToString(found) + "]");
+                if (Json.Has(node, "translation")) { tv = json_vec(node, "translation"); }
+                if (Json.Has(node, "rotation")) { qv = json_vec(node, "rotation"); }
+                if (Json.Has(node, "scale")) { sv = json_vec(node, "scale"); }
+                if (Json.Has(node, "matrix")) { mv = json_vec(node, "matrix"); }
+            }
+        }
+
+        let prims = Json.Get(meshObj, "primitives");
+        let pc = Json.Len(prims);
+        for pi in 0..pc {
+            let prim = Json.Get(prims, "[" + ToString(pi) + "]");
+            var mode: int64 = 4;
+            if (Json.Has(prim, "mode")) { mode = Json.AsI64(Json.Get(prim, "mode")); }
+            if (mode != 4) { continue; }
+            let attrs = Json.Get(prim, "attributes");
+            if (!Json.Has(attrs, "POSITION")) { continue; }
+            let posAcc = Json.AsI64(Json.Get(attrs, "POSITION"));
+            let accArr = Json.Get(doc, "accessors");
+            if (posAcc < 0 || posAcc >= Json.Len(accArr)) { continue; }
+            let acc = Json.Get(accArr, "[" + ToString(posAcc) + "]");
+            if (Json.AsI64(Json.Get(acc, "componentType")) != 5126) { continue; }
+            let bvIdx = Json.AsI64(Json.Get(acc, "bufferView"));
+            let bvArr = Json.Get(doc, "bufferViews");
+            if (bvIdx < 0 || bvIdx >= Json.Len(bvArr)) { continue; }
+            let bv = Json.Get(bvArr, "[" + ToString(bvIdx) + "]");
+            var bvOff: int32 = 0;
+            if (Json.Has(bv, "byteOffset")) { bvOff = Json.AsI64(Json.Get(bv, "byteOffset")) as int32; }
+            var accOff: int32 = 0;
+            if (Json.Has(acc, "byteOffset")) { accOff = Json.AsI64(Json.Get(acc, "byteOffset")) as int32; }
+            var stride: int32 = 12;
+            if (Json.Has(acc, "byteStride")) { stride = Json.AsI64(Json.Get(acc, "byteStride")) as int32; }
+            if (stride < 12) { continue; }
+            var count: int32 = Json.AsI64(Json.Get(acc, "count")) as int32;
+            if (count < 0) { continue; }
+
+            let px: List<float64> = List.New();
+            let py: List<float64> = List.New();
+            let pz: List<float64> = List.New();
+            var k: int32 = 0;
+            var bad = false;
+            while (k < count) {
+                let base = binStart + bvOff + accOff + k * stride;
+                if (base + 11 >= len) { bad = true; k = count; }
+                else {
+                    px.Push(binary_float.read_float32_le(b, base) as float64);
+                    py.Push(binary_float.read_float32_le(b, base + 4) as float64);
+                    pz.Push(binary_float.read_float32_le(b, base + 8) as float64);
+                    k += 1;
+                }
+            }
+            if (bad) { return fail_result("glb: position out of bounds"); }
+
+            let idx: List<int32> = List.New();
+            if (Json.Has(prim, "indices")) {
+                let idxAcc = Json.AsI64(Json.Get(prim, "indices"));
+                if (idxAcc < 0 || idxAcc >= Json.Len(accArr)) { continue; }
+                let ia = Json.Get(accArr, "[" + ToString(idxAcc) + "]");
+                let icomp = Json.AsI64(Json.Get(ia, "componentType"));
+                var iw: int32 = 0;
+                if (icomp == 5121) { iw = 1; }
+                else if (icomp == 5123) { iw = 2; }
+                else if (icomp == 5125) { iw = 4; }
+                else { continue; }
+                let ibv = Json.AsI64(Json.Get(ia, "bufferView"));
+                if (ibv < 0 || ibv >= Json.Len(bvArr)) { continue; }
+                let ibvObj = Json.Get(bvArr, "[" + ToString(ibv) + "]");
+                var ibvOff: int32 = 0;
+                if (Json.Has(ibvObj, "byteOffset")) { ibvOff = Json.AsI64(Json.Get(ibvObj, "byteOffset")) as int32; }
+                var iaccOff: int32 = 0;
+                if (Json.Has(ia, "byteOffset")) { iaccOff = Json.AsI64(Json.Get(ia, "byteOffset")) as int32; }
+                var istride: int32 = iw;
+                if (Json.Has(ia, "byteStride")) { istride = Json.AsI64(Json.Get(ia, "byteStride")) as int32; }
+                var icount: int32 = Json.AsI64(Json.Get(ia, "count")) as int32;
+                var ik: int32 = 0;
+                var ibad = false;
+                while (ik < icount) {
+                    let base = binStart + ibvOff + iaccOff + ik * istride;
+                    if (base + iw - 1 >= len) { ibad = true; ik = icount; }
+                    else {
+                        idx.Push(binary.read_le(b, base, iw) as int32);
+                        ik += 1;
+                    }
+                }
+                if (ibad) { return fail_result("glb: indices out of bounds"); }
+            } else {
+                for kk in 0..count { idx.Push(kk); }
+            }
+
+            let part = core.new_mesh(partName);
+            if (Json.Has(prim, "material")) {
+                let matIdx = Json.AsI64(Json.Get(prim, "material"));
+                let mats = Json.Get(doc, "materials");
+                if (matIdx >= 0 && matIdx < Json.Len(mats)) {
+                    let mat = Json.Get(mats, "[" + ToString(matIdx) + "]");
+                    if (Json.Has(mat, "pbrMetallicRoughness")) {
+                        let pbr = Json.Get(mat, "pbrMetallicRoughness");
+                        if (Json.Has(pbr, "baseColorFactor")) {
+                            let bc = Json.Get(pbr, "baseColorFactor");
+                            if (Json.Len(bc) >= 3) {
+                                part.r = Json.AsF64(Json.Get(bc, "[0]"));
+                                part.g = Json.AsF64(Json.Get(bc, "[1]"));
+                                part.b = Json.AsF64(Json.Get(bc, "[2]"));
+                            }
+                        }
+                        if (Json.Has(pbr, "metallicFactor")) { part.metallic = Json.AsF64(Json.Get(pbr, "metallicFactor")); }
+                        if (Json.Has(pbr, "roughnessFactor")) { part.roughness = Json.AsF64(Json.Get(pbr, "roughnessFactor")); }
+                    }
+                }
+            }
+
+            let ni = idx.Len();
+            var kk: int32 = 0;
+            while (kk + 2 < ni) {
+                let i0 = idx.Get(kk); let i1 = idx.Get(kk + 1); let i2 = idx.Get(kk + 2);
+                if (i0 >= 0 && i0 < count && i1 >= 0 && i1 < count && i2 >= 0 && i2 < count) {
+                    let w0 = xform(px.Get(i0), py.Get(i0), pz.Get(i0), tv, qv, sv, mv);
+                    let w1 = xform(px.Get(i1), py.Get(i1), pz.Get(i1), tv, qv, sv, mv);
+                    let w2 = xform(px.Get(i2), py.Get(i2), pz.Get(i2), tv, qv, sv, mv);
+                    // glTF Y-up -> model Z-up: mx=gx, my=-gz, mz=gy.
+                    let v0 = part.add_vert(w0.x / scale, -w0.z / scale, w0.y / scale);
+                    let v1 = part.add_vert(w1.x / scale, -w1.z / scale, w1.y / scale);
+                    let v2 = part.add_vert(w2.x / scale, -w2.z / scale, w2.y / scale);
+                    part.add_tri(v0, v1, v2);
+                }
+                kk += 3;
+            }
+            if (part.tcount() > 0) { parts.Push(part); }
+        }
+    }
+
+    return ok_result(parts, scale);
+}
+
+// ---------- OBJ writer ----------
+
+pub fn write_obj(parts: List<core.Mesh>, path: string, unit_scale: float64) -> bool {
+    var out = "";
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        if (p.tcount() == 0) { continue; }
+        out += "o " + sanitize_obj_name(p.name) + "\n";
+        for v in 0..p.vcount() {
+            let pt = p.pt(v);
+            out += "v " + ToString(pt.x * unit_scale) + " " + ToString(pt.y * unit_scale) + " " + ToString(pt.z * unit_scale) + "\n";
+        }
+        for t in 0..p.tcount() {
+            let n = p.fnormal(t);
+            out += "vn " + ToString(n.x) + " " + ToString(n.y) + " " + ToString(n.z) + "\n";
+        }
+        for t in 0..p.tcount() {
+            let a = p.tris.Get(3 * t); let b = p.tris.Get(3 * t + 1); let c = p.tris.Get(3 * t + 2);
+            let na = t + 1;
+            out += "f " + ToString(a + 1) + "//" + ToString(na) + " " + ToString(b + 1) + "//" + ToString(na) + " " + ToString(c + 1) + "//" + ToString(na) + "\n";
+        }
+    }
+    fsutil.write_text(path, out);
+    return true;
+}
+
+// ---------- OBJ reader ----------
+
+pub fn read_obj(path: string) -> FormatsResult {
+    if (!fsutil.exists(path)) { return fail_result("file not found: " + path); }
+    let text = fsutil.read_text(path);
+    let lines = text.Split("\n");
+    let parts: List<core.Mesh> = List.New();
+    var cur = core.new_mesh("obj");
+    var hasCur = false;
+    var li: int32 = 0;
+    while (li < lines.Len()) {
+        let raw = lines.Get(li).Trim();
+        if (raw.Len() > 0) {
+            if (raw.StartsWith("o ")) {
+                if (hasCur) { parts.Push(cur); }
+                cur = core.new_mesh(sanitize_obj_name(raw.Substr(2, raw.Len() - 2).Trim()));
+                hasCur = true;
+            } else if (raw.StartsWith("g ")) {
+                if (hasCur) { parts.Push(cur); }
+                cur = core.new_mesh(sanitize_obj_name(raw.Substr(2, raw.Len() - 2).Trim()));
+                hasCur = true;
+            } else if (raw.StartsWith("v ")) {
+                let toks = raw.Substr(2, raw.Len() - 2).Split(" ");
+                if (toks.Len() >= 3) {
+                    let x = toks.Get(0).Trim().ToF64();
+                    let y = toks.Get(1).Trim().ToF64();
+                    let z = toks.Get(2).Trim().ToF64();
+                    cur.add_vert(x, y, z);
+                    hasCur = true;
+                }
+            } else if (raw.StartsWith("vn ") || raw.StartsWith("vt ")) {
+                // ignored
+            } else if (raw.StartsWith("f ")) {
+                let toks = raw.Substr(2, raw.Len() - 2).Split(" ");
+                let refs: List<int32> = List.New();
+                for ti in 0..toks.Len() {
+                    let tok = toks.Get(ti).Trim();
+                    if (tok.Len() == 0) { continue; }
+                    let slash = tok.IndexOf("/");
+                    var refStr = tok;
+                    if (slash >= 0) { refStr = tok.Substr(0, slash); }
+                    let iv = refStr.ToInt();
+                    var vIdx: int32 = 0;
+                    if (iv < 0) { vIdx = cur.vcount() + iv; } else { vIdx = iv - 1; }
+                    if (vIdx >= 0 && vIdx < cur.vcount()) { refs.Push(vIdx); }
+                }
+                var fi: int32 = 1;
+                while (fi + 1 < refs.Len()) {
+                    cur.add_tri(refs.Get(0), refs.Get(fi), refs.Get(fi + 1));
+                    fi += 1;
+                }
+                hasCur = true;
+            }
+        }
+        li += 1;
+    }
+    if (hasCur) { parts.Push(cur); }
+    if (parts.Len() == 0) { return fail_result("obj: no geometry"); }
+    return ok_result(parts, 1.0);
+}
+
+// ---------- STL writer ----------
+
+pub fn write_stl(parts: List<core.Mesh>, path: string, ascii: bool, unit_scale: float64) -> bool {
+    var total: int32 = 0;
+    for i in 0..parts.Len() { total += parts.Get(i).tcount(); }
+
+    if (ascii) {
+        var out = "solid vbuilder\n";
+        for i in 0..parts.Len() {
+            let p = parts.Get(i);
+            for t in 0..p.tcount() {
+                let n = p.fnormal(t);
+                let a = p.pt(p.tris.Get(3 * t));
+                let b = p.pt(p.tris.Get(3 * t + 1));
+                let c = p.pt(p.tris.Get(3 * t + 2));
+                out += "  facet normal " + ToString(n.x) + " " + ToString(n.y) + " " + ToString(n.z) + "\n";
+                out += "    outer loop\n";
+                out += "      vertex " + ToString(a.x * unit_scale) + " " + ToString(a.y * unit_scale) + " " + ToString(a.z * unit_scale) + "\n";
+                out += "      vertex " + ToString(b.x * unit_scale) + " " + ToString(b.y * unit_scale) + " " + ToString(b.z * unit_scale) + "\n";
+                out += "      vertex " + ToString(c.x * unit_scale) + " " + ToString(c.y * unit_scale) + " " + ToString(c.z * unit_scale) + "\n";
+                out += "    endloop\n  endfacet\n";
+            }
+        }
+        out += "endsolid vbuilder\n";
+        fsutil.write_text(path, out);
+        return true;
+    }
+
+    let n = total;
+    let buf = Bytes.New(84 + 50 * n);
+    let hdr = "vbuilder binary STL".AsBytes();
+    binary.copy(buf, 0, hdr, 0, hdr.Len());
+    binary.write_le(buf, 80, 4, n as int64);
+    var off: int32 = 84;
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        for t in 0..p.tcount() {
+            let nrm = p.fnormal(t);
+            binary_float.write_float32_le(buf, off, nrm.x as float32);
+            binary_float.write_float32_le(buf, off + 4, nrm.y as float32);
+            binary_float.write_float32_le(buf, off + 8, nrm.z as float32);
+            let a = p.pt(p.tris.Get(3 * t));
+            let b = p.pt(p.tris.Get(3 * t + 1));
+            let c = p.pt(p.tris.Get(3 * t + 2));
+            binary_float.write_float32_le(buf, off + 12, (a.x * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 16, (a.y * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 20, (a.z * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 24, (b.x * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 28, (b.y * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 32, (b.z * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 36, (c.x * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 40, (c.y * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 44, (c.z * unit_scale) as float32);
+            binary.write_le(buf, off + 48, 2, 0);
+            off += 50;
+        }
+    }
+    fsutil.write_bytes(path, buf);
+    return true;
+}
+
+// ---------- STL reader ----------
+
+pub fn read_stl(path: string) -> FormatsResult {
+    if (!fsutil.exists(path)) { return fail_result("file not found: " + path); }
+    let b = fsutil.read_bytes(path);
+    let len = b.Len();
+    var triCount: int32 = 0;
+    var binaryMode = false;
+    if (len >= 84) {
+        let hdrCount = binary.read_le(b, 80, 4) as int32;
+        if (hdrCount >= 0 && len == 84 + 50 * hdrCount) {
+            binaryMode = true;
+            triCount = hdrCount;
+        }
+    }
+
+    let part = core.new_mesh("stl");
+    if (binaryMode) {
+        var off: int32 = 84;
+        var t: int32 = 0;
+        while (t < triCount) {
+            let ax = binary_float.read_float32_le(b, off + 12) as float64;
+            let ay = binary_float.read_float32_le(b, off + 16) as float64;
+            let az = binary_float.read_float32_le(b, off + 20) as float64;
+            let bx = binary_float.read_float32_le(b, off + 24) as float64;
+            let by = binary_float.read_float32_le(b, off + 28) as float64;
+            let bz = binary_float.read_float32_le(b, off + 32) as float64;
+            let cx = binary_float.read_float32_le(b, off + 36) as float64;
+            let cy = binary_float.read_float32_le(b, off + 40) as float64;
+            let cz = binary_float.read_float32_le(b, off + 44) as float64;
+            let i0 = part.add_vert(ax, ay, az);
+            let i1 = part.add_vert(bx, by, bz);
+            let i2 = part.add_vert(cx, cy, cz);
+            part.add_tri(i0, i1, i2);
+            off += 50;
+            t += 1;
+        }
+    } else {
+        let text = b.AsString();
+        let lines = text.Split("\n");
+        var buf: List<float64> = List.New();
+        for li in 0..lines.Len() {
+            let raw = lines.Get(li).Trim();
+            if (raw.StartsWith("vertex")) {
+                let toks = raw.Split(" ");
+                if (toks.Len() >= 4) {
+                    buf.Push(toks.Get(1).Trim().ToF64());
+                    buf.Push(toks.Get(2).Trim().ToF64());
+                    buf.Push(toks.Get(3).Trim().ToF64());
+                    if (buf.Len() == 9) {
+                        let i0 = part.add_vert(buf.Get(0), buf.Get(1), buf.Get(2));
+                        let i1 = part.add_vert(buf.Get(3), buf.Get(4), buf.Get(5));
+                        let i2 = part.add_vert(buf.Get(6), buf.Get(7), buf.Get(8));
+                        part.add_tri(i0, i1, i2);
+                        buf = List.New();
+                    }
+                }
+            }
+        }
+        triCount = part.tcount();
+    }
+
+    if (part.tcount() == 0) { return fail_result("stl: no triangles"); }
+    let parts: List<core.Mesh> = List.New();
+    parts.Push(part);
+    return ok_result(parts, 1.0);
+}
+
+// ---------- PLY writer ----------
+
+pub fn write_ply(parts: List<core.Mesh>, path: string, ascii: bool, unit_scale: float64) -> bool {
+    var vTotal: int32 = 0;
+    var tTotal: int32 = 0;
+    for i in 0..parts.Len() {
+        vTotal += parts.Get(i).vcount();
+        tTotal += parts.Get(i).tcount();
+    }
+
+    if (ascii) {
+        var out = "ply\nformat ascii 1.0\ncomment vbuilder\n";
+        out += "element vertex " + ToString(vTotal) + "\n";
+        out += "property float x\nproperty float y\nproperty float z\n";
+        out += "element face " + ToString(tTotal) + "\n";
+        out += "property list uchar int vertex_indices\nend_header\n";
+        for i in 0..parts.Len() {
+            let p = parts.Get(i);
+            for v in 0..p.vcount() {
+                let pt = p.pt(v);
+                out += ToString(pt.x * unit_scale) + " " + ToString(pt.y * unit_scale) + " " + ToString(pt.z * unit_scale) + "\n";
+            }
+        }
+        var vBase: int32 = 0;
+        for i in 0..parts.Len() {
+            let p = parts.Get(i);
+            for t in 0..p.tcount() {
+                let a = p.tris.Get(3 * t); let b = p.tris.Get(3 * t + 1); let c = p.tris.Get(3 * t + 2);
+                out += "3 " + ToString(vBase + a) + " " + ToString(vBase + b) + " " + ToString(vBase + c) + "\n";
+            }
+            vBase += p.vcount();
+        }
+        fsutil.write_text(path, out);
+        return true;
+    }
+
+    let header = "ply\nformat binary_little_endian 1.0\ncomment vbuilder\n" +
+        "element vertex " + ToString(vTotal) + "\n" +
+        "property float x\nproperty float y\nproperty float z\n" +
+        "element face " + ToString(tTotal) + "\n" +
+        "property list uchar int vertex_indices\nend_header\n";
+    let hb = header.AsBytes();
+    let bodyLen = 12 * vTotal + 13 * tTotal;
+    let buf = Bytes.New(hb.Len() + bodyLen);
+    binary.copy(buf, 0, hb, 0, hb.Len());
+    var off: int32 = hb.Len();
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        for v in 0..p.vcount() {
+            let pt = p.pt(v);
+            binary_float.write_float32_le(buf, off, (pt.x * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 4, (pt.y * unit_scale) as float32);
+            binary_float.write_float32_le(buf, off + 8, (pt.z * unit_scale) as float32);
+            off += 12;
+        }
+    }
+    var vBase: int32 = 0;
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        for t in 0..p.tcount() {
+            buf[off] = 3;
+            off += 1;
+            binary.write_le(buf, off, 4, (vBase + p.tris.Get(3 * t)) as int64);
+            off += 4;
+            binary.write_le(buf, off, 4, (vBase + p.tris.Get(3 * t + 1)) as int64);
+            off += 4;
+            binary.write_le(buf, off, 4, (vBase + p.tris.Get(3 * t + 2)) as int64);
+            off += 4;
+        }
+        vBase += p.vcount();
+    }
+    fsutil.write_bytes(path, buf);
+    return true;
+}
+
+// ---------- PLY reader ----------
+
+pub fn read_ply(path: string) -> FormatsResult {
+    if (!fsutil.exists(path)) { return fail_result("file not found: " + path); }
+    let b = fsutil.read_bytes(path);
+    let len = b.Len();
+
+    var bodyOff: int32 = 0;
+    var formatAscii = true;
+    var vCount: int32 = 0;
+    var fCount: int32 = 0;
+    var xIdx: int32 = -1;
+    var yIdx: int32 = -1;
+    var zIdx: int32 = -1;
+    var vProps: int32 = 0;
+
+    var lineStart: int32 = 0;
+    var headerDone = false;
+    var i: int32 = 0;
+    while (i < len) {
+        if (b[i] == 10) {
+            let line = b.Slice(lineStart, i).AsString().Trim();
+            if (line.StartsWith("format")) {
+                if (line.IndexOf("ascii") >= 0) { formatAscii = true; } else { formatAscii = false; }
+            } else if (line.StartsWith("element vertex")) {
+                vCount = line.Substr(15, line.Len() - 15).Trim().ToInt() as int32;
+            } else if (line.StartsWith("element face")) {
+                fCount = line.Substr(13, line.Len() - 13).Trim().ToInt() as int32;
+            } else if (line.StartsWith("property")) {
+                let toks = line.Split(" ");
+                if (toks.Len() >= 3 && toks.Get(1) == "float") {
+                    let pn = toks.Get(2);
+                    if (pn == "x") { xIdx = vProps; }
+                    else if (pn == "y") { yIdx = vProps; }
+                    else if (pn == "z") { zIdx = vProps; }
+                    vProps += 1;
+                }
+            } else if (line == "end_header") {
+                bodyOff = i + 1;
+                headerDone = true;
+                i = len;
+            }
+            lineStart = i + 1;
+        }
+        i += 1;
+    }
+    if (!headerDone) { return fail_result("ply: missing end_header"); }
+    if (vCount < 0 || fCount < 0) { return fail_result("ply: bad counts"); }
+    if (xIdx < 0) { xIdx = 0; }
+    if (yIdx < 0) { yIdx = 1; }
+    if (zIdx < 0) { zIdx = 2; }
+    if (vProps == 0) { vProps = 3; }
+
+    let part = core.new_mesh("ply");
+
+    if (formatAscii) {
+        let body = b.Slice(bodyOff, len).AsString();
+        let lines = body.Split("\n");
+        var li: int32 = 0;
+        var vi: int32 = 0;
+        while (vi < vCount && li < lines.Len()) {
+            let raw = lines.Get(li).Trim();
+            li += 1;
+            if (raw.Len() == 0) { continue; }
+            let toks = raw.Split(" ");
+            if (toks.Len() > zIdx) {
+                let x = toks.Get(xIdx).Trim().ToF64();
+                let y = toks.Get(yIdx).Trim().ToF64();
+                let z = toks.Get(zIdx).Trim().ToF64();
+                part.add_vert(x, y, z);
+                vi += 1;
+            }
+        }
+        var fi: int32 = 0;
+        while (fi < fCount && li < lines.Len()) {
+            let raw = lines.Get(li).Trim();
+            li += 1;
+            if (raw.Len() == 0) { continue; }
+            let toks = raw.Split(" ");
+            if (toks.Len() >= 1) {
+                let k = toks.Get(0).Trim().ToInt();
+                let refs: List<int32> = List.New();
+                var t: int32 = 1;
+                while (t <= k && t < toks.Len()) {
+                    refs.Push(toks.Get(t).Trim().ToInt() as int32);
+                    t += 1;
+                }
+                var t2: int32 = 1;
+                while (t2 + 1 < refs.Len()) {
+                    part.add_tri(refs.Get(0), refs.Get(t2), refs.Get(t2 + 1));
+                    t2 += 1;
+                }
+                fi += 1;
+            }
+        }
+    } else {
+        let stride = 4 * vProps;
+        var vi: int32 = 0;
+        var off = bodyOff;
+        while (vi < vCount) {
+            if (off + stride > len) { return fail_result("ply: vertex body out of bounds"); }
+            let x = binary_float.read_float32_le(b, off + 4 * xIdx) as float64;
+            let y = binary_float.read_float32_le(b, off + 4 * yIdx) as float64;
+            let z = binary_float.read_float32_le(b, off + 4 * zIdx) as float64;
+            part.add_vert(x, y, z);
+            off += stride;
+            vi += 1;
+        }
+        var fi: int32 = 0;
+        while (fi < fCount) {
+            if (off >= len) { return fail_result("ply: face body out of bounds"); }
+            let k = b[off] as int32;
+            off += 1;
+            let refs: List<int32> = List.New();
+            var t: int32 = 0;
+            while (t < k) {
+                if (off + 4 > len) { return fail_result("ply: face index out of bounds"); }
+                refs.Push(binary.read_le(b, off, 4) as int32);
+                off += 4;
+                t += 1;
+            }
+            var t2: int32 = 1;
+            while (t2 + 1 < refs.Len()) {
+                part.add_tri(refs.Get(0), refs.Get(t2), refs.Get(t2 + 1));
+                t2 += 1;
+            }
+            fi += 1;
+        }
+    }
+
+    if (part.tcount() == 0) { return fail_result("ply: no triangles"); }
+    let parts: List<core.Mesh> = List.New();
+    parts.Push(part);
+    return ok_result(parts, 1.0);
+}
+
+// ---------- Dispatch ----------
+
+pub fn read_model(path: string) -> FormatsResult {
+    if (!fsutil.exists(path)) { return fail_result("file not found: " + path); }
+    let ext = fsutil.ext_lower(path);
+    if (ext == ".glb") { return read_glb(path); }
+    if (ext == ".obj") { return read_obj(path); }
+    if (ext == ".stl") { return read_stl(path); }
+    if (ext == ".ply") { return read_ply(path); }
+    return fail_result("unsupported format: " + ext);
+}
+
+pub fn export_by_ext(parts: List<core.Mesh>, path: string, ascii: bool, unit_scale: float64) -> bool {
+    let ext = fsutil.ext_lower(path);
+    if (ext == ".glb") { return write_glb(parts, path, unit_scale); }
+    if (ext == ".obj") { return write_obj(parts, path, unit_scale); }
+    if (ext == ".stl") { return write_stl(parts, path, ascii, unit_scale); }
+    if (ext == ".ply") { return write_ply(parts, path, ascii, unit_scale); }
+    return false;
+}

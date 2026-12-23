@@ -1,0 +1,758 @@
+// Shared headless workflows for vbuilder CLI and MCP server (pure Wang, no GUI imports).
+// Uses our own schemas "vbuilder.report/1" and "vbuilder.verify/1".
+import os;
+import fs;
+import "Core.wang" as core;
+import "FsUtil.wang" as fsutil;
+import "Script.wang" as script;
+import "Formats.wang" as fmt;
+import "Render.wang" as render;
+import "Diagnostics.wang" as diag;
+
+pub class EvalOptions {
+    scene_mode: bool;
+    strict: bool;
+    json: bool;
+    full: bool;
+    quiet: bool;
+    outs: List<string>;
+    render_path: string;
+    width: int32;
+    height: int32;
+    view: string;
+    ascii: bool;
+    format_hint: string;
+    has_export_scale: bool;
+    export_scale: float64;
+    overrides: List<string>;
+    until_stage: int32;
+    dump_dir: string;
+    trace_on: bool;
+    trace: bool;
+}
+
+pub fn new_eval_options() -> EvalOptions {
+    return new EvalOptions {
+        scene_mode: false, strict: true, json: false, full: false, quiet: false,
+        outs: List.New(), render_path: "", width: 1200 as int32, height: 900 as int32,
+        view: "iso", ascii: false, format_hint: "", has_export_scale: false, export_scale: 1.0,
+        overrides: List.New(), until_stage: -1 as int32, dump_dir: "", trace_on: false, trace: false
+    };
+}
+
+pub class Outcome {
+    exit_code: int32;
+    ok: bool;
+    json_text: string;
+    text_out: string;
+    err_text: string;
+}
+
+pub class ErrInfo {
+    code: string;
+    message: string;
+    line: int32;
+    column: int32;
+    hint: string;
+}
+
+fn round6(v: float64) -> float64 {
+    if (v != v || Math.Abs(v) > 1e300) { return 0.0; }
+    let r = Math.Round(v * 1000000.0) / 1000000.0;
+    if (r == 0.0) { return 0.0; }
+    return r;
+}
+
+fn jnum(v: float64) -> string {
+    return ToString(round6(v));
+}
+
+fn jvec3(x: float64, y: float64, z: float64) -> string {
+    return "[" + jnum(x) + "," + jnum(y) + "," + jnum(z) + "]";
+}
+
+fn if_json(cond: bool, a: string, b: string) -> string {
+    if (cond) { return a; }
+    return b;
+}
+
+fn if_bool(b: bool) -> string {
+    if (b) { return "true"; }
+    return "false";
+}
+
+pub fn is_ident(s: string) -> bool {
+    if (s.Len() == 0) { return false; }
+    for i in 0..s.Len() {
+        let ch = s.Substr(i, 1);
+        let ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch == "_" || (i > 0 && ch >= "0" && ch <= "9");
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+fn make_err_json(code: string, message: string, line: int32, col: int32, hint: string, elapsed_ms: int64) -> string {
+    return r#"{"schema":"vbuilder.report/1","ok":false,"error":{"code":"# + fsutil.json_quote(code)
+        + r#","message":"# + fsutil.json_quote(message)
+        + r#","line":"# + ToString(line as int64)
+        + r#","column":"# + ToString(col as int64)
+        + r#","hint":"# + fsutil.json_quote(hint)
+        + r#"},"warnings":[],"written":[],"elapsed_ms":"# + ToString(elapsed_ms) + "}";
+}
+
+fn fail_out(exit_code: int32, code: string, message: string, line: int32, col: int32, hint: string, as_json: bool, elapsed_ms: int64) -> Outcome {
+    var first_line = "[" + code + "]: " + message;
+    if (line > 0) { first_line = "line " + ToString(line as int64) + " col " + ToString(col as int64) + " [" + code + "]: " + message; }
+    let txt = first_line + "\nhint: " + hint + "\n";
+    let jt = make_err_json(code, message, line, col, hint, elapsed_ms);
+    return new Outcome {
+        exit_code: exit_code, ok: false,
+        json_text: if_json(as_json, jt, ""),
+        text_out: if_json(as_json, jt + "\n", ""),
+        err_text: if_json(as_json, "", txt)
+    };
+}
+
+fn parse_script_err(sc_err: string) -> ErrInfo {
+    var line: int32 = 0 as int32;
+    var col: int32 = 0 as int32;
+    var code = "E_SCRIPT";
+    var msg = sc_err;
+    var hint = "review the script line and run vbuilder spec core for the language reference";
+    var rest = sc_err;
+    let nl = sc_err.IndexOf("\n");
+    if (nl >= 0) {
+        let second = sc_err.Substr(nl + 1 as int32, sc_err.Len() - nl - 1 as int32);
+        rest = sc_err.Substr(0, nl);
+        if (second.StartsWith("hint: ")) { hint = second.Substr(6 as int32, second.Len() - 6 as int32); }
+    }
+    if (rest.StartsWith("line ")) {
+        let col_pos = rest.IndexOf(" col ");
+        if (col_pos > 5 as int32) {
+            line = rest.Substr(5 as int32, col_pos - 5 as int32).ToInt() as int32;
+            let after_col = rest.Substr(col_pos + 5 as int32, rest.Len() - col_pos - 5 as int32);
+            let lb = after_col.IndexOf(" [");
+            if (lb > 0 as int32) {
+                col = after_col.Substr(0, lb).ToInt() as int32;
+                let rb = after_col.IndexOf("]: ");
+                if (rb > lb) {
+                    code = after_col.Substr(lb + 2 as int32, rb - lb - 2 as int32);
+                    msg = after_col.Substr(rb + 3 as int32, after_col.Len() - rb - 3 as int32);
+                }
+            }
+        }
+    }
+    return new ErrInfo{ code: code, message: msg, line: line, column: col, hint: hint };
+}
+
+fn script_fail(sc_err: string, as_json: bool, elapsed_ms: int64) -> Outcome {
+    let e = parse_script_err(sc_err);
+    return fail_out(1 as int32, e.code, e.message, e.line, e.column, e.hint, as_json, elapsed_ms);
+}
+
+pub fn override_script(src: string, overrides: List<string>) -> Outcome {
+    return override_script_mode(src, overrides, true);
+}
+
+pub fn override_script_mode(src: string, overrides: List<string>, as_json: bool) -> Outcome {
+    let lines = src.Split("\n");
+    for k in 0..overrides.Len() {
+        let spec = overrides.Get(k);
+        let eq = spec.IndexOf("=");
+        if (eq <= 0 as int32 || eq == spec.Len() - 1 as int32) {
+            return fail_out(1 as int32, "E_SET_FORMAT", "invalid override '" + spec + "'; expected name=value", 0 as int32, 0 as int32, "example: --set width=2.5 or --set radius=0.04", as_json, 0 as int64);
+        }
+        let name = spec.Substr(0, eq).Trim();
+        let rhs = spec.Substr(eq + 1 as int32, spec.Len() - eq - 1 as int32).Trim();
+        if (!is_ident(name)) {
+            return fail_out(1 as int32, "E_SET_FORMAT", "invalid override variable name '" + name + "'", 0 as int32, 0 as int32, "variable name must be an identifier such as width", as_json, 0 as int64);
+        }
+        var found = false;
+        for i in 0..lines.Len() {
+            if (!found) {
+                var ln = lines.Get(i);
+                if (ln.EndsWith("\r")) { ln = ln.Substr(0, ln.Len() - 1 as int32); }
+                let hash_p = ln.IndexOf("#");
+                var code_part = ln;
+                if (hash_p >= 0 as int32) { code_part = ln.Substr(0, hash_p); }
+                let t = code_part.Trim();
+                if (t.StartsWith("let ")) {
+                    let body = t.Substr(4 as int32, t.Len() - 4 as int32);
+                    let beq = body.IndexOf("=");
+                    if (beq > 0 as int32) {
+                        let lhs_name = body.Substr(0, beq).Trim();
+                        if (lhs_name == name) {
+                            lines.Set(i, "let " + name + " = " + rhs);
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
+            return fail_out(1 as int32, "E_SET_UNKNOWN", "override variable '" + name + "' has no top-level let binding in script", 0 as int32, 0 as int32, "add 'let " + name + " = <default>' at top level of the script", as_json, 0 as int64);
+        }
+    }
+    var joined = "";
+    for i in 0..lines.Len() {
+        if (i > 0) { joined += "\n"; }
+        joined += lines.Get(i);
+    }
+    return new Outcome { exit_code: 0 as int32, ok: true, json_text: "", text_out: joined, err_text: "" };
+}
+
+fn part_diag_json(d: diag.MeshDiag, full: bool, mhash: string) -> string {
+    var s = r#"{"name":"# + fsutil.json_quote(d.name)
+        + r#","faces":"# + ToString(d.faces as int64)
+        + r#","verts":"# + ToString(d.verts as int64)
+        + r#","tris":"# + ToString(d.tris as int64)
+        + r#","watertight":"# + if_bool(d.watertight)
+        + r#","volume":"# + jnum(d.volume)
+        + r#","area":"# + jnum(d.area)
+        + r#","bbox_min":"# + jvec3(d.minx, d.miny, d.minz)
+        + r#","bbox_max":"# + jvec3(d.maxx, d.maxy, d.maxz)
+        + r#","material":"# + fsutil.json_quote(d.material)
+        + r#","components":"# + ToString(d.components as int64)
+        + r#","genus":"# + ToString(d.genus as int64)
+        + r#","boundary_edges":"# + ToString(d.boundary_edges as int64)
+        + r#","non_manifold_edges":"# + ToString(d.non_manifold_edges as int64)
+        + r#","mesh_hash":"# + fsutil.json_quote(mhash);
+    if (!d.watertight) {
+        s += r#","open_at":"# + jvec3(d.open_x, d.open_y, d.open_z);
+    }
+    if (full) {
+        s += r#","weld_verts":"# + ToString(d.wverts as int64)
+            + r#","edges":"# + ToString(d.edges as int64)
+            + r#","inconsistent_edges":"# + ToString(d.inconsistent_edges as int64)
+            + r#","boundary_loops":"# + ToString(d.boundary_loops as int64)
+            + r#","euler":"# + ToString(d.euler as int64)
+            + r#","degenerate":"# + ToString(d.degenerate as int64)
+            + r#","signed_volume":"# + jnum(d.signed_volume);
+    }
+    return s + "}";
+}
+
+fn warnings_json(ws: List<diag.WarningItem>) -> string {
+    var s = "[";
+    for i in 0..ws.Len() {
+        let w = ws.Get(i);
+        if (i > 0) { s += ","; }
+        s += r#"{"code":"# + fsutil.json_quote(w.code) + r#","part":"# + fsutil.json_quote(w.part)
+            + r#","message":"# + fsutil.json_quote(w.message) + r#","hint":"# + fsutil.json_quote(w.hint) + "}";
+    }
+    return s + "]";
+}
+
+fn diag_text_line(d: diag.MeshDiag) -> string {
+    var s = d.name + ": F=" + ToString(d.faces as int64) + " V=" + ToString(d.verts as int64)
+        + " WT=" + if_json(d.watertight, "ok", "NO")
+        + " vol=" + jnum(d.volume) + " area=" + jnum(d.area);
+    if (d.components != 1) { s += " pieces=" + ToString(d.components as int64); }
+    if (d.genus != 0) { s += " g=" + ToString(d.genus as int64); }
+    s += " bbox=[" + jnum(d.minx) + "," + jnum(d.miny) + "," + jnum(d.minz) + "]..[" + jnum(d.maxx) + "," + jnum(d.maxy) + "," + jnum(d.maxz) + "]";
+    if (!d.watertight) {
+        s += " B=" + ToString(d.boundary_edges as int64) + " NM=" + ToString(d.non_manifold_edges as int64)
+            + " open_at=(" + jnum(d.open_x) + "," + jnum(d.open_y) + "," + jnum(d.open_z) + ")";
+    }
+    return s;
+}
+
+fn export_one(parts: List<core.Mesh>, path: string, format_hint: string, ascii: bool, unit_scale: float64) -> bool {
+    var ext = fsutil.ext_lower(path);
+    if (format_hint != "") { ext = "." + format_hint; }
+    if (ext == ".glb") { return fmt.write_glb(parts, path, unit_scale); }
+    if (ext == ".obj") { return fmt.write_obj(parts, path, unit_scale); }
+    if (ext == ".stl") { return fmt.write_stl(parts, path, ascii, unit_scale); }
+    if (ext == ".ply") { return fmt.write_ply(parts, path, ascii, unit_scale); }
+    return false;
+}
+
+fn obs_after(obs: List<string>, prefix: string) -> List<string> {
+    let out: List<string> = List.New();
+    let plen = prefix.Len();
+    for i in 0..obs.Len() {
+        let s = obs.Get(i);
+        if (s.StartsWith(prefix) && s.Len() > plen) {
+            out.Push(s.Substr(plen, s.Len() - plen));
+        }
+    }
+    return out;
+}
+
+fn obs_log_lines(obs: List<string>) -> List<string> {
+    let out: List<string> = List.New();
+    for i in 0..obs.Len() {
+        let s = obs.Get(i);
+        if (!s.StartsWith("trace:") && !s.StartsWith("check:ok:") && !s.StartsWith("check:fail:") && !s.StartsWith("warn: ")) {
+            out.Push(s);
+        }
+    }
+    return out;
+}
+
+fn json_array_from_strings(items: List<string>) -> string {
+    var s = "[";
+    for i in 0..items.Len() {
+        if (i > 0) { s += ","; }
+        s += items.Get(i);
+    }
+    return s + "]";
+}
+
+fn str_array_json(items: List<string>) -> string {
+    var s = "[";
+    for i in 0..items.Len() {
+        if (i > 0) { s += ","; }
+        s += fsutil.json_quote(items.Get(i));
+    }
+    return s + "]";
+}
+
+fn trace_stage_field(tjson: string, key: string) -> string {
+    let pat = key + ":";
+    let p = tjson.IndexOf(pat);
+    if (p < 0 as int32) { return ""; }
+    var st = p + pat.Len();
+    var en = st;
+    while (en < tjson.Len()) {
+        let ch = tjson.Substr(en, 1);
+        if (ch == "," || ch == "}") { en = tjson.Len(); break; }
+        en = en + 1 as int32;
+    }
+    let raw = tjson.Substr(st, en - st).Trim();
+    if (raw == "" || raw == "null") { return ""; }
+    return raw;
+}
+
+fn trace_stage_idx(tjson: string) -> int32 {
+    let raw = trace_stage_field(tjson, r#""stage""#);
+    if (raw == "") { return -1 as int32; }
+    return raw.ToInt() as int32;
+}
+
+fn trace_human_line(tjson: string) -> string {
+    let st = trace_stage_field(tjson, r#""stage""#);
+    let op = trace_stage_field(tjson, r#""op""#).Replace(r#"a"b"#.Substr(1, 1), "");
+    let v = trace_stage_field(tjson, r#""v""#);
+    let t = trace_stage_field(tjson, r#""t""#);
+    let wt = trace_stage_field(tjson, r#""watertight""#);
+    let vol = trace_stage_field(tjson, r#""volume""#);
+    let b = trace_stage_field(tjson, r#""boundary_edges""#);
+    let mh = trace_stage_field(tjson, r#""mesh_hash""#).Replace(r#"a"b"#.Substr(1, 1), "");
+    return "stage " + st + " " + op + ": V=" + v + " T=" + t + " WT=" + wt + " vol=" + vol + " B=" + b + " hash=" + mh;
+}
+
+pub fn run_eval(opts: EvalOptions, src: string) -> Outcome {
+    let t0 = os.monotonic_ms();
+    let ov = override_script_mode(src, opts.overrides, opts.json);
+    if (!ov.ok) { return ov; }
+    let clean_src = ov.text_out;
+    let trace_flag = opts.trace_on || opts.trace || opts.dump_dir != "";
+    let t1 = os.monotonic_ms();
+    let sc = script.eval_script_trace(clean_src, opts.strict, opts.until_stage, trace_flag);
+    let eval_ms = os.monotonic_ms() - t1;
+    if (!sc.ok) {
+        return script_fail(sc.err, opts.json, os.monotonic_ms() - t0);
+    }
+    let selected = sc.selected_parts(opts.scene_mode);
+    if (selected.Len() == 0) {
+        return fail_out(1 as int32, "E_MESH_EMPTY", "script produced no exportable mesh part", 0 as int32, 0 as int32, "add a part \"name\" = ... statement or a bare mesh expression", opts.json, os.monotonic_ms() - t0);
+    }
+    let diags: List<diag.MeshDiag> = List.New();
+    for i in 0..selected.Len() {
+        let m = selected.Get(i);
+        if (m.name == "") { m.name = "result"; }
+        let d = diag.diagnose(m);
+        diags.Push(d);
+    }
+    let warns = diag.collect_warnings(selected, diags, sc.obs);
+
+    // Strict topology gate runs BEFORE writing any output files.
+    if (opts.strict) {
+        for i in 0..diags.Len() {
+            let d = diags.Get(i);
+            if (!d.watertight) {
+                return fail_out(1 as int32, "E_WATERTIGHT", "part '" + d.name + "' is not watertight (boundary_edges=" + ToString(d.boundary_edges as int64) + ", non_manifold_edges=" + ToString(d.non_manifold_edges as int64) + ")", 0 as int32, 0 as int32, "close the boundary holes or pass --no-strict to allow non-watertight output", opts.json, os.monotonic_ms() - t0);
+            }
+        }
+    }
+
+    var us = core.unit_scale(sc.unit);
+    if (opts.has_export_scale) { us = opts.export_scale; }
+
+    let written: List<string> = List.New();
+    let tex: List<string> = List.New();
+    var export_ms: int64 = 0;
+    var render_ms: int64 = 0;
+    var render_obj_json = "null";
+
+    for i in 0..opts.outs.Len() {
+        let p = opts.outs.Get(i);
+        if (fsutil.ext_lower(p) == ".png") {
+            return fail_out(1 as int32, "E_OUT_EXT", "--out does not write PNG files: " + p, 0 as int32, 0 as int32, "use --render " + p + " for PNG previews", opts.json, os.monotonic_ms() - t0);
+        }
+        let te0 = os.monotonic_ms();
+        let okw = export_one(selected, p, opts.format_hint, opts.ascii, us);
+        export_ms += os.monotonic_ms() - te0;
+        if (!okw) {
+            return fail_out(1 as int32, "E_WRITE", "failed to write model file: " + p, 0 as int32, 0 as int32, "use a writable path ending in .glb, .obj, .stl or .ply", opts.json, os.monotonic_ms() - t0);
+        }
+        written.Push(p);
+        tex.Push("wrote " + p);
+    }
+
+    let traces = obs_after(sc.obs, "trace:");
+    if (opts.dump_dir != "") {
+        fsutil.ensure_parent(opts.dump_dir + "/_marker");
+        let stage_ids: List<int32> = List.New();
+        for i in 0..traces.Len() {
+            let sid = trace_stage_idx(traces.Get(i));
+            var seen = false;
+            for j in 0..stage_ids.Len() { if (stage_ids.Get(j) == sid) { seen = true; } }
+            if (sid >= 0 as int32 && !seen) { stage_ids.Push(sid); }
+        }
+        if (stage_ids.Len() == 0) { stage_ids.Push(0 as int32); }
+        for k in 0..stage_ids.Len() {
+            let sid = stage_ids.Get(k);
+            let sc2 = script.eval_script_trace(clean_src, false, sid, false);
+            if (sc2.ok) {
+                let sel2 = sc2.selected_parts(opts.scene_mode);
+                if (sel2.Len() > 0) {
+                    let op = opts.dump_dir + "/stage_" + ToString(sid as int64) + ".obj";
+                    fsutil.ensure_parent(op);
+                    if (fmt.write_obj(sel2, op, us)) {
+                        written.Push(op);
+                        tex.Push("dumped stage " + ToString(sid as int64) + " -> " + op);
+                    }
+                }
+            }
+        }
+        let qp = opts.dump_dir + "/quad.png";
+        let okq = render.render_file(selected, qp, opts.width, opts.height, "quad");
+        if (okq) {
+            written.Push(qp);
+            tex.Push("dumped quad preview -> " + qp);
+        }
+    }
+
+    if (opts.render_path != "") {
+        let tr0 = os.monotonic_ms();
+        let okr = render.render_file(selected, opts.render_path, opts.width, opts.height, opts.view);
+        render_ms = os.monotonic_ms() - tr0;
+        if (!okr) {
+            return fail_out(1 as int32, "E_RENDER", "failed to render PNG preview: " + opts.render_path, 0 as int32, 0 as int32, "use a writable .png path and a supported --view", opts.json, os.monotonic_ms() - t0);
+        }
+        written.Push(opts.render_path);
+        render_obj_json = r#"{"path":"# + fsutil.json_quote(opts.render_path) + r#","width":"# + ToString(opts.width as int64) + r#","height":"# + ToString(opts.height as int64) + r#","view":"# + fsutil.json_quote(opts.view) + "}";
+        tex.Push("rendered " + opts.render_path);
+    }
+
+    var parts_json = r#"{"#;
+    var parts_text = "";
+    for i in 0..diags.Len() {
+        let d = diags.Get(i);
+        var key = d.name;
+        if (key == "") { key = "part_" + ToString(i); }
+        if (i > 0) { parts_json += ","; }
+        parts_json += fsutil.json_quote(key) + ":" + part_diag_json(d, opts.full, diag.mesh_hash(selected.Get(i)));
+        parts_text += diag_text_line(d) + "\n";
+    }
+    parts_json += "}";
+    let wjson_arr = warnings_json(warns);
+    let written_json = str_array_json(written);
+    let log_items = obs_log_lines(sc.obs);
+    let log_json = str_array_json(log_items);
+
+    var stages_json = "[]";
+    if (trace_flag) {
+        stages_json = json_array_from_strings(traces);
+        if (!opts.quiet && !opts.json) {
+            for i in 0..traces.Len() {
+                parts_text = parts_text + trace_human_line(traces.Get(i)) + "\n";
+            }
+        }
+    }
+
+    let total_ms = os.monotonic_ms() - t0;
+    var json_text = r#"{"schema":"vbuilder.report/1","ok":true,"elapsed_ms":"# + ToString(total_ms)
+        + r#","unit":"# + fsutil.json_quote(sc.unit)
+        + r#","unit_scale":"# + jnum(us)
+        + r#","scene_mode":"# + if_bool(opts.scene_mode)
+        + r#","strict":"# + if_bool(opts.strict)
+        + r#","scene_parts":"# + ToString(sc.parts.Len() as int64)
+        + r#","timings":{"eval_ms":"# + ToString(eval_ms) + r#","export_ms":"# + ToString(export_ms) + r#","render_ms":"# + ToString(render_ms) + "}"
+        + r#","parts":"# + parts_json
+        + r#","warnings":"# + wjson_arr
+        + r#","log":"# + log_json
+        + r#","written":"# + written_json
+        + r#","render":"# + render_obj_json;
+    if (trace_flag) { json_text += r#","stages":"# + stages_json; }
+    json_text += "}";
+
+    for i in 0..warns.Len() {
+        let w = warns.Get(i);
+        parts_text += "warn [" + w.code + "]" + if_json(w.part != "", " (" + w.part + ")", "") + ": " + w.message + " (hint: " + w.hint + ")\n";
+    }
+    for i in 0..tex.Len() {
+        parts_text += tex.Get(i) + "\n";
+    }
+    let human_out = if_json(opts.quiet, "", parts_text);
+    return new Outcome {
+        exit_code: 0 as int32, ok: true, json_text: json_text,
+        text_out: if_json(opts.json, json_text + "\n", human_out),
+        err_text: ""
+    };
+}
+
+fn check_json_item(name: string, part: string, ok: bool, expected: string, actual: string) -> string {
+    return r#"{"name":"# + fsutil.json_quote(name) + r#","part":"# + fsutil.json_quote(part)
+        + r#","ok":"# + if_bool(ok) + r#","expected":"# + fsutil.json_quote(expected)
+        + r#","actual":"# + fsutil.json_quote(actual) + "}";
+}
+
+fn check_text_item(name: string, part: string, ok: bool, expected: string, actual: string) -> string {
+    return if_json(ok, "PASS ", "FAIL ") + part + " " + name + " (expected " + expected + ", actual " + actual + ")";
+}
+
+pub fn run_verify(opts: EvalOptions, src: string) -> Outcome {
+    let t0 = os.monotonic_ms();
+    let ov = override_script_mode(src, opts.overrides, opts.json);
+    if (!ov.ok) {
+        let jt2 = r#"{"schema":"vbuilder.verify/1","ok":false,"error":{"code":"E_SET","message":"override failed","line":0,"column":0,"hint":"check --set name=value syntax and variable name"},"checks":[],"stages":[],"warnings":[],"written":[],"elapsed_ms":"# + ToString(os.monotonic_ms() - t0) + "}";
+        let ot = if_json(opts.json, jt2 + "\n", "verify FAILED: invalid --set override\n");
+        return new Outcome{ exit_code: 1 as int32, ok: false, json_text: jt2, text_out: ot, err_text: "" };
+    }
+    let clean_src = ov.text_out;
+    let sc = script.eval_script_trace(clean_src, opts.strict, -1 as int32, true);
+    var all_ok = sc.ok;
+    let checks: List<string> = List.New();
+    var checks_text = "";
+
+    let selected = sc.selected_parts(opts.scene_mode);
+    let diags: List<diag.MeshDiag> = List.New();
+    for i in 0..selected.Len() {
+        let m = selected.Get(i);
+        var pname = m.name;
+        if (pname == "") { pname = "part_" + ToString(i); }
+        let d = diag.diagnose(m);
+        diags.Push(d);
+
+        let c_fin = d.finite;
+        let c_deg = d.degenerate == 0;
+        let c_wt = d.watertight && d.boundary_edges == 0 && d.non_manifold_edges == 0;
+        let c_vol = d.volume > 0.0;
+        let c_tri = d.faces > 0;
+        if (!c_fin || !c_deg || !c_wt || !c_vol || !c_tri) { all_ok = false; }
+
+        let f1 = check_json_item("finite", pname, c_fin, "true", if_bool(c_fin));
+        let f2 = check_json_item("degenerate", pname, c_deg, "0", ToString(d.degenerate as int64));
+        let f3 = check_json_item("watertight", pname, c_wt, "boundary_edges=0, non_manifold_edges=0", "boundary_edges=" + ToString(d.boundary_edges as int64) + ", non_manifold_edges=" + ToString(d.non_manifold_edges as int64));
+        let f4 = check_json_item("volume", pname, c_vol, "> 0", jnum(d.volume));
+        let f5 = check_json_item("tris", pname, c_tri, "> 0", ToString(d.faces as int64));
+        checks.Push(f1); checks.Push(f2); checks.Push(f3); checks.Push(f4); checks.Push(f5);
+        checks_text += check_text_item("finite", pname, c_fin, "true", if_bool(c_fin)) + "\n";
+        checks_text += check_text_item("degenerate", pname, c_deg, "0", ToString(d.degenerate as int64)) + "\n";
+        checks_text += check_text_item("watertight", pname, c_wt, "closed manifold", if_bool(d.watertight)) + "\n";
+        checks_text += check_text_item("volume", pname, c_vol, "> 0", jnum(d.volume)) + "\n";
+        checks_text += check_text_item("tris", pname, c_tri, "> 0", ToString(d.faces as int64)) + "\n";
+    }
+
+    // Script check records from s.obs: "check:ok:rule|expected|actual" or "check:fail:...".
+    for i in 0..sc.obs.Len() {
+        let s = sc.obs.Get(i);
+        var is_ok = true;
+        var body = "";
+        if (s.StartsWith("check:ok:")) { body = s.Substr(9 as int32, s.Len() - 9 as int32); }
+        else if (s.StartsWith("check:fail:")) {
+            is_ok = false;
+            all_ok = false;
+            body = s.Substr(11 as int32, s.Len() - 11 as int32);
+        }
+        if (body != "") {
+            let p1 = body.IndexOf("|");
+            var rule = body; var exp_s = ""; var act_s = "";
+            if (p1 >= 0 as int32) {
+                rule = body.Substr(0, p1);
+                let rem = body.Substr(p1 + 1 as int32, body.Len() - p1 - 1 as int32);
+                let p2 = rem.IndexOf("|");
+                if (p2 >= 0 as int32) {
+                    exp_s = rem.Substr(0, p2);
+                    act_s = rem.Substr(p2 + 1 as int32, rem.Len() - p2 - 1 as int32);
+                } else { exp_s = rem; }
+            }
+            checks.Push(check_json_item(rule, "script", is_ok, exp_s, act_s));
+            checks_text += check_text_item(rule, "script", is_ok, exp_s, act_s) + "\n";
+        }
+    }
+
+    if (!sc.ok) { all_ok = false; }
+    if (selected.Len() == 0) { all_ok = false; }
+
+    let warns = diag.collect_warnings(selected, diags, sc.obs);
+    let traces = obs_after(sc.obs, "trace:");
+    var stages_compact = "";
+    for i in 0..traces.Len() {
+        if (i > 0) { stages_compact += ","; }
+        stages_compact += traces.Get(i);
+    }
+
+    var vparts_json = r#"{"#;
+    var vparts_text = "";
+    for i in 0..diags.Len() {
+        let d = diags.Get(i);
+        var key = d.name;
+        if (key == "") { key = "part_" + ToString(i); }
+        if (i > 0) { vparts_json += ","; }
+        vparts_json += fsutil.json_quote(key) + r#":{"# + r#""mesh_hash":"# + fsutil.json_quote(diag.mesh_hash(selected.Get(i)))
+            + r#","watertight":"# + if_bool(d.watertight)
+            + r#","volume":"# + jnum(d.volume)
+            + r#","tris":"# + ToString(d.faces as int64)
+            + r#","boundary_edges":"# + ToString(d.boundary_edges as int64) + "}";
+        vparts_text += diag_text_line(d) + "\n";
+    }
+    vparts_json += "}";
+
+    var comb = core.new_mesh("verify");
+    for i in 0..selected.Len() { comb.append(selected.Get(i)); }
+    let mh = diag.mesh_hash(comb);
+    let total_ms = os.monotonic_ms() - t0;
+
+    var jt = r#"{"schema":"vbuilder.verify/1","ok":"# + if_bool(all_ok)
+        + r#","elapsed_ms":"# + ToString(total_ms)
+        + r#","unit":"# + fsutil.json_quote(sc.unit)
+        + r#","mesh_hash":"# + fsutil.json_quote(mh)
+        + r#","parts":"# + vparts_json
+        + r#","stages":["# + stages_compact + r#"]"# + r#","checks":"# + json_array_from_strings(checks)
+        + r#","warnings":"# + warnings_json(warns);
+    if (!sc.ok) {
+        let e = parse_script_err(sc.err);
+        jt += r#","error":{"code":"# + fsutil.json_quote(e.code) + r#","message":"# + fsutil.json_quote(e.message)
+            + r#","line":"# + ToString(e.line as int64) + r#","column":"# + ToString(e.column as int64)
+            + r#","hint":"# + fsutil.json_quote(e.hint) + "}";
+    }
+    jt += "}";
+
+    var txt = "verify " + if_json(all_ok, "OK", "FAILED") + " (mesh_hash=" + mh + ")\n" + vparts_text + checks_text;
+    for i in 0..warns.Len() {
+        let w = warns.Get(i);
+        txt += "warn [" + w.code + "]" + if_json(w.part != "", " (" + w.part + ")", "") + ": " + w.message + " (hint: " + w.hint + ")\n";
+    }
+    if (!sc.ok) { txt += sc.err + "\n"; }
+    if (selected.Len() == 0 && sc.ok) { txt += "error [E_MESH_EMPTY]: no mesh parts to verify\nhint: add part \"name\" = ... statements\n"; }
+    txt += "hint: run vbuilder trace <file> --json to inspect per-stage pipeline hashes\n";
+    if (!all_ok && !opts.json) { txt = txt.Replace("hint: run vbuilder trace <file> --json to inspect per-stage pipeline hashes\n", "fix the failing checks above, then re-run vbuilder verify\n"); }
+
+    var ec: int32 = 1 as int32;
+    if (all_ok) { ec = 0 as int32; }
+    return new Outcome{
+        exit_code: ec, ok: all_ok,
+        json_text: jt,
+        text_out: if_json(opts.json, jt + "\n", txt),
+        err_text: ""
+    };
+}
+
+pub fn run_inspect(path: string, as_json: bool, full: bool) -> Outcome {
+    let t0 = os.monotonic_ms();
+    let r = fmt.read_model(path);
+    if (!r.ok) {
+        return fail_out(1 as int32, "E_INSPECT", r.err, 0 as int32, 0 as int32, "pass a readable .glb, .obj, .stl or .ply mesh file", as_json, os.monotonic_ms() - t0);
+    }
+    if (r.parts.Len() == 0) {
+        return fail_out(1 as int32, "E_INSPECT", "file contains no mesh parts: " + path, 0 as int32, 0 as int32, "check that the file contains geometry", as_json, os.monotonic_ms() - t0);
+    }
+    var all_wt = true;
+    var total_f: int64 = 0;
+    var total_v: int64 = 0;
+    var parts_json = r#"{"#;
+    var text = "inspect " + path + "\n";
+    for i in 0..r.parts.Len() {
+        let m = r.parts.Get(i);
+        if (m.name == "") { m.name = "part_" + ToString(i); }
+        let d = diag.diagnose(m);
+        if (!d.watertight) { all_wt = false; }
+        total_f += d.faces as int64; total_v += d.verts as int64;
+        if (i > 0) { parts_json += ","; }
+        parts_json += fsutil.json_quote(d.name) + ":" + part_diag_json(d, true, diag.mesh_hash(m));
+        text += diag_text_line(d) + "\n";
+    }
+    parts_json += "}";
+    let jt = r#"{"schema":"vbuilder.report/1","ok":true,"inspected":"# + fsutil.json_quote(path)
+        + r#","elapsed_ms":"# + ToString(os.monotonic_ms() - t0)
+        + r#","all_watertight":"# + if_bool(all_wt)
+        + r#","total_faces":"# + ToString(total_f) + r#","total_verts":"# + ToString(total_v)
+        + r#","parts":"# + parts_json + r#","warnings":[],"written":[],"render":null}"#;
+    let out_txt = if_json(as_json, jt + "\n", text + "all_watertight=" + if_bool(all_wt) + "\n");
+    return new Outcome { exit_code: 0 as int32, ok: true, json_text: jt, text_out: out_txt, err_text: "" };
+}
+
+pub fn run_convert(input_path: string, outputs: List<string>, base_opts: EvalOptions) -> Outcome {
+    let t0 = os.monotonic_ms();
+    if (outputs.Len() == 0) {
+        return fail_out(2 as int32, "E_USAGE", "convert requires at least one -o output", 0 as int32, 0 as int32, "example: vbuilder convert in.glb -o out.stl", base_opts.json, 0 as int64);
+    }
+    let ext = fsutil.ext_lower(input_path);
+    let parts: List<core.Mesh> = List.New();
+    var us = 1.0;
+    var unit_name = "m";
+    if (ext == ".vbuilder" || ext == ".vb") {
+        let rr = fs.read_text_record(fsutil.to_fs_path(input_path));
+        if (!rr.ok) {
+            return fail_out(1 as int32, "E_READ", "cannot read script file: " + input_path, 0 as int32, 0 as int32, "pass an existing .vbuilder script path", base_opts.json, os.monotonic_ms() - t0);
+        }
+        let ov = override_script_mode(rr.data, base_opts.overrides, base_opts.json);
+        if (!ov.ok) { return ov; }
+        let sc = script.eval_script(ov.text_out, base_opts.strict);
+        if (!sc.ok) { return script_fail(sc.err, base_opts.json, os.monotonic_ms() - t0); }
+        let sel = sc.selected_parts(base_opts.scene_mode);
+        for i in 0..sel.Len() { parts.Push(sel.Get(i)); }
+        us = core.unit_scale(sc.unit);
+        unit_name = sc.unit;
+    } else {
+        let r = fmt.read_model(input_path);
+        if (!r.ok) {
+            return fail_out(1 as int32, "E_READ", "cannot read model file: " + r.err, 0 as int32, 0 as int32, "input must be .glb, .obj, .stl, .ply or .vbuilder", base_opts.json, os.monotonic_ms() - t0);
+        }
+        for i in 0..r.parts.Len() { parts.Push(r.parts.Get(i)); }
+        us = r.unit_scale;
+    }
+    if (base_opts.has_export_scale) { us = base_opts.export_scale; }
+    if (parts.Len() == 0) {
+        return fail_out(1 as int32, "E_MESH_EMPTY", "no mesh parts to convert", 0 as int32, 0 as int32, "check input contains at least one mesh", base_opts.json, os.monotonic_ms() - t0);
+    }
+    if (base_opts.strict) {
+        for i in 0..parts.Len() {
+            let d = diag.diagnose(parts.Get(i));
+            if (!d.watertight) {
+                return fail_out(1 as int32, "E_WATERTIGHT", "part '" + d.name + "' is not watertight during convert", 0 as int32, 0 as int32, "pass --no-strict to convert non-watertight meshes", base_opts.json, os.monotonic_ms() - t0);
+            }
+        }
+    }
+    let written: List<string> = List.New();
+    var render_obj_json = "null";
+    for i in 0..outputs.Len() {
+        let out_p = outputs.Get(i);
+        if (fsutil.ext_lower(out_p) == ".png") {
+            let okr = render.render_file(parts, out_p, base_opts.width, base_opts.height, base_opts.view);
+            if (!okr) {
+                return fail_out(1 as int32, "E_RENDER", "failed to write render " + out_p, 0 as int32, 0 as int32, "use a writable .png path", base_opts.json, os.monotonic_ms() - t0);
+            }
+            render_obj_json = r#"{"path":"# + fsutil.json_quote(out_p) + r#","width":"# + ToString(base_opts.width as int64) + r#","height":"# + ToString(base_opts.height as int64) + r#","view":"# + fsutil.json_quote(base_opts.view) + "}";
+        } else {
+            let okw = export_one(parts, out_p, base_opts.format_hint, base_opts.ascii, us);
+            if (!okw) {
+                return fail_out(1 as int32, "E_WRITE", "failed to write " + out_p, 0 as int32, 0 as int32, "output extension must be .glb, .obj, .stl, .ply or .png", base_opts.json, os.monotonic_ms() - t0);
+            }
+        }
+        written.Push(out_p);
+    }
+    let jt = r#"{"schema":"vbuilder.report/1","ok":true,"elapsed_ms":"# + ToString(os.monotonic_ms() - t0)
+        + r#","unit":"# + fsutil.json_quote(unit_name) + r#","unit_scale":"# + jnum(us)
+        + r#","written":"# + str_array_json(written) + r#","render":"# + render_obj_json + r#","warnings":[],"parts":{}}"#;
+    var txt = "";
+    if (!base_opts.quiet) {
+        for i in 0..written.Len() { txt += "wrote " + written.Get(i) + "\n"; }
+    }
+    txt = if_json(base_opts.json, jt + "\n", txt);
+    return new Outcome { exit_code: 0 as int32, ok: true, json_text: jt, text_out: txt, err_text: "" };
+}

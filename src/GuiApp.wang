@@ -1,0 +1,614 @@
+// vbuilder interactive desktop 3D viewer / modeler (wang-gui + OpenGL mesh pass).
+// GUI is never auto-launched by the CLI; build src/gui.wang to build/bin or build/gui.
+import gui;
+import fs;
+import os;
+import "Core.wang" as core;
+import "Script.wang" as script;
+import "Formats.wang" as fmt;
+import "FsUtil.wang" as fsutil;
+@version("1")
+
+pub fn preset_bracket() -> string {
+    return "# vbuilder-pipe bracket preset (.vbuilder, mm)\nunits(\"mm\")\nlet base = box(60, 40, 8)\nlet wall = box(60, 8, 32, at=(0, -16, 16))\nlet holes = union(cyl(4, 30, 24, at=(-20, 10, 0)), cyl(4, 30, 24, at=(20, 10, 0)))\npart \"bracket\" = union(base, wall) |> cut(holes) |> material(\"steel\", color=\"#5c8fdb\")\n";
+}
+
+pub fn preset_flange() -> string {
+    return "# vbuilder-pipe flange preset (.vbuilder, mm)\nunits(\"mm\")\npart \"flange\" = pipe(30, 14, 10, 48) |> material(\"brass\")\ncheck watertight\n";
+}
+
+pub fn preset_parts() -> string {
+    return "# vbuilder-pipe multi-part assembly preset (.vbuilder, mm)\nunits(\"mm\")\nlet w = pipe(18, 7, 10, 32) |> rotate(rx=90)\npart \"wheel_left\" = w |> translate(dx=-24) |> material(\"rubber\")\npart \"wheel_right\" = w |> translate(dx=24) |> material(\"rubber\")\npart \"axle\" = cyl(4, 70, 24) |> rotate(ry=90) |> material(\"steel\")\npart \"deck\" = box(76, 34, 6, z0=8) |> material(\"plastic\", color=\"#40b895\")\ncheck watertight\n";
+}
+
+pub fn to_rgb_int(r: float64, g: float64, b: float64) -> int64 {
+    let ri = Math.Round(Math.Max(0.0, Math.Min(1.0, r)) * 255.0) as int64;
+    let gi = Math.Round(Math.Max(0.0, Math.Min(1.0, g)) * 255.0) as int64;
+    let bi = Math.Round(Math.Max(0.0, Math.Min(1.0, b)) * 255.0) as int64;
+    return (ri * 65536) + (gi * 256) + bi;
+}
+
+pub fn put_f32(p: ptr, off: int64, v: float64) {
+    let bits: int32 = Math.Float32ToBits(v as float32) as int32;
+    Ptr.StoreI32(Ptr.Add(p, off), bits);
+}
+
+pub class DrawChunk {
+    part_index: int32;
+    count_verts: int32;
+    rgb: int64;
+    pos: ptr;
+}
+
+pub fn backspace_text(s: string) -> string {
+    let n = s.Len();
+    if (n <= 0) { return ""; }
+    return s.Substr(0, n - 1);
+}
+
+pub fn clamp_f(x: float64, lo: float64, hi: float64) -> float64 {
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+pub class ViewerState {
+    parts: List<core.Mesh>;
+    script_src: string;
+    source_path: string;
+    path_buf: string;
+    out_buf: string;
+    focus: int32;
+    status: string;
+    yaw: float64;
+    pitch: float64;
+    zoom: float64;
+    panx: float64;
+    pany: float64;
+    selected: int32;
+    unit_scale: float64;
+    strict_mode: bool;
+    scene_mode: bool;
+    geo_dirty: bool;
+    cam_dirty: bool;
+    chunks: List<DrawChunk>;
+    mptr: ptr;
+    cx: float64;
+    cy: float64;
+    cz: float64;
+    radius: float64;
+    total_v: int32;
+    total_t: int32;
+    loaded_text: string;
+    last_poll_ms: int64;
+    auto_reload: bool;
+    reload_count: int32;
+
+    pub fn init() {
+        self.parts = List.New();
+        self.script_src = preset_bracket();
+        self.source_path = "";
+        self.path_buf = "example.vb";
+        self.out_buf = "build/gui-out/model.glb";
+        self.focus = 0;
+        self.status = "Ready - drag to orbit, wheel to zoom, click presets or open a file";
+        self.yaw = 35.0;
+        self.pitch = 28.0;
+        self.zoom = 1.0;
+        self.panx = 0.0;
+        self.pany = 0.0;
+        self.selected = -1;
+        self.unit_scale = 1.0;
+        self.strict_mode = false;
+        self.scene_mode = true;
+        self.geo_dirty = true;
+        self.cam_dirty = true;
+        self.chunks = List.New();
+        self.mptr = Ptr.Alloc(128);
+        self.cx = 0.0; self.cy = 0.0; self.cz = 0.0; self.radius = 1.0;
+        self.total_v = 0; self.total_t = 0;
+        self.loaded_text = ""; self.last_poll_ms = 0; self.auto_reload = true; self.reload_count = 0;
+    }
+
+    pub fn dispose() {
+        self.free_chunks();
+        Ptr.Free(self.mptr);
+    }
+
+    fn free_chunks() {
+        let n = self.chunks.Len();
+        for i in 0..n {
+            let c = self.chunks.Get(i);
+            if (!Ptr.IsNull(c.pos)) { Ptr.Free(c.pos); }
+        }
+        self.chunks.Clear();
+    }
+
+    pub fn set_parts(parts: List<core.Mesh>) {
+        self.parts.Clear();
+        for i in 0..parts.Len() {
+            self.parts.Push(parts.Get(i).clone());
+        }
+        self.selected = -1;
+        self.geo_dirty = true;
+    }
+
+    pub fn eval_current() {
+        let sc = script.eval_script(self.script_src, self.strict_mode);
+        if (!sc.ok) {
+            self.status = "Script error: " + sc.err;
+            return;
+        }
+        let sel = sc.selected_parts(self.scene_mode);
+        if (sel.Len() == 0 && !sc.has_last) {
+            self.status = "Script produced no mesh output";
+            return;
+        }
+        self.set_parts(sel);
+        self.unit_scale = core.unit_scale(sc.unit);
+        self.status = "Script evaluated: " + ToString(self.parts.Len()) + " part(s), scene_mode=" + ToString(self.scene_mode);
+    }
+
+    pub fn run_preset(which: string) {
+        self.source_path = "";
+        self.loaded_text = "";
+        if (which == "bracket") {
+            self.script_src = preset_bracket();
+            self.scene_mode = false;
+        } else if (which == "flange") {
+            self.script_src = preset_flange();
+            self.scene_mode = false;
+        } else {
+            self.script_src = preset_parts();
+            self.scene_mode = true;
+        }
+        self.yaw = 35.0; self.pitch = 28.0; self.zoom = 1.0; self.panx = 0.0; self.pany = 0.0;
+        self.cam_dirty = true;
+        self.eval_current();
+    }
+
+    pub fn load_path(path: string) {
+        let trimmed = path.Trim();
+        if (trimmed == "") {
+            self.status = "Path is empty";
+            return;
+        }
+        self.source_path = trimmed;
+        self.path_buf = trimmed;
+        self.last_poll_ms = os.monotonic_ms();
+        let ext = fsutil.ext_lower(trimmed);
+        if (ext == ".vbuilder" || ext == ".vb") {
+            let rr = fs.read_text_record(fsutil.to_fs_path(trimmed));
+            if (!rr.ok) {
+                self.status = "Cannot read script file: " + trimmed;
+                return;
+            }
+            self.loaded_text = rr.data;
+            self.auto_reload = true;
+            self.script_src = rr.data;
+            self.eval_current();
+        } else {
+            self.auto_reload = false;
+            self.loaded_text = "";
+            let r = fmt.read_model(trimmed);
+            if (!r.ok) {
+                self.status = "Load failed: " + r.err;
+                return;
+            }
+            self.set_parts(r.parts);
+            self.unit_scale = r.unit_scale;
+            self.status = "Loaded model: " + ToString(self.parts.Len()) + " part(s) from " + trimmed;
+        }
+    }
+
+    pub fn live_reload_tick() {
+        if (!self.auto_reload || self.source_path == "") { return; }
+        let now = os.monotonic_ms();
+        if (now - self.last_poll_ms < 500) { return; }
+        self.last_poll_ms = now;
+        let ext = fsutil.ext_lower(self.source_path);
+        if (ext != ".vbuilder" && ext != ".vb") { return; }
+        let rr = fs.read_text_record(fsutil.to_fs_path(self.source_path));
+        if (rr.ok && rr.data != self.loaded_text) {
+            self.loaded_text = rr.data;
+            self.script_src = rr.data;
+            self.reload_count += 1;
+            self.eval_current();
+            self.status = "Live reloaded #" + ToString(self.reload_count as int64) + ": " + self.source_path;
+        }
+    }
+
+    pub fn export_out(path: string) {
+        let trimmed = path.Trim();
+        if (trimmed == "") {
+            self.status = "Export path is empty";
+            return;
+        }
+        self.out_buf = trimmed;
+        let selected: List<core.Mesh> = List.New();
+        if (self.selected >= 0 && self.selected < self.parts.Len()) {
+            selected.Push(self.parts.Get(self.selected).clone());
+        } else {
+            for i in 0..self.parts.Len() {
+                selected.Push(self.parts.Get(i).clone());
+            }
+        }
+        if (selected.Len() == 0) {
+            self.status = "Nothing to export";
+            return;
+        }
+        let ext = fsutil.ext_lower(trimmed);
+        if (ext == ".png") {
+            self.status = "Use CLI eval --render for PNG previews in this build";
+            return;
+        }
+        let ok = fmt.export_by_ext(selected, trimmed, false, self.unit_scale);
+        if (ok) {
+            self.status = "Exported " + trimmed;
+        } else {
+            self.status = "Export failed for " + trimmed;
+        }
+    }
+
+    fn rebuild_geometry() {
+        self.free_chunks();
+        var minx = 1e300; var miny = 1e300; var minz = 1e300;
+        var maxx = -1e300; var maxy = -1e300; var maxz = -1e300;
+        self.total_v = 0; self.total_t = 0;
+        let np = self.parts.Len();
+        let l1x = 0.45; let l1y = -0.55; let l1z = 0.705;
+        let l2x = -0.6; let l2y = 0.2; let l2z = 0.45;
+        for pi in 0..np {
+            let m = self.parts.Get(pi);
+            self.total_v += m.vcount();
+            let nt = m.tcount();
+            self.total_t += nt;
+            let qn = self.vnorm_min();
+            for vi in 0..m.vcount() {
+                let vx = m.x.Get(vi); let vy = m.y.Get(vi); let vz = m.z.Get(vi);
+                if (vx < minx) { minx = vx; } if (vx > maxx) { maxx = vx; }
+                if (vy < miny) { miny = vy; } if (vy > maxy) { maxy = vy; }
+                if (vz < minz) { minz = vz; } if (vz > maxz) { maxz = vz; }
+            }
+            let qlevels: List<int32> = List.New();
+            for t in 0..nt {
+                let n = m.fnormal(t);
+                var d1 = core.vDot(n, core.v3(l1x, l1y, l1z));
+                var d2 = core.vDot(n, core.v3(l2x, l2y, l2z));
+                if (d1 < 0.0) { d1 = -d1 * 0.35; }
+                if (d2 < 0.0) { d2 = 0.0; }
+                var br = 0.34 + 0.54 * d1 + 0.22 * d2;
+                br = clamp_f(br, 0.22, 1.0);
+                var q: int32 = (br * 15.0) as int32;
+                if (q < 0) { q = 0; }
+                if (q > 15) { q = 15; }
+                qlevels.Push(q);
+            }
+            for level in 0..16 {
+                var cnt: int32 = 0;
+                for t in 0..nt {
+                    if (qlevels.Get(t) == level) { cnt += 1; }
+                }
+                if (cnt > 0) {
+                    let bytes: int64 = (cnt as int64) * 36;
+                    let buf = Ptr.Alloc(bytes);
+                    var off: int64 = 0;
+                    let br = (level as float64 + 0.5) / 15.0;
+                    let rgb = to_rgb_int(m.r * br, m.g * br, m.b * br);
+                    for t in 0..nt {
+                        if (qlevels.Get(t) == level) {
+                            let i0 = m.tris.Get(3 * t); let i1 = m.tris.Get(3 * t + 1); let i2 = m.tris.Get(3 * t + 2);
+                            put_f32(buf, off, m.x.Get(i0)); put_f32(buf, off + 4, m.y.Get(i0)); put_f32(buf, off + 8, m.z.Get(i0));
+                            put_f32(buf, off + 12, m.x.Get(i1)); put_f32(buf, off + 16, m.y.Get(i1)); put_f32(buf, off + 20, m.z.Get(i1));
+                            put_f32(buf, off + 24, m.x.Get(i2)); put_f32(buf, off + 28, m.y.Get(i2)); put_f32(buf, off + 32, m.z.Get(i2));
+                            off += 36;
+                        }
+                    }
+                    let ch = new DrawChunk { part_index: pi, count_verts: cnt * 3, rgb: rgb, pos: buf };
+                    self.chunks.Push(ch);
+                }
+            }
+            let unused = qn;
+        }
+        if (minx <= maxx) {
+            self.cx = 0.5 * (minx + maxx); self.cy = 0.5 * (miny + maxy); self.cz = 0.5 * (minz + maxz);
+            let dx = maxx - minx; let dy = maxy - miny; let dz = maxz - minz;
+            var r = 0.5 * Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            if (r < 1e-6) { r = 1.0; }
+            self.radius = r;
+        }
+        self.geo_dirty = false;
+        self.cam_dirty = true;
+    }
+
+    fn vnorm_min() -> float64 { return 1.0; }
+
+    fn update_matrix(vw: int64, vh: int64, vox: int64, voy: int64) {
+        let k = core.deg2rad();
+        let yr = self.yaw * k; let pr = self.pitch * k;
+        let bx = Math.Cos(pr) * Math.Sin(yr);
+        let by = -Math.Cos(pr) * Math.Cos(yr);
+        let bz = Math.Sin(pr);
+        var rx = -by; var ry = bx;
+        let rl = Math.Sqrt(rx * rx + ry * ry);
+        if (rl < 1e-6) { rx = 1.0; ry = 0.0; } else { rx = rx / rl; ry = ry / rl; }
+        let rz = 0.0;
+        let ux = by * rz - bz * ry; let uy = bz * rx - bx * rz; let uz = bx * ry - by * rx;
+        let span = Math.Min(vw as float64, vh as float64);
+        let s = span * 0.36 * self.zoom / self.radius;
+        let kd = 40000.0 / self.radius;
+        Ptr.StoreF64(self.mptr, s * rx);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 8), -s * ux);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 16), kd * bx);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 24), 0.0);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 32), s * ry);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 40), -s * uy);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 48), kd * by);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 56), 0.0);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 64), s * rz);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 72), -s * uz);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 80), kd * bz);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 88), 0.0);
+        let tcx = s * (self.cx * rx + self.cy * ry + self.cz * rz);
+        let tcy = s * (self.cx * ux + self.cy * uy + self.cz * uz);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 96), (vox as float64) + 0.5 * (vw as float64) + self.panx - tcx);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 104), (voy as float64) + 0.5 * (vh as float64) + self.pany + tcy);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 112), 0.0);
+        Ptr.StoreF64(Ptr.Add(self.mptr, 120), 1.0);
+        self.cam_dirty = false;
+    }
+
+    pub fn handle_click(id: string) {
+        if (id == "path_bar") { self.focus = 1; return; }
+        if (id == "out_bar") { self.focus = 2; return; }
+        self.focus = 0;
+        if (id == "part_all") { self.selected = -1; return; }
+        if (id.StartsWith("part_")) {
+            let tail = id.Substr(5, id.Len() - 5);
+            let idx = tail.ToInt();
+            if (idx >= 0 && idx < self.parts.Len()) { self.selected = idx as int32; }
+            return;
+        }
+        if (id == "preset_bracket") { self.run_preset("bracket"); return; }
+        if (id == "preset_flange") { self.run_preset("flange"); return; }
+        if (id == "preset_parts") { self.run_preset("parts"); return; }
+        if (id == "view_iso") { self.yaw = 35.0; self.pitch = 28.0; self.panx = 0.0; self.pany = 0.0; self.zoom = 1.0; return; }
+        if (id == "view_front") { self.yaw = 0.0; self.pitch = 0.0; self.panx = 0.0; self.pany = 0.0; self.zoom = 1.0; return; }
+        if (id == "view_right") { self.yaw = 90.0; self.pitch = 0.0; self.panx = 0.0; self.pany = 0.0; self.zoom = 1.0; return; }
+        if (id == "view_top") { self.yaw = 0.0; self.pitch = 89.0; self.panx = 0.0; self.pany = 0.0; self.zoom = 1.0; return; }
+        if (id == "zoom_in") { self.zoom = self.zoom * 1.2; return; }
+        if (id == "zoom_out") { self.zoom = self.zoom / 1.2; return; }
+        if (id == "load_btn") { self.load_path(self.path_buf); return; }
+        if (id == "eval_btn") { self.eval_current(); return; }
+        if (id == "strict_btn") { self.strict_mode = !self.strict_mode; self.status = "Strict mode: " + ToString(self.strict_mode); return; }
+        if (id == "scene_btn") { self.scene_mode = !self.scene_mode; self.eval_current(); return; }
+        if (id == "export_btn") { self.export_out(self.out_buf); return; }
+    }
+
+    pub fn handle_input(v: gui.Ui) {
+        if (self.focus == 1 || self.focus == 2) {
+            if (v.text != "") {
+                if (self.focus == 1) { self.path_buf += v.text; } else { self.out_buf += v.text; }
+            }
+            if (v.key == 8) {
+                if (self.focus == 1) { self.path_buf = backspace_text(self.path_buf); }
+                else { self.out_buf = backspace_text(self.out_buf); }
+            }
+            if (v.key == 13 || v.key == 65293) {
+                if (self.focus == 1) { self.load_path(self.path_buf); } else { self.export_out(self.out_buf); }
+                self.focus = 0;
+            }
+        } else {
+            if (v.key == 37) { self.yaw -= 6.0; }
+            if (v.key == 39) { self.yaw += 6.0; }
+            if (v.key == 38) { self.pitch = clamp_f(self.pitch + 5.0, -85.0, 85.0); }
+            if (v.key == 40) { self.pitch = clamp_f(self.pitch - 5.0, -85.0, 85.0); }
+        }
+    }
+
+    pub fn draw(v: gui.Ui) {
+        if (self.geo_dirty) { self.rebuild_geometry(); }
+        let side_w: int64 = 280;
+        var vw: int64 = v.width - side_w; if (vw < 1) { vw = 1; }
+        var vh: int64 = v.height - 100; if (vh < 1) { vh = 1; }
+        if (self.cam_dirty || self.geo_dirty) { self.update_matrix(vw, vh, side_w, 48); }
+        gui.begin(v);
+        let bg: int64 = 0x141820;
+        let panel: int64 = 0x1d232e;
+        let panel2: int64 = 0x272f3d;
+        let fg: int64 = 0xe8ecf2;
+        let muted: int64 = 0x9aa6b8;
+        let accent: int64 = 0x2e5f9e;
+        gui.box(v, 0, 0, v.width, v.height, bg);
+        gui.box(v, 0, 0, side_w, v.height, panel);
+        gui.label(v, 14, 10, 250, "vbuilder 3D studio", fg, panel);
+        gui.label(v, 14, 32, 250, "Pure Wang mesh modeler (Z-up)", muted, panel);
+
+        var py: int64 = 62;
+        var allbg = panel2;
+        if (self.selected == -1) { allbg = accent; }
+        gui.button(v, "part_all", 12, py, 256, "All parts (" + ToString(self.parts.Len()) + ")", fg, allbg);
+        py += 34;
+        let max_rows: int32 = 8;
+        var lim: int32 = self.parts.Len(); if (lim > max_rows) { lim = max_rows; }
+        for i in 0..lim {
+            let m = self.parts.Get(i);
+            var label = m.name;
+            if (label == "") { label = "part_" + ToString(i); }
+            label = label + "  T=" + ToString(m.tcount());
+            var bgrow = panel2;
+            if (self.selected == i) { bgrow = accent; }
+            gui.button(v, "part_" + ToString(i), 12, py, 256, label, fg, bgrow);
+            py += 33;
+        }
+        py = 358;
+        gui.label(v, 14, py, 250, "Presets", muted, panel); py += 24;
+        gui.button(v, "preset_bracket", 12, py, 256, "Bracket (CSG holes)", fg, panel2); py += 34;
+        gui.button(v, "preset_flange", 12, py, 256, "Flange pipe", fg, panel2); py += 34;
+        gui.button(v, "preset_parts", 12, py, 256, "Multi-part assembly", fg, panel2); py += 40;
+        gui.label(v, 14, py, 250, "Camera", muted, panel); py += 24;
+        gui.button(v, "view_iso", 12, py, 80, "Iso", fg, panel2);
+        gui.button(v, "view_front", 98, py, 80, "Front", fg, panel2);
+        gui.button(v, "view_right", 184, py, 84, "Right", fg, panel2);
+        py += 34;
+        gui.button(v, "view_top", 12, py, 80, "Top", fg, panel2);
+        gui.button(v, "zoom_in", 98, py, 80, "Zoom+", fg, panel2);
+        gui.button(v, "zoom_out", 184, py, 84, "Zoom-", fg, panel2);
+
+        let top_x = side_w + 12;
+        let path_w = v.width - side_w - 230;
+        var pbox_bg = panel2;
+        if (self.focus == 1) { pbox_bg = accent; }
+        gui.box(v, top_x - 4, 4, path_w + 8, 40, pbox_bg);
+        gui.box(v, top_x, 8, path_w, 32, bg);
+        gui.label(v, top_x + 8, 12, path_w - 16, "Open: " + self.path_buf, fg, bg);
+        gui.hit(v, "path_bar", top_x, 8, path_w, 32);
+        gui.button(v, "load_btn", v.width - 104, 9, 92, "Load", fg, accent);
+
+        let out_y = v.height - 88;
+        var obox_bg = panel2;
+        if (self.focus == 2) { obox_bg = accent; }
+        gui.box(v, top_x - 4, out_y - 4, path_w + 8, 40, obox_bg);
+        gui.box(v, top_x, out_y, path_w, 32, bg);
+        gui.label(v, top_x + 8, out_y + 4, path_w - 16, "Export: " + self.out_buf, fg, bg);
+        gui.hit(v, "out_bar", top_x, out_y, path_w, 32);
+        gui.button(v, "export_btn", v.width - 104, out_y + 1, 92, "Export", fg, accent);
+
+        gui.button(v, "eval_btn", top_x, v.height - 42, 130, "Re-eval script", fg, panel2);
+        gui.button(v, "strict_btn", top_x + 136, v.height - 42, 130, "Strict: " + ToString(self.strict_mode), fg, panel2);
+        gui.button(v, "scene_btn", top_x + 272, v.height - 42, 130, "Scene: " + ToString(self.scene_mode), fg, panel2);
+        var status_w: int64 = v.width - top_x - 420; if (status_w < 10) { status_w = 10; }
+        gui.label(v, top_x + 410, v.height - 38, status_w, self.status, fg, bg);
+
+        if (vw > 10 && vh > 10) {
+            gui.begin_mesh(v);
+            for i in 0..self.chunks.Len() {
+                let c = self.chunks.Get(i);
+                if (self.selected == -1 || self.selected == c.part_index) {
+                    gui.mesh(v, self.mptr, c.rgb, c.pos, 12, Ptr.Null(), 0, Ptr.Null(), 0, c.count_verts as int64);
+                }
+            }
+            gui.end_mesh();
+        }
+        var label_w: int64 = vw - 10; if (label_w < 10) { label_w = 10; }
+        gui.label(v, top_x, 54, label_w, "V=" + ToString(self.total_v) + "  T=" + ToString(self.total_t) + "  |  Drag: orbit  Wheel: zoom  Arrows: orbit  Esc: quit", muted, bg);
+    }
+}
+
+pub fn run_gui(args: List<string>) -> int32 {
+    var st = new ViewerState { parts: List.New(), script_src: "", source_path: "", path_buf: "", out_buf: "", focus: 0, status: "", yaw: 35.0, pitch: 28.0, zoom: 1.0, panx: 0.0, pany: 0.0, selected: -1, unit_scale: 1.0, strict_mode: false, scene_mode: true, geo_dirty: true, cam_dirty: true, chunks: List.New(), mptr: Ptr.Alloc(128), cx: 0.0, cy: 0.0, cz: 0.0, radius: 1.0, total_v: 0, total_t: 0, loaded_text: "", last_poll_ms: 0, auto_reload: true, reload_count: 0 };
+    st.init();
+    st.scene_mode = true;
+    var capture_path = "";
+    var initial_path = "";
+    var initial_preset = "bracket";
+    var scene_flag = false;
+    var json_flag = false;
+    var i0: int32 = 0 as int32;
+    if (args.Len() > 0) {
+        let a0 = args.Get(0);
+        let e0 = fsutil.ext_lower(a0);
+        if (!a0.StartsWith("--") && e0 != ".vbuilder" && e0 != ".vb" && e0 != ".glb" && e0 != ".obj" && e0 != ".stl" && e0 != ".ply") {
+            i0 = 1 as int32;
+        }
+    }
+    var i = i0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--capture" && i + 1 < args.Len()) {
+            capture_path = args.Get(i + 1 as int32);
+            i += 1 as int32;
+        } else if (a == "--preset" && i + 1 < args.Len()) {
+            initial_preset = args.Get(i + 1 as int32);
+            i += 1 as int32;
+        } else if (a == "--scene") {
+            scene_flag = true;
+        } else if (a == "--json") {
+            json_flag = true;
+        } else if (a == "--no-reload") {
+            st.auto_reload = false;
+        } else if (!a.StartsWith("--") && initial_path == "") {
+            initial_path = a;
+        }
+        i += 1 as int32;
+    }
+    if (initial_path != "") {
+        st.load_path(initial_path);
+    } else {
+        st.run_preset(initial_preset);
+    }
+    if (scene_flag) {
+        st.scene_mode = true;
+        if (st.script_src != "") { st.eval_current(); }
+    }
+    if (capture_path != "") { fsutil.ensure_parent(capture_path + "/_marker"); }
+    let v = gui.window("vbuilder 3D studio - vbuilder-pipe (.vbuilder)", 1280, 840);
+    var dragging = false;
+    var last_mx: int64 = 0;
+    var last_my: int64 = 0;
+    var drawn: int32 = 0;
+    var capture_done = false;
+    while (!v.close) {
+        gui.poll(v);
+        if (v.close || v.key == 27) { break; }
+        st.live_reload_tick();
+        let clicked = v.target;
+        if (clicked != "") {
+            st.handle_click(clicked);
+        }
+        if (v.wheel > 0) { st.zoom = st.zoom * 1.12; }
+        if (v.wheel < 0) { st.zoom = st.zoom / 1.12; }
+        st.handle_input(v);
+
+        let vpy = v.height;
+        if (v.key == 513 && clicked == "") {
+            let mx = v.host.x; let my = v.host.y;
+            if (mx >= 280 && my >= 48 && my < vpy - 92) {
+                dragging = true;
+                last_mx = mx; last_my = my;
+                gui.capture_pointer(v);
+            }
+        }
+        if (dragging) {
+            if (v.key == 514) {
+                dragging = false;
+                gui.release_pointer(v);
+            } else {
+                let mx2 = v.host.x; let my2 = v.host.y;
+                if (mx2 != last_mx || my2 != last_my) {
+                    st.yaw += ((mx2 - last_mx) as float64) * 0.5;
+                    st.pitch = clamp_f(st.pitch + ((my2 - last_my) as float64) * 0.4, -85.0, 85.0);
+                    last_mx = mx2; last_my = my2;
+                }
+            }
+        }
+        st.cam_dirty = true;
+        if (v.width > 0 && v.height > 0) {
+            st.draw(v);
+            drawn += 1;
+            var do_cap = false;
+            if (capture_path != "" && drawn >= 6 && !capture_done) { do_cap = true; }
+            if (do_cap) { v.capture_path = fsutil.to_fs_path(capture_path); }
+            gui.present(v);
+            if (do_cap) {
+                capture_done = v.capture_path == "";
+                break;
+            }
+        }
+        Time.SleepMs(16);
+    }
+    if (dragging) { gui.release_pointer(v); }
+    st.dispose();
+    gui.shutdown(v);
+    if (capture_path != "") {
+        if (capture_done || fsutil.exists(capture_path)) {
+            if (json_flag) {
+                os.stdio_write("stdout", r##"{"ok":true,"capture":"## + fsutil.json_quote(capture_path) + r##","parts":"## + ToString(st.total_t as int64) + "}\n");
+            }
+            return 0 as int32;
+        }
+        os.stdio_write("stderr", "gui: screenshot was not written: " + capture_path + "\n");
+        return 2 as int32;
+    }
+    return 0 as int32;
+}
