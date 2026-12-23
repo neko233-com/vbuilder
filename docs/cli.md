@@ -171,9 +171,14 @@ one `-o` is required (exit 2 otherwise).
 
 Exits 2 if no `-o` given.
 
-## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH] [--capture OUT.bmp] [--json]`
+## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH]`
 
-Launch the separate native GUI binary; never called implicitly by headless commands.
+The CLI `gui` subcommand launches the separate native GUI binary; it is never called implicitly
+by headless commands.
+
+**Accepted by the `vbuilder gui` subcommand only:** an optional positional script/model path and
+`--gui-exe PATH`. It does NOT accept or forward `--capture`, `--json`, `--preset`, `--scene`,
+or `--capture-delay`; those belong to the standalone GUI binary below.
 
 Binary lookup order: `--gui-exe PATH` → `build/bin/vbuilder-gui[.exe]` →
 `build/gui/vbuilder[.exe]` (relative to cwd; run from repo root or pass `--gui-exe` with an
@@ -183,8 +188,11 @@ Build GUI: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (places
 `build/bin/vbuilder-gui` and builds `build/gui/vbuilder`). Also
 `pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path> -Capture <path>`.
 
-GUI standalone accepts: `[file.vbuilder] [--capture out.bmp] [--preset bracket|flange|parts]
-[--scene] [--json]`.
+### Standalone GUI binary
+
+The GUI binary (`build/bin/vbuilder-gui` or `build/gui/vbuilder`, entry `src/gui.wang`) accepts:
+`[file.vbuilder] [--capture out.bmp] [--preset bracket|flange|parts] [--scene] [--json]
+[--capture-delay N]`.
 
 ### GUI controls
 
@@ -208,10 +216,10 @@ re-evaluates automatically when the file changes on disk. Loaded model files do 
 
 ### Capture
 
-`--capture <file.bmp>` saves the OpenGL backbuffer as a BMP after several frames and exits 0;
-the parent directory is created automatically. Convert to PNG for viewing with
-`sips -s format png` (or ImageMagick `magick`). BMP capture is a smoke verification aid, not a
-GPU or real-device validation.
+`--capture <file.bmp>` (standalone binary only) saves the OpenGL backbuffer as a BMP after
+several frames (see `--capture-delay N`) and exits 0; the parent directory is created
+automatically. Convert to PNG for viewing with `sips -s format png` (or ImageMagick `magick`).
+BMP capture is a smoke verification aid, not a GPU or real-device validation.
 
 ## 8. `vbuilder mcp`
 
@@ -271,6 +279,8 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 - Success: human text goes to stdout; `--json` report goes to stdout.
 - Failure: text error goes to stderr; `--json` error object goes to stdout.
-- `eval`/`verify`/`trace` do not write files unless `-o`/`--render`/`--dump-dir` are given.
+- `eval`/`convert` write files only when `-o`/`--render` are given; `trace` writes only when
+  `-o`/`--dump-dir` is given; `verify` writes no files. Each command rejects flags that do not
+  belong to it (exit 2).
 - Unknown flags and unsupported formats fail explicitly with exit 2; they are not silently
   ignored.
