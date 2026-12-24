@@ -85,7 +85,10 @@ function Invoke-C {
     param(
         [string[]]$ClArgs,
         [string]$StdinText = $null,
-        [int]$TimeoutOverrideSec = 0
+        [int]$TimeoutOverrideSec = 0,
+        # Optional: run the child with a cwd other than $workRoot, to emulate editors
+        # that invoke the CLI from an arbitrary directory with absolute paths.
+        [string]$Cwd = $null
     )
     $script:totalCmds++
     $t0 = [System.Diagnostics.Stopwatch]::StartNew()
@@ -99,7 +102,7 @@ function Invoke-C {
         $psi.FileName = $isoExe
     }
     foreach ($a in $ClArgs) { $psi.ArgumentList.Add($a) }
-    $psi.WorkingDirectory = $workRoot
+    $psi.WorkingDirectory = $(if ([string]::IsNullOrEmpty($Cwd)) { $workRoot } else { $Cwd })
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -447,21 +450,12 @@ New-Item -ItemType Directory -Force -Path $outerDir, $innerCwd | Out-Null
 $absScript = Join-Path $outerDir 'abs_probe.vbuilder'
 Copy-Item -LiteralPath (Join-Path $localExamples 'bracket.vbuilder') -Destination $absScript -Force
 $absOut = Join-Path $outerDir 'abs_out.glb'
-Push-Location $innerCwd
-try {
-    $absVOut = & $isoExe verify $absScript --json 2>$null
-    $absVRc = $LASTEXITCODE
-    $script:totalCmds++
-    $absV = Parse-JsonSafe $absVOut
-    Add-Check 'absolute script path outside cwd verify ok' ($absVRc -eq 0 -and $null -ne $absV -and $absV.ok -eq $true) ("rc=$absVRc out=$absVOut")
-    if (-not $interpMode) {
-        $absEOut = & $isoExe eval $absScript -o $absOut --json 2>$null
-        $absERc = $LASTEXITCODE
-        $script:totalCmds++
-        Add-Check 'absolute -o output outside cwd writes GLB' ($absERc -eq 0 -and (Test-Path -LiteralPath $absOut)) ("rc=$absERc out=$absEOut")
-    }
-} finally {
-    Pop-Location
+$absVRes = Invoke-C -ClArgs @('verify', $absScript, '--json') -Cwd $innerCwd
+$absV = Parse-JsonSafe $absVRes.out
+Add-Check 'absolute script path outside cwd verify ok' ($absVRes.rc -eq 0 -and $null -ne $absV -and $absV.ok -eq $true) ("rc=$($absVRes.rc) out=$($absVRes.out)")
+if (-not $interpMode) {
+    $absERes = Invoke-C -ClArgs @('eval', $absScript, '-o', $absOut, '--json') -Cwd $innerCwd
+    Add-Check 'absolute -o output outside cwd writes GLB' ($absERes.rc -eq 0 -and (Test-Path -LiteralPath $absOut)) ("rc=$($absERes.rc) out=$($absERes.out)")
 }
 
 $elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
