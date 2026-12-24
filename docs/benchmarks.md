@@ -112,7 +112,7 @@ Supported release platforms (v0.2.0+): **Windows x86_64** and **macOS arm64**. B
 `v1.1.1` release only ships `bob-linux-x86_64`, so on Windows and macOS we publish native
 vbuilder numbers directly.
 
-### Post-0.2.1 CSG optimization on `main` (spatial-grid T-junction candidates)
+### Post-0.2.1 CSG optimization (shipped in v0.2.2, spatial-grid T-junction candidates)
 
 Same Apple M4 Mac mini, sequential runs with identical compiler and harness
 (`-SkipRender -Iterations 15 -Warmup 3`), comparing frozen `v0.2.1` CSG code

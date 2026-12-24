@@ -25,14 +25,14 @@
 更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
 预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）
 
-## 下载（Release `v0.2.1`）
+## 下载（Release `v0.2.2`）
 
-从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.1) 下载：
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.2) 下载：
 
-- `vbuilder-v0.2.1-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.06 MB）。
-- `vbuilder-v0.2.1-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
-- `vbuilder-0.2.1.vsix`：VS Code 扩展（`code --install-extension` 安装）。
-- `vbuilder-v0.2.1-showcase.zip`：精选模型 GLB + 效果图打包。
+- `vbuilder-v0.2.2-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
+- `vbuilder-v0.2.2-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.2.2.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.2.2-showcase.zip`：精选模型 GLB + 效果图打包。
 - `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比
@@ -40,7 +40,7 @@
 | 维度 | vbuilder | Bob（[`Bndrwe/bob`](https://github.com/Bndrwe/bob)，参考） | Blender（参考） |
 |---|---|---|---|
 | 脚本语言 | 原创 `vbuilder-pipe`，显式 `|>` 与 `check` 断言 | Bob / Sculta 管道脚本语言 | Python / `bpy` |
-| 运行时与二进制 | 纯 Wang **纯 AOT** 单二进制（Win exe 约 1.06 MB），无插件宿主依赖 | `v1.1.1` 也是单原生二进制（约 1.16 MB），官方 Release **只有 Linux x86_64** | 完整 Blender + 内置 Python |
+| 运行时与二进制 | 纯 Wang **纯 AOT** 单二进制（Win exe 约 1.08 MB），无插件宿主依赖 | `v1.1.1` 也是单原生二进制（约 1.16 MB），官方 Release **只有 Linux x86_64** | 完整 Blender + 内置 Python |
 | 发布/验证平台 | **Windows x86_64 + macOS arm64** | `v1.1.1` 仅发 `bob-linux-x86_64` | 跨平台 DCC |
 | 调试方式 | 逐级 `trace`、确定性 `mesh_hash`、`--until-stage` 二分定位、导出前 `check` 门禁 | JSON eval/trace 报告 | 大纲、修改器、Python 控制台 |
 | 内置校验 | `verify` + 严格导出前拓扑门禁（边界/非流形边、有限坐标、正体积） | 拓扑诊断 | 几何检查插件 |
@@ -71,7 +71,7 @@ pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 
 | 指标 | vbuilder（纯 AOT） | Bob `v1.1.1` | 说明 |
 |---|---|---|---|
-| 二进制体积 | **1.06 MB**（Win exe）/ **1.28 MB**（macOS） | **1.16 MB** | 两边都是单原生二进制，均不依赖 Python |
+| 二进制体积 | **1.08 MB**（Win exe）/ **1.28 MB**（macOS） | **1.16 MB** | 两边都是单原生二进制，均不依赖 Python |
 | 冷启动 | macOS M4 中位 **1.81 ms**；同机 VM 中位 **8.94 ms** | 同机 VM 中位 **8.49 ms** | 同机基本打平 |
 | CSG `eval` 速度（14 项严格通过几何均值，同机 VM） | 218.28 ms | 17.95 ms | **Bob 快约 12.2 倍**，且三角面数少 3–8 倍 |
 | 通过项体积误差 | 14 项全部 **0.00%** | 基准 | vbuilder 额外强制非水密不可导出 |

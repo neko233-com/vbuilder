@@ -152,7 +152,8 @@ function Assert-Rc {
 # ---------------------------------------------------------------------------
 Write-Host "=== [1/10] version / help / spec ==="
 $r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
-Add-Check 'version text' ($r.out -match 'vbuilder 0\.2\.1' -and $r.out -match 'vbuilder-pipe') $r.out
+$expectedVer = (Get-Content -Raw (Join-Path (Split-Path -Parent $PSScriptRoot) 'wang.toml')) -replace '(?s).*?(?m)^version = "(.+?)".*$','$1'
+Add-Check 'version text' ($r.out -match ("vbuilder " + [regex]::Escape($expectedVer)) -and $r.out -match 'vbuilder-pipe') $r.out
 $r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
 Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
 $r = Invoke-C @()

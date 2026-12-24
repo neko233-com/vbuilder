@@ -15,7 +15,7 @@ no C runtime toolchain, and no shared-library plugin dependency**.
   Hybrid AOT (`-Plugins`) and the Wang source interpreter are available for hot-reload or
   interpreter experiments, never required for normal modeling.
 - **CLI first, GUI deferred**: `fmt`, `symbols` and `lsp --stdio` ship in the main binary plus a
-  zero-npm VS Code extension (`vbuilder-0.2.1.vsix`). The native `wang-gui` Metal (macOS) / DX12
+  zero-npm VS Code extension (`vbuilder-0.2.2.vsix`). The native `wang-gui` Metal (macOS) / DX12
   (Windows) 3D editor can still be built explicitly with `-WithGui`, but is not the focus now.
 - **Previews**: orthographic Z-buffer rasterizer with 45° crease-angle corner normals (crisp
   CAD faces, smooth bores), Gouraud shading and specular highlights.
@@ -38,16 +38,16 @@ Prebuilt GLBs: [`anime-character.glb`](demo/models/anime-character.glb) (3.06 MB
 [`level-blockout.glb`](demo/models/level-blockout.glb) (0.91 MB) ·
 [`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb).
 
-## Downloads (Release `v0.2.1`)
+## Downloads (Release `v0.2.2`)
 
-Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.1):
+Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.2):
 
 | File | Contents |
 |---|---|
-| `vbuilder-v0.2.1-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.06 MB) |
-| `vbuilder-v0.2.1-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
-| `vbuilder-0.2.1.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
-| `vbuilder-v0.2.1-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
+| `vbuilder-v0.2.2-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.08 MB) |
+| `vbuilder-v0.2.2-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
+| `vbuilder-0.2.2.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
+| `vbuilder-v0.2.2-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
 | `SHA256SUMS` | SHA-256 checksums for all release archives |
 
 Verify downloads: `shasum -a 256 -c SHA256SUMS` (macOS) or
@@ -59,7 +59,7 @@ binary, remove quarantine with `xattr -d com.apple.quarantine ./vbuilder`.
 | Dimension | vbuilder | Bob ([`Bndrwe/bob`](https://github.com/Bndrwe/bob), reference) | Blender (reference) |
 |---|---|---|---|
 | Script language | Original `vbuilder-pipe` with explicit `|>` and `check` assertions | Bob / Sculta pipe-script language | Python / `bpy` |
-| Runtime & binary | Pure Wang **pure AOT** single binary (1.06 MB Win exe); no interpreter / plugin runtime | `v1.1.1` release is also a single native binary (~1.16 MB); official release asset is **Linux x86_64 only** | Full Blender install with bundled Python |
+| Runtime & binary | Pure Wang **pure AOT** single binary (1.08 MB Win exe); no interpreter / plugin runtime | `v1.1.1` release is also a single native binary (~1.16 MB); official release asset is **Linux x86_64 only** | Full Blender install with bundled Python |
 | Target release platforms | **Windows x86_64 + macOS arm64** | `v1.1.1` publishes `bob-linux-x86_64` only | Cross-platform DCC |
 | Debugging | Per-stage `trace`, deterministic `mesh_hash`, `--until-stage` bisection, `check` gate before export | `trace` / JSON eval reports | Scene outliner, modifiers, Python console |
 | Built-in validation | `verify` + strict pre-export topology gate (boundary/non-manifold edges, finite coords, positive volume) | Watertight / topology diagnostics | Geometry check add-ons, manual review |
@@ -105,14 +105,14 @@ Headline numbers (full methodology, all 17 rows, and caveats in [docs/benchmarks
 
 | Metric | vbuilder (pure AOT) | Bob `v1.1.1` | Notes |
 |---|---|---|---|
-| Binary size | **1.06 MB** (Win `.exe`) / **1.28 MB** (macOS) | **1.16 MB** | Both are native binaries, neither needs Python |
+| Binary size | **1.08 MB** (Win `.exe`) / **1.28 MB** (macOS) | **1.16 MB** | Both are native binaries, neither needs Python |
 | Cold start (`--version`) | **1.81 ms** median on macOS M4; **8.94 ms** on shared VM | **8.49 ms** median on same shared VM | Effectively tied on the same VM |
 | CSG `eval` speed (14 strict-pass tasks geomean, same VM) | 218.28 ms | 17.95 ms | **Bob is ~12.2× faster** and emits 3–8× fewer triangles |
 | Volume accuracy on passing CSG tasks | **0.00%** diff vs Bob on all 14 | reference | vbuilder additionally blocks non-watertight export |
 | Preview render (`640×480`, not quality-equivalent) | **~200–370 ms** zero-GPU raster | **~1,150–1,370 ms** path trace `--spp 16` | Fast orthographic feedback vs ray-traced image |
 | Strict watertight benchmark pass | **14 / 17** (3 open-edge failures kept in report) | 17 / 17 exported | `lens_cap`, `pegboard`, `pipe_tee` root causes documented |
 
-Post-0.2.1 CSG optimization on `main` (spatial-grid T-junction lookup, scalarized plane/poly math) improves native 17-task median geomean **1.55× on both macOS arm64 and Windows x86_64** (Mac M4: 108.71 → 69.98 ms; Windows: 204.43 → 132.23 ms; `pipe_tee` 5.7× / 5.04× faster) with 17/17 identical output hashes — details in [docs/benchmarks.md](docs/benchmarks.md). It is not yet a tagged release.
+v0.2.2 CSG optimization (spatial-grid T-junction lookup, scalarized plane/poly math) improves native 17-task median geomean **1.55× on both macOS arm64 and Windows x86_64** (Mac M4: 108.71 → 69.98 ms; Windows: 204.43 → 132.23 ms; `pipe_tee` 5.7× / 5.04× faster) with 17/17 identical output hashes — details in [docs/benchmarks.md](docs/benchmarks.md).
 
 Bottom line: **Bob currently wins CSG modeling throughput by roughly an order of magnitude.** vbuilder
 is for developers and agents who want a tiny, pure-Wang, pure-AOT CLI that runs on **Windows and macOS**
