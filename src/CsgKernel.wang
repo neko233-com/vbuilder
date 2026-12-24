@@ -1,0 +1,753 @@
+// BSP-free boolean kernel.
+//
+// Pipeline: BVH candidate pruning -> exact triangle/triangle intersection segments ->
+// local convex splitting of only the touched faces (each segment's plane cuts the face
+// into convex pieces, so no ear clipping and no global arrangement) -> parity
+// classification of every fragment against the other solid -> grid weld.
+//
+// Why not BSP: the old kernel shattered every polygon along every infinite plane of both
+// solids and then spent 40-90% of the runtime in repair. Here the cut work is local, so
+// the fragment count grows with the intersection curve length, not with the model size.
+import "Core.wang" as core;
+import "Bvh.wang" as bvh;
+
+let KEPS: float64 = 1e-6;
+let GRID: float64 = 100000.0;
+
+fn flat_tri(out: List<float64>, ax: float64, ay: float64, az: float64,
+            bx: float64, by: float64, bz: float64, cx: float64, cy: float64, cz: float64) {
+    out.Push(ax); out.Push(ay); out.Push(az);
+    out.Push(bx); out.Push(by); out.Push(bz);
+    out.Push(cx); out.Push(cy); out.Push(cz);
+}
+
+// ---------------------------------------------------------------- segment buckets
+
+class Bucket {
+    headA: Map<int64, int32>;
+    headB: Map<int64, int32>;
+    seg: List<float64>;
+    next: List<int32>;
+}
+
+fn bucket_new() -> Bucket {
+    return new Bucket { headA: Map.New(), headB: Map.New(), seg: List.New(), next: List.New() };
+}
+
+fn bucket_push(bk: Bucket, side: int32, tri: int32, s: List<float64>) {
+    let idx = bk.seg.Len() / 6;
+    for k in 0..6 { bk.seg.Push(s.Get(k)); }
+    var prev = 0;
+    if (side == 0) { if (bk.headA.Has(tri as int64)) { prev = bk.headA.Get(tri as int64); } }
+    else { if (bk.headB.Has(tri as int64)) { prev = bk.headB.Get(tri as int64); } }
+    bk.next.Push(prev - 1);
+    if (side == 0) { bk.headA.Set(tri as int64, idx + 1); }
+    else { bk.headB.Set(tri as int64, idx + 1); }
+}
+
+fn bucket_take(bk: Bucket, side: int32, tri: int32, out: List<float64>) {
+    out.Clear();
+    var h = 0;
+    if (side == 0) { if (bk.headA.Has(tri as int64)) { h = bk.headA.Get(tri as int64); } }
+    else { if (bk.headB.Has(tri as int64)) { h = bk.headB.Get(tri as int64); } }
+    while (h > 0) {
+        let idx = h - 1;
+        for k in 0..6 { out.Push(bk.seg.Get(6 * idx + k)); }
+        h = bk.next.Get(idx) + 1;
+    }
+}
+
+fn bucket_has(bk: Bucket, side: int32, tri: int32) -> bool {
+    if (side == 0) { return bk.headA.Has(tri as int64); }
+    return bk.headB.Has(tri as int64);
+}
+
+// ---------------------------------------------------------------- geometry helpers
+
+fn dist_plane(m: core.Mesh, vi: int32, nx: float64, ny: float64, nz: float64, w: float64) -> float64 {
+    return nx * m.x.Get(vi) + ny * m.y.Get(vi) + nz * m.z.Get(vi) - w;
+}
+
+fn tri_normal(m: core.Mesh, ti: int32, out: List<float64>) {
+    out.Clear();
+    let a = m.tris.Get(3 * ti); let b = m.tris.Get(3 * ti + 1); let c = m.tris.Get(3 * ti + 2);
+    let ux = m.x.Get(b) - m.x.Get(a); let uy = m.y.Get(b) - m.y.Get(a); let uz = m.z.Get(b) - m.z.Get(a);
+    let vx = m.x.Get(c) - m.x.Get(a); let vy = m.y.Get(c) - m.y.Get(a); let vz = m.z.Get(c) - m.z.Get(a);
+    let rx = uy * vz - uz * vy; let ry = uz * vx - ux * vz; let rz = ux * vy - uy * vx;
+    let l = Math.Sqrt(rx * rx + ry * ry + rz * rz);
+    if (l < 1e-14) { out.Push(0.0); out.Push(0.0); out.Push(0.0); out.Push(0.0); return; }
+    let inv = 1.0 / l;
+    out.Push(rx * inv); out.Push(ry * inv); out.Push(rz * inv); out.Push(l);
+}
+
+fn push_point(out: List<float64>, x: float64, y: float64, z: float64) {
+    out.Push(x); out.Push(y); out.Push(z);
+}
+
+fn dedupe_points(pts: List<float64>) {
+    // Keep insertion order, drop later points that coincide with an earlier one.
+    let keep: List<float64> = List.New();
+    for i in 0..(pts.Len() / 3) {
+        let x = pts.Get(3 * i); let y = pts.Get(3 * i + 1); let z = pts.Get(3 * i + 2);
+        var dup = false;
+        for j in 0..(keep.Len() / 3) {
+            let dx = x - keep.Get(3 * j); let dy = y - keep.Get(3 * j + 1); let dz = z - keep.Get(3 * j + 2);
+            if (dx * dx + dy * dy + dz * dz < 4.0 * KEPS * KEPS) { dup = true; break; }
+        }
+        if (!dup) { keep.Push(x); keep.Push(y); keep.Push(z); }
+    }
+    pts.Clear();
+    for i in 0..keep.Len() { pts.Push(keep.Get(i)); }
+}
+
+// Points where triangle `ti` meets the plane (n, w): on-plane vertices plus edge crossings.
+fn plane_cross_points(m: core.Mesh, ti: int32, nx: float64, ny: float64, nz: float64, w: float64, out: List<float64>) {
+    out.Clear();
+    let i0 = m.tris.Get(3 * ti); let i1 = m.tris.Get(3 * ti + 1); let i2 = m.tris.Get(3 * ti + 2);
+    let d0 = dist_plane(m, i0, nx, ny, nz, w);
+    let d1 = dist_plane(m, i1, nx, ny, nz, w);
+    let d2 = dist_plane(m, i2, nx, ny, nz, w);
+    if (Math.Abs(d0) <= KEPS) { push_point(out, m.x.Get(i0), m.y.Get(i0), m.z.Get(i0)); }
+    if (Math.Abs(d1) <= KEPS) { push_point(out, m.x.Get(i1), m.y.Get(i1), m.z.Get(i1)); }
+    if (Math.Abs(d2) <= KEPS) { push_point(out, m.x.Get(i2), m.y.Get(i2), m.z.Get(i2)); }
+    edge_cross(m, i0, i1, d0, d1, out);
+    edge_cross(m, i1, i2, d1, d2, out);
+    edge_cross(m, i2, i0, d2, d0, out);
+    dedupe_points(out);
+}
+
+fn edge_cross(m: core.Mesh, i0: int32, i1: int32, d0: float64, d1: float64, out: List<float64>) {
+    var hit = false;
+    if ((d0 > KEPS && d1 < -KEPS) || (d0 < -KEPS && d1 > KEPS)) { hit = true; }
+    if (!hit) { return; }
+    let t = d0 / (d0 - d1);
+    let x = m.x.Get(i0) + (m.x.Get(i1) - m.x.Get(i0)) * t;
+    let y = m.y.Get(i0) + (m.y.Get(i1) - m.y.Get(i0)) * t;
+    let z = m.z.Get(i0) + (m.z.Get(i1) - m.z.Get(i0)) * t;
+    push_point(out, x, y, z);
+}
+
+fn all_one_side(d0: float64, d1: float64, d2: float64) -> bool {
+    if (d0 > KEPS && d1 > KEPS && d2 > KEPS) { return true; }
+    if (d0 < -KEPS && d1 < -KEPS && d2 < -KEPS) { return true; }
+    return false;
+}
+
+// Exact intersection segment between two triangles, as 6 floats, or empty.
+fn tri_tri_seg(a: core.Mesh, ia: int32, b: core.Mesh, ib: int32, out: List<float64>) {
+    out.Clear();
+    let na: List<float64> = List.New();
+    let nb: List<float64> = List.New();
+    tri_normal(a, ia, na);
+    tri_normal(b, ib, nb);
+    if (na.Get(3) < 1e-12 || nb.Get(3) < 1e-12) { return; }
+    let anx = na.Get(0); let any = na.Get(1); let anz = na.Get(2);
+    let bnx = nb.Get(0); let bny = nb.Get(1); let bnz = nb.Get(2);
+    let a0 = a.tris.Get(3 * ia);
+    let aw = anx * a.x.Get(a0) + any * a.y.Get(a0) + anz * a.z.Get(a0);
+    let b0 = b.tris.Get(3 * ib);
+    let bw = bnx * b.x.Get(b0) + bny * b.y.Get(b0) + bnz * b.z.Get(b0);
+    let bd0 = dist_plane(b, b.tris.Get(3 * ib), anx, any, anz, aw);
+    let bd1 = dist_plane(b, b.tris.Get(3 * ib + 1), anx, any, anz, aw);
+    let bd2 = dist_plane(b, b.tris.Get(3 * ib + 2), anx, any, anz, aw);
+    if (all_one_side(bd0, bd1, bd2)) { return; }
+    let ad0 = dist_plane(a, a.tris.Get(3 * ia), bnx, bny, bnz, bw);
+    let ad1 = dist_plane(a, a.tris.Get(3 * ia + 1), bnx, bny, bnz, bw);
+    let ad2 = dist_plane(a, a.tris.Get(3 * ia + 2), bnx, bny, bnz, bw);
+    if (all_one_side(ad0, ad1, ad2)) { return; }
+    // Coplanar pair: the two face planes coincide, so there is no cut line to add.
+    if (Math.Abs(ad0) <= KEPS && Math.Abs(ad1) <= KEPS && Math.Abs(ad2) <= KEPS) { return; }
+    if (Math.Abs(bd0) <= KEPS && Math.Abs(bd1) <= KEPS && Math.Abs(bd2) <= KEPS) { return; }
+    let pa: List<float64> = List.New();
+    let pb: List<float64> = List.New();
+    plane_cross_points(a, ia, bnx, bny, bnz, bw, pa);
+    plane_cross_points(b, ib, anx, any, anz, aw, pb);
+    if (pa.Len() < 6 || pb.Len() < 6) { return; }
+    let dx = any * bnz - anz * bny;
+    let dy = anz * bnx - anx * bnz;
+    let dz = anx * bny - any * bnx;
+    let dl = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+    if (dl < 1e-12) { return; }
+    let ux = dx / dl; let uy = dy / dl; let uz = dz / dl;
+    let at0 = pa.Get(0) * ux + pa.Get(1) * uy + pa.Get(2) * uz;
+    let at1 = pa.Get(3) * ux + pa.Get(4) * uy + pa.Get(5) * uz;
+    let bt0 = pb.Get(0) * ux + pb.Get(1) * uy + pb.Get(2) * uz;
+    let bt1 = pb.Get(3) * ux + pb.Get(4) * uy + pb.Get(5) * uz;
+    var amin = at0; var amax = at1;
+    if (amin > amax) { let s = amin; amin = amax; amax = s; }
+    var bmin = bt0; var bmax = bt1;
+    if (bmin > bmax) { let s = bmin; bmin = bmax; bmax = s; }
+    var lo = amin; if (bmin > lo) { lo = bmin; }
+    var hi = amax; if (bmax < hi) { hi = bmax; }
+    if (hi - lo <= KEPS) { return; }
+    // Project the overlap interval back onto the shared line using a point known to be on it.
+    let bx = pa.Get(0); let by = pa.Get(1); let bz = pa.Get(2);
+    let bs = bx * ux + by * uy + bz * uz;
+    push_point(out, bx + (lo - bs) * ux, by + (lo - bs) * uy, bz + (lo - bs) * uz);
+    push_point(out, bx + (hi - bs) * ux, by + (hi - bs) * uy, bz + (hi - bs) * uz);
+}
+
+// ---------------------------------------------------------------- convex polygon splitting
+
+fn poly_count(p: List<float64>) -> int32 { return p.Len() / 3; }
+
+fn poly_area3(p: List<float64>) -> float64 {
+    let k = poly_count(p);
+    if (k < 3) { return 0.0; }
+    var ax = 0.0; var ay = 0.0; var az = 0.0;
+    for i in 1..k - 1 {
+        let ux = p.Get(3 * i) - p.Get(0); let uy = p.Get(3 * i + 1) - p.Get(1); let uz = p.Get(3 * i + 2) - p.Get(2);
+        let vx = p.Get(3 * (i + 1)) - p.Get(0); let vy = p.Get(3 * (i + 1) + 1) - p.Get(1); let vz = p.Get(3 * (i + 1) + 2) - p.Get(2);
+        ax += uy * vz - uz * vy; ay += uz * vx - ux * vz; az += ux * vy - uy * vx;
+    }
+    return 0.5 * Math.Sqrt(ax * ax + ay * ay + az * az);
+}
+
+// Split a convex polygon by a plane; returns 1 piece (untouched) or 2 pieces.
+fn poly_split(poly: List<float64>, nx: float64, ny: float64, nz: float64, w: float64, out: List<List<float64>>) {
+    out.Clear();
+    let k = poly_count(poly);
+    if (k < 3) { return; }
+    var posN = 0; var negN = 0;
+    for i in 0..k {
+        let d = nx * poly.Get(3 * i) + ny * poly.Get(3 * i + 1) + nz * poly.Get(3 * i + 2) - w;
+        if (d > KEPS) { posN += 1; }
+        if (d < -KEPS) { negN += 1; }
+    }
+    if (posN == 0 || negN == 0) { out.Push(poly); return; }
+    let f: List<float64> = List.New();
+    let bk: List<float64> = List.New();
+    for i in 0..k {
+        let j = (i + 1) % k;
+        let xi = poly.Get(3 * i); let yi = poly.Get(3 * i + 1); let zi = poly.Get(3 * i + 2);
+        let xj = poly.Get(3 * j); let yj = poly.Get(3 * j + 1); let zj = poly.Get(3 * j + 2);
+        let di = nx * xi + ny * yi + nz * zi - w;
+        let dj = nx * xj + ny * yj + nz * zj - w;
+        if (di >= -KEPS) { f.Push(xi); f.Push(yi); f.Push(zi); }
+        if (di <= KEPS) { bk.Push(xi); bk.Push(yi); bk.Push(zi); }
+        if ((di > KEPS && dj < -KEPS) || (di < -KEPS && dj > KEPS)) {
+            let t = di / (di - dj);
+            let mx = xi + (xj - xi) * t;
+            let my = yi + (yj - yi) * t;
+            let mz = zi + (zj - zi) * t;
+            f.Push(mx); f.Push(my); f.Push(mz);
+            bk.Push(mx); bk.Push(my); bk.Push(mz);
+        }
+    }
+    dedupe_poly(f);
+    dedupe_poly(bk);
+    if (poly_area3(f) > 1e-14) { out.Push(f); }
+    if (poly_area3(bk) > 1e-14) { out.Push(bk); }
+}
+
+// Remove repeated and collinear points from a polygon boundary. A plane that passes exactly
+// through an existing vertex otherwise yields duplicated points, and the fan turns them into
+// zero-area triangles that make the result look non-watertight.
+fn dedupe_poly(p: List<float64>) {
+    let k = p.Len() / 3;
+    if (k < 3) { return; }
+    let out: List<float64> = List.New();
+    for i in 0..k {
+        let x = p.Get(3 * i); let y = p.Get(3 * i + 1); let z = p.Get(3 * i + 2);
+        let n = out.Len() / 3;
+        if (n > 0) {
+            let dx = x - out.Get(3 * (n - 1)); let dy = y - out.Get(3 * (n - 1) + 1); let dz = z - out.Get(3 * (n - 1) + 2);
+            if (dx * dx + dy * dy + dz * dz < 1e-20) { continue; }
+        }
+        out.Push(x); out.Push(y); out.Push(z);
+    }
+    // close the loop: drop a trailing point equal to the first
+    let n2 = out.Len() / 3;
+    if (n2 > 1) {
+        let dx = out.Get(3 * (n2 - 1)) - out.Get(0);
+        let dy = out.Get(3 * (n2 - 1) + 1) - out.Get(1);
+        let dz = out.Get(3 * (n2 - 1) + 2) - out.Get(2);
+        if (dx * dx + dy * dy + dz * dz < 1e-20) { out.Pop(); out.Pop(); out.Pop(); }
+    }
+    p.Clear();
+    for i in 0..out.Len() { p.Push(out.Get(i)); }
+}
+
+fn fan_tris(poly: List<float64>, out: List<float64>) {
+    let k = poly_count(poly);
+    if (k < 3) { return; }
+    for i in 1..k - 1 {
+        flat_tri(out,
+            poly.Get(0), poly.Get(1), poly.Get(2),
+            poly.Get(3 * i), poly.Get(3 * i + 1), poly.Get(3 * i + 2),
+            poly.Get(3 * (i + 1)), poly.Get(3 * (i + 1) + 1), poly.Get(3 * (i + 1) + 2));
+    }
+}
+
+// Split one triangle by every attached segment plane; result is a convex partition.
+fn split_face(tri: List<float64>, segs: List<float64>, out: List<List<float64>>) {
+    out.Clear();
+    let pieces: List<List<float64>> = List.New();
+    let root: List<float64> = List.New();
+    for i in 0..tri.Len() { root.Push(tri.Get(i)); }
+    pieces.Push(root);
+    let nn: List<float64> = List.New();
+    // triangle normal from the raw triangle
+    let ux = tri.Get(3) - tri.Get(0); let uy = tri.Get(4) - tri.Get(1); let uz = tri.Get(5) - tri.Get(2);
+    let vx = tri.Get(6) - tri.Get(0); let vy = tri.Get(7) - tri.Get(1); let vz = tri.Get(8) - tri.Get(2);
+    var tnx = uy * vz - uz * vy; var tny = uz * vx - ux * vz; var tnz = ux * vy - uy * vx;
+    let tl = Math.Sqrt(tnx * tnx + tny * tny + tnz * tnz);
+    if (tl < 1e-14) { out.Push(root); return; }
+    tnx = tnx / tl; tny = tny / tl; tnz = tnz / tl;
+    let nseg = segs.Len() / 6;
+    for s in 0..nseg {
+        let px = segs.Get(6 * s); let py = segs.Get(6 * s + 1); let pz = segs.Get(6 * s + 2);
+        let qx = segs.Get(6 * s + 3); let qy = segs.Get(6 * s + 4); let qz = segs.Get(6 * s + 5);
+        let sx = qx - px; let sy = qy - py; let sz = qz - pz;
+        var cx = sy * tnz - sz * tny; var cy = sz * tnx - sx * tnz; var cz = sx * tny - sy * tnx;
+        let cl = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+        if (cl < 1e-12) { continue; }
+        cx = cx / cl; cy = cy / cl; cz = cz / cl;
+        let cw = cx * px + cy * py + cz * pz;
+        let nextPieces: List<List<float64>> = List.New();
+        let splitOut: List<List<float64>> = List.New();
+        for i in 0..pieces.Len() {
+            poly_split(pieces.Get(i), cx, cy, cz, cw, splitOut);
+            for j in 0..splitOut.Len() { nextPieces.Push(splitOut.Get(j)); }
+        }
+        pieces.Clear();
+        for i in 0..nextPieces.Len() { pieces.Push(nextPieces.Get(i)); }
+    }
+    for i in 0..pieces.Len() { out.Push(pieces.Get(i)); }
+}
+
+// A face split by several segment planes yields convex pieces whose shared seam carries
+// vertices only on the piece that produced them, which leaves T-junctions between pieces of
+// the same face. Rebuild every piece boundary with all piece vertices that fall on it.
+fn subdivide_pieces(pieces: List<List<float64>>) -> List<List<float64>> {
+    let verts: List<float64> = List.New();
+    for i in 0..pieces.Len() {
+        let p = pieces.Get(i);
+        for k in 0..(p.Len() / 3) {
+            let x = p.Get(3 * k); let y = p.Get(3 * k + 1); let z = p.Get(3 * k + 2);
+            var dup = false;
+            for j in 0..(verts.Len() / 3) {
+                let dx = x - verts.Get(3 * j); let dy = y - verts.Get(3 * j + 1); let dz = z - verts.Get(3 * j + 2);
+                if (dx * dx + dy * dy + dz * dz < 1e-18) { dup = true; break; }
+            }
+            if (!dup) { verts.Push(x); verts.Push(y); verts.Push(z); }
+        }
+    }
+    let out: List<List<float64>> = List.New();
+    let ts: List<float64> = List.New();
+    let cand: List<int32> = List.New();
+    for i in 0..pieces.Len() {
+        let p = pieces.Get(i);
+        let np = p.Len() / 3;
+        let npoly: List<float64> = List.New();
+        for k in 0..np {
+            let m = (k + 1) % np;
+            let ax = p.Get(3 * k); let ay = p.Get(3 * k + 1); let az = p.Get(3 * k + 2);
+            let bx = p.Get(3 * m); let by = p.Get(3 * m + 1); let bz = p.Get(3 * m + 2);
+            npoly.Push(ax); npoly.Push(ay); npoly.Push(az);
+            ts.Clear(); cand.Clear();
+            for v in 0..(verts.Len() / 3) {
+                let t = point_on_segment_param(verts.Get(3 * v), verts.Get(3 * v + 1), verts.Get(3 * v + 2),
+                    ax, ay, az, bx, by, bz);
+                if (t <= 1e-6 || t >= 1.0 - 1e-6) { continue; }
+                ts.Push(t); cand.Push(v);
+            }
+            if (cand.Len() == 0) { continue; }
+            // insertion sort by parameter
+            for a in 1..cand.Len() {
+                var b = a;
+                while (b > 0) {
+                    if (ts.Get(b - 1) <= ts.Get(b)) { break; }
+                    let tv = ts.Get(b - 1); ts.Set(b - 1, ts.Get(b)); ts.Set(b, tv);
+                    let cv = cand.Get(b - 1); cand.Set(b - 1, cand.Get(b)); cand.Set(b, cv);
+                    b -= 1;
+                }
+            }
+            var lastT = -1.0;
+            for a in 0..cand.Len() {
+                let tv = ts.Get(a);
+                if (tv - lastT < 1e-7) { continue; }
+                lastT = tv;
+                let v = cand.Get(a);
+                npoly.Push(verts.Get(3 * v)); npoly.Push(verts.Get(3 * v + 1)); npoly.Push(verts.Get(3 * v + 2));
+            }
+        }
+        if (poly_area3(npoly) > 1e-14) { out.Push(npoly); }
+    }
+    return out;
+}
+
+// Parameter of the closest point on segment (a,b) when the point lies within `tol` of it,
+// otherwise -1.
+fn point_on_segment_param(px: float64, py: float64, pz: float64,
+                          ax: float64, ay: float64, az: float64,
+                          bx: float64, by: float64, bz: float64) -> float64 {
+    let ex = bx - ax; let ey = by - ay; let ez = bz - az;
+    let l2 = ex * ex + ey * ey + ez * ez;
+    if (l2 < 1e-20) { return -1.0; }
+    let t = ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / l2;
+    let cx = ax + ex * t; let cy = ay + ey * t; let cz = az + ez * t;
+    let dx = px - cx; let dy = py - cy; let dz = pz - cz;
+    if (dx * dx + dy * dy + dz * dz > 1e-16) { return -1.0; }
+    return t;
+}
+
+// ---------------------------------------------------------------- classification
+
+fn tri_centroid_normal(out: List<float64>, tris: List<float64>, at: int32) {
+    out.Clear();
+    let ax = tris.Get(at); let ay = tris.Get(at + 1); let az = tris.Get(at + 2);
+    let bx = tris.Get(at + 3); let by = tris.Get(at + 4); let bz = tris.Get(at + 5);
+    let cx = tris.Get(at + 6); let cy = tris.Get(at + 7); let cz = tris.Get(at + 8);
+    let ux = bx - ax; let uy = by - ay; let uz = bz - az;
+    let vx = cx - ax; let vy = cy - ay; let vz = cz - az;
+    var nx = uy * vz - uz * vy; var ny = uz * vx - ux * vz; var nz = ux * vy - uy * vx;
+    let l = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+    if (l < 1e-14) { nx = 0.0; ny = 0.0; nz = 0.0; } else { nx = nx / l; ny = ny / l; nz = nz / l; }
+    out.Push((ax + bx + cx) / 3.0); out.Push((ay + by + cy) / 3.0); out.Push((az + bz + cz) / 3.0);
+    out.Push(nx); out.Push(ny); out.Push(nz);
+}
+
+// ---------------------------------------------------------------- main entry
+
+class Side {
+    trisA: List<float64>;   // flat triangles of mesh A after splitting
+    trisB: List<float64>;
+}
+
+fn side_new() -> Side {
+    return new Side { trisA: List.New(), trisB: List.New() };
+}
+
+// Split every touched face; untouched faces pass through unchanged.
+fn split_side(m: core.Mesh, side: int32, bk: Bucket, sd: Side) {
+    let segs: List<float64> = List.New();
+    let tri: List<float64> = List.New();
+    let pieces: List<List<float64>> = List.New();
+    var out = sd.trisA;
+    if (side == 1) { out = sd.trisB; }
+    for ti in 0..m.tcount() {
+        let a = m.tris.Get(3 * ti); let b = m.tris.Get(3 * ti + 1); let c = m.tris.Get(3 * ti + 2);
+        if (!bucket_has(bk, side, ti)) {
+            flat_tri(out, m.x.Get(a), m.y.Get(a), m.z.Get(a), m.x.Get(b), m.y.Get(b), m.z.Get(b), m.x.Get(c), m.y.Get(c), m.z.Get(c));
+            continue;
+        }
+        bucket_take(bk, side, ti, segs);
+        tri.Clear();
+        flat_tri(tri, m.x.Get(a), m.y.Get(a), m.z.Get(a), m.x.Get(b), m.y.Get(b), m.z.Get(b), m.x.Get(c), m.y.Get(c), m.z.Get(c));
+        split_face(tri, segs, pieces);
+        let refined = subdivide_pieces(pieces);
+        for i in 0..refined.Len() { fan_tris(refined.Get(i), out); }
+    }
+}
+
+fn classify_keep(op: string, side: int32, tris: List<float64>, at: int32, other: core.Mesh, ot: bvh.BvhT, eps: float64) -> int32 {
+    let cn: List<float64> = List.New();
+    tri_centroid_normal(cn, tris, at);
+    let cx = cn.Get(0); let cy = cn.Get(1); let cz = cn.Get(2);
+    let nx = cn.Get(3); let ny = cn.Get(4); let nz = cn.Get(5);
+    if (nx == 0.0 && ny == 0.0 && nz == 0.0) { return 0; }
+    // Fragments sitting on the other surface are handled by the coincidence rules below:
+    // an ordinary side test would classify them by the tiny probe offset alone.
+    let align = bvh.surface_align(other, ot, core.v3(cx, cy, cz), nx, ny, nz, eps);
+    if (align == 1) {
+        // Both solids have material on the same side of this plane.
+        if (op == "cut") { return 0; }           // the cutter fills the half space: face vanishes
+        if (side == 0) { return 1; }             // union / intersect: keep exactly one copy
+        return 0;
+    }
+    if (align == 2) {
+        // Walls facing each other: material on opposite sides.
+        if (op == "cut") { if (side == 0) { return 1; } return 0; }  // A's wall survives, B's goes
+        return 0;                                // union / intersect: nothing separates solid
+    }
+    let plus = bvh.inside(other, ot, core.v3(cx + nx * eps, cy + ny * eps, cz + nz * eps));
+    if (op == "union") {
+        if (plus) { return 0; }
+        return 1;
+    }
+    let minus = bvh.inside(other, ot, core.v3(cx - nx * eps, cy - ny * eps, cz - nz * eps));
+    if (op == "cut") {
+        if (side == 0) { if (plus) { return 0; } return 1; }
+        if (minus) { return -1; }
+        return 0;
+    }
+    // intersect
+    if (minus) { return 1; }
+    return 0;
+}
+
+// Merge the fragment soup and remove T-junctions everywhere: a vertex that lands in the
+// interior of some triangle edge splits that edge. This is what stitches both the seams
+// inside one face and the seams between the two solids.
+fn fix_soup(tris: List<float64>) -> List<float64> {
+    let n = tris.Len() / 9;
+    if (n == 0) { return tris; }
+    // unique vertices
+    let vx: List<float64> = List.New();
+    let vy: List<float64> = List.New();
+    let vz: List<float64> = List.New();
+    let vkey: Map<string, int32> = Map.New();
+    let idx: List<int32> = List.New();
+    for t in 0..n {
+        for k in 0..3 {
+            let at = 9 * t + 3 * k;
+            let x = tris.Get(at); let y = tris.Get(at + 1); let z = tris.Get(at + 2);
+            let key = ToString(Math.Round(x * GRID) as int64) + "|" + ToString(Math.Round(y * GRID) as int64) + "|" + ToString(Math.Round(z * GRID) as int64);
+            var id = -1;
+            if (vkey.Has(key)) { id = vkey.Get(key); }
+            else {
+                id = vx.Len();
+                vkey.Set(key, id);
+                vx.Push(x); vy.Push(y); vz.Push(z);
+            }
+            idx.Push(id);
+        }
+    }
+    let nv = vx.Len();
+    // uniform grid over the vertices
+    var x0 = 1e300; var y0 = 1e300; var z0 = 1e300;
+    var x1 = -1e300; var y1 = -1e300; var z1 = -1e300;
+    for i in 0..nv {
+        if (vx.Get(i) < x0) { x0 = vx.Get(i); }
+        if (vx.Get(i) > x1) { x1 = vx.Get(i); }
+        if (vy.Get(i) < y0) { y0 = vy.Get(i); }
+        if (vy.Get(i) > y1) { y1 = vy.Get(i); }
+        if (vz.Get(i) < z0) { z0 = vz.Get(i); }
+        if (vz.Get(i) > z1) { z1 = vz.Get(i); }
+    }
+    let span = Math.Max(x1 - x0, Math.Max(y1 - y0, z1 - z0));
+    var cell = span / 48.0;
+    if (cell < 1e-9) { cell = 1.0; }
+    let icell = 1.0 / cell;
+    let heads: Map<string, int32> = Map.New();
+    let nxt: List<int32> = List.New();
+    for i in 0..nv {
+        let key = cell_key(vx.Get(i), vy.Get(i), vz.Get(i), icell);
+        var prev = 0;
+        if (heads.Has(key)) { prev = heads.Get(key); }
+        nxt.Push(prev);
+        heads.Set(key, i + 1);
+    }
+    let out: List<float64> = List.New();
+    let ts: List<float64> = List.New();
+    let cand: List<int32> = List.New();
+    for t in 0..n {
+        let i0 = idx.Get(3 * t); let i1 = idx.Get(3 * t + 1); let i2 = idx.Get(3 * t + 2);
+        if (i0 == i1 || i1 == i2 || i2 == i0) { continue; }
+        let tri2: List<float64> = List.New();
+        tri2.Push(i0 as float64); tri2.Push(i1 as float64); tri2.Push(i2 as float64);
+        let poly: List<float64> = List.New();
+        for k in 0..3 {
+            let ua = idx.Get(3 * t + k);
+            let ub = idx.Get(3 * t + (k + 1) % 3);
+            poly.Push(vx.Get(ua)); poly.Push(vy.Get(ua)); poly.Push(vz.Get(ua));
+            let ax = vx.Get(ua); let ay = vy.Get(ua); let az = vz.Get(ua);
+            let bx = vx.Get(ub); let by = vy.Get(ub); let bz = vz.Get(ub);
+            ts.Clear(); cand.Clear();
+            collect_edge_verts(vx, vy, vz, heads, nxt, cell, icell, ax, ay, az, bx, by, bz, ts, cand);
+            if (cand.Len() == 0) { continue; }
+            for a in 1..cand.Len() {
+                var b = a;
+                while (b > 0) {
+                    if (ts.Get(b - 1) <= ts.Get(b)) { break; }
+                    let tv = ts.Get(b - 1); ts.Set(b - 1, ts.Get(b)); ts.Set(b, tv);
+                    let cv = cand.Get(b - 1); cand.Set(b - 1, cand.Get(b)); cand.Set(b, cv);
+                    b -= 1;
+                }
+            }
+            var lastT = -1.0;
+            for a in 0..cand.Len() {
+                let tv = ts.Get(a);
+                if (tv - lastT < 1e-7) { continue; }
+                lastT = tv;
+                let v = cand.Get(a);
+                poly.Push(vx.Get(v)); poly.Push(vy.Get(v)); poly.Push(vz.Get(v));
+            }
+        }
+        fan_tris(poly, out);
+    }
+    return out;
+}
+
+fn cell_key(x: float64, y: float64, z: float64, icell: float64) -> string {
+    let ix = Math.Floor(x * icell) as int64;
+    let iy = Math.Floor(y * icell) as int64;
+    let iz = Math.Floor(z * icell) as int64;
+    return ToString(ix) + "|" + ToString(iy) + "|" + ToString(iz);
+}
+
+fn collect_edge_verts(vx: List<float64>, vy: List<float64>, vz: List<float64>,
+                      heads: Map<string, int32>, nxt: List<int32>, cell: float64, icell: float64,
+                      ax: float64, ay: float64, az: float64, bx: float64, by: float64, bz: float64,
+                      ts: List<float64>, cand: List<int32>) {
+    var lox = ax; if (bx < lox) { lox = bx; }
+    var hix = ax; if (bx > hix) { hix = bx; }
+    var loy = ay; if (by < loy) { loy = by; }
+    var hiy = ay; if (by > hiy) { hiy = by; }
+    var loz = az; if (bz < loz) { loz = bz; }
+    var hiz = az; if (bz > hiz) { hiz = bz; }
+    let i0 = Math.Floor(lox * icell) as int64; let i1 = Math.Floor(hix * icell) as int64;
+    let j0 = Math.Floor(loy * icell) as int64; let j1 = Math.Floor(hiy * icell) as int64;
+    let k0 = Math.Floor(loz * icell) as int64; let k1 = Math.Floor(hiz * icell) as int64;
+    for i in i0..i1 + 1 {
+        for j in j0..j1 + 1 {
+            for k in k0..k1 + 1 {
+                let key = ToString(i) + "|" + ToString(j) + "|" + ToString(k);
+                if (!heads.Has(key)) { continue; }
+                var h = heads.Get(key);
+                while (h > 0) {
+                    let v = h - 1;
+                    let t = point_on_segment_param(vx.Get(v), vy.Get(v), vz.Get(v), ax, ay, az, bx, by, bz);
+                    if (t > 1e-6 && t < 1.0 - 1e-6) { ts.Push(t); cand.Push(v); }
+                    h = nxt.Get(v);
+                }
+            }
+        }
+    }
+}
+
+fn assemble(name: string, tris: List<float64>, mat: core.Mesh) -> core.Mesh {
+    let out = core.new_mesh(name);
+    out.copy_material_from(mat);
+    let ids: Map<string, int32> = Map.New();
+    let seen: Map<string, int32> = Map.New();
+    let n = tris.Len() / 9;
+    for t in 0..n {
+        let base = 9 * t;
+        // Drop zero-area fragments: they carry no surface and would flag the mesh as
+        // non-watertight even when the edge table is perfect.
+        let ux = tris.Get(base + 3) - tris.Get(base); let uy = tris.Get(base + 4) - tris.Get(base + 1); let uz = tris.Get(base + 5) - tris.Get(base + 2);
+        let vx = tris.Get(base + 6) - tris.Get(base); let vy = tris.Get(base + 7) - tris.Get(base + 1); let vz = tris.Get(base + 8) - tris.Get(base + 2);
+        let cx = uy * vz - uz * vy; let cy = uz * vx - ux * vz; let cz = ux * vy - uy * vx;
+        if (cx * cx + cy * cy + cz * cz < 1e-18) { continue; }
+        let i0 = vert_id(out, ids, tris.Get(base), tris.Get(base + 1), tris.Get(base + 2));
+        let i1 = vert_id(out, ids, tris.Get(base + 3), tris.Get(base + 4), tris.Get(base + 5));
+        let i2 = vert_id(out, ids, tris.Get(base + 6), tris.Get(base + 7), tris.Get(base + 8));
+        if (i0 == i1 || i1 == i2 || i2 == i0) { continue; }
+        // The same fragment can be emitted twice when two cut planes land on one vertex;
+        // a duplicated face makes the edge table report inconsistent orientation.
+        let sk = tri_seen_key(i0, i1, i2);
+        if (seen.Has(sk)) { continue; }
+        seen.Set(sk, 1);
+        out.tris.Push(i0); out.tris.Push(i1); out.tris.Push(i2);
+    }
+    return out;
+}
+
+fn tri_seen_key(a: int32, b: int32, c: int32) -> string {
+    var x = a; var y = b; var z = c;
+    if (x > y) { let t = x; x = y; y = t; }
+    if (y > z) { let t = y; y = z; z = t; }
+    if (x > y) { let t = x; x = y; y = t; }
+    return ToString(x as int64) + "_" + ToString(y as int64) + "_" + ToString(z as int64);
+}
+
+fn vert_id(out: core.Mesh, ids: Map<string, int32>, x: float64, y: float64, z: float64) -> int32 {
+    let kx = Math.Round(x * GRID) as int64;
+    let ky = Math.Round(y * GRID) as int64;
+    let kz = Math.Round(z * GRID) as int64;
+    let key = ToString(kx) + "|" + ToString(ky) + "|" + ToString(kz);
+    if (ids.Has(key)) { return ids.Get(key); }
+    let id = out.x.Len();
+    out.x.Push(x); out.y.Push(y); out.z.Push(z);
+    ids.Set(key, id);
+    return id;
+}
+
+// Snap every input vertex to the same 1e-5 grid the output is welded to, merging duplicates.
+// Without this, two points closer than one grid cell weld into a single output vertex and the
+// fragment between them collapses into a hole.
+fn snap_input(m: core.Mesh) -> core.Mesh {
+    let out = core.new_mesh(m.name);
+    out.copy_material_from(m);
+    let ids: Map<string, int32> = Map.New();
+    let vm: List<int32> = List.New();
+    for i in 0..m.vcount() {
+        let x = Math.Round(m.x.Get(i) * GRID) / GRID;
+        let y = Math.Round(m.y.Get(i) * GRID) / GRID;
+        let z = Math.Round(m.z.Get(i) * GRID) / GRID;
+        let key = ToString(Math.Round(x * GRID) as int64) + "|" + ToString(Math.Round(y * GRID) as int64) + "|" + ToString(Math.Round(z * GRID) as int64);
+        if (ids.Has(key)) { vm.Push(ids.Get(key)); }
+        else {
+            let id = out.x.Len();
+            out.x.Push(x); out.y.Push(y); out.z.Push(z);
+            ids.Set(key, id);
+            vm.Push(id);
+        }
+    }
+    for t in 0..m.tcount() {
+        let a = vm.Get(m.tris.Get(3 * t)); let b = vm.Get(m.tris.Get(3 * t + 1)); let c = vm.Get(m.tris.Get(3 * t + 2));
+        if (a == b || b == c || c == a) { continue; }
+        out.tris.Push(a); out.tris.Push(b); out.tris.Push(c);
+    }
+    return out;
+}
+
+fn collect_segments(a: core.Mesh, b: core.Mesh, ta: bvh.BvhT, tb: bvh.BvhT, bk: Bucket) {
+    let pairs: List<int32> = List.New();
+    bvh.pair_list(ta, tb, KEPS, pairs);
+    let seg: List<float64> = List.New();
+    let np = pairs.Len() / 2;
+    for i in 0..np {
+        let ia = pairs.Get(2 * i);
+        let ib = pairs.Get(2 * i + 1);
+        tri_tri_seg(a, ia, b, ib, seg);
+        if (seg.Len() == 6) {
+            bucket_push(bk, 0, ia, seg);
+            bucket_push(bk, 1, ib, seg);
+        }
+    }
+}
+
+fn kernel_run(op: string, rawA: core.Mesh, rawB: core.Mesh) -> core.Mesh {
+    let a = snap_input(rawA);
+    let b = snap_input(rawB);
+    let ta = bvh.build(a);
+    let tb = bvh.build(b);
+    let bk = bucket_new();
+    collect_segments(a, b, ta, tb, bk);
+    let sd = side_new();
+    split_side(a, 0, bk, sd);
+    split_side(b, 1, bk, sd);
+    // scale the probe offset with the model size so classification is stable
+    var eps = 1e-4;
+    let diag = bvh_diag(ta) + bvh_diag(tb);
+    if (diag * 1e-6 > eps) { eps = diag * 1e-6; }
+    let kept: List<float64> = List.New();
+    keep_side(op, 0, sd.trisA, a, b, tb, eps, kept);
+    keep_side(op, 1, sd.trisB, a, b, ta, eps, kept);
+    let stitched = fix_soup(kept);
+    return assemble(a.name, stitched, a);
+}
+
+fn bvh_diag(t: bvh.BvhT) -> float64 {
+    if (t.node_count == 0) { return 0.0; }
+    let x = t.bounds.Get(3) - t.bounds.Get(0);
+    let y = t.bounds.Get(4) - t.bounds.Get(1);
+    let z = t.bounds.Get(5) - t.bounds.Get(2);
+    return Math.Sqrt(x * x + y * y + z * z);
+}
+
+fn keep_side(op: string, side: int32, tris: List<float64>, a: core.Mesh, b: core.Mesh, other: bvh.BvhT, eps: float64, outTris: List<float64>) {
+    let n = tris.Len() / 9;
+    var otherMesh = b;
+    if (side == 1) { otherMesh = a; }
+    for t in 0..n {
+        let at = 9 * t;
+        let verdict = classify_keep(op, side, tris, at, otherMesh, other, eps);
+        if (verdict == 0) { continue; }
+        if (verdict > 0) {
+            for k in 0..9 { outTris.Push(tris.Get(at + k)); }
+        } else {
+            // flipped: keep winding reversed so the cut cavity faces outward
+            outTris.Push(tris.Get(at + 0)); outTris.Push(tris.Get(at + 1)); outTris.Push(tris.Get(at + 2));
+            outTris.Push(tris.Get(at + 6)); outTris.Push(tris.Get(at + 7)); outTris.Push(tris.Get(at + 8));
+            outTris.Push(tris.Get(at + 3)); outTris.Push(tris.Get(at + 4)); outTris.Push(tris.Get(at + 5));
+        }
+    }
+}
+
+pub fn union_mesh(a: core.Mesh, b: core.Mesh) -> core.Mesh { return kernel_run("union", a, b); }
+pub fn cut_mesh(a: core.Mesh, b: core.Mesh) -> core.Mesh { return kernel_run("cut", a, b); }
+pub fn intersect_mesh(a: core.Mesh, b: core.Mesh) -> core.Mesh { return kernel_run("intersect", a, b); }
