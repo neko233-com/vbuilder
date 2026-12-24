@@ -410,3 +410,55 @@ cylinders intersect almost tangentially, and the pinholes are not coincident-fac
 artefacts, so the current closure reduces its boundary edges from `167` to `32` without
 closing them. That case needs exact predicates or local remeshing, not more cleanup.
 
+
+### v0.2.5 CSG hot-path work (2.63× on the `pipe_tee` outlier, geomean 55.5 → 49.4 ms)
+
+Profiling with `VB_CSG_TIME=1` (`wang`-native wall clock per phase, printed to stderr) put
+the outlier's cost inside a single phase rather than in allocation:
+
+| `pipe_tee` phase (95k tris, v0.2.4) | time |
+| --- | --- |
+| `repair_mesh` → `close_topology` → `collapse_short_edges` | 1930 ms |
+| rest of `close_topology` (`resolve_coincident` + `fill_holes_round` ×8 + `fix_winding`) | 145 ms |
+| rest of `repair_mesh` (weld + T-junction split) | 280 ms |
+
+`collapse_short_edges` rebuilt the **whole** edge table and rescanned every edge to find a
+single shortest seam edge, up to 96 times. It now collects every seam edge in one edge-table
+pass and merges them with a union-find in the same pass, bounding each cluster's diameter to
+`1e-3` so a chain of micro-edges can never eat real geometry. One pass instead of ≤96:
+
+| task | v0.2.4 | v0.2.5 | speedup |
+| --- | --- | --- | --- |
+| `pipe_tee` | 5329.2 ms | 2025.2 ms | **2.63×** |
+| `lens_cap` | 217.5 ms | 178.0 ms | 1.22× |
+| `knob` | 140.9 ms | 125.6 ms | 1.12× |
+| `vent_panel` | 10.5 ms | 8.7 ms | 1.20× |
+| **geomean, 17 tasks** | **55.5 ms** | **49.4 ms** | 1.12× |
+| **geomean, 16 tasks (no `pipe_tee`)** | **41.7 ms** | **39.2 ms** | 1.06× |
+
+Also landed in the same pass, all behaviour-preserving: `clipTo` skips nodes whose polygon
+list is empty (never calls the full clip walk on the empty set), `split_poly_plane` returns
+early for empty input, and `union` returns a plain concatenation when the two solids' AABBs
+are disjoint (BSP would only shatter polygons along infinite planes and keep every piece).
+Strict watertight stays **16/17**, all 11 CLI matrix fixture hashes are byte-identical to
+v0.2.4.
+
+**What is still on the table, measured, not guessed.** Two experiments produced large wins
+and were reverted for correctness, and both point at the same next step:
+
+- Seeding the BSP with the largest polygons first (best-splitter heuristic) cut `pipe_tee`
+  to **0.95 s** (2.1× below v0.2.5) and `lens_cap` to `0.15 s`, but strictness dropped to
+  **13/17** — 1 to 53 leftover boundary edges on `flange_plate`, `l_bracket`, `lens_cap`,
+  `pipe_tee`. Extra closure rounds do not help: those pinholes are seams whose two vertices
+  are farther apart than `1e-4`, so no short-edge collapse or exact edge-chain walk closes
+  them.
+- AABB-pruned local clipping (skip clipping a node's polygons when their box misses the
+  other solid's box) was far cheaper but dropped strictness to **2/17** — csg.js's clip is
+  load-bearing for seam consistency, not only for inside/outside classification.
+
+So the remaining gap to Bob (17.95 ms geomean on Linux) is not micro-optimisation, it is
+fragmentation: Bob emits 3×–8× fewer triangles on curved cuts, which is why its BSP work is
+small. Matching it needs a different kernel — BVH over triangles, split only polygons whose
+triangles actually intersect, classify by ray parity, emit adaptive tessellation — plus a
+tolerance-based boundary stitcher so arbitrary fragmentation still closes. That is a kernel
+replacement, not a patch.

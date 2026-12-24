@@ -15,7 +15,7 @@
 
 - `protocolVersion`: `"2025-06-18"` (echoes the client `params.protocolVersion` when
   provided).
-- `serverInfo`: `{ "name": "vbuilder", "version": "0.2.4" }`.
+- `serverInfo`: `{ "name": "vbuilder", "version": "0.2.5" }`.
 - `capabilities`: `{ "tools": { "listChanged": false } }`.
 
 Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `notifications/*`.

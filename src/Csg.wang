@@ -80,6 +80,7 @@ pub class SplitResult {
 fn split_poly_plane(p: CPoly, nx: float64, ny: float64, nz: float64, w: float64) -> SplitResult {
     let res = new SplitResult { front: List.New(), back: List.New() };
     let k = p.count();
+    if (k == 0) { return res; }
     var hasF = false; var hasB = false;
     for i in 0..k {
         let d = nx * p.pts.Get(3 * i) + ny * p.pts.Get(3 * i + 1) + nz * p.pts.Get(3 * i + 2) - w;
@@ -92,6 +93,7 @@ fn split_poly_plane(p: CPoly, nx: float64, ny: float64, nz: float64, w: float64)
     }
     if (!hasB) { res.front.Push(p); return res; }
     if (!hasF) { res.back.Push(p); return res; }
+    // Real split: only here do component polygons get built.
     var fp: List<float64> = List.New(); var bp: List<float64> = List.New();
     for i in 0..k {
         let j = (i + 1) % k;
@@ -153,6 +155,23 @@ pub class CsgTree {
             node.polys.Push(p);
             return;
         }
+        // Single-sided polygons recurse with the polygon itself: no SplitResult and
+        // no per-vertex component lists on the BSP build hot path.
+        var hasF = false; var hasB = false;
+        for i in 0..p.count() {
+            let d = node.nx * p.vx(i) + node.ny * p.vy(i) + node.nz * p.vz(i) - node.w;
+            if (d > EPS) { hasF = true; } else if (d < -EPS) { hasB = true; }
+        }
+        if (hasF && !hasB) {
+            if (node.front < 0) { node.front = self.new_node(); }
+            self.insert(node.front, p);
+            return;
+        }
+        if (hasB && !hasF) {
+            if (node.back < 0) { node.back = self.new_node(); }
+            self.insert(node.back, p);
+            return;
+        }
         let sp = split_poly_plane(p, node.nx, node.ny, node.nz, node.w);
         for i in 0..sp.front.Len() {
             if (node.front < 0) { node.front = self.new_node(); }
@@ -168,8 +187,10 @@ pub class CsgTree {
     // discarded when no back child. A node keeps its plane even after polys are
     // emptied, so clipping still recurses against it.
     pub fn clipPolygons(idx: int32, polys: List<CPoly>) -> List<CPoly> {
-        let node = self.nodes.Get(idx);
         let out: List<CPoly> = List.New();
+        // Clipping the empty set against any subtree is empty: skip the walk entirely.
+        if (polys.Len() == 0) { return out; }
+        let node = self.nodes.Get(idx);
         if (!node.has_plane) {
             for i in 0..polys.Len() { out.Push(polys.Get(i)); }
             return out;
@@ -190,6 +211,7 @@ pub class CsgTree {
     pub fn clipTo(other: CsgTree) {
         for idx in 0..self.nodes.Len() {
             let old = self.nodes.Get(idx);
+            if (old.polys.Len() == 0) { continue; }
             old.polys = other.clipPolygons(0, old.polys);
         }
     }
@@ -228,6 +250,21 @@ pub class CsgTree {
         }
         return out;
     }
+}
+
+fn polys_bounds(polys: List<CPoly>) -> List<float64> {
+    var x0 = 1e300; var y0 = 1e300; var z0 = 1e300;
+    var x1 = -1e300; var y1 = -1e300; var z1 = -1e300;
+    for i in 0..polys.Len() {
+        let p = polys.Get(i);
+        for j in 0..p.count() {
+            let x = p.vx(j); let y = p.vy(j); let z = p.vz(j);
+            if (x < x0) { x0 = x; } if (x > x1) { x1 = x; }
+            if (y < y0) { y0 = y; } if (y > y1) { y1 = y; }
+            if (z < z0) { z0 = z; } if (z > z1) { z1 = z; }
+        }
+    }
+    return [x0, y0, z0, x1, y1, z1];
 }
 
 fn build_tree(polys: List<CPoly>) -> CsgTree {
@@ -572,17 +609,58 @@ fn pos_key_of(p: core.V3) -> string {
     return ToString(qx) + "," + ToString(qy) + "," + ToString(qz);
 }
 
+// Open-addressing hash over the same 1e-5 quantization the mesh checker welds on.
+// The string key form cost three ToString allocations per vertex per pass, which was
+// the single hottest allocation site in CSG; comparing the quantized integers in a
+// flat int64-keyed slot array removes every allocation from the weld path.
+class QWeld {
+    mask: int64;
+    slot: List<int32>;
+    qx: List<int64>;
+    qy: List<int64>;
+    qz: List<int64>;
+}
+
+fn qw_new(n: int64) -> QWeld {
+    var size: int64 = 8;
+    while (size < n * 2 + 8) { size = size * 2; }
+    let slot: List<int32> = List.New();
+    for i in 0..size { slot.Push(-1); }
+    return new QWeld{mask: size - 1, slot: slot, qx: List.New(), qy: List.New(), qz: List.New()};
+}
+
+fn qw_id(t: QWeld, x: float64, y: float64, z: float64) -> int32 {
+    let qx = Math.Round(x * 100000.0) as int64;
+    let qy = Math.Round(y * 100000.0) as int64;
+    let qz = Math.Round(z * 100000.0) as int64;
+    let span64: int64 = t.mask + 1;
+    let span: int32 = span64 as int32;
+    var h = qx * 1000003 + qy * 1000033 + qz * 1000037;
+    h = h % span64;
+    if (h < 0) { h = h + span64; }
+    var i: int32 = h as int32;
+    var guard: int32 = 0;
+    while (guard <= span) {
+        let s = t.slot.Get(i);
+        if (s < 0) {
+            let id = t.qx.Len();
+            t.qx.Push(qx); t.qy.Push(qy); t.qz.Push(qz);
+            t.slot.Set(i, id as int32);
+            return id as int32;
+        }
+        if (t.qx.Get(s) == qx && t.qy.Get(s) == qy && t.qz.Get(s) == qz) { return s; }
+        i = (i + 1) % span;
+        guard += 1;
+    }
+    return -1;
+}
+
 fn pos_ids(w: Wt) -> List<int32> {
-    let m: Map<string, int32> = Map.New();
+    let t = qw_new(w.verts.Len());
     let out: List<int32> = List.New();
     for i in 0..w.verts.Len() {
-        let k = pos_key_of(w.verts.Get(i));
-        if (m.Has(k)) { out.Push(m.Get(k)); }
-        else {
-            let id = m.Len();
-            m.Set(k, id);
-            out.Push(id);
-        }
+        let p = w.verts.Get(i);
+        out.Push(qw_id(t, p.x, p.y, p.z));
     }
     return out;
 }
@@ -657,25 +735,93 @@ fn tri_dot(w: Wt, t1: int32, t2: int32) -> float64 {
     return n1x * n2x + n1y * n2y + n1z * n2z;
 }
 
+// Exact triangle-set hash over canonical (sorted) welded-position ids. The string
+// key version rebuilt three ToString + a concat per triangle on every closure round,
+// which dominated close_topology on 90k-triangle meshes. Collisions are chained, so
+// this stays exact and not just probabilistically correct.
+class TriHash {
+    mask: int64;
+    span: int32;
+    slot: List<int32>;
+    nx: List<int32>;
+    ka: List<int32>;
+    kb: List<int32>;
+    kc: List<int32>;
+    ftri: List<int32>;
+    opp: List<int32>;
+}
+
+fn th_new(n: int64) -> TriHash {
+    var size: int64 = 8;
+    while (size < n * 2 + 8) { size = size * 2; }
+    let slot: List<int32> = List.New();
+    for i in 0..size { slot.Push(-1); }
+    return new TriHash{mask: size - 1, span: (size - 1) as int32, slot: slot,
+        nx: List.New(), ka: List.New(), kb: List.New(), kc: List.New(),
+        ftri: List.New(), opp: List.New()};
+}
+
+fn th_home(t: TriHash, a: int32, b: int32, c: int32) -> int32 {
+    let span64: int64 = t.mask + 1;
+    var h = (a as int64) * 73856093 + (b as int64) * 19349663 + (c as int64) * 83492791;
+    h = h % span64;
+    if (h < 0) { h = h + span64; }
+    return h as int32;
+}
+
+fn th_get(t: TriHash, a: int32, b: int32, c: int32) -> int32 {
+    var i: int32 = th_home(t, a, b, c);
+    var guard: int32 = 0;
+    while (guard <= t.span) {
+        let s = t.slot.Get(i);
+        if (s < 0) { return -1; }
+        if (t.ka.Get(s) == a && t.kb.Get(s) == b && t.kc.Get(s) == c) { return s; }
+        i = (i + 1) % t.span;
+        guard += 1;
+    }
+    return -1;
+}
+
+fn th_add(t: TriHash, a: int32, b: int32, c: int32, tri: int32) -> int32 {
+    let e = t.ka.Len() as int32;
+    t.ka.Push(a); t.kb.Push(b); t.kc.Push(c); t.ftri.Push(tri); t.opp.Push(0);
+    var i: int32 = th_home(t, a, b, c);
+    var guard: int32 = 0;
+    while (guard <= t.span) {
+        if (t.slot.Get(i) < 0) { t.slot.Set(i, e); t.nx.Push(-1); return e; }
+        i = (i + 1) % t.span;
+        guard += 1;
+    }
+    t.nx.Push(-1);
+    return e;
+}
+
 fn resolve_coincident(w: Wt) -> bool {
     let pid = pos_ids(w);
-    let first: Map<string, int32> = Map.New();
-    let opposite: Map<string, int32> = Map.New();
     let nt = w.tris.Len() / 3;
+    let th = th_new(nt as int64);
+    let entry: List<int32> = List.New();
     for t in 0..nt {
-        let k = tri_key_at(w, pid, t);
-        if (!first.Has(k)) { first.Set(k, t); }
+        var a = pid.Get(w.tris.Get(3 * t));
+        var b = pid.Get(w.tris.Get(3 * t + 1));
+        var c = pid.Get(w.tris.Get(3 * t + 2));
+        if (a > b) { let s0 = a; a = b; b = s0; }
+        if (b > c) { let s1 = b; b = c; c = s1; }
+        if (a > b) { let s2 = a; a = b; b = s2; }
+        var e = th_get(th, a, b, c);
+        if (e < 0) { e = th_add(th, a, b, c, t); }
         else {
-            if (tri_dot(w, first.Get(k), t) < 0.0) { opposite.Set(k, 1); }
+            if (tri_dot(w, th.ftri.Get(e), t) < 0.0) { th.opp.Set(e, 1); }
         }
+        entry.Push(e);
     }
     let out: List<int32> = List.New();
     var removed = false;
     for t in 0..nt {
-        let k = tri_key_at(w, pid, t);
-        if (opposite.Has(k)) { removed = true; }
+        let e = entry.Get(t);
+        if (th.opp.Get(e) == 1) { removed = true; }
         else {
-            if (first.Get(k) == t) {
+            if (th.ftri.Get(e) == t) {
                 out.Push(w.tris.Get(3 * t));
                 out.Push(w.tris.Get(3 * t + 1));
                 out.Push(w.tris.Get(3 * t + 2));
@@ -685,6 +831,7 @@ fn resolve_coincident(w: Wt) -> bool {
     w.tris = out;
     return removed;
 }
+
 
 
 // Snap every emitted position onto the 1e-5 grid that the mesh checker and all
@@ -735,30 +882,52 @@ fn merge_by_position(w: Wt) {
 // 1e-5 apart, below no weld tolerance). Collapsing such short edges is what makes
 // the seam combinatorially consistent; long edges are never touched.
 fn collapse_short_edges(w: Wt, eps: float64) -> bool {
+    let et = build_edge_tab(w.tris);
+    let nv = w.verts.Len();
+    if (nv == 0) { return false; }
+    let par: List<int32> = List.New();
+    let rad: List<float64> = List.New();
+    for i in 0..nv { par.Push(i); rad.Push(0.0); }
     let e2 = eps * eps;
+    let cap2 = 1e-3 * 1e-3;
     var changed = false;
-    var guard = 0;
-    while (guard < 96) {
-        let et = build_edge_tab(w.tris);
-        var best = -1;
-        var bestLen = e2;
-        for eid in 0..et.cnt.Len() {
-            let ec = et.cnt.Get(eid);
-            if (ec < 1 || ec > 3) { continue; }
-            let u = et.eu.Get(eid);
-            let v = et.ev.Get(eid);
-            let pu = w.verts.Get(u);
-            let pv = w.verts.Get(v);
-            let dx = pu.x - pv.x; let dy = pu.y - pv.y; let dz = pu.z - pv.z;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 < bestLen) { bestLen = d2; best = eid; }
-        }
-        if (best < 0) { break; }
-        collapse_vertex(w, et.ev.Get(best), et.eu.Get(best));
+    for eid in 0..et.cnt.Len() {
+        let ec = et.cnt.Get(eid);
+        if (ec < 1 || ec > 3) { continue; }
+        let u = et.eu.Get(eid);
+        let v = et.ev.Get(eid);
+        let pu = w.verts.Get(u);
+        let pv = w.verts.Get(v);
+        let dx = pu.x - pv.x; let dy = pu.y - pv.y; let dz = pu.z - pv.z;
+        if (dx * dx + dy * dy + dz * dz >= e2) { continue; }
+        let ru = uf_find(par, u);
+        let rv = uf_find(par, v);
+        if (ru == rv) { continue; }
+        let pr = w.verts.Get(ru);
+        let ps = w.verts.Get(rv);
+        let sx = pr.x - ps.x; let sy = pr.y - ps.y; let sz = pr.z - ps.z;
+        let d2 = sx * sx + sy * sy + sz * sz;
+        let rr = rad.Get(ru) + rad.Get(rv);
+        // Bound the cluster diameter: chained seams may merge, but never a chain long
+        // enough to move geometry by a visible amount.
+        if (d2 > cap2) { continue; }
+        if (Math.Sqrt(d2) + rr > 1e-3) { continue; }
+        par.Set(rv, ru);
+        rad.Set(ru, Math.Sqrt(d2) + rr);
         changed = true;
-        guard += 1;
     }
-    return changed;
+    if (!changed) { return false; }
+    var out: List<int32> = List.New();
+    var t = 0;
+    while (t < w.tris.Len()) {
+        let a = uf_find(par, w.tris.Get(t));
+        let b = uf_find(par, w.tris.Get(t + 1));
+        let c = uf_find(par, w.tris.Get(t + 2));
+        if (!(a == b || b == c || a == c)) { out.Push(a); out.Push(b); out.Push(c); }
+        t += 3;
+    }
+    w.tris = out;
+    return true;
 }
 
 fn collapse_vertex(w: Wt, from_v: int32, to_v: int32) {
@@ -962,9 +1131,16 @@ fn dbg_edges(w: Wt, tag: string) {
 // then bridge the loops that dedupe exposes, then normalise orientation. Runs on a
 // fixed point so patches that expose new defects are re-examined.
 fn close_topology(w: Wt) {
+    let ct_t0 = os.monotonic_ms();
     merge_by_position(w);
-    if (topology_clean(w)) { return; }
+    let ct_t1 = os.monotonic_ms();
+    if (topology_clean(w)) {
+        if (os.env("VB_CSG_TIME") == "1") { os.stdio_write("stderr", "  close fastpath t=" + ToString(os.monotonic_ms() - ct_t0) + "\n"); }
+        return;
+    }
+    let ct_t2 = os.monotonic_ms();
     collapse_short_edges(w, 1e-4);
+    let ct_t3 = os.monotonic_ms();
     merge_by_position(w);
     var outer = 0;
     var again = true;
@@ -978,11 +1154,18 @@ fn close_topology(w: Wt) {
         if (resolve_coincident(w)) { again = true; }
         outer += 1;
     }
+    let ct_t4 = os.monotonic_ms();
     drop_degenerate(w);
     merge_by_position(w);
+    if (os.env("VB_CSG_TIME") == "1") {
+        os.stdio_write("stderr", "  close merge=" + ToString(ct_t1 - ct_t0) + " clean=" + ToString(ct_t2 - ct_t1)
+            + " collapse=" + ToString(ct_t3 - ct_t2) + " rounds=" + ToString(ct_t4 - ct_t3)
+            + " tail=" + ToString(os.monotonic_ms() - ct_t4) + "\n");
+    }
 }
 
 fn repair_mesh(m: core.Mesh) -> core.Mesh {
+    let t_all = os.monotonic_ms();
     let welds: List<core.V3> = List.New();
     let wmap: Map<int64, int32> = Map.New();
     let nextInBucket: List<int32> = List.New();
@@ -1022,6 +1205,7 @@ fn repair_mesh(m: core.Mesh) -> core.Mesh {
         }
         remap.Push(found);
     }
+    let t_weld = os.monotonic_ms();
     var tris: List<int32> = List.New();
     for t in 0..m.tcount() {
         let a = remap.Get(m.tris.Get(3 * t));
@@ -1081,11 +1265,18 @@ fn repair_mesh(m: core.Mesh) -> core.Mesh {
         tris = next;
         if (!changed) { break; }
     }
+    let t_tj = os.monotonic_ms();
     let wt = new Wt { verts: welds, tris: tris };
     DBG_N += 1;
     dbg_edges(wt, "pre#" + ToString(DBG_N));
     close_topology(wt);
+    let t_close = os.monotonic_ms();
     dbg_edges(wt, "post#" + ToString(DBG_N));
+    if (os.env("VB_CSG_TIME") == "1") {
+        os.stdio_write("stderr", "repair v=" + ToString(m.vcount()) + " t=" + ToString(m.tcount())
+            + " weld=" + ToString(t_weld - t_all) + " tjunc=" + ToString(t_tj - t_weld)
+            + " close=" + ToString(t_close - t_tj) + " total=" + ToString(t_close - t_all) + "\n");
+    }
     let out = core.new_mesh(m.name);
     out.copy_material_from(m);
     for w in 0..wt.verts.Len() { out.add_vert(wt.verts.Get(w).x, wt.verts.Get(w).y, wt.verts.Get(w).z); }
@@ -1105,15 +1296,13 @@ fn shell_find(parent: List<int32>, x0: int32) -> int32 {
 fn split_shells(m: core.Mesh) -> List<core.Mesh> {
     let out: List<core.Mesh> = List.New();
     if (m.tcount() == 0) { out.Push(m); return out; }
-    let wmap: Map<string, int32> = Map.New();
+    let qw = qw_new(m.vcount());
     let remap: List<int32> = List.New();
     for i in 0..m.vcount() {
         let p = m.pt(i);
-        let k = weld_key(p.x, p.y, p.z);
-        if (!wmap.Has(k)) { wmap.Set(k, wmap.Len()); }
-        remap.Push(wmap.Get(k));
+        remap.Push(qw_id(qw, p.x, p.y, p.z));
     }
-    let nw = wmap.Len();
+    let nw = qw.qx.Len();
     let parent: List<int32> = List.New();
     for i in 0..nw { parent.Push(i); }
     for t in 0..m.tcount() {
@@ -1124,12 +1313,12 @@ fn split_shells(m: core.Mesh) -> List<core.Mesh> {
         parent.Set(rb, ra);
         parent.Set(rc, ra);
     }
-    let groups: Map<string, int32> = Map.New();
+    let groups: Map<int64, int32> = Map.New();
     let groupIds: List<int32> = List.New();
     let groupTris: List<List<int32>> = List.New();
     for t in 0..m.tcount() {
         let r = shell_find(parent, remap.Get(m.tris.Get(3 * t)));
-        let key = ToString(r);
+        let key = r as int64;
         if (!groups.Has(key)) {
             groups.Set(key, groupIds.Len());
             groupIds.Push(r);
@@ -1155,25 +1344,86 @@ fn split_shells(m: core.Mesh) -> List<core.Mesh> {
 }
 
 fn union_once(a: core.Mesh, b: core.Mesh) -> core.Mesh {
-    let ta = build_tree(mesh_to_polys(a));
-    let tb = build_tree(mesh_to_polys(b));
+    let u_t0 = os.monotonic_ms();
+    let pa = mesh_to_polys(a);
+    let ta = build_tree(pa);
+    let u_t1 = os.monotonic_ms();
+    let pb = mesh_to_polys(b);
+    let tb = build_tree(pb);
+    let u_t2 = os.monotonic_ms();
     ta.clipTo(tb); tb.clipTo(ta);
     tb.invert(); tb.clipTo(ta); tb.invert();
+    let u_t3 = os.monotonic_ms();
     ta.buildAll(tb.all());
-    return repair_mesh(polys_to_mesh(ta.all(), a));
+    let u_t4 = os.monotonic_ms();
+    let m = polys_to_mesh(ta.all(), a);
+    let u_t5 = os.monotonic_ms();
+    let r = repair_mesh(m);
+    if (os.env("VB_CSG_TIME") == "1") {
+        os.stdio_write("stderr", "uo npA=" + ToString(pa.Len()) + "/" + ToString(pb.Len())
+            + " buildA=" + ToString(u_t1 - u_t0) + " buildB=" + ToString(u_t2 - u_t1)
+            + " clip=" + ToString(u_t3 - u_t2) + " buildAll=" + ToString(u_t4 - u_t3)
+            + " polys2mesh=" + ToString(u_t5 - u_t4) + " repair=" + ToString(os.monotonic_ms() - u_t5) + "\n");
+    }
+    return r;
 }
 
 fn cut_once(a: core.Mesh, b: core.Mesh) -> core.Mesh {
-    let ta = build_tree(mesh_to_polys(a));
-    let tb = build_tree(mesh_to_polys(b));
+    let c_t0 = os.monotonic_ms();
+    let pa = mesh_to_polys(a);
+    let ta = build_tree(pa);
+    let c_t1 = os.monotonic_ms();
+    let pb = mesh_to_polys(b);
+    let tb = build_tree(pb);
+    let c_t2 = os.monotonic_ms();
     ta.invert(); ta.clipTo(tb); tb.clipTo(ta);
     tb.invert(); tb.clipTo(ta); tb.invert();
+    let c_t3 = os.monotonic_ms();
     ta.buildAll(tb.all());
     ta.invert();
-    return repair_mesh(polys_to_mesh(ta.all(), a));
+    let c_t4 = os.monotonic_ms();
+    let m = polys_to_mesh(ta.all(), a);
+    let c_t5 = os.monotonic_ms();
+    let r = repair_mesh(m);
+    if (os.env("VB_CSG_TIME") == "1") {
+        os.stdio_write("stderr", "co np=" + ToString(pa.Len()) + "/" + ToString(pb.Len())
+            + " buildA=" + ToString(c_t1 - c_t0) + " buildB=" + ToString(c_t2 - c_t1)
+            + " clip=" + ToString(c_t3 - c_t2) + " buildAll=" + ToString(c_t4 - c_t3)
+            + " polys2mesh=" + ToString(c_t5 - c_t4) + " repair=" + ToString(os.monotonic_ms() - c_t5) + "\n");
+    }
+    return r;
+}
+
+fn mesh_bbox(m: core.Mesh) -> List<float64> {
+    var x0 = 1e300; var y0 = 1e300; var z0 = 1e300;
+    var x1 = -1e300; var y1 = -1e300; var z1 = -1e300;
+    for i in 0..m.vcount() {
+        let p = m.pt(i);
+        if (p.x < x0) { x0 = p.x; } if (p.x > x1) { x1 = p.x; }
+        if (p.y < y0) { y0 = p.y; } if (p.y > y1) { y1 = p.y; }
+        if (p.z < z0) { z0 = p.z; } if (p.z > z1) { z1 = p.z; }
+    }
+    return [x0, y0, z0, x1, y1, z1];
+}
+
+fn mesh_concat(a: core.Mesh, b: core.Mesh) -> core.Mesh {
+    let out = core.new_mesh(a.name);
+    out.copy_material_from(a);
+    for i in 0..a.vcount() { let p = a.pt(i); out.add_vert(p.x, p.y, p.z); }
+    for i in 0..a.tris.Len() { out.tris.Push(a.tris.Get(i)); }
+    let base = a.vcount();
+    for i in 0..b.vcount() { let p = b.pt(i); out.add_vert(p.x, p.y, p.z); }
+    for i in 0..b.tris.Len() { out.tris.Push(base + b.tris.Get(i)); }
+    return out;
 }
 
 pub fn union(a: core.Mesh, b: core.Mesh) -> core.Mesh {
+    // Disjoint solids: A \u222a B needs no BSP work at all. BSP would only shatter
+    // A's polygons along B's infinite planes and keep every piece, so the solid is
+    // identical; skipping it keeps the surface lean and avoids a full repair pass.
+    let ba = mesh_bbox(a);
+    let bb = mesh_bbox(b);
+    if (!boxes_overlap_margin(ba, bb, 1e-6)) { return mesh_concat(a, b); }
     let shellsB = split_shells(b);
     if (shellsB.Len() <= 1) { return union_once(a, b); }
     var cur = a;
