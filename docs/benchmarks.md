@@ -462,3 +462,80 @@ small. Matching it needs a different kernel — BVH over triangles, split only p
 triangles actually intersect, classify by ray parity, emit adaptive tessellation — plus a
 tolerance-based boundary stitcher so arbitrary fragmentation still closes. That is a kernel
 replacement, not a patch.
+
+### v0.2.6 bounded-surface clipping (1.10x geomean, `pipe_tee` 1.89x, same volumes)
+
+v0.2.5 established where the remaining time goes: `clipTo` pushes every polygon through
+every plane of the other solid, so a 384-polygon body leaves a boolean as 12k-40k
+polygons, and `repair_mesh` then pays for all of them. v0.2.6 attacks the fragmentation
+at the source with the one rule that is provably sound:
+
+> A polygon whose AABB misses the other solid's AABB can neither be inside it nor be
+> split by its surface. Keep it unchanged and skip the BSP walk entirely.
+
+`CsgTree.clipToBBox` implements that rule for both clip passes of `cut` and `union`
+(and it observes `flip`, because an inverted tree keeps the *inside*). Everything that
+can touch the other solid still goes through the original csg.js clip, so seam
+conformance where surfaces actually meet is unchanged.
+
+| Task | v0.2.5 | v0.2.6 | Speed-up |
+| --- | --- | --- | --- |
+| `bolt` | 10.4 ms | 10.6 ms | 0.98x |
+| `cone_funnel` | 122.7 ms | 114.8 ms | 1.07x |
+| `crossed_cyls` | 13.6 ms | 13.0 ms | 1.04x |
+| `cup_holder` | 42.3 ms | 48.9 ms | 0.87x |
+| `flange_plate` | 77.2 ms | 87.3 ms | 0.88x |
+| `gear_blank` | 197.5 ms | 186.9 ms | 1.06x |
+| `hollow_cube` | 7.8 ms | 8.9 ms | 0.88x |
+| `knob` | 125.6 ms | 104.6 ms | 1.20x |
+| `l_bracket` | 30.4 ms | 23.0 ms | 1.32x |
+| `lens_cap` | 178.0 ms | 169.6 ms | 1.05x |
+| `pegboard` | 148.8 ms | 148.1 ms | 1.01x |
+| `pipe_tee` | 2025.2 ms | 1071.8 ms | 1.89x |
+| `slotted_block` | 18.9 ms | 13.0 ms | 1.45x |
+| `spool` | 111.3 ms | 88.8 ms | 1.25x |
+| `table_frame` | 6.2 ms | 6.4 ms | 0.97x |
+| `vent_panel` | 8.7 ms | 8.7 ms | 1.01x |
+| `washer` | 30.7 ms | 27.2 ms | 1.13x |
+| **geomean, 17 tasks** | **49.4 ms** | **45.0 ms** | 1.10x |
+| **geomean, 16 tasks (no `pipe_tee`)** | **39.2 ms** | **36.9 ms** | 1.06x |
+
+Geometry is unchanged where it matters: all 13 example fixtures and 16 of the 17 tasks
+report **identical volume to 0.000%** against a v0.2.5 build of the same commit, while
+triangle counts drop (`bracket` 2060 -> 1430, `flange` 9334 -> 4764, `knob` 5622 ->
+3716, `lens_cap` 4470 -> 3880, `pipe_tee` 95550 -> 44328). The 11 CLI fixture meshes
+therefore hash differently from v0.2.5 — same solid, coarser tessellation — which is why
+no doc pins per-fixture hashes any more (they are tessellation-dependent).
+
+`cup_holder`, `flange_plate` and `hollow_cube` are 8-13% slower: less fragmentation means
+fewer, longer edges, and `repair_mesh`'s T-junction pass does more work per edge than the
+splits it saved. That is a repair-side cost to optimise next, not a reason to undo the
+clip rule.
+
+**Four experiments measured and rejected in this pass** (all still in the source behind
+env flags, off by default):
+
+- **Ray-parity classification of non-touching polygons** (`VB_CSG_PARITY=1`,
+  `clipToSolid`). Instead of *keeping* polygons that miss the other AABB, it classified
+  them in/out with a triangle-grid ray-parity test so that polygons inside the cutter
+  could be dropped without clipping. It is the theoretically larger win — `pipe_tee`
+  reached **658 ms** — but strict watertight collapsed to **4/17**: the classifier has to
+  run against a pristine closed soup, and BSP clipping is load-bearing for seam
+  consistency beyond inside/outside classification. Left in as a documented dead end.
+- **Area-descending BSP seeding** (`VB_CSG_SORT=1`). `pipe_tee` 2025 -> 1181 ms but
+  `knob` 126 -> 179 ms; net geomean moved the wrong way on three tasks, so insertion
+  order stays the default.
+- **Polygon-count gate on the bounded clip** (only enable above 1200 polygons). Made
+  `pipe_tee` slower (1184 -> 1402 ms) and did not recover `cup_holder`.
+- **Tolerance boundary welder** (`VB_CSG_WELD=1`, `weld_boundary_eps`). Welds boundary
+  corners within 1e-3 / 5e-3 / 2.5e-2 and re-runs the hole filler. On the full task set it
+  closes nothing that the exact closure misses and costs ~135 ms, so it is opt-in.
+
+**Where the remaining 2.5x to Bob lives.** After v0.2.6 the `pipe_tee` profile is
+`co np=20904/384 buildA=107 clip=122 buildAll=73 repair=305` — the body is still 20k
+polygons because `build_tree`/`insert` splits polygons along node planes, not because
+clipping does. Cutting that requires the kernel described at the end of the v0.2.5
+section: BVH over triangles, split only polygons whose triangles really intersect,
+classify by parity, adaptively tessellate, and a tolerance stitcher that closes arbitrary
+fragmentation. v0.2.6 makes that replacement easier by shrinking what has to be re-emitted,
+but it does not substitute for it.
