@@ -216,7 +216,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.3.0`, exit 0.
+- `vbuilder version` prints `vbuilder 0.4.0`, exit 0.
 - `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
 - `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
@@ -382,6 +382,9 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip |
 | `anim pose <file.vbuilder> --anim walk --time 0.4 --render out.png --view iso [--size WxH]` | CPU-skin one frame and render it with the built-in rasterizer (`--render` only accepts `.png`) |
 | `anim retarget --anim walk,attack --from humanoid --to animal_humanoid [--height] --json` | report per-clip track mapping (`sourceTracks`, `targetTracks`, `mappedTracks`, `derivedTracks`) |
+| `anim check <char.glb> [--require-core] [--json]` | validate a skinned GLB: joint mapping coverage, channel/sampler bounds, weight sums, quaternion norms, required clip coverage (`schema vbuilder.check/1`); exit 3 when required clips are missing |
+| `anim inject <char.glb> [-o out.glb] [--anim all\|idle,walk] [--keep-existing] [--json]` | retarget the built-in library onto an imported skeleton, keeping its mesh/skin/hierarchy intact (`schema vbuilder.inject/1`) |
+| `anim preview <char.glb> [--anim walk] [--time 0.3] --render out.png [--view iso] [--size WxH]` | CPU linear-blend-skin one frame of the file's own animation and render it; `--anim` omitted = bind pose (`schema vbuilder.preview/1`) |
 | `rig list` | list rig kinds and bone counts |
 | `rig info [--rig humanoid\|animal_humanoid] [--height 1800] [--json]` | bone names, parent indices and head/tail positions (`schema vbuilder.rig/1`) |
 
@@ -390,4 +393,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
 ./build/bin/vbuilder anim pose examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim run --time 0.3 --render build/beast_run.png --view iso
 ./build/bin/vbuilder anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
+./build/bin/vbuilder anim check demo/models/hero-champion.glb --require-core --json
+./build/bin/vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
+./build/bin/vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```

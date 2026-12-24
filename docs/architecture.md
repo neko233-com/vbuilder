@@ -17,11 +17,13 @@ vbuilder is a pure-Wang CLI-first toolchain. Headless workflows never import the
 | `src/Engine.wang` | Headless `eval`, `inspect`, `convert` workflows; strict topology gate before any file write; report/error JSON; `--set` script override. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server, NDJSON JSON-RPC 2.0. |
 | `src/GuiApp.wang` / `src/gui.wang` | Legacy OpenGL viewer (deferred maintenance); orbit camera, presets, 500 ms live reload. Future GUI uses `wang-gui` Metal/DX12 backends. |
-| `src/Rig.wang` | Procedural `humanoid` (21 bones) / `animal_humanoid` (27 bones) rigs, part→bone routing, chain/side-restricted skin weights, rigid-part binding, matrix helpers. |
+| `src/Rig.wang` | Procedural `humanoid` (21 bones) / `animal_humanoid` (27 bones) rigs, `make_bone`/`from_bones` constructors for imported skeletons, part→bone routing, chain/side-restricted skin weights, rigid-part binding, matrix helpers. |
 | `src/Anim.wang` | Built-in 20-clip library, key sampling, retargeting with derived secondary bones, `mirror` / `time_scale` / `blend`, CPU linear-blend skinning. |
 | `src/GlbRig.wang` | Skinned GLB writer: `JOINTS_0` / `WEIGHTS_0`, `inverseBindMatrices`, node hierarchy, one animation per clip. |
 | `src/JsonU.wang` | JSON string builder that keeps braces out of Wang interpolated strings. |
-| `src/AnimCli.wang` | `anim names/spec/bake/pose/retarget` and `rig info/list` subcommands. |
+| `src/GlbSkin.wang` | Import side: foreign joint-name → canonical bone mapping (Mixamo / Blender / generic), `anim inject` (retarget the built-in library onto an imported skeleton, append glTF animations without touching mesh/skin data), `anim check` conformance validator (channel bounds, weight sums, quaternion norms, required clip coverage). |
+| `src/GlbPose.wang` | GLB evaluation for preview: node graph sampling (LINEAR + normalized quaternion), `world(joint) × inverseBindMatrix`, 4-influence CPU LBS, Y-up → Z-up conversion into `core.Mesh` for the rasterizer. |
+| `src/AnimCli.wang` | `anim names/spec/bake/pose/retarget/inject/check/preview` and `rig info/list` subcommands. |
 | `src/main.wang` | Headless CLI entry; no GUI import. |
 
 ## 2. Data flow

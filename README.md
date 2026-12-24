@@ -87,7 +87,36 @@ hand-painted 30 k-triangle production asset. The pipeline — rig, weights, clip
 export — is the part that is production-shaped; the art is deliberately blockout-quality and is
 expected to be replaced by an imported mesh while the same clips keep working.
 
-## Downloads (Release `v0.3.0`)
+## Bring your own character (v0.4.0)
+
+The animation library is not tied to meshes authored in vbuilder. Import any skinned glTF/GLB
+(Mixamo, Blender, another DCC), retarget all 20 clips onto its skeleton, validate it, and look at
+frames without opening a modeling tool. Full spec: **[docs/IMPORT.md](docs/IMPORT.md)**.
+
+```powershell
+& .\build\bin\vbuilder anim check hero.glb --require-core --json          # joints, weights, quats, clip coverage
+& .\build\bin\vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json   # 20 clips onto its rig
+& .\build\bin\vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+```
+
+| Step | What actually happens |
+|---|---|
+| `check` | bounds-checks every channel target and sampler accessor, verifies weight sums (1 ± 0.02), quaternion norms (1 ± 0.01), and with `--require-core` reports which of `idle`/`walk`/`run`/`attack`/`onhit`/`death` are missing (exit 3) |
+| `inject` | maps foreign joint names to canonical bones (`mixamorig:LeftArm`, `forearm.L`, `thigh.R`, …), retargets with height-aware translation scaling, appends one animation per clip; the original mesh, materials and skin buffers are untouched |
+| `preview` | evaluates the node graph at one instant, `world(joint) × inverseBindMatrix`, 4-influence CPU LBS, then the zero-GPU rasterizer — a structural/visual gate, not a reference renderer |
+
+| Imported character | Injected clip (`walk`, 0.30 s) |
+|---|---|
+| ![Hero bind pose](demo/screenshots/hero-bind-pose.jpg) | ![Hero imported walk](demo/screenshots/hero-imported-walk.jpg) |
+
+Fixtures in `demo/models/mixamo-named-hero.glb` rename every joint to Mixamo spelling; the matrix
+asserts 21/21 mapped joints, 20 clips injected, 438 channels, `badQuaternions: 0`.
+
+Honest limit: no IK, no constraints, no curve editor, no UV unwrap / texture baking, no morph
+targets, no FBX or `.gltf` + external buffers. Rest rotations in the imported hierarchy are ignored
+when deriving pivots; side detection is name-based.
+
+## Downloads (Release `v0.4.0`)
 
 Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0):
 
@@ -114,7 +143,8 @@ binary, remove quarantine with `xattr -d com.apple.quarantine ./vbuilder`.
 | Built-in validation | `verify` + strict pre-export topology gate (boundary/non-manifold edges, finite coords, positive volume) | Watertight / topology diagnostics | Geometry check add-ons, manual review |
 | Project engineering | `project init / check / build` (`vbuilder.project/1`), external model manifest + SHA-256 fetcher | `bench/` task scripts | `.blend` projects, asset browser |
 | Editor tooling | Built-in `fmt`, `symbols`, `lsp --stdio` + VS Code `.vsix` | Script files + CLI | Native full DCC UI |
-| Export formats | GLB (PBR), OBJ, STL, PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs |
+| Export formats | GLB (PBR, skinned + animated), OBJ, STL, PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs, textures |
+| Character pipeline | Built-in 20-clip library, retargeting to **foreign** skeletons (`anim inject`), skinned+animated GLB export, CPU LBS preview of any imported GLB, `anim check` conformance gate | none — static CSG only | Full armature/IK/constraint stack, NLA, shape keys |
 | Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer (crease-angle normals) | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | CLI / JSON output | Operator / Python automation |
 

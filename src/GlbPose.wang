@@ -1,0 +1,403 @@
+// Offline preview of any skinned glTF/GLB character: evaluate the node animation graph at
+// one time instant, run linear blend skinning on the GPU-less path and hand the result to
+// the existing PNG renderer. This is what makes imported characters inspectable without a
+// DCC tool (`vbuilder anim preview char.glb --anim walk --time 0.4 --render walk.png`).
+import "Core.wang" as core;
+import "FsUtil.wang" as fsutil;
+import "JsonU.wang" as jsonu;
+import binary;
+import binary_float;
+
+pub class PrevRec {
+    ok: bool;
+    err: string;
+    parts: int32;
+    verts: int32;
+    tris: int32;
+    meshes: List<core.Mesh>;
+    span_x: float64;
+    span_y: float64;
+    span_z: float64;
+}
+
+fn comp_of(ty: string) -> int32 {
+    if (ty == "SCALAR") { return 1; }
+    if (ty == "VEC2") { return 2; }
+    if (ty == "VEC3") { return 3; }
+    if (ty == "VEC4") { return 4; }
+    if (ty == "MAT4") { return 16; }
+    return 1;
+}
+
+class AccSpan {
+    ok: bool;
+    count: int32;
+    comps: int32;
+    ctype: int64;
+    base: int32;
+    stride: int32;
+}
+
+fn acc_span(doc: json, idx: int32) -> AccSpan {
+    let out = new AccSpan { ok: false, count: 0, comps: 1, ctype: 0, base: 0, stride: 0 };
+    let ap = "accessors[" + ToString(idx as int64) + "]";
+    if (!Json.Has(doc, ap)) { return out; }
+    let acc = Json.Get(doc, ap);
+    out.comps = comp_of(Json.AsString(Json.Get(acc, "type")));
+    out.count = Json.AsI64(Json.Get(acc, "count")) as int32;
+    out.ctype = Json.AsI64(Json.Get(acc, "componentType"));
+    var accOff: int32 = 0;
+    if (Json.Has(acc, "byteOffset")) { accOff = Json.AsI64(Json.Get(acc, "byteOffset")) as int32; }
+    if (!Json.Has(acc, "bufferView")) { return out; }
+    let bvi = Json.AsI64(Json.Get(acc, "bufferView")) as int32;
+    let bv = Json.Get(doc, "bufferViews[" + ToString(bvi as int64) + "]");
+    var base: int32 = accOff;
+    if (Json.Has(bv, "byteOffset")) { base += Json.AsI64(Json.Get(bv, "byteOffset")) as int32; }
+    var elem = 4;
+    if (out.ctype == 5121) { elem = 1; }
+    if (out.ctype == 5123) { elem = 2; }
+    if (out.ctype == 5125) { elem = 4; }
+    out.stride = elem * out.comps;
+    if (Json.Has(bv, "byteStride")) { out.stride = Json.AsI64(Json.Get(bv, "byteStride")) as int32; }
+    out.base = base;
+    out.ok = true;
+    return out;
+}
+
+fn read_f(doc: json, bin: bytes, idx: int32) -> List<float64> {
+    let out: List<float64> = List.New();
+    let s = acc_span(doc, idx);
+    if (!s.ok || s.ctype != 5126) { return out; }
+    for i in 0..(s.count * s.comps) {
+        let v = i / s.comps;
+        let c = i % s.comps;
+        out.Push(binary_float.read_float32_le(bin, s.base + v * s.stride + c * 4) as float64);
+    }
+    return out;
+}
+
+fn read_i(doc: json, bin: bytes, idx: int32) -> List<int32> {
+    let out: List<int32> = List.New();
+    let s = acc_span(doc, idx);
+    if (!s.ok) { return out; }
+    var w = 4;
+    if (s.ctype == 5121) { w = 1; }
+    if (s.ctype == 5123) { w = 2; }
+    for i in 0..(s.count * s.comps) {
+        let v = i / s.comps;
+        let c = i % s.comps;
+        out.Push(binary.read_le(bin, s.base + v * s.stride + c * w, w) as int32);
+    }
+    return out;
+}
+
+fn mat_id() -> List<float64> {
+    let m: List<float64> = List.New();
+    for c in 0..4 {
+        for r in 0..4 {
+            var v = 0.0;
+            if (c == r) { v = 1.0; }
+            m.Push(v);
+        }
+    }
+    return m;
+}
+
+fn mat_mul(a: List<float64>, b: List<float64>) -> List<float64> {
+    let out: List<float64> = List.New();
+    for c in 0..4 {
+        for r in 0..4 {
+            var s = 0.0;
+            for k in 0..4 { s += a.Get(4 * k + r) * b.Get(4 * c + k); }
+            out.Push(s);
+        }
+    }
+    return out;
+}
+
+fn mat_trs(t: List<float64>, q: List<float64>, s: List<float64>) -> List<float64> {
+    // column-major: R * S in the upper 3x3, T in the last column
+    let qx = q.Get(0); let qy = q.Get(1); let qz = q.Get(2); let qw = q.Get(3);
+    let xx = qx * qx; let yy = qy * qy; let zz = qz * qz;
+    let xy = qx * qy; let xz = qx * qz; let yz = qy * qz;
+    let wx = qw * qx; let wy = qw * qy; let wz = qw * qz;
+    let sx = s.Get(0); let sy = s.Get(1); let sz = s.Get(2);
+    let m: List<float64> = List.New();
+    m.Push((1.0 - 2.0 * (yy + zz)) * sx); m.Push(2.0 * (xy + wz) * sx); m.Push(2.0 * (xz - wy) * sx); m.Push(0.0);
+    m.Push(2.0 * (xy - wz) * sy); m.Push((1.0 - 2.0 * (xx + zz)) * sy); m.Push(2.0 * (yz + wx) * sy); m.Push(0.0);
+    m.Push(2.0 * (xz + wy) * sz); m.Push(2.0 * (yz - wx) * sz); m.Push((1.0 - 2.0 * (xx + yy)) * sz); m.Push(0.0);
+    m.Push(t.Get(0)); m.Push(t.Get(1)); m.Push(t.Get(2)); m.Push(1.0);
+    return m;
+}
+
+fn node_vec3(doc: json, node: int32, key: string, dx: float64, dy: float64, dz: float64) -> List<float64> {
+    let out: List<float64> = List.New();
+    let p = "nodes[" + ToString(node as int64) + "]." + key;
+    if (Json.Has(doc, p)) {
+        let a = Json.Get(doc, p);
+        for k in 0..3 { out.Push(Json.AsF64(Json.Get(a, "[" + ToString(k as int64) + "]"))); }
+    } else {
+        out.Push(dx); out.Push(dy); out.Push(dz);
+    }
+    return out;
+}
+
+fn node_quat(doc: json, node: int32) -> List<float64> {
+    let out: List<float64> = List.New();
+    let p = "nodes[" + ToString(node as int64) + "].rotation";
+    if (Json.Has(doc, p)) {
+        let a = Json.Get(doc, p);
+        for k in 0..4 { out.Push(Json.AsF64(Json.Get(a, "[" + ToString(k as int64) + "]"))); }
+    } else {
+        out.Push(0.0); out.Push(0.0); out.Push(0.0); out.Push(1.0);
+    }
+    return out;
+}
+
+fn clamp_t(doc: json, bin: bytes, inp: int32, seconds: float64) -> float64 {
+    let ts = read_f(doc, bin, inp);
+    if (ts.Len() == 0) { return seconds; }
+    let last = ts.Get(ts.Len() - 1);
+    var t = seconds;
+    if (t < ts.Get(0)) { t = ts.Get(0); }
+    if (t > last) { t = last; }
+    return t;
+}
+
+// Sample one channel of one animation; falls back to `dflt` when there is no channel.
+fn sample_channel(doc: json, bin: bytes, an: int32, node: int32, path: string, seconds: float64, dflt: List<float64>, comps: int32) -> List<float64> {
+    let ap = "animations[" + ToString(an as int64) + "]";
+    let chN = Json.Len(Json.Get(doc, ap + ".channels"));
+    var si: int32 = -1;
+    var inp: int32 = -1;
+    var outp: int32 = -1;
+    for k in 0..chN {
+        let cp = ap + ".channels[" + ToString(k as int64) + "]";
+        if (!Json.Has(doc, cp + ".target.node")) { continue; }
+        if (Json.AsI64(Json.Get(doc, cp + ".target.node")) != node as int64) { continue; }
+        if (Json.AsString(Json.Get(doc, cp + ".target.path")) != path) { continue; }
+        si = Json.AsI64(Json.Get(doc, cp + ".sampler")) as int32;
+        break;
+    }
+    if (si < 0) { return dflt; }
+    let sp = ap + ".samplers[" + ToString(si as int64) + "]";
+    inp = Json.AsI64(Json.Get(doc, sp + ".input")) as int32;
+    outp = Json.AsI64(Json.Get(doc, sp + ".output")) as int32;
+    let ts = read_f(doc, bin, inp);
+    let vs = read_f(doc, bin, outp);
+    if (ts.Len() == 0 || vs.Len() < comps) { return dflt; }
+    var t = seconds;
+    if (t < ts.Get(0)) { t = ts.Get(0); }
+    if (t > ts.Get(ts.Len() - 1)) { t = ts.Get(ts.Len() - 1); }
+    var i0: int32 = 0;
+    var i1: int32 = 0;
+    var f = 0.0;
+    if (ts.Len() == 1) {
+        i0 = 0; i1 = 0;
+    } else {
+        var k: int32 = 0;
+        while (k + 1 < ts.Len()) {
+            if (t >= ts.Get(k) && t <= ts.Get(k + 1)) { i0 = k; i1 = k + 1; break; }
+            k += 1;
+        }
+        let span = ts.Get(i1) - ts.Get(i0);
+        if (span > 1e-9) { f = (t - ts.Get(i0)) / span; }
+    }
+    let out: List<float64> = List.New();
+    for c in 0..comps {
+        let a = vs.Get(i0 * comps + c);
+        let b = vs.Get(i1 * comps + c);
+        out.Push(a + (b - a) * f);
+    }
+    if (path == "rotation") {
+        var n = 0.0;
+        for c in 0..4 { n += out.Get(c) * out.Get(c); }
+        n = Math.Sqrt(n);
+        if (n > 1e-9) {
+            for c in 0..4 { out.Set(c, out.Get(c) / n); }
+        } else {
+            return dflt;
+        }
+    }
+    return out;
+}
+
+pub fn load(src: string, anim_name: string, seconds: float64) -> PrevRec {
+    let rec = new PrevRec { ok: false, err: "", parts: 0, verts: 0, tris: 0, meshes: List.New(), span_x: 0.0, span_y: 0.0, span_z: 0.0 };
+    if (!fsutil.exists(src)) { rec.err = "file not found: " + src; return rec; }
+    let b = fsutil.read_bytes(src);
+    if (b.Len() < 20) { rec.err = "glb: truncated"; return rec; }
+    if (b[0] != 0x67 || b[1] != 0x6C || b[2] != 0x54 || b[3] != 0x46) { rec.err = "glb: bad magic"; return rec; }
+    let jsonLen = binary.read_le(b, 12, 4) as int32;
+    let doc = Json.Parse(b.Slice(20, 20 + jsonLen).AsString());
+    let binBase = 20 + jsonLen;
+    let binLen = binary.read_le(b, binBase, 4) as int32;
+    let bin = b.Slice(binBase + 8, binBase + 8 + binLen);
+
+    // pick the animation by name ("" = bind pose, no animation)
+    var an: int32 = -1;
+    if (anim_name != "" && Json.Has(doc, "animations")) {
+        let n = Json.Len(Json.Get(doc, "animations"));
+        for i in 0..n {
+            let p = "animations[" + ToString(i as int64) + "].name";
+            if (Json.Has(doc, p) && Json.AsString(Json.Get(doc, p)) == anim_name) { an = i; break; }
+        }
+        if (an < 0) { rec.err = "no animation named " + anim_name; return rec; }
+    }
+
+    let nodesLen = Json.Len(Json.Get(doc, "nodes"));
+    // parent lookup
+    let parent: List<int32> = List.New();
+    for i in 0..nodesLen { parent.Push(-1); }
+    for i in 0..nodesLen {
+        let p = "nodes[" + ToString(i as int64) + "].children";
+        if (!Json.Has(doc, p)) { continue; }
+        let kids = Json.Get(doc, p);
+        let kn = Json.Len(kids);
+        for c in 0..kn { parent.Set(Json.AsI64(Json.Get(kids, "[" + ToString(c as int64) + "]")) as int32, i); }
+    }
+
+    // world matrix per node
+    let world: List<List<float64>> = List.New();
+    for i in 0..nodesLen { world.Push(mat_id()); }
+    for i in 0..nodesLen {
+        let t = node_vec3(doc, i, "translation", 0.0, 0.0, 0.0);
+        let q = node_quat(doc, i);
+        let s = node_vec3(doc, i, "scale", 1.0, 1.0, 1.0);
+        var tt = t;
+        var qq = q;
+        if (an >= 0) {
+            tt = sample_channel(doc, bin, an, i, "translation", seconds, t, 3);
+            qq = sample_channel(doc, bin, an, i, "rotation", seconds, q, 4);
+        }
+        let local = mat_trs(tt, qq, s);
+        var p = parent.Get(i);
+        if (p >= 0) {
+            world.Set(i, mat_mul(world.Get(p), local));
+        } else {
+            world.Set(i, local);
+        }
+    }
+
+    // joints + inverse bind matrices per skin
+    let skinJoint: List<List<int32>> = List.New();
+    let skinInv: List<List<float64>> = List.New();
+    if (Json.Has(doc, "skins")) {
+        let sn = Json.Len(Json.Get(doc, "skins"));
+        for s in 0..sn {
+            let sp = "skins[" + ToString(s as int64) + "]";
+            let joints = Json.Get(doc, sp + ".joints");
+            let jn = Json.Len(joints);
+            let jl: List<int32> = List.New();
+            for j in 0..jn { jl.Push(Json.AsI64(Json.Get(joints, "[" + ToString(j as int64) + "]")) as int32); }
+            skinJoint.Push(jl);
+            var inv: List<float64> = List.New();
+            if (Json.Has(doc, sp + ".inverseBindMatrices")) {
+                inv = read_f(doc, bin, Json.AsI64(Json.Get(doc, sp + ".inverseBindMatrices")) as int32);
+            }
+            skinInv.Push(inv);
+        }
+    }
+
+    var minx = 0.0; var maxx = 0.0; var miny = 0.0; var maxy = 0.0; var minz = 0.0; var maxz = 0.0;
+    var have = false;
+
+    for ni in 0..nodesLen {
+        let mp = "nodes[" + ToString(ni as int64) + "].mesh";
+        if (!Json.Has(doc, mp)) { continue; }
+        let mi = Json.AsI64(Json.Get(doc, mp)) as int32;
+        var skinIdx: int32 = -1;
+        if (Json.Has(doc, "nodes[" + ToString(ni as int64) + "].skin")) { skinIdx = Json.AsI64(Json.Get(doc, "nodes[" + ToString(ni as int64) + "].skin")) as int32; }
+        let meshName = "mesh_" + ToString(mi as int64);
+        let prims = Json.Len(Json.Get(doc, "meshes[" + ToString(mi as int64) + "].primitives"));
+        for pi in 0..prims {
+            let pp = "meshes[" + ToString(mi as int64) + "].primitives[" + ToString(pi as int64) + "]";
+            if (!Json.Has(doc, pp + ".attributes.POSITION")) { continue; }
+            let pos = read_f(doc, bin, Json.AsI64(Json.Get(doc, pp + ".attributes.POSITION")) as int32);
+            var joints: List<int32> = List.New();
+            var weights: List<float64> = List.New();
+            if (skinIdx >= 0 && Json.Has(doc, pp + ".attributes.JOINTS_0") && Json.Has(doc, pp + ".attributes.WEIGHTS_0")) {
+                joints = read_i(doc, bin, Json.AsI64(Json.Get(doc, pp + ".attributes.JOINTS_0")) as int32);
+                weights = read_f(doc, bin, Json.AsI64(Json.Get(doc, pp + ".attributes.WEIGHTS_0")) as int32);
+            }
+            var idx: List<int32> = List.New();
+            if (Json.Has(doc, pp + ".indices")) {
+                idx = read_i(doc, bin, Json.AsI64(Json.Get(doc, pp + ".indices")) as int32);
+            } else {
+                for k in 0..(pos.Len() / 3) { idx.Push(k); }
+            }
+            let part = core.new_mesh(meshName);
+            let vcount = pos.Len() / 3;
+            // joint matrices for this skin
+            let jm: List<List<float64>> = List.New();
+            if (skinIdx >= 0) {
+                let jl = skinJoint.Get(skinIdx);
+                let inv = skinInv.Get(skinIdx);
+                for j in 0..jl.Len() {
+                    let wn = world.Get(jl.Get(j));
+                    var ib = mat_id();
+                    if (inv.Len() >= (j + 1) * 16) {
+                        let m: List<float64> = List.New();
+                        for c in 0..16 { m.Push(inv.Get(j * 16 + c)); }
+                        ib = m;
+                    }
+                    jm.Push(mat_mul(wn, ib));
+                }
+            }
+            for v in 0..vcount {
+                let gx = pos.Get(3 * v) ; let gy = pos.Get(3 * v + 1); let gz = pos.Get(3 * v + 2);
+                var ox = gx; var oy = gy; var oz = gz;
+                if (jm.Len() > 0 && weights.Len() >= 4 * (v + 1)) {
+                    ox = 0.0; oy = 0.0; oz = 0.0;
+                    for k in 0..4 {
+                        let w = weights.Get(4 * v + k);
+                        if (w <= 0.0) { continue; }
+                        let ji = joints.Get(4 * v + k);
+                        if (ji < 0 || ji >= jm.Len()) { continue; }
+                        let m = jm.Get(ji);
+                        let tx = m.Get(0) * gx + m.Get(4) * gy + m.Get(8) * gz + m.Get(12);
+                        let ty = m.Get(1) * gx + m.Get(5) * gy + m.Get(9) * gz + m.Get(13);
+                        let tz = m.Get(2) * gx + m.Get(6) * gy + m.Get(10) * gz + m.Get(14);
+                        ox += tx * w; oy += ty * w; oz += tz * w;
+                    }
+                }
+                // glTF Y-up -> model Z-up
+                let mx = ox; let my = 0.0 - oz; let mz = oy;
+                part.add_vert(mx, my, mz);
+                if (!have) { have = true; minx = mx; maxx = mx; miny = my; maxy = my; minz = mz; maxz = mz; }
+                if (mx < minx) { minx = mx; }
+                if (mx > maxx) { maxx = mx; }
+                if (my < miny) { miny = my; }
+                if (my > maxy) { maxy = my; }
+                if (mz < minz) { minz = mz; }
+                if (mz > maxz) { maxz = mz; }
+            }
+            var k2: int32 = 0;
+            while (k2 + 2 < idx.Len()) {
+                part.add_tri(idx.Get(k2), idx.Get(k2 + 1), idx.Get(k2 + 2));
+                k2 += 3;
+            }
+            if (Json.Has(doc, pp + ".material")) {
+                let matp = "materials[" + ToString(Json.AsI64(Json.Get(doc, pp + ".material")) as int64) + "].pbrMetallicRoughness";
+                if (Json.Has(doc, matp + ".baseColorFactor")) {
+                    let bc = Json.Get(doc, matp + ".baseColorFactor");
+                    part.r = Json.AsF64(Json.Get(bc, "[0]"));
+                    part.g = Json.AsF64(Json.Get(bc, "[1]"));
+                    part.b = Json.AsF64(Json.Get(bc, "[2]"));
+                }
+            }
+            if (part.tcount() > 0) {
+                rec.meshes.Push(part);
+                rec.verts += part.vcount();
+                rec.tris += part.tcount();
+            }
+        }
+    }
+    rec.parts = rec.meshes.Len();
+    rec.span_x = maxx - minx;
+    rec.span_y = maxy - miny;
+    rec.span_z = maxz - minz;
+    if (rec.parts == 0) { rec.err = "glb: no renderable primitives"; return rec; }
+    rec.ok = true;
+    return rec;
+}

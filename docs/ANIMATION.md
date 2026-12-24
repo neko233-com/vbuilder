@@ -141,7 +141,20 @@ Structural check: `nodes 63 / meshes 42 / skins 1 / animations 20`, every access
 buffer bounds, `POSITION NORMAL JOINTS_0 WEIGHTS_0` present. Frame-level correctness is checked by
 `anim pose --render` (CPU skinning through the same weight table) rather than by eye in a DCC tool.
 
-## 7. What this is not
+## 7. Imported characters
+
+The library is not bound to meshes built in vbuilder. `anim inject` retargets all 20 clips onto any
+skinned glTF/GLB skeleton (`mixamorig:Hips`, `forearm.L`, `thigh.R`, … are mapped to the canonical
+names above), `anim check` validates the result and `anim preview` skins one frame through the
+built-in rasterizer. Details, mapping table and limits: **[IMPORT.md](IMPORT.md)**.
+
+```text
+vbuilder anim check hero.glb --require-core --json
+vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
+vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+```
+
+## 8. What this is not
 
 - No IK, no constraints, no curve editor — clips are hand-authored keyframes plus the utilities above.
 - No morph targets, no blend trees, no root-motion extraction; engine-side state machines are expected

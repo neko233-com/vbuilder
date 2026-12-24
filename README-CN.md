@@ -71,7 +71,35 @@
 说明：英雄是基础几何拼装的 blockout 级角色（14k 三角形，PBR 配色），不是手绘 30k 面角色资产；
 可生产化的是**管线**（骨架、权重、clip、重定向、蒙皮、导出），美术本身预期由导入网格替换，而同一套 clip 继续可用。
 
-## 下载（Release `v0.3.0`）
+## 接入自有角色（v0.4.0）
+
+动画库不绑定 vbuilder 自己建的网格。任何带蒙皮的 glTF/GLB（Mixamo、Blender、其他 DCC 导出）都能导入、
+把 20 条内置 clip 重定向到它的骨架上、做一致性校验，并在不开建模软件的情况下渲帧检查。
+完整规范见 **[docs/IMPORT.md](docs/IMPORT.md)**。
+
+```powershell
+& .\build\bin\vbuilder anim check hero.glb --require-core --json                    # 骨骼/权重/四元数/必需 clip
+& .\build\bin\vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json    # 20 条 clip 打到它骨架上
+& .\build\bin\vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+```
+
+| 步骤 | 实际行为 |
+|---|---|
+| `check` | 逐条校验 channel 目标与 sampler accessor 越界、权重和（1 ± 0.02）、四元数模长（1 ± 0.01）；`--require-core` 时报告 `idle`/`walk`/`run`/`attack`/`onhit`/`death` 缺哪条（缺则退出码 3） |
+| `inject` | 外来骨名映射到规范骨名（`mixamorig:LeftArm`、`forearm.L`、`thigh.R` 等），按角色身高缩放位移做重定向，每条 clip 追加一组动画；原网格、材质、蒙皮 buffer 一律不动 |
+| `preview` | 在单个时间点求值节点图 → `world(joint) × inverseBindMatrix` → 4 影响 CPU LBS → 零 GPU 光栅器；属于结构与视觉门禁，不是参考级渲染器 |
+
+| 导入后的角色（绑定姿态） | 注入 clip（`walk` 0.30 s） |
+|---|---|
+| ![英雄绑定姿态](demo/screenshots/hero-bind-pose.jpg) | ![导入后行走](demo/screenshots/hero-imported-walk.jpg) |
+
+`demo/models/mixamo-named-hero.glb` 把全部骨名改成 Mixamo 写法，矩阵断言 21/21 骨映射、注入 20 条 clip、
+438 条 channel、`badQuaternions: 0`。
+
+诚实的限制：没有 IK、没有约束、没有曲线编辑器、没有 UV 展开与贴图烘焙、没有 morph target，
+不支持 FBX 与 `.gltf` + 外置 buffer。导入层级里的静态旋转在推导枢轴时被忽略；左右判定只看骨名。
+
+## 下载（Release `v0.4.0`）
 
 从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0) 下载：
 
@@ -92,7 +120,8 @@
 | 内置校验 | `verify` + 严格导出前拓扑门禁（边界/非流形边、有限坐标、正体积） | 拓扑诊断 | 几何检查插件 |
 | 工程化 | `project init/check/build` + SHA-256 外置模型拉取器 | `bench/` 基准脚本 | `.blend` 工程 |
 | 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
-| 导出格式 | GLB（PBR）、OBJ、STL、PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV 格式 |
+| 导出格式 | GLB（PBR，含蒙皮与动画）、OBJ、STL、PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV/贴图格式 |
+| 角色管线 | 20 条内置 clip、**外来骨架**重定向（`anim inject`）、蒙皮+动画 GLB 导出、任意导入 GLB 的 CPU LBS 预览、`anim check` 一致性门禁 | 无——只做静态 CSG | 完整骨骼/IK/约束栈、NLA、形态键 |
 | 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光（折痕角法线） | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
 | 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 

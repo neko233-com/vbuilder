@@ -16,7 +16,7 @@ and `pwsh scripts/fetch-assets.ps1`.
 | Mint twintail sailor anime character | `examples/anime_character.vbuilder` | 45 parts (PBR colors), ~42k faces | `screenshots/anime-front.jpg`, `screenshots/anime-iso.jpg` |
 | Four-quadrant canal terrain / blockout | `examples/level_blockout.vbuilder` | 40 parts (castle, village, forest, market), ~2.9k faces | `screenshots/level-iso.jpg`, `screenshots/level-top.jpg` |
 | Spur gear | `examples/gear_spur.vbuilder` | ~0.4k faces | `screenshots/gear-iso.jpg` |
-| Armoured champion, rigged (`examples/hero_champion.vbuilder`) | 34 parts, 14,204 triangles, 20 clips | `screenshots/hero-champion-iso.jpg`, `screenshots/hero-champion-attack.jpg` |
+| Armoured champion, rigged (`examples/hero_champion.vbuilder`) | 34 parts, 14,204 triangles, 20 clips | `screenshots/hero-champion-iso.jpg`, `screenshots/hero-champion-attack.jpg`, `screenshots/hero-imported-walk.jpg` |
 | Beastfolk scout, animal rig (`examples/beastfolk_scout.vbuilder`) | 24 parts, 8,352 triangles, 20 clips | `screenshots/beastfolk-scout-iso.jpg` |
 | Clean-hole plate bracket | `examples/bracket.vbuilder` | ~0.2k faces | `screenshots/bracket-iso.jpg` |
 
@@ -31,6 +31,7 @@ Metal/DX12 context required.
 - `models/bracket.glb` (~0.15 MB) — boolean through-hole bracket.
 - `models/gear-spur.glb` (~0.03 MB) — parametric involute-style spur gear.
 - `models/hero-champion.glb` (~1.75 MB) — skinned champion: 42 meshes, 1 skin, 21 joints, **20 animation clips**.
+- `models/mixamo-named-hero.glb` (~1.75 MB) — the same champion with every joint renamed to Mixamo spelling (import test fixture).
 - `models/beastfolk-scout.glb` (~1.04 MB) — skinned beastfolk: 27 joints including `tail_01..03`, `left_ear`,
   `right_ear`, `jaw`, **20 animation clips** (secondary bones derived by retargeting).
 
@@ -77,4 +78,15 @@ pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 # In any scaffolded project (vbuilder project init):
 #   pwsh -NoProfile -File ./scripts/fetch-assets.ps1 -Manifest assets/external.json
 #   ./build/bin/vbuilder project check . --include-external --json
+```
+
+## Imported-character preview (v0.4.0)
+
+`vbuilder anim preview` skins one frame of any glTF/GLB through the built-in rasterizer, so an
+imported character can be inspected without a DCC tool. Reproduce:
+
+```powershell
+& $vb anim preview demo/models/hero-champion.glb --anim walk --time 0.3 --view iso --size 700x900 --render demo/screenshots/hero-imported-walk.png
+& $vb anim preview demo/models/hero-champion.glb --view iso --size 700x900 --render demo/screenshots/hero-bind-pose.png
+& $vb anim inject demo/models/hero-champion.glb -o build/hero-rigged.glb --anim all --json
 ```

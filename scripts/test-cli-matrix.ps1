@@ -39,6 +39,9 @@ $workRoot = $WorkDir
 Set-Location $workRoot
 
 $origExamples = $ExamplesDir
+$repoRoot = Split-Path -Parent $origExamples
+$heroGlbSrc = Join-Path $repoRoot 'demo/models/hero-champion.glb'
+$mixamoGlbSrc = Join-Path $repoRoot 'demo/models/mixamo-named-hero.glb'
 $localExamples = Join-Path $workRoot 'examples'
 Copy-Item -Path $origExamples -Destination $localExamples -Recurse -Force
 
@@ -504,6 +507,28 @@ $r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'wa
 Add-Check 'anim pose rejects non-png' ($r.rc -eq 1) "rc=$($r.rc)"
 $r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'nosuchclip')
 Add-Check 'anim pose unknown clip rc2' ($r.rc -eq 2) "rc=$($r.rc)"
+
+Write-Host "=== [11/11] import pipeline: check / inject / preview on foreign rigs ==="
+$r = Invoke-C @('anim', 'check', $heroGlbSrc, '--require-core', '--json')
+$jChk = Parse-JsonSafe $r.out
+Add-Check 'check baked character glb' ($r.rc -eq 0 -and $null -ne $jChk -and $jChk.ok -eq $true -and [int]$jChk.joints -eq 21 -and [int]$jChk.badWeightVertices -eq 0 -and [int]$jChk.badQuaternions -eq 0 -and @($jChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'check', $mixamoGlbSrc, '--require-core', '--json')
+$jChkM = Parse-JsonSafe $r.out
+Add-Check 'check maps mixamo-style joint names 21/21' ($r.rc -eq 0 -and $null -ne $jChkM -and [int]$jChkM.mappedJoints -eq 21 -and @($jChkM.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'inject', $mixamoGlbSrc, '-o', 'out/injected.glb', '--json')
+$jInj = Parse-JsonSafe $r.out
+$injPath = Join-Path $workRoot 'out/injected.glb'
+Add-Check 'inject 20 clips onto foreign rig' ($r.rc -eq 0 -and $null -ne $jInj -and [int]$jInj.clips -eq 20 -and [int]$jInj.channels -gt 400 -and (Test-Path -LiteralPath $injPath)) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'check', 'out/injected.glb', '--require-core', '--json')
+$jInjChk = Parse-JsonSafe $r.out
+Add-Check 'injected glb passes check' ($r.rc -eq 0 -and $null -ne $jInjChk -and [int]$jInjChk.clips -eq 20 -and [int]$jInjChk.badQuaternions -eq 0 -and @($jInjChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'preview', 'out/injected.glb', '--anim', 'walk', '--time', '0.3', '--view', 'iso', '--size', '320x400', '--render', 'out/preview_walk.png', '--json')
+$prevPath = Join-Path $workRoot 'out/preview_walk.png'
+Add-Check 'preview renders injected walk frame' ($r.rc -eq 0 -and (Test-Path -LiteralPath $prevPath) -and ((Get-Item -LiteralPath $prevPath).Length -gt 2000)) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'preview', 'out/injected.glb', '--anim', 'nosuchclip', '--render', 'out/preview_bad.png', '--json')
+Add-Check 'preview unknown clip fails rc1' ($r.rc -eq 1) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'check', 'out/does-not-exist.glb', '--json')
+Add-Check 'check missing file rc1' ($r.rc -eq 1) "rc=$($r.rc)"
 
 $elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
 $ok = ($script:failures.Count -eq 0)
