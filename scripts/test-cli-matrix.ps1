@@ -303,6 +303,12 @@ if (Test-Path (Join-Path $workRoot 'out/render_view.png')) {
     }
 }
 
+# PNG is the only encoder: a .jpg path must fail loudly instead of writing PNG bytes.
+$r = Invoke-C @('eval', 'examples/quad_plate.vbuilder', '--render', 'out/render_bad.jpg', '--width', '160', '--height', '120', '--view', 'front', '--json')
+$jb = Parse-JsonSafe $r.out
+Add-Check 'render non-.png path -> E_RENDER_EXT rc1' ($r.rc -eq 1 -and $null -ne $jb -and $jb.error.code -eq 'E_RENDER_EXT') "rc=$($r.rc) code=$($jb.error.code)"
+Add-Check 'render non-.png path writes nothing' (-not (Test-Path 'out/render_bad.jpg')) "exists=$(Test-Path 'out/render_bad.jpg')"
+
 # ---------------------------------------------------------------------------
 Write-Host "=== [5/10] trace flags and dump-dir ==="
 $r = Invoke-C @('trace', 'examples/mug.vbuilder', '--json')

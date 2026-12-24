@@ -47,6 +47,13 @@ $vb = "./build/bin/vbuilder"
 & $vb eval examples/bracket.vbuilder --scene --render demo/screenshots/bracket-iso.png --view iso --size 1200x900
 ```
 
+`--render` only writes PNG (any other extension is rejected with `E_RENDER_EXT`). The committed
+`.jpg` screenshots are those PNGs converted down for size:
+
+```bash
+sips -s format jpeg -s formatOptions high shot.png --out demo/screenshots/shot.jpg   # macOS
+```
+
 ## Test full character and terrain end-to-end with external library
 
 ```powershell

@@ -56,7 +56,7 @@ must not contain blank lines — prefer a file or `--script` for multi-line scri
 | `--scene` | bool | Select all `part` parts. |
 | `--strict` / `--no-strict` | default strict | Strict gate fails with `E_WATERTIGHT` exit 1 BEFORE writing any output files if any selected part has open/non-manifold edges. |
 | `--out PATH`, `-o PATH` | repeatable | Mesh output: `.glb`, `.obj`, `.stl`, `.ply`. `.png` via `--out` is rejected with a hint to use `--render`. |
-| `--render PATH.png` | path | Render a PNG preview. |
+| `--render PATH.png` | path | Render a PNG preview. PNG is the only encoder: any other extension (`.jpg`, `.webp`, …) fails with exit 1 `E_RENDER_EXT` and writes nothing. |
 | `--size WxH` | `1200x900` | Preview resolution. |
 | `--width N`, `--height N` | int | Preview resolution; used alongside or instead of `--size WxH`. |
 | `--view` | `iso` | One of `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad`. Invalid value exits 2; never silently falls back. |
