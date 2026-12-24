@@ -15,7 +15,7 @@ no C runtime toolchain, and no shared-library plugin dependency**.
   Hybrid AOT (`-Plugins`) and the Wang source interpreter are available for hot-reload or
   interpreter experiments, never required for normal modeling.
 - **CLI first, GUI deferred**: `fmt`, `symbols` and `lsp --stdio` ship in the main binary plus a
-  zero-npm VS Code extension (`vbuilder-0.2.4.vsix`). The native `wang-gui` Metal (macOS) / DX12
+  zero-npm VS Code extension (`vbuilder-0.3.0.vsix`). The native `wang-gui` Metal (macOS) / DX12
   (Windows) 3D editor can still be built explicitly with `-WithGui`, but is not the focus now.
 - **Previews**: orthographic Z-buffer rasterizer with 45° crease-angle corner normals (crisp
   CAD faces, smooth bores), Gouraud shading and specular highlights.
@@ -33,21 +33,70 @@ Rendered directly by the built-in zero-GPU software rasterizer. Source scripts a
 |---|---|
 | ![Anime character iso](demo/screenshots/anime-iso.jpg) | ![Bracket iso](demo/screenshots/bracket-iso.jpg) |
 
+| Armoured champion, rigged + 20 clips (`hero_champion.vbuilder`, 34 parts) | Same champion mid `attack` (CPU skinning) |
+|---|---|
+| ![Hero champion iso](demo/screenshots/hero-champion-iso.jpg) | ![Hero champion attack](demo/screenshots/hero-champion-attack.jpg) |
+
+| Beastfolk scout on the `animal_humanoid` rig (`beastfolk_scout.vbuilder`) |
+|---|
+| ![Beastfolk scout iso](demo/screenshots/beastfolk-scout-iso.jpg) |
+
 More previews: [anime iso](demo/screenshots/anime-iso.jpg) · [level top](demo/screenshots/level-top.jpg)
 Prebuilt GLBs: [`anime-character.glb`](demo/models/anime-character.glb) (3.06 MB) ·
 [`level-blockout.glb`](demo/models/level-blockout.glb) (0.91 MB) ·
-[`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb).
+[`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb) ·
+[`hero-champion.glb`](demo/models/hero-champion.glb) (1.79 MB, skinned + 20 animations) ·
+[`beastfolk-scout.glb`](demo/models/beastfolk-scout.glb) (1.06 MB, skinned + 20 animations).
 
-## Downloads (Release `v0.2.4`)
+## Character rigs and animation (v0.3.0)
 
-Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.4):
+Any scene becomes a skinned, animated glTF character without leaving the CLI. Rigs are generated
+from one number (`--height`), the animation library ships built in, clips retarget between a human
+and a beastfolk rig, and the exporter writes real `JOINTS_0` / `WEIGHTS_0` / `inverseBindMatrices`
+plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/ANIMATION.md)**.
+
+```powershell
+& .\build\bin\vbuilder anim names                                   # 20 clips
+& .\build\bin\vbuilder anim spec                                    # naming spec + per-clip intent
+& .\build\bin\vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
+& .\build\bin\vbuilder anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png
+& .\build\bin\vbuilder anim retarget --anim walk,attack --from humanoid --to animal_humanoid --json
+```
+
+**Naming rule (default template, non-abbreviated):** lowercase ASCII, full words, underscore
+separated — `attack_heavy`, `turn_left`, `idle_combat`, `onhit`, `dodge_roll`. No `atk_h`, no
+`L_upArm`, no numeric suffixes. Bone names follow the same rule (`left_upper_arm`, `right_lower_leg`).
+
+| Category | Clips | Required |
+|---|---|---|
+| stance | `idle`, `idle_combat`, `crouch`, `block`, `stun`, `talk` | `idle` |
+| locomotion | `walk`, `run`, `jump`, `land`, `turn_left`, `turn_right`, `dodge_roll` | `walk`, `run` |
+| combat | `attack`, `attack_heavy`, `cast`, `onhit`, `death` | `attack`, `onhit`, `death` |
+| expression | `victory`, `taunt` | |
+
+| Capability | Detail |
+|---|---|
+| Rigs | `humanoid` (21 bones) and `animal_humanoid` (27 bones: `tail_01..03`, `left_ear`, `right_ear`, `jaw`) |
+| Binding | automatic part→bone routing by name keywords + chain restriction + side restriction + rigid weapons/armour |
+| Animator utilities | `mirror`, `time_scale`, `blend`, `retarget`, `sample`, `pose_worlds` / `skin_part` |
+| Retarget | `walk` 8→12 tracks on the beastfolk rig, `attack` 6→10, `death` 9→13; extras derived as damped secondary motion |
+| Export | skinned GLB, 42 meshes / 1 skin / 20 animations for the champion, 14,204 triangles, 1.79 MB |
+
+Honest limit: the champion is a sculpted-primitives hero (14 k triangles, PBR colours), not a
+hand-painted 30 k-triangle production asset. The pipeline — rig, weights, clips, retarget, skinning,
+export — is the part that is production-shaped; the art is deliberately blockout-quality and is
+expected to be replaced by an imported mesh while the same clips keep working.
+
+## Downloads (Release `v0.3.0`)
+
+Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0):
 
 | File | Contents |
 |---|---|
-| `vbuilder-v0.2.4-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE, 1.08 MB) |
-| `vbuilder-v0.2.4-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
-| `vbuilder-0.2.4.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
-| `vbuilder-v0.2.4-showcase.zip` | Curated showcase GLB models + rendered JPG previews |
+| `vbuilder-v0.3.0-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE) |
+| `vbuilder-v0.3.0-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
+| `vbuilder-0.3.0.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
+| `vbuilder-v0.3.0-showcase.zip` | Curated showcase GLB models (incl. skinned characters) + rendered JPG previews |
 | `SHA256SUMS` | SHA-256 checksums for all release archives |
 
 Verify downloads: `shasum -a 256 -c SHA256SUMS` (macOS) or
@@ -110,6 +159,7 @@ Headline numbers (full methodology, all 17 rows, and caveats in [docs/benchmarks
 | CSG `eval` speed (14 strict-pass tasks geomean, same VM) | 218.28 ms | 17.95 ms | **Bob is ~12.2× faster** and emits 3–8× fewer triangles |
 | Volume accuracy on passing CSG tasks | **0.00%** diff vs Bob on all 14 | reference | vbuilder additionally blocks non-watertight export |
 | Preview render (`640×480`, not quality-equivalent) | **~200–370 ms** zero-GPU raster | **~1,150–1,370 ms** path trace `--spp 16` | Fast orthographic feedback vs ray-traced image |
+| Skinned character bake (`hero_champion`, 14,204 tris, 20 clips, M4) | **110 ms** (3 runs, identical) | not supported | Bob exports static CSG only — no rig, skin, or animation clip output |
 | Strict watertight benchmark pass (v0.2.6) | **16 / 17** (`lens_cap` fixed in v0.2.4) | 17 / 17 exported | Only `pipe_tee` remains non-strict; near-tangential tube intersection, needs exact predicates |
 
 v0.2.6 clips against the other solid's *bounds* before its planes: a polygon whose AABB misses the other AABB can be neither inside it nor split by its surface, so it is kept without any BSP walk. Native 17-task geomean **49.4 → 45.0 ms** on Apple M4 (`pipe_tee` **2025 → 1072 ms**, 1.89x), strict watertight stays **16/17**, and every closed fixture keeps its volume to 0.000% while emitting fewer triangles (`bracket` 2060 → 1430, `flange` 9334 → 4764). docs/benchmarks.md records the ray-parity classifier that reached 658 ms on `pipe_tee` yet broke strictness down to 4/17, which is why the remaining 2.5x to Bob needs a new kernel rather than a smarter clip.

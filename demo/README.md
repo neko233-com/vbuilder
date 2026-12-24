@@ -16,6 +16,8 @@ and `pwsh scripts/fetch-assets.ps1`.
 | Mint twintail sailor anime character | `examples/anime_character.vbuilder` | 45 parts (PBR colors), ~42k faces | `screenshots/anime-front.jpg`, `screenshots/anime-iso.jpg` |
 | Four-quadrant canal terrain / blockout | `examples/level_blockout.vbuilder` | 40 parts (castle, village, forest, market), ~2.9k faces | `screenshots/level-iso.jpg`, `screenshots/level-top.jpg` |
 | Spur gear | `examples/gear_spur.vbuilder` | ~0.4k faces | `screenshots/gear-iso.jpg` |
+| Armoured champion, rigged (`examples/hero_champion.vbuilder`) | 34 parts, 14,204 triangles, 20 clips | `screenshots/hero-champion-iso.jpg`, `screenshots/hero-champion-attack.jpg` |
+| Beastfolk scout, animal rig (`examples/beastfolk_scout.vbuilder`) | 24 parts, 8,352 triangles, 20 clips | `screenshots/beastfolk-scout-iso.jpg` |
 | Clean-hole plate bracket | `examples/bracket.vbuilder` | ~0.2k faces | `screenshots/bracket-iso.jpg` |
 
 Preview engine note: orthographic Z-buffer rasterizer with 45° crease-angle corner normals
@@ -28,6 +30,9 @@ Metal/DX12 context required.
 - `models/level-blockout.glb` (~0.91 MB) — full terrain/level blockout scene.
 - `models/bracket.glb` (~0.15 MB) — boolean through-hole bracket.
 - `models/gear-spur.glb` (~0.03 MB) — parametric involute-style spur gear.
+- `models/hero-champion.glb` (~1.75 MB) — skinned champion: 42 meshes, 1 skin, 21 joints, **20 animation clips**.
+- `models/beastfolk-scout.glb` (~1.04 MB) — skinned beastfolk: 27 joints including `tail_01..03`, `left_ear`,
+  `right_ear`, `jaw`, **20 animation clips** (secondary bones derived by retargeting).
 
 Open in any glTF 2.0 viewer (macOS Quick Look, Blender, three.js, VS Code glTF viewer).
 
@@ -45,7 +50,17 @@ $vb = "./build/bin/vbuilder"
 & $vb eval examples/level_blockout.vbuilder --scene -o demo/models/level-blockout.glb
 & $vb eval examples/bracket.vbuilder --scene -o demo/models/bracket.glb
 & $vb eval examples/bracket.vbuilder --scene --render demo/screenshots/bracket-iso.png --view iso --size 1200x900
+
+# rigged characters: skinned GLB with 20 clips, plus a CPU-skinned pose frame
+& $vb anim bake examples/hero_champion.vbuilder --rig humanoid --anim all --scene -o demo/models/hero-champion.glb
+& $vb anim bake examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim all --scene -o demo/models/beastfolk-scout.glb
+& $vb anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --view iso --size 700x900 --render demo/screenshots/hero-champion-attack.png
+& $vb eval examples/hero_champion.vbuilder --scene --render demo/screenshots/hero-champion-iso.png --view iso --size 700x900
+& $vb eval examples/beastfolk_scout.vbuilder --scene --render demo/screenshots/beastfolk-scout-iso.png --view iso --size 700x900
 ```
+
+Animation specifics — naming rule, rig layouts, weight routing, retarget table — live in
+[`../docs/ANIMATION.md`](../docs/ANIMATION.md). `& $vb anim spec` prints the same template from the binary.
 
 `--render` only writes PNG (any other extension is rejected with `E_RENDER_EXT`). The committed
 `.jpg` screenshots are those PNGs converted down for size:

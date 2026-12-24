@@ -216,7 +216,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.2.6`, exit 0.
+- `vbuilder version` prints `vbuilder 0.3.0`, exit 0.
 - `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
 - `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
@@ -369,3 +369,25 @@ Every item downloads to a `.<pid>.part` file, verifies SHA-256 (and `bytes` when
 ### Path handling
 
 Input scripts, project directories, and `-o` output paths accept both paths relative to the caller's current working directory and absolute paths outside it (including non-existent nested output directories). Path access temporarily pins the nearest existing parent directory as the sandbox root and restores the original cwd root afterwards.
+
+## 12. `vbuilder anim` and `vbuilder rig`
+
+Character animation without a DCC tool. Full naming spec and pipeline details:
+[docs/ANIMATION.md](ANIMATION.md).
+
+| Command | What it does |
+|---|---|
+| `anim names` / `anim list` | print the 20 built-in clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
+| `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
+| `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip |
+| `anim pose <file.vbuilder> --anim walk --time 0.4 --render out.png --view iso [--size WxH]` | CPU-skin one frame and render it with the built-in rasterizer (`--render` only accepts `.png`) |
+| `anim retarget --anim walk,attack --from humanoid --to animal_humanoid [--height] --json` | report per-clip track mapping (`sourceTracks`, `targetTracks`, `mappedTracks`, `derivedTracks`) |
+| `rig list` | list rig kinds and bone counts |
+| `rig info [--rig humanoid\|animal_humanoid] [--height 1800] [--json]` | bone names, parent indices and head/tail positions (`schema vbuilder.rig/1`) |
+
+```powershell
+./build/bin/vbuilder anim spec
+./build/bin/vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
+./build/bin/vbuilder anim pose examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim run --time 0.3 --render build/beast_run.png --view iso
+./build/bin/vbuilder anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
+```

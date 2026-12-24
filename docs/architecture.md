@@ -17,6 +17,11 @@ vbuilder is a pure-Wang CLI-first toolchain. Headless workflows never import the
 | `src/Engine.wang` | Headless `eval`, `inspect`, `convert` workflows; strict topology gate before any file write; report/error JSON; `--set` script override. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server, NDJSON JSON-RPC 2.0. |
 | `src/GuiApp.wang` / `src/gui.wang` | Legacy OpenGL viewer (deferred maintenance); orbit camera, presets, 500 ms live reload. Future GUI uses `wang-gui` Metal/DX12 backends. |
+| `src/Rig.wang` | Procedural `humanoid` (21 bones) / `animal_humanoid` (27 bones) rigs, part→bone routing, chain/side-restricted skin weights, rigid-part binding, matrix helpers. |
+| `src/Anim.wang` | Built-in 20-clip library, key sampling, retargeting with derived secondary bones, `mirror` / `time_scale` / `blend`, CPU linear-blend skinning. |
+| `src/GlbRig.wang` | Skinned GLB writer: `JOINTS_0` / `WEIGHTS_0`, `inverseBindMatrices`, node hierarchy, one animation per clip. |
+| `src/JsonU.wang` | JSON string builder that keeps braces out of Wang interpolated strings. |
+| `src/AnimCli.wang` | `anim names/spec/bake/pose/retarget` and `rig info/list` subcommands. |
 | `src/main.wang` | Headless CLI entry; no GUI import. |
 
 ## 2. Data flow
@@ -38,6 +43,7 @@ core.Mesh (Core.wang)
     |        +--> verify / check  invariants
     |
     +--> Formats.wang      GLB / OBJ / STL / PLY export
+    +--> GlbRig.wang       skinned + animated GLB export (Rig.wang + Anim.wang)
     +--> Render.wang       PNG preview (zero-GPU rasterizer)
     +--> Mcp.wang          JSON-RPC tools over stdio
     +--> GuiApp.wang       native Metal/DX12 3D editor GUI on wang-gui NativeWindow (separate build)

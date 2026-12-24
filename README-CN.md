@@ -22,17 +22,63 @@
 |---|---|
 | ![二次元角色斜视](demo/screenshots/anime-iso.jpg) | ![板件内孔斜视图](demo/screenshots/bracket-iso.jpg) |
 
+| 铠甲英雄，带骨骼 + 20 条动画（`hero_champion.vbuilder`，34 个零件） | 同一英雄 `attack` 中段（CPU 蒙皮） |
+|---|---|
+| ![英雄斜视](demo/screenshots/hero-champion-iso.jpg) | ![英雄攻击帧](demo/screenshots/hero-champion-attack.jpg) |
+
+| 兽人斥候，`animal_humanoid` 骨架（`beastfolk_scout.vbuilder`） |
+|---|
+| ![兽人斥候斜视](demo/screenshots/beastfolk-scout-iso.jpg) |
+
 更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
-预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）
+预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）·
+[`hero-champion.glb`](demo/models/hero-champion.glb)（1.79 MB，带蒙皮 + 20 条动画）· [`beastfolk-scout.glb`](demo/models/beastfolk-scout.glb)（1.06 MB，带蒙皮 + 20 条动画）
 
-## 下载（Release `v0.2.4`）
+## 骨骼与动画（v0.3.0）
 
-从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.4) 下载：
+任意场景都能在 CLI 内直接变成**带蒙皮、带动画的 glTF 角色**：骨架由一个数字（`--height`）生成，
+内置动画库开箱可用，动作可在人形骨架与兽人骨架之间重定向，导出的是真正的
+`JOINTS_0` / `WEIGHTS_0` / `inverseBindMatrices` + 每条 clip 一组动画采样器。
+完整规范见 **[docs/ANIMATION.md](docs/ANIMATION.md)**。
 
-- `vbuilder-v0.2.4-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
-- `vbuilder-v0.2.4-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
-- `vbuilder-0.2.4.vsix`：VS Code 扩展（`code --install-extension` 安装）。
-- `vbuilder-v0.2.4-showcase.zip`：精选模型 GLB + 效果图打包。
+```powershell
+& .\build\bin\vbuilder anim names                                   # 20 条内置 clip
+& .\build\bin\vbuilder anim spec                                    # 命名规范 + 每条 clip 意图
+& .\build\bin\vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
+& .\build\bin\vbuilder anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png
+& .\build\bin\vbuilder anim retarget --anim walk,attack --from humanoid --to animal_humanoid --json
+```
+
+**命名规范（默认模板，禁止缩写）**：全小写 ASCII、完整单词、下划线分隔——`attack_heavy`、
+`turn_left`、`idle_combat`、`onhit`、`dodge_roll`；不允许 `atk_h`、`L_upArm`、数字后缀。
+骨骼命名同理：`left_upper_arm`、`right_lower_leg`。
+
+| 分类 | Clip | 必需 |
+|---|---|---|
+| stance | `idle`、`idle_combat`、`crouch`、`block`、`stun`、`talk` | `idle` |
+| locomotion | `walk`、`run`、`jump`、`land`、`turn_left`、`turn_right`、`dodge_roll` | `walk`、`run` |
+| combat | `attack`、`attack_heavy`、`cast`、`onhit`、`death` | `attack`、`onhit`、`death` |
+| expression | `victory`、`taunt` | |
+
+| 能力 | 细节 |
+|---|---|
+| 骨架 | `humanoid`（21 骨）与 `animal_humanoid`（27 骨：`tail_01..03`、`left_ear`、`right_ear`、`jaw`） |
+| 绑定 | 按零件名关键词自动路由到骨骼 + 骨链限制 + 左右限制 + 武器/护甲刚性绑定 |
+| 动画工具 | `mirror`、`time_scale`、`blend`、`retarget`、`sample`、`pose_worlds` / `skin_part` |
+| 重定向 | `walk` 在兽人骨架上 8→12 轨、`attack` 6→10、`death` 9→13；多出的骨骼按阻尼次级运动派生 |
+| 导出 | 英雄 = 42 mesh / 1 skin / 20 animation / 14,204 三角形 / 1.79 MB |
+
+说明：英雄是基础几何拼装的 blockout 级角色（14k 三角形，PBR 配色），不是手绘 30k 面角色资产；
+可生产化的是**管线**（骨架、权重、clip、重定向、蒙皮、导出），美术本身预期由导入网格替换，而同一套 clip 继续可用。
+
+## 下载（Release `v0.3.0`）
+
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0) 下载：
+
+- `vbuilder-v0.3.0-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
+- `vbuilder-v0.3.0-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.3.0.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.3.0-showcase.zip`：精选模型 GLB + 效果图打包。
 - `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比

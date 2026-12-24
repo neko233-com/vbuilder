@@ -153,7 +153,7 @@ function Assert-Rc {
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [1/10] version / help / spec ==="
+Write-Host "=== [1/11] version / help / spec ==="
 $r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
 $expectedVer = (Get-Content -Raw (Join-Path (Split-Path -Parent $PSScriptRoot) 'wang.toml')) -replace '(?s).*?(?m)^version = "(.+?)".*$','$1'
 Add-Check 'version text' ($r.out -match ("vbuilder " + [regex]::Escape($expectedVer)) -and $r.out -match 'vbuilder-pipe') $r.out
@@ -200,8 +200,8 @@ Assert-Rc 'spec unknown flag rc2' (Invoke-C @('spec', '--bogus')) 2
 Assert-Rc 'spec missing --topic value rc2' (Invoke-C @('spec', '--topic')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [2/10] 11 examples verify ==="
-$exampleNames = @('bracket', 'extruded_profile', 'flange', 'gear_mount', 'gear_spur', 'hex_nut', 'mirrored_pair', 'mug', 'quad_plate', 'sphere_cone_stack', 'variants')
+Write-Host "=== [2/11] 13 examples verify ==="
+$exampleNames = @('bracket', 'extruded_profile', 'flange', 'gear_mount', 'gear_spur', 'hex_nut', 'mirrored_pair', 'mug', 'quad_plate', 'sphere_cone_stack', 'variants', 'hero_champion', 'beastfolk_scout')
 foreach ($name in $exampleNames) {
     $rel = "examples/$name.vbuilder"
     $r = Invoke-C @('verify', $rel, '--json') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
@@ -217,7 +217,7 @@ $r = Invoke-C @('verify', 'examples/mug.vbuilder')
 Assert-Rc 'verify text rc0' $r 0
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [3/10] eval flags, overrides, exports, unit scale ==="
+Write-Host "=== [3/11] eval flags, overrides, exports, unit scale ==="
 $r = Invoke-C @('eval', 'examples/mug.vbuilder', '--json')
 $jMug = Parse-JsonSafe $r.out
 Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.01) $r.out
@@ -280,7 +280,7 @@ foreach ($f in @('out/m.glb', 'out/m.obj', 'out/m.stl', 'out/m.ply', 'out/ascii.
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [4/10] PNG software rendering ==="
+Write-Host "=== [4/11] PNG software rendering ==="
 $r = Invoke-C @('eval', 'examples/mug.vbuilder', '--render', 'out/render640.png', '--size', '640x480', '--json')
 Add-Check 'render 640x480 rc0' ($r.rc -eq 0 -and (Test-Path 'out/render640.png')) "rc=$($r.rc)"
 $pngBytes = [System.IO.File]::ReadAllBytes((Join-Path $workRoot 'out/render640.png'))
@@ -310,7 +310,7 @@ Add-Check 'render non-.png path -> E_RENDER_EXT rc1' ($r.rc -eq 1 -and $null -ne
 Add-Check 'render non-.png path writes nothing' (-not (Test-Path 'out/render_bad.jpg')) "exists=$(Test-Path 'out/render_bad.jpg')"
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [5/10] trace flags and dump-dir ==="
+Write-Host "=== [5/11] trace flags and dump-dir ==="
 $r = Invoke-C @('trace', 'examples/mug.vbuilder', '--json')
 $j = Parse-JsonSafe $r.out
 Add-Check 'trace mug stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -gt 0) $r.out
@@ -329,7 +329,7 @@ Assert-Rc 'trace rejects --ascii rc2' (Invoke-C @('trace', 'examples/mug.vbuilde
 Assert-Rc 'trace rejects --format rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--format', 'obj')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [6/10] convert mesh/script to mesh ==="
+Write-Host "=== [6/11] convert mesh/script to mesh ==="
 $r = Invoke-C @('convert', 'out/m.glb', '-o', 'conv/from_glb.obj', '--json')
 $jC = Parse-JsonSafe $r.out
 Add-Check 'convert glb->obj --json' ($r.rc -eq 0 -and (Test-Path 'conv/from_glb.obj') -and $null -ne $jC -and $jC.written.Count -eq 1) $r.out
@@ -342,7 +342,7 @@ Assert-Rc 'convert bad output ext rc1' (Invoke-C @('convert', 'out/m.glb', '-o',
 Assert-Rc 'convert --script rejected rc2' (Invoke-C @('convert', 'out/m.glb', '--script', 'examples/mug.vbuilder', '-o', 'out/x.obj')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [7/10] inspect text & negative contracts ==="
+Write-Host "=== [7/11] inspect text & negative contracts ==="
 $r = Invoke-C @('inspect', 'out/m.glb'); Assert-Rc 'inspect text rc0' $r 0
 $r = Invoke-C @('inspect', 'out/m.glb', '--full', '--json'); Assert-Rc 'inspect --full --json rc0' $r 0
 Assert-Rc 'inspect zero args rc2' (Invoke-C @('inspect')) 2
@@ -351,7 +351,7 @@ Assert-Rc 'inspect --help rc2' (Invoke-C @('inspect', '--help')) 2
 Assert-Rc 'inspect missing file rc1' (Invoke-C @('inspect', 'out/does_not_exist.glb', '--json')) 1
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [8/10] usage/runtime exit codes, isolated gui, stdin, spaces ==="
+Write-Host "=== [8/11] usage/runtime exit codes, isolated gui, stdin, spaces ==="
 Assert-Rc 'unknown subcommand rc2' (Invoke-C @('frobnicate')) 2
 Assert-Rc 'unknown flag rc2' (Invoke-C @('verify', 'examples/mug.vbuilder', '--nope')) 2
 $r = Invoke-C @('verify', 'examples/mug.vbuilder', '--help'); Add-Check 'verify --help rejected (exit 2)' ($r.rc -eq 2) "rc=$($r.rc)"
@@ -404,7 +404,7 @@ $rStdinBad = Invoke-C @('verify', '-', '--json') -StdinText "check min_volume=99
 Add-Check 'stdin bad script rc1' ($rStdinBad.rc -eq 1) "rc=$($rStdinBad.rc)"
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [9/10] MCP stdio JSON-RPC end-to-end (6 tools + image content) ==="
+Write-Host "=== [9/11] MCP stdio JSON-RPC end-to-end (6 tools + image content) ==="
 $mcpReqs = @(
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-matrix","version":"1"}}}',
     '{"jsonrpc":"2.0","method":"notifications/initialized"}',
@@ -463,6 +463,47 @@ if (-not $interpMode) {
     $absERes = Invoke-C -ClArgs @('eval', $absScript, '-o', $absOut, '--json') -Cwd $innerCwd
     Add-Check 'absolute -o output outside cwd writes GLB' ($absERes.rc -eq 0 -and (Test-Path -LiteralPath $absOut)) ("rc=$($absERes.rc) out=$($absERes.out)")
 }
+
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [10/11] anim / rig pipeline ==="
+$r = Invoke-C @('anim', 'names')
+Add-Check 'anim names rc0' ($r.rc -eq 0) $r.out
+$r = Invoke-C @('anim', 'names', '--json')
+$jNames = Parse-JsonSafe $r.out
+Add-Check 'anim names json 20 clips' ($r.rc -eq 0 -and $null -ne $jNames -and $jNames.clips.Count -eq 20) "rc=$($r.rc) clips=$(if ($null -ne $jNames) { $jNames.clips.Count } else { 'null' })"
+Add-Check 'anim names has required core clips' ($null -ne $jNames -and @($jNames.clips | Where-Object { $_.name -in @('idle','walk','run','attack','onhit','death') }).Count -eq 6) $r.out
+Add-Check 'anim names full-word naming rule' ($null -ne $jNames -and [string]$jNames.naming -like '*full words*') $r.out
+$r = Invoke-C @('anim', 'spec', '--json')
+$jSpec = Parse-JsonSafe $r.out
+Add-Check 'anim spec json ok + 20 rows' ($r.rc -eq 0 -and $null -ne $jSpec -and $jSpec.ok -eq $true -and $jSpec.clips.Count -eq 20) "rc=$($r.rc)"
+Add-Check 'anim spec marks 6 required clips' ($null -ne $jSpec -and @($jSpec.clips | Where-Object { $_.required -eq $true }).Count -eq 6) $r.out
+$r = Invoke-C @('rig', 'info', '--rig', 'humanoid', '--json')
+$jRig = Parse-JsonSafe $r.out
+Add-Check 'rig humanoid 21 bones' ($r.rc -eq 0 -and $null -ne $jRig -and $jRig.bones.Count -eq 21) "rc=$($r.rc) bones=$(if ($null -ne $jRig) { $jRig.bones.Count } else { 'null' })"
+Add-Check 'rig humanoid full-word bone names' ($null -ne $jRig -and @($jRig.bones | Where-Object { $_.name -in @('left_upper_arm','right_lower_leg','left_toe') }).Count -eq 3) $r.out
+$r = Invoke-C @('rig', 'info', '--rig', 'animal_humanoid', '--json')
+$jRigA = Parse-JsonSafe $r.out
+Add-Check 'rig animal_humanoid 27 bones + tail/ear/jaw' ($r.rc -eq 0 -and $null -ne $jRigA -and $jRigA.bones.Count -eq 27 -and @($jRigA.bones | Where-Object { $_.name -in @('tail_01','tail_02','tail_03','left_ear','right_ear','jaw') }).Count -eq 6) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'retarget', '--anim', 'walk,attack,death', '--from', 'humanoid', '--to', 'animal_humanoid', '--json')
+$jRet = Parse-JsonSafe $r.out
+Add-Check 'retarget 3 clips json ok' ($r.rc -eq 0 -and $null -ne $jRet -and $jRet.clips.Count -eq 3) "rc=$($r.rc)"
+Add-Check 'retarget walk 8->12 (8 mapped / 4 derived)' ($null -ne $jRet -and [int]$jRet.clips[0].sourceTracks -eq 8 -and [int]$jRet.clips[0].targetTracks -eq 12 -and [int]$jRet.clips[0].mappedTracks -eq 8 -and [int]$jRet.clips[0].derivedTracks -eq 4) $r.out
+$heroGlb = Join-Path $workRoot 'out/hero_anim.glb'
+$r = Invoke-C @('anim', 'bake', 'examples/hero_champion.vbuilder', '--rig', 'humanoid', '--anim', 'all', '--scene', '-o', 'out/hero_anim.glb', '--json') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
+$bakeOk = ($r.rc -eq 0) -and (Test-Path -LiteralPath $heroGlb) -and ((Get-Item -LiteralPath $heroGlb).Length -gt 100000)
+Add-Check 'anim bake hero skinned glb' $bakeOk "rc=$($r.rc) out=$($r.out)"
+if ($bakeOk) {
+    $bytes = [System.IO.File]::ReadAllBytes($heroGlb)
+    $glbText = [System.Text.Encoding]::UTF8.GetString($bytes, 20, [BitConverter]::ToInt32($bytes, 12))
+    Add-Check 'baked glb has skin + 20 animations + JOINTS_0' ($glbText.Contains('"skins"') -and ([regex]::Matches($glbText, '"name":"(idle|walk|run|attack|onhit|death)"').Count -eq 6) -and $glbText.Contains('JOINTS_0')) "glb=$($bytes.Length)B"
+}
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'attack', '--time', '0.44', '--view', 'iso', '--size', '320x400', '--render', 'out/pose_attack.png') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
+Add-Check 'anim pose renders png' ($r.rc -eq 0 -and (Test-Path -LiteralPath (Join-Path $workRoot 'out/pose_attack.png'))) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'walk', '--render', 'out/pose.jpg')
+Add-Check 'anim pose rejects non-png' ($r.rc -eq 1) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'nosuchclip')
+Add-Check 'anim pose unknown clip rc2' ($r.rc -eq 2) "rc=$($r.rc)"
 
 $elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
 $ok = ($script:failures.Count -eq 0)
