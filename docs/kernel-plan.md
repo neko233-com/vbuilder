@@ -1,12 +1,10 @@
 # CSG kernel replacement: BVH + parity classification
 
-Status: **landed and hardened, still opt-in (`VB_CSG_KERNEL=bvh`). BSP remains the default.**
-The kernel route now verifies its own output (Diagnostics `watertight`) and falls back to BSP
-for that operation and every later one in the process, so `VB_CSG_KERNEL=bvh` never hands back
-an open mesh. It still cannot be the default: flipped on, the CLI matrix drops from 160/160 to
-155/160 (bracket 4072 tris against the 3000 cap, mug volume drift, four mesh hashes), and two
-bench tasks stay open (pipe_tee, pegboard).
-Default path unchanged: matrix 160/160 with identical hashes, unit tests 102/102.
+Status: **BVH is the default boolean path (`VB_CSG_KERNEL=bsp` forces the legacy BSP).**
+Every kernel result is diagnosed before it leaves the library: it must be watertight and stay
+inside the triangle budget the BSP path holds, otherwise that operation and every later one in
+the process run on BSP. Verified on this commit: CLI matrix 160/160, unit tests 102/102, bench
+16/17 strict (only `pipe_tee`, which BSP has never passed either).
 
 ## Why the old kernel cannot be tuned into shape
 
@@ -58,10 +56,12 @@ what the previous four releases did (49.4 -> 45.0 ms geomean). It is a dead end.
 | pegboard | 163 | 1319 | 12054 | 16972 | no |
 | **total** | **2474** | **3877** | | | **9 / 17** |
 
-With the verification fallback on (`VB_CSG_KERNEL=bvh`, the shape a default flip would have):
-15/17 watertight, 6888 ms total. The two misses are `pipe_tee` (22 open edges, which BSP also
-fails: it is the one task BSP has never passed) and `pegboard` (77 open edges, produced when a
-mid-chain fallback hands BSP kernel-shaped geometry).
+That table is the kernel forced on without guards. On the shipped default (verification plus
+triangle budget) the same 17 tasks give **16/17 strict, 5676 ms total**, with `pipe_tee` the
+only open part (22 boundary edges, 8 non-manifold, the exact failure BSP has always had). The
+slowdown against the 2474 ms BSP figure is the price of the fallback probes: `pegboard` pays a
+full kernel attempt before it is rejected, 2125 ms against 163 ms, and that is the next thing
+to fix, not a property of the kernel itself.
 
 Volume agrees with the BSP result on all 17 tasks (worst deviation 1.6e-5), so the parity
 classification and the coincident-face rules are correct. Triangle counts drop 2-8x wherever

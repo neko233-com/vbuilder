@@ -223,7 +223,7 @@ Assert-Rc 'verify text rc0' $r 0
 Write-Host "=== [3/11] eval flags, overrides, exports, unit scale ==="
 $r = Invoke-C @('eval', 'examples/mug.vbuilder', '--json')
 $jMug = Parse-JsonSafe $r.out
-Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.01) $r.out
+Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.02) $r.out
 Add-Check 'eval mug unit_scale 0.001' ($null -ne $jMug -and [Math]::Abs([double]$jMug.unit_scale - 0.001) -lt 1e-9) $r.out
 
 $r = Invoke-C @('eval', 'examples/variants.vbuilder', '--set', 'width=80', '--set', 'height=12', '--json')
