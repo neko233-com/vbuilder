@@ -25,14 +25,14 @@
 更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
 预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）
 
-## 下载（Release `v0.2.2`）
+## 下载（Release `v0.2.3`）
 
-从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.2) 下载：
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.2.3) 下载：
 
-- `vbuilder-v0.2.2-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
-- `vbuilder-v0.2.2-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
-- `vbuilder-0.2.2.vsix`：VS Code 扩展（`code --install-extension` 安装）。
-- `vbuilder-v0.2.2-showcase.zip`：精选模型 GLB + 效果图打包。
+- `vbuilder-v0.2.3-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
+- `vbuilder-v0.2.3-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.2.3.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.2.3-showcase.zip`：精选模型 GLB + 效果图打包。
 - `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比
@@ -76,7 +76,7 @@ pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 | CSG `eval` 速度（14 项严格通过几何均值，同机 VM） | 218.28 ms | 17.95 ms | **Bob 快约 12.2 倍**，且三角面数少 3–8 倍 |
 | 通过项体积误差 | 14 项全部 **0.00%** | 基准 | vbuilder 额外强制非水密不可导出 |
 | 预览渲染（640×480，非同类画质） | **约 200–370 ms** 零 GPU 光栅 | **约 1150–1370 ms** `--spp 16` 路径追踪 | 正交预览反馈快，但不等同路径追踪画质 |
-| 严格水密基准通过 | **14 / 17**（3 项失败公开列出） | 17 / 17 导出 | `lens_cap`/`pegboard`/`pipe_tee` 根因见基准文档 |
+| 严格水密基准通过（v0.2.3） | **15 / 17**（`pegboard` 已修复转严格通过） | 17 / 17 导出 | 仅剩 `lens_cap`/`pipe_tee` 未严格通过，根因公开列出 |
 
 一句话：**CSG 建模吞吐目前 Bob 领先约一个数量级**，vbuilder 胜在纯 Wang 纯 AOT 单文件跨 Windows/macOS 分发、
 约 1.81 ms 级 Apple Silicon 冷启动、极快的正交预览、导出前强制水密门禁，以及 LSP / VS Code / MCP / `project` 工程化链路。

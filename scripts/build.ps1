@@ -125,7 +125,7 @@ try {
             @"
 [package]
 name = "vb-gui-bootstrap"
-version = "0.2.2"
+version = "0.2.3"
 entry = "src/main.wang"
 
 [dependencies]

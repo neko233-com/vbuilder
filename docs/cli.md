@@ -37,7 +37,7 @@ Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder s
 The topic may also be passed as `--topic T` or `--topic=T`.
 
 `--json` emits schema `vbuilder.spec/1` with `language: "vbuilder-pipe"`,
-`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.2"`.
+`language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.3"`.
 
 ## 2. `vbuilder eval [options] [script.vbuilder|-]`
 
@@ -216,7 +216,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.2.2`, exit 0.
+- `vbuilder version` prints `vbuilder 0.2.3`, exit 0.
 - `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
 - `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
 
@@ -312,8 +312,8 @@ Zero npm dependencies: talks to `vbuilder lsp --stdio` and adds a "vbuilder: Ope
 Build package (pure PowerShell 7, no `vsce`/npm/Python):
 ```powershell
 pwsh -NoProfile -File ./scripts/build-vsix.ps1
-# Produces build/vsix/vbuilder-0.2.2.vsix; install via:
-code --install-extension ./build/vsix/vbuilder-0.2.2.vsix
+# Produces build/vsix/vbuilder-0.2.3.vsix; install via:
+code --install-extension ./build/vsix/vbuilder-0.2.3.vsix
 ```
 Set `vbuilder.executablePath` in VS Code settings if `vbuilder` is not on `PATH` (point it at the pure AOT binary).
 

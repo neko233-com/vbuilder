@@ -1,6 +1,6 @@
 # Showcase models and renders
 
-Selected models built from the example scripts in [`../examples/`](https://github.com/neko233-com/vbuilder/tree/v0.2.2/examples). These are
+Selected models built from the example scripts in [`../examples/`](https://github.com/neko233-com/vbuilder/tree/v0.2.3/examples). These are
 intentionally committed so anyone browsing the repository can preview vbuilder's output
 without building or downloading large external test packs.
 

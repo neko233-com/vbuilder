@@ -112,6 +112,80 @@ Supported release platforms (v0.2.0+): **Windows x86_64** and **macOS arm64**. B
 `v1.1.1` release only ships `bob-linux-x86_64`, so on Windows and macOS we publish native
 vbuilder numbers directly.
 
+### v0.2.3 CSG architecture update (batched disjoint-shell cuts + AABB cutter filter)
+
+Root cause found by stage profiling: in multi-shell `cut` (e.g. a 14-hole pattern), running
+a full global `repair_mesh` after **every** shell cut split body triangles repeatedly; T-split
+fan lines from earlier holes then intersected later hole boundaries and produced open edges
+and non-manifold vertices. In v0.2.3:
+
+1. Cutter shells whose AABB does not overlap the body AABB (margin 1e-3) are skipped entirely.
+2. When the remaining cutter shells are pairwise AABB-disjoint (margin 1e-3), vbuilder cuts
+   them sequentially at the BSP polygon level **without intermediate global `repair_mesh`**
+   and runs `repair_mesh` **once** at the end. Pairwise AABB-separated regions commute, so
+   their cut surfaces are mathematically independent. Overlapping cutter shells keep the
+   exact per-shell sequential path from v0.2.2. `ids`/`ts` fan buffers are also reused.
+
+Measured on official `v0.2.2` release binary vs v0.2.3 on the same machine, sequential
+`15` iterations + `3` warmups (`-SkipRender`):
+
+- **Strict watertight pass improves from 14/17 to 15/17 on both OSes**: `pegboard` is now
+  watertight (`0` boundary edges, passes `verify`) — it is no longer a failing case (native strict criterion `verify` + watertight). Only
+  `lens_cap` and `pipe_tee` remain non-strict (see section 4).
+- **macOS arm64 (Apple M4)** vs official v0.2.2: 17-task geomean **69.15 → 52.31 ms (1.32×)**;
+  vs original v0.2.1 (`108.71 ms`), cumulative **2.08×**. `pegboard` **1331.90 → 158.19 ms (8.42×)**,
+  `flange_plate` **223.76 → 82.83 ms (2.70×)** (triangles 13,272 → 8,950), `vent_panel` **54.41 → 9.41 ms (5.78×)**.
+- **Windows x86_64 (POKO)** vs official v0.2.2: 17-task geomean **131.15 → 103.61 ms (1.27×)**;
+  vs original v0.2.1 (`204.43 ms`), cumulative **1.97×**. `pegboard` **1705.04 → 262.78 ms (6.49×)**,
+  `flange_plate` **319.73 → 135.72 ms (2.36×)**, `vent_panel` **80.27 → 28.27 ms (2.84×)**.
+- **Unaffected geometry**: CLI matrix hashes for all 11 fixture models are unchanged on both
+  macOS and Windows. Gates on v0.2.3: Mac AOT **93/93**, CLI **131/131**, LSP **10/10**,
+  project **26/26**, examples **13/13**; Windows CLI **131/131**, LSP **10/10**, project **26/26**.
+
+macOS arm64 per-task (`v0.2.2` → `v0.2.3`):
+
+| Task | v0.2.2 median (ms) | v0.2.3 median (ms) | Speedup | Strict pass |
+|---|---:|---:|---:|---|
+| `bolt` | 10.50 | 10.96 | 0.96× | yes → yes |
+| `cone_funnel` | 128.72 | 129.81 | 0.99× | yes → yes |
+| `crossed_cyls` | 13.71 | 13.96 | 0.98× | yes → yes |
+| `cup_holder` | 43.94 | 44.63 | 0.98× | yes → yes |
+| `flange_plate` | 223.76 | 82.83 | 2.70× | yes → yes |
+| `gear_blank` | 202.73 | 210.95 | 0.96× | yes → yes |
+| `hollow_cube` | 8.03 | 8.27 | 0.97× | yes → yes |
+| `knob` | 146.48 | 146.31 | 1.00× | yes → yes |
+| `l_bracket` | 30.93 | 31.41 | 0.99× | yes → yes |
+| `lens_cap` | 212.54 | 211.47 | 1.01× | no → no |
+| `pegboard` | 1331.90 | 158.19 | 8.42× | no → yes |
+| `pipe_tee` | 1911.63 | 1887.28 | 1.01× | no → no |
+| `slotted_block` | 19.90 | 19.75 | 1.01× | yes → yes |
+| `spool` | 120.74 | 119.46 | 1.01× | yes → yes |
+| `table_frame` | 6.30 | 6.38 | 0.99× | yes → yes |
+| `vent_panel` | 54.41 | 9.41 | 5.78× | yes → yes |
+| `washer` | 31.55 | 31.28 | 1.01× | yes → yes |
+
+Windows x86_64 per-task (`v0.2.2` → `v0.2.3`):
+
+| Task | v0.2.2 median (ms) | v0.2.3 median (ms) | Speedup | Strict pass |
+|---|---:|---:|---:|---|
+| `bolt` | 30.57 | 30.11 | 1.02× | yes → yes |
+| `cone_funnel` | 200.85 | 204.51 | 0.98× | yes → yes |
+| `crossed_cyls` | 36.02 | 36.77 | 0.98× | yes → yes |
+| `cup_holder` | 79.19 | 79.60 | 0.99× | yes → yes |
+| `flange_plate` | 319.73 | 135.72 | 2.36× | yes → yes |
+| `gear_blank` | 263.14 | 257.71 | 1.02× | yes → yes |
+| `hollow_cube` | 26.19 | 26.16 | 1.00× | yes → yes |
+| `knob` | 247.92 | 240.41 | 1.03× | yes → yes |
+| `l_bracket` | 53.63 | 53.12 | 1.01× | yes → yes |
+| `lens_cap` | 379.35 | 369.81 | 1.03× | no → no |
+| `pegboard` | 1705.04 | 262.78 | 6.49× | no → **yes** |
+| `pipe_tee` | 3044.76 | 3168.77 | 0.96× | no → no |
+| `slotted_block` | 41.04 | 39.34 | 1.04× | yes → yes |
+| `spool` | 196.64 | 185.87 | 1.06× | yes → yes |
+| `table_frame` | 24.86 | 23.39 | 1.06× | yes → yes |
+| `vent_panel` | 80.27 | 28.27 | 2.84× | yes → yes |
+| `washer` | 61.72 | 58.30 | 1.06× | yes → yes |
+
 ### Post-0.2.1 CSG optimization (shipped in v0.2.2, spatial-grid T-junction candidates)
 
 Same Apple M4 Mac mini, sequential runs with identical compiler and harness
@@ -278,16 +352,21 @@ and `15` iterations / `3` warmups. Strict-pass: **14/17** (same 14 shapes pass a
   start (~1.8 ms macOS arm64)**, **sub-100 ms zero-GPU shaded previews**, **strict watertight
   enforcement before export**, **cross-platform pure-AOT Win+macOS distribution**, and
   **LSP / VS Code / MCP / project tooling**.
-- **The 3 remaining non-strict tasks (known boundaries, not hidden)**:
+- **Non-strict tasks (known boundaries, not hidden)**: In v0.2.3 only **2** remain
+  (`pegboard` is fixed and now passes strictly — it previously failed with 9 residual boundary
+  edges because repeated intermediate `repair_mesh` passes after each disjoint hole cut
+  fragmented body faces and created crossing fan chords). The historical 14/17 figures above
+  refer to v0.2.0–v0.2.2. Current status of the three originally non-strict shapes:
   1. `lens_cap` (`sphere(1) ∩ box(z0=0)` cut by inner sphere): boundary-edge count drops to 2
      after 1 repair pass and never changes further. Root cause is exact coplanarity between
      the sphere's equator ring (`phi = pi/2`, `z ≈ 6e-17`) and the box plane `z = 0` losing a
      BSP slice. Fixing this properly requires exact predicate / rational arithmetic in the
      kernel rather than more epsilon patching.
-  2. `pegboard` (14-hole array cut across multi-shell placements): 9 residual boundary/non-manifold
-     edges after multi-shell `split_shells` cuts; takes ~2.05 s (Mac) / ~6.07 s (VM) per run.
+  2. `pegboard` (**FIXED in v0.2.3**): batched disjoint-shell cuts without intermediate global
+     repair eliminate the crossing fan chords; now watertight and strictly passing at
+     ~0.16 s (Mac M4) / ~0.26 s (Windows POKO) per run.
   3. `pipe_tee` (two 96-segment perpendicular cylinders `union`): heavy BSP fragmentation from
-     near-tangential intersections leaves open edges and ~11.3 s median run time on Mac
+     near-tangential intersections leaves open edges and ~1.89 s median run time on Mac after v0.2.2 T-grid optimization (originally ~11.3 s in v0.2.1)
      (25.60 s median on the shared VM vCPUs, vs 27.12 ms for Bob). Kept in the benchmark precisely to show real worst-case
      behavior.
 

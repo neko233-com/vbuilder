@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  Pure PowerShell 7 packager for editors/vscode -> build/vsix/vbuilder-0.2.2.vsix (no npm/vsce/Python).
+  Pure PowerShell 7 packager for editors/vscode -> build/vsix/vbuilder-0.2.3.vsix (no npm/vsce/Python).
 #>
 [CmdletBinding()]
 param(
