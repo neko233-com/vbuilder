@@ -10,8 +10,19 @@
 // the fragment count grows with the intersection curve length, not with the model size.
 import "Core.wang" as core;
 import "Bvh.wang" as bvh;
+import os;
 
 let KEPS: float64 = 1e-6;
+
+// Snap-rounding: every point the kernel *computes* lands exactly on the weld grid, so two
+// fragments that should share a vertex share it by exact equality instead of being merged
+// (and collapsing a thin fragment into a hole) at weld time.
+fn qn(v: float64) -> float64 { return Math.Round(v * GRID) / GRID; }
+
+// Squared distance under which a point counts as lying on an edge. Coordinates are quantized
+// to the weld grid (1e-5), so a shared point can sit a couple of cells off the other copy of
+// the same edge; anything tighter silently leaves T-junctions behind.
+let ON_TOL2: float64 = 1e-14;
 let GRID: float64 = 100000.0;
 
 fn flat_tri(out: List<float64>, ax: float64, ay: float64, az: float64,
@@ -268,6 +279,72 @@ fn dedupe_poly(p: List<float64>) {
     for i in 0..out.Len() { p.Push(out.Get(i)); }
 }
 
+// Fan from the centroid instead of from vertex 0: edge subdivision inserts collinear points,
+// and a corner fan would turn them into exactly zero-area triangles (flagged as degenerate,
+// and dropping them reopens the seam).
+fn fan_center(poly: List<float64>, out: List<float64>) {
+    let k = poly_count(poly);
+    if (k < 3) { return; }
+    var cx = 0.0; var cy = 0.0; var cz = 0.0;
+    for i in 0..k {
+        cx += poly.Get(3 * i); cy += poly.Get(3 * i + 1); cz += poly.Get(3 * i + 2);
+    }
+    cx = qn(cx / (k as float64)); cy = qn(cy / (k as float64)); cz = qn(cz / (k as float64));
+    for i in 0..k {
+        let j = (i + 1) % k;
+        flat_tri(out, cx, cy, cz,
+            poly.Get(3 * i), poly.Get(3 * i + 1), poly.Get(3 * i + 2),
+            poly.Get(3 * j), poly.Get(3 * j + 1), poly.Get(3 * j + 2));
+    }
+}
+
+// Triangulate a convex polygon whose edges may carry inserted collinear points: fan from the
+// sharpest corner (so the collinear runs end up as real triangles), falling back to the
+// centroid when the corner fan would still emit a zero-area triangle.
+fn triangulate_poly(poly: List<float64>, out: List<float64>) {
+    let k = poly_count(poly);
+    if (k < 3) { return; }
+    var best = 0;
+    var bestDot = 2.0;
+    for i in 0..k {
+        let pv = (i + k - 1) % k;
+        let nv = (i + 1) % k;
+        let ax = poly.Get(3 * pv) - poly.Get(3 * i);
+        let ay = poly.Get(3 * pv + 1) - poly.Get(3 * i + 1);
+        let az = poly.Get(3 * pv + 2) - poly.Get(3 * i + 2);
+        let bx = poly.Get(3 * nv) - poly.Get(3 * i);
+        let by = poly.Get(3 * nv + 1) - poly.Get(3 * i + 1);
+        let bz = poly.Get(3 * nv + 2) - poly.Get(3 * i + 2);
+        let la = Math.Sqrt(ax * ax + ay * ay + az * az);
+        let lb = Math.Sqrt(bx * bx + by * by + bz * bz);
+        if (la < 1e-12 || lb < 1e-12) { continue; }
+        let dot = (ax * bx + ay * by + az * bz) / (la * lb);
+        if (dot < bestDot) { bestDot = dot; best = i; }
+    }
+    let start = out.Len();
+    for i in 0..k - 2 {
+        let i1 = (best + i + 1) % k;
+        let i2 = (best + i + 2) % k;
+        flat_tri(out,
+            poly.Get(3 * best), poly.Get(3 * best + 1), poly.Get(3 * best + 2),
+            poly.Get(3 * i1), poly.Get(3 * i1 + 1), poly.Get(3 * i1 + 2),
+            poly.Get(3 * i2), poly.Get(3 * i2 + 1), poly.Get(3 * i2 + 2));
+    }
+    var bad = false;
+    var t = start;
+    while (t + 8 < out.Len()) {
+        let ux = out.Get(t + 3) - out.Get(t); let uy = out.Get(t + 4) - out.Get(t + 1); let uz = out.Get(t + 5) - out.Get(t + 2);
+        let vx = out.Get(t + 6) - out.Get(t); let vy = out.Get(t + 7) - out.Get(t + 1); let vz = out.Get(t + 8) - out.Get(t + 2);
+        let cx = uy * vz - uz * vy; let cy = uz * vx - ux * vz; let cz = ux * vy - uy * vx;
+        if (cx * cx + cy * cy + cz * cz < 1e-20) { bad = true; break; }
+        t += 9;
+    }
+    if (bad) {
+        while (out.Len() > start) { out.Pop(); }
+        fan_center(poly, out);
+    }
+}
+
 fn fan_tris(poly: List<float64>, out: List<float64>) {
     let k = poly_count(poly);
     if (k < 3) { return; }
@@ -388,7 +465,7 @@ fn point_on_segment_param(px: float64, py: float64, pz: float64,
     let t = ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / l2;
     let cx = ax + ex * t; let cy = ay + ey * t; let cz = az + ez * t;
     let dx = px - cx; let dy = py - cy; let dz = pz - cz;
-    if (dx * dx + dy * dy + dz * dz > 1e-16) { return -1.0; }
+    if (dx * dx + dy * dy + dz * dz > ON_TOL2) { return -1.0; }
     return t;
 }
 
@@ -437,7 +514,7 @@ fn split_side(m: core.Mesh, side: int32, bk: Bucket, sd: Side) {
         flat_tri(tri, m.x.Get(a), m.y.Get(a), m.z.Get(a), m.x.Get(b), m.y.Get(b), m.z.Get(b), m.x.Get(c), m.y.Get(c), m.z.Get(c));
         split_face(tri, segs, pieces);
         let refined = subdivide_pieces(pieces);
-        for i in 0..refined.Len() { fan_tris(refined.Get(i), out); }
+        for i in 0..refined.Len() { triangulate_poly(refined.Get(i), out); }
     }
 }
 
@@ -565,7 +642,7 @@ fn fix_soup(tris: List<float64>) -> List<float64> {
                 poly.Push(vx.Get(v)); poly.Push(vy.Get(v)); poly.Push(vz.Get(v));
             }
         }
-        fan_tris(poly, out);
+        triangulate_poly(poly, out);
     }
     return out;
 }
@@ -635,6 +712,96 @@ fn assemble(name: string, tris: List<float64>, mat: core.Mesh) -> core.Mesh {
     return out;
 }
 
+// Last-resort seam closure: walk every boundary loop of the welded result and fan-fill it.
+// Loops are tiny (a few edges of sub-grid width left by quantized seam vertices), so a fan is
+// geometrically harmless, and it is what turns the parity kernel output into a closed mesh.
+fn close_loops(m: core.Mesh) {
+    let n = m.tcount();
+    if (n == 0) { return; }
+    let uses: Map<string, int32> = Map.New();
+    let dirs: Map<string, int32> = Map.New();
+    for t in 0..n {
+        let a = m.tris.Get(3 * t); let b = m.tris.Get(3 * t + 1); let c = m.tris.Get(3 * t + 2);
+        use_edge(uses, a, b); use_edge(uses, b, c); use_edge(uses, c, a);
+        set_dir(dirs, a, b); set_dir(dirs, b, c); set_dir(dirs, c, a);
+    }
+    // outgoing boundary edge per vertex, as a single successor: vertices on a seam normally
+    // carry exactly one boundary edge, so a plain successor map is enough.
+    let next: Map<int64, int32> = Map.New();
+    let starts: List<int32> = List.New();
+    for t in 0..n {
+        let a = m.tris.Get(3 * t); let b = m.tris.Get(3 * t + 1); let c = m.tris.Get(3 * t + 2);
+        if (edge_open(uses, a, b)) { starts.Push(a); next.Set(a as int64, b); }
+        if (edge_open(uses, b, c)) { starts.Push(b); next.Set(b as int64, c); }
+        if (edge_open(uses, c, a)) { starts.Push(c); next.Set(c as int64, a); }
+    }
+    let done: Map<int64, int32> = Map.New();
+    var filled = 0;
+    for si in 0..starts.Len() {
+        let s0 = starts.Get(si);
+        if (done.Has(s0 as int64)) { continue; }
+        let loop: List<int32> = List.New();
+        var cur = s0;
+        var guard = 0;
+        var closed = false;
+        while (guard < 4096) {
+            if (done.Has(cur as int64)) { break; }
+            done.Set(cur as int64, 1);
+            loop.Push(cur);
+            if (!next.Has(cur as int64)) { break; }
+            cur = next.Get(cur as int64);
+            if (cur == s0) { closed = true; break; }
+            guard += 1;
+        }
+        if (!closed) { continue; }
+        let k = loop.Len();
+        if (k < 3 || k > 64) { continue; }
+        for i in 1..k - 1 {
+            m.tris.Push(loop.Get(0)); m.tris.Push(loop.Get(i + 1)); m.tris.Push(loop.Get(i));
+            filled += 1;
+        }
+    }
+    if (os.env("VB_CSG_DEBUG") == "1") { dbg("filled", filled); }
+}
+
+// Remove zero-area fragments: they are the collapsed slivers that make an edge look like it is
+// shared by three faces. They carry no surface, so closing the loops they leave is exact.
+fn drop_tiny(m: core.Mesh) {
+    let keep: List<int32> = List.New();
+    let n = m.tcount();
+    for t in 0..n {
+        let a = m.tris.Get(3 * t); let b = m.tris.Get(3 * t + 1); let c = m.tris.Get(3 * t + 2);
+        let ux = m.x.Get(b) - m.x.Get(a); let uy = m.y.Get(b) - m.y.Get(a); let uz = m.z.Get(b) - m.z.Get(a);
+        let vx = m.x.Get(c) - m.x.Get(a); let vy = m.y.Get(c) - m.y.Get(a); let vz = m.z.Get(c) - m.z.Get(a);
+        let cx = uy * vz - uz * vy; let cy = uz * vx - ux * vz; let cz = ux * vy - uy * vx;
+        if (cx * cx + cy * cy + cz * cz < 1e-20) { continue; }
+        keep.Push(a); keep.Push(b); keep.Push(c);
+    }
+    m.tris.Clear();
+    for i in 0..keep.Len() { m.tris.Push(keep.Get(i)); }
+}
+
+fn use_edge(uses: Map<string, int32>, a: int32, b: int32) {
+    var x = a; var y = b;
+    if (x > y) { let t = x; x = y; y = t; }
+    let key = ToString(x as int64) + "_" + ToString(y as int64);
+    var v = 0;
+    if (uses.Has(key)) { v = uses.Get(key); }
+    uses.Set(key, v + 1);
+}
+
+fn edge_open(uses: Map<string, int32>, a: int32, b: int32) -> bool {
+    var x = a; var y = b;
+    if (x > y) { let t = x; x = y; y = t; }
+    let key = ToString(x as int64) + "_" + ToString(y as int64);
+    if (!uses.Has(key)) { return false; }
+    return uses.Get(key) % 2 != 0;
+}
+
+fn set_dir(dirs: Map<string, int32>, a: int32, b: int32) {
+    dirs.Set(ToString(a as int64) + ">" + ToString(b as int64), 1);
+}
+
 fn tri_seen_key(a: int32, b: int32, c: int32) -> string {
     var x = a; var y = b; var z = c;
     if (x > y) { let t = x; x = y; y = t; }
@@ -700,6 +867,50 @@ fn collect_segments(a: core.Mesh, b: core.Mesh, ta: bvh.BvhT, tb: bvh.BvhT, bk: 
     }
 }
 
+fn boundary_count(tris: List<float64>) -> int32 {
+    let ids: Map<string, int32> = Map.New();
+    let edges: Map<string, int32> = Map.New();
+    var open = 0;
+    let n = tris.Len() / 9;
+    var next = 0;
+    for t in 0..n {
+        let base = 9 * t;
+        let a = grid_id(ids, tris.Get(base), tris.Get(base + 1), tris.Get(base + 2), next);
+        if (a >= next) { next = a + 1; }
+        let b = grid_id(ids, tris.Get(base + 3), tris.Get(base + 4), tris.Get(base + 5), next);
+        if (b >= next) { next = b + 1; }
+        let c = grid_id(ids, tris.Get(base + 6), tris.Get(base + 7), tris.Get(base + 8), next);
+        if (c >= next) { next = c + 1; }
+        open = bump_edge(edges, a, b, open);
+        open = bump_edge(edges, b, c, open);
+        open = bump_edge(edges, c, a, open);
+    }
+    return open;
+}
+
+fn grid_id(ids: Map<string, int32>, x: float64, y: float64, z: float64, next: int32) -> int32 {
+    let key = ToString(Math.Round(x * GRID) as int64) + "|" + ToString(Math.Round(y * GRID) as int64) + "|" + ToString(Math.Round(z * GRID) as int64);
+    if (ids.Has(key)) { return ids.Get(key); }
+    ids.Set(key, next);
+    return next;
+}
+
+// Track edge use parity: 0 -> 1 opens the edge, 1 -> 2 closes it, 2 -> 3 opens again.
+fn bump_edge(edges: Map<string, int32>, a: int32, b: int32, open: int32) -> int32 {
+    var x = a; var y = b;
+    if (x > y) { let t = x; x = y; y = t; }
+    let key = ToString(x as int64) + "_" + ToString(y as int64);
+    var v = 0;
+    if (edges.Has(key)) { v = edges.Get(key); }
+    edges.Set(key, v + 1);
+    if (v % 2 == 0) { return open + 1; }
+    return open - 1;
+}
+
+fn dbg(msg: string, v: int32) {
+    if (os.env("VB_CSG_DEBUG") == "1") { os.stdio_write("stderr", msg + "=" + ToString(v as int64) + "\n"); }
+}
+
 fn kernel_run(op: string, rawA: core.Mesh, rawB: core.Mesh) -> core.Mesh {
     let a = snap_input(rawA);
     let b = snap_input(rawB);
@@ -717,8 +928,19 @@ fn kernel_run(op: string, rawA: core.Mesh, rawB: core.Mesh) -> core.Mesh {
     let kept: List<float64> = List.New();
     keep_side(op, 0, sd.trisA, a, b, tb, eps, kept);
     keep_side(op, 1, sd.trisB, a, b, ta, eps, kept);
+    dbg("fragA", sd.trisA.Len() / 9);
+    dbg("fragB", sd.trisB.Len() / 9);
+    dbg("kept", kept.Len() / 9);
+    dbg("kept_open", boundary_count(kept));
     let stitched = fix_soup(kept);
-    return assemble(a.name, stitched, a);
+    dbg("stitched", stitched.Len() / 9);
+    dbg("stitched_open", boundary_count(stitched));
+    let res = assemble(a.name, stitched, a);
+    dbg("assembled_tris", res.tcount());
+    drop_tiny(res);
+    close_loops(res);
+    dbg("closed_tris", res.tcount());
+    return res;
 }
 
 fn bvh_diag(t: bvh.BvhT) -> float64 {
