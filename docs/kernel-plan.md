@@ -1,9 +1,12 @@
 # CSG kernel replacement: BVH + parity classification
 
-Status: **foundation landed and hardened, still opt-in (`VB_CSG_KERNEL=bvh`). BSP remains the
-default because the kernel is not yet watertight on every bench task.**
-Nothing on the default path changed: CLI matrix 160/160 with identical mesh hashes, unit
-tests 102/102.
+Status: **landed and hardened, still opt-in (`VB_CSG_KERNEL=bvh`). BSP remains the default.**
+The kernel route now verifies its own output (Diagnostics `watertight`) and falls back to BSP
+for that operation and every later one in the process, so `VB_CSG_KERNEL=bvh` never hands back
+an open mesh. It still cannot be the default: flipped on, the CLI matrix drops from 160/160 to
+155/160 (bracket 4072 tris against the 3000 cap, mug volume drift, four mesh hashes), and two
+bench tasks stay open (pipe_tee, pegboard).
+Default path unchanged: matrix 160/160 with identical hashes, unit tests 102/102.
 
 ## Why the old kernel cannot be tuned into shape
 
@@ -54,6 +57,11 @@ what the previous four releases did (49.4 -> 45.0 ms geomean). It is a dead end.
 | cone_funnel | 138 | 958 | 6226 | 2198 | no |
 | pegboard | 163 | 1319 | 12054 | 16972 | no |
 | **total** | **2474** | **3877** | | | **9 / 17** |
+
+With the verification fallback on (`VB_CSG_KERNEL=bvh`, the shape a default flip would have):
+15/17 watertight, 6888 ms total. The two misses are `pipe_tee` (22 open edges, which BSP also
+fails: it is the one task BSP has never passed) and `pegboard` (77 open edges, produced when a
+mid-chain fallback hands BSP kernel-shaped geometry).
 
 Volume agrees with the BSP result on all 17 tasks (worst deviation 1.6e-5), so the parity
 classification and the coincident-face rules are correct. Triangle counts drop 2-8x wherever
