@@ -377,3 +377,36 @@ medians, saved at `bob-32-results.json`), Bob's geometric mean wall time was **1
 (median task **15.98 ms**, internal `elapsed_ms` geomean **8.68 ms**) and `bob version` cold
 start median was **3.11 ms**. This matches the ~16–21 ms per-task Bob times measured in our
 17-task head-to-head above, confirming the Bob binary ran at its normal speed.
+
+### Post-v0.2.3 CSG topology closure (`lens_cap` fixed, 16/17 strict)
+
+`lens_cap` failed because `sphere(0.9)`'s equator sits at `z = 6e-17` on the box bottom
+plane `z = 0`. BSP clipping cuts with *planes*, not with mesh edges, so two neighbouring
+cut planes leave two intersection points ~4.6e-5 apart on the same seam — wider than any
+weld tolerance, so the seam could never close. `src/Csg.wang` now runs a topology closure
+on every `repair_mesh` output:
+
+1. `collapse_short_edges` — collapse seam edges shorter than `1e-4` (only edges with at
+   most three incident faces, so fan geometry is never eaten).
+2. `resolve_coincident` — group triangles by **welded position** (the 1e-5 grid every
+   consumer welds on) and treat the two coincident cases differently: same winding =
+   the same face emitted twice, keep one; opposite winding = a zero-thickness wall,
+   keep none.
+3. `fill_holes_round` — walk each boundary loop (per-edge chains, so two loops meeting at
+   a vertex are not confused) and fan-triangulate it with winding taken from the existing
+   boundary edge.
+4. `fix_winding_round` — flip one triangle of any two-face edge whose half-edges run the
+   same way.
+5. `merge_by_position` — emit one vertex per welded position so the output index topology
+   equals the topology every consumer computes after its own weld.
+
+A closed-and-manifold mesh short-circuits the whole closure (`topology_clean`), so the
+other 16 tasks keep their previous timing and their `mesh_hash` is unchanged; all 11 CLI
+matrix fixture hashes are identical to v0.2.3.
+
+Result: **strict watertight 16/17**, `lens_cap` now passes (`0` boundary edges, `0`
+non-manifold edges, volume `0.558523`). `pipe_tee` remains non-strict: its two 96-segment
+cylinders intersect almost tangentially, and the pinholes are not coincident-face
+artefacts, so the current closure reduces its boundary edges from `167` to `32` without
+closing them. That case needs exact predicates or local remeshing, not more cleanup.
+
