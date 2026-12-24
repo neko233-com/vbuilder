@@ -56,8 +56,8 @@ what the previous four releases did (49.4 -> 45.0 ms geomean). It is a dead end.
 | pegboard | 163 | 1319 | 12054 | 16972 | no |
 | **total** | **2474** | **3877** | | | **9 / 17** |
 
-That table is the kernel forced on without guards. On the shipped default (verification plus
-triangle budget) the same 17 tasks give **16/17 strict, 5676 ms total**, with `pipe_tee` the
+That table is the kernel forced on without guards. On the shipped default (verification, input
+ceiling and triangle budget) the same 17 tasks give **16/17 strict, 5509 ms total**, with `pipe_tee` the
 only open part (22 boundary edges, 8 non-manifold, the exact failure BSP has always had). The
 slowdown against the 2474 ms BSP figure is the price of the fallback probes: `pegboard` pays a
 full kernel attempt before it is rejected, 2125 ms against 163 ms, and that is the next thing
