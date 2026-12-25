@@ -27,6 +27,12 @@ a DCC suite. Targets in that lane:
 | Solid modelling, booleans | BVH parity kernel default, 16/17 strict bench, exact volumes | `pipe_tee` seams; kernel loses to BSP on 20-hole parts |
 | Primitives, extrude, revolve, sweep | yes (pipe DSL) | loft, bevel with profile, bridge loops |
 | Mesh editing ops | mirror, transform, merge, simplify, **Catmull-Clark `subdivide(levels=1..3)`** | loop cut, knife, inset, bevel profile, edge slide, sculpt |
+
+`subdivide` is a CLI capability, not an editor button: `part "rounded" = box(width=2, depth=2, height=2) |> subdivide(levels=2)`
+run through `vbuilder eval` / `trace` / MCP gives the limit-surface blob in
+`demo/screenshots/subdiv-box-l2.png`. On fan-triangulated boolean output (a hole rim fanned to the
+corners) it ripples: Catmull-Clark inherits the input triangulation, same as Blender tris + subsurf,
+so boolean-then-subdivide needs a quad-friendly retopo step first.
 | UV unwrap | none | full unwrap + packing |
 | Texturing / PBR bake | material names only | image textures, PBR, bake to atlas |
 | Rigging / skinning | armature build, weights, GLB skin import/export | IK, constraints, control rigs, morph targets |
