@@ -26,7 +26,7 @@ a DCC suite. Targets in that lane:
 |---|---|---|
 | Solid modelling, booleans | BVH parity kernel default, 16/17 strict bench, exact volumes | `pipe_tee` seams; kernel loses to BSP on 20-hole parts |
 | Primitives, extrude, revolve, sweep | yes (pipe DSL) | loft, bevel with profile, bridge loops |
-| Mesh editing ops | mirror, transform, merge, simplify | loop cut, knife, inset, edge slide, sculpt |
+| Mesh editing ops | mirror, transform, merge, simplify, **Catmull-Clark `subdivide(levels=1..3)`** | loop cut, knife, inset, bevel profile, edge slide, sculpt |
 | UV unwrap | none | full unwrap + packing |
 | Texturing / PBR bake | material names only | image textures, PBR, bake to atlas |
 | Rigging / skinning | armature build, weights, GLB skin import/export | IK, constraints, control rigs, morph targets |

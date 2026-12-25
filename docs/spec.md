@@ -126,6 +126,7 @@ Operators work both as pipe stage `a |> op(...)` and as function `op(a, ...)`.
 | `radial(count, radius=0)` | — | `count` rotated copies around Z: placed at `+radius` along local X then rotated by `k*360/count` degrees. |
 | `place_z0(z=0)` | `align_z0` | Shifts mesh vertically so min-Z equals `z`. |
 | `center()` | — | Translates mesh so bbox center is `(0,0,0)`. |
+| `subdivide(levels=1)` | `subdiv` | Catmull-Clark subdivision surface. Each level replaces every triangle with three quads (six triangles), so `tris x6` per level; closed shells stay watertight and shrink toward the limit surface. `levels` is clamped to 1..3. |
 | `material(preset="plastic", color="", metallic=..., roughness=...)` | — | Preset material; also positional `material("steel")`. `color=` overrides base color as hex `"#rrggbb"` or `(r,g,b)` floats 0..1. `metallic=` / `roughness=` override preset values in 0..1. Unknown preset without explicit color → `E_VALUE` listing presets. |
 | `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))` | — | Sets RGB color 0..1 on material; keeps metallic/roughness. |
 
