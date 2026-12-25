@@ -33,7 +33,7 @@ run through `vbuilder eval` / `trace` / MCP gives the limit-surface blob in
 `demo/screenshots/subdiv-box-l2.png`. On fan-triangulated boolean output (a hole rim fanned to the
 corners) it ripples: Catmull-Clark inherits the input triangulation, same as Blender tris + subsurf,
 so boolean-then-subdivide needs a quad-friendly retopo step first.
-| UV unwrap | none | full unwrap + packing |
+| UV unwrap | **smart project** (`uv()`): per-face box projection, coplanar islands, shelf packing, glTF `TEXCOORD_0` out | seam-accurate unwrap with stretch relaxation, per-island scaling, UDIM |
 | Texturing / PBR bake | material names only | image textures, PBR, bake to atlas |
 | Rigging / skinning | armature build, weights, GLB skin import/export | IK, constraints, control rigs, morph targets |
 | Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | graph editor, NLA, blend trees |

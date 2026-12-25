@@ -84,6 +84,7 @@ check max_tris=3000
 `join(a, b, ...)` (alias `combine`), `array(count, dx=0, dy=0, dz=0)`,
 `radial(count, radius=0)`, `place_z0(z=0)` (alias `align_z0`), `center()`,
 `subdivide(levels=1)` (alias `subdiv`, Catmull-Clark; `tris x6` per level, stays watertight),
+`uv(padding=0.01)` (smart-project UV unwrap, exports glTF `TEXCOORD_0`; call it last),
 `material(preset="plastic", color="", metallic=..., roughness=...)`,
 `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))`.
 
