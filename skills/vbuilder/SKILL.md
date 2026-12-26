@@ -7,10 +7,28 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Binary lookup
 
-- Prefer `build/bin/vbuilder` in the repo. From BlackEngine it is `../vbuilder/build/bin/vbuilder`.
-- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (headless) or `-WithGui` (GUI).
+- CLI-first: vbuilder needs no GUI. Prefer `build/bin/vbuilder` in the repo (from BlackEngine: `../vbuilder/build/bin/vbuilder`).
+- Build pure AOT if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (outputs `build/bin/vbuilder`, `--no-plugins`).
+- Hybrid AOT (native host + plugin host, host builds only): `-Plugins -SkipTests` → `build/bin-hybrid/vbuilder`. Cross builds always use `--no-plugins`.
+- Source interpreter: `wang run src/main.wang -- <args>` (slow cold start; give heavy CSG ample timeout). `-Backend vm` WBC bundles are upstream-blocked (`E_WBC_INCOMPLETE`).
+- Linux baseline: Ubuntu 24.04 LTS minimum (glibc ≥ 2.39); musl static cross CLI runs on any Linux. GUI is deferred and would reuse `wang-gui` (Metal/DX12), never custom window code.
+- Full E2E matrix: `pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder` (or `-WangExe ... -InterpEntry src/main.wang -TimeoutSec 900`).
 - Always run `vbuilder spec` first for the machine spec; read `docs/spec.md` for the full
-  reference.
+  reference, `vbuilder spec plugins` / `docs/plugins.md` for plugins and coexistence.
+- Prefer precise edits over whole-file rewrites: `vbuilder session status <file> --json` →
+  MCP `scene_state` → `vbuilder patch <file> --apply <patch.json>` (or MCP `patch`) with
+  `base_rev`; handle `E_CONFLICT` by rebasing on human/GUI edits.
+- Plugins: native `.wang` (`runtime: "wang"`, hot reload per call) is the default; optional
+  WASM sandbox (`runtime: "wasm"`) uses capability-gated `vb:host/*` imports. Install from
+  git/HTTP via `vbuilder plugin install <url> --as <id> --grant <caps>`; never auto-grant.
+  Both are driven via `vbuilder plugin ...` and MCP `plugin_*` / contributed `mcpTools`.
+- Human GUI: `pwsh ./scripts/build.ps1 -WithGui` then `./build/bin/vbuilder-gui <file>`;
+  Outline/Edit/Session/Plugins/Blender inspector tabs show exact lines and patch locators.
+- What vbuilder replaces vs Blender: `vbuilder compare blender --json` (docs/blender-comparison.md).
+- Game assets: canonical glTF 2.0 RH Y-up meters; `--target blackengine|unity|ue5` solves axes,
+  units, handedness, winding, pivot and manifest: `vbuilder export hero.vbuilder --target ue5 --profile character --out hero.glb`.
+  Generate `vbuilder asset human --height 180` (23 parts + sockets) or `vbuilder asset tilekit --grid 200` (地编).
+  Coordinate table: `vbuilder spec coords`; full guide: docs/game-assets.md.
 
 ## Core loop
 

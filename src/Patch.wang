@@ -1,0 +1,443 @@
+// Precise, revision-checked script editing for headless agents (vbuilder.patch/1).
+// Edits target stable semantic locators (let name, part name, pipeline stage index,
+// check index, exact line) rather than brittle full-file rewrites. Compare-and-swap
+// against .vbuilder/session.json prevents clobbering human GUI edits.
+import os;
+import fs;
+import "FsUtil.wang" as fsutil;
+import "Session.wang" as session;
+
+pub class LineBuf {
+    lines: List<string>;
+    trailing_nl: bool;
+
+    pub fn len() -> int32 { return self.lines.Len(); }
+    pub fn get(i: int32) -> string { return self.lines.Get(i); }
+    pub fn set(i: int32, s: string) { self.lines.Set(i, s); }
+    pub fn push(s: string) { self.lines.Push(s); }
+    pub fn insert(i: int32, s: string) { self.lines.Insert(i, s); }
+    pub fn remove(i: int32) { self.lines.Remove(i); }
+
+    pub fn to_text() -> string {
+        var out = "";
+        for i in 0..self.lines.Len() {
+            if (i > 0) { out += "\n"; }
+            out += self.lines.Get(i);
+        }
+        if (self.trailing_nl) { out += "\n"; }
+        return out;
+    }
+}
+
+pub fn lines_from(src: string) -> LineBuf {
+    let lb = new LineBuf { lines: List.New(), trailing_nl: src.EndsWith("\n") };
+    let parts = src.Split("\n");
+    var n = parts.Len();
+    if (n > 0 && parts.Get(n - 1) == "" && lb.trailing_nl) { n -= 1; }
+    for i in 0..n { lb.push(parts.Get(i)); }
+    return lb;
+}
+
+fn stripped(s: string) -> string {
+    var t = s;
+    if (t.EndsWith("\r")) { t = t.Substr(0, t.Len() - 1); }
+    let hash = t.IndexOf(r#"#"#);
+    if (hash >= 0) { t = t.Substr(0, hash); }
+    return t.Trim();
+}
+
+fn leading_ws(s: string) -> string {
+    var i: int32 = 0;
+    while (i < s.Len() && (s.Substr(i, 1) == " " || s.Substr(i, 1) == "\t")) { i += 1; }
+    return s.Substr(0, i);
+}
+
+fn is_stmt_start(s: string) -> bool {
+    let t = stripped(s);
+    return t.StartsWith("part ") || t.StartsWith("let ") || t.StartsWith("check ")
+        || t.StartsWith("units(") || t.StartsWith("group ") || t.StartsWith("join ")
+        || t.StartsWith("combine ") || t.StartsWith("array ") || t.StartsWith("radial ");
+}
+
+pub fn find_let(lb: LineBuf, name: string) -> int32 {
+    let prefix = "let " + name + " =";
+    for i in 0..lb.len() {
+        let t = stripped(lb.get(i));
+        if (t.StartsWith(prefix)) { return i; }
+        if (t.StartsWith("let ") && t.Contains("=")) {
+            let lhs = t.Substr(4, t.IndexOf("=") - 4).Trim();
+            if (lhs == name) { return i; }
+        }
+    }
+    return -1;
+}
+
+// Return start line of `part "name" = ...` (or -1).
+pub fn find_part(lb: LineBuf, name: string) -> int32 {
+    let needle = r#"""# + name + r#"""#;
+    for i in 0..lb.len() {
+        let t = stripped(lb.get(i));
+        if (t.StartsWith("part ") && t.Contains(needle)) {
+            let eq = t.IndexOf("=");
+            if (eq > 0 && t.Substr(5, eq - 5).Trim() == needle) { return i; }
+        }
+    }
+    return -1;
+}
+
+// Statement extent: from start until the next top-level statement start.
+pub fn stmt_end(lb: LineBuf, start: int32) -> int32 {
+    var end = start;
+    for i in start + 1..lb.len() {
+        if (is_stmt_start(lb.get(i))) { break; }
+        end = i;
+    }
+    return end;
+}
+
+pub fn part_rhs(lb: LineBuf, start: int32) -> string {
+    let first = stripped(lb.get(start));
+    let eq = first.IndexOf("=");
+    var out = "";
+    if (eq >= 0) { out = first.Substr(eq + 1, first.Len() - eq - 1).Trim(); }
+    for i in start + 1..stmt_end(lb, start) + 1 {
+        out += " " + stripped(lb.get(i));
+    }
+    return out.Trim();
+}
+
+// Split a pipeline on `|>` at paren/bracket/quote depth 0.
+pub fn split_pipeline(expr: string) -> List<string> {
+    let out: List<string> = List.New();
+    var depth: int32 = 0;
+    var in_str = false;
+    var start: int32 = 0;
+    var i: int32 = 0;
+    let dq = r#"""#;
+    let ob = r#"{"#;
+    let cb = r#"}"#;
+    while (i < expr.Len()) {
+        let ch = expr.Substr(i, 1);
+        if (in_str) {
+            if (ch == dq) { in_str = false; }
+        } else if (ch == dq) { in_str = true; }
+        else if (ch == "(" || ch == "[" || ch == ob) { depth += 1; }
+        else if (ch == ")" || ch == "]" || ch == cb) { depth -= 1; }
+        else if (depth == 0 && i + 2 <= expr.Len() && expr.Substr(i, 2) == "|>") {
+            out.Push(expr.Substr(start, i - start).Trim());
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.Push(expr.Substr(start, expr.Len() - start).Trim());
+    return out;
+}
+
+fn join_pipeline(stages: List<string>) -> string {
+    var out = "";
+    for i in 0..stages.Len() {
+        if (i > 0) { out += " |> "; }
+        out += stages.Get(i);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Patch application over an owned LineBuf. Returns error code "" on success.
+// ---------------------------------------------------------------------------
+
+pub fn apply_edits(lb: LineBuf, edits: json) -> string {
+    if (Json.Type(edits) != "array") { return "E_PATCH_FORMAT"; }
+    let count = Json.Len(edits);
+    for k in 0..count {
+        let e = Json.Get(edits, "[" + ToString(k) + "]");
+        let op = Json.AsString(Json.Get(e, "op"));
+        var anchor = "";
+        if (Json.Has(e, "anchor")) { anchor = Json.AsString(Json.Get(e, "anchor")); }
+        var err = "";
+
+        if (op == "set_let") {
+            let name = Json.AsString(Json.Get(e, "name"));
+            let rhs = Json.AsString(Json.Get(e, "value"));
+            let idx = find_let(lb, name);
+            if (idx < 0) { return "E_PATCH_UNKNOWN:let:" + name; }
+            if (anchor != "" && !lb.get(idx).Contains(anchor)) { return "E_PATCH_ANCHOR:let:" + name; }
+            var comment = "";
+            let orig = lb.get(idx);
+            let hp = orig.IndexOf(r#"#"#);
+            if (hp >= 0) { comment = " " + orig.Substr(hp, orig.Len() - hp); }
+            lb.set(idx, leading_ws(orig) + "let " + name + " = " + rhs + comment);
+        } else if (op == "set_units") {
+            let u = Json.AsString(Json.Get(e, "units"));
+            var idx: int32 = -1;
+            for i in 0..lb.len() { if (stripped(lb.get(i)).StartsWith("units(")) { idx = i; } }
+            if (idx >= 0) { lb.set(idx, "units(\"" + u + "\")"); }
+            else { lb.insert(0, "units(\"" + u + "\")"); }
+        } else if (op == "set_part_expr" || op == "set_stage" || op == "insert_stage" || op == "remove_stage") {
+            let pname = Json.AsString(Json.Get(e, "part"));
+            let start = find_part(lb, pname);
+            if (start < 0) { return "E_PATCH_UNKNOWN:part:" + pname; }
+            let end = stmt_end(lb, start);
+            if (anchor != "" && !part_rhs(lb, start).Contains(anchor)) { return "E_PATCH_ANCHOR:part:" + pname; }
+            var stages = split_pipeline(part_rhs(lb, start));
+            var insert_at: int32 = 0;
+            if (op != "set_part_expr") { insert_at = Json.AsI64(Json.Get(e, "index")) as int32; }
+            if (op == "set_part_expr") {
+                stages = split_pipeline(Json.AsString(Json.Get(e, "expr")));
+            } else if (op == "set_stage") {
+                if (insert_at < 1 || insert_at >= stages.Len()) { return "E_PATCH_INDEX:stage:" + ToString(insert_at as int64); }
+                let st = Json.AsString(Json.Get(e, "stage"));
+                if (st == "") {
+                    let op_name = Json.AsString(Json.Get(e, "op_name"));
+                    let args = Json.AsString(Json.Get(e, "args"));
+                    stages.Set(insert_at, op_name + "(" + args + ")");
+                } else { stages.Set(insert_at, st); }
+            } else if (op == "insert_stage") {
+                if (insert_at < 1 || insert_at > stages.Len()) { return "E_PATCH_INDEX:stage:" + ToString(insert_at as int64); }
+                stages.Insert(insert_at, Json.AsString(Json.Get(e, "stage")));
+            } else {
+                if (insert_at < 1 || insert_at >= stages.Len()) { return "E_PATCH_INDEX:stage:" + ToString(insert_at as int64); }
+                stages.Remove(insert_at);
+            }
+            let line = leading_ws(lb.get(start)) + "part \"" + pname + "\" = " + join_pipeline(stages);
+            lb.set(start, line);
+            for i in start + 1..end + 1 { lb.remove(start + 1); }
+        } else if (op == "insert_part" || op == "remove_part") {
+            let pname = Json.AsString(Json.Get(e, "name"));
+            if (op == "remove_part") {
+                let start = find_part(lb, pname);
+                if (start < 0) { return "E_PATCH_UNKNOWN:part:" + pname; }
+                let end = stmt_end(lb, start);
+                for i in start..end + 1 { lb.remove(start); }
+            } else {
+                let expr = Json.AsString(Json.Get(e, "expr"));
+                let after = Json.AsString(Json.Get(e, "after"));
+                var at: int32 = -1;
+                if (after != "" && after != "end") {
+                    let s = find_part(lb, after);
+                    if (s < 0) { return "E_PATCH_UNKNOWN:after:" + after; }
+                    at = stmt_end(lb, s) + 1;
+                } else {
+                    var last_part_end: int32 = -1;
+                    for i in 0..lb.len() {
+                        let t = stripped(lb.get(i));
+                        if (t.StartsWith("part ")) { last_part_end = stmt_end(lb, i); }
+                    }
+                    at = last_part_end + 1;
+                    if (last_part_end < 0) { at = lb.len(); }
+                }
+                lb.insert(at, "part \"" + pname + "\" = " + expr);
+            }
+        } else if (op == "insert_check" || op == "set_check") {
+            let expr = Json.AsString(Json.Get(e, "expr"));
+            var idx: int32 = -1;
+            if (op == "set_check") {
+                let n = Json.AsI64(Json.Get(e, "index")) as int32;
+                var c: int32 = 0;
+                for i in 0..lb.len() {
+                    if (stripped(lb.get(i)).StartsWith("check ")) {
+                        if (c == n) { idx = i; }
+                        c += 1;
+                    }
+                }
+                if (idx < 0) { return "E_PATCH_INDEX:check:" + ToString(n as int64); }
+                lb.set(idx, expr);
+            } else {
+                lb.push(expr);
+            }
+        } else if (op == "replace_line" || op == "insert_before" || op == "insert_after" || op == "delete_lines") {
+            let line_no = Json.AsI64(Json.Get(e, "line")) as int32;
+            let idx = line_no - 1;
+            if (op == "delete_lines") {
+                let start = Json.AsI64(Json.Get(e, "start")) as int32 - 1;
+                let stop = Json.AsI64(Json.Get(e, "end")) as int32 - 1;
+                if (start < 0 || stop < start || stop >= lb.len()) { return "E_PATCH_INDEX:lines"; }
+                for i in start..stop + 1 { lb.remove(start); }
+            } else if (idx < 0 || idx >= lb.len()) {
+                return "E_PATCH_INDEX:line:" + ToString(line_no as int64);
+            } else if (op == "replace_line") {
+                if (anchor != "" && !lb.get(idx).Contains(anchor)) { return "E_PATCH_ANCHOR:line:" + ToString(line_no as int64); }
+                lb.set(idx, Json.AsString(Json.Get(e, "text")));
+            } else if (op == "insert_before") {
+                lb.insert(idx, Json.AsString(Json.Get(e, "text")));
+            } else {
+                lb.insert(idx + 1, Json.AsString(Json.Get(e, "text")));
+            }
+        } else {
+            return "E_PATCH_OP:" + op;
+        }
+        if (err != "") { return err; }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic line diff with exact 1-based line numbers.
+// ---------------------------------------------------------------------------
+
+pub fn diff_json(before: string, after: string) -> string {
+    let a = lines_from(before);
+    let b = lines_from(after);
+    var prefix: int32 = 0;
+    while (prefix < a.len() && prefix < b.len() && a.get(prefix) == b.get(prefix)) { prefix += 1; }
+    var suffix: int32 = 0;
+    while (suffix < a.len() - prefix && suffix < b.len() - prefix
+        && a.get(a.len() - 1 - suffix) == b.get(b.len() - 1 - suffix)) { suffix += 1; }
+    let arr = Json.Array();
+    var diff = "@@ -" + ToString((prefix + 1) as int64) + "," + ToString((a.len() - prefix - suffix) as int64)
+        + " +" + ToString((prefix + 1) as int64) + "," + ToString((b.len() - prefix - suffix) as int64) + " @@\n";
+    for i in prefix..a.len() - suffix {
+        let c = Json.Object();
+        Json.Set(c, "op", Json.FromString("-"));
+        Json.Set(c, "line", Json.FromI64((i + 1) as int64));
+        Json.Set(c, "text", Json.FromString(a.get(i)));
+        Json.Push(arr, c);
+        diff += "-" + a.get(i) + "\n";
+    }
+    for i in prefix..b.len() - suffix {
+        let c = Json.Object();
+        Json.Set(c, "op", Json.FromString("+"));
+        Json.Set(c, "line", Json.FromI64((i + 1) as int64));
+        Json.Set(c, "text", Json.FromString(b.get(i)));
+        Json.Push(arr, c);
+        diff += "+" + b.get(i) + "\n";
+    }
+    let out = Json.Object();
+    Json.Set(out, "changes", arr);
+    Json.Set(out, "diff", Json.FromString(diff));
+    return Json.Stringify(out);
+}
+
+// Structured scene outline for agent-side precise planning.
+pub fn scene_outline_json(src: string) -> string {
+    let lb = lines_from(src);
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.scene.state/1"));
+    let vars = Json.Object();
+    let parts = Json.Array();
+    let checks = Json.Array();
+    var units = "";
+    for i in 0..lb.len() {
+        let raw = lb.get(i);
+        let t = stripped(raw);
+        if (t.StartsWith("units(")) { units = t; }
+        else if (t.StartsWith("let ")) {
+            let eq = t.IndexOf("=");
+            if (eq > 4) {
+                let k = t.Substr(4, eq - 4).Trim();
+                let v = t.Substr(eq + 1, t.Len() - eq - 1).Trim();
+                Json.Set(vars, k, Json.FromString(v));
+            }
+        } else if (t.StartsWith("part ")) {
+            let eq = t.IndexOf("=");
+            if (eq > 5) {
+                let pname = quoted_part_name(t.Substr(5, eq - 5));
+                let o = Json.Object();
+                Json.Set(o, "name", Json.FromString(pname));
+                Json.Set(o, "line", Json.FromI64((i + 1) as int64));
+                let stages = split_pipeline(part_rhs(lb, i));
+                let sa = Json.Array();
+                for j in 0..stages.Len() { Json.Push(sa, Json.FromString(stages.Get(j))); }
+                Json.Set(o, "stages", sa);
+                Json.Set(o, "stage_count", Json.FromI64(stages.Len() as int64));
+                Json.Push(parts, o);
+            }
+        } else if (t.StartsWith("check ")) {
+            let co = Json.Object();
+            Json.Set(co, "line", Json.FromI64((i + 1) as int64));
+            Json.Set(co, "expr", Json.FromString(t));
+            Json.Push(checks, co);
+        }
+    }
+    Json.Set(doc, "units", Json.FromString(units));
+    Json.Set(doc, "let_vars", vars);
+    Json.Set(doc, "parts", parts);
+    Json.Set(doc, "checks", checks);
+    return Json.Stringify(doc);
+}
+
+fn quoted_part_name(s: string) -> string {
+    let q = r#"""#;
+    let a = s.IndexOf(q);
+    if (a < 0) { return ""; }
+    let b = s.Substr(a + 1, s.Len() - a - 1).IndexOf(q);
+    if (b < 0) { return ""; }
+    return s.Substr(a + 1, b - a - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Public patch facade (CAS + atomic write + session journal).
+// ---------------------------------------------------------------------------
+
+pub class PatchOutcome {
+    ok: bool;
+    code: string;
+    message: string;
+    json_text: string;
+}
+
+fn patch_out(ok: bool, code: string, message: string, doc_in: json) -> PatchOutcome {
+    var doc = doc_in;
+    if (Json.Type(doc) == "null") { doc = Json.Object(); }
+    Json.Set(doc, "schema", Json.FromString("vbuilder.patch/1"));
+    Json.Set(doc, "ok", Json.FromBool(ok));
+    if (!ok) {
+        let e = Json.Object();
+        Json.Set(e, "code", Json.FromString(code));
+        Json.Set(e, "message", Json.FromString(message));
+        Json.Set(doc, "error", e);
+    }
+    return new PatchOutcome { ok: ok, code: code, message: message, json_text: Json.Stringify(doc) };
+}
+
+pub fn apply_patch_doc(root: string, path: string, patch: json) -> PatchOutcome {
+    let st = session.sync_session(root, path);
+    if (!st.ok) { return patch_out(false, st.code, st.message, Json.Object()); }
+    var base_rev: int64 = 0;
+    var base_sha = "";
+    var actor = "agent";
+    var dry_run = false;
+    if (Json.Has(patch, "base_rev")) { base_rev = Json.AsI64(Json.Get(patch, "base_rev")); }
+    if (Json.Has(patch, "base_sha256")) { base_sha = Json.AsString(Json.Get(patch, "base_sha256")); }
+    if (Json.Has(patch, "actor")) { actor = Json.AsString(Json.Get(patch, "actor")); }
+    if (Json.Has(patch, "dry_run")) { dry_run = Json.AsBool(Json.Get(patch, "dry_run")); }
+    if (!session.check_cas(st, base_rev, base_sha)) {
+        let doc = Json.Object();
+        Json.Set(doc, "path", Json.FromString(fsutil.abs_path(path)));
+        Json.Set(doc, "expected_rev", Json.FromI64(base_rev));
+        Json.Set(doc, "current_rev", Json.FromI64(st.rev));
+        Json.Set(doc, "current_actor", Json.FromString(st.actor));
+        Json.Set(doc, "current_sha256", Json.FromString(st.sha256));
+        return patch_out(false, "E_CONFLICT", "session changed (rev " + ToString(st.rev) + " by " + st.actor + "); rebase by reading the latest file and setting base_rev", doc);
+    }
+    if (!Json.Has(patch, "edits")) { return patch_out(false, "E_PATCH_FORMAT", "patch requires edits array", Json.Object()); }
+    let before = fsutil.read_text(path);
+    let lb = lines_from(before);
+    let err = apply_edits(lb, Json.Get(patch, "edits"));
+    if (err != "") {
+        return patch_out(false, err, "precise edit locator failed; script was not modified", Json.Object());
+    }
+    let after = lb.to_text();
+    let after_sha = session.sha256_text(after);
+    let dj = Json.Parse(diff_json(before, after));
+    let doc = Json.Object();
+    Json.Set(doc, "path", Json.FromString(fsutil.abs_path(path)));
+    Json.Set(doc, "actor", Json.FromString(actor));
+    Json.Set(doc, "base_rev", Json.FromI64(st.rev));
+    Json.Set(doc, "base_sha256", Json.FromString(st.sha256));
+    Json.Set(doc, "after_sha256", Json.FromString(after_sha));
+    Json.Set(doc, "ops", Json.FromI64(Json.Len(Json.Get(patch, "edits"))));
+    Json.Set(doc, "changes", Json.Get(dj, "changes"));
+    Json.Set(doc, "diff", Json.Get(dj, "diff"));
+    Json.Set(doc, "dry_run", Json.FromBool(dry_run));
+    if (dry_run || after == before) {
+        Json.Set(doc, "rev", Json.FromI64(st.rev));
+        return patch_out(true, "", "", doc);
+    }
+    fsutil.write_text_atomic(path, after);
+    let next_rev = session.commit_revision(root, st, after_sha, actor, "patch", Json.Len(Json.Get(patch, "edits")), Json.AsString(Json.Get(dj, "diff")));
+    Json.Set(doc, "rev", Json.FromI64(next_rev));
+    return patch_out(true, "", "", doc);
+}

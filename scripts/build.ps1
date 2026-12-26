@@ -2,6 +2,9 @@
 param(
     [string]$WangExe = "",
     [string]$Target = "",
+    [ValidateSet('native','vm')]
+    [string]$Backend = 'native',
+    [switch]$Plugins,
     [switch]$WithGui,
     [switch]$SkipTests,
     [switch]$Force
@@ -36,7 +39,23 @@ if ($WithGui -and ($Target -eq 'linux' -or $Target -eq 'linux-arm64' -or $Target
     exit 1
 }
 
-$binDir = if ($Target -eq '') { 'build/bin' } else { Join-Path 'build' $Target 'bin' }
+if ($Plugins -and $Backend -ne 'native') {
+    Write-Error "-Plugins (hybrid AOT with hot-plugin host) requires '-Backend native'."
+    exit 1
+}
+if ($Plugins -and $isCrossTarget) {
+    Write-Error "Hybrid AOT with plugin host (-Plugins) is only supported for native host builds; Wang cross builds require --no-plugins. Omit -Plugins for pure cross AOT."
+    exit 1
+}
+
+# Output layout keeps the default pure AOT CLI at build/bin for compatibility;
+# non-default local execution modes land in separate directories.
+$defaultPureAot = ($Target -eq '' -and $Backend -eq 'native' -and -not $Plugins)
+$binDir = if ($defaultPureAot) { 'build/bin' }
+    elseif ($Target -eq '' -and $Plugins) { 'build/bin-hybrid' }
+    elseif ($Target -eq '') { 'build/bin-vm' }
+    elseif ($Backend -eq 'vm') { Join-Path 'build' ($Target + '-vm') 'bin' }
+    else { Join-Path 'build' $Target 'bin' }
 $guiDir = if ($Target -eq '') { 'build/gui' } else { Join-Path 'build' $Target 'gui' }
 
 # Cross-compiling to Linux from a non-Linux host needs a real cross C compiler.
@@ -80,7 +99,9 @@ try {
     if ($LASTEXITCODE -ne 0) { Write-Error "wang get . failed ($LASTEXITCODE)"; exit 1 }
 
     $cliOut = Join-Path $repoRoot $binDir
-    $cliArgs = @('build-bin', 'src/main.wang', '--backend', 'native', '--no-plugins')
+    if (Test-Path $cliOut) { Remove-Item -Recurse -Force $cliOut }
+    $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
+    if ($Backend -eq 'native' -and -not $Plugins) { $cliArgs += '--no-plugins' }
     if ($Target -ne '') { $cliArgs += @('--target', $Target) }
     $cliArgs += @('-o', $cliOut)
     & $wang @cliArgs
@@ -93,7 +114,9 @@ try {
 
     $guiBuilt = $false
     if ($WithGui) {
+        if ($Backend -ne 'native') { Write-Error "-WithGui requires '-Backend native'."; exit 1 }
         $guiOut = Join-Path $repoRoot $guiDir
+        if (Test-Path $guiOut) { Remove-Item -Recurse -Force $guiOut }
         $guiArgs = @('build-bin', 'src/gui.wang', '--backend', 'native', '--no-plugins')
         if ($Target -ne '') { $guiArgs += @('--target', $Target) }
         $guiArgs += @('-o', $guiOut)
@@ -182,6 +205,9 @@ gui = { git = "$guiRepo", tag = "$guiTag" }
         binary = $cliBin
         gui = $guiBuilt
         target = $(if ($Target -eq '') { 'host' } else { $Target })
+        backend = $Backend
+        plugins = [bool]$Plugins
+        mode = $(if ($Backend -eq 'vm') { 'vm-bundle' } elseif ($Plugins) { 'hybrid-aot' } else { 'pure-aot' })
         smoke = $(if ($isCrossTarget) { 'skipped-cross-target' } else { 'passed' })
     } | ConvertTo-Json -Compress
     Write-Host $status

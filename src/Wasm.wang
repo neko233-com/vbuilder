@@ -1,0 +1,1588 @@
+// vb:wasm/1 — pure-Wang WebAssembly v1 core-module parser, validator and interpreter.
+// Inspired by OpenIDEA's plugin runtime: one isolated store per plugin, fuel + memory
+// limits, no ambient FS/net/process/env, all host effects through capability-gated imports.
+// This module has no GUI imports and never touches the network or subprocesses.
+import os;
+import fs;
+import binary;
+import "FsUtil.wang" as fsutil;
+import "Script.wang" as script;
+import "Diagnostics.wang" as diag;
+
+// ---------------------------------------------------------------------------
+// Public value / error / policy types
+// ---------------------------------------------------------------------------
+
+pub class WVal {
+    kind: int32; // 0=i32, 1=i64, 2=f32, 3=f64
+    i: int64;
+    f: float64;
+
+    pub fn as_i64() -> int64 {
+        if (self.kind == 3) { return Math.Float64ToBits(self.f) as int64; }
+        if (self.kind == 2) { return self.i; }
+        return self.i;
+    }
+    pub fn clone() -> WVal {
+        return new WVal { kind: self.kind, i: self.i, f: self.f };
+    }
+}
+
+pub fn mk_i32(v: int64) -> WVal { return new WVal { kind: 0, i: s32(v), f: 0.0 }; }
+pub fn mk_i64(v: int64) -> WVal { return new WVal { kind: 1, i: v, f: 0.0 }; }
+pub fn mk_f32(v: float64) -> WVal { return new WVal { kind: 2, i: Math.Float32ToBits(v as float32) as int64, f: v }; }
+pub fn mk_f64(v: float64) -> WVal { return new WVal { kind: 3, i: 0, f: v }; }
+
+pub class WasmError {
+    code: string;
+    message: string;
+}
+
+fn werr(code: string, message: string) -> WasmError {
+    return new WasmError { code: code, message: message };
+}
+
+// Import/export and instruction tables -------------------------------------
+
+pub class WImport {
+    module: string;
+    field: string;
+    kind: int32; // 0=func, 1=table, 2=memory, 3=global
+    type_idx: int32;
+}
+
+pub class WGlobal {
+    val_type: int32;
+    mutable: bool;
+    init: WVal;
+}
+
+pub class WExport {
+    name: string;
+    kind: int32;
+    index: int32;
+}
+
+pub class WDataSeg {
+    mem_idx: int32;
+    offset: int64;
+    data: bytes;
+}
+
+pub class WFunc {
+    type_idx: int32;
+    locals: List<int32>; // value types for declared locals
+    body: List<WInstr>;
+    raw_len: int32;
+}
+
+pub class WInstr {
+    op: int32;
+    a: int64; // primary immediate (index / const / else_pc)
+    b: int64; // secondary immediate (end_pc / mem offset)
+    c: int64; // reserved
+}
+
+pub class WasmModule {
+    types: List<List<int32>>; // [params..., 0xfe separator, results...] -> use WType instead
+    type_params: List<List<int32>>;
+    type_results: List<List<int32>>;
+    imports: List<WImport>;
+    func_types: List<int32>;
+    mem_min: int32;
+    mem_max: int32;
+    has_memory: bool;
+    globals: List<WGlobal>;
+    exports: List<WExport>;
+    start_fn: int32;
+    funcs: List<WFunc>;
+    data: List<WDataSeg>;
+    import_func_count: int32;
+    wasm_bytes: int64;
+}
+
+// Capability grants are strings such as "log", "script:eval", "fs:read".
+// All host functions are denied unless their capability appears in grants.
+pub class HostCtx {
+    grants: List<string>;
+    workspace: string;
+    args_json: string;
+    result_json: string;
+    eval_report: string;
+    logs: List<string>;
+    errors: List<string>;
+    denied: List<string>;
+    max_result_bytes: int32;
+
+    pub fn has(cap: string) -> bool {
+        for i in 0..self.grants.Len() {
+            if (self.grants.Get(i) == cap) { return true; }
+        }
+        return false;
+    }
+}
+
+pub fn wres_error(code: string, message: string, fuel_used: int64) -> WasmResult {
+    return wres_err(code, message, fuel_used);
+}
+
+pub fn new_host_ctx() -> HostCtx {
+    return new HostCtx {
+        grants: List.New(), workspace: "", args_json: "", result_json: "",
+        eval_report: "", logs: List.New(), errors: List.New(), denied: List.New(),
+        max_result_bytes: 1048576
+    };
+}
+
+pub class WasmResult {
+    ok: bool;
+    code: string;
+    message: string;
+    values: List<WVal>;
+    fuel_used: int64;
+}
+
+pub fn wres_ok(values: List<WVal>, fuel_used: int64) -> WasmResult {
+    let copy: List<WVal> = List.New();
+    for i in 0..values.Len() { copy.Push(values.Get(i).clone()); }
+    return new WasmResult { ok: true, code: "", message: "", values: copy, fuel_used: fuel_used };
+}
+
+fn wres_err(code: string, message: string, fuel_used: int64) -> WasmResult {
+    let e: List<WVal> = List.New();
+    return new WasmResult { ok: false, code: code, message: message, values: e, fuel_used: fuel_used };
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic primitives (Wang has no bitwise operators; all bit ops are
+// implemented with checked division/modulo over unsigned 32/64-bit integers).
+// ---------------------------------------------------------------------------
+
+fn bool_i64(cond: bool) -> int64 {
+    if (cond) { return 1; }
+    return 0;
+}
+
+fn u32(v: int64) -> int64 {
+    if (v < 0) { return v + 4294967296; }
+    return v;
+}
+
+fn s32(v: int64) -> int64 {
+    let u = u32(v);
+    if (u >= 2147483648) { return u - 4294967296; }
+    return u;
+}
+
+fn pow2(n: int32) -> int64 {
+    var r: int64 = 1;
+    for i in 0..n { r *= 2; }
+    return r;
+}
+
+fn bit_and_byte(x: int64, y: int64) -> int64 {
+    var a = x; var b = y; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        if (a % 2 == 1 && b % 2 == 1) { v += p; }
+        a = a / 2; b = b / 2; p *= 2;
+    }
+    return v;
+}
+
+fn bit_or_byte(x: int64, y: int64) -> int64 {
+    var a = x; var b = y; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        if (a % 2 == 1 || b % 2 == 1) { v += p; }
+        a = a / 2; b = b / 2; p *= 2;
+    }
+    return v;
+}
+
+fn bit_xor_byte(x: int64, y: int64) -> int64 {
+    var a = x; var b = y; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        if ((a % 2 == 1) != (b % 2 == 1)) { v += p; }
+        a = a / 2; b = b / 2; p *= 2;
+    }
+    return v;
+}
+
+fn bit_and32(a: int64, b: int64) -> int64 {
+    var x = u32(a); var y = u32(b); var v: int64 = 0; var p: int64 = 1;
+    for i in 0..4 {
+        v += bit_and_byte(x % 256, y % 256) * p;
+        x = x / 256; y = y / 256; p *= 256;
+    }
+    return s32(v);
+}
+
+fn bit_or32(a: int64, b: int64) -> int64 {
+    var x = u32(a); var y = u32(b); var v: int64 = 0; var p: int64 = 1;
+    for i in 0..4 {
+        v += bit_or_byte(x % 256, y % 256) * p;
+        x = x / 256; y = y / 256; p *= 256;
+    }
+    return s32(v);
+}
+
+fn bit_xor32(a: int64, b: int64) -> int64 {
+    var x = u32(a); var y = u32(b); var v: int64 = 0; var p: int64 = 1;
+    for i in 0..4 {
+        v += bit_xor_byte(x % 256, y % 256) * p;
+        x = x / 256; y = y / 256; p *= 256;
+    }
+    return s32(v);
+}
+
+fn bit_and64(a: int64, b: int64) -> int64 {
+    var x = a; var y = b; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        v += bit_and_byte(x % 256, y % 256) * p;
+        x = (x - (x % 256)) / 256;
+        y = (y - (y % 256)) / 256;
+        p *= 256;
+    }
+    return v;
+}
+
+fn bit_or64(a: int64, b: int64) -> int64 {
+    var x = a; var y = b; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        v += bit_or_byte(x % 256, y % 256) * p;
+        x = (x - (x % 256)) / 256;
+        y = (y - (y % 256)) / 256;
+        p *= 256;
+    }
+    return v;
+}
+
+fn bit_xor64(a: int64, b: int64) -> int64 {
+    var x = a; var y = b; var v: int64 = 0; var p: int64 = 1;
+    for i in 0..8 {
+        v += bit_xor_byte(x % 256, y % 256) * p;
+        x = (x - (x % 256)) / 256;
+        y = (y - (y % 256)) / 256;
+        p *= 256;
+    }
+    return v;
+}
+
+fn shl32(a: int64, shift: int32) -> int64 {
+    let s = shift % 32;
+    if (s == 0) { return s32(a); }
+    return s32(u32(a) * pow2(s) % 4294967296);
+}
+
+fn shr32_u(a: int64, shift: int32) -> int64 {
+    let s = shift % 32;
+    if (s == 0) { return s32(a); }
+    return s32(u32(a) / pow2(s));
+}
+
+fn shr32_s(a: int64, shift: int32) -> int64 {
+    let s = shift % 32;
+    if (s == 0) { return s32(a); }
+    let d = pow2(s);
+    let x = s32(a);
+    var q = x / d;
+    if (x < 0 && x % d != 0) { q -= 1; }
+    return s32(q);
+}
+
+fn rotl32(a: int64, shift: int32) -> int64 {
+    let s = shift % 32;
+    if (s == 0) { return s32(a); }
+    return bit_or32(shl32(a, s), shr32_u(a, 32 - s));
+}
+
+fn rotr32(a: int64, shift: int32) -> int64 {
+    let s = shift % 32;
+    if (s == 0) { return s32(a); }
+    return bit_or32(shr32_u(a, s), shl32(a, 32 - s));
+}
+
+fn clz32(a: int64) -> int64 {
+    var v = u32(a);
+    if (v == 0) { return 32; }
+    var n: int64 = 0;
+    while (v < 2147483648) { v *= 2; n += 1; }
+    return n;
+}
+
+fn ctz32(a: int64) -> int64 {
+    var v = u32(a);
+    if (v == 0) { return 32; }
+    var n: int64 = 0;
+    while (v % 2 == 0) { v = v / 2; n += 1; }
+    return n;
+}
+
+fn popcnt32(a: int64) -> int64 {
+    var v = u32(a);
+    var n: int64 = 0;
+    while (v > 0) { n += v % 2; v = v / 2; }
+    return n;
+}
+
+fn u64_hi(a: int64) -> int64 { return (a - (a % 4294967296)) / 4294967296; }
+fn u64_lo(a: int64) -> int64 { return a % 4294967296; }
+
+fn shl64(a: int64, shift: int32) -> int64 {
+    let s = shift % 64;
+    return u64_lo(a * pow2(s));
+}
+
+fn shr64_u(a: int64, shift: int32) -> int64 {
+    let s = shift % 64;
+    return (a - (a % pow2(s))) / pow2(s);
+}
+
+fn shr64_s(a: int64, shift: int32) -> int64 {
+    let s = shift % 64;
+    let d = pow2(s);
+    var q = a / d;
+    if (a < 0 && a % d != 0) { q -= 1; }
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+// LEB128 / primitive binary readers (window-checked, canonical-checked)
+// ---------------------------------------------------------------------------
+
+pub class ReadRes {
+    ok: bool;
+    code: string;
+    value: int64;
+    next: int32;
+}
+
+fn rfail(code: string, pos: int32) -> ReadRes {
+    return new ReadRes { ok: false, code: code, value: 0, next: pos };
+}
+
+fn read_uleb(data: bytes, pos: int32, max_bits: int32) -> ReadRes {
+    let n = data.Len();
+    var result: int64 = 0;
+    var shift: int32 = 0;
+    var i = pos;
+    var count: int32 = 0;
+    while (i < n) {
+        let b = data[i] as int64;
+        if (count >= 10 || shift >= max_bits) { return rfail("E_WASM_LEB_OVERFLOW", pos); }
+        let payload = b % 128;
+        if (shift + 7 > max_bits && payload > 0) { return rfail("E_WASM_LEB_OVERFLOW", pos); }
+        result += payload * pow2(shift);
+        i += 1;
+        count += 1;
+        if (b < 128) {
+            if (count > 1 && payload == 0) { return rfail("E_WASM_LEB_NONCANONICAL", pos); }
+            return new ReadRes { ok: true, code: "", value: result, next: i };
+        }
+        shift += 7;
+    }
+    return rfail("E_WASM_EOF", pos);
+}
+
+fn read_sleb(data: bytes, pos: int32, max_bits: int32) -> ReadRes {
+    let n = data.Len();
+    var result: int64 = 0;
+    var shift: int32 = 0;
+    var i = pos;
+    var count: int32 = 0;
+    while (i < n) {
+        let b = data[i] as int64;
+        if (count >= 10 || shift >= max_bits) { return rfail("E_WASM_LEB_OVERFLOW", pos); }
+        let payload = b % 128;
+        result += payload * pow2(shift);
+        shift += 7;
+        i += 1;
+        count += 1;
+        if (b < 128) {
+            if (shift < max_bits && payload >= 64) { result -= pow2(shift); }
+            return new ReadRes { ok: true, code: "", value: result, next: i };
+        }
+    }
+    return rfail("E_WASM_EOF", pos);
+}
+
+fn read_name(data: bytes, pos: int32) -> ReadRes {
+    let ln = read_uleb(data, pos, 32);
+    if (!ln.ok) { return ln; }
+    let len = ln.value as int32;
+    if (len < 0 || len > data.Len() - ln.next) { return rfail("E_WASM_EOF", pos); }
+    return new ReadRes { ok: true, code: "", value: len as int64, next: ln.next + len };
+}
+
+fn name_at(data: bytes, pos: int32, len: int32) -> string {
+    let sb = Bytes.New(len);
+    for i in 0..len { sb[i] = data[pos + i] as int32; }
+    return sb.AsString();
+}
+
+fn read_fixed(data: bytes, pos: int32, width: int32) -> ReadRes {
+    if (pos < 0 || pos > data.Len() - width) { return rfail("E_WASM_EOF", pos); }
+    var v: int64 = 0;
+    var i: int32 = 0;
+    while (i < width) {
+        let b = data[pos + i] as int64;
+        v += b * pow2(8 * i);
+        i += 1;
+    }
+    return new ReadRes { ok: true, code: "", value: v, next: pos + width };
+}
+
+// Packed as min * 2^32 + max, where max == 65536 means "unbounded" (capped by host).
+fn read_limits(data: bytes, pos: int32) -> ReadRes {
+    if (pos >= data.Len()) { return rfail("E_WASM_EOF", pos); }
+    let flag = data[pos] as int32;
+    if (flag != 0 && flag != 1) { return rfail("E_WASM_LIMITS", pos); }
+    let mn = read_uleb(data, pos + 1, 32);
+    if (!mn.ok) { return mn; }
+    if (flag == 0) {
+        return new ReadRes { ok: true, code: "", value: mn.value * 4294967296 + 65536, next: mn.next };
+    }
+    let mx = read_uleb(data, mn.next, 32);
+    if (!mx.ok) { return mx; }
+    if (mx.value < mn.value) { return rfail("E_WASM_LIMITS", pos); }
+    return new ReadRes { ok: true, code: "", value: mn.value * 4294967296 + mx.value, next: mx.next };
+}
+
+pub class ConstRes {
+    ok: bool;
+    code: string;
+    cv: WVal;
+    next: int32;
+}
+
+fn read_const_expr(data: bytes, pos: int32, stop: int32) -> ConstRes {
+    if (pos >= stop) { return new ConstRes { ok: false, code: "E_WASM_EOF", cv: mk_i32(0), next: pos }; }
+    let op = data[pos] as int32;
+    var v = mk_i32(0);
+    var q = pos + 1;
+    if (op == 0x41) {
+        let r = read_sleb(data, q, 32);
+        if (!r.ok) { return new ConstRes { ok: false, code: r.code, cv: v, next: q }; }
+        v = mk_i32(r.value);
+        q = r.next;
+    } else if (op == 0x42) {
+        let r = read_sleb(data, q, 64);
+        if (!r.ok) { return new ConstRes { ok: false, code: r.code, cv: v, next: q }; }
+        v = mk_i64(r.value);
+        q = r.next;
+    } else if (op == 0x44) {
+        let r = read_fixed(data, q, 8);
+        if (!r.ok) { return new ConstRes { ok: false, code: r.code, cv: v, next: q }; }
+        v = mk_f64(Math.Float64FromBits(r.value as uint64));
+        q = r.next;
+    } else {
+        return new ConstRes { ok: false, code: "E_WASM_CONST_EXPR", cv: v, next: pos };
+    }
+    if (q >= stop || data[q] != 0x0b) { return new ConstRes { ok: false, code: "E_WASM_CONST_EXPR", cv: v, next: q }; }
+    return new ConstRes { ok: true, code: "", cv: v, next: q + 1 };
+}
+
+fn valid_valtype(t: int64) -> bool {
+    return t == 0x7f || t == 0x7e || t == 0x7d || t == 0x7c;
+}
+
+pub class VecRes {
+    ok: bool;
+    code: string;
+    next: int32;
+    items: List<int32>;
+}
+
+fn read_vec_types(data: bytes, pos: int32) -> VecRes {
+    let cnt = read_uleb(data, pos, 32);
+    if (!cnt.ok) { return new VecRes { ok: false, code: cnt.code, next: pos, items: List.New() }; }
+    var p = cnt.next;
+    let n = cnt.value as int32;
+    let out: List<int32> = List.New();
+    if (n > 1024) { return new VecRes { ok: false, code: "E_WASM_TOO_LARGE", next: pos, items: out }; }
+    for i in 0..n {
+        if (p >= data.Len()) { return new VecRes { ok: false, code: "E_WASM_EOF", next: p, items: out }; }
+        let t = data[p] as int64;
+        if (!valid_valtype(t)) { return new VecRes { ok: false, code: "E_WASM_VALTYPE", next: p, items: out }; }
+        out.Push(t as int32);
+        p += 1;
+    }
+    return new VecRes { ok: true, code: "", next: p, items: out };
+}
+
+// ---------------------------------------------------------------------------
+// Instruction decoder (validates opcode + immediate encoding upfront)
+// ---------------------------------------------------------------------------
+
+fn instr(op: int32, a: int64, b: int64) -> WInstr {
+    return new WInstr { op: op, a: a, b: b, c: 0 };
+}
+
+fn supported_op(op: int32) -> bool {
+    if (op >= 0x00 && op <= 0x02) { return true; }
+    if (op == 0x03 || op == 0x04 || op == 0x05 || op == 0x0b || op == 0x0c || op == 0x0d || op == 0x0f || op == 0x10) { return true; }
+    if (op == 0x1a || op == 0x1b) { return true; }
+    if (op >= 0x20 && op <= 0x24) { return true; }
+    if (op == 0x28 || op == 0x29 || op == 0x2b || op == 0x2c || op == 0x2d || op == 0x2f || op == 0x36 || op == 0x37 || op == 0x39 || op == 0x3a || op == 0x3b) { return true; }
+    if (op == 0x3f || op == 0x40) { return true; }
+    if (op == 0x41 || op == 0x42 || op == 0x44) { return true; }
+    if (op >= 0x45 && op <= 0x5a) { return true; }
+    if (op >= 0x61 && op <= 0x66) { return true; }
+    if (op >= 0x67 && op <= 0x8a) { return true; }
+    if (op >= 0x99 && op <= 0xa6) { return true; }
+    if (op == 0xa7 || op == 0xac || op == 0xad || op == 0xb7 || op == 0xb8 || op == 0xb9 || op == 0xba || op == 0xbc || op == 0xbf) { return true; }
+    if (op >= 0xc0 && op <= 0xc4) { return true; }
+    return false;
+}
+
+pub class Decoder {
+    code: List<WInstr>;
+    err: string;
+    err_pos: int32;
+
+    pub fn decode(data: bytes, start: int32, stop: int32, is_const: bool) -> bool {
+        self.code = List.New();
+        self.err = "";
+        self.err_pos = start;
+        let pend: List<int32> = List.New();
+        let pend_else: List<int32> = List.New();
+        var p = start;
+        while (p < stop) {
+            let op = data[p] as int32;
+            if (!supported_op(op)) {
+                self.err = "E_WASM_OPCODE";
+                self.err_pos = p;
+                return false;
+            }
+            if (is_const && op != 0x41 && op != 0x42 && op != 0x44 && op != 0x0b && op != 0x23) {
+                self.err = "E_WASM_CONST_EXPR";
+                self.err_pos = p;
+                return false;
+            }
+            let here = self.code.Len();
+            var a: int64 = 0;
+            var b: int64 = 0;
+            p += 1;
+            if (op == 0x02 || op == 0x03 || op == 0x04) {
+                if (p >= stop) { self.err = "E_WASM_EOF"; self.err_pos = p; return false; }
+                p += 1; // blocktype
+            }
+            if (op == 0x41) {
+                let r = read_sleb(data, p, 32);
+                if (!r.ok) { self.err = r.code; self.err_pos = p; return false; }
+                a = s32(r.value); p = r.next;
+            } else if (op == 0x42) {
+                let r = read_sleb(data, p, 64);
+                if (!r.ok) { self.err = r.code; self.err_pos = p; return false; }
+                a = r.value; p = r.next;
+            } else if (op == 0x44) {
+                let r = read_fixed(data, p, 8);
+                if (!r.ok) { self.err = r.code; self.err_pos = p; return false; }
+                a = r.value; p = r.next;
+            } else if (op == 0x0c || op == 0x0d || op == 0x10
+                || (op >= 0x20 && op <= 0x24) || op == 0x3f) {
+                let r = read_uleb(data, p, 32);
+                if (!r.ok) { self.err = r.code; self.err_pos = p; return false; }
+                a = r.value; p = r.next;
+            } else if (op == 0x28 || op == 0x29 || op == 0x2b || op == 0x2c || op == 0x2d
+                || op == 0x2f || op == 0x36 || op == 0x37 || op == 0x39 || op == 0x3a || op == 0x3b) {
+                let al = read_uleb(data, p, 32);
+                if (!al.ok) { self.err = al.code; self.err_pos = p; return false; }
+                let of = read_uleb(data, al.next, 32);
+                if (!of.ok) { self.err = of.code; self.err_pos = al.next; return false; }
+                if (al.value > 3) { self.err = "E_WASM_ALIGN"; self.err_pos = p; return false; }
+                a = of.value;
+                b = al.value;
+                p = of.next;
+            } else if (op == 0x40) {
+                if (p >= stop || data[p] != 0x00) { self.err = "E_WASM_EOF"; self.err_pos = p; return false; }
+                p += 1;
+            }
+            if (op == 0x02 || op == 0x03 || op == 0x04) {
+                pend.Push(here);
+                pend_else.Push(-1);
+            } else if (op == 0x05) {
+                if (pend.Len() == 0 || pend_else.Get(pend.Len() - 1) >= 0 || self.code.Get(pend.Get(pend.Len() - 1)).op != 0x04) {
+                    self.err = "E_WASM_STRUCTURE";
+                    self.err_pos = here;
+                    return false;
+                }
+                pend_else.Set(pend.Len() - 1, here);
+                self.code.Get(pend.Get(pend.Len() - 1)).a = here as int64;
+            } else if (op == 0x0b) {
+                if (pend.Len() > 0) {
+                    let open = pend.Get(pend.Len() - 1);
+                    pend.Pop();
+                    pend_else.Pop();
+                    self.code.Get(open).b = here as int64;
+                }
+            }
+            if (op == 0x04) { a = -1; }
+            self.code.Push(instr(op, a, b));
+        }
+        if (pend.Len() > 0) {
+            self.err = "E_WASM_STRUCTURE";
+            self.err_pos = stop;
+            return false;
+        }
+        return true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module parser
+// ---------------------------------------------------------------------------
+
+pub fn empty_module_for_host() -> WasmModule { return empty_module(); }
+
+fn empty_module() -> WasmModule {
+    return new WasmModule {
+        types: List.New(), type_params: List.New(), type_results: List.New(),
+        imports: List.New(), func_types: List.New(), mem_min: 0, mem_max: 0, has_memory: false,
+        globals: List.New(), exports: List.New(), start_fn: -1, funcs: List.New(),
+        data: List.New(), import_func_count: 0, wasm_bytes: 0
+    };
+}
+
+pub class ParseRes {
+    ok: bool;
+    code: string;
+    message: string;
+    module: WasmModule;
+}
+
+fn parse_fail(code: string, message: string) -> ParseRes {
+    return new ParseRes { ok: false, code: code, message: message, module: empty_module() };
+}
+
+pub fn parse_module(b: bytes) -> ParseRes {
+    if (b.Len() < 8) { return parse_fail("E_WASM_MAGIC", "module shorter than 8-byte header"); }
+    if (b[0] != 0 || b[1] != 97 || b[2] != 115 || b[3] != 109) { return parse_fail("E_WASM_MAGIC", "missing \\0asm magic"); }
+    if (b[4] != 1 || b[5] != 0 || b[6] != 0 || b[7] != 0) { return parse_fail("E_WASM_VERSION", "only wasm v1 is supported"); }
+
+    let m = empty_module();
+    m.wasm_bytes = b.Len() as int64;
+    var seen_code = false;
+    var p: int32 = 8;
+    while (p < b.Len()) {
+        let sid = b[p] as int32;
+        let sz = read_uleb(b, p + 1, 32);
+        if (!sz.ok) { return parse_fail(sz.code, "invalid section size at " + ToString(p as int64)); }
+        let sec_start = sz.next;
+        let sec_end = sec_start + (sz.value as int32);
+        if (sec_end > b.Len()) { return parse_fail("E_WASM_EOF", "section " + ToString(sid as int64) + " extends past module end"); }
+        if (sid == 1) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "type section count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                if (q >= sec_end || b[q] != 0x60) { return parse_fail("E_WASM_TYPE", "expected functype 0x60"); }
+                q += 1;
+                let pr = read_vec_types(b, q);
+                if (!pr.ok) { return parse_fail(pr.code, "type parameters"); }
+                q = pr.next;
+                let rr = read_vec_types(b, q);
+                if (!rr.ok) { return parse_fail(rr.code, "type results"); }
+                q = rr.next;
+                m.types.Push(List.New());
+                m.type_params.Push(pr.items);
+                m.type_results.Push(rr.items);
+            }
+        } else if (sid == 2) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "import count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                let mn = read_name(b, q);
+                if (!mn.ok) { return parse_fail(mn.code, "import module name"); }
+                let mod = name_at(b, q + 1, mn.value as int32);
+                q = mn.next;
+                let fnm = read_name(b, q);
+                if (!fnm.ok) { return parse_fail(fnm.code, "import field name"); }
+                let fld = name_at(b, q + 1, fnm.value as int32);
+                q = fnm.next;
+                if (q >= sec_end) { return parse_fail("E_WASM_EOF", "import descriptor"); }
+                let kind = b[q] as int32;
+                q += 1;
+                var tidx: int32 = 0;
+                if (kind == 0) {
+                    let tr = read_uleb(b, q, 32);
+                    if (!tr.ok) { return parse_fail(tr.code, "import type index"); }
+                    tidx = tr.value as int32;
+                    q = tr.next;
+                    m.import_func_count += 1;
+                } else if (kind == 1 || kind == 3) {
+                    if (q >= sec_end) { return parse_fail("E_WASM_EOF", "import table/global descriptor"); }
+                    q += 1;
+                    let lr = read_limits(b, q);
+                    if (!lr.ok) { return parse_fail(lr.code, "import limits"); }
+                    q = lr.next;
+                    if (kind == 1) { return parse_fail("E_WASM_SANDBOX", "imported tables are not allowed"); }
+                } else if (kind == 2) {
+                    let lr = read_limits(b, q);
+                    if (!lr.ok) { return parse_fail(lr.code, "import memory limits"); }
+                    q = lr.next;
+                    return parse_fail("E_WASM_SANDBOX", "imported memory is not allowed; host allocates linear memory");
+                } else {
+                    return parse_fail("E_WASM_IMPORT_KIND", "unknown import kind");
+                }
+                m.imports.Push(new WImport { module: mod, field: fld, kind: kind, type_idx: tidx });
+            }
+        } else if (sid == 3) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "function count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                let tr = read_uleb(b, q, 32);
+                if (!tr.ok) { return parse_fail(tr.code, "function type index"); }
+                q = tr.next;
+                m.func_types.Push(tr.value as int32);
+            }
+        } else if (sid == 4) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "table count"); }
+            if (cnt.value > 0) { return parse_fail("E_WASM_SANDBOX", "tables are not supported in vb:wasm/1"); }
+        } else if (sid == 5) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "memory count"); }
+            if (cnt.value > 1) { return parse_fail("E_WASM_MEMORY", "at most one linear memory is allowed"); }
+            let lr = read_limits(b, cnt.next);
+            if (!lr.ok) { return parse_fail(lr.code, "memory limits"); }
+            m.has_memory = true;
+            m.mem_min = (lr.value / 4294967296) as int32;
+            let mx = lr.value % 4294967296;
+            if (mx > 64) { m.mem_max = 64; } else { m.mem_max = mx as int32; }
+            if (m.mem_min > 64) { return parse_fail("E_WASM_MEMORY", "initial memory exceeds 4 MiB sandbox cap"); }
+        } else if (sid == 6) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "global count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                if (q + 2 > sec_end) { return parse_fail("E_WASM_EOF", "global header"); }
+                let vt = b[q] as int32;
+                let mut = b[q + 1] as int32;
+                if (!valid_valtype(vt as int64) || (mut != 0 && mut != 1)) { return parse_fail("E_WASM_GLOBAL", "invalid global type"); }
+                q += 2;
+                let cr = read_const_expr(b, q, sec_end);
+                if (!cr.ok) { return parse_fail(cr.code, "global initializer"); }
+                m.globals.Push(new WGlobal { val_type: vt, mutable: mut == 1, init: cr.cv });
+                q = cr.next;
+            }
+        } else if (sid == 7) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "export count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                let nm = read_name(b, q);
+                if (!nm.ok) { return parse_fail(nm.code, "export name"); }
+                let ename = name_at(b, q + 1, nm.value as int32);
+                q = nm.next;
+                if (q >= sec_end) { return parse_fail("E_WASM_EOF", "export descriptor"); }
+                let ek = b[q] as int32;
+                q += 1;
+                let ei = read_uleb(b, q, 32);
+                if (!ei.ok) { return parse_fail(ei.code, "export index"); }
+                q = ei.next;
+                m.exports.Push(new WExport { name: ename, kind: ek, index: ei.value as int32 });
+            }
+        } else if (sid == 8) {
+            let sr = read_uleb(b, sec_start, 32);
+            if (!sr.ok) { return parse_fail(sr.code, "start index"); }
+            m.start_fn = sr.value as int32;
+        } else if (sid == 9) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "element count"); }
+            if (cnt.value > 0) { return parse_fail("E_WASM_SANDBOX", "element segments/tables are not supported"); }
+        } else if (sid == 10) {
+            seen_code = true;
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "code count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                let bs = read_uleb(b, q, 32);
+                if (!bs.ok) { return parse_fail(bs.code, "code body size"); }
+                let body_start = bs.next;
+                let body_end = body_start + (bs.value as int32);
+                if (body_end > sec_end) { return parse_fail("E_WASM_EOF", "code body past section"); }
+                let lc = read_uleb(b, body_start, 32);
+                if (!lc.ok) { return parse_fail(lc.code, "local declaration count"); }
+                var lq = lc.next;
+                let locs: List<int32> = List.New();
+                for j in 0..(lc.value as int32) {
+                    let n = read_uleb(b, lq, 32);
+                    if (!n.ok) { return parse_fail(n.code, "local count"); }
+                    lq = n.next;
+                    if (lq >= body_end) { return parse_fail("E_WASM_EOF", "local type"); }
+                    let vt = b[lq] as int32;
+                    if (!valid_valtype(vt as int64)) { return parse_fail("E_WASM_VALTYPE", "local type"); }
+                    if (locs.Len() + (n.value as int32) > 1024) { return parse_fail("E_WASM_TOO_LARGE", "too many locals"); }
+                    for k in 0..(n.value as int32) { locs.Push(vt); }
+                    lq += 1;
+                }
+                let dec = new Decoder { code: List.New(), err: "", err_pos: 0 };
+                if (!dec.decode(b, lq, body_end, false)) { return parse_fail(dec.err, "function " + ToString(i as int64) + " at byte " + ToString(dec.err_pos as int64)); }
+                m.funcs.Push(new WFunc { type_idx: 0, locals: locs, body: dec.code, raw_len: body_end - body_start });
+                q = body_end;
+            }
+        } else if (sid == 11) {
+            let cnt = read_uleb(b, sec_start, 32);
+            if (!cnt.ok) { return parse_fail(cnt.code, "data count"); }
+            var q = cnt.next;
+            for i in 0..(cnt.value as int32) {
+                let mi = read_uleb(b, q, 32);
+                if (!mi.ok) { return parse_fail(mi.code, "data memidx"); }
+                q = mi.next;
+                let cr = read_const_expr(b, q, sec_end);
+                if (!cr.ok || cr.cv.kind != 0) { return parse_fail("E_WASM_CONST_EXPR", "data offset must be i32.const"); }
+                q = cr.next;
+                let dlen = read_uleb(b, q, 32);
+                if (!dlen.ok) { return parse_fail(dlen.code, "data segment length"); }
+                let len = dlen.value as int32;
+                q = dlen.next;
+                if (len < 0 || len > sec_end - q) { return parse_fail("E_WASM_EOF", "data segment payload"); }
+                let payload = Bytes.New(len);
+                for j in 0..len { payload[j] = b[q + j] as int32; }
+                m.data.Push(new WDataSeg { mem_idx: mi.value as int32, offset: cr.cv.i, data: payload });
+                q += len;
+            }
+        } else if (sid == 0) {
+            // Custom section: ignored (standard behavior).
+        } else {
+            return parse_fail("E_WASM_SECTION", "unknown section id " + ToString(sid as int64));
+        }
+        p = sec_end;
+    }
+    if (!seen_code && m.func_types.Len() > 0) { return parse_fail("E_WASM_SECTION", "missing code section"); }
+    if (m.funcs.Len() != m.func_types.Len()) {
+        return parse_fail("E_WASM_COUNT", "function/code section count mismatch");
+    }
+    for i in 0..m.funcs.Len() {
+        m.funcs.Get(i).type_idx = m.func_types.Get(i);
+    }
+    for i in 0..m.imports.Len() {
+        let im = m.imports.Get(i);
+        if (im.kind == 0 && (im.type_idx < 0 || im.type_idx >= m.type_params.Len())) {
+            return parse_fail("E_WASM_TYPE", "import type index out of range");
+        }
+    }
+    for i in 0..m.funcs.Len() {
+        let f = m.funcs.Get(i);
+        if (f.type_idx < 0 || f.type_idx >= m.type_params.Len()) {
+            return parse_fail("E_WASM_TYPE", "function type index out of range");
+        }
+    }
+    return new ParseRes { ok: true, code: "", message: "", module: m };
+}
+
+fn safe_workspace_path(root: string, rel: string) -> string {
+    if (rel == "" || rel.StartsWith("/") || (rel.Len() >= 2 && rel.Substr(1, 1) == ":")) { return ""; }
+    var parts = fsutil.normalize_sep(rel).Split("/");
+    var depth: int32 = 0;
+    for i in 0..parts.Len() {
+        let p = parts.Get(i);
+        if (p == "..") { depth -= 1; if (depth < 0) { return ""; } }
+        else if (p != "" && p != ".") { depth += 1; }
+    }
+    var base = fsutil.normalize_sep(root);
+    if (base.EndsWith("/")) { base = base.Substr(0, base.Len() - 1); }
+    return fsutil.to_fs_path(base + "/" + fsutil.normalize_sep(rel));
+}
+
+pub class Label {
+    kind: int32; // 0=block, 1=loop, 2=if, 3=function
+    start: int32;
+    end: int32;
+    height: int32;
+}
+
+pub class WStack {
+    items: List<WVal>;
+    pub fn len() -> int32 { return self.items.Len(); }
+    pub fn get(i: int32) -> WVal { return self.items.Get(i).clone(); }
+    pub fn set(i: int32, v: WVal) { self.items.Set(i, v.clone()); }
+    pub fn push(v: WVal) { self.items.Push(v.clone()); }
+    pub fn pop() -> WVal {
+        if (self.items.Len() == 0) { return mk_i32(0); }
+        let v = self.items.Get(self.items.Len() - 1);
+        self.items.Pop();
+        return v.clone();
+    }
+}
+
+fn format_template(tpl: string, args: json) -> string {
+    var out = "";
+    var i: int32 = 0;
+    let lb = r#"{"#;
+    let rb = r#"}"#;
+    let open_tag = lb + lb;
+    let close_tag = rb + rb;
+    while (i < tpl.Len()) {
+        if (i + 2 <= tpl.Len() && tpl.Substr(i, 2) == open_tag) {
+            let rel = tpl.Substr(i + 2, tpl.Len() - i - 2).IndexOf(close_tag);
+            if (rel < 0) { return ""; }
+            let e = i + 2 + rel;
+            let key = tpl.Substr(i + 2, e - i - 2).Trim();
+            let v = Json.Get(args, key);
+            var sv = "";
+            let vt = Json.Type(v);
+            if (vt == "int" || vt == "float" || vt == "number") { sv = ToString(Json.AsF64(v) as int64); }
+            else if (Json.Type(v) == "string") { sv = Json.AsString(v); }
+            else { return ""; }
+            out += sv;
+            i = e + 2;
+        } else {
+            out += tpl.Substr(i, 1);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+pub class WasmStore {
+    mem: bytes;
+    pages: int32;
+    max_pages: int32;
+    globals: List<WVal>;
+    global_mut: List<bool>;
+    fuel: int64;
+    fuel_limit: int64;
+    host: HostCtx;
+    call_depth: int32;
+    err_code: string;
+    err_msg: string;
+
+    pub fn clear_err() { self.err_code = ""; self.err_msg = ""; }
+
+    // -----------------------------------------------------------------------
+    // Host ABI (vb:host/*). Capabilities gate every side effect.
+    // Return codes: >=0 success / byte count, -2 denied, -3 path/missing,
+    // -4 buffer too small, -5 unknown host import.
+    // -----------------------------------------------------------------------
+
+    fn host_call(im: WImport, args: List<WVal>) -> WVal {
+        let host = self.host;
+        let fn_name = im.module + "/" + im.field;
+        var a0: int64 = 0;
+        var a1: int64 = 0;
+        var a2: int64 = 0;
+        if (args.Len() > 0) { a0 = args.Get(0).i; }
+        if (args.Len() > 1) { a1 = args.Get(1).i; }
+        if (args.Len() > 2) { a2 = args.Get(2).i; }
+
+        if (fn_name == "vb:host/arg_len") {
+            return mk_i32(Bytes.FromString(host.args_json).Len() as int64);
+        }
+        if (fn_name == "vb:host/arg_read") {
+            let data = Bytes.FromString(host.args_json);
+            if (a1 < (data.Len() as int64)) { return mk_i32(-4); }
+            return mk_i32(self.host_write_bytes(a0, data));
+        }
+        if (fn_name == "vb:host/result_write") {
+            if (a1 > (host.max_result_bytes as int64)) { return mk_i32(-4); }
+            host.result_json = self.host_read_str(a0, a1);
+            return mk_i32(0);
+        }
+        if (fn_name == "vb:host/format_template_z") {
+            let tpl = self.host_read_cstr(a0, a1);
+            if (tpl == "") { return mk_i32(-1); }
+            let args = Json.Parse(host.args_json);
+            let out = format_template(tpl, args);
+            if (out == "") { return mk_i32(-1); }
+            host.result_json = out;
+            return mk_i32(0);
+        }
+        if (fn_name == "vb:host/log_z") {
+            if (!host.has("log")) { host.denied.Push("log"); return mk_i32(-2); }
+            host.logs.Push(self.host_read_cstr(a0, a1));
+            return mk_i32(0);
+        }
+        if (fn_name == "vb:host/script_eval_z") {
+            if (!host.has("script:eval")) { host.denied.Push("script:eval"); return mk_i32(-2); }
+            let src = self.host_read_cstr(a0, a1);
+            return mk_i32(self.host_script_eval(src));
+        }
+        if (fn_name == "vb:host/result_read") {
+            let data = Bytes.FromString(host.result_json);
+            if (a1 < (data.Len() as int64)) { return mk_i32(-4); }
+            return mk_i32(self.host_write_bytes(a0, data));
+        }
+        if (fn_name == "vb:host/format_template") {
+            let tpl = self.host_read_str(a0, a1);
+            if (tpl == "") { return mk_i32(-1); }
+            let args = Json.Parse(host.args_json);
+            let out = format_template(tpl, args);
+            if (out == "") { return mk_i32(-1); }
+            host.result_json = out;
+            return mk_i32(0);
+        }
+        if (fn_name == "vb:host/script_eval_ok") {
+            if (host.eval_report == "") { return mk_i32(-1); }
+            let rep = Json.Parse(host.eval_report);
+            return mk_i32(bool_i64(Json.AsBool(Json.Get(rep, "ok"))));
+        }
+        if (fn_name == "vb:host/arg_num") {
+            let key = self.host_read_str(a0, a1);
+            if (key == "") { return mk_i32(a2 as int32); }
+            let args = Json.Parse(host.args_json);
+            if (!Json.Has(args, key)) { return mk_i32(a2 as int32); }
+            return mk_i32(Json.AsF64(Json.Get(args, key)) as int64);
+        }
+        if (fn_name == "vb:host/log") {
+            if (!host.has("log")) { host.denied.Push("log"); return mk_i32(-2); }
+            let s = self.host_read_str(a0, a1);
+            host.logs.Push(s);
+            return mk_i32(0);
+        }
+        if (fn_name == "vb:host/script_eval") {
+            if (!host.has("script:eval")) { host.denied.Push("script:eval"); return mk_i32(-2); }
+            return mk_i32(self.host_script_eval(self.host_read_str(a0, a1)));
+        }
+        if (fn_name == "vb:host/fs_read") {
+            if (!host.has("fs:read")) { host.denied.Push("fs:read"); return mk_i32(-2); }
+            let rel = self.host_read_str(a0, a1);
+            let safe = safe_workspace_path(host.workspace, rel);
+            if (safe == "" || !fs.exists(safe)) { return mk_i32(-3); }
+            let data = fs.read_byte_buf(safe);
+            if (data.Len() > (a2 as int32)) { return mk_i32(-4); }
+            return mk_i32(self.host_write_bytes(a1, data));
+        }
+        if (fn_name == "vb:host/fs_write") {
+            if (!host.has("fs:write")) { host.denied.Push("fs:write"); return mk_i32(-2); }
+            let rel = self.host_read_str(a0, a1);
+            let safe = safe_workspace_path(host.workspace, rel);
+            if (safe == "") { return mk_i32(-3); }
+            let len = a2;
+            if (len < 0 || len > (self.mem.Len() as int64) - a1) { return mk_i32(-4); }
+            let out = Bytes.New(len as int32);
+            for i in 0..(len as int32) { out[i] = self.mem[(a1 as int32) + i]; }
+            fsutil.write_bytes(safe, out);
+            return mk_i32(len);
+        }
+        host.denied.Push("unknown:" + fn_name);
+        return mk_i32(-5);
+    }
+
+    fn host_script_eval(src: string) -> int64 {
+        if (src == "") { return -1; }
+        let sc = script.eval_script(src, true);
+        var h = "";
+        if (sc.ok) {
+            let sel = sc.selected_parts(true);
+            h = r#"{"ok":true,"parts":"# + ToString(sel.Len() as int64) + r#","mesh_hashes":["#;
+            for i in 0..sel.Len() {
+                if (i > 0) { h += ","; }
+                h += fsutil.json_quote(diag.mesh_hash(sel.Get(i)));
+            }
+            h += r#"]}"#;
+        } else {
+            h = r#"{"ok":false,"error":"# + fsutil.json_quote(sc.err) + r#"}"#;
+            self.host.errors.Push(sc.err);
+        }
+        self.host.eval_report = h;
+        if (sc.ok) { return 0; }
+        return -1;
+    }
+
+    fn host_read_cstr(ptr: int64, cap: int64) -> string {
+        if (ptr < 0 || cap <= 0 || ptr > (self.mem.Len() as int64)) { return ""; }
+        var n: int64 = 0;
+        while (n < cap && ptr + n < (self.mem.Len() as int64)) {
+            if (self.mem[(ptr + n) as int32] == 0) { break; }
+            n += 1;
+        }
+        return self.host_read_str(ptr, n);
+    }
+
+    fn host_read_str(ptr: int64, len: int64) -> string {
+        if (len < 0 || len > self.host.max_result_bytes) { return ""; }
+        if (ptr < 0 || ptr > (self.mem.Len() as int64) - len) { return ""; }
+        let sb = Bytes.New(len as int32);
+        for i in 0..(len as int32) { sb[i] = self.mem[(ptr as int32) + i] as int32; }
+        return sb.AsString();
+    }
+
+    fn host_write_bytes(ptr: int64, data: bytes) -> int64 {
+        let len = data.Len();
+        if (ptr < 0 || ptr > (self.mem.Len() as int64) - len) { return -3; }
+        for i in 0..len { self.mem[(ptr as int32) + i] = data[i]; }
+        return len as int64;
+    }
+
+    pub fn call_func(m: WasmModule, fidx: int32, args: List<WVal>) -> List<WVal> {
+        let out: List<WVal> = List.New();
+        if (self.err_code != "") { return out; }
+        if (self.fuel <= 0) { self.err_code = "E_WASM_FUEL"; self.err_msg = "fuel exhausted"; return out; }
+        if (self.call_depth >= 32) { self.err_code = "E_WASM_DEPTH"; self.err_msg = "call depth limit (32) exceeded"; return out; }
+
+        var pcount: int32 = 0;
+        var rcount: int32 = 0;
+        if (fidx < m.import_func_count) {
+            if (fidx < 0 || fidx >= m.imports.Len()) { self.err_code = "E_WASM_INDEX"; self.err_msg = "invalid import index"; return out; }
+            let im = m.imports.Get(fidx);
+            let tid = im.type_idx;
+            pcount = m.type_params.Get(tid).Len();
+            rcount = m.type_results.Get(tid).Len();
+            if (args.Len() != pcount) { self.err_code = "E_WASM_ARGS"; self.err_msg = "import arity mismatch"; return out; }
+            let rv = self.host_call(im, args);
+            if (rcount > 0) { out.Push(rv); }
+            return out;
+        }
+        let fid = fidx - m.import_func_count;
+        if (fid < 0 || fid >= m.funcs.Len()) { self.err_code = "E_WASM_INDEX"; self.err_msg = "function index out of range"; return out; }
+        let wf = m.funcs.Get(fid);
+        let pt = m.type_params.Get(wf.type_idx);
+        let rt = m.type_results.Get(wf.type_idx);
+        if (args.Len() != pt.Len()) { self.err_code = "E_WASM_ARGS"; self.err_msg = "function arity mismatch"; return out; }
+
+        self.call_depth += 1;
+        var st = new WStack { items: List.New() };
+        for i in 0..args.Len() { st.push(args.Get(i).clone()); }
+        for i in 0..wf.locals.Len() {
+            let lt = wf.locals.Get(i);
+            if (lt == 0x7f) { st.push(mk_i32(0)); }
+            else if (lt == 0x7e) { st.push(mk_i64(0)); }
+            else if (lt == 0x7d) { st.push(mk_f32(0.0)); }
+            else { st.push(mk_f64(0.0)); }
+        }
+        let labels: List<Label> = List.New();
+        labels.Push(new Label { kind: 3, start: 0, end: wf.body.Len(), height: 0 });
+        var pc: int32 = 0;
+        var stopped = false;
+        while (pc < wf.body.Len() && !stopped && self.err_code == "") {
+            let ins = wf.body.Get(pc);
+            let op = ins.op;
+            self.fuel -= 1;
+            if (self.fuel <= 0) { self.err_code = "E_WASM_FUEL"; self.err_msg = "fuel exhausted"; break; }
+
+            if (op == 0x00) { self.err_code = "E_WASM_TRAP"; self.err_msg = "unreachable executed"; }
+            else if (op == 0x01) { pc += 1; }
+            else if (op == 0x02 || op == 0x03 || op == 0x04) {
+                var cond = true;
+                if (op == 0x04) { cond = st.pop().i != 0; }
+                if (op == 0x04 && !cond) {
+                    labels.Push(new Label { kind: 2, start: ins.a as int32, end: ins.b as int32, height: st.len() });
+                    if (ins.a >= 0) { pc = ins.a as int32; }
+                    else { pc = (ins.b as int32) + 1; labels.Pop(); }
+                } else {
+                    labels.Push(new Label { kind: op, start: pc + 1, end: ins.b as int32, height: st.len() });
+                    pc += 1;
+                }
+            } else if (op == 0x05) {
+                let lb = labels.Get(labels.Len() - 1);
+                while (st.len() > lb.height) { st.pop(); }
+                labels.Pop();
+                pc = lb.end + 1;
+            } else if (op == 0x0b) {
+                if (labels.Len() <= 1) { stopped = true; }
+                else { labels.Pop(); pc += 1; }
+            } else if (op == 0x0c || op == 0x0d) {
+                var take = true;
+                if (op == 0x0d) { take = st.pop().i != 0; }
+                if (take) {
+                    let depth = ins.a as int32;
+                    if (depth < 0 || depth >= labels.Len()) { self.err_code = "E_WASM_STRUCTURE"; self.err_msg = "branch depth out of range"; }
+                    else {
+                        let ti = labels.Len() - 1 - depth;
+                        let lb = labels.Get(ti);
+                        while (st.len() > lb.height) { st.pop(); }
+                        if (lb.kind == 1) {
+                            while (labels.Len() > ti + 1) { labels.Pop(); }
+                            pc = lb.start;
+                        } else if (lb.kind == 3) {
+                            while (st.len() > rt.Len()) { st.pop(); }
+                            stopped = true;
+                        } else {
+                            while (labels.Len() > ti) { labels.Pop(); }
+                            pc = lb.end + 1;
+                        }
+                    }
+                } else { pc += 1; }
+            } else if (op == 0x0f) {
+                while (st.len() > rt.Len()) { st.pop(); }
+                stopped = true;
+            } else if (op == 0x10) {
+                let tidx = ins.a as int32;
+                var np: int32 = 0;
+                if (tidx < m.import_func_count) {
+                    if (tidx < 0 || tidx >= m.imports.Len()) { self.err_code = "E_WASM_INDEX"; self.err_msg = "bad import call"; }
+                    else { np = m.type_params.Get(m.imports.Get(tidx).type_idx).Len(); }
+                } else {
+                    let fi = tidx - m.import_func_count;
+                    if (fi >= 0 && fi < m.funcs.Len()) { np = m.type_params.Get(m.funcs.Get(fi).type_idx).Len(); }
+                    else { self.err_code = "E_WASM_INDEX"; self.err_msg = "bad call target"; }
+                }
+                if (self.err_code == "") {
+                    if (st.len() < np) { self.err_code = "E_WASM_STACK"; self.err_msg = "stack underflow on call"; }
+                    else {
+                        let ca: List<WVal> = List.New();
+                        let base = st.len() - np;
+                        for i in 0..np { ca.Push(st.get(base + i)); }
+                        while (st.len() > base) { st.pop(); }
+                        let rv = self.call_func(m, tidx, ca);
+                        for i in 0..rv.Len() { st.push(rv.Get(i)); }
+                    }
+                }
+                pc += 1;
+            } else if (op == 0x1a) { st.pop(); pc += 1; }
+            else if (op == 0x1b) {
+                let c = st.pop(); let b = st.pop(); let a = st.pop();
+                if (c.i != 0) { st.push(a); } else { st.push(b); }
+                pc += 1;
+            } else if (op >= 0x20 && op <= 0x24) {
+                let idx = ins.a as int32;
+                if (op == 0x20) {
+                    if (idx < 0 || idx >= st.len()) { self.err_code = "E_WASM_STACK"; self.err_msg = "local.get out of range"; }
+                    else { st.push(st.get(idx).clone()); }
+                } else if (op == 0x21 || op == 0x22) {
+                    if (idx < 0 || idx >= st.len()) { self.err_code = "E_WASM_STACK"; self.err_msg = "local.set out of range"; }
+                    else {
+                        let v = st.pop();
+                        st.set(idx, v.clone());
+                        if (op == 0x22) { st.push(v); }
+                    }
+                } else if (op == 0x23) {
+                    if (idx < 0 || idx >= self.globals.Len()) { self.err_code = "E_WASM_INDEX"; self.err_msg = "global.get out of range"; }
+                    else { st.push(self.globals.Get(idx).clone()); }
+                } else {
+                    if (idx < 0 || idx >= self.globals.Len() || !self.global_mut.Get(idx)) { self.err_code = "E_WASM_INDEX"; self.err_msg = "global.set denied"; }
+                    else { self.globals.Set(idx, st.pop()); }
+                }
+                pc += 1;
+            } else if (op == 0x41) { st.push(mk_i32(ins.a)); pc += 1; }
+            else if (op == 0x42) { st.push(mk_i64(ins.a)); pc += 1; }
+            else if (op == 0x44) { st.push(mk_f64(Math.Float64FromBits(ins.a as uint64))); pc += 1; }
+            else if (op >= 0x28 && op <= 0x3b) {
+                var align = ins.b as int32;
+                var width: int32 = 4;
+                var is_float = false;
+                if (op == 0x28 || op == 0x36) { width = 4; }
+                else if (op == 0x29 || op == 0x37) { width = 8; }
+                else if (op == 0x2b || op == 0x39) { width = 8; is_float = true; }
+                else if (op == 0x2c || op == 0x2d || op == 0x3a) { width = 1; }
+                else if (op == 0x2f || op == 0x3b) { width = 2; }
+                if (align >= width) { align = width - 1; }
+                var addr: int64 = 0;
+                if (op >= 0x36) { addr = st.pop().i; }
+                let base = st.pop().i;
+                let eff = u32(base + ins.a);
+                if (eff + (width as int64) > (self.mem.Len() as int64)) {
+                    self.err_code = "E_WASM_MEM"; self.err_msg = "linear memory out of bounds";
+                } else {
+                    var v: int64 = 0;
+                    var i: int32 = 0;
+                    while (i < width) { v += (self.mem[(eff as int32) + i] as int64) * pow2(8 * i); i += 1; }
+                    if (op >= 0x36) {
+                        var rem: int64 = 0;
+                        if (is_float) { rem = Math.Float64ToBits(st.pop().f) as int64; }
+                        else { rem = st.pop().i; }
+                        for i in 0..width {
+                            self.mem[(eff as int32) + i] = (rem % 256) as int32;
+                            rem = (rem - (rem % 256)) / 256;
+                        }
+                    } else if (width == 1 && op == 0x2c) {
+                        var sv = v;
+                        if (sv >= 128) { sv -= 256; }
+                        st.push(mk_i32(sv));
+                    } else if (width == 2 && op == 0x2f) {
+                        st.push(mk_i32(v));
+                    } else if (width == 8 && is_float) {
+                        st.push(mk_f64(Math.Float64FromBits(v as uint64)));
+                    } else if (width == 8) {
+                        st.push(mk_i64(v));
+                    } else {
+                        st.push(mk_i32(v));
+                    }
+                }
+                pc += 1;
+            } else if (op == 0x3f) {
+                if (ins.a != 0) { self.err_code = "E_WASM_INDEX"; self.err_msg = "memory.size on unknown memory"; }
+                else { st.push(mk_i32(self.pages as int64)); }
+                pc += 1;
+            } else if (op == 0x40) {
+                let delta = st.pop().i;
+                let want = self.pages + (delta as int32);
+                if (delta < 0 || want > self.max_pages) { st.push(mk_i32(-1)); }
+                else {
+                    let grown = Bytes.New(want * 65536);
+                    for i in 0..self.mem.Len() { grown[i] = self.mem[i]; }
+                    self.mem = grown;
+                    self.pages = want;
+                    st.push(mk_i32(self.pages as int64));
+                }
+                pc += 1;
+            } else {
+                st = self.exec_numeric(op, st);
+                pc += 1;
+            }
+        }
+        self.call_depth -= 1;
+        if (self.err_code == "") {
+            if (st.len() < rt.Len()) { self.err_code = "E_WASM_STACK"; self.err_msg = "missing return value"; }
+            else {
+                let base = st.len() - rt.Len();
+                for i in 0..rt.Len() { out.Push(st.get(base + i).clone()); }
+            }
+        }
+        return out;
+    }
+
+    fn exec_numeric(op: int32, src: WStack) -> WStack {
+        var st = new WStack { items: List.New() };
+        for i in 0..src.len() { st.push(src.get(i).clone()); }
+        var a = mk_i32(0);
+        var b = mk_i32(0);
+        var x: int64 = 0;
+        var y: int64 = 0;
+        if (op >= 0x45 && op <= 0x4f) {
+            b = st.pop(); a = st.pop();
+            x = s32(a.i); y = s32(b.i);
+            var r: int64 = 0;
+            if (op == 0x45) { r = bool_i64(x == 0); }
+            else if (op == 0x46) { r = bool_i64(x == y); }
+            else if (op == 0x47) { r = bool_i64(x != y); }
+            else if (op == 0x48) { r = bool_i64(x < y); }
+            else if (op == 0x49) { r = bool_i64(u32(x) < u32(y)); }
+            else if (op == 0x4a) { r = bool_i64(x > y); }
+            else if (op == 0x4b) { r = bool_i64(u32(x) > u32(y)); }
+            else if (op == 0x4c) { r = bool_i64(x <= y); }
+            else if (op == 0x4d) { r = bool_i64(u32(x) <= u32(y)); }
+            else if (op == 0x4e) { r = bool_i64(x >= y); }
+            else { r = bool_i64(u32(x) >= u32(y)); }
+            st.push(mk_i32(r));
+        } else if (op >= 0x50 && op <= 0x5a) {
+            b = st.pop(); a = st.pop();
+            x = a.i; y = b.i;
+            var r: int64 = 0;
+            if (op == 0x50) { r = bool_i64(x == 0); }
+            else if (op == 0x51) { r = bool_i64(x == y); }
+            else if (op == 0x52) { r = bool_i64(x != y); }
+            else if (op == 0x53) { r = bool_i64(x < y); }
+            else if (op == 0x54) {
+                if (x < 0 && y >= 0) { r = 1; }
+                else if (x < y) { r = 1; }
+                else { r = 0; }
+            }
+            else if (op == 0x55) { r = bool_i64(x > y); }
+            else if (op == 0x56) { r = bool_i64(u64_hi(x) > u64_hi(y) || (u64_hi(x) == u64_hi(y) && u64_lo(x) > u64_lo(y))); }
+            else if (op == 0x57) { r = bool_i64(x <= y); }
+            else if (op == 0x58) { r = bool_i64(u64_hi(x) < u64_hi(y) || (u64_hi(x) == u64_hi(y) && u64_lo(x) <= u64_lo(y))); }
+            else if (op == 0x59) { r = bool_i64(x >= y); }
+            else { r = bool_i64(u64_hi(x) > u64_hi(y) || (u64_hi(x) == u64_hi(y) && u64_lo(x) >= u64_lo(y))); }
+            st.push(mk_i32(r));
+        } else if (op >= 0x61 && op <= 0x66) {
+            b = st.pop(); a = st.pop();
+            var lhs_f = a.f; var rhs_f = b.f;
+            var r: int64 = 0;
+            if (op == 0x61) { r = bool_i64(lhs_f == rhs_f); }
+            else if (op == 0x62) { r = bool_i64(lhs_f != rhs_f); }
+            else if (op == 0x63) { r = bool_i64(lhs_f < rhs_f); }
+            else if (op == 0x64) { r = bool_i64(lhs_f > rhs_f); }
+            else if (op == 0x65) { r = bool_i64(lhs_f <= rhs_f); }
+            else { r = bool_i64(lhs_f >= rhs_f); }
+            st.push(mk_i32(r));
+        } else if (op >= 0x67 && op <= 0x78) {
+            if (op <= 0x69) {
+                a = st.pop();
+                if (op == 0x67) { st.push(mk_i32(clz32(a.i))); }
+                else if (op == 0x68) { st.push(mk_i32(ctz32(a.i))); }
+                else { st.push(mk_i32(popcnt32(a.i))); }
+            } else {
+                b = st.pop(); a = st.pop();
+                x = s32(a.i); y = s32(b.i);
+                var r: int64 = 0;
+                if (op == 0x6a) { r = s32(x + y); }
+                else if (op == 0x6b) { r = s32(x - y); }
+                else if (op == 0x6c) { r = s32(u32(x) * u32(y) % 4294967296); }
+                else if (op == 0x6d) {
+                    if (y == 0) { self.err_code = "E_WASM_TRAP"; self.err_msg = "i32.div_s by zero"; return st; }
+                    var q = u32(x) / u32(y);
+                    if (x < 0) { q = -q; }
+                    if (y < 0) { q = -q; }
+                    r = s32(q);
+                } else if (op == 0x6e) {
+                    if (y == 0) { self.err_code = "E_WASM_TRAP"; self.err_msg = "i32.div_u by zero"; return st; }
+                    r = s32(u32(x) / u32(y));
+                } else if (op == 0x6f) {
+                    if (y == 0) { self.err_code = "E_WASM_TRAP"; self.err_msg = "i32.rem_s by zero"; return st; }
+                    var q = u32(x) / u32(y);
+                    if (x < 0) { q = -q; }
+                    if (y < 0) { q = -q; }
+                    r = s32(x - q * y);
+                } else if (op == 0x70) {
+                    if (y == 0) { self.err_code = "E_WASM_TRAP"; self.err_msg = "i32.rem_u by zero"; return st; }
+                    r = s32(u32(x) % u32(y));
+                } else if (op == 0x71) { r = bit_and32(x, y); }
+                else if (op == 0x72) { r = bit_or32(x, y); }
+                else if (op == 0x73) { r = bit_xor32(x, y); }
+                else if (op == 0x74) { r = shl32(x, y as int32); }
+                else if (op == 0x75) { r = shr32_s(x, y as int32); }
+                else if (op == 0x76) { r = shr32_u(x, y as int32); }
+                else if (op == 0x77) { r = rotl32(x, y as int32); }
+                else { r = rotr32(x, y as int32); }
+                st.push(mk_i32(r));
+            }
+        } else if (op >= 0x79 && op <= 0x8a) {
+            if (op <= 0x7b) {
+                a = st.pop();
+                var n: int64 = 0;
+                var v = a.i;
+                if (op == 0x7b) {
+                    while (v != 0) { n += v % 2; v = (v - (v % 2)) / 2; }
+                } else {
+                    while (v != 0 && (v % 2 == 0) == (op == 0x7a)) { v = (v - (v % 2)) / 2; n += 1; }
+                }
+                st.push(mk_i64(n));
+            } else {
+                b = st.pop(); a = st.pop();
+                x = a.i; y = b.i;
+                var r: int64 = 0;
+                if (op == 0x7c) { r = u64_lo(x + y); }
+                else if (op == 0x7d) { r = u64_lo(x - y); }
+                else if (op == 0x7e) { r = u64_lo(u64_lo(x) * u64_lo(y) + u64_hi(x) * u64_lo(y) * 4294967296 + u64_lo(x) * u64_hi(y) * 4294967296); }
+                else if (op == 0x83) { r = bit_and64(x, y); }
+                else if (op == 0x84) { r = bit_or64(x, y); }
+                else if (op == 0x85) { r = bit_xor64(x, y); }
+                else if (op == 0x86) { r = shl64(x, y as int32); }
+                else if (op == 0x87) { r = shr64_s(x, y as int32); }
+                else if (op == 0x88) { r = shr64_u(x, y as int32); }
+                else if (op == 0x89) { r = bit_or64(shl64(x, (y as int32) % 64), shr64_u(x, (64 - (y as int32) % 64) % 64)); }
+                else { r = bit_or64(shr64_u(x, (y as int32) % 64), shl64(x, (64 - (y as int32) % 64) % 64)); }
+                st.push(mk_i64(r));
+            }
+        } else if (op >= 0x99 && op <= 0xa6) {
+            if (op <= 0x9f) {
+                a = st.pop();
+                var v = a.f;
+                if (op == 0x99) { v = Math.Abs(v); }
+                else if (op == 0x9a) { v = -v; }
+                else if (op == 0x9b) { v = Math.Ceil(v); }
+                else if (op == 0x9c) { v = Math.Floor(v); }
+                else if (op == 0x9d) { if (v < 0.0) { v = Math.Ceil(v); } else { v = Math.Floor(v); } }
+                else if (op == 0x9e) { v = Math.Round(v); }
+                else if (op == 0x9f) { v = Math.Sqrt(v); }
+                st.push(mk_f64(v));
+            } else {
+                b = st.pop(); a = st.pop();
+                var v = a.f; var w = b.f;
+                if (op == 0xa0) { v += w; }
+                else if (op == 0xa1) { v -= w; }
+                else if (op == 0xa2) { v *= w; }
+                else if (op == 0xa3) { v /= w; }
+                else if (op == 0xa4) { v = Math.Min(v, w); }
+                else if (op == 0xa5) { v = Math.Max(v, w); }
+                else { if (w < 0.0) { v = -Math.Abs(v); } else { v = Math.Abs(v); } }
+                st.push(mk_f64(v));
+            }
+        } else if (op == 0xa7) {
+            a = st.pop(); st.push(mk_i32(s32(a.i)));
+        } else if (op == 0xac) {
+            a = st.pop(); st.push(mk_i64(s32(a.i)));
+        } else if (op == 0xad) {
+            a = st.pop(); st.push(mk_i64(u32(a.i)));
+        } else if (op == 0xb7) {
+            a = st.pop(); st.push(mk_f64(s32(a.i) as float64));
+        } else if (op == 0xb8) {
+            a = st.pop(); st.push(mk_f64(u32(a.i) as float64));
+        } else if (op == 0xb9) {
+            a = st.pop(); st.push(mk_f64(a.i as float64));
+        } else if (op == 0xba) {
+            a = st.pop(); st.push(mk_f64(u64_hi(a.i) as float64 * 4294967296.0 + u64_lo(a.i) as float64));
+        } else if (op == 0xbc) {
+            a = st.pop(); st.push(mk_i32(s32(a.i)));
+        } else if (op == 0xbf) {
+            a = st.pop(); st.push(mk_f64(a.f));
+        } else if (op >= 0xc0 && op <= 0xc4) {
+            a = st.pop();
+            var v = s32(a.i);
+            if (op == 0xc0) { v = s32((v % 256) * 16777216); }
+            else if (op == 0xc1) { v = s32(s32(v * 256) / 256); }
+            else if (op == 0xc2) { v = s32(s32(v * 65536) / 65536); }
+            else if (op == 0xc3) { v = s32((v % 65536) * 65536); }
+            else { v = s32((v % 256) * 65536); }
+            st.push(mk_i32(v));
+        }
+        return st;
+    }
+}
+
+pub fn new_wasm_store(m: WasmModule, host: HostCtx, fuel_limit: int64, max_pages: int32) -> WasmStore {
+    var cap = m.mem_max;
+    if (max_pages > 0 && (cap <= 0 || max_pages < cap)) { cap = max_pages; }
+    if (cap <= 0) { cap = 4; }
+    if (cap > 256) { cap = 256; }
+    var start_pages = m.mem_min;
+    if (start_pages > cap) { start_pages = cap; }
+    let g: List<WVal> = List.New();
+    let gm: List<bool> = List.New();
+    for i in 0..m.globals.Len() { g.Push(m.globals.Get(i).init.clone()); gm.Push(m.globals.Get(i).mutable); }
+    let hc = new_host_ctx();
+    for i in 0..host.grants.Len() { hc.grants.Push(host.grants.Get(i)); }
+    hc.workspace = host.workspace;
+    hc.args_json = host.args_json;
+    hc.result_json = host.result_json;
+    hc.eval_report = host.eval_report;
+    hc.max_result_bytes = host.max_result_bytes;
+    return new WasmStore {
+        mem: Bytes.New(start_pages * 65536),
+        pages: start_pages,
+        max_pages: cap,
+        globals: g,
+        global_mut: gm,
+        fuel: fuel_limit,
+        fuel_limit: fuel_limit,
+        host: hc,
+        call_depth: 0,
+        err_code: "",
+        err_msg: ""
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Public instantiation / export dispatch
+// ---------------------------------------------------------------------------
+
+pub fn instantiate_store(m: WasmModule, host: HostCtx, fuel_limit: int64, max_pages: int32) -> WasmStore {
+    let store = new_wasm_store(m, host, fuel_limit, max_pages);
+    for i in 0..m.data.Len() {
+        let seg = m.data.Get(i);
+        if (seg.offset < 0 || seg.offset > (store.mem.Len() as int64) - (seg.data.Len() as int64)) {
+            store.err_code = "E_WASM_MEM";
+            store.err_msg = "data segment out of bounds";
+            return store;
+        }
+        for j in 0..seg.data.Len() { store.mem[(seg.offset as int32) + j] = seg.data[j]; }
+    }
+    let empty: List<WVal> = List.New();
+    if (m.start_fn >= 0) {
+        store.call_func(m, m.start_fn, empty);
+    }
+    return store;
+}
+
+pub fn instantiate(m: WasmModule, host: HostCtx, fuel_limit: int64, max_pages: int32) -> WasmResult {
+    let store = instantiate_store(m, host, fuel_limit, max_pages);
+    if (store.err_code != "") { return wres_err(store.err_code, store.err_msg, store.fuel_limit - store.fuel); }
+    let empty: List<WVal> = List.New();
+    return wres_ok(empty, store.fuel_limit - store.fuel);
+}
+
+pub fn call_export(m: WasmModule, store: WasmStore, name: string, args: List<WVal>) -> WasmResult {
+    var idx: int32 = -1;
+    for i in 0..m.exports.Len() {
+        let ex = m.exports.Get(i);
+        if (ex.kind == 0 && ex.name == name) { idx = ex.index; }
+    }
+    if (idx < 0) { return wres_err("E_WASM_EXPORT", "export not found: " + name, store.fuel_limit - store.fuel); }
+    store.clear_err();
+    let vals = store.call_func(m, idx, args);
+    if (store.err_code != "") { return wres_err(store.err_code, store.err_msg, store.fuel_limit - store.fuel); }
+    return wres_ok(vals, store.fuel_limit - store.fuel);
+}
+
+pub fn export_names(m: WasmModule) -> List<string> {
+    let out: List<string> = List.New();
+    for i in 0..m.exports.Len() {
+        let ex = m.exports.Get(i);
+        if (ex.kind == 0) { out.Push(ex.name); }
+    }
+    return out;
+}

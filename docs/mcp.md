@@ -145,3 +145,34 @@ printf '%s\n' \
 
 Expected: an initialize result echoing protocol version and server info, followed by a
 `tools/list` result listing `spec`, `eval`, `render`, `inspect`, `verify`, `trace`.
+
+## 8. Agent plugin + precise edit tools
+
+Beyond the original six tools, the server advertises:
+
+| Tool | Purpose |
+|---|---|
+| `scene_state` | Structured outline (`vbuilder.scene.state/1`): units, `let_vars`, parts with ordered pipeline stages + line numbers, checks |
+| `patch` | Apply `vbuilder.patch/1` semantic edits with `base_rev`/`base_sha256` CAS, optional `dry_run`; returns exact diff and new revision |
+| `session_status` | Shared human/GUI + agent revision, sha256, actor, and per-script journal |
+| `plugin_list` / `plugin_info` | Discover plugins, capability risk + grants, contributed commands/MCP tools |
+| `plugin_call` | Invoke a plugin command; `.wang` plugins hot-reload on each call |
+| `plugin_grant` / `plugin_capabilities` / `plugin_enable` | Consent ledger and enable/disable without host restart |
+
+Enabled plugins' `contributes.mcpTools` are also injected into `tools/list` and dispatched
+to their `commandId` (OpenIDEA `plugin-mcp` equivalent). See [docs/plugins.md](plugins.md).
+
+## 9. Remote plugin tools
+
+`plugin_install({url, as?, ref?, grants?})`, `plugin_update({id})`,
+`plugin_uninstall({id})`, and `plugin_sources({})` install/maintain plugins from git
+repositories or HTTP(S) JSON packages. Provenance (git commit or HTTP sha256) is stored in
+`.vbuilder/plugin-sources.json`; capabilities are never auto-granted.
+
+## 10. Game asset tools
+
+`coords_spec({})` returns the coordinate standard table; `export_target({script|path, target,
+profile, pivot, forward, out, native_obj?, manifest?})` runs the strict watertight/volume gate
+and writes canonical glTF GLB + asset manifest + optional native-axis OBJ;
+`asset_human({height_cm?, out?})` and `asset_tilekit({grid_cm?, wall_cm?, thickness_cm?, out?})`
+generate watertight character blockout and modular level kit scripts.

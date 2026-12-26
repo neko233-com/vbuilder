@@ -1,15 +1,20 @@
 # vbuilder
 
-**Pure-Wang 3D modeling CLI + native GUI**, driven by its own scripting language
+**CLI-first pure-Wang 3D modeling toolkit**, driven by its own scripting language
 **`vbuilder-pipe`** (`.vbuilder` files). AI agents and humans write small parametric scripts,
 verify watertightness and other invariants, trace pipeline stages to bisect geometry bugs,
 and export GLB / OBJ / STL / PLY plus PNG previews.
 
 - Language: `vbuilder-pipe` v0.1, extension `.vbuilder` (`.vb` accepted as an input alias).
-- Runtime: one native Wang binary. No Python runtime, no interpreter dependency to install.
+- Runtime: one native Wang CLI binary (`build-bin`). No Python runtime.
 - Preview renderer: zero-GPU pure-Wang orthographic Z-buffer Gouraud software rasterizer.
-- GUI: `wang-gui` native OpenGL window, orbit camera, `.vbuilder`/`.vb` and model loading, and
-  500 ms live reload of open scripts.
+- Execution modes: **pure AOT** (default, `--no-plugins`), **hybrid AOT** (native backend with
+  embedded plugin host, `-Plugins`), and **source interpreter** (`wang run src/main.wang -- ...`).
+- GUI: **deferred / optional secondary**. When revisited, the GUI will be built on
+  [`wang-gui`](https://github.com/neko233-com/wang-gui) cross-platform GPU backends (Metal on
+  macOS, DX12 on Windows, OpenGL on Linux) — vbuilder will not maintain its own windowing or
+  custom OpenGL viewport layer. The legacy optional GUI entry (`gui` subcommand / `-WithGui`)
+  remains available for compatibility and is never launched by headless commands.
 
 vbuilder focuses on **code-driven, CAD-like parametric mesh modeling and agent loops**. It is
 not a general-purpose DCC: it has no sculpting, rigging, UV editing, animation, or video
@@ -65,6 +70,25 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 # Bare spec is the headless smoke test: exits 0 fast, never opens a window
 ./build/bin/vbuilder spec
+```
+
+### Execution modes (CLI)
+
+| Mode | Command | Output | Notes |
+|---|---|---|---|
+| Pure AOT (default) | `pwsh -NoProfile -File ./scripts/build.ps1` | `build/bin/vbuilder[.exe]` | Native Cranelift AOT with `--no-plugins`, standalone binary |
+| Hybrid AOT (embedded plugin host) | `pwsh -NoProfile -File ./scripts/build.ps1 -Plugins -SkipTests` | `build/bin-hybrid/vbuilder[.exe]` | Native AOT **with** hot-plugin host linked in. Native host builds only; Wang cross builds require `--no-plugins` (`build.ps1` rejects `-Plugins` with `-Target` explicitly). Linux glibc output links dynamically (no static dual-libc `dlopen` crash). Verifies host binary behavior, not hot-swap plugin loading itself. |
+| Source interpreter | `wang run src/main.wang -- <args>` (matrix: `-WangExe ... -InterpEntry src/main.wang`) | No binary | Runs directly through Wang interpreter. Cold start and heavy CSG are much slower (use generous timeouts for `flange`). |
+| `--backend vm` WBC bundle | `pwsh -NoProfile -File ./scripts/build.ps1 -Backend vm` (pass-through only) | (not produced on current Wang) | **Upstream-blocked:** Wang `bd2822e5` fails with `E_WBC_INCOMPLETE` (`not a scalar register graph` / `UnsupportedCall`). Do not treat it as supported. |
+
+Cross-compiled pure AOT (`-Target windows` / `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `linux` musl) always uses `--no-plugins` and writes to `build/<Target>/bin/`.
+
+Full CLI matrix (121 assertions / 90 process invocations, pure pwsh 7, isolated binary dir, JSON exit codes, MCP 6 tools, PNG IHDR, GLB/OBJ/STL/PLY roundtrip, stdin, spaces in paths):
+
+```powershell
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder
+# Interpreter mode:
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe ../wang/target/release/wang -InterpEntry ./src/main.wang -Label interp -TimeoutSec 900
 ```
 
 Create `bracket.vbuilder`:
@@ -162,3 +186,78 @@ and `unit_scale`, so models import cleanly into BlackEngine, Blender, Unity, Unr
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for conceptual inspirations (Bob,
 Sculta, CSG concepts) and the `wang-gui` dependency license note.
+
+## Plugins, precise agent edits, and GUI/agent coexistence
+
+vbuilder ships an OpenIDEA-inspired plugin host with **two runtimes**: native `.wang`
+plugins (default; hot source reload / hot unload without rebuilding vbuilder) and an
+optional pure-Wang WASM v1 sandbox (`src/Wasm.wang` + `src/WasmEmit.wang`). Capabilities
+(`log`, `script:eval`, `fs:read`, `fs:write`, `scene:write`) are gated by an explicit
+consent ledger (`.vbuilder/grants.json`); missing grants return `E_DENIED`.
+
+Agents make **precise, revision-checked edits** with `vbuilder patch` / MCP `patch` and
+`scene_state` instead of rewriting files. `.vbuilder/session.json` + `journal.ndjson`
+provide compare-and-swap revisions so the GUI (live reload every 500 ms, displaying
+session rev/actor) and headless agents coexist without clobbering each other's work.
+
+```powershell
+./build/bin/vbuilder plugin list --json
+./build/bin/vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
+./build/bin/vbuilder session status part.vbuilder --json
+./build/bin/vbuilder patch part.vbuilder --apply patch.json --json
+```
+
+Full reference: [docs/plugins.md](docs/plugins.md).
+
+### Remote plugins, human GUI, and Blender comparison
+
+Install plugins from git repositories or HTTP(S) JSON packages with provenance and explicit
+capability consent (`--grant`), update/uninstall them, and manage all of it from the GUI
+Plugins tab or MCP tools. The GUI inspector lists exact `LET` / `STAGE` / `CHECK` lines and
+the corresponding `vbuilder.patch/1` locator — so both humans and agents can see precisely
+where to change a model, with shared CAS revisions preventing overwrites.
+
+```powershell
+./build/bin/vbuilder plugin install https://github.com/user/plugin.git --as my_plugin --json
+./build/bin/vbuilder compare blender --json
+pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
+./build/bin/vbuilder-gui examples/bracket.vbuilder
+```
+
+See [docs/blender-comparison.md](docs/blender-comparison.md) for the 33-domain capability
+table vs Blender and [docs/plugins.md](docs/plugins.md) for the full plugin/GUI reference.
+
+## Game 3D assets: glTF 2.0 standard, one-click Unity / UE5 / BlackEngine export
+
+vbuilder is purpose-built for game 3D asset production (human characters + level design).
+Canonical interchange is **glTF 2.0 (RH, Y-up, +Z forward, meters)** — BlackEngine's native
+format; authoring stays RH Z-up (Blender/CAD friendly). One `--target` solves axes, handedness,
+units, pivot, forward direction, winding flip and import hints:
+
+```powershell
+vbuilder asset human --height 180 -o assets/hero.vbuilder      # 23 parts + named sockets
+vbuilder export assets/hero.vbuilder --target blackengine --profile character --out assets/hero.glb
+vbuilder export assets/hero.vbuilder --target ue5 --profile character --out build/hero_ue5.glb --native-obj build/hero_ue5.obj
+vbuilder asset tilekit --grid 200 --wall 300 -o assets/tilekit.vbuilder
+vbuilder export assets/tilekit.vbuilder --target unity --profile level_tile --pivot origin --out assets/tilekit.glb
+vbuilder spec coords                                           # coordinate standard table
+```
+
+Every export runs a strict watertight + positive-volume gate and writes `<out>.asset.json`
+with native axes/units, bbox, grid/socket hints and the exact engine import command.
+
+The **Blender-inspired GUI** (`pwsh ./scripts/build.ps1 -WithGui` → `./build/bin/vbuilder-gui`)
+has header menus, tool strip, grid viewport with wire/grid/gizmo, Outliner, Properties
+(Obj/Mod/Ses/Plug/Comp/Game), Script Editor with line numbers, and a Game export tab —
+showing exact file:line + patch locators for precise human or agent edits.
+
+Full reference: [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
+
+### Verified game-asset showcases
+
+- **Anime-style female character**: `examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json`
+  — 46 watertight parts, 23 joints, 3 baked glTF animations (`Idle/Walk/Wave`), 8 cloth/hair sim
+  parts with pin joints, wind, gravity and 3 capsule colliders, plus 8 named sockets.
+- **European townhouse for level design**: `examples/levels/european_house.vbuilder`
+  — 76 watertight parts on an exact 200 cm grid (arched door, pilasters, balcony, stepped gables, tiled roof).
+- Both exported to Unity / UE5 / BlackEngine coordinates and validated by BlackEngine's `GltfInspect`.

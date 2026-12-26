@@ -1,14 +1,18 @@
 # vbuilder
 
-**纯 Wang 实现的 3D 建模命令行 + 原生 GUI**，由自研脚本语言 **`vbuilder-pipe`**
-（`.vbuilder` 文件）驱动。AI 代理和人可以编写小型参数化脚本，验证水密性等几何不变量，
-逐级追踪管线以定位几何缺陷，并导出 GLB / OBJ / STL / PLY 以及 PNG 预览图。
+**CLI 优先的纯 Wang 3D 建模工具集**，由自研脚本语言 **`vbuilder-pipe`**（`.vbuilder` 文件）
+驱动。AI 代理和人可以编写小型参数化脚本，验证水密性等几何不变量，逐级追踪管线以定位几何
+缺陷，并导出 GLB / OBJ / STL / PLY 以及 PNG 预览图。
 
 - 语言：`vbuilder-pipe` v0.1，扩展名 `.vbuilder`（`.vb` 作为部分命令的输入别名接受）。
-- 运行时：单个原生 Wang 二进制，无需安装 Python 解释器或其他依赖。
+- 运行时：单个原生 Wang CLI 二进制（`build-bin`），无需 Python 运行时。
 - 预览渲染器：零 GPU 的纯 Wang 正交 Z 缓冲 Gouraud 软件光栅化器。
-- GUI：`wang-gui` 原生 OpenGL 窗口，轨道相机，支持加载 `.vbuilder`/`.vb` 脚本和模型，
-  打开的脚本每 500 ms 轮询并实时重载。
+- 运行模式：纯 AOT（默认，`--no-plugins`）、Hybrid AOT（native 后端内嵌插件宿主，`-Plugins`）、
+  源码解释器（`wang run src/main.wang -- ...`）。
+- GUI：**暂缓，属于可选次要功能**。后续重做 GUI 时直接复用
+  [`wang-gui`](https://github.com/neko233-com/wang-gui) 跨平台 GPU 后端（macOS Metal、
+  Windows DX12、Linux OpenGL），vbuilder 不自写窗口层和自定义 OpenGL 视口。旧的 `gui`
+  子命令与 `-WithGui` 仅作兼容保留，任何无头命令都不会隐式拉起 GUI。
 
 vbuilder 聚焦于**代码驱动、类 CAD 的参数化网格建模和代理工作流**。它不是通用 DCC：
 没有雕刻、绑定、UV 编辑、动画或视频合成功能。
@@ -61,6 +65,25 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 # 裸 spec 即无头冒烟测试：快速退出 0，绝不弹窗
 ./build/bin/vbuilder spec
+```
+
+### CLI 运行模式
+
+| 模式 | 命令 | 输出 | 说明 |
+|---|---|---|---|
+| 纯 AOT（默认） | `pwsh -NoProfile -File ./scripts/build.ps1` | `build/bin/vbuilder[.exe]` | Cranelift 原生 AOT + `--no-plugins`，单文件独立运行 |
+| Hybrid AOT（内嵌插件宿主） | `pwsh -NoProfile -File ./scripts/build.ps1 -Plugins -SkipTests` | `build/bin-hybrid/vbuilder[.exe]` | native 后端带热插插件宿主链接进二进制；仅限本机宿主构建（Wang 交叉编译要求 `--no-plugins`，`build.ps1` 对 `-Plugins -Target ...` 明确报错）。glibc Linux 下动态链接 libc，杜绝双 libc `dlopen` 崩溃。已验证宿主二进制 CLI 全矩阵，不把它冒充热插拔验证。 |
+| 源码解释器 | `wang run src/main.wang -- <args>` | 不产二进制 | 用 Wang 解释器直接跑源码；冷启动与大件 CSG 慢很多（`flange` 需给足超时）。 |
+| `--backend vm` WBC 镜像 | `build.ps1 -Backend vm`（仅透传） | 当前 Wang 不生成 | **上游未支持**：Wang `bd2822e5` 报 `E_WBC_INCOMPLETE`（`not a scalar register graph` / `UnsupportedCall`），如实拒绝，不伪装支持。 |
+
+交叉编译纯 AOT（`-Target windows` / `x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`linux` musl）一律 `--no-plugins`，输出在 `build/<Target>/bin/`。
+
+全量 CLI 矩阵（121 断言 / 90 次进程调用，纯 pwsh 7）：
+
+```powershell
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder
+# 解释器模式
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe ../wang/target/release/wang -InterpEntry ./src/main.wang -Label interp -TimeoutSec 900
 ```
 
 创建 `bracket.vbuilder`：
@@ -156,3 +179,72 @@ spec`。脚本导出的 GLB 带 PBR 材质、完成 Z-up→Y-up 转换并写入 
 
 概念启发来源（Bob、Sculta、CSG 概念）以及 `wang-gui` 依赖的许可说明，见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 插件、代理精确修改与人机共存
+
+vbuilder 提供借鉴 OpenIDEA 的插件宿主，支持**两种运行时**：原生 `.wang` 插件（默认，源码级热加载/热卸载，
+无需重新编译 vbuilder 宿主）与可选的纯 Wang WASM v1 沙箱（`src/Wasm.wang` + `src/WasmEmit.wang`）。
+能力（`log`、`script:eval`、`fs:read`、`fs:write`、`scene:write`）由显式授权账本
+`.vbuilder/grants.json` 控制，未授权返回 `E_DENIED`。
+
+代理通过 `vbuilder patch` / MCP `patch` 与 `scene_state` 做**精确、带版本校验的修改**，无需整文件重写。
+`.vbuilder/session.json` + `journal.ndjson` 提供 CAS 版本号：GUI 每 500 ms 实时重载并显示会话版本与作者，
+人类编辑会推进版本为 `external`，阻止过期的代理补丁覆盖人工修改。
+
+```powershell
+./build/bin/vbuilder plugin list --json
+./build/bin/vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
+./build/bin/vbuilder session status part.vbuilder --json
+./build/bin/vbuilder patch part.vbuilder --apply patch.json --json
+```
+
+完整规范见 [docs/plugins.md](docs/plugins.md)。
+
+### 远程插件、人类 GUI 与 Blender 能力对比
+
+支持从 git 仓库或 HTTP(S) JSON 包安装插件，记录 git commit / HTTP sha256 溯源，能力默认拒绝、
+需显式 `--grant` 授权；可 update / uninstall，并在 GUI 插件面板或 MCP 中管理。
+GUI 检视面板列出每个 `LET` / `STAGE` / `CHECK` 的精确行号与 `vbuilder.patch/1` 定位器——
+人与代理都能明确知道"要改哪里"，共享 CAS 版本避免互相覆盖。
+
+```powershell
+./build/bin/vbuilder plugin install https://github.com/user/plugin.git --as my_plugin --json
+./build/bin/vbuilder compare blender --json
+pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
+./build/bin/vbuilder-gui examples/bracket.vbuilder
+```
+
+33 项能力与 Blender 的诚实对照见 [docs/blender-comparison.md](docs/blender-comparison.md)，
+插件与 GUI 完整说明见 [docs/plugins.md](docs/plugins.md)。
+
+## 游戏 3D 资产：glTF 2.0 标准，一键导出 Unity / UE5 / BlackEngine
+
+vbuilder 专为**游戏 3D 资产制作**打造（人角色与地编为核心）。规范交换坐标系采用
+**glTF 2.0（右手、Y 向上、+Z 向前、米）**——也是 BlackEngine 的原生格式；建模空间保持
+右手 Z 向上（Blender/CAD 习惯）。一个 `--target` 自动解决轴向、左右手系、单位、轴心、
+朝向、面绕序翻转与导入提示：
+
+```powershell
+vbuilder asset human --height 180 -o assets/hero.vbuilder      # 23 个部件 + 命名挂点
+vbuilder export assets/hero.vbuilder --target blackengine --profile character --out assets/hero.glb
+vbuilder export assets/hero.vbuilder --target ue5 --profile character --out build/hero_ue5.glb --native-obj build/hero_ue5.obj
+vbuilder asset tilekit --grid 200 --wall 300 -o assets/tilekit.vbuilder
+vbuilder export assets/tilekit.vbuilder --target unity --profile level_tile --pivot origin --out assets/tilekit.glb
+vbuilder spec coords
+```
+
+每次导出前强制水密 + 正体积门禁，并生成 `<out>.asset.json`（原生轴向/单位、包围盒、网格尺寸、
+挂点提示与引擎导入命令）。
+
+**Blender 风格 GUI**（`pwsh ./scripts/build.ps1 -WithGui` → `./build/bin/vbuilder-gui`）：
+顶部菜单/工作区、左侧工具栏、网格 3D 视口（Wire/Grid/XYZ 轴标）、右侧 Outliner 与属性面板
+（Obj/Mod/Ses/Plug/Comp/Game）、底部带行号的脚本编辑器；直接显示精确文件行号与 patch 定位器。
+
+完整说明见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
+
+### 已验证的游戏资产样例
+
+- **二次元女角色**：`examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json`
+  —— 46 个水密部件、23 关节、3 段烘焙 glTF 动画（Idle/Walk/Wave）、8 个布料/发丝模拟部件（挂点/风场/重力/3 胶囊碰撞体）、8 个命名挂点。
+- **欧洲建筑地编**：`examples/levels/european_house.vbuilder` —— 76 个水密部件，严格 200 cm 网格，拱门/壁柱/阳台/阶梯山墙/坡屋顶。
+- 两者均已导出 Unity / UE5 / BlackEngine 坐标并经 BlackEngine `GltfInspect` 校验通过。

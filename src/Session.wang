@@ -1,0 +1,204 @@
+// Human/GUI + headless agent coexistence protocol (vbuilder.session/1).
+// A shared revision + content hash + append-only NDJSON journal in .vbuilder/
+// lets an agent make precise, compare-and-swap edits without clobbering human
+// edits made in the GUI or an external editor, and vice versa.
+import os;
+import fs;
+import "FsUtil.wang" as fsutil;
+
+pub class SessionState {
+    rev: int64;
+    script: string;
+    sha256: string;
+    actor: string;
+    last_op: string;
+    ok: bool;
+    code: string;
+    message: string;
+}
+
+fn session_path(root: string) -> string {
+    return root + "/.vbuilder/session.json";
+}
+
+fn journal_path(root: string) -> string {
+    return root + "/.vbuilder/journal.ndjson";
+}
+
+fn empty_session(script: string) -> SessionState {
+    return new SessionState {
+        rev: 0, script: script, sha256: "", actor: "none", last_op: "",
+        ok: false, code: "", message: ""
+    };
+}
+
+pub fn sha256_text(s: string) -> string {
+    return Crypto.Sha256(s);
+}
+
+pub fn read_session(root: string) -> json {
+    let p = session_path(root);
+    if (!fsutil.exists(p)) { return Json.Object(); }
+    let txt = fsutil.read_text(p);
+    if (txt.Trim() == "") { return Json.Object(); }
+    return Json.Parse(txt);
+}
+
+pub fn write_session(root: string, doc: json) {
+    fsutil.write_text_atomic(session_path(root), Json.Stringify(doc) + "\n");
+}
+
+pub fn append_journal(root: string, entry: json) {
+    let p = journal_path(root);
+    fsutil.ensure_parent(p);
+    let line = Json.Stringify(entry) + "\n";
+    if (fsutil.exists(p)) {
+        let prev = fsutil.read_text(p);
+        fsutil.write_text_atomic(p, prev + line);
+    } else {
+        fsutil.write_text_atomic(p, line);
+    }
+}
+
+pub fn read_journal(root: string, limit: int32) -> List<json> {
+    let out: List<json> = List.New();
+    let p = journal_path(root);
+    if (!fsutil.exists(p)) { return out; }
+    let lines = fsutil.read_text(p).Split("\n");
+    var start: int32 = 0;
+    if (limit > 0 && lines.Len() > limit) { start = lines.Len() - limit; }
+    for i in start..lines.Len() {
+        let ln = lines.Get(i).Trim();
+        if (ln != "") { out.Push(Json.Parse(ln)); }
+    }
+    return out;
+}
+
+// Per-script state inside one shared session file; flat fields mirror the
+// active script for simple GUI consumers.
+fn put_session_entry(root: string, abs: string, rev: int64, sha: string, actor: string, last_op: string) {
+    let doc = read_session(root);
+    if (!Json.Has(doc, "schema")) { Json.Set(doc, "schema", Json.FromString("vbuilder.session/1")); }
+    var sessions = Json.Object();
+    if (Json.Has(doc, "sessions")) { sessions = Json.Get(doc, "sessions"); }
+    let one = Json.Object();
+    Json.Set(one, "rev", Json.FromI64(rev));
+    Json.Set(one, "sha256", Json.FromString(sha));
+    Json.Set(one, "actor", Json.FromString(actor));
+    Json.Set(one, "last_op", Json.FromString(last_op));
+    Json.Set(sessions, abs, one);
+    Json.Set(doc, "sessions", sessions);
+    Json.Set(doc, "active", Json.FromString(abs));
+    Json.Set(doc, "rev", Json.FromI64(rev));
+    Json.Set(doc, "script", Json.FromString(abs));
+    Json.Set(doc, "sha256", Json.FromString(sha));
+    Json.Set(doc, "actor", Json.FromString(actor));
+    Json.Set(doc, "last_op", Json.FromString(last_op));
+    write_session(root, doc);
+}
+
+// Detect external (human / GUI / other tool) edits and advance revision.
+pub fn sync_session(root: string, script: string) -> SessionState {
+    let st = empty_session(script);
+    let rr = fs.read_text_record(fsutil.to_fs_path(script));
+    if (!rr.ok) {
+        st.code = "E_READ";
+        st.message = "cannot read script: " + script;
+        return st;
+    }
+    let sha = sha256_text(rr.data);
+    let abs = fsutil.abs_path(script);
+    let doc = read_session(root);
+    var rev: int64 = 0;
+    var prev_sha = "";
+    var actor = "none";
+    var last_op = "";
+    var fresh = true;
+    if (Json.Has(doc, "sessions")) {
+        let sessions = Json.Get(doc, "sessions");
+        if (Json.Has(sessions, abs)) {
+            let one = Json.Get(sessions, abs);
+            fresh = false;
+            if (Json.Has(one, "rev")) { rev = Json.AsI64(Json.Get(one, "rev")); }
+            if (Json.Has(one, "sha256")) { prev_sha = Json.AsString(Json.Get(one, "sha256")); }
+            if (Json.Has(one, "actor")) { actor = Json.AsString(Json.Get(one, "actor")); }
+            if (Json.Has(one, "last_op")) { last_op = Json.AsString(Json.Get(one, "last_op")); }
+        }
+    }
+    if (sha != prev_sha && rev > 0) {
+        // External edit: advance revision so agents can rebase on it.
+        rev += 1;
+        actor = "external";
+        last_op = "external_edit";
+        let entry = Json.Object();
+        Json.Set(entry, "schema", Json.FromString("vbuilder.journal/1"));
+        Json.Set(entry, "rev", Json.FromI64(rev));
+        Json.Set(entry, "prev_rev", Json.FromI64(rev - 1));
+        Json.Set(entry, "script", Json.FromString(abs));
+        Json.Set(entry, "actor", Json.FromString(actor));
+        Json.Set(entry, "sha256", Json.FromString(sha));
+        Json.Set(entry, "ops", Json.FromI64(0));
+        Json.Set(entry, "source", Json.FromString("external"));
+        append_journal(root, entry);
+    }
+    if (fresh || rev == 0) {
+        rev = 1;
+        actor = "init";
+        last_op = "session_open";
+    }
+    put_session_entry(root, abs, rev, sha, actor, last_op);
+    st.rev = rev;
+    st.sha256 = sha;
+    st.actor = actor;
+    st.last_op = last_op;
+    st.ok = true;
+    return st;
+}
+
+pub fn check_cas(st: SessionState, base_rev: int64, base_sha: string) -> bool {
+    if (base_rev > 0 && base_rev != st.rev) { return false; }
+    if (base_sha != "" && base_sha != st.sha256) { return false; }
+    return true;
+}
+
+pub fn commit_revision(root: string, st: SessionState, new_sha: string, actor: string, op: string, ops: int64, diff_summary: string) -> int64 {
+    let next = st.rev + 1;
+    put_session_entry(root, fsutil.abs_path(st.script), next, new_sha, actor, op);
+    let entry = Json.Object();
+    Json.Set(entry, "schema", Json.FromString("vbuilder.journal/1"));
+    Json.Set(entry, "rev", Json.FromI64(next));
+    Json.Set(entry, "prev_rev", Json.FromI64(st.rev));
+    Json.Set(entry, "script", Json.FromString(fsutil.abs_path(st.script)));
+    Json.Set(entry, "actor", Json.FromString(actor));
+    Json.Set(entry, "base_sha256", Json.FromString(st.sha256));
+    Json.Set(entry, "sha256", Json.FromString(new_sha));
+    Json.Set(entry, "ops", Json.FromI64(ops));
+    Json.Set(entry, "source", Json.FromString(op));
+    Json.Set(entry, "diff_summary", Json.FromString(diff_summary));
+    append_journal(root, entry);
+    return next;
+}
+
+pub fn status_json(root: string, script: string, limit: int32) -> string {
+    let st = sync_session(root, script);
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.session.status/1"));
+    Json.Set(doc, "ok", Json.FromBool(st.ok));
+    Json.Set(doc, "script", Json.FromString(fsutil.abs_path(script)));
+    Json.Set(doc, "rev", Json.FromI64(st.rev));
+    Json.Set(doc, "sha256", Json.FromString(st.sha256));
+    Json.Set(doc, "actor", Json.FromString(st.actor));
+    Json.Set(doc, "last_op", Json.FromString(st.last_op));
+    let entries = read_journal(root, limit * 4 + 64);
+    let abs = fsutil.abs_path(script);
+    let arr = Json.Array();
+    for i in 0..entries.Len() {
+        let e = entries.Get(i);
+        if (Json.Has(e, "script") && Json.AsString(Json.Get(e, "script")) == abs) {
+            Json.Push(arr, e);
+            if (Json.Len(arr) >= limit) { break; }
+        }
+    }
+    Json.Set(doc, "journal", arr);
+    return Json.Stringify(doc);
+}

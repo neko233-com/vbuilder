@@ -1,6 +1,8 @@
 # vbuilder 跨平台使用与验证指南
 
-vbuilder 100% 纯 Wang 编写，CLI 与 GUI 共用同一套 `vbuilder-pipe` 脚本、几何内核、`mesh_hash` 与检查器。本文是 macOS / Linux / Windows 三平台的构建、交叉编译、自动拉取与已验证边界的事实记录。
+vbuilder 100% 纯 Wang 编写，**CLI 优先**（GUI 暂缓、后续复用 `wang-gui` 跨平台 GPU 后端 Metal/DX12）。本文是 macOS / Linux / Windows 三平台的 CLI 构建、交叉编译、运行模式与已验证边界的事实记录。
+
+> **Linux 永久最低基线：Ubuntu 24.04 LTS（noble，glibc ≥ 2.39）**。自 2026-12-23 起不再把 Ubuntu 22.04 作为支持基线（22.04 上的旧数字仅为历史测量环境，不作当前兼容承诺）。推荐直接用 musl 静态交叉产物（任意发行版零依赖直跑），或在 Ubuntu 24.04+ 上运行原生 gnu 构建。
 
 ## 1. 平台支持矩阵（实测时间 2026-12-23）
 

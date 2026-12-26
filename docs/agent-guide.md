@@ -216,3 +216,35 @@ cleanly into BlackEngine, Blender, Unity, Unreal and Godot. The vbuilder skill i
 | `E_WATERTIGHT` | Strict gate: open mesh before write | Close holes near `open_at`; re-run `verify`; `--no-strict` only for diagnostics |
 | `E_SET_UNKNOWN` | `--set` name has no `let` | Add top-level `let name = <default>` |
 | Stage hash/volume jumps | Bad transform or CSG stage | `trace --until-stage k-1`, dump stage mesh, inspect preview |
+
+## 9. Precise modification & coexistence (recommended agent loop)
+
+Do not rewrite whole `.vbuilder` files to change one dimension or stage. Use the
+revision-checked precise edit protocol:
+
+1. Read the structured outline via MCP `scene_state({path})` (or inspect the script's
+   `let` / `part` / `check` lines) and the shared revision via `session_status({path})`.
+2. Apply minimal semantic edits via MCP `patch` or `vbuilder patch <file> --apply <patch.json>`:
+   `set_let`, `set_stage`, `insert_stage`, `remove_stage`, `insert_part`, `remove_part`,
+   `set_check`, `replace_line`, etc. Include `base_rev` (or `base_sha256`) and `actor`.
+   Use `dry_run: true` to inspect the exact line diff first.
+3. On `E_CONFLICT`, re-read the file (`session_status` gives `current_rev` and
+   `current_actor`), understand the human/external edit, then rebase your patch.
+4. Re-run `verify` and compare `mesh_hash`.
+
+The GUI live-reloads committed patches and shows the session revision/actor; human edits
+advance the revision as `actor: "external"` and prevent stale agent patches from
+clobbering them. See [docs/plugins.md](plugins.md).
+
+## 10. Plugins from CLI or MCP
+
+```powershell
+vbuilder plugin list --json
+vbuilder plugin grant parametric_box_wang script:eval --json
+vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
+```
+
+Native `.wang` plugins (`runtime: "wang"`) hot-reload on every call and hot-unload via
+`plugin disable`; optional WASM plugins (`runtime: "wasm"`) execute in a fuel/memory-limited
+sandbox with capability-gated host imports. Plugins can also contribute their own MCP tools
+that appear in `tools/list`. See [docs/plugins.md](plugins.md).

@@ -1,0 +1,363 @@
+// Remote plugin acquisition (git clone / HTTP fetch) with provenance and consent.
+// Follows OpenIDEA's package lifecycle: Prepare -> Consent -> Commit -> Activate.
+// Installing a plugin NEVER auto-grants capabilities; the user/agent grants explicitly.
+import os;
+import fs;
+import "FsUtil.wang" as fsutil;
+import "Plugin.wang" as plugin;
+
+pub class InstallRes {
+    ok: bool;
+    code: string;
+    message: string;
+    json_text: string;
+}
+
+pub fn inst_fail(code: string, message: string) -> InstallRes {
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.install/1"));
+    Json.Set(doc, "ok", Json.FromBool(false));
+    let e = Json.Object();
+    Json.Set(e, "code", Json.FromString(code));
+    Json.Set(e, "message", Json.FromString(message));
+    Json.Set(doc, "error", e);
+    return new InstallRes { ok: false, code: code, message: message, json_text: Json.Stringify(doc) };
+}
+
+fn inst_ok(doc: json) -> InstallRes {
+    Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.install/1"));
+    Json.Set(doc, "ok", Json.FromBool(true));
+    return new InstallRes { ok: true, code: "", message: "", json_text: Json.Stringify(doc) };
+}
+
+fn sources_path(root: string) -> string {
+    return root + "/.vbuilder/plugin-sources.json";
+}
+
+pub fn read_sources(root: string) -> json {
+    return plugin.read_json_object(sources_path(root));
+}
+
+fn write_sources(root: string, doc: json) {
+    plugin.write_json_file(sources_path(root), doc);
+}
+
+pub fn source_of(root: string, id: string) -> json {
+    let doc = read_sources(root);
+    if (!Json.Has(doc, "sources")) { return Json.Object(); }
+    let s = Json.Get(doc, "sources");
+    if (!Json.Has(s, id)) { return Json.Object(); }
+    return Json.Get(s, id);
+}
+
+fn record_source(root: string, id: string, entry: json) {
+    let doc = read_sources(root);
+    if (!Json.Has(doc, "schema")) { Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.sources/1")); }
+    var sources = Json.Object();
+    if (Json.Has(doc, "sources")) { sources = Json.Get(doc, "sources"); }
+    Json.Set(sources, id, entry);
+    Json.Set(doc, "sources", sources);
+    write_sources(root, doc);
+}
+
+fn drop_source(root: string, id: string) {
+    let doc = read_sources(root);
+    if (!Json.Has(doc, "sources")) { return; }
+    let sources = Json.Get(doc, "sources");
+    if (Json.Has(sources, id)) {
+        let copy = Json.Object();
+        let keys = Json.Keys(sources);
+        for i in 0..keys.Len() {
+            let k = keys.Get(i);
+            if (k != id) { Json.Set(copy, k, Json.Get(sources, k)); }
+        }
+        Json.Set(doc, "sources", copy);
+        write_sources(root, doc);
+    }
+}
+
+fn safe_segment(s: string) -> bool {
+    if (s.Len() == 0 || s.Len() > 96) { return false; }
+    for i in 0..s.Len() {
+        let ch = s.Substr(i, 1);
+        let ok = (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")
+            || ch == "_" || ch == "-" || ch == ".";
+        if (!ok) { return false; }
+    }
+    return true;
+}
+
+fn safe_remote(s: string) -> bool {
+    if (s.Len() == 0 || s.Len() > 1024) { return false; }
+    let bad = [";", "|", "&", "$", "`", r#"""#, r#"'"#, "<", ">", "\n", "\r"];
+    for i in 0..bad.Len() {
+        if (s.Contains(bad.Get(i))) { return false; }
+    }
+    return s.StartsWith("https://") || s.StartsWith("http://") || s.StartsWith("git@")
+        || s.StartsWith("ssh://") || s.StartsWith("file://");
+}
+
+fn last_index(s: string, needle: string) -> int32 {
+    var i: int32 = s.Len() as int32 - 1;
+    while (i >= 0) {
+        if (s.Substr(i, 1) == needle) { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn id_from_url(url: string) -> string {
+    var s = url;
+    if (s.EndsWith("/")) { s = s.Substr(0, s.Len() - 1); }
+    if (s.EndsWith(".git")) { s = s.Substr(0, s.Len() - 4); }
+    let slash = last_index(s, "/");
+    var tail = s;
+    if (slash >= 0) { tail = s.Substr(slash + 1, s.Len() - slash - 1); }
+    let colon = last_index(tail, ":");
+    if (colon >= 0) { tail = tail.Substr(colon + 1, tail.Len() - colon - 1); }
+    if (tail.Contains(".")) {
+        let dot = last_index(tail, ".");
+        if (dot > 0) { tail = tail.Substr(0, dot); }
+    }
+    return tail;
+}
+
+pub fn git_exe() -> string {
+    let r = os.exec("git", ["--version"], fsutil.to_fs_path(os.cwd()));
+    if (Json.AsI64(Json.Get(r, "code")) == 0 as int64) { return "git"; }
+    return "";
+}
+
+fn run_ext(program: string, argv: List<string>, root: string) -> json {
+    return os.exec(program, argv, fsutil.to_fs_path(root));
+}
+
+fn git_head(root: string, dir: string) -> string {
+    let r = run_ext("git", ["-C", fsutil.abs_path(dir), "rev-parse", "HEAD"], root);
+    if (Json.AsI64(Json.Get(r, "code")) != 0 as int64) { return ""; }
+    return Json.AsString(Json.Get(r, "stdout")).Trim();
+}
+
+// ---------------------------------------------------------------------------
+// git clone -> validate manifest -> provenance (prepare/commit, no auto consent)
+// ---------------------------------------------------------------------------
+
+pub fn install_git(root: string, url: string, wanted_id: string, ref_name: string) -> InstallRes {
+    if (!safe_remote(url)) { return inst_fail("E_PLUGIN_URL", "unsafe or unsupported git URL (use https://, http://, git@, ssh://)"); }
+    if (git_exe() == "") { return inst_fail("E_GIT_MISSING", "git executable not found on PATH"); }
+    var id = wanted_id;
+    if (id == "") { id = id_from_url(url); }
+    if (!safe_segment(id)) { return inst_fail("E_PLUGIN_ID", "invalid plugin id derived from URL; pass --as <id>"); }
+    let target = ".vbuilder/plugins/" + id;
+    if (fsutil.exists(target)) {
+        return inst_fail("E_PLUGIN_EXISTS", "plugin '" + id + "' already installed; use 'vbuilder plugin update " + id + "'");
+    }
+    let argv: List<string> = List.New();
+    argv.Push("clone");
+    argv.Push("--depth"); argv.Push("1");
+    argv.Push("--config"); argv.Push("core.hooksPath=/dev/null");
+    if (ref_name != "") { argv.Push("--branch"); argv.Push(ref_name); }
+    argv.Push("--");
+    argv.Push(url);
+    argv.Push(fsutil.abs_path(target));
+    let r = run_ext("git", argv, root);
+    if (Json.AsI64(Json.Get(r, "code")) != 0 as int64) {
+        return inst_fail("E_PLUGIN_CLONE", "git clone failed: " + Json.AsString(Json.Get(r, "stderr")).Trim());
+    }
+    let lr = plugin.load_plugin(target);
+    if (!lr.ok) {
+        fs.grant("delete");
+        if (fsutil.exists(target)) { fs.remove_all(fsutil.to_fs_path(target)); }
+        return inst_fail(lr.code, "cloned repo is not a valid vbuilder plugin: " + lr.message);
+    }
+    if (wanted_id != "" && lr.manifest.id != wanted_id) {
+        return inst_fail("E_PLUGIN_ID", "manifest id '" + lr.manifest.id + "' does not match --as '" + wanted_id + "'");
+    }
+    let entry = Json.Object();
+    Json.Set(entry, "id", Json.FromString(lr.manifest.id));
+    Json.Set(entry, "source", Json.FromString("git"));
+    Json.Set(entry, "url", Json.FromString(url));
+    Json.Set(entry, "ref", Json.FromString(ref_name));
+    Json.Set(entry, "commit", Json.FromString(git_head(root, target)));
+    Json.Set(entry, "dir", Json.FromString(target));
+    Json.Set(entry, "runtime", Json.FromString(lr.manifest.runtime));
+    record_source(root, lr.manifest.id, entry);
+    let out = Json.Object();
+    Json.Set(out, "id", Json.FromString(lr.manifest.id));
+    Json.Set(out, "runtime", Json.FromString(lr.manifest.runtime));
+    Json.Set(out, "dir", Json.FromString(target));
+    Json.Set(out, "source", Json.FromString("git"));
+    Json.Set(out, "commit", Json.Get(entry, "commit"));
+    Json.Set(out, "capabilities", Json.Get(Json.Parse(plugin.plugin_summary_json(lr, root)), "capabilities"));
+    Json.Set(out, "hint", Json.FromString("capabilities are denied until you run: vbuilder plugin grant " + lr.manifest.id + " <capability>"));
+    return inst_ok(out);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP(S) fetch -> single-file plugin JSON / wasmir JSON (text payloads only)
+// ---------------------------------------------------------------------------
+
+// Native AOT does not include Net.HttpFetch; use the OS curl CLI with explicit
+// timeout, redirect cap and max-filesize. No shell interpolation (argv array).
+fn http_get(url: string) -> json {
+    let argv: List<string> = List.New();
+    argv.Push("-sS"); argv.Push("-L"); argv.Push("--max-redirs"); argv.Push("3");
+    argv.Push("--max-time"); argv.Push("15");
+    argv.Push("--max-filesize"); argv.Push("2097152");
+    argv.Push("--");
+    argv.Push(url);
+    return os.exec("curl", argv, fsutil.to_fs_path(os.cwd()));
+}
+
+fn http_body(r: json) -> string {
+    return Json.AsString(Json.Get(r, "stdout"));
+}
+
+fn http_ok(r: json) -> bool {
+    return Json.AsI64(Json.Get(r, "code")) == 0 as int64;
+}
+
+fn http_err(r: json) -> string {
+    let e = Json.AsString(Json.Get(r, "stderr")).Trim();
+    if (e != "") { return e; }
+    return "curl exited with code " + ToString(Json.AsI64(Json.Get(r, "code")));
+}
+
+pub fn install_http(root: string, url: string, wanted_id: string) -> InstallRes {
+    if (!safe_remote(url) || !url.StartsWith("http://") && !url.StartsWith("https://")) {
+        return inst_fail("E_PLUGIN_URL", "unsafe or unsupported HTTP URL (use https:// or http://)");
+    }
+    let res = http_get(url);
+    if (!http_ok(res)) { return inst_fail("E_PLUGIN_HTTP", "HTTP fetch failed: " + http_err(res)); }
+    let body = http_body(res);
+    if (body.Len() < 2 || body.Len() > 2097152) {
+        return inst_fail("E_PLUGIN_SIZE", "HTTP plugin payload must be 2..2097152 bytes");
+    }
+    if (!body.Trim().StartsWith(r#"{"#)) {
+        return inst_fail("E_PLUGIN_FORMAT", "HTTP plugin payload must be JSON (manifest or vbuilder.wasmir/1); use git clone for multi-file plugins");
+    }
+    let doc = Json.Parse(body);
+    var id = wanted_id;
+    if (id == "") { id = id_from_url(url); }
+    if (!safe_segment(id)) { return inst_fail("E_PLUGIN_ID", "invalid plugin id derived from URL; pass --as <id>"); }
+    let dir = ".vbuilder/plugins/" + id;
+    if (fsutil.exists(dir)) {
+        return inst_fail("E_PLUGIN_EXISTS", "plugin '" + id + "' already installed; use 'vbuilder plugin update " + id + "'");
+    }
+    fsutil.ensure_parent(dir + "/plugin.json");
+    var manifest = Json.Object();
+    var wasm_file = "";
+    if (Json.Has(doc, "schema") && Json.AsString(Json.Get(doc, "schema")) == "vbuilder.wasmir/1") {
+        wasm_file = id + ".wasm.json";
+        fsutil.write_text(dir + "/" + wasm_file, body);
+        Json.Set(manifest, "schema", Json.FromString("vbuilder.plugin/1"));
+        Json.Set(manifest, "id", Json.FromString(id));
+        Json.Set(manifest, "version", Json.FromString("0.1.0"));
+        Json.Set(manifest, "api", Json.FromString("vb:plugin/1"));
+        Json.Set(manifest, "runtime", Json.FromString("wasm"));
+        Json.Set(manifest, "wasm", Json.FromString(wasm_file));
+        let caps = Json.Array();
+        let added: List<string> = List.New();
+        if (Json.Has(doc, "imports")) {
+            let imps = Json.Get(doc, "imports");
+            for k in 0..Json.Len(imps) {
+                let im = Json.Get(imps, "[" + ToString(k) + "]");
+                let need = plugin.capability_for_host_fn(Json.AsString(Json.Get(im, "field")));
+                if (need != "") {
+                    var seen = false;
+                    for j in 0..added.Len() { if (added.Get(j) == need) { seen = true; } }
+                    if (!seen) { added.Push(need); Json.Push(caps, Json.FromString(need)); }
+                }
+            }
+        }
+        Json.Set(manifest, "capabilities", caps);
+    } else {
+        manifest = doc;
+        if (!Json.Has(manifest, "id")) { Json.Set(manifest, "id", Json.FromString(id)); }
+        if (Json.Has(manifest, "wasm")) {
+            let wf = Json.AsString(Json.Get(manifest, "wasm"));
+            if (!safe_segment(wf)) { return inst_fail("E_PLUGIN_FORMAT", "unsafe wasm filename in manifest"); }
+            wasm_file = wf;
+        }
+        let mm = Json.Parse(Json.Stringify(manifest));
+        let pr = plugin.parse_manifest(mm, dir);
+        if (!pr.ok) { return inst_fail(pr.code, pr.message); }
+        if (pr.manifest.runtime == "wasm" && wasm_file == "") {
+            return inst_fail("E_PLUGIN_FORMAT", "HTTP manifest must be self-contained (use vbuilder.wasmir/1 single-file IR or git clone)");
+        }
+    }
+    fsutil.write_text(dir + "/plugin.json", Json.Stringify(manifest) + "\n");
+    let lr = plugin.load_plugin(dir);
+    if (!lr.ok) {
+        fs.grant("delete");
+        if (fsutil.exists(dir)) { fs.remove_all(fsutil.to_fs_path(dir)); }
+        return inst_fail(lr.code, lr.message);
+    }
+    let entry = Json.Object();
+    Json.Set(entry, "id", Json.FromString(lr.manifest.id));
+    Json.Set(entry, "source", Json.FromString("http"));
+    Json.Set(entry, "url", Json.FromString(url));
+    Json.Set(entry, "sha256", Json.FromString(session_sha(body)));
+    Json.Set(entry, "dir", Json.FromString(dir));
+    Json.Set(entry, "runtime", Json.FromString(lr.manifest.runtime));
+    record_source(root, lr.manifest.id, entry);
+    let out = Json.Object();
+    Json.Set(out, "id", Json.FromString(lr.manifest.id));
+    Json.Set(out, "runtime", Json.FromString(lr.manifest.runtime));
+    Json.Set(out, "dir", Json.FromString(dir));
+    Json.Set(out, "source", Json.FromString("http"));
+    Json.Set(out, "sha256", Json.Get(entry, "sha256"));
+    Json.Set(out, "hint", Json.FromString("capabilities are denied until you run: vbuilder plugin grant " + lr.manifest.id + " <capability>"));
+    return inst_ok(out);
+}
+
+fn session_sha(text: string) -> string { return Crypto.Sha256(text); }
+
+// ---------------------------------------------------------------------------
+// update / uninstall / provenance
+// ---------------------------------------------------------------------------
+
+pub fn update_plugin(root: string, id: string) -> InstallRes {
+    let src = source_of(root, id);
+    if (src == Json.Object()) { return inst_fail("E_PLUGIN_SOURCE", "no provenance for plugin '" + id + "' (install via git/http first)"); }
+    let dir = Json.AsString(Json.Get(src, "dir"));
+    let kind = Json.AsString(Json.Get(src, "source"));
+    if (kind == "git") {
+        if (git_exe() == "") { return inst_fail("E_GIT_MISSING", "git executable not found on PATH"); }
+        let r = run_ext("git", ["-C", fsutil.abs_path(dir), "pull", "--ff-only"], root);
+        if (Json.AsI64(Json.Get(r, "code")) != 0 as int64) {
+            return inst_fail("E_PLUGIN_UPDATE", "git pull failed: " + Json.AsString(Json.Get(r, "stderr")).Trim());
+        }
+        Json.Set(src, "commit", Json.FromString(git_head(root, dir)));
+        record_source(root, id, src);
+        return inst_ok(src);
+    }
+    let url = Json.AsString(Json.Get(src, "url"));
+    let res = http_get(url);
+    if (!http_ok(res)) { return inst_fail("E_PLUGIN_HTTP", "HTTP re-fetch failed: " + http_err(res)); }
+    let body = http_body(res);
+    let lr = plugin.load_plugin(dir);
+    if (!lr.ok) { return inst_fail(lr.code, lr.message); }
+    if (lr.manifest.runtime == "wasm" && lr.manifest.wasm != "") {
+        fsutil.write_text(dir + "/" + lr.manifest.wasm, body);
+    }
+    Json.Set(src, "sha256", Json.FromString(session_sha(body)));
+    record_source(root, id, src);
+    return inst_ok(src);
+}
+
+pub fn uninstall_plugin(root: string, id: string) -> InstallRes {
+    let src = source_of(root, id);
+    if (src == Json.Object()) { return inst_fail("E_PLUGIN_SOURCE", "no provenance for plugin '" + id + "'"); }
+    let dir = Json.AsString(Json.Get(src, "dir"));
+    if (!dir.StartsWith(".vbuilder/plugins/")) { return inst_fail("E_PLUGIN_PATH", "refusing to remove path outside .vbuilder/plugins/"); }
+    fs.grant("delete");
+    if (fsutil.exists(dir)) { fs.remove_all(fsutil.to_fs_path(dir)); }
+    drop_source(root, id);
+    plugin.revoke_capability(root, id, "log");
+    plugin.set_enabled(root, id, false);
+    let out = Json.Object();
+    Json.Set(out, "id", Json.FromString(id));
+    Json.Set(out, "uninstalled", Json.FromBool(true));
+    return inst_ok(out);
+}

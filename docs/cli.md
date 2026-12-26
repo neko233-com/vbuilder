@@ -171,18 +171,19 @@ one `-o` is required (exit 2 otherwise).
 
 Exits 2 if no `-o` given.
 
-## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH]`
+## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH] [--capture OUT.bmp] [--json]`
 
-The CLI `gui` subcommand launches the separate native GUI binary; it is never called implicitly
-by headless commands.
+GUI is **optional and deferred**; vbuilder is CLI-first. The `gui` subcommand launches the
+separate optional native GUI binary; no headless command ever launches it implicitly.
 
-**Accepted by the `vbuilder gui` subcommand only:** an optional positional script/model path and
-`--gui-exe PATH`. It does NOT accept or forward `--capture`, `--json`, `--preset`, `--scene`,
-or `--capture-delay`; those belong to the standalone GUI binary below.
+**Accepted by the `vbuilder gui` subcommand:** an optional positional script/model path,
+`--gui-exe PATH`, `--capture OUT.bmp` (forwarded to the GUI binary) and `--json`. Other flags
+(`--preset`, `--scene`, `--capture-delay`) are rejected with exit 2 and belong to the standalone
+GUI binary below.
 
-Binary lookup order: `--gui-exe PATH` → `build/bin/vbuilder-gui[.exe]` →
-`build/gui/vbuilder[.exe]` (relative to cwd; run from repo root or pass `--gui-exe` with an
-absolute path). Missing → exit 1 with `E_GUI_NOT_FOUND` and hint.
+Binary lookup order: `--gui-exe PATH` → `VB_GUI_EXE` env var → `build/bin/vbuilder-gui[.exe]` →
+`build/gui/vbuilder[.exe]` (relative to cwd). Missing → exit 1 with `E_GUI_NOT_FOUND` and a
+CLI-first hint; `--json` emits `ok:false` JSON. Unknown flags → exit 2.
 
 Build GUI: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (places
 `build/bin/vbuilder-gui` and builds `build/gui/vbuilder`). Also
@@ -300,3 +301,40 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
   belong to it (exit 2).
 - Unknown flags and unsupported formats fail explicitly with exit 2; they are not silently
   ignored.
+
+# 12. Plugins, precise patch, and coexistence session
+./build/bin/vbuilder plugin list --json
+./build/bin/vbuilder plugin capabilities --json
+./build/bin/vbuilder plugin grant parametric_box_wang script:eval --json
+./build/bin/vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
+./build/bin/vbuilder plugin enable parametric_box_wang --json
+
+./build/bin/vbuilder session status part.vbuilder --json
+./build/bin/vbuilder patch part.vbuilder --apply patch.json --json
+./build/bin/vbuilder patch part.vbuilder --apply '{"edits":[{"op":"set_let","name":"width","value":"80"}]}' --dry-run --json
+```
+
+See [docs/plugins.md](plugins.md) for the full plugin manifest, capability catalog,
+precise edit operations, CAS journal, and GUI/agent coexistence protocol.
+
+# 13. Remote plugins + Blender comparison
+./build/bin/vbuilder plugin install https://github.com/user/plugin.git --as my_plugin --json
+./build/bin/vbuilder plugin update my_plugin --json
+./build/bin/vbuilder plugin uninstall my_plugin --json
+./build/bin/vbuilder plugin sources --json
+./build/bin/vbuilder compare blender --json
+./build/bin/vbuilder spec blender
+```
+
+# 14. Human GUI with precise "where to change" inspector
+pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
+./build/bin/vbuilder-gui examples/bracket.vbuilder --tab 0
+# Tabs (cycle with Tab): Outline (exact line + patch locator), Edit (apply precise patch),
+# Session (rev/actor/journal), Plugins (install/call/grant), Blender (capability overview).
+
+# 15. Game asset export & generators
+./build/bin/vbuilder asset human --height 180 -o assets/hero.vbuilder
+./build/bin/vbuilder asset tilekit --grid 200 --wall 300 --thickness 20 -o assets/tilekit.vbuilder
+./build/bin/vbuilder asset weapon --length 110 -o assets/sword.vbuilder
+./build/bin/vbuilder export assets/hero.vbuilder --target blackengine|unity|ue5|gltf|blender|stl --profile character|level_tile|prop|weapon|generic --out assets/hero.glb [--native-obj PATH] [--manifest PATH] [--pivot floor|center_xz|center|origin] [--forward 0|90|180|270] [--json]
+./build/bin/vbuilder spec coords

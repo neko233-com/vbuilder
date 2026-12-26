@@ -1,0 +1,129 @@
+# Game 3D asset pipeline: coordinates, characters, level design
+
+vbuilder is purpose-built for **game 3D asset production**, with human characters and
+level design (地编) as first-class workflows. The goal: eliminate manual axis, handedness,
+unit, pivot and winding fixes in Unity / UE5 / BlackEngine.
+
+## 1. Coordinate standard ("业内开源最好的坐标系")
+
+- **Canonical interchange standard: glTF 2.0** — Right-Handed, **Y-up**, **+Z forward**, **meters**.
+  This is the industry's open interchange standard, and **BlackEngine's native format**.
+- **Authoring space: RH Z-up** (`x=right, y=forward, z=up`, meters/cm/mm via `units(...)`),
+  the Blender/CAD convention that makes parametric modeling and level-layout math natural.
+  Existing `.vbuilder` scripts and all canonical `mesh_hash` baselines remain unchanged.
+- One audited, deterministic conversion handles everything else:
+  `author (x,y,z) → glTF (x*k, z*k, -y*k)` where `k = unit_scale` (det = +1, winding preserved).
+
+Query the full table any time: `vbuilder spec coords` or `vbuilder compare blender`.
+
+| `--target` | Up | Forward | Handedness | Native units | Winding flip | Import command |
+|---|---|---|---|---|---|---|
+| `blackengine` (default) | +Y | +Z | RH | m | no | `be asset gltf PROJECT assets/<file>.glb` |
+| `unity` | +Y | +Z | LH | m | auto | import `.glb` (glTFast handles RH→LH) |
+| `ue5` | +Z | +X | LH | cm (×100) | auto | Interchange import `.glb` |
+| `gltf` | +Y | +Z | RH | m | no | any glTF 2.0 importer |
+| `blender` | +Z | -Y | RH | m | no | File → Import → glTF 2.0 |
+| `stl` | +Z | +Y | RH | mm | no | 3D print / slicer |
+
+## 2. One-click export (傻瓜化)
+
+```powershell
+# Human character for BlackEngine (feet at origin, 8-head blockout + sockets)
+vbuilder asset human --height 180 -o assets/hero.vbuilder
+vbuilder export assets/hero.vbuilder --target blackengine --profile character --out assets/hero.glb
+
+# Same character for UE5 (cm, LH Z-up, +X forward; plus native-axis OBJ & asset manifest)
+vbuilder export assets/hero.vbuilder --target ue5 --profile character --out build/hero_ue5.glb --native-obj build/hero_ue5.obj
+
+# Modular level kit for Unity (exact 200 cm grid snapping)
+vbuilder asset tilekit --grid 200 --wall 300 --thickness 20 -o assets/tilekit.vbuilder
+vbuilder export assets/tilekit.vbuilder --target unity --profile level_tile --pivot origin --out assets/tilekit.glb
+```
+
+Each export automatically:
+1. Runs the **strict watertight gate** on every part before writing anything;
+2. Applies profile-driven pivot (`floor` for characters/props, `center_xz` for tiles),
+   forward rotation (`--forward 0|90|180|270`), axis map and unit conversion;
+3. Checks **signed volume > 0** in canonical space and auto-reverses winding if negative
+   (no inside-out meshes in LH engines);
+4. Writes a valid **canonical glTF 2.0 GLB** (PBR materials, per-part nodes, `asset.extras`
+   with target/axes/handedness/units/pivot/axis_map/winding_flipped);
+5. Writes `<out>.asset.json` (`vbuilder.asset.manifest/1`) with native axes, units,
+   bbox in meters, triangle count, `mesh_hash`, import command hint, grid size and socket flags;
+6. Optionally writes `--native-obj` baked in engine-native axes & units (e.g. UE5 cm Z-up LH)
+   for custom loaders, collision proxies, or level-tools that do not use a glTF importer.
+
+MCP equivalents: `coords_spec`, `export_target`, `asset_human`, `asset_tilekit`.
+
+## 3. Human characters (人角色)
+
+`vbuilder asset human --height 180` generates an 8-head anatomical blockout with **23 watertight
+named parts**: `head`, `neck`, `torso`, `pelvis`, `arm_upper_l/r`, `arm_lower_l/r`, `hand_l/r`,
+`leg_upper_l/r`, `leg_lower_l/r`, `foot_l/r`, plus **named attachment sockets**:
+`socket_root`, `socket_pelvis`, `socket_head`, `socket_hand_r`, `socket_hand_l`,
+`socket_foot_l`, `socket_foot_r`.
+
+- Feet exactly at `Z=0`, facing `+Y`, right hand at `+X` — predictable rig/socket placement.
+- `vbuilder asset weapon --length 110` generates a sword blockout with origin at the hand grip,
+  ready to attach to `socket_hand_r`.
+- Every part is an ordinary `part "name" = ...` line: use the GUI Outline/Modify tabs or
+  MCP `scene_state` + `patch` to adjust height, proportions, materials or stages precisely
+  without rewriting the script.
+
+## 4. Level design / 地编
+
+`vbuilder asset tilekit --grid 200 --wall 300 --thickness 20` generates 8 seam-safe modular
+parts on exact grid boundaries: `tile_floor`, `tile_wall`, `tile_wall_side`, `tile_pillar`,
+`tile_doorframe_l/r/top`, `tile_ramp`.
+
+- Floor top surface at `Z=0`, walls stand on `Z=0`, tile centered on `(0,0)` — snap at
+  `(n*grid_cm, m*grid_cm, 0)` in Unity/UE5/BlackEngine with `--pivot origin`.
+- Manifest records `grid_cm` and canonical bbox so level tooling can verify seams and snap spacing.
+- No hidden origin offsets, no FBX axis surprises, no `0.01` scale guesswork.
+
+## 5. Industry pain points solved
+
+| Pain point | vbuilder solution |
+|---|---|
+| "Model looks rotated / lying down in engine" | `--target` applies one documented axis map; canonical glTF Y-up everywhere |
+| "Mesh inside-out after LH conversion" | auto winding reversal + positive signed-volume assertion |
+| "100× too big/small in UE5" | author `units()` → meters canonical + UE5 cm native metadata/OBJ |
+| "Character floating / sunk in floor" | `--profile character` floor pivot (min up-axis = 0), feet at Z=0 in script |
+| "Where is +forward?" | author +Y → glTF +Z / Unity +Z / UE5 +X; `--forward 0\|90\|180\|270` override |
+| "What scale is the grid?" | `--profile level_tile` sets `grid_cm`; manifest records grid & bbox |
+| "Which import flags/command?" | manifest `import_hint` spells out `be asset gltf ...`, Unity/UE5 Interchange |
+| "Can't tell what to edit" | GUI Outline/Modify tabs show exact file:line + `vbuilder.patch/1` locator; MCP `scene_state` |
+
+## 6. GUI
+
+Blender-inspired 3D Studio (`build/bin/vbuilder-gui`):
+- Top header menus / workspace tabs, left tool strip (Select/Iso/Front/Top/Right/Grid/Wire/Eval/Strict/Scene/Zoom),
+  center grid 3D viewport with XYZ gizmo and optional wireframe overlay,
+  right Outliner + Properties (`Obj / Mod / Ses / Plug / Comp / Game`),
+  bottom Script Editor with line numbers and syntax tinting, status bar with session rev/actor.
+- **Game tab**: pick target (`BE / Unity / UE5 / glTF / STL`), profile, pivot, click
+  **Export + asset manifest**, or generate Human 180cm / Tile Kit 200cm in one click.
+- **Obj / Mod tabs** show exactly **where to change** (file, line, patch locator JSON) and
+  apply precise edits through the shared CAS session journal with headless agents.
+
+## 7. Verified showcase examples (游戏资产落地样例)
+
+### 二次元类绝区零 / 原神女角色 — `examples/characters/anime_heroine.vbuilder`
+- 165 cm、~6.5 头身二次元比例；**46 个全水密命名部件**：大眼面部、发帽/刘海/双马尾、夹克、百褶裙、手套、长靴、肩章、徽章等；8 个命名挂点（`socket_root/head/hand_r/hand_l/foot_l/foot_r/weapon_r/pelvis`）。
+- 配套骨架与动画 `examples/characters/anime_heroine.rig.json`（23 关节，parent-local cm 偏移 + 46 个部件绑定）：
+  - **3 段 glTF 2.0 关键帧动画**：`Idle`（呼吸/发丝/裙摆轻摆）、`Walk`（双腿/双臂/臀高起伏/发丝裙摆）、`Wave`（抬手挥手）。
+  - **布料/发丝模拟元数据** `cloth_sim`：8 个独立 cloth/hair 部件（裙、裙边、衣摆、双马尾根/梢）的 pin joint、刚度、阻尼、风场、重力、8 子步，以及 3 个胶囊碰撞体（骨盆/左右大腿），直接供后续 Position-Based Dynamics 布解算接入。
+- 一键导出动画 GLB（BlackEngine `GltfInspect` 实测 `ok:true, nodes=46, meshes=46, triangles=4808, animations=3`）：
+
+```powershell
+vbuilder export examples/characters/anime_heroine.vbuilder --target blackengine --profile character --rig examples/characters/anime_heroine.rig.json --out assets/anime_heroine.glb --json
+```
+
+### 欧洲建筑地编 — `examples/levels/european_house.vbuilder`
+- 800 × 600 cm（4 × 3 个 200 cm 网格）**76 个全水密独立部件**：石基座、拱门（拱环/门扇/拱心石）、古典壁柱、三层檐口、三开间窗（窗框/玻璃/窗台/山花）、铁艺阳台、双坡屋顶、荷兰阶梯山墙、烟囱。
+- 地板顶面 Z=0、建筑中心为原点，按 200 cm 网格吸附；导出 UE5/Unity/BlackEngine 时 `--pivot origin` 保持精确格点。
+- 材质/碰撞/轴向/包围盒写入 `european_house_ue5.glb.asset.json`，地编可直接按网格摆放。
+
+```powershell
+vbuilder export examples/levels/european_house.vbuilder --target ue5 --profile level_tile --pivot origin --out assets/european_house.glb
+```

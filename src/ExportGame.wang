@@ -1,0 +1,175 @@
+// One-click game asset export for Unity / UE5 / BlackEngine / glTF / Blender / STL.
+// Canonical interchange: glTF 2.0 RH Y-up meters. Strict topology + positive volume gate.
+import "Core.wang" as core;
+import "Script.wang" as script;
+import "Formats.wang" as fmt;
+import "Diagnostics.wang" as diag;
+import "Coords.wang" as coords;
+import "FsUtil.wang" as fsutil;
+import "GameAnim.wang" as anim;
+
+pub class GameExportOpts {
+    target: string;
+    profile: string;
+    unit_name: string;
+    pivot: string;
+    forward_fix: int32;
+    scale_override: float64;
+    out_glb: string;
+    native_obj: string;
+    manifest_path: string;
+    rig_path: string;
+    write_manifest: bool;
+}
+
+pub fn new_export_opts() -> GameExportOpts {
+    return new GameExportOpts {
+        target: "blackengine", profile: "generic", unit_name: "m", pivot: "",
+        forward_fix: 0, scale_override: 0.0, out_glb: "", native_obj: "",
+        manifest_path: "", rig_path: "", write_manifest: true
+    };
+}
+
+pub class GameExportRes {
+    ok: bool;
+    code: string;
+    message: string;
+    json_text: string;
+}
+
+fn gx_fail(code: string, message: string) -> GameExportRes {
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.game.export/1"));
+    Json.Set(doc, "ok", Json.FromBool(false));
+    let e = Json.Object();
+    Json.Set(e, "code", Json.FromString(code));
+    Json.Set(e, "message", Json.FromString(message));
+    Json.Set(doc, "error", e);
+    return new GameExportRes { ok: false, code: code, message: message, json_text: Json.Stringify(doc) };
+}
+
+fn flip_mesh_winding(m: core.Mesh) -> core.Mesh {
+    let out = core.new_mesh(m.name);
+    out.mat_name = m.mat_name; out.r = m.r; out.g = m.g; out.b = m.b;
+    out.metallic = m.metallic; out.roughness = m.roughness;
+    for vi in 0..m.vcount() { out.add_vert(m.x.Get(vi), m.y.Get(vi), m.z.Get(vi)); }
+    for ti in 0..m.tcount() {
+        out.add_tri(m.tris.Get(3 * ti), m.tris.Get(3 * ti + 2), m.tris.Get(3 * ti + 1));
+    }
+    return out;
+}
+
+pub fn run_export(root: string, src: string, opts: GameExportOpts) -> GameExportRes {
+    if (opts.out_glb == "") { return gx_fail("E_USAGE", "export requires --out PATH"); }
+    let sc = script.eval_script(src, true);
+    if (!sc.ok) { return gx_fail("E_SCRIPT", sc.err); }
+    let parts = sc.parts;
+    if (parts.Len() == 0) { return gx_fail("E_MESH_EMPTY", "script produced no part meshes"); }
+    // Strict topology gate before ANY file write.
+    for i in 0..parts.Len() {
+        let d = diag.diagnose(parts.Get(i));
+        if (!d.watertight) {
+            return gx_fail("E_WATERTIGHT", "part '" + d.name + "' is not watertight (boundary=" + ToString(d.boundary_edges)
+                + ", non_manifold=" + ToString(d.non_manifold_edges) + ", open_at=" + ToString(d.open_x) + "," + ToString(d.open_y) + "," + ToString(d.open_z) + ")");
+        }
+    }
+    let spec = coords.make_spec(opts.target, opts.profile, opts.unit_name, opts.pivot, opts.forward_fix, opts.scale_override);
+    var canon = coords.to_canonical(spec, parts);
+    var winding_flipped = false;
+    var vol = coords.total_signed_volume(canon);
+    if (vol < 0.0) {
+        var fixed: List<core.Mesh> = List.New();
+        for i in 0..canon.Len() { fixed.Push(flip_mesh_winding(canon.Get(i))); }
+        canon = fixed;
+        winding_flipped = true;
+        vol = coords.total_signed_volume(canon);
+    }
+
+    let q = r#"""#;
+    var extras = r#""unit_scale":1.0,"coordinate_standard":"# + q + "glTF 2.0 RH Y-up meters" + q;
+    extras += r#","target":"# + q + spec.target + q;
+    extras += r#","profile":"# + q + spec.profile + q;
+    extras += r#","author_space":"# + q + "RH Z-up" + q + r#","axis_map":"# + q + "(x,y,z)->(x,z,-y)" + q;
+    extras += r#","native_axes":"# + fsutil.json_quote(spec.native_up + " up / " + spec.native_forward + " forward");
+    extras += r#","native_handedness":"# + q + spec.native_handed + q;
+    extras += r#","native_units":"# + q + spec.native_units + q;
+    extras += r#","pivot":"# + q + spec.pivot + q;
+    extras += r#","forward_fix_deg":"# + ToString(spec.forward_fix as int64);
+    extras += r#","winding_flipped":"# + ToString(winding_flipped);
+    var anim_bin = Bytes.New(0);
+    var anim_views = "";
+    var anim_accessors = "";
+    var anims_json = "";
+    var clips_arr = Json.Array();
+    var rig_doc = Json.Null();
+    if (opts.rig_path != "" && fsutil.exists(opts.rig_path)) {
+        rig_doc = Json.Parse(fsutil.read_text(opts.rig_path));
+        let ab = anim.bake_animations(rig_doc, parts, spec, 2 * canon.Len(), 2 * canon.Len(), 72 * coords.parts_tris(canon) as int64);
+        if (!ab.ok) { return gx_fail(ab.code, ab.message); }
+        anim_bin = ab.bin;
+        anim_views = ab.views_json;
+        anim_accessors = ab.accessors_json;
+        if (ab.animations_json != "") { anims_json = r#","animations":["# + ab.animations_json + r#"]"#; }
+        for i in 0..ab.clip_names.Len() { Json.Push(clips_arr, Json.FromString(ab.clip_names.Get(i))); }
+        extras += r#","rig":"# + fsutil.json_quote(opts.rig_path) + r#","clip_count":"# + ToString(ab.clip_names.Len() as int64);
+    }
+    var canonical_hash = "";
+    for i in 0..canon.Len() {
+        canonical_hash += diag.mesh_hash(canon.Get(i)) + "|";
+    }
+    let written: List<string> = List.New();
+
+    if (spec.target == "stl") {
+        let native = coords.to_native(spec, parts);
+        if (!fmt.write_stl(native, opts.out_glb, false, 1.0)) {
+            return gx_fail("E_WRITE", "cannot write STL: " + opts.out_glb);
+        }
+        written.Push(opts.out_glb);
+    } else {
+        if (!fmt.write_glb_space(canon, opts.out_glb, 1.0, extras, true, anim_bin, anim_views, anim_accessors, anims_json)) {
+            return gx_fail("E_WRITE", "cannot write GLB: " + opts.out_glb);
+        }
+        written.Push(opts.out_glb);
+    }
+    if (opts.native_obj != "") {
+        let native = coords.to_native(spec, parts);
+        if (!fmt.write_obj(native, opts.native_obj, 1.0)) {
+            return gx_fail("E_WRITE", "cannot write native-axis OBJ: " + opts.native_obj);
+        }
+        written.Push(opts.native_obj);
+    }
+    var mf_path = opts.manifest_path;
+    if (mf_path == "") { mf_path = opts.out_glb + ".asset.json"; }
+    if (opts.write_manifest) {
+        var mf = Json.Parse(coords.manifest_json(spec, parts, "vbuilder", opts.out_glb, canonical_hash));
+        if (Json.Type(rig_doc) != "null") {
+            Json.Set(mf, "rig", Json.FromString(opts.rig_path));
+            Json.Set(mf, "clips", clips_arr);
+            if (Json.Has(rig_doc, "cloth_sim")) { Json.Set(mf, "cloth_sim", Json.Get(rig_doc, "cloth_sim")); }
+        }
+        fsutil.write_text(mf_path, Json.Stringify(mf) + "\n");
+        written.Push(mf_path);
+    }
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.game.export/1"));
+    Json.Set(doc, "ok", Json.FromBool(true));
+    Json.Set(doc, "target", Json.FromString(spec.target));
+    Json.Set(doc, "profile", Json.FromString(spec.profile));
+    Json.Set(doc, "canonical", Json.FromString("glTF 2.0 RH Y-up meters"));
+    Json.Set(doc, "native_axes", Json.FromString(spec.native_up + " up / " + spec.native_forward + " forward / " + spec.native_right + " right"));
+    Json.Set(doc, "native_handedness", Json.FromString(spec.native_handed));
+    Json.Set(doc, "native_units", Json.FromString(spec.native_units));
+    Json.Set(doc, "pivot", Json.FromString(spec.pivot));
+    Json.Set(doc, "forward_fix_deg", Json.FromI64(spec.forward_fix as int64));
+    Json.Set(doc, "winding_flipped", Json.FromBool(winding_flipped));
+    Json.Set(doc, "signed_volume_m3", Json.FromF64(vol));
+    Json.Set(doc, "parts", Json.FromI64(canon.Len() as int64));
+    Json.Set(doc, "triangles", Json.FromI64(coords.parts_tris(canon) as int64));
+    Json.Set(doc, "canonical_hash", Json.FromString(canonical_hash));
+    Json.Set(doc, "import_hint", Json.FromString(spec.notes));
+    if (Json.Type(rig_doc) != "null") { Json.Set(doc, "clips", clips_arr); }
+    let wa = Json.Array();
+    for i in 0..written.Len() { Json.Push(wa, Json.FromString(written.Get(i))); }
+    Json.Set(doc, "written", wa);
+    return new GameExportRes { ok: true, code: "", message: "", json_text: Json.Stringify(doc) };
+}

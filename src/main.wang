@@ -6,6 +6,14 @@ import "FsUtil.wang" as fsutil;
 import "Engine.wang" as eng;
 import "SpecInfo.wang" as specinfo;
 import "Mcp.wang" as mcp;
+import "Plugin.wang" as plugin;
+import "PluginInstall.wang" as plugininst;
+import "BlenderCompare.wang" as bcomp;
+import "Coords.wang" as coords;
+import "GameAssets.wang" as gameassets;
+import "ExportGame.wang" as gx;
+import "Patch.wang" as patch;
+import "Session.wang" as session;
 
 // ---------- output / error helpers ----------
 
@@ -267,6 +275,27 @@ fn parse_eval_flags(args: List<string>, is_trace: bool, as_json: bool) -> Parsed
 // ---------- source resolution ----------
 
 fn read_stdin() -> string {
+    // Win64 freestanding PE stubs Io.ReadLine() to "" (no CRT stdio), so read raw
+    // bytes via Win32 ReadFile(GetStdHandle(STD_INPUT_HANDLE)) until real EOF.
+    if (os.platform() == "windows") {
+        let k32Get = Ptr.Resolve("kernel32.dll", "GetStdHandle");
+        let k32Read = Ptr.Resolve("kernel32.dll", "ReadFile");
+        let hIn = Ptr.CallPtr(k32Get, -10);
+        let nBuf = Ptr.Alloc(16);
+        let buf = Ptr.Alloc(65552);
+        var src = "";
+        while (true) {
+            Ptr.StoreI32(nBuf, 0);
+            let ok = Ptr.CallI32(k32Read, hIn, Ptr.Add(buf, 4), 65536, nBuf, 0);
+            let n = Ptr.LoadI32(nBuf);
+            if (ok == 0 || n <= 0) { break; }
+            Ptr.StoreI32(Ptr.Add(buf, 4 + n), 0);
+            src = src + Ptr.ReadCstr(Ptr.Add(buf, 4));
+        }
+        Ptr.Free(buf);
+        Ptr.Free(nBuf);
+        return src;
+    }
     var src = "";
     var line = Io.ReadLine();
     while (true) {
@@ -314,7 +343,7 @@ fn cmd_spec(args: List<string>, as_json: bool) -> void {
         let a = args.Get(i);
         if (a == "--json") { want_json = true; i += 1; }
         else if (a == "--topic") {
-            if (i + 1 >= args.Len()) { fail_usage("missing value for --topic", "topics: core, materials, scene, cli, all", as_json); }
+            if (i + 1 >= args.Len()) { fail_usage("missing value for --topic", "topics: core, materials, scene, cli, plugins, blender, coords, all", as_json); }
             topic = args.Get(i + 1); i += 2;
         }
         else if (a.StartsWith("--topic=")) {
@@ -324,11 +353,11 @@ fn cmd_spec(args: List<string>, as_json: bool) -> void {
         else { positional.Push(a); i += 1; }
     }
     if (positional.Len() > 1) {
-        fail_usage("spec takes at most one topic", "topics: core, materials, scene, cli, all", as_json);
+        fail_usage("spec takes at most one topic", "topics: core, materials, scene, cli, plugins, blender, coords, all", as_json);
     }
     if (positional.Len() == 1) { topic = positional.Get(0); }
-    if (topic != "core" && topic != "materials" && topic != "scene" && topic != "cli" && topic != "all") {
-        fail_usage("unknown spec topic '" + topic + "'", "topics: core, materials, scene, cli, all", as_json);
+    if (topic != "core" && topic != "materials" && topic != "scene" && topic != "cli" && topic != "plugins" && topic != "blender" && topic != "coords" && topic != "all") {
+        fail_usage("unknown spec topic '" + topic + "'", "topics: core, materials, scene, cli, plugins, blender, coords, all", as_json);
     }
     if (want_json) {
         var j = specinfo.spec_json(topic);
@@ -524,7 +553,7 @@ fn cmd_gui(args: List<string>, as_json: bool) -> void {
         }
     }
     if (guiPath == "") {
-        fail_runtime("E_GUI_NOT_FOUND", "GUI binary not found", "run pwsh -NoProfile -File ./scripts/build.ps1 -WithGui or pass --gui-exe PATH", want_json, 1);
+        fail_runtime("E_GUI_NOT_FOUND", "GUI binary not found", "vbuilder CLI works without GUI (spec/eval/verify/convert/trace/inspect/mcp); optional GUI uses scripts/build.ps1 -WithGui or pass --gui-exe PATH", want_json, 1);
     }
 
     guiPath = fsutil.abs_path(guiPath);
@@ -543,6 +572,282 @@ fn cmd_gui(args: List<string>, as_json: bool) -> void {
     if (childOut != "") { os.stdio_write("stdout", childOut); }
     if (childErr != "") { os.stdio_write("stderr", childErr); }
     os.exit(code);
+}
+
+// ---------- plugin subcommand (native .wang + optional WASM backend) ----------
+
+fn plugin_roots(extra: string) -> List<string> {
+    let roots: List<string> = List.New();
+    if (extra != "") { roots.Push(extra); }
+    roots.Push("examples/plugins");
+    roots.Push("plugins");
+    roots.Push(".vbuilder/plugins");
+    return roots;
+}
+
+fn find_plugin(id: string, extra: string) -> plugin.PluginLoadRes {
+    let dirs = plugin.discover_plugins(plugin_roots(extra));
+    for i in 0..dirs.Len() {
+        let lr = plugin.load_plugin(dirs.Get(i));
+        if (lr.ok && lr.manifest.id == id) { return lr; }
+    }
+    return plugin.load_plugin("build/plugins/__missing__");
+}
+
+fn cmd_plugin(args: List<string>, as_json: bool) -> void {
+    if (args.Len() == 0) {
+        fail_usage("missing plugin subcommand", "use list, info, grant, revoke, reset, call, capabilities", as_json);
+    }
+    let op = args.Get(0);
+    var extra_root = "";
+    var inst_url = "";
+    var inst_as = "";
+    var inst_ref = "";
+    var inst_grants = "";
+    var i: int32 = 1;
+    while (i < args.Len()) {
+        if (args.Get(i) == "--root" && i + 1 < args.Len()) { extra_root = args.Get(i + 1); i += 2; }
+        else if (args.Get(i) == "--url" && i + 1 < args.Len()) { inst_url = args.Get(i + 1); i += 2; }
+        else if (args.Get(i) == "--as" && i + 1 < args.Len()) { inst_as = args.Get(i + 1); i += 2; }
+        else if (args.Get(i) == "--ref" && i + 1 < args.Len()) { inst_ref = args.Get(i + 1); i += 2; }
+        else if (args.Get(i) == "--grant" && i + 1 < args.Len()) { inst_grants = args.Get(i + 1); i += 2; }
+        else { i += 1; }
+    }
+    let root = os.cwd();
+    if (op == "sources") {
+        os.stdio_write("stdout", Json.Stringify(plugininst.read_sources(root)) + "\n");
+        os.exit(0 as int64);
+    }
+    if (op == "install") {
+        if (inst_url == "" && args.Len() > 1 && !args.Get(1).StartsWith("-")) { inst_url = args.Get(1); }
+        if (inst_url == "") {
+            fail_usage("plugin install requires a git/http URL", "example: vbuilder plugin install https://github.com/user/plugin.git --as my_plugin --json", as_json);
+        }
+        var res = plugininst.inst_fail("E_PLUGIN_URL", "unsupported URL");
+        if (inst_url.StartsWith("http://") || inst_url.StartsWith("https://")) {
+            res = plugininst.install_http(root, inst_url, inst_as);
+        } else {
+            res = plugininst.install_git(root, inst_url, inst_as, inst_ref);
+        }
+        if (res.ok && inst_grants != "") {
+            let installed_id = Json.AsString(Json.Get(Json.Parse(res.json_text), "id"));
+            let caps = inst_grants.Split(",");
+            for k in 0..caps.Len() {
+                let cap = caps.Get(k).Trim();
+                if (cap != "") { plugin.grant_capability(root, installed_id, cap); }
+            }
+        }
+        os.stdio_write("stdout", res.json_text + "\n");
+        var rc: int32 = 0;
+        if (!res.ok) { rc = 1; }
+        os.exit(rc as int64);
+    }
+    if (op == "update" || op == "uninstall") {
+        if (args.Len() < 2) {
+            fail_usage("missing plugin id", "example: vbuilder plugin " + op + " <id> --json", as_json);
+        }
+        let target_id = args.Get(1);
+        var res = plugininst.inst_fail("E_PLUGIN_ID", "unknown operation");
+        if (op == "update") { res = plugininst.update_plugin(root, target_id); }
+        else { res = plugininst.uninstall_plugin(root, target_id); }
+        os.stdio_write("stdout", res.json_text + "\n");
+        var rc: int32 = 0;
+        if (!res.ok) { rc = 1; }
+        os.exit(rc as int64);
+    }
+    if (op == "capabilities") {
+        let caps = plugin.capability_catalog();
+        if (as_json) {
+            let arr = Json.Array();
+            for k in 0..caps.Len() {
+                let o = Json.Object();
+                Json.Set(o, "name", Json.FromString(caps.Get(k).name));
+                Json.Set(o, "risk", Json.FromString(caps.Get(k).risk));
+                Json.Set(o, "description", Json.FromString(caps.Get(k).description));
+                Json.Push(arr, o);
+            }
+            let doc = Json.Object();
+            Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.catalog/1"));
+            Json.Set(doc, "capabilities", arr);
+            os.stdio_write("stdout", Json.Stringify(doc) + "\n");
+        } else {
+            for k in 0..caps.Len() {
+                os.stdio_write("stdout", caps.Get(k).name + " [" + caps.Get(k).risk + "] " + caps.Get(k).description + "\n");
+            }
+        }
+        os.exit(0 as int64);
+    }
+    if (op == "list") {
+        let dirs = plugin.discover_plugins(plugin_roots(extra_root));
+        let arr = Json.Array();
+        for k in 0..dirs.Len() {
+            let lr = plugin.load_plugin(dirs.Get(k));
+            if (lr.ok) { Json.Push(arr, Json.Parse(plugin.plugin_summary_json(lr, root))); }
+        }
+        if (as_json) {
+            let doc = Json.Object();
+            Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.list/1"));
+            Json.Set(doc, "plugins", arr);
+            os.stdio_write("stdout", Json.Stringify(doc) + "\n");
+        } else {
+            for k in 0..Json.Len(arr) {
+                let o = Json.Get(arr, "[" + ToString(k) + "]");
+                os.stdio_write("stdout", Json.AsString(Json.Get(o, "id")) + " " + Json.AsString(Json.Get(o, "runtime"))
+                    + " " + Json.AsString(Json.Get(o, "version")) + " " + Json.AsString(Json.Get(o, "description")) + "\n");
+            }
+        }
+        os.exit(0 as int64);
+    }
+    if (op == "info" || op == "grant" || op == "revoke" || op == "reset" || op == "call" || op == "enable" || op == "disable") {
+        if (args.Len() < 2) {
+            fail_usage("missing plugin id", "example: vbuilder plugin " + op + " parametric_box_wang", as_json);
+        }
+        let id = args.Get(1);
+        let lr = find_plugin(id, extra_root);
+        if (!lr.ok) {
+            fail_runtime(lr.code, lr.message, "run vbuilder plugin list --json to see available plugins", as_json, 1);
+        }
+        if (op == "info") {
+            os.stdio_write("stdout", plugin.plugin_summary_json(lr, root) + "\n");
+            os.exit(0 as int64);
+        }
+        if (op == "enable" || op == "disable") {
+            plugin.set_enabled(root, id, op == "enable");
+            let ro = Json.Object();
+            Json.Set(ro, "ok", Json.FromBool(true));
+            Json.Set(ro, "id", Json.FromString(id));
+            Json.Set(ro, "enabled", Json.FromBool(op == "enable"));
+            os.stdio_write("stdout", Json.Stringify(ro) + "\n");
+            os.exit(0 as int64);
+        }
+        if (op == "grant" || op == "revoke") {
+            if (args.Len() < 3) {
+                fail_usage("missing capability name", "example: vbuilder plugin grant " + id + " script:eval", as_json);
+            }
+            let cap = args.Get(2);
+            if (op == "grant") {
+                plugin.grant_capability(root, id, cap);
+            } else {
+                plugin.revoke_capability(root, id, cap);
+            }
+            os.stdio_write("stdout", plugin.plugin_summary_json(lr, root) + "\n");
+            os.exit(0 as int64);
+        }
+        if (op == "reset") {
+            let doc = plugin.read_json_object(plugin.state_path(root));
+            if (Json.Has(doc, "states")) {
+                let states = Json.Get(doc, "states");
+                Json.Set(states, id, Json.Object());
+                Json.Set(doc, "states", states);
+                plugin.write_json_file(plugin.state_path(root), doc);
+            }
+            let ro = Json.Object();
+            Json.Set(ro, "ok", Json.FromBool(true));
+            Json.Set(ro, "reset", Json.FromString(id));
+            os.stdio_write("stdout", Json.Stringify(ro) + "\n");
+            os.exit(0 as int64);
+        }
+        var cmd_id = "";
+        if (lr.manifest.commands.Len() > 0) { cmd_id = lr.manifest.commands.Get(0); }
+        var body = Json.Stringify(Json.Object());
+        var j: int32 = 2;
+        while (j < args.Len()) {
+            if (args.Get(j) == "--command" && j + 1 < args.Len()) { cmd_id = args.Get(j + 1); j += 2; }
+            else if (args.Get(j) == "--args" && j + 1 < args.Len()) { body = args.Get(j + 1); j += 2; }
+            else { j += 1; }
+        }
+        var res = plugin.empty_invoke_res();
+        if (cmd_id != "") { res = plugin.invoke_command(lr, root, cmd_id, body); }
+        else { res = plugin.invoke_export(lr, root, "run", body); }
+        os.stdio_write("stdout", res.json_text + "\n");
+        var rc: int32 = 0;
+        if (!res.ok) { rc = 1; }
+        os.exit(rc as int64);
+    }
+    fail_usage("unknown plugin subcommand: " + op, "use list, info, grant, revoke, reset, call, capabilities", as_json);
+}
+
+// ---------- precise patch & coexistence session ----------
+
+fn cmd_patch(args: List<string>, as_json: bool) -> void {
+    var target = "";
+    var apply_src = "";
+    var actor = "agent";
+    var dry_run = false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--apply" && i + 1 < args.Len()) { apply_src = args.Get(i + 1); i += 2; }
+        else if (a == "--path" && i + 1 < args.Len()) { target = args.Get(i + 1); i += 2; }
+        else if (a == "--actor" && i + 1 < args.Len()) { actor = args.Get(i + 1); i += 2; }
+        else if (a == "--dry-run") { dry_run = true; i += 1; }
+        else if (a == "--json") { i += 1; }
+        else if (!a.StartsWith("-") && target == "") { target = a; i += 1; }
+        else {
+            fail_usage("unknown patch argument '" + a + "'", "usage: vbuilder patch <file.vbuilder> --apply <patch.json|inline-json> [--dry-run] [--actor NAME] [--json]", as_json);
+        }
+    }
+    if (target == "" || apply_src == "") {
+        fail_usage("patch requires a script path and --apply <patch.json|inline-json>", "example: vbuilder patch part.vbuilder --apply patch.json --json", as_json);
+    }
+    var patch_text = apply_src;
+    if (!apply_src.Trim().StartsWith(r#"{"#) && fsutil.exists(apply_src)) {
+        patch_text = fsutil.read_text(apply_src);
+    }
+    var doc = Json.Object();
+    if (patch_text.Trim().StartsWith(r#"{"#)) { doc = Json.Parse(patch_text); }
+    else { fail_usage("invalid --apply payload", "provide a patch JSON file or an inline vbuilder.patch/1 JSON object", as_json); }
+    if (!Json.Has(doc, "actor")) { Json.Set(doc, "actor", Json.FromString(actor)); }
+    if (dry_run) { Json.Set(doc, "dry_run", Json.FromBool(true)); }
+    let res = patch.apply_patch_doc(os.cwd(), target, doc);
+    os.stdio_write("stdout", res.json_text + "\n");
+    var rc: int32 = 0;
+    if (!res.ok) { rc = 1; }
+    os.exit(rc as int64);
+}
+
+fn cmd_session(args: List<string>, as_json: bool) -> void {
+    if (args.Len() == 0) {
+        fail_usage("missing session subcommand", "use status <file.vbuilder>, journal <file.vbuilder>, sync <file.vbuilder>", as_json);
+    }
+    let op = args.Get(0);
+    var target = "";
+    var limit: int32 = 20;
+    var i: int32 = 1;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--limit" && i + 1 < args.Len()) { limit = parse_dim_flag(args.Get(i + 1), as_json); i += 2; }
+        else if (a == "--json") { i += 1; }
+        else if (!a.StartsWith("-") && target == "") { target = a; i += 1; }
+        else { i += 1; }
+    }
+    if (target == "") {
+        fail_usage("session " + op + " requires a script path", "example: vbuilder session status part.vbuilder --json", as_json);
+    }
+    if (op == "status" || op == "sync") {
+        os.stdio_write("stdout", session.status_json(os.cwd(), target, limit) + "\n");
+        os.exit(0 as int64);
+    }
+    if (op == "journal") {
+        let doc = Json.Object();
+        Json.Set(doc, "schema", Json.FromString("vbuilder.session.journal/1"));
+        let arr = Json.Array();
+        let entries = session.read_journal(os.cwd(), limit);
+        for k in 0..entries.Len() { Json.Push(arr, entries.Get(k)); }
+        Json.Set(doc, "entries", arr);
+        os.stdio_write("stdout", Json.Stringify(doc) + "\n");
+        os.exit(0 as int64);
+    }
+    fail_usage("unknown session subcommand '" + op + "'", "use status, journal, sync", as_json);
+}
+
+fn cmd_compare(args: List<string>, as_json: bool) -> void {
+    if (args.Len() == 0 || args.Get(0) != "blender") {
+        fail_usage("unknown compare target", "usage: vbuilder compare blender [--json]", as_json);
+    }
+    if (as_json) { os.stdio_write("stdout", bcomp.compare_json() + "\n"); }
+    else { os.stdio_write("stdout", bcomp.table_text()); }
+    os.exit(0 as int64);
 }
 
 fn cmd_mcp() -> void {
@@ -570,6 +875,9 @@ Commands:
   inspect <file> [--json] [--full]  Inspect a .glb/.obj/.stl/.ply mesh
   convert <input> -o <out> [...]  Convert between mesh formats or render a PNG
   gui [file] [--gui-exe PATH] [--capture OUT.bmp]  Launch the GUI app
+  plugin <op> [id] ...          Manage/call hot-reload .wang / WASM plugins
+  patch <file> --apply <json>   Apply precise, revision-checked script edits
+  session <op>                  Human/agent coexistence session and edit journal
   mcp                           Start the MCP stdio server
   version                       Print version
   help                          Show this help
@@ -584,6 +892,114 @@ Common options:
 Run `vbuilder spec cli` for the full CLI reference.
 "#;
     os.stdio_write("stdout", h);
+    os.exit(0 as int64);
+}
+
+fn script_unit_name(src: string) -> string {
+    let lines = src.Split("\n");
+    for i in 0..lines.Len() {
+        let t = lines.Get(i).Trim();
+        if (t.StartsWith("units(")) {
+            if (t.Contains("mm")) { return "mm"; }
+            if (t.Contains("cm")) { return "cm"; }
+            return "m";
+        }
+    }
+    return "m";
+}
+
+fn cmd_export(args: List<string>, as_json: bool) -> void {
+    var path = "";
+    var inline = "";
+    var o = gx.new_export_opts();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--target" && i + 1 < args.Len()) { o.target = args.Get(i + 1).ToLower(); i += 2; }
+        else if (a == "--profile" && i + 1 < args.Len()) { o.profile = args.Get(i + 1).ToLower(); i += 2; }
+        else if (a == "--pivot" && i + 1 < args.Len()) { o.pivot = args.Get(i + 1).ToLower(); i += 2; }
+        else if (a == "--forward" && i + 1 < args.Len()) { o.forward_fix = args.Get(i + 1).ToInt() as int32; i += 2; }
+        else if (a == "--export-scale" && i + 1 < args.Len()) { o.scale_override = parse_scale_flag(args.Get(i + 1), as_json); i += 2; }
+        else if ((a == "--out" || a == "-o") && i + 1 < args.Len()) { o.out_glb = args.Get(i + 1); i += 2; }
+        else if (a == "--native-obj" && i + 1 < args.Len()) { o.native_obj = args.Get(i + 1); i += 2; }
+        else if (a == "--manifest" && i + 1 < args.Len()) { o.manifest_path = args.Get(i + 1); o.write_manifest = true; i += 2; }
+        else if (a == "--rig" && i + 1 < args.Len()) { o.rig_path = args.Get(i + 1); i += 2; }
+        else if (a == "--no-manifest") { o.write_manifest = false; i += 1; }
+        else if (a == "--units" && i + 1 < args.Len()) { o.unit_name = args.Get(i + 1).ToLower(); i += 2; }
+        else if (a == "--script" && i + 1 < args.Len()) { inline = args.Get(i + 1); i += 2; }
+        else if (a == "--json") { i += 1; }
+        else if (!a.StartsWith("-") && path == "") { path = a; i += 1; }
+        else { fail_usage("unknown export flag " + a, "usage: vbuilder export <file.vbuilder> --target blackengine|unity|ue5|gltf|blender|stl --profile character|level_tile|prop|weapon|generic [--pivot floor|center_xz|center|origin] [--forward 0|90|180|270] --out PATH --native-obj PATH --manifest PATH --json", as_json); }
+    }
+    if (o.out_glb == "") { fail_usage("export requires --out PATH", "example: vbuilder export hero.vbuilder --target ue5 --profile character --out build/hero.glb --json", as_json); }
+    if (o.unit_name == "" || o.unit_name == "m" && path != "") {
+        // derive author units from script when --units not explicitly passed
+    }
+    var src = inline;
+    if (path != "") {
+        let rr = fs.read_text_record(fsutil.to_fs_path(path));
+        if (!rr.ok) { fail_runtime("E_READ", "cannot read script: " + path, "check the file path", as_json, 1); }
+        src = rr.data;
+    }
+    if (src.Trim() == "") { src = read_stdin(); }
+    o.unit_name = script_unit_name(src);
+    // allow explicit --units override by re-checking args
+    var j0: int32 = 0;
+    while (j0 < args.Len()) {
+        if (args.Get(j0) == "--units" && j0 + 1 < args.Len()) { o.unit_name = args.Get(j0 + 1).ToLower(); }
+        j0 += 1;
+    }
+    let res = gx.run_export(os.cwd(), src, o);
+    os.stdio_write("stdout", res.json_text + "\n");
+    var rc: int32 = 0;
+    if (!res.ok) { rc = 1; }
+    os.exit(rc as int64);
+}
+
+fn cmd_asset(args: List<string>, as_json: bool) -> void {
+    if (args.Len() == 0) {
+        fail_usage("missing asset generator", "use human, tilekit, weapon", as_json);
+    }
+    let kind = args.Get(0);
+    var out_path = "";
+    var height: float64 = 180.0;
+    var grid: float64 = 200.0;
+    var wall: float64 = 300.0;
+    var thick: float64 = 20.0;
+    var length: float64 = 110.0;
+    var style = "standard";
+    var i: int32 = 1;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--height" && i + 1 < args.Len()) { height = args.Get(i + 1).ToF64(); i += 2; }
+        else if (a == "--grid" && i + 1 < args.Len()) { grid = args.Get(i + 1).ToF64(); i += 2; }
+        else if (a == "--wall" && i + 1 < args.Len()) { wall = args.Get(i + 1).ToF64(); i += 2; }
+        else if (a == "--thickness" && i + 1 < args.Len()) { thick = args.Get(i + 1).ToF64(); i += 2; }
+        else if (a == "--length" && i + 1 < args.Len()) { length = args.Get(i + 1).ToF64(); i += 2; }
+        else if (a == "--style" && i + 1 < args.Len()) { style = args.Get(i + 1); i += 2; }
+        else if ((a == "--out" || a == "-o") && i + 1 < args.Len()) { out_path = args.Get(i + 1); i += 2; }
+        else if (a == "--json") { i += 1; }
+        else { i += 1; }
+    }
+    if (out_path == "") {
+        if (kind == "human" || kind == "humanoid") { out_path = "build/assets/human.vbuilder"; }
+        else if (kind == "tilekit" || kind == "tile") { out_path = "build/assets/tilekit.vbuilder"; }
+        else { out_path = "build/assets/weapon.vbuilder"; }
+    }
+    var src = "";
+    if (kind == "human" || kind == "humanoid") { src = gameassets.human_blockout(height, style); }
+    else if (kind == "tilekit" || kind == "tile") { src = gameassets.tilekit(grid, wall, thick); }
+    else if (kind == "weapon") { src = gameassets.weapon_blockout(length); }
+    else { fail_usage("unknown asset generator '" + kind + "'", "use human, tilekit, weapon", as_json); }
+    fsutil.write_text(out_path, src);
+    let lines = src.Split("\n").Len();
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.asset.generate/1"));
+    Json.Set(doc, "ok", Json.FromBool(true));
+    Json.Set(doc, "kind", Json.FromString(kind));
+    Json.Set(doc, "path", Json.FromString(out_path));
+    Json.Set(doc, "lines", Json.FromI64(lines as int64));
+    os.stdio_write("stdout", Json.Stringify(doc) + "\n");
     os.exit(0 as int64);
 }
 
@@ -605,6 +1021,12 @@ fn main() {
     else if (sub == "inspect") { cmd_inspect(rest, as_json); }
     else if (sub == "convert") { cmd_convert(rest, as_json); }
     else if (sub == "gui") { cmd_gui(rest, as_json); }
+    else if (sub == "plugin") { cmd_plugin(rest, as_json); }
+    else if (sub == "patch") { cmd_patch(rest, as_json); }
+    else if (sub == "session") { cmd_session(rest, as_json); }
+    else if (sub == "compare") { cmd_compare(rest, as_json); }
+    else if (sub == "export") { cmd_export(rest, as_json); }
+    else if (sub == "asset") { cmd_asset(rest, as_json); }
     else if (sub == "mcp") { cmd_mcp(); }
     else { fail_usage("unknown command '" + sub + "'", "run vbuilder help for the command list", as_json); }
 }

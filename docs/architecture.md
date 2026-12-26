@@ -132,3 +132,15 @@ numbers rather than estimates.
   `run-gui.ps1` script.
 - Fresh checkout: `wang.lock` committed, `/build/` and `/.wang-tmp/` ignored; `wang get .` +
   native build leaves tracked status clean.
+
+## 10. Plugins, precise edits and coexistence modules
+
+| Module | Responsibility |
+|---|---|
+| `src/Plugin.wang` | OpenIDEA-inspired plugin host: manifest/contributions, capability risk + consent ledger, state/crash backoff, native `.wang` staging and optional WASM dispatch |
+| `src/PluginHost.wang` | Capability-gated host ABI library imported by native `.wang` plugins (`HostState`) |
+| `src/Wasm.wang` | Pure-Wang WASM v1 binary parser, validator and sandboxed interpreter (`vb:wasm/1`, fuel/memory/call limits, `vb:host/*` imports) |
+| `src/WasmEmit.wang` | Pure-Wang WASM binary emitter from `vbuilder.wasmir/1` JSON IR |
+| `src/Patch.wang` | Precise semantic script edits (let/part/stage/check/line locators), diff generation, structured scene outline |
+| `src/Session.wang` | Shared per-script revision + sha256 + append-only NDJSON journal; CAS conflict detection for GUI/human ↔ agent coexistence |
+| `src/GuiApp.wang` | GUI live reload (500 ms) now reports the session revision/actor so humans see agent edits |

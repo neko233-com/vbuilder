@@ -1,0 +1,619 @@
+// OpenIDEA-inspired WASM plugin host for vbuilder (pure Wang, CLI + MCP shared).
+// Architecture: manifest + capability risk + consent grant ledger + declarative
+// contributions + isolated WasmStore per plugin + fuel/memory limits + crash
+// backoff state. Plugins never get ambient FS/net/process/env; every host call
+// goes through capability-gated vb:host/* imports.
+import os;
+import fs;
+import "FsUtil.wang" as fsutil;
+import "Wasm.wang" as wasm;
+import "WasmEmit.wang" as wasmemit;
+
+pub class PluginCapability {
+    name: string;
+    risk: string; // low | medium | high
+    description: string;
+}
+
+pub fn capability_catalog() -> List<PluginCapability> {
+    let out: List<PluginCapability> = List.New();
+    out.Push(new PluginCapability { name: "log", risk: "low", description: "append text to the plugin log" });
+    out.Push(new PluginCapability { name: "script:eval", risk: "medium", description: "evaluate a vbuilder-pipe script in the host kernel" });
+    out.Push(new PluginCapability { name: "fs:read", risk: "medium", description: "read files inside the workspace root" });
+    out.Push(new PluginCapability { name: "fs:write", risk: "high", description: "write files inside the workspace root" });
+    out.Push(new PluginCapability { name: "scene:write", risk: "high", description: "apply precise scene/script edits through the host patch API" });
+    return out;
+}
+
+fn known_capability(name: string) -> bool {
+    let caps = capability_catalog();
+    for i in 0..caps.Len() {
+        if (caps.Get(i).name == name) { return true; }
+    }
+    return false;
+}
+
+fn risk_of(name: string) -> string {
+    let caps = capability_catalog();
+    for i in 0..caps.Len() {
+        if (caps.Get(i).name == name) { return caps.Get(i).risk; }
+    }
+    return "unknown";
+}
+
+pub class PluginManifest {
+    id: string;
+    version: string;
+    api: string;
+    runtime: string; // "wang" (default, hot-source) | "wasm" (sandboxed)
+    description: string;
+    entry: string;
+    wasm: string;
+    capabilities: List<string>;
+    activation_events: List<string>;
+    commands: List<string>;
+    command_titles: List<string>;
+    mcp_tools: List<string>;
+    mcp_descriptions: List<string>;
+    mcp_commands: List<string>;
+    fuel: int64;
+    memory_pages: int32;
+    dir: string;
+}
+
+fn json_strings(arr: json) -> List<string> {
+    let out: List<string> = List.New();
+    if (Json.Type(arr) != "array") { return out; }
+    for i in 0..Json.Len(arr) { out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i) + "]"))); }
+    return out;
+}
+
+pub class PluginLoadRes {
+    ok: bool;
+    code: string;
+    message: string;
+    manifest: PluginManifest;
+    module: wasm.WasmModule;
+}
+
+fn load_fail(code: string, message: string) -> PluginLoadRes {
+    return new PluginLoadRes {
+        ok: false, code: code, message: message,
+        manifest: new PluginManifest {
+            id: "", version: "", api: "", runtime: "wang", description: "", entry: "", wasm: "",
+            capabilities: List.New(), activation_events: List.New(),
+            commands: List.New(), command_titles: List.New(),
+            mcp_tools: List.New(), mcp_descriptions: List.New(), mcp_commands: List.New(),
+            fuel: 2000000, memory_pages: 4, dir: ""
+        },
+        module: wasm.empty_module_for_host()
+    };
+}
+
+pub fn empty_manifest() -> PluginManifest {
+    return new PluginManifest {
+        id: "", version: "", api: "", runtime: "wang", description: "", entry: "", wasm: "",
+        capabilities: List.New(), activation_events: List.New(),
+        commands: List.New(), command_titles: List.New(),
+        mcp_tools: List.New(), mcp_descriptions: List.New(), mcp_commands: List.New(),
+        fuel: 2000000, memory_pages: 4, dir: ""
+    };
+}
+
+pub fn parse_manifest(doc: json, dir: string) -> PluginLoadRes {
+    let m = empty_manifest();
+    m.id = Json.AsString(Json.Get(doc, "id"));
+    m.version = Json.AsString(Json.Get(doc, "version"));
+    m.api = Json.AsString(Json.Get(doc, "api"));
+    m.runtime = Json.AsString(Json.Get(doc, "runtime"));
+    m.description = Json.AsString(Json.Get(doc, "description"));
+    m.entry = Json.AsString(Json.Get(doc, "entry"));
+    m.wasm = Json.AsString(Json.Get(doc, "wasm"));
+    m.dir = dir;
+    if (m.runtime == "") { m.runtime = "wang"; }
+    if (m.runtime != "wang" && m.runtime != "wasm") { return load_fail("E_PLUGIN_RUNTIME", "unsupported plugin runtime '" + m.runtime + "' (expected wang or wasm)"); }
+    if (m.id == "") { return load_fail("E_PLUGIN_MANIFEST", "plugin.json requires 'id'"); }
+    if (m.runtime == "wang" && m.entry == "") { m.entry = "src/plugin.wang"; }
+    if (m.runtime == "wasm" && m.wasm == "") { return load_fail("E_PLUGIN_MANIFEST", "wasm plugin requires 'wasm'"); }
+    if (m.api == "") {
+        if (m.runtime == "wang") { m.api = "vb:wang-plugin/1"; }
+        else { m.api = "vb:plugin/1"; }
+    }
+    if (m.api != "vb:wang-plugin/1" && m.api != "vb:plugin/1") { return load_fail("E_PLUGIN_API", "unsupported plugin api '" + m.api + "'"); }
+    m.capabilities = json_strings(Json.Get(doc, "capabilities"));
+    m.activation_events = json_strings(Json.Get(doc, "activationEvents"));
+    for i in 0..m.capabilities.Len() {
+        if (!known_capability(m.capabilities.Get(i))) {
+            return load_fail("E_PLUGIN_CAP", "unknown capability '" + m.capabilities.Get(i) + "'");
+        }
+    }
+    if (Json.Has(doc, "limits")) {
+        let lim = Json.Get(doc, "limits");
+        if (Json.Has(lim, "fuel")) { m.fuel = Json.AsI64(Json.Get(lim, "fuel")); }
+        if (Json.Has(lim, "memory_pages")) { m.memory_pages = Json.AsI64(Json.Get(lim, "memory_pages")) as int32; }
+    }
+    if (m.fuel <= 0) { m.fuel = 2000000; }
+    if (m.fuel > 100000000) { m.fuel = 100000000; }
+    if (m.memory_pages <= 0) { m.memory_pages = 4; }
+    if (m.memory_pages > 64) { m.memory_pages = 64; }
+    if (Json.Has(doc, "contributes")) {
+        let c = Json.Get(doc, "contributes");
+        if (Json.Has(c, "commands")) {
+            let cmds = Json.Get(c, "commands");
+            for i in 0..Json.Len(cmds) {
+                let e = Json.Get(cmds, "[" + ToString(i) + "]");
+                m.commands.Push(Json.AsString(Json.Get(e, "id")));
+                m.command_titles.Push(Json.AsString(Json.Get(e, "title")));
+            }
+        }
+        if (Json.Has(c, "mcpTools")) {
+            let tools = Json.Get(c, "mcpTools");
+            for i in 0..Json.Len(tools) {
+                let e = Json.Get(tools, "[" + ToString(i) + "]");
+                m.mcp_tools.Push(Json.AsString(Json.Get(e, "name")));
+                m.mcp_descriptions.Push(Json.AsString(Json.Get(e, "description")));
+                m.mcp_commands.Push(Json.AsString(Json.Get(e, "commandId")));
+            }
+        }
+    }
+    return new PluginLoadRes { ok: true, code: "", message: "", manifest: m, module: wasm.empty_module_for_host() };
+}
+
+// Capabilities are granted explicitly in .vbuilder/grants.json; consent ledger
+// mirrors OpenIDEA's grant ledger so a plugin never self-escalates.
+pub fn ledger_path(root: string) -> string {
+    return root + "/.vbuilder/grants.json";
+}
+
+pub fn state_path(root: string) -> string {
+    return root + "/.vbuilder/plugin-state.json";
+}
+
+pub fn read_json_object(path: string) -> json {
+    if (!fsutil.exists(path)) { return Json.Object(); }
+    let txt = fsutil.read_text(path);
+    if (txt.Trim() == "") { return Json.Object(); }
+    return Json.Parse(txt);
+}
+
+pub fn write_json_file(path: string, doc: json) {
+    fsutil.write_text(path, Json.Stringify(doc) + "\n");
+}
+
+pub fn granted_capabilities(root: string, id: string, declared: List<string>) -> List<string> {
+    let ledger = read_json_object(ledger_path(root));
+    var out: List<string> = List.New();
+    if (!Json.Has(ledger, "grants")) { return out; }
+    let g = Json.Get(ledger, "grants");
+    if (!Json.Has(g, id)) { return out; }
+    let allowed = json_strings(Json.Get(g, id));
+    for i in 0..declared.Len() {
+        let cap = declared.Get(i);
+        for j in 0..allowed.Len() {
+            if (allowed.Get(j) == cap) { out.Push(cap); }
+        }
+    }
+    return out;
+}
+
+pub fn grant_capability(root: string, id: string, cap: string) -> json {
+    if (!known_capability(cap)) { return Json.Object(); }
+    let ledger = read_json_object(ledger_path(root));
+    if (!Json.Has(ledger, "schema")) { Json.Set(ledger, "schema", Json.FromString("vbuilder.grants/1")); }
+    if (!Json.Has(ledger, "grants")) { Json.Set(ledger, "grants", Json.Object()); }
+    let g = Json.Get(ledger, "grants");
+    var list: List<string> = List.New();
+    if (Json.Has(g, id)) { list = json_strings(Json.Get(g, id)); }
+    var found = false;
+    for i in 0..list.Len() { if (list.Get(i) == cap) { found = true; } }
+    if (!found) { list.Push(cap); }
+    let arr = Json.Array();
+    for i in 0..list.Len() { Json.Push(arr, Json.FromString(list.Get(i))); }
+    Json.Set(g, id, arr);
+    Json.Set(ledger, "grants", g);
+    write_json_file(ledger_path(root), ledger);
+    return ledger;
+}
+
+pub fn revoke_capability(root: string, id: string, cap: string) -> json {
+    let ledger = read_json_object(ledger_path(root));
+    if (!Json.Has(ledger, "grants")) { return ledger; }
+    let g = Json.Get(ledger, "grants");
+    if (!Json.Has(g, id)) { return ledger; }
+    let list = json_strings(Json.Get(g, id));
+    let arr = Json.Array();
+    for i in 0..list.Len() {
+        if (list.Get(i) != cap) { Json.Push(arr, Json.FromString(list.Get(i))); }
+    }
+    Json.Set(g, id, arr);
+    Json.Set(ledger, "grants", g);
+    write_json_file(ledger_path(root), ledger);
+    return ledger;
+}
+
+pub fn read_plugin_state(root: string, id: string) -> json {
+    let doc = read_json_object(state_path(root));
+    if (!Json.Has(doc, "states")) { return Json.Object(); }
+    let states = Json.Get(doc, "states");
+    if (!Json.Has(states, id)) { return Json.Object(); }
+    return Json.Get(states, id);
+}
+
+pub fn record_plugin_state(root: string, id: string, ok: bool, fuel_used: int64) -> json {
+    let doc = read_json_object(state_path(root));
+    if (!Json.Has(doc, "schema")) { Json.Set(doc, "schema", Json.FromString("vbuilder.pluginstate/1")); }
+    if (!Json.Has(doc, "states")) { Json.Set(doc, "states", Json.Object()); }
+    let states = Json.Get(doc, "states");
+    let prev = Json.Object();
+    var crashes: int64 = 0;
+    var activations: int64 = 0;
+    if (Json.Has(states, id)) {
+        let sp = Json.Get(states, id);
+        if (Json.Has(sp, "crashes")) { crashes = Json.AsI64(Json.Get(sp, "crashes")); }
+        if (Json.Has(sp, "activations")) { activations = Json.AsI64(Json.Get(sp, "activations")); }
+    }
+    if (ok) { crashes = 0; } else { crashes += 1; }
+    activations += 1;
+    Json.Set(prev, "crashes", Json.FromI64(crashes));
+    Json.Set(prev, "activations", Json.FromI64(activations));
+    Json.Set(prev, "last_ok", Json.FromBool(ok));
+    Json.Set(prev, "last_fuel", Json.FromI64(fuel_used));
+    var status = "Active";
+    if (crashes >= 3) { status = "Failed"; }
+    Json.Set(prev, "status", Json.FromString(status));
+    Json.Set(states, id, prev);
+    Json.Set(doc, "states", states);
+    write_json_file(state_path(root), doc);
+    return prev;
+}
+
+// ---------------------------------------------------------------------------
+// Plugin discovery and loading
+// ---------------------------------------------------------------------------
+
+pub fn default_roots() -> List<string> {
+    let roots: List<string> = List.New();
+    roots.Push("examples/plugins");
+    roots.Push("plugins");
+    roots.Push(".vbuilder/plugins");
+    return roots;
+}
+
+pub fn is_enabled(root: string, id: string) -> bool {
+    let doc = read_json_object(state_path(root));
+    if (!Json.Has(doc, "disabled")) { return true; }
+    let arr = json_strings(Json.Get(doc, "disabled"));
+    for i in 0..arr.Len() { if (arr.Get(i) == id) { return false; } }
+    return true;
+}
+
+pub fn set_enabled(root: string, id: string, on: bool) -> json {
+    let doc = read_json_object(state_path(root));
+    if (!Json.Has(doc, "schema")) { Json.Set(doc, "schema", Json.FromString("vbuilder.pluginstate/1")); }
+    if (!Json.Has(doc, "disabled")) { Json.Set(doc, "disabled", Json.Array()); }
+    let list = json_strings(Json.Get(doc, "disabled"));
+    let out = Json.Array();
+    for i in 0..list.Len() {
+        if (list.Get(i) != id) { Json.Push(out, Json.FromString(list.Get(i))); }
+    }
+    if (!on) { Json.Push(out, Json.FromString(id)); }
+    Json.Set(doc, "disabled", out);
+    write_json_file(state_path(root), doc);
+    return doc;
+}
+
+pub fn discover_plugins(roots: List<string>) -> List<string> {
+    let out: List<string> = List.New();
+    for i in 0..roots.Len() {
+        let base = roots.Get(i);
+        if (!fsutil.exists(base)) { continue; }
+        let files = fs.walk(fsutil.to_fs_path(base));
+        for j in 0..files.Len() {
+            let p = fsutil.normalize_sep(files.Get(j));
+            if (p.EndsWith("/plugin.json")) {
+                let dir = fsutil.abs_path(base) + "/" + p.Substr(0, p.Len() - 12);
+                out.Push(fsutil.to_fs_path(dir));
+            }
+        }
+    }
+    return out;
+}
+
+pub fn load_plugin(dir: string) -> PluginLoadRes {
+    let mf = dir + "/plugin.json";
+    if (!fsutil.exists(mf)) { return load_fail("E_PLUGIN_MANIFEST", "missing " + mf); }
+    let doc = Json.Parse(fsutil.read_text(mf));
+    let lr = parse_manifest(doc, dir);
+    if (!lr.ok) { return lr; }
+    let m = lr.manifest;
+    if (m.runtime == "wang") {
+        let entry = dir + "/" + m.entry;
+        if (!fsutil.exists(entry)) { return load_fail("E_PLUGIN_ENTRY", "missing plugin entry " + entry); }
+        return lr;
+    }
+    let wasm_path = dir + "/" + m.wasm;
+    if (!fsutil.exists(wasm_path)) { return load_fail("E_PLUGIN_WASM", "missing wasm module " + wasm_path); }
+    var bytes = Bytes.New(0);
+    if (fsutil.ext_lower(wasm_path) == ".json") {
+        let ir = wasmemit.module_from_json(Json.Parse(fsutil.read_text(wasm_path)));
+        if (!ir.ok) { return load_fail(ir.code, ir.message); }
+        bytes = ir.data;
+    } else {
+        bytes = fsutil.read_bytes(wasm_path);
+    }
+    let pr = wasm.parse_module(bytes);
+    if (!pr.ok) { return load_fail(pr.code, pr.message); }
+    // Sandbox import check: only declared vb:host capabilities may be imported.
+    for i in 0..pr.module.imports.Len() {
+        let im = pr.module.imports.Get(i);
+        if (im.module != "vb:host" || im.kind != 0) {
+            return load_fail("E_WASM_SANDBOX", "forbidden import " + im.module + ":" + im.field);
+        }
+        let needed = capability_for_host_fn(im.field);
+        if (needed != "" && !has_string(m.capabilities, needed)) {
+            return load_fail("E_PLUGIN_CAP", "import " + im.field + " requires capability '" + needed + "'");
+        }
+    }
+    return new PluginLoadRes { ok: true, code: "", message: "", manifest: m, module: pr.module };
+}
+
+fn has_string(list: List<string>, s: string) -> bool {
+    for i in 0..list.Len() { if (list.Get(i) == s) { return true; } }
+    return false;
+}
+
+pub fn capability_for_host_fn(field_name: string) -> string {
+    if (field_name == "log" || field_name == "log_z") { return "log"; }
+    if (field_name == "script_eval" || field_name == "script_eval_z") { return "script:eval"; }
+    if (field_name == "fs_read") { return "fs:read"; }
+    if (field_name == "fs_write") { return "fs:write"; }
+    if (field_name == "patch_apply") { return "scene:write"; }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Plugin invocation (one isolated store per call; single-call-at-a-time)
+// ---------------------------------------------------------------------------
+
+pub class InvokeRes {
+    ok: bool;
+    code: string;
+    message: string;
+    json_text: string;
+}
+
+fn invoke_fail(code: string, message: string) -> InvokeRes {
+    return new InvokeRes { ok: false, code: code, message: message, json_text: "" };
+}
+
+pub fn empty_invoke_res() -> InvokeRes {
+    return invoke_fail("E_PLUGIN_RUN", "no plugin command");
+}
+
+pub fn invoke_export(lr: PluginLoadRes, root: string, export_name: string, args_json: string) -> InvokeRes {
+    let m = lr.manifest;
+    let st = read_plugin_state(root, m.id);
+    if (Json.Has(st, "status") && Json.AsString(Json.Get(st, "status")) == "Failed") {
+        return invoke_fail("E_PLUGIN_FAILED", "plugin '" + m.id + "' is marked Failed after 3 consecutive crashes; use 'vbuilder plugin reset " + m.id + "'");
+    }
+    let host = wasm.new_host_ctx();
+    let grants = granted_capabilities(root, m.id, m.capabilities);
+    for i in 0..grants.Len() { host.grants.Push(grants.Get(i)); }
+    host.workspace = root;
+    host.args_json = args_json;
+    let store = wasm.instantiate_store(lr.module, host, m.fuel, m.memory_pages);
+    var call_args: List<wasm.WVal> = List.New();
+    var r = wasm.wres_ok(call_args, 0);
+    if (store.err_code != "") {
+        r = wasm.wres_error(store.err_code, store.err_msg, store.fuel_limit - store.fuel);
+    } else {
+        r = wasm.call_export(lr.module, store, export_name, call_args);
+    }
+    let state = record_plugin_state(root, m.id, r.ok, r.fuel_used);
+    var ret_code: int64 = 0;
+    if (r.ok && r.values.Len() > 0) { ret_code = r.values.Get(0).i; }
+    let ok = r.ok && ret_code == 0;
+    var err_code = "";
+    var err_msg = "";
+    if (!ok) {
+        if (r.code != "") { err_code = r.code; } else { err_code = "E_PLUGIN_RUN"; }
+        if (r.message != "") { err_msg = r.message; } else { err_msg = "plugin " + export_name + " returned " + ToString(ret_code); }
+    }
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.result/1"));
+    Json.Set(doc, "ok", Json.FromBool(ok));
+    Json.Set(doc, "plugin", Json.FromString(m.id));
+    Json.Set(doc, "export", Json.FromString(export_name));
+    Json.Set(doc, "return_code", Json.FromI64(ret_code));
+    Json.Set(doc, "fuel_used", Json.FromI64(r.fuel_used));
+    Json.Set(doc, "crashes", Json.Get(state, "crashes"));
+    Json.Set(doc, "status", Json.Get(state, "status"));
+    let logs = Json.Array();
+    for i in 0..store.host.logs.Len() { Json.Push(logs, Json.FromString(store.host.logs.Get(i))); }
+    let denied = Json.Array();
+    for i in 0..store.host.denied.Len() { Json.Push(denied, Json.FromString(store.host.denied.Get(i))); }
+    let errors = Json.Array();
+    for i in 0..store.host.errors.Len() { Json.Push(errors, Json.FromString(store.host.errors.Get(i))); }
+    Json.Set(doc, "logs", logs);
+    Json.Set(doc, "denied", denied);
+    Json.Set(doc, "errors", errors);
+    Json.Set(doc, "eval_report", Json.FromString(store.host.eval_report));
+    Json.Set(doc, "result_json", Json.FromString(store.host.result_json));
+    if (!ok) {
+        let e = Json.Object();
+        Json.Set(e, "code", Json.FromString(err_code));
+        Json.Set(e, "message", Json.FromString(err_msg));
+        Json.Set(doc, "error", e);
+    }
+    return new InvokeRes { ok: ok, code: err_code, message: err_msg, json_text: Json.Stringify(doc) };
+}
+
+// ---------------------------------------------------------------------------
+// Native .wang plugins (hot source reload, hot unload, no WASM required).
+// Each invocation stages fresh .wang sources plus a trusted host shim and runs
+// them in a child Wang VM. Editing a plugin .wang file takes effect on the very
+// next call; disabling removes activation with no persistent process state.
+// ---------------------------------------------------------------------------
+
+fn wang_compiler() -> string {
+    let pinned = os.env("VB_WANG_EXE");
+    if (pinned != "") { return pinned; }
+    return fsutil.abs_path("../wang/target/release/wang");
+}
+
+fn last_slash(s: string) -> int32 {
+    var i: int32 = s.Len() as int32 - 1;
+    while (i >= 0) {
+        if (s.Substr(i, 1) == "/") { return i; }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn stage_wang_plugin(lr: PluginLoadRes, root: string) -> string {
+    let m = lr.manifest;
+    let stage = "build/plugins/" + m.id;
+    let stage_src = stage + "/src";
+    // Self-contained kernel + trusted host ABI copied into the staged sandbox.
+    let kernel: List<string> = List.New();
+    kernel.Push("Core.wang"); kernel.Push("FsUtil.wang"); kernel.Push("Primitives.wang");
+    kernel.Push("Ops.wang"); kernel.Push("Csg.wang"); kernel.Push("Diagnostics.wang");
+    kernel.Push("Script.wang"); kernel.Push("PluginHost.wang");
+    for i in 0..kernel.Len() {
+        let name = kernel.Get(i);
+        let src = root + "/src/" + name;
+        if (fsutil.exists(src)) { fsutil.write_bytes(stage_src + "/" + name, fsutil.read_bytes(src)); }
+    }
+    // Plugin sources are staged fresh on every call -> source-level hot reload.
+    let files = fs.walk(fsutil.to_fs_path(m.dir));
+    for i in 0..files.Len() {
+        let sub = fsutil.normalize_sep(files.Get(i));
+        if (sub == "" || sub.StartsWith(".")) { continue; }
+        if (fsutil.ext_lower(sub) != ".wang") { continue; }
+        let slash = last_slash(sub);
+        var base = sub;
+        if (slash >= 0) { base = sub.Substr(slash + 1, sub.Len() - slash - 1); }
+        fsutil.write_bytes(stage_src + "/" + base, fsutil.read_bytes(m.dir + "/" + sub));
+    }
+    let entry_slash = last_slash(m.entry);
+    var entry_base = m.entry;
+    if (entry_slash >= 0) { entry_base = m.entry.Substr(entry_slash + 1, m.entry.Len() - entry_slash - 1); }
+    let shim = r#"import "PluginHost.wang" as ph;"# + "\n"
+        + r#"import ""# + entry_base + r#"" as plugin;"# + "\n\n"
+        + r#"fn main() {"# + "\n"
+        + r#"    let req = ph.read_request();"# + "\n"
+        + r#"    let host = ph.new_host(req);"# + "\n"
+        + r#"    let res = plugin.run(req, host);"# + "\n"
+        + r#"    ph.emit(Json.Stringify(res));"# + "\n"
+        + r#"}"# + "\n";
+    fsutil.write_text(stage_src + "/_shim.wang", shim);
+    return stage_src;
+}
+
+pub fn invoke_wang_plugin(lr: PluginLoadRes, root: string, cmd_id: string, args_json: string) -> InvokeRes {
+    let m = lr.manifest;
+    let st = read_plugin_state(root, m.id);
+    if (Json.Has(st, "status") && Json.AsString(Json.Get(st, "status")) == "Failed") {
+        return invoke_fail("E_PLUGIN_FAILED", "plugin '" + m.id + "' is marked Failed after 3 consecutive crashes; use 'vbuilder plugin reset " + m.id + "'");
+    }
+    let stage = stage_wang_plugin(lr, root);
+    let grants = granted_capabilities(root, m.id, m.capabilities);
+    let garr = Json.Array();
+    for i in 0..grants.Len() { Json.Push(garr, Json.FromString(grants.Get(i))); }
+    var args = Json.Object();
+    if (args_json.Trim() != "") { args = Json.Parse(args_json); }
+    let req = Json.Object();
+    Json.Set(req, "schema", Json.FromString("vbuilder.plugin.request/1"));
+    Json.Set(req, "plugin", Json.FromString(m.id));
+    Json.Set(req, "command", Json.FromString(cmd_id));
+    Json.Set(req, "grants", garr);
+    Json.Set(req, "workspace", Json.FromString(fsutil.abs_path(root)));
+    Json.Set(req, "args", args);
+    let argv: List<string> = List.New();
+    argv.Push("run");
+    argv.Push(fsutil.abs_path(stage + "/_shim.wang"));
+    argv.Push("--");
+    argv.Push(Json.Stringify(req));
+    let run = os.exec(wang_compiler(), argv, fsutil.to_fs_path(root));
+    let code = Json.AsI64(Json.Get(run, "code")) as int32;
+    let stdout = Json.AsString(Json.Get(run, "stdout"));
+    let stderr = Json.AsString(Json.Get(run, "stderr"));
+    var doc = Json.Object();
+    var parsed = false;
+    let first_nl = stdout.IndexOf("\n");
+    var line = stdout;
+    if (first_nl >= 0) { line = stdout.Substr(0, first_nl); }
+    if (line.Trim().StartsWith(r#"{"#)) { doc = Json.Parse(line); parsed = true; }
+    var ok = code == 0 && parsed;
+    var err_code = "";
+    var err_msg = "";
+    if (!ok) {
+        if (!parsed && stderr != "") {
+            err_code = "E_PLUGIN_RUN";
+            err_msg = stderr.Trim();
+        } else if (Json.Has(doc, "error")) {
+            let e = Json.Get(doc, "error");
+            err_code = Json.AsString(Json.Get(e, "code"));
+            err_msg = Json.AsString(Json.Get(e, "message"));
+            if (err_code == "") { err_code = "E_PLUGIN_RUN"; }
+        } else {
+            err_code = "E_PLUGIN_RUN";
+            err_msg = "wang plugin exited with code " + ToString(code as int64);
+        }
+    }
+    let state = record_plugin_state(root, m.id, ok, 0);
+    Json.Set(doc, "schema", Json.FromString("vbuilder.plugin.result/1"));
+    Json.Set(doc, "ok", Json.FromBool(ok));
+    Json.Set(doc, "plugin", Json.FromString(m.id));
+    Json.Set(doc, "runtime", Json.FromString("wang"));
+    Json.Set(doc, "export", Json.FromString("run"));
+    Json.Set(doc, "command", Json.FromString(cmd_id));
+    Json.Set(doc, "crashes", Json.Get(state, "crashes"));
+    Json.Set(doc, "status", Json.Get(state, "status"));
+    if (!ok) {
+        let e = Json.Object();
+        Json.Set(e, "code", Json.FromString(err_code));
+        Json.Set(e, "message", Json.FromString(err_msg));
+        Json.Set(doc, "error", e);
+    }
+    return new InvokeRes { ok: ok, code: err_code, message: err_msg, json_text: Json.Stringify(doc) };
+}
+
+pub fn invoke_command(lr: PluginLoadRes, root: string, cmd_id: string, args_json: string) -> InvokeRes {
+    if (!has_string(lr.manifest.commands, cmd_id)) {
+        return invoke_fail("E_PLUGIN_CMD", "unknown command '" + cmd_id + "' in plugin '" + lr.manifest.id + "'");
+    }
+    if (lr.manifest.runtime == "wang") { return invoke_wang_plugin(lr, root, cmd_id, args_json); }
+    return invoke_export(lr, root, "run", args_json);
+}
+
+pub fn plugin_summary_json(lr: PluginLoadRes, root: string) -> string {
+    let m = lr.manifest;
+    let doc = Json.Object();
+    Json.Set(doc, "id", Json.FromString(m.id));
+    Json.Set(doc, "version", Json.FromString(m.version));
+    Json.Set(doc, "api", Json.FromString(m.api));
+    Json.Set(doc, "runtime", Json.FromString(m.runtime));
+    Json.Set(doc, "entry", Json.FromString(m.entry));
+    Json.Set(doc, "description", Json.FromString(m.description));
+    Json.Set(doc, "dir", Json.FromString(m.dir));
+    Json.Set(doc, "exports", Json.FromI64(wasm.export_names(lr.module).Len() as int64));
+    let caps = Json.Array();
+    for i in 0..m.capabilities.Len() {
+        let c = Json.Object();
+        Json.Set(c, "name", Json.FromString(m.capabilities.Get(i)));
+        Json.Set(c, "risk", Json.FromString(risk_of(m.capabilities.Get(i))));
+        Json.Set(c, "granted", Json.FromBool(has_string(granted_capabilities(root, m.id, m.capabilities), m.capabilities.Get(i))));
+        Json.Push(caps, c);
+    }
+    Json.Set(doc, "capabilities", caps);
+    let cmds = Json.Array();
+    for i in 0..m.commands.Len() { Json.Push(cmds, Json.FromString(m.commands.Get(i))); }
+    Json.Set(doc, "commands", cmds);
+    let tools = Json.Array();
+    for i in 0..m.mcp_tools.Len() { Json.Push(tools, Json.FromString(m.mcp_tools.Get(i))); }
+    Json.Set(doc, "mcpTools", tools);
+    Json.Set(doc, "limit_fuel", Json.FromI64(m.fuel));
+    Json.Set(doc, "limit_memory_pages", Json.FromI64(m.memory_pages as int64));
+    return Json.Stringify(doc);
+}

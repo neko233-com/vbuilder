@@ -2,7 +2,9 @@
 
 ## Mission
 
-`vbuilder` is a pure-Wang 3D modeling CLI and native GUI. Its self-maintained scripting
+`vbuilder` is a **CLI-first** pure-Wang 3D modeling toolkit. GUI is deferred and secondary;
+if revisited it must reuse `wang-gui` cross-platform GPU backends (Metal on macOS, DX12 on
+Windows, OpenGL on Linux) rather than a custom window/OpenGL layer. Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
 meshes, assert geometry invariants, trace pipeline stages, and export GLB / OBJ / STL / PLY
@@ -34,10 +36,21 @@ the default compiler. `-WangExe` / `WANG_EXE` may pin an already-verified compil
 invalid path must fail loudly, never fall back to PATH, a debug build, or another worktree.
 
 ```powershell
-# Build headless CLI -> build/bin/vbuilder
+# Build headless CLI -> build/bin/vbuilder (pure AOT, --no-plugins)
 pwsh -NoProfile -File ./scripts/build.ps1
 
-# Build headless CLI + GUI (build/bin/vbuilder-gui and build/gui/vbuilder)
+# Build hybrid AOT (native backend + embedded plugin host) -> build/bin-hybrid/vbuilder
+# Native host builds only; cross targets always require --no-plugins.
+pwsh -NoProfile -File ./scripts/build.ps1 -Plugins -SkipTests
+
+# Run via Wang source interpreter (no binary produced)
+& $w run src/main.wang -- verify examples/mug.vbuilder --json
+
+# Full 121-assertion CLI matrix (binary or interpreter; pure pwsh 7)
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe <wang> -InterpEntry src/main.wang -Label interp -TimeoutSec 900
+
+# Optional deferred GUI (not required for CLI; reuses wang-gui)
 pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
 
 # Direct native build
@@ -103,8 +116,14 @@ framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for vie
 | `src/Formats.wang` | GLB (Z-up→Y-up + unit scale + PBR + extras), OBJ / STL / PLY readers and writers. |
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-ish specular; gradient backdrop. |
 | `src/Engine.wang` | Headless workflows (`eval`, `inspect`, `convert`), strict topology gate before any file write, report/error JSON. |
-| `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0). |
-| `src/GuiApp.wang` / `src/gui.wang` | `wang-gui` OpenGL interactive viewer; never launched implicitly by headless commands. |
+| `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0); built-in + plugin-contributed tools. |
+| `src/Plugin.wang` / `src/PluginHost.wang` | OpenIDEA-inspired plugin host: manifest/contributions, capability risk + consent ledger, crash backoff, native `.wang` hot-source staging and optional WASM dispatch. |
+| `src/Wasm.wang` / `src/WasmEmit.wang` | Optional pure-Wang WASM v1 sandboxed interpreter (`vb:wasm/1`) and JSON IR → `.wasm` emitter (`vbuilder.wasmir/1`). |
+| `src/Patch.wang` / `src/Session.wang` | Precise semantic script patch engine + per-script CAS revision/journal for GUI/agent coexistence. |
+| `src/Coords.wang` / `src/ExportGame.wang` | glTF 2.0 canonical coordinate standard + one-click Unity/UE5/BlackEngine axis/unit/pivot/winding export with asset manifest. |
+| `src/GameAnim.wang` | glTF 2.0 keyframe animation baker (joint hierarchy, quaternions, canonical Y-up translation/rotation channels) for animated game characters. |
+| `src/GameAssets.wang` / `src/BlenderCompare.wang` | Human/anime character blockouts with sockets, modular level-design tile kit + European townhouse, weapon blockout, and honest Blender capability matrix. |
+| `src/GuiApp.wang` / `src/gui.wang` | `wang-gui` OpenGL interactive viewer; 500 ms live reload reports session rev/actor; never launched implicitly by headless commands. |
 
 ## Ownership and spec sync rules
 

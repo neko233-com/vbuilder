@@ -1,0 +1,522 @@
+// vbuilder.wasmir/1 -> standard WebAssembly v1 binary emitter (pure Wang).
+// Plugin authors describe typed functions and host imports in readable JSON IR;
+// `vbuilder plugin build` emits a real .wasm module validated by WebAssembly engines.
+import "FsUtil.wang" as fsutil;
+
+pub class EType {
+    params: List<int32>;
+    results: List<int32>;
+}
+
+pub class EImport {
+    module: string;
+    field: string;
+    type_idx: int32;
+}
+
+pub class EFunc {
+    type_idx: int32;
+    locals: List<int32>;
+    code: List<List<string>>;
+}
+
+pub class EExport {
+    name: string;
+    func_idx: int32;
+}
+
+pub class EData {
+    offset: int32;
+    data: bytes;
+}
+
+pub class EModule {
+    types: List<EType>;
+    imports: List<EImport>;
+    funcs: List<EFunc>;
+    exports: List<EExport>;
+    mem_min: int32;
+    mem_max: int32;
+    data: List<EData>;
+}
+
+pub class EmitRes {
+    ok: bool;
+    code: string;
+    message: string;
+    data: bytes;
+}
+
+fn emit_err(code: string, message: string) -> EmitRes {
+    return new EmitRes { ok: false, code: code, message: message, data: Bytes.New(0) };
+}
+
+fn val_type(s: string) -> int32 {
+    if (s == "i32") { return 0x7f; }
+    if (s == "i64") { return 0x7e; }
+    if (s == "f32") { return 0x7d; }
+    if (s == "f64") { return 0x7c; }
+    return -1;
+}
+
+fn json_str_list(arr: json) -> List<int32> {
+    let out: List<int32> = List.New();
+    if (Json.Type(arr) != "array") { return out; }
+    let n = Json.Len(arr);
+    for i in 0..n {
+        out.Push(val_type(Json.AsString(Json.Get(arr, "[" + ToString(i) + "]"))));
+    }
+    return out;
+}
+
+fn json_str_vec(arr: json) -> List<string> {
+    let out: List<string> = List.New();
+    if (Json.Type(arr) != "array") { return out; }
+    let n = Json.Len(arr);
+    for i in 0..n {
+        out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i) + "]")));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Byte writer (List<int32> buffer -> bytes)
+// ---------------------------------------------------------------------------
+
+pub class Buf {
+    b: List<int32>;
+
+    pub fn u8(v: int32) {
+        self.b.Push(v % 256);
+    }
+
+    pub fn u32(v: int64) {
+        var x = v;
+        if (x < 0) { x += 4294967296; }
+        while (x >= 128) {
+            self.b.Push(((x % 128) as int32) + 128);
+            x = x / 128;
+        }
+        self.b.Push(x as int32);
+    }
+
+    pub fn i32(v: int64) {
+        var x = v;
+        var more = true;
+        while (more) {
+            var byte = x % 128;
+            if (byte < 0) { byte += 128; }
+            x = x / 128;
+            if ((x == 0 && byte < 64) || (x == -1 && byte >= 64)) {
+                self.b.Push(byte as int32);
+                more = false;
+            } else {
+                self.b.Push((byte as int32) + 128);
+            }
+        }
+    }
+
+    pub fn i64(v: int64) {
+        var x = v;
+        var more = true;
+        while (more) {
+            var byte = x % 128;
+            if (byte < 0) { byte += 128; }
+            x = x / 128;
+            if ((x == 0 && byte < 64) || (x == -1 && byte >= 64)) {
+                self.b.Push(byte as int32);
+                more = false;
+            } else {
+                self.b.Push((byte as int32) + 128);
+            }
+        }
+    }
+
+    pub fn f64(v: float64) {
+        let bits = Math.Float64ToBits(v) as int64;
+        var rem = bits;
+        for i in 0..8 {
+            self.b.Push((rem % 256) as int32);
+            rem = (rem - (rem % 256)) / 256;
+        }
+    }
+
+    pub fn name(s: string) {
+        let bs = Bytes.FromString(s);
+        self.u32(bs.Len() as int64);
+        for i in 0..bs.Len() { self.b.Push(bs[i]); }
+    }
+
+    pub fn raw(bs: bytes) {
+        for i in 0..bs.Len() { self.b.Push(bs[i]); }
+    }
+
+    pub fn section(id: int32, payload: Buf) {
+        self.u8(id);
+        self.u32(payload.b.Len() as int64);
+        for i in 0..payload.b.Len() { self.b.Push(payload.b.Get(i)); }
+    }
+
+    pub fn to_bytes() -> bytes {
+        let out = Bytes.New(self.b.Len());
+        for i in 0..self.b.Len() { out[i] = self.b.Get(i); }
+        return out;
+    }
+}
+
+fn new_buf() -> Buf { return new Buf { b: List.New() }; }
+
+// ---------------------------------------------------------------------------
+// Instruction table: mnemonic -> { opcode, immediate kind }
+// kind: 0=none, 1=i32 const (sleb), 2=i64 const (sleb), 3=f64 const (8 bytes),
+// 4=u32 index, 5=memory (align u32, offset u32)
+// ---------------------------------------------------------------------------
+
+fn instr_op(m: string) -> int32 {
+    if (m == "unreachable") { return 0x00; }
+    if (m == "nop") { return 0x01; }
+    if (m == "block") { return 0x02; }
+    if (m == "loop") { return 0x03; }
+    if (m == "if") { return 0x04; }
+    if (m == "else") { return 0x05; }
+    if (m == "end") { return 0x0b; }
+    if (m == "br") { return 0x0c; }
+    if (m == "br_if") { return 0x0d; }
+    if (m == "return") { return 0x0f; }
+    if (m == "call") { return 0x10; }
+    if (m == "drop") { return 0x1a; }
+    if (m == "select") { return 0x1b; }
+    if (m == "local.get") { return 0x20; }
+    if (m == "local.set") { return 0x21; }
+    if (m == "local.tee") { return 0x22; }
+    if (m == "global.get") { return 0x23; }
+    if (m == "global.set") { return 0x24; }
+    if (m == "i32.load") { return 0x28; }
+    if (m == "i64.load") { return 0x29; }
+    if (m == "f64.load") { return 0x2b; }
+    if (m == "i32.load8_s") { return 0x2c; }
+    if (m == "i32.load8_u") { return 0x2d; }
+    if (m == "i32.load16_u") { return 0x2f; }
+    if (m == "i32.store") { return 0x36; }
+    if (m == "i64.store") { return 0x37; }
+    if (m == "f64.store") { return 0x39; }
+    if (m == "i32.store8") { return 0x3a; }
+    if (m == "i32.store16") { return 0x3b; }
+    if (m == "memory.size") { return 0x3f; }
+    if (m == "memory.grow") { return 0x40; }
+    if (m == "i32.const") { return 0x41; }
+    if (m == "i64.const") { return 0x42; }
+    if (m == "f64.const") { return 0x44; }
+    if (m == "i32.eqz") { return 0x45; }
+    if (m == "i32.eq") { return 0x46; }
+    if (m == "i32.ne") { return 0x47; }
+    if (m == "i32.lt_s") { return 0x48; }
+    if (m == "i32.lt_u") { return 0x49; }
+    if (m == "i32.gt_s") { return 0x4a; }
+    if (m == "i32.gt_u") { return 0x4b; }
+    if (m == "i32.le_s") { return 0x4c; }
+    if (m == "i32.le_u") { return 0x4d; }
+    if (m == "i32.ge_s") { return 0x4e; }
+    if (m == "i32.ge_u") { return 0x4f; }
+    if (m == "f64.add") { return 0xa0; }
+    if (m == "f64.sub") { return 0xa1; }
+    if (m == "f64.mul") { return 0xa2; }
+    if (m == "f64.div") { return 0xa3; }
+    if (m == "i32.wrap_i64") { return 0xa7; }
+    if (m == "i64.extend_i32_s") { return 0xac; }
+    if (m == "i64.extend_i32_u") { return 0xad; }
+    if (m == "f64.convert_i32_s") { return 0xb7; }
+    if (m == "f64.convert_i32_u") { return 0xb8; }
+    if (m == "i32.clz") { return 0x67; }
+    if (m == "i32.ctz") { return 0x68; }
+    if (m == "i32.popcnt") { return 0x69; }
+    if (m == "i32.add") { return 0x6a; }
+    if (m == "i32.sub") { return 0x6b; }
+    if (m == "i32.mul") { return 0x6c; }
+    if (m == "i32.div_s") { return 0x6d; }
+    if (m == "i32.div_u") { return 0x6e; }
+    if (m == "i32.rem_s") { return 0x6f; }
+    if (m == "i32.rem_u") { return 0x70; }
+    if (m == "i32.and") { return 0x71; }
+    if (m == "i32.or") { return 0x72; }
+    if (m == "i32.xor") { return 0x73; }
+    if (m == "i32.shl") { return 0x74; }
+    if (m == "i32.shr_s") { return 0x75; }
+    if (m == "i32.shr_u") { return 0x76; }
+    if (m == "i32.rotl") { return 0x77; }
+    if (m == "i32.rotr") { return 0x78; }
+    if (m == "memory.size_unused") { return 0x3f; }
+    return -1;
+}
+
+fn instr_kind(m: string) -> int32 {
+    if (m == "i32.const") { return 1; }
+    if (m == "i64.const") { return 2; }
+    if (m == "f64.const") { return 3; }
+    if (m == "br" || m == "br_if" || m == "call" || m == "local.get" || m == "local.set"
+        || m == "local.tee" || m == "global.get" || m == "global.set" || m == "memory.size") {
+        return 4;
+    }
+    if (m == "i32.load" || m == "i64.load" || m == "f64.load" || m == "i32.load8_s"
+        || m == "i32.load8_u" || m == "i32.load16_u" || m == "i32.store" || m == "i64.store"
+        || m == "f64.store" || m == "i32.store8" || m == "i32.store16") {
+        return 5;
+    }
+    return 0;
+}
+
+fn emit_instr(b: Buf, ins: List<string>) -> bool {
+    if (ins.Len() == 0) { return false; }
+    let m = ins.Get(0);
+    let op = instr_op(m);
+    if (op < 0) { return false; }
+    let kind = instr_kind(m);
+    b.u8(op);
+    if (op == 0x02 || op == 0x03 || op == 0x04) { b.u8(0x40); } // void blocktype
+    if (kind == 1 || kind == 2) {
+        if (ins.Len() < 2) { return false; }
+        let v = ins.Get(1).ToI64();
+        if (kind == 1) { b.i32(v); } else { b.i64(v); }
+    } else if (kind == 3) {
+        if (ins.Len() < 2) { return false; }
+        b.f64(ins.Get(1).ToF64());
+    } else if (kind == 4) {
+        if (ins.Len() < 2) { return false; }
+        b.u32(ins.Get(1).ToI64());
+    } else if (kind == 5) {
+        var al: int64 = 2;
+        var of: int64 = 0;
+        if (m == "i64.load" || m == "i64.store" || m == "f64.load" || m == "f64.store") { al = 3; }
+        else if (m == "i32.load8_s" || m == "i32.load8_u" || m == "i32.store8") { al = 0; }
+        else if (m == "i32.load16_u" || m == "i32.store16") { al = 1; }
+        if (ins.Len() > 1) { al = ins.Get(1).ToI64(); }
+        if (ins.Len() > 2) { of = ins.Get(2).ToI64(); }
+        b.u32(al);
+        b.u32(of);
+    }
+    return true;
+}
+
+fn emit_types(types: List<EType>) -> bytes {
+    let sec = new_buf();
+    sec.u32(types.Len() as int64);
+    for i in 0..types.Len() {
+        let t = types.Get(i);
+        sec.u8(0x60);
+        sec.u32(t.params.Len() as int64);
+        for j in 0..t.params.Len() { sec.u8(t.params.Get(j)); }
+        sec.u32(t.results.Len() as int64);
+        for j in 0..t.results.Len() { sec.u8(t.results.Get(j)); }
+    }
+    return sec.to_bytes();
+}
+
+fn emit_imports(imports: List<EImport>) -> bytes {
+    let sec = new_buf();
+    sec.u32(imports.Len() as int64);
+    for i in 0..imports.Len() {
+        let im = imports.Get(i);
+        sec.name(im.module);
+        sec.name(im.field);
+        sec.u8(0x00);
+        sec.u32(im.type_idx as int64);
+    }
+    return sec.to_bytes();
+}
+
+fn emit_funcs(funcs: List<EFunc>) -> bytes {
+    let sec = new_buf();
+    sec.u32(funcs.Len() as int64);
+    for i in 0..funcs.Len() { sec.u32(funcs.Get(i).type_idx as int64); }
+    return sec.to_bytes();
+}
+
+fn emit_exports(exports: List<EExport>) -> bytes {
+    let sec = new_buf();
+    sec.u32(exports.Len() as int64);
+    for i in 0..exports.Len() {
+        let ex = exports.Get(i);
+        sec.name(ex.name);
+        sec.u8(0x00);
+        sec.u32(ex.func_idx as int64);
+    }
+    return sec.to_bytes();
+}
+
+fn emit_code(funcs: List<EFunc>) -> bytes {
+    let sec = new_buf();
+    sec.u32(funcs.Len() as int64);
+    for i in 0..funcs.Len() {
+        let f = funcs.Get(i);
+        let body = new_buf();
+        body.u32(f.locals.Len() as int64);
+        for j in 0..f.locals.Len() {
+            body.u32(1);
+            body.u8(f.locals.Get(j));
+        }
+        for j in 0..f.code.Len() {
+            emit_instr(body, f.code.Get(j));
+        }
+        sec.u32(body.b.Len() as int64);
+        for j in 0..body.b.Len() { sec.u8(body.b.Get(j)); }
+    }
+    return sec.to_bytes();
+}
+
+fn emit_data(data: List<EData>) -> bytes {
+    let sec = new_buf();
+    sec.u32(data.Len() as int64);
+    for i in 0..data.Len() {
+        let d = data.Get(i);
+        sec.u32(0);
+        sec.u8(0x41);
+        sec.i32(d.offset as int64);
+        sec.u8(0x0b);
+        sec.u32(d.data.Len() as int64);
+        sec.raw(d.data);
+    }
+    return sec.to_bytes();
+}
+
+pub fn emit_module(m: EModule) -> EmitRes {
+    let out = new_buf();
+    out.u8(0); out.u8(97); out.u8(115); out.u8(109);
+    out.u8(1); out.u8(0); out.u8(0); out.u8(0);
+    let sec_types = emit_types(m.types);
+    if (sec_types.Len() > 0) { out.section(1, buf_of(sec_types)); }
+    let sec_imports = emit_imports(m.imports);
+    if (sec_imports.Len() > 0) { out.section(2, buf_of(sec_imports)); }
+    let sec_funcs = emit_funcs(m.funcs);
+    if (sec_funcs.Len() > 0) { out.section(3, buf_of(sec_funcs)); }
+    if (m.mem_min > 0) {
+        let mem = new_buf();
+        mem.u32(1); // memory vector count
+        if (m.mem_max > m.mem_min) { mem.u8(1); mem.u32(m.mem_min as int64); mem.u32(m.mem_max as int64); }
+        else { mem.u8(0); mem.u32(m.mem_min as int64); }
+        out.section(5, mem);
+    }
+    let sec_exports = emit_exports(m.exports);
+    if (sec_exports.Len() > 0) { out.section(7, buf_of(sec_exports)); }
+    let sec_code = emit_code(m.funcs);
+    if (sec_code.Len() > 0) { out.section(10, buf_of(sec_code)); }
+    let sec_data = emit_data(m.data);
+    if (sec_data.Len() > 0) { out.section(11, buf_of(sec_data)); }
+    return new EmitRes { ok: true, code: "", message: "", data: out.to_bytes() };
+}
+
+fn buf_of(b: bytes) -> Buf {
+    let out = new_buf();
+    out.raw(b);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// JSON IR -> EModule  (schema: vbuilder.wasmir/1)
+// ---------------------------------------------------------------------------
+
+pub fn module_from_json(doc: json) -> EmitRes {
+    var types: List<EType> = List.New();
+    var imports: List<EImport> = List.New();
+    var funcs: List<EFunc> = List.New();
+    var exports: List<EExport> = List.New();
+    var data: List<EData> = List.New();
+    var mem_min: int32 = 1;
+    var mem_max: int32 = 4;
+
+    if (Json.Has(doc, "memory")) {
+        let mem = Json.Get(doc, "memory");
+        if (Json.Has(mem, "min")) { mem_min = Json.AsI64(Json.Get(mem, "min")) as int32; }
+        if (Json.Has(mem, "max")) { mem_max = Json.AsI64(Json.Get(mem, "max")) as int32; }
+    }
+    if (Json.Has(doc, "types")) {
+        let arr = Json.Get(doc, "types");
+        for i in 0..Json.Len(arr) {
+            let t = Json.Get(arr, "[" + ToString(i) + "]");
+            let par = json_str_list(Json.Get(t, "params"));
+            let res = json_str_list(Json.Get(t, "results"));
+            for j in 0..par.Len() { if (par.Get(j) < 0) { return emit_err("E_WASM_IR_TYPE", "unknown param type in types[" + ToString(i) + "]"); } }
+            for j in 0..res.Len() { if (res.Get(j) < 0) { return emit_err("E_WASM_IR_TYPE", "unknown result type in types[" + ToString(i) + "]"); } }
+            types.Push(new EType { params: par, results: res });
+        }
+    }
+    if (Json.Has(doc, "imports")) {
+        let arr = Json.Get(doc, "imports");
+        for i in 0..Json.Len(arr) {
+            let im = Json.Get(arr, "[" + ToString(i) + "]");
+            var tidx: int32 = -1;
+            if (Json.Has(im, "type")) {
+                tidx = Json.AsI64(Json.Get(im, "type")) as int32;
+            } else {
+                let par = json_str_list(Json.Get(im, "params"));
+                let res = json_str_list(Json.Get(im, "results"));
+                for j in 0..par.Len() { if (par.Get(j) < 0) { return emit_err("E_WASM_IR_TYPE", "unknown import param type"); } }
+                for j in 0..res.Len() { if (res.Get(j) < 0) { return emit_err("E_WASM_IR_TYPE", "unknown import result type"); } }
+                tidx = types.Len();
+                types.Push(new EType { params: par, results: res });
+            }
+            imports.Push(new EImport {
+                module: Json.AsString(Json.Get(im, "module")),
+                field: Json.AsString(Json.Get(im, "field")),
+                type_idx: tidx
+            });
+        }
+    }
+    if (Json.Has(doc, "funcs")) {
+        let arr = Json.Get(doc, "funcs");
+        for i in 0..Json.Len(arr) {
+            let f = Json.Get(arr, "[" + ToString(i) + "]");
+            let locs: List<int32> = List.New();
+            if (Json.Has(f, "locals")) {
+                let ls = json_str_list(Json.Get(f, "locals"));
+                for j in 0..ls.Len() {
+                    if (ls.Get(j) < 0) { return emit_err("E_WASM_IR_TYPE", "unknown local type"); }
+                    locs.Push(ls.Get(j));
+                }
+            }
+            let code: List<List<string>> = List.New();
+            if (Json.Has(f, "code")) {
+                let ca = Json.Get(f, "code");
+                for j in 0..Json.Len(ca) {
+                    let ins = json_str_vec(Json.Get(ca, "[" + ToString(j) + "]"));
+                    if (ins.Len() == 0 || instr_op(ins.Get(0)) < 0) {
+                        return emit_err("E_WASM_IR_OP", "unknown instruction in func[" + ToString(i) + "]: " + ToString(j as int64));
+                    }
+                    code.Push(ins);
+                }
+            }
+            funcs.Push(new EFunc { type_idx: Json.AsI64(Json.Get(f, "type")) as int32, locals: locs, code: code });
+        }
+    }
+    if (Json.Has(doc, "exports")) {
+        let arr = Json.Get(doc, "exports");
+        for i in 0..Json.Len(arr) {
+            let ex = Json.Get(arr, "[" + ToString(i) + "]");
+            exports.Push(new EExport {
+                name: Json.AsString(Json.Get(ex, "name")),
+                func_idx: Json.AsI64(Json.Get(ex, "func")) as int32
+            });
+        }
+    }
+    if (Json.Has(doc, "data")) {
+        let arr = Json.Get(doc, "data");
+        for i in 0..Json.Len(arr) {
+            let d = Json.Get(arr, "[" + ToString(i) + "]");
+            let txt = Bytes.FromString(Json.AsString(Json.Get(d, "text")));
+            let bs = Bytes.New(txt.Len() + 1);
+            for j in 0..txt.Len() { bs[j] = txt[j]; }
+            data.Push(new EData { offset: Json.AsI64(Json.Get(d, "offset")) as int32, data: bs });
+        }
+    }
+    for i in 0..imports.Len() {
+        let t = imports.Get(i).type_idx;
+        if (t < 0 || t >= types.Len()) { return emit_err("E_WASM_IR_TYPE", "import type index out of range"); }
+    }
+    for i in 0..funcs.Len() {
+        let t = funcs.Get(i).type_idx;
+        if (t < 0 || t >= types.Len()) { return emit_err("E_WASM_IR_TYPE", "function type index out of range"); }
+    }
+    return emit_module(new EModule {
+        types: types, imports: imports, funcs: funcs, exports: exports,
+        mem_min: mem_min, mem_max: mem_max, data: data
+    });
+}

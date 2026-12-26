@@ -1,0 +1,399 @@
+// glTF 2.0 node animation baker for rigged .wang/.vbuilder characters (pure Wang).
+// Converts rig joint tracks (author Z-up degrees/cm) into canonical glTF Y-up meters
+// translation + quaternion rotation channels for rigid part nodes, with bind-pose
+// offsets so t=0 reproduces the exact exported rest pose.
+import "Core.wang" as core;
+import "Coords.wang" as coords;
+import "WasmEmit.wang" as emit;
+import "FsUtil.wang" as fsutil;
+
+pub class Q {
+    w: float64; x: float64; y: float64; z: float64;
+}
+
+fn qmul(a: Q, b: Q) -> Q {
+    return new Q {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    };
+}
+
+fn qconj(q: Q) -> Q {
+    return new Q { w: q.w, x: -q.x, y: -q.y, z: -q.z };
+}
+
+fn qrot(q: Q, vx: float64, vy: float64, vz: float64) -> List<float64> {
+    let u = qmul(qmul(q, new Q { w: 0.0, x: vx, y: vy, z: vz }), qconj(q));
+    let out: List<float64> = List.New();
+    out.Push(u.x); out.Push(u.y); out.Push(u.z);
+    return out;
+}
+
+fn qnorm(q: Q) -> Q {
+    let n = Math.Sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    if (n < 1e-9) { return new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }; }
+    return new Q { w: q.w / n, x: q.x / n, y: q.y / n, z: q.z / n };
+}
+
+// Euler XYZ in degrees -> quaternion (apply X then Y then Z).
+fn qeuler(rx: float64, ry: float64, rz: float64) -> Q {
+    let k = 0.5 * core.deg2rad();
+    let cx = Math.Cos(rx * k); let sx = Math.Sin(rx * k);
+    let cy = Math.Cos(ry * k); let sy = Math.Sin(ry * k);
+    let cz = Math.Cos(rz * k); let sz = Math.Sin(rz * k);
+    return qnorm(new Q {
+        w: cx * cy * cz + sx * sy * sz,
+        x: sx * cy * cz - cx * sy * sz,
+        y: cx * sy * cz + sx * cy * sz,
+        z: cx * cy * sz - sx * sy * cz
+    });
+}
+
+fn jnum(v: json) -> float64 {
+    if (Json.Type(v) == "int") { return Json.AsI64(v) as float64; }
+    return Json.AsF64(v);
+}
+
+fn jpos(j: json) -> List<float64> {
+    let out: List<float64> = List.New();
+    out.Push(jnum(Json.Get(j, "pos[0]")));
+    out.Push(jnum(Json.Get(j, "pos[1]")));
+    out.Push(jnum(Json.Get(j, "pos[2]")));
+    return out;
+}
+
+fn track_value(track: json, t: float64, kind: string) -> List<float64> {
+    let times = Json.Get(track, "times");
+    let n = Json.Len(times);
+    var idx: int32 = 0;
+    for i in 0..n - 1 {
+        if (jnum(Json.Get(times, "[" + ToString(i) + "]")) <= t + 1e-6) { idx = i; }
+    }
+    var key = "offset_cm";
+    if (kind == "rot") { key = "rot_deg"; }
+    let out: List<float64> = List.New();
+    if (!Json.Has(track, key)) { out.Push(0.0); out.Push(0.0); out.Push(0.0); return out; }
+    let arr = Json.Get(track, key);
+    let row = Json.Get(arr, "[" + ToString(idx) + "]");
+    out.Push(jnum(Json.Get(row, "[0]")));
+    out.Push(jnum(Json.Get(row, "[1]")));
+    out.Push(jnum(Json.Get(row, "[2]")));
+    return out;
+}
+
+fn joint_index(joints: json, name: string) -> int32 {
+    for i in 0..Json.Len(joints) {
+        if (Json.AsString(Json.Get(joints, "[" + ToString(i) + "].name")) == name) { return i; }
+    }
+    return -1;
+}
+
+fn find_track(tracks: json, jname: string) -> json {
+    for i in 0..Json.Len(tracks) {
+        let tr = Json.Get(tracks, "[" + ToString(i) + "]");
+        if (Json.AsString(Json.Get(tr, "joint")) == jname) { return tr; }
+    }
+    return Json.Null();
+}
+
+pub class AnimBake {
+    ok: bool;
+    code: string;
+    message: string;
+    bin: bytes;
+    views_json: string;
+    accessors_json: string;
+    animations_json: string;
+    clip_names: List<string>;
+}
+
+fn anim_fail(code: string, message: string) -> AnimBake {
+    return new AnimBake {
+        ok: false, code: code, message: message, bin: Bytes.New(0),
+        views_json: "", accessors_json: "", animations_json: "",
+        clip_names: List.New()
+    };
+}
+
+fn f32_append(bb: emit.Buf, v: float64) {
+    var rem = Math.Float32ToBits(v as float32) as int64;
+    for i in 0..4 {
+        bb.u8((rem % 256) as int32);
+        rem = (rem - (rem % 256)) / 256;
+    }
+}
+
+// Evaluate all joints at time t. Returns world rotation quaternion + world translation
+// for each joint index, plus a flag if a joint track exists.
+fn eval_joints(rig: json, clip: json, t: float64) -> List<Q> {
+    let joints = Json.Get(rig, "joints");
+    let tracks = Json.Get(clip, "tracks");
+    let n = Json.Len(joints);
+    let rot: List<Q> = List.New();
+    let pos: List<List<float64>> = List.New();
+    let done: List<bool> = List.New();
+    for i in 0..n { rot.Push(new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }); pos.Push(List.New()); done.Push(false); }
+    var pass: int32 = 0;
+    while (pass < n) {
+        var progressed = false;
+        for i in 0..n {
+            if (done.Get(i)) { continue; }
+            let j = Json.Get(joints, "[" + ToString(i) + "]");
+            let pname = Json.AsString(Json.Get(j, "parent"));
+            var pr = new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+            var pt: List<float64> = List.New();
+            pt.Push(0.0); pt.Push(0.0); pt.Push(0.0);
+            var ready = true;
+            if (pname != "") {
+                let pi = joint_index(joints, pname);
+                if (pi < 0 || !done.Get(pi)) { ready = false; }
+                else { pr = rot.Get(pi); pt = pos.Get(pi); }
+            }
+            if (!ready) { continue; }
+            let lp = jpos(j);
+            let wp = qrot(pr, lp.Get(0), lp.Get(1), lp.Get(2));
+            var wt: List<float64> = List.New();
+            wt.Push(pt.Get(0) + wp.Get(0));
+            wt.Push(pt.Get(1) + wp.Get(1));
+            wt.Push(pt.Get(2) + wp.Get(2));
+            var lr = new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+            let rtr = find_track(tracks, Json.AsString(Json.Get(j, "name")));
+            if (Json.Type(rtr) != "null") {
+                let rv = track_value(rtr, t, "rot");
+                lr = qeuler(rv.Get(0), rv.Get(1), rv.Get(2));
+                let ov = track_value(rtr, t, "offset");
+                wt.Set(0, wt.Get(0) + ov.Get(0));
+                wt.Set(1, wt.Get(1) + ov.Get(1));
+                wt.Set(2, wt.Get(2) + ov.Get(2));
+            }
+            rot.Set(i, qnorm(qmul(pr, lr)));
+            pos.Set(i, wt);
+            done.Set(i, true);
+            progressed = true;
+        }
+        if (!progressed) { break; }
+        pass += 1;
+    }
+    return rot;
+}
+
+fn eval_joint_pos(rig: json, clip: json, t: float64) -> List<List<float64>> {
+    let joints = Json.Get(rig, "joints");
+    let tracks = Json.Get(clip, "tracks");
+    let n = Json.Len(joints);
+    let rot: List<Q> = List.New();
+    let pos: List<List<float64>> = List.New();
+    let done: List<bool> = List.New();
+    for i in 0..n { rot.Push(new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 }); pos.Push(List.New()); done.Push(false); }
+    var pass: int32 = 0;
+    while (pass < n) {
+        var progressed = false;
+        for i in 0..n {
+            if (done.Get(i)) { continue; }
+            let j = Json.Get(joints, "[" + ToString(i) + "]");
+            let pname = Json.AsString(Json.Get(j, "parent"));
+            var pr = new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+            var pt: List<float64> = List.New();
+            pt.Push(0.0); pt.Push(0.0); pt.Push(0.0);
+            var ready = true;
+            if (pname != "") {
+                let pi = joint_index(joints, pname);
+                if (pi < 0 || !done.Get(pi)) { ready = false; }
+                else { pr = rot.Get(pi); pt = pos.Get(pi); }
+            }
+            if (!ready) { continue; }
+            let lp = jpos(j);
+            let wp = qrot(pr, lp.Get(0), lp.Get(1), lp.Get(2));
+            var wt: List<float64> = List.New();
+            wt.Push(pt.Get(0) + wp.Get(0));
+            wt.Push(pt.Get(1) + wp.Get(1));
+            wt.Push(pt.Get(2) + wp.Get(2));
+            var lr = new Q { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
+            let rtr = find_track(tracks, Json.AsString(Json.Get(j, "name")));
+            if (Json.Type(rtr) != "null") {
+                let rv = track_value(rtr, 0.0, "rot");
+                lr = qeuler(rv.Get(0), rv.Get(1), rv.Get(2));
+                let ov = track_value(rtr, 0.0, "offset");
+                wt.Set(0, wt.Get(0) + ov.Get(0));
+                wt.Set(1, wt.Get(1) + ov.Get(1));
+                wt.Set(2, wt.Get(2) + ov.Get(2));
+            }
+            rot.Set(i, qnorm(qmul(pr, lr)));
+            pos.Set(i, wt);
+            done.Set(i, true);
+            progressed = true;
+        }
+        if (!progressed) { break; }
+        pass += 1;
+    }
+    return pos;
+}
+
+fn part_center(m: core.Mesh) -> List<float64> {
+    var cx = 0.0; var cy = 0.0; var cz = 0.0;
+    let n = m.vcount();
+    if (n == 0) {
+        let z: List<float64> = List.New(); z.Push(0.0); z.Push(0.0); z.Push(0.0); return z;
+    }
+    for i in 0..n {
+        cx += m.x.Get(i); cy += m.y.Get(i); cz += m.z.Get(i);
+    }
+    let out: List<float64> = List.New();
+    out.Push(cx / n as float64); out.Push(cy / n as float64); out.Push(cz / n as float64);
+    return out;
+}
+
+fn f2(v: float64) -> string { return ToString(Math.Round(v * 100000.0) / 100000.0); }
+fn f6(v: float64) -> string { return ToString(Math.Round(v * 1000000.0) / 1000000.0); }
+
+pub fn bake_animations(rig: json, parts: List<core.Mesh>, spec: coords.CoordSpec, bv_start: int32, acc_start: int32, bin_base: int64) -> AnimBake {
+    if (!Json.Has(rig, "joints") || !Json.Has(rig, "clips")) {
+        return anim_fail("E_RIG", "rig requires 'joints' and 'clips'");
+    }
+    let joints = Json.Get(rig, "joints");
+    let bindings = Json.Get(rig, "bindings");
+    let clips = Json.Get(rig, "clips");
+    let b = coords.rotated_bounds(parts, spec.forward_fix);
+    let off = coords.pivot_offset(b, spec.pivot);
+    let k = spec.author_to_m / spec.canonical_units;
+    let qC = new Q { w: 0.7071067812, x: -0.7071067812, y: 0.0, z: 0.0 };
+    let qF = qeuler(0.0, 0.0, spec.forward_fix as float64);
+    let qBase = qnorm(qmul(qC, qF));
+    let qBaseInv = qconj(qBase);
+    let bb = new emit.Buf { b: List.New() };
+    var views = "";
+    var accessors = "";
+    var vcount: int32 = 0;
+    var acount: int32 = 0;
+    var anims = "";
+    var clips_out: List<string> = List.New();
+    var bvi = bv_start;
+    var ai = acc_start;
+
+    let rest_pos = eval_joint_pos(rig, Json.Get(clips, "[0]"), 0.0);
+    let rest_rot = eval_joints(rig, Json.Parse(r#"{"tracks":[]}"#), 0.0);
+
+    for ci in 0..Json.Len(clips) {
+        let clip = Json.Get(clips, "[" + ToString(ci) + "]");
+        let cname = Json.AsString(Json.Get(clip, "name"));
+        let tracks = Json.Get(clip, "tracks");
+        var times: List<float64> = List.New();
+        for ti in 0..Json.Len(tracks) {
+            let ts = Json.Get(Json.Get(tracks, "[" + ToString(ti) + "]"), "times");
+            for k2 in 0..Json.Len(ts) {
+                let tv = jnum(Json.Get(ts, "[" + ToString(k2) + "]"));
+                var seen = false;
+                for m in 0..times.Len() { if (Math.Abs(times.Get(m) - tv) < 1e-6) { seen = true; } }
+                if (!seen) { times.Push(tv); }
+            }
+        }
+        let ns = times.Len();
+        if (ns < 2) { continue; }
+        clips_out.Push(cname);
+
+        // Determine which part nodes actually have a bound animated joint.
+        var part_joint: List<int32> = List.New();
+        for pi in 0..parts.Len() {
+            let pname = parts.Get(pi).name;
+            var ji: int32 = -1;
+            if (Json.Has(bindings, pname)) { ji = joint_index(joints, Json.AsString(Json.Get(bindings, pname))); }
+            part_joint.Push(ji);
+        }
+        let time_off = bb.b.Len();
+        var tmin = times.Get(0); var tmax = times.Get(ns - 1);
+        for i in 0..ns { f32_append(bb, times.Get(i)); }
+        let time_view = bvi; bvi += 1;
+        let time_acc = ai; ai += 1;
+        if (vcount > 0) { views += ","; }
+        views += r#"{"bufferView":"# + ToString(time_view as int64) + r#","byteOffset":"# + ToString(time_off + bin_base) + r#","byteLength":"# + ToString(bb.b.Len() - time_off) + r#"}"#;
+        vcount += 1;
+        if (acount > 0) { accessors += ","; }
+        accessors += r#"{"bufferView":"# + ToString(time_view as int64) + r#","componentType":5126,"count":"# + ToString(ns as int64) + r#","type":"SCALAR","min":["# + f6(tmin) + r#"],"max":["# + f6(tmax) + r#"]}"#;
+        acount += 1;
+
+        var samplers = "";
+        var channels = "";
+        var si: int32 = 0;
+        for pi in 0..parts.Len() {
+            let ji = part_joint.Get(pi);
+            if (ji < 0) { continue; }
+            let jname = Json.AsString(Json.Get(joints, "[" + ToString(ji) + "].name"));
+            if (Json.Type(find_track(tracks, jname)) == "null") { continue; }
+            let m = parts.Get(pi);
+            let c = part_center(m);
+            let rb = rest_rot.Get(ji);
+            let tb = rest_pos.Get(ji);
+            let rbinv = qconj(rb);
+            let rel = qrot(rbinv, c.Get(0) - tb.Get(0), c.Get(1) - tb.Get(1), c.Get(2) - tb.Get(2));
+
+            let t_off = bb.b.Len();
+            var tmin3: List<float64> = List.New(); var tmax3: List<float64> = List.New();
+            tmin3.Push(1e300); tmin3.Push(1e300); tmin3.Push(1e300);
+            tmax3.Push(-1e300); tmax3.Push(-1e300); tmax3.Push(-1e300);
+            let r_off = bb.b.Len() + ns * 12;
+            let rot_now = eval_joints(rig, clip, times.Get(0));
+            let pos_now = eval_joint_pos(rig, clip, times.Get(0));
+            var qprev = qmul(qBase, qmul(qnorm(qmul(qconj(rb), rot_now.Get(ji))), qBaseInv));
+            for s in 0..ns {
+                let R = eval_joints(rig, clip, times.Get(s));
+                let P = eval_joint_pos(rig, clip, times.Get(s));
+                let qd = qnorm(qmul(qconj(rb), R.Get(ji)));
+                let wp = qrot(R.Get(ji), rel.Get(0), rel.Get(1), rel.Get(2));
+                let ax = P.Get(ji).Get(0) + wp.Get(0) + off.x;
+                let ay = P.Get(ji).Get(1) + wp.Get(1) + off.y;
+                let az = P.Get(ji).Get(2) + wp.Get(2) + off.z;
+                let fr = coords.rot_z(spec.forward_fix, ax, ay);
+                let cp = coords.canonical_point(k, fr.Get(0), fr.Get(1), az);
+                f32_append(bb, cp.x); f32_append(bb, cp.y); f32_append(bb, cp.z);
+                for d in 0..3 {
+                    var v = cp.x;
+                    if (d == 1) { v = cp.y; } else if (d == 2) { v = cp.z; }
+                    if (v < tmin3.Get(d)) { tmin3.Set(d, v); }
+                    if (v > tmax3.Get(d)) { tmax3.Set(d, v); }
+                }
+            }
+            for s in 0..ns {
+                let R = eval_joints(rig, clip, times.Get(s));
+                let qd = qnorm(qmul(qconj(rb), R.Get(ji)));
+                let qc = qnorm(qmul(qBase, qmul(qd, qBaseInv)));
+                var qw = qc.w; var qx = qc.x; var qy = qc.y; var qz = qc.z;
+                var dot = qw * qprev.w + qx * qprev.x + qy * qprev.y + qz * qprev.z;
+                var sgn = 1.0;
+                if (s > 0 && dot < 0.0) { sgn = -1.0; }
+                qprev = new Q { w: qw * sgn, x: qx * sgn, y: qy * sgn, z: qz * sgn };
+                f32_append(bb, qw * sgn); f32_append(bb, qx * sgn); f32_append(bb, qy * sgn); f32_append(bb, qz * sgn);
+            }
+            let tv = bvi; bvi += 1;
+            let rv = bvi; bvi += 1;
+            views += "," + r#"{"bufferView":"# + ToString(tv as int64) + r#","byteOffset":"# + ToString(t_off + bin_base) + r#","byteLength":"# + ToString(ns * 12) + r#"}"#;
+            views += "," + r#"{"bufferView":"# + ToString(rv as int64) + r#","byteOffset":"# + ToString(r_off + bin_base) + r#","byteLength":"# + ToString(ns * 16) + r#"}"#;
+            vcount += 2;
+            let ta = ai; ai += 1;
+            let ra = ai; ai += 1;
+            if (acount > 0) { accessors += ","; }
+            accessors += r#"{"bufferView":"# + ToString(tv as int64) + r#","componentType":5126,"count":"# + ToString(ns as int64) + r#","type":"VEC3","min":["# + f6(tmin3.Get(0)) + "," + f6(tmin3.Get(1)) + "," + f6(tmin3.Get(2)) + r#"],"max":["# + f6(tmax3.Get(0)) + "," + f6(tmax3.Get(1)) + "," + f6(tmax3.Get(2)) + r#"]}"#;
+            acount += 1;
+            if (acount > 0) { accessors += ","; }
+            accessors += r#"{"bufferView":"# + ToString(rv as int64) + r#","componentType":5126,"count":"# + ToString(ns as int64) + r#","type":"VEC4"}"#;
+            acount += 1;
+            if (si > 0) { samplers += ","; channels += ","; }
+            samplers += r#"{"input":"# + ToString(time_acc as int64) + r#","output":"# + ToString(ta as int64) + r#","interpolation":"LINEAR"},"#;
+            samplers += r#"{"input":"# + ToString(time_acc as int64) + r#","output":"# + ToString(ra as int64) + r#","interpolation":"LINEAR"}"#;
+            channels += r#"{"sampler":"# + ToString(si * 2) + r#","target":{"node":"# + ToString(pi as int64) + r#","path":"translation"}},"#;
+            channels += r#"{"sampler":"# + ToString(si * 2 + 1) + r#","target":{"node":"# + ToString(pi as int64) + r#","path":"rotation"}}"#;
+            si += 1;
+        }
+        if (si > 0) {
+            if (anims != "") { anims += ","; }
+            anims += r#"{"name":"# + fsutil.json_quote(cname) + r#","samplers":["# + samplers + r#"],"channels":["# + channels + r#"]}"#;
+        }
+    }
+    let out = new AnimBake {
+        ok: true, code: "", message: "", bin: bb.to_bytes(),
+        views_json: views, accessors_json: accessors,
+        animations_json: anims, clip_names: clips_out
+    };
+    return out;
+}
