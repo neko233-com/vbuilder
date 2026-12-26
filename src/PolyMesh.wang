@@ -1,0 +1,546 @@
+// Polygon kernel: n-gon faces over a shared vertex pool. Triangle meshes are the interchange
+// format, but every operator that needs real topology (subdivision, quad merge, later bevel/inset)
+// works on this. Corner lists are stored flat with a per-face start offset.
+import "Core.wang" as core;
+
+pub class Poly {
+    x: List<float64>;
+    y: List<float64>;
+    z: List<float64>;
+    start: List<int32>;
+    idx: List<int32>;
+    name: string;
+    mat_name: string;
+    r: float64;
+    g: float64;
+    b: float64;
+    metallic: float64;
+    roughness: float64;
+
+    pub fn add_vert(px: float64, py: float64, pz: float64) -> int32 {
+        let i = self.x.Len();
+        self.x.Push(px); self.y.Push(py); self.z.Push(pz);
+        return i;
+    }
+
+    pub fn add_face(loop: List<int32>) {
+        for i in 0..loop.Len() { self.idx.Push(loop.Get(i)); }
+        self.start.Push(self.idx.Len());
+    }
+
+    pub fn nv() -> int32 { return self.x.Len(); }
+    pub fn nf() -> int32 { return self.start.Len() - 1; }
+    pub fn flen(f: int32) -> int32 { return self.start.Get(f + 1) - self.start.Get(f); }
+    pub fn fv(f: int32, k: int32) -> int32 { return self.idx.Get(self.start.Get(f) + k); }
+}
+
+fn Start0() -> List<int32> {
+    let l: List<int32> = List.New();
+    l.Push(0);
+    return l;
+}
+
+pub fn new_poly() -> Poly {
+    return new Poly {
+        x: List.New(), y: List.New(), z: List.New(), start: Start0(), idx: List.New(), name: "",
+        mat_name: "default", r: 0.72, g: 0.74, b: 0.78, metallic: 0.15, roughness: 0.5
+    };
+}
+
+fn ekey(a: int32, b: int32) -> string {
+    var x = a; var y = b;
+    if (x > y) { let t = x; x = y; y = t; }
+    return ToString(x as int64) + "_" + ToString(y as int64);
+}
+
+fn uf_find(parent: List<int32>, i: int32) -> int32 {
+    var x = i;
+    var guard = 0;
+    while (parent.Get(x) != x && guard < 10000000) {
+        parent.Set(x, parent.Get(parent.Get(x)));
+        x = parent.Get(x);
+        guard += 1;
+    }
+    return x;
+}
+
+fn uf_union(parent: List<int32>, size: List<int32>, a: int32, b: int32) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if (ra == rb) { return; }
+    if (size.Get(ra) < size.Get(rb)) {
+        parent.Set(ra, rb); size.Set(rb, size.Get(rb) + size.Get(ra));
+        return;
+    }
+    parent.Set(rb, ra); size.Set(ra, size.Get(ra) + size.Get(rb));
+}
+
+// Triangle soup -> polygons: coplanar triangles sharing an edge are merged into one n-gon when the
+// region's boundary is a single simple loop. Anything ambiguous (multiple loops, repeated vertex,
+// non-manifold fan) keeps its triangles, so the result is always valid.
+pub fn from_tri(m: core.Mesh) -> Poly {
+    let p = new_poly();
+    p.name = m.name; p.mat_name = m.mat_name; p.r = m.r; p.g = m.g; p.b = m.b;
+    p.metallic = m.metallic; p.roughness = m.roughness;
+    let nt = m.tcount();
+    for i in 0..m.vcount() { p.add_vert(m.x.Get(i), m.y.Get(i), m.z.Get(i)); }
+    if (nt == 0) { return p; }
+
+    // ---- group coplanar triangles
+    let parent: List<int32> = List.New();
+    let size: List<int32> = List.New();
+    for t in 0..nt { parent.Push(t); size.Push(1); }
+    let emap: Map<string, int32> = Map.New();
+    let nl: List<float64> = List.New();  // per-tri normal xyz
+    for t in 0..nt {
+        let n = m.fnormal(t);
+        nl.Push(n.x); nl.Push(n.y); nl.Push(n.z);
+    }
+    for t in 0..nt {
+        for k in 0..3 {
+            let a = m.tris.Get(3 * t + k);
+            let b = m.tris.Get(3 * t + (k + 1) % 3);
+            let key = ekey(a, b);
+            if (emap.Has(key)) {
+                let o = emap.Get(key);
+                let dot = nl.Get(3 * t) * nl.Get(3 * o) + nl.Get(3 * t + 1) * nl.Get(3 * o + 1) + nl.Get(3 * t + 2) * nl.Get(3 * o + 2);
+                if (dot > 1.0 - 1e-9) { uf_union(parent, size, o, t); }
+            } else {
+                emap.Set(key, t);
+            }
+        }
+    }
+
+    // ---- bucket triangles by group root, groups ordered by their smallest triangle index
+    let groupOf: List<int32> = List.New();
+    let rootIdx: Map<string, int32> = Map.New();
+    let groups: List<List<int32>> = List.New();
+    for t in 0..nt {
+        let r = uf_find(parent, t);
+        let key = ToString(r as int64);
+        if (rootIdx.Has(key)) {
+            let g = rootIdx.Get(key);
+            groups.Get(g).Push(t);
+            groupOf.Push(g);
+        } else {
+            let g = groups.Len();
+            rootIdx.Set(key, g);
+            let lst: List<int32> = List.New();
+            lst.Push(t);
+            groups.Push(lst);
+            groupOf.Push(g);
+        }
+    }
+
+    for gi in 0..groups.Len() {
+        let ts = groups.Get(gi);
+        if (ts.Len() == 1) {
+            let t = ts.Get(0);
+            let tri: List<int32> = List.New();
+            tri.Push(m.tris.Get(3 * t)); tri.Push(m.tris.Get(3 * t + 1)); tri.Push(m.tris.Get(3 * t + 2));
+            p.add_face(tri);
+            continue;
+        }
+        let loop = region_loop(m, ts);
+        if (loop.Len() >= 3) {
+            p.add_face(loop);
+        } else {
+            for j in 0..ts.Len() {
+                let t = ts.Get(j);
+                let tri: List<int32> = List.New();
+                tri.Push(m.tris.Get(3 * t)); tri.Push(m.tris.Get(3 * t + 1)); tri.Push(m.tris.Get(3 * t + 2));
+                p.add_face(tri);
+            }
+        }
+    }
+    return p;
+}
+
+// Walks the boundary of a coplanar triangle group. Returns the loop when it is single and simple,
+// otherwise an empty list (caller then keeps triangles).
+fn region_loop(m: core.Mesh, ts: List<int32>) -> List<int32> {
+    let empty: List<int32> = List.New();
+    let seen: Map<string, int32> = Map.New();   // undirected key -> 0/1 occurrences
+    let dirA: List<int32> = List.New();
+    let dirB: List<int32> = List.New();
+    let dirKey: List<string> = List.New();
+    for j in 0..ts.Len() {
+        let t = ts.Get(j);
+        for k in 0..3 {
+            let a = m.tris.Get(3 * t + k);
+            let b = m.tris.Get(3 * t + (k + 1) % 3);
+            let key = ekey(a, b);
+            if (seen.Has(key)) { seen.Set(key, seen.Get(key) + 1); } else { seen.Set(key, 1); }
+        }
+    }
+    // boundary = directed edges whose undirected count is 1
+    for j in 0..ts.Len() {
+        let t = ts.Get(j);
+        for k in 0..3 {
+            let a = m.tris.Get(3 * t + k);
+            let b = m.tris.Get(3 * t + (k + 1) % 3);
+            if (seen.Get(ekey(a, b)) == 1) {
+                dirA.Push(a); dirB.Push(b); dirKey.Push(ToString(a as int64));
+            }
+        }
+    }
+    let nb = dirA.Len();
+    if (nb < 3) { return empty; }
+    // each boundary vertex must leave exactly one boundary edge, and the walk must close
+    if (!seen_are_unique(dirKey)) { return empty; }
+    let startA = dirA.Get(0);
+    let loop: List<int32> = List.New();
+    let visitedV: Map<string, int32> = Map.New();
+    var cur = dirA.Get(0);
+    var next = dirB.Get(0);
+    loop.Push(cur);
+    visitedV.Set(ToString(cur as int64), 1);
+    var steps = 0;
+    while (steps < nb + 1) {
+        if (next == startA) { break; }
+        let kk = ToString(next as int64);
+        if (visitedV.Has(kk)) { return empty; }
+        visitedV.Set(kk, 1);
+        loop.Push(next);
+        let ni = find_dir(dirKey, next);
+        if (ni < 0) { return empty; }
+        cur = next;
+        next = dirB.Get(ni);
+        steps += 1;
+    }
+    if (loop.Len() != dirA.Len()) {
+        // more than one loop in this region (holes): keep triangles
+        return empty;
+    }
+    return loop;
+}
+
+fn seen_are_unique(keys: List<string>) -> bool {
+    let m: Map<string, int32> = Map.New();
+    for i in 0..keys.Len() {
+        let k = keys.Get(i);
+        if (m.Has(k)) { return false; }
+        m.Set(k, 1);
+    }
+    return true;
+}
+
+fn find_dir(dirKey: List<string>, a: int32) -> int32 {
+    let k = ToString(a as int64);
+    for i in 0..dirKey.Len() {
+        if (dirKey.Get(i) == k) { return i; }
+    }
+    return -1;
+}
+
+// Polygons -> triangles by ear clipping in the face plane, with a fan fallback. Winding is kept.
+pub fn to_tri(p: Poly) -> core.Mesh {
+    let out = core.new_mesh(p.name);
+    out.mat_name = p.mat_name; out.r = p.r; out.g = p.g; out.b = p.b;
+    out.metallic = p.metallic; out.roughness = p.roughness;
+    let nf = p.nf();
+    // compact the vertex pool: only vertices referenced by a face survive
+    let remap: List<int32> = List.New();
+    for i in 0..p.nv() { remap.Push(-1); }
+    for f in 0..nf {
+        for k in 0..p.flen(f) {
+            let v = p.fv(f, k);
+            if (remap.Get(v) < 0) {
+                remap.Set(v, out.add_vert(p.x.Get(v), p.y.Get(v), p.z.Get(v)));
+            }
+        }
+    }
+    for f in 0..nf {
+        let n = p.flen(f);
+        // ear clipping needs the original corner ids (it reads coordinates from p); remap after
+        let raw: List<int32> = List.New();
+        for k in 0..n { raw.Push(p.fv(f, k)); }
+        if (n == 3) {
+            out.add_tri(remap.Get(raw.Get(0)), remap.Get(raw.Get(1)), remap.Get(raw.Get(2)));
+            continue;
+        }
+        let tri = ear_clip(p, raw);
+        for j in 0..(tri.Len() / 3) {
+            let a = remap.Get(tri.Get(3 * j));
+            let b = remap.Get(tri.Get(3 * j + 1));
+            let c = remap.Get(tri.Get(3 * j + 2));
+            let e1x = out.x.Get(b) - out.x.Get(a); let e1y = out.y.Get(b) - out.y.Get(a); let e1z = out.z.Get(b) - out.z.Get(a);
+            let e2x = out.x.Get(c) - out.x.Get(a); let e2y = out.y.Get(c) - out.y.Get(a); let e2z = out.z.Get(c) - out.z.Get(a);
+            let cx = e1y * e2z - e1z * e2y;
+            let cy = e1z * e2x - e1x * e2z;
+            let cz = e1x * e2y - e1y * e2x;
+            // zero area slivers (collinear corner runs) carry no surface and only trip the
+            // degenerate counters, so drop them here
+            if (Math.Sqrt(cx * cx + cy * cy + cz * cz) * 0.5 < 1e-13) { continue; }
+            out.add_tri(a, b, c);
+        }
+    }
+    return out;
+}
+
+fn ear_clip(p: Poly, loop: List<int32>) -> List<int32> {
+    var out: List<int32> = List.New();
+    let n = loop.Len();
+    if (n < 3) { return out; }
+    // plane basis from Newell normal
+    var nx = 0.0; var ny = 0.0; var nz = 0.0;
+    for k in 0..n {
+        let a = loop.Get(k); let b = loop.Get((k + 1) % n);
+        nx += (p.y.Get(a) - p.y.Get(b)) * (p.z.Get(a) + p.z.Get(b));
+        ny += (p.z.Get(a) - p.z.Get(b)) * (p.x.Get(a) + p.x.Get(b));
+        nz += (p.x.Get(a) - p.x.Get(b)) * (p.y.Get(a) + p.y.Get(b));
+    }
+    let ax = Math.Abs(nx); let ay = Math.Abs(ny); let az = Math.Abs(nz);
+    var axis = 2;
+    if (ax >= ay && ax >= az) { axis = 0; } else if (ay >= az) { axis = 1; }
+    let u2: List<float64> = List.New();
+    let v2: List<float64> = List.New();
+    for k in 0..n {
+        let v = loop.Get(k);
+        if (axis == 0) { u2.Push(p.y.Get(v)); v2.Push(p.z.Get(v)); }
+        else if (axis == 1) { u2.Push(p.x.Get(v)); v2.Push(p.z.Get(v)); }
+        else { u2.Push(p.x.Get(v)); v2.Push(p.y.Get(v)); }
+    }
+    // orientation fix so ears can be tested by convexity sign
+    var area2 = 0.0;
+    for k in 0..n {
+        let a = k; let b = (k + 1) % n;
+        area2 += u2.Get(a) * v2.Get(b) - u2.Get(b) * v2.Get(a);
+    }
+    // Keep the original corner order (so emitted triangles keep the face winding); a CW 2D
+    // projection just flips the convexity test sign.
+    var sgn: float64 = -1.0;
+    if (area2 >= 0.0) { sgn = 1.0; }
+    var live: List<int32> = List.New();
+    for k in 0..n { live.Push(k); }
+    var guard = 0;
+    while (live.Len() > 3 && guard < 4 * n + 16) {
+        guard += 1;
+        var clipped = false;
+        let m2 = live.Len();
+        for i in 0..m2 {
+            let i0 = live.Get((i + m2 - 1) % m2);
+            let i1 = live.Get(i);
+            let i2 = live.Get((i + 1) % m2);
+            if (!is_convex(u2, v2, i0, i1, i2, sgn)) { continue; }
+            // a collinear corner (common in boolean output) would emit a zero area triangle:
+            // leave it in place and cut a real ear somewhere else first
+            let ear2 = (u2.Get(i1) - u2.Get(i0)) * (v2.Get(i2) - v2.Get(i0)) - (v2.Get(i1) - v2.Get(i0)) * (u2.Get(i2) - u2.Get(i0));
+            if (Math.Abs(ear2) < 1e-14) { continue; }
+            var contains = false;
+            for j in 0..m2 {
+                let jj = live.Get(j);
+                if (jj == i0 || jj == i1 || jj == i2) { continue; }
+                if (point_in_tri(u2, v2, i0, i1, i2, jj, sgn)) { contains = true; break; }
+            }
+            if (contains) { continue; }
+            out.Push(loop.Get(i0)); out.Push(loop.Get(i1)); out.Push(loop.Get(i2));
+            let next: List<int32> = List.New();
+            for j in 0..m2 {
+                if (j != i) { next.Push(live.Get(j)); }
+            }
+            live = next;
+            clipped = true;
+            break;
+        }
+        if (!clipped) { break; }
+    }
+    if (live.Len() == 3) {
+        out.Push(loop.Get(live.Get(0))); out.Push(loop.Get(live.Get(1))); out.Push(loop.Get(live.Get(2)));
+        return out;
+    }
+    // fallback: fan from the first corner (valid for convex loops, keeps the surface closed)
+    out = List.New();
+    for i in 1..(n - 1) {
+        out.Push(loop.Get(0)); out.Push(loop.Get(i)); out.Push(loop.Get(i + 1));
+    }
+    return out;
+}
+
+fn is_convex(u2: List<float64>, v2: List<float64>, i0: int32, i1: int32, i2: int32, sgn: float64) -> bool {
+    let ax = u2.Get(i1) - u2.Get(i0); let ay = v2.Get(i1) - v2.Get(i0);
+    let bx = u2.Get(i2) - u2.Get(i1); let by = v2.Get(i2) - v2.Get(i1);
+    return ((ax * by - ay * bx) * sgn) > 0.0;
+}
+
+fn point_in_tri(u2: List<float64>, v2: List<float64>, i0: int32, i1: int32, i2: int32, j: int32, sgn: float64) -> bool {
+    let px = u2.Get(j); let py = v2.Get(j);
+    let d0 = cross2(u2.Get(i0), v2.Get(i0), u2.Get(i1), v2.Get(i1), px, py);
+    let d1 = cross2(u2.Get(i1), v2.Get(i1), u2.Get(i2), v2.Get(i2), px, py);
+    let d2 = cross2(u2.Get(i2), v2.Get(i2), u2.Get(i0), v2.Get(i0), px, py);
+    let e0 = d0 * sgn; let e1 = d1 * sgn; let e2 = d2 * sgn;
+    let neg = (e0 < 0.0) || (e1 < 0.0) || (e2 < 0.0);
+    let pos = (e0 > 0.0) || (e1 > 0.0) || (e2 > 0.0);
+    return !(neg && pos);
+}
+
+fn cross2(ax: float64, ay: float64, bx: float64, by: float64, cx: float64, cy: float64) -> float64 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+// [faces, quads, triangles, ngons] — used by tests and reports.
+pub fn face_kinds(p: Poly) -> List<float64> {
+    let out: List<float64> = List.New();
+    var q = 0.0; var t = 0.0; var ng = 0.0;
+    for f in 0..p.nf() {
+        let n = p.flen(f);
+        if (n == 3) { t += 1.0; } else if (n == 4) { q += 1.0; } else { ng += 1.0; }
+    }
+    out.Push(p.nf() as float64); out.Push(q); out.Push(t); out.Push(ng);
+    return out;
+}
+
+// Boolean output splits coplanar regions unevenly: one face keeps a long edge while the neighbour
+// already carries the vertex that splits it. Every operator that rebuilds topology (bevel, inset,
+// subdivision) needs matching edge endpoints, so insert those missed vertices here. This is what
+// turns a freshly boolean-ed part into something that can be edited further.
+pub fn weld_t_junctions(p: Poly) -> Poly {
+    let out = new_poly();
+    out.name = p.name; out.mat_name = p.mat_name; out.r = p.r; out.g = p.g; out.b = p.b;
+    out.metallic = p.metallic; out.roughness = p.roughness;
+    for i in 0..p.nv() { out.add_vert(p.x.Get(i), p.y.Get(i), p.z.Get(i)); }
+    if (p.nf() == 0) { return out; }
+    var minx = 1e30; var miny = 1e30; var minz = 1e30;
+    var maxx = -1e30; var maxy = -1e30; var maxz = -1e30;
+    for i in 0..p.nv() {
+        let x = p.x.Get(i); let y = p.y.Get(i); let z = p.z.Get(i);
+        if (x < minx) { minx = x; } if (x > maxx) { maxx = x; }
+        if (y < miny) { miny = y; } if (y > maxy) { maxy = y; }
+        if (z < minz) { minz = z; } if (z > maxz) { maxz = z; }
+    }
+    let dx = maxx - minx; let dy = maxy - miny; let dz = maxz - minz;
+    let diag = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+    var cell = diag / 64.0;
+    if (cell < 1e-6) { cell = 1e-6; }
+    let eps = Math.Max(1e-9, diag * 1e-9);
+    let grid: Map<string, List<int32>> = Map.New();
+    let gx: List<int32> = List.New(); let gy: List<int32> = List.New(); let gz: List<int32> = List.New();
+    for i in 0..p.nv() {
+        let ix = Math.Floor((p.x.Get(i) - minx) / cell) as int32;
+        let iy = Math.Floor((p.y.Get(i) - miny) / cell) as int32;
+        let iz = Math.Floor((p.z.Get(i) - minz) / cell) as int32;
+        gx.Push(ix); gy.Push(iy); gz.Push(iz);
+        let key = ToString(ix as int64) + "_" + ToString(iy as int64) + "_" + ToString(iz as int64);
+        if (grid.Has(key)) { grid.Get(key).Push(i); }
+        else { let lst: List<int32> = List.New(); lst.Push(i); grid.Set(key, lst); }
+    }
+    let nf = p.nf();
+    for f in 0..nf {
+        let n = p.flen(f);
+        let loop: List<int32> = List.New();
+        for k in 0..n {
+            let a = p.fv(f, k);
+            let b = p.fv(f, (k + 1) % n);
+            loop.Push(a);
+            let ax = p.x.Get(a); let ay = p.y.Get(a); let az = p.z.Get(a);
+            let ex = p.x.Get(b) - ax; let ey = p.y.Get(b) - ay; let ez = p.z.Get(b) - az;
+            let el2 = ex * ex + ey * ey + ez * ez;
+            if (el2 < 1e-24) { continue; }
+            // scan the grid range covering this segment
+            let i0 = Math.Floor((Math.Min(ax, ax + ex) - minx) / cell) as int32 - 1;
+            let i1 = Math.Floor((Math.Max(ax, ax + ex) - minx) / cell) as int32 + 1;
+            let j0 = Math.Floor((Math.Min(ay, ay + ey) - miny) / cell) as int32 - 1;
+            let j1 = Math.Floor((Math.Max(ay, ay + ey) - miny) / cell) as int32 + 1;
+            let k0 = Math.Floor((Math.Min(az, az + ez) - minz) / cell) as int32 - 1;
+            let k1 = Math.Floor((Math.Max(az, az + ez) - minz) / cell) as int32 + 1;
+            let ts: List<float64> = List.New();
+            let vs: List<int32> = List.New();
+            for ix in i0..(i1 + 1) {
+                for iy in j0..(j1 + 1) {
+                    for iz in k0..(k1 + 1) {
+                        let key = ToString(ix as int64) + "_" + ToString(iy as int64) + "_" + ToString(iz as int64);
+                        if (!grid.Has(key)) { continue; }
+                        let bucket = grid.Get(key);
+                        for bi in 0..bucket.Len() {
+                            let v = bucket.Get(bi);
+                            if (v == a || v == b) { continue; }
+                            let px = p.x.Get(v); let py = p.y.Get(v); let pz = p.z.Get(v);
+                            let rx = px - ax; let ry = py - ay; let rz = pz - az;
+                            let t = (rx * ex + ry * ey + rz * ez) / el2;
+                            if (t <= 1e-7 || t >= 1.0 - 1e-7) { continue; }
+                            let cx = rx - t * ex; let cy = ry - t * ey; let cz = rz - t * ez;
+                            let d = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+                            if (d > eps) { continue; }
+                            // keep the closest match per position (duplicate coords collapse to one)
+                            var dup = false;
+                            for qi in 0..vs.Len() { if (vs.Get(qi) == v) { dup = true; } }
+                            if (dup) { continue; }
+                            ts.Push(t); vs.Push(v);
+                        }
+                    }
+                }
+            }
+            if (vs.Len() == 0) { continue; }
+            // insertion sort by parameter: short lists only
+            for i in 0..vs.Len() {
+                var best = i;
+                for j in (i + 1)..vs.Len() { if (ts.Get(j) < ts.Get(best)) { best = j; } }
+                if (best != i) {
+                    let tt = ts.Get(i); ts.Set(i, ts.Get(best)); ts.Set(best, tt);
+                    let vv = vs.Get(i); vs.Set(i, vs.Get(best)); vs.Set(best, vv);
+                }
+            }
+            for i in 0..vs.Len() { loop.Push(vs.Get(i)); }
+        }
+        // drop consecutive repeats that a weld may introduce
+        let clean: List<int32> = List.New();
+        for i in 0..loop.Len() {
+            let v = loop.Get(i);
+            if (clean.Len() > 0 && clean.Get(clean.Len() - 1) == v) { continue; }
+            clean.Push(v);
+        }
+        if (clean.Len() > 2 && clean.Get(0) == clean.Get(clean.Len() - 1)) {
+            let trimmed: List<int32> = List.New();
+            for i in 0..(clean.Len() - 1) { trimmed.Push(clean.Get(i)); }
+            out.add_face(trimmed);
+        } else if (clean.Len() > 2) {
+            out.add_face(clean);
+        }
+    }
+    return out;
+}
+
+
+// Vertices that only exist because a boolean split an edge (straight angle in every incident face)
+// carry no shape. They are what makes bevel/inset see 180 degree corners, so dissolve them before
+// those operators run. A vertex with a real corner anywhere is kept untouched.
+pub fn dissolve_collinear(p: Poly, tol: float64) -> Poly {
+    let out = new_poly();
+    out.name = p.name; out.mat_name = p.mat_name; out.r = p.r; out.g = p.g; out.b = p.b;
+    out.metallic = p.metallic; out.roughness = p.roughness;
+    for i in 0..p.nv() { out.add_vert(p.x.Get(i), p.y.Get(i), p.z.Get(i)); }
+    let nf = p.nf();
+    let straight: List<int32> = List.New();   // 1 = every incident corner is a straight run
+    for i in 0..p.nv() { straight.Push(-1); }
+    for f in 0..nf {
+        let n = p.flen(f);
+        for k in 0..n {
+            let v = p.fv(f, k);
+            let pv = p.fv(f, (k + n - 1) % n);
+            let nx = p.fv(f, (k + 1) % n);
+            let ax = p.x.Get(pv) - p.x.Get(v); let ay = p.y.Get(pv) - p.y.Get(v); let az = p.z.Get(pv) - p.z.Get(v);
+            let bx = p.x.Get(nx) - p.x.Get(v); let by = p.y.Get(nx) - p.y.Get(v); let bz = p.z.Get(nx) - p.z.Get(v);
+            let cx = ay * bz - az * by;
+            let cy = az * bx - ax * bz;
+            let cz = ax * by - ay * bx;
+            let cl = Math.Sqrt(cx * cx + cy * cy + cz * cz);
+            let al = Math.Sqrt(ax * ax + ay * ay + az * az);
+            let bl = Math.Sqrt(bx * bx + by * by + bz * bz);
+            var isStraight = false;
+            if (al > 1e-12 && bl > 1e-12 && cl < tol * al * bl) { isStraight = true; }
+            if (!isStraight) { straight.Set(v, 0); }
+            else if (straight.Get(v) < 0) { straight.Set(v, 1); }
+        }
+    }
+    for f in 0..nf {
+        let n = p.flen(f);
+        let loop: List<int32> = List.New();
+        for k in 0..n {
+            let v = p.fv(f, k);
+            if (straight.Get(v) == 1) { continue; }
+            loop.Push(v);
+        }
+        if (loop.Len() > 2) { out.add_face(loop); }
+    }
+    return out;
+}

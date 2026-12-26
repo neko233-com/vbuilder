@@ -2,9 +2,7 @@
 
 ## Mission
 
-`vbuilder` is a **CLI-first** pure-Wang 3D modeling toolkit. GUI is deferred and secondary;
-if revisited it must reuse `wang-gui` cross-platform GPU backends (Metal on macOS, DX12 on
-Windows, OpenGL on Linux) rather than a custom window/OpenGL layer. Its self-maintained scripting
+`vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus an optional deferred native 3D editor GUI (`-WithGui`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
 meshes, assert geometry invariants, trace pipeline stages, and export GLB / OBJ / STL / PLY
@@ -26,7 +24,10 @@ plus PNG previews.
   system temp dirs (`/tmp`, `%TEMP%`) or outside the project tree.
 - Do not modify sibling repositories `../wang`, `../wang-gui`, `../BlackEngine` unless
   explicitly assigned to you.
-- Do not touch `wang.toml`, `wang.lock`, `.gitignore` — the integrator owns those.
+- Only `.vbuilder` extension is auto-associated by the VS Code extension; `.vb` is accepted by CLI commands as an input alias but must not hijack VB.NET files.
+- **Platform scope (v0.2.0+)**: vbuilder is a visual desktop tool and ships / verifies **only Windows (x86_64) and macOS (arm64)**. Do NOT release Linux packages, cross-compile for Linux, or validate on Linux. If someone builds from source on Linux anyway, Ubuntu **24.04 LTS (glibc 2.39)** remains the permanent minimum baseline (never target Ubuntu 22.04).
+- Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Cross-compilation from macOS to Windows x64 must work Go `CGO_ENABLED=0`-style with zero host C toolchain/sysroot (Wang built-in freestanding PE linker).
+- Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
 - Do not run `git commit` / `git push`; commit and push happen only with owner authorization.
 
 ## Build and test commands
@@ -36,22 +37,39 @@ the default compiler. `-WangExe` / `WANG_EXE` may pin an already-verified compil
 invalid path must fail loudly, never fall back to PATH, a debug build, or another worktree.
 
 ```powershell
-# Build headless CLI -> build/bin/vbuilder (pure AOT, --no-plugins)
+# Build headless CLI -> build/bin/vbuilder
 pwsh -NoProfile -File ./scripts/build.ps1
 
-# Build hybrid AOT (native backend + embedded plugin host) -> build/bin-hybrid/vbuilder
-# Native host builds only; cross targets always require --no-plugins.
-pwsh -NoProfile -File ./scripts/build.ps1 -Plugins -SkipTests
+# Build hybrid AOT (native with hot-plugin host; host-only) -> build/bin-hybrid/vbuilder
+pwsh -NoProfile -File ./scripts/build.ps1 -Backend native -Plugins
 
-# Run via Wang source interpreter (no binary produced)
-& $w run src/main.wang -- verify examples/mug.vbuilder --json
+# Run from source interpreter (no binary build)
+& $w run src/main.wang -- verify examples/bracket.vbuilder --json
 
-# Full 121-assertion CLI matrix (binary or interpreter; pure pwsh 7)
-pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder
-pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe <wang> -InterpEntry src/main.wang -Label interp -TimeoutSec 900
+# Full 129-check CLI matrix (includes fmt/symbols + legacy spec/verify/eval/render/trace/convert/inspect/errors/MCP)
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder -Label host-pure-aot
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe $w -InterpEntry src/main.wang -Label host-interp
 
-# Optional deferred GUI (not required for CLI; reuses wang-gui)
+# Note: `-Backend vm` delegates to Wang `--backend vm` (WBC bytecode bundle, host-only).
+# WBC currently requires complete scalar-register-graph lowering, so general OOP vbuilder
+# code fails with E_WBC_INCOMPLETE; use pure AOT, hybrid AOT, or source interpreter.
+# Native Metal/DX12 3D editor GUI (always pure AOT) -> build/bin/vbuilder-gui[.exe]:
 pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
+# LSP stdio real child-process verification (10 checks) and VS Code VSIX packaging:
+pwsh -NoProfile -File ./scripts/test-editor-lsp.ps1 -Binary ./build/bin/vbuilder
+pwsh -NoProfile -File ./scripts/build-vsix.ps1
+
+# Project scaffolding/check/build + external asset fetcher tests (25 checks; -IncludeExternal hits public GitHub):
+pwsh -NoProfile -File ./scripts/test-project.ps1 -Binary ./build/bin/vbuilder -IncludeExternal
+
+# Repository hygiene gates (zero .py, zero binary models outside demo/, size caps, embedded fetch script sync):
+pwsh -NoProfile -File ./scripts/check-repo-hygiene.ps1
+
+# Bob head-to-head / vbuilder-only benchmark (pure pwsh 7, task pairs in bench/tasks):
+pwsh -NoProfile -File ./scripts/bench.ps1 -Binary ./build/bin/vbuilder [-BobExe /path/to/bob]
+
+# Cross-compile pure AOT Windows x64 CLI from macOS (zero MSVC, Go CGO_ENABLED=0 style):
+pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -SkipTests -WangExe /path/to/wang
 
 # Direct native build
 $w = Get-Wang
@@ -66,15 +84,13 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
-Verification discipline: Headless / native tests first. Window GUI smoke evidence is recorded
-separately and only after headless passes. `vbuilder gui --capture out.bmp` writes a BMP
-framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for viewing.
+Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI matrix (`scripts/test-cli-matrix.ps1`, 129 assertions) + LSP stdio (`scripts/test-editor-lsp.ps1`, 10 assertions) + `test-project.ps1` (25 assertions, plus `-IncludeExternal` public release fetch) + `wang test tests/*.test.wang --native` (15 files) + `check-repo-hygiene.ps1`, verified on the pure AOT binary (`build/bin/vbuilder` on macOS arm64 and cross-compiled `vbuilder.exe` run on Windows real hardware). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in freestanding PE linker produces a single ~1 MB static Win64 executable without MSVC, LLVM or host sysroots. Optional GUI (`-WithGui`) smoke uses `--capture out.bmp --json` (convert with `sips -s format png`).
 
 ## BlackEngine integration contract
 
 - Public repo: `https://github.com/neko233-com/vbuilder`. BlackEngine auto-pulls it as
   sibling `../vbuilder` via `ensure-vbuilder.ps1` (runs `wang get .` +
-  `wang build-bin src/main.wang --backend native --no-plugins -o build/bin`, then smoke-runs
+  `wang build-bin src/main.wang --backend native --no-plugins -o build/bin` (`--no-plugins` kept as compatible alias for default pure AOT), then smoke-runs
   bare `vbuilder spec` which must exit 0 quickly).
 - `src/main.wang` is the headless entry and must NOT import the GUI module.
 - Fresh checkout must leave `git status --porcelain --untracked-files=no` clean:
@@ -116,14 +132,16 @@ framebuffer; convert with `sips -s format png` (or ImageMagick `magick`) for vie
 | `src/Formats.wang` | GLB (Z-up→Y-up + unit scale + PBR + extras), OBJ / STL / PLY readers and writers. |
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-ish specular; gradient backdrop. |
 | `src/Engine.wang` | Headless workflows (`eval`, `inspect`, `convert`), strict topology gate before any file write, report/error JSON. |
-| `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0); built-in + plugin-contributed tools. |
-| `src/Plugin.wang` / `src/PluginHost.wang` | OpenIDEA-inspired plugin host: manifest/contributions, capability risk + consent ledger, crash backoff, native `.wang` hot-source staging and optional WASM dispatch. |
+| `src/Project.wang` / `src/ProjectTemplates.wang` | Pure Wang `project init/check/build` + `init` alias, `vbuilder.project/1` schemas, embedded pwsh `fetch-assets.ps1` template. |
+| `src/Mcp.wang` | Pure Wang MCP stdio server (NDJSON JSON-RPC 2.0). |
+| `src/GuiApp.wang` / `src/gui.wang` | Pure Wang native 3D editor GUI on `wang-gui` NativeWindow (Metal / DX12), pure AOT only; never imported or launched implicitly by headless commands. |
+| `src/EditorLang.wang` / `src/Lsp.wang` | Pure Wang formatter, symbol extraction, completion/hover/definition/diagnostics and `Content-Length` LSP stdio server (`Io.ReadChunk` framed reader). Zero GUI dependency. |
+| `src/Plugin.wang` / `src/PluginHost.wang` / `src/PluginInstall.wang` | OpenIDEA-inspired plugin host: capability risk + consent ledger, native `.wang` hot reload/unload, optional WASM sandbox, git/HTTP install with provenance. |
 | `src/Wasm.wang` / `src/WasmEmit.wang` | Optional pure-Wang WASM v1 sandboxed interpreter (`vb:wasm/1`) and JSON IR → `.wasm` emitter (`vbuilder.wasmir/1`). |
 | `src/Patch.wang` / `src/Session.wang` | Precise semantic script patch engine + per-script CAS revision/journal for GUI/agent coexistence. |
-| `src/Coords.wang` / `src/ExportGame.wang` | glTF 2.0 canonical coordinate standard + one-click Unity/UE5/BlackEngine axis/unit/pivot/winding export with asset manifest. |
-| `src/GameAnim.wang` | glTF 2.0 keyframe animation baker (joint hierarchy, quaternions, canonical Y-up translation/rotation channels) for animated game characters. |
-| `src/GameAssets.wang` / `src/BlenderCompare.wang` | Human/anime character blockouts with sockets, modular level-design tile kit + European townhouse, weapon blockout, and honest Blender capability matrix. |
-| `src/GuiApp.wang` / `src/gui.wang` | `wang-gui` OpenGL interactive viewer; 500 ms live reload reports session rev/actor; never launched implicitly by headless commands. |
+| `src/Coords.wang` / `src/ExportGame.wang` / `src/GameAnim.wang` | glTF 2.0 canonical coordinate standard + one-click Unity/UE5/BlackEngine export; glTF keyframe animation baker. |
+| `src/GameAssets.wang` / `src/BlenderCompare.wang` | Human/anime character blockouts with sockets, modular level tile kit + European townhouse, honest Blender capability matrix. |
+| `editors/vscode/` | Zero-npm VS Code extension (language id `vbuilder-pipe`, `.vbuilder` only) talking to `vbuilder lsp --stdio`; packaged to `.vsix` by pure pwsh 7 `scripts/build-vsix.ps1`. |
 
 ## Ownership and spec sync rules
 

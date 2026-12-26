@@ -1,0 +1,483 @@
+// Triangle BVH: the acceleration structure the post-BSP boolean kernel needs.
+// Deterministic build (median split on the longest axis, ties broken by triangle index), overlap
+// traversal for candidate triangle pairs, and a parity ray cast used to classify a point against a
+// closed solid. Nothing here changes existing CSG behaviour yet; it is the foundation the new
+// kernel is built on (see docs/kernel-plan.md).
+import "Core.wang" as core;
+import os;
+
+pub class BvhT {
+    // 6 floats per node: minX minY minZ maxX maxY maxZ; then first/count or (child, unused)
+    bounds: List<float64>;
+    first: List<int32>;   // leaf: offset into `order`
+    left: List<int32>;    // inner: left child node index, -1 for leaves
+    right: List<int32>;   // inner: right child node index, -1 for leaves
+    count: List<int32>;   // 0 for inner nodes
+    order: List<int32>;   // triangle indices, leaf ranges index into this
+    cxs: List<float64>;
+    cys: List<float64>;
+    czs: List<float64>;
+    tris: List<int32>;    // 3 vertex indices per triangle, copied from the mesh
+    node_count: int32;
+}
+
+fn tri_count_of(m: core.Mesh) -> int32 { return m.tcount(); }
+
+fn tri_aabb(m: core.Mesh, order: List<int32>, first: int32, count: int32, t: BvhT) {
+    var x0 = 1e300; var y0 = 1e300; var z0 = 1e300;
+    var x1 = -1e300; var y1 = -1e300; var z1 = -1e300;
+    for k in 0..count {
+        let ti = order.Get(first + k);
+        for c in 0..3 {
+            let vi = t.tris.Get(3 * ti + c);
+            let x = m.x.Get(vi); let y = m.y.Get(vi); let z = m.z.Get(vi);
+            if (x < x0) { x0 = x; } if (x > x1) { x1 = x; }
+            if (y < y0) { y0 = y; } if (y > y1) { y1 = y; }
+            if (z < z0) { z0 = z; } if (z > z1) { z1 = z; }
+        }
+    }
+    t.bounds.Push(x0); t.bounds.Push(y0); t.bounds.Push(z0);
+    t.bounds.Push(x1); t.bounds.Push(y1); t.bounds.Push(z1);
+}
+
+let LEAF_SIZE: int32 = 4;
+
+fn build_range(m: core.Mesh, t: BvhT, first: int32, count: int32) -> int32 {
+    let node = t.node_count;
+    t.node_count += 1;
+    t.bounds.Push(0.0); t.bounds.Push(0.0); t.bounds.Push(0.0);
+    t.bounds.Push(0.0); t.bounds.Push(0.0); t.bounds.Push(0.0);
+    t.first.Push(-1);
+    t.left.Push(-1);
+    t.right.Push(-1);
+    t.count.Push(0);
+    // centroid bounds
+    var cx0 = 1e300; var cy0 = 1e300; var cz0 = 1e300;
+    var cx1 = -1e300; var cy1 = -1e300; var cz1 = -1e300;
+    for k in 0..count {
+        let ti = t.order.Get(first + k);
+        let cx = t.cxs.Get(ti); let cy = t.cys.Get(ti); let cz = t.czs.Get(ti);
+        if (cx < cx0) { cx0 = cx; } if (cx > cx1) { cx1 = cx; }
+        if (cy < cy0) { cy0 = cy; } if (cy > cy1) { cy1 = cy; }
+        if (cz < cz0) { cz0 = cz; } if (cz > cz1) { cz1 = cz; }
+    }
+    var ex = cx1 - cx0; var ey = cy1 - cy0; var ez = cz1 - cz0;
+    if (count <= LEAF_SIZE || (ex < 1e-12 && ey < 1e-12 && ez < 1e-12)) {
+        t.count.Set(node, count);
+        t.first.Set(node, first);
+        tri_aabb(m, t.order, first, count, t);
+        // patch bounds written above by tri_aabb: it appended, so copy the 6 values back
+        let base = t.bounds.Len() - 6;
+        for k in 0..6 { t.bounds.Set(6 * node + k, t.bounds.Get(base + k)); }
+        // shrink appended tail away
+        while (t.bounds.Len() > base) { t.bounds.Pop(); }
+        return node;
+    }
+    var axis = 0;
+    if (ey > ex && ey >= ez) { axis = 1; }
+    if (ez > ex && ez > ey) { axis = 2; }
+    // deterministic median partition: sort the slice by (axis value, triangle index)
+    sort_slice(t, first, count, axis);
+    let half = count / 2;
+    let lc = build_range(m, t, first, half);
+    let rc = build_range(m, t, first + half, count - half);
+    t.left.Set(node, lc);
+    t.right.Set(node, rc);
+    t.count.Set(node, 0);
+    // bounds = union of children
+    let lb = 6 * lc; let rb = 6 * rc;
+    t.bounds.Set(6 * node + 0, Math.Min(t.bounds.Get(lb + 0), t.bounds.Get(rb + 0)));
+    t.bounds.Set(6 * node + 1, Math.Min(t.bounds.Get(lb + 1), t.bounds.Get(rb + 1)));
+    t.bounds.Set(6 * node + 2, Math.Min(t.bounds.Get(lb + 2), t.bounds.Get(rb + 2)));
+    t.bounds.Set(6 * node + 3, Math.Max(t.bounds.Get(lb + 3), t.bounds.Get(rb + 3)));
+    t.bounds.Set(6 * node + 4, Math.Max(t.bounds.Get(lb + 4), t.bounds.Get(rb + 4)));
+    t.bounds.Set(6 * node + 5, Math.Max(t.bounds.Get(lb + 5), t.bounds.Get(rb + 5)));
+    return node;
+}
+
+fn key_of(t: BvhT, ti: int32, axis: int32) -> float64 {
+    if (axis == 1) { return t.cys.Get(ti); }
+    if (axis == 2) { return t.czs.Get(ti); }
+    return t.cxs.Get(ti);
+}
+
+// Insertion sort over a small slice is enough for leaf-sized buckets, but slices here can be the
+// whole mesh, so use an explicit merge sort on index buffers (stable, deterministic, O(n log n)).
+fn sort_slice(t: BvhT, first: int32, count: int32, axis: int32) {
+    if (count < 2) { return; }
+    let keys: List<float64> = List.New();
+    for k in 0..count { keys.Push(key_of(t, t.order.Get(first + k), axis)); }
+    let idx: List<int32> = List.New();
+    for k in 0..count { idx.Push(k); }
+    merge_sort(keys, idx, 0, count);
+    let tmp: List<int32> = List.New();
+    for k in 0..count { tmp.Push(t.order.Get(first + idx.Get(k))); }
+    for k in 0..count { t.order.Set(first + k, tmp.Get(k)); }
+}
+
+fn merge_sort(keys: List<float64>, idx: List<int32>, lo: int32, hi: int32) {
+    if (hi - lo < 2) { return; }
+    let mid = (lo + hi) / 2;
+    merge_sort(keys, idx, lo, mid);
+    merge_sort(keys, idx, mid, hi);
+    let tmp: List<int32> = List.New();
+    var i = lo; var j = mid;
+    while (i < mid && j < hi) {
+        let a = keys.Get(idx.Get(i)); let b = keys.Get(idx.Get(j));
+        // tie-broken by triangle index so equal centroids keep a fixed order
+        var take_left = a < b;
+        if (a == b) { take_left = idx.Get(i) <= idx.Get(j); }
+        if (take_left) { tmp.Push(idx.Get(i)); i += 1; } else { tmp.Push(idx.Get(j)); j += 1; }
+    }
+    while (i < mid) { tmp.Push(idx.Get(i)); i += 1; }
+    while (j < hi) { tmp.Push(idx.Get(j)); j += 1; }
+    for k in 0..tmp.Len() { idx.Set(lo + k, tmp.Get(k)); }
+}
+
+pub fn build(m: core.Mesh) -> BvhT {
+    let t = new BvhT {
+        bounds: List.New(), first: List.New(), left: List.New(), right: List.New(),
+        count: List.New(), order: List.New(),
+        cxs: List.New(), cys: List.New(), czs: List.New(), tris: List.New(), node_count: 0
+    };
+    let nt = tri_count_of(m);
+    for k in 0..(3 * nt) { t.tris.Push(m.tris.Get(k)); }
+    for ti in 0..nt {
+        let a = t.tris.Get(3 * ti); let b = t.tris.Get(3 * ti + 1); let c = t.tris.Get(3 * ti + 2);
+        t.cxs.Push((m.x.Get(a) + m.x.Get(b) + m.x.Get(c)) / 3.0);
+        t.cys.Push((m.y.Get(a) + m.y.Get(b) + m.y.Get(c)) / 3.0);
+        t.czs.Push((m.z.Get(a) + m.z.Get(b) + m.z.Get(c)) / 3.0);
+        t.order.Push(ti);
+    }
+    if (nt > 0) { build_range(m, t, 0, nt); }
+    return t;
+}
+
+fn boxes_hit(a: BvhT, na: int32, b: BvhT, nb: int32, margin: float64) -> bool {
+    let ao = 6 * na; let bo = 6 * nb;
+    if (a.bounds.Get(ao + 0) > b.bounds.Get(bo + 3) + margin) { return false; }
+    if (b.bounds.Get(bo + 0) > a.bounds.Get(ao + 3) + margin) { return false; }
+    if (a.bounds.Get(ao + 1) > b.bounds.Get(bo + 4) + margin) { return false; }
+    if (b.bounds.Get(bo + 1) > a.bounds.Get(ao + 4) + margin) { return false; }
+    if (a.bounds.Get(ao + 2) > b.bounds.Get(bo + 5) + margin) { return false; }
+    if (b.bounds.Get(bo + 2) > a.bounds.Get(ao + 5) + margin) { return false; }
+    return true;
+}
+
+// Candidate leaf-pair count: how many triangle pairs the kernel would have to test exactly.
+// This is the number a BVH is supposed to shrink from O(n*m) to near-linear.
+pub fn pair_count(a: BvhT, b: BvhT, margin: float64) -> int64 {
+    if (a.node_count == 0 || b.node_count == 0) { return 0; }
+    var total: int64 = 0;
+    let stack: List<int32> = List.New();
+    stack.Push(0); stack.Push(0);
+    while (stack.Len() > 0) {
+        let nb = stack.Pop();
+        let na = stack.Pop();
+        if (!boxes_hit(a, na, b, nb, margin)) { continue; }
+        let la = a.count.Get(na);
+        let lb = b.count.Get(nb);
+        if (la > 0 && lb > 0) {
+            total += la as int64 * lb as int64;
+            continue;
+        }
+        if (la > 0) {
+            stack.Push(na); stack.Push(b.left.Get(nb));
+            stack.Push(na); stack.Push(b.right.Get(nb));
+        } else if (lb > 0) {
+            stack.Push(a.left.Get(na)); stack.Push(nb);
+            stack.Push(a.right.Get(na)); stack.Push(nb);
+        } else {
+            let al = a.left.Get(na); let ar = a.right.Get(na);
+            let bl = b.left.Get(nb); let br = b.right.Get(nb);
+            stack.Push(al); stack.Push(bl);
+            stack.Push(al); stack.Push(br);
+            stack.Push(ar); stack.Push(bl);
+            stack.Push(ar); stack.Push(br);
+        }
+    }
+    return total;
+}
+
+// Möller–Trumbore, double sided. Returns t >= 0 when the ray hits the triangle.
+fn ray_tri(ox: float64, oy: float64, oz: float64, dx: float64, dy: float64, dz: float64,
+           ax: float64, ay: float64, az: float64, bx: float64, by: float64, bz: float64,
+           cx: float64, cy: float64, cz: float64) -> float64 {
+    let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az;
+    let e2x = cx - ax; let e2y = cy - ay; let e2z = cz - az;
+    let px = dy * e2z - dz * e2y;
+    let py = dz * e2x - dx * e2z;
+    let pz = dx * e2y - dy * e2x;
+    let det = e1x * px + e1y * py + e1z * pz;
+    if (Math.Abs(det) < 1e-12) { return -1.0; }
+    let inv = 1.0 / det;
+    let tx = ox - ax; let ty = oy - ay; let tz = oz - az;
+    let u = (tx * px + ty * py + tz * pz) * inv;
+    if (u < 0.0 || u > 1.0) { return -1.0; }
+    let qx = ty * e1z - tz * e1y;
+    let qy = tz * e1x - tx * e1z;
+    let qz = tx * e1y - ty * e1x;
+    let v = (dx * qx + dy * qy + dz * qz) * inv;
+    if (v < 0.0 || u + v > 1.0) { return -1.0; }
+    let t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if (t <= 1e-9) { return -1.0; }
+    return t;
+}
+
+// Count ray crossings by brute force (ground truth for tests and for validating the traversal).
+pub fn crossings_brute(m: core.Mesh, ox: float64, oy: float64, oz: float64, dx: float64, dy: float64, dz: float64) -> int32 {
+    var n: int32 = 0;
+    let nt = m.tcount();
+    for ti in 0..nt {
+        let a = m.tris.Get(3 * ti); let b = m.tris.Get(3 * ti + 1); let c = m.tris.Get(3 * ti + 2);
+        let t = ray_tri(ox, oy, oz, dx, dy, dz,
+            m.x.Get(a), m.y.Get(a), m.z.Get(a), m.x.Get(b), m.y.Get(b), m.z.Get(b), m.x.Get(c), m.y.Get(c), m.z.Get(c));
+        if (t >= 0.0) { n += 1; }
+    }
+    return n;
+}
+
+// Same count, but only through the leaves the BVH says the ray can reach.
+pub fn crossings_bvh(m: core.Mesh, t: BvhT, ox: float64, oy: float64, oz: float64, dx: float64, dy: float64, dz: float64) -> int32 {
+    if (t.node_count == 0) { return 0; }
+    var n: int32 = 0;
+    let idx = 1.0 / dx; let idy = 1.0 / dy; let idz = 1.0 / dz;
+    let stack: List<int32> = List.New();
+    stack.Push(0);
+    while (stack.Len() > 0) {
+        let node = stack.Pop();
+        let o = 6 * node;
+        // slab test against the node box
+        var t0 = 0.0; var t1 = 1e300;
+        let x0 = t.bounds.Get(o + 0); let y0 = t.bounds.Get(o + 1); let z0 = t.bounds.Get(o + 2);
+        let x1 = t.bounds.Get(o + 3); let y1 = t.bounds.Get(o + 4); let z1 = t.bounds.Get(o + 5);
+        var ok = true;
+        if (Math.Abs(dx) < 1e-12) { if (ox < x0 || ox > x1) { ok = false; } }
+        else {
+            var ta = (x0 - ox) * idx; var tb = (x1 - ox) * idx;
+            if (ta > tb) { let s = ta; ta = tb; tb = s; }
+            if (ta > t0) { t0 = ta; }
+            if (tb < t1) { t1 = tb; }
+        }
+        if (ok) {
+            if (Math.Abs(dy) < 1e-12) { if (oy < y0 || oy > y1) { ok = false; } }
+            else {
+                var ta = (y0 - oy) * idy; var tb = (y1 - oy) * idy;
+                if (ta > tb) { let s = ta; ta = tb; tb = s; }
+                if (ta > t0) { t0 = ta; }
+                if (tb < t1) { t1 = tb; }
+            }
+        }
+        if (ok) {
+            if (Math.Abs(dz) < 1e-12) { if (oz < z0 || oz > z1) { ok = false; } }
+            else {
+                var ta = (z0 - oz) * idz; var tb = (z1 - oz) * idz;
+                if (ta > tb) { let s = ta; ta = tb; tb = s; }
+                if (ta > t0) { t0 = ta; }
+                if (tb < t1) { t1 = tb; }
+            }
+        }
+        if (!ok || t0 > t1) { continue; }
+        let cnt = t.count.Get(node);
+        if (cnt > 0) {
+            let first = t.first.Get(node);
+            for k in 0..cnt {
+                let ti = t.order.Get(first + k);
+                let a = t.tris.Get(3 * ti); let b = t.tris.Get(3 * ti + 1); let c = t.tris.Get(3 * ti + 2);
+                let hit = ray_tri(ox, oy, oz, dx, dy, dz,
+                    m.x.Get(a), m.y.Get(a), m.z.Get(a), m.x.Get(b), m.y.Get(b), m.z.Get(b), m.x.Get(c), m.y.Get(c), m.z.Get(c));
+                if (hit >= 0.0) { n += 1; }
+            }
+        } else {
+            stack.Push(t.left.Get(node)); stack.Push(t.right.Get(node));
+        }
+    }
+    return n;
+}
+
+// Parity point-in-solid test. `dir` must not be axis-aligned with any face set; the caller passes
+// the deterministic skewed direction below so results are reproducible across runs.
+pub fn inside(m: core.Mesh, t: BvhT, p: core.V3) -> bool {
+    // Irrational-slope direction: (1, golden, silver) normalised. Axis-aligned boxes and
+    // their face diagonals are never parallel to it, so a ray cannot graze a shared edge
+    // and get double-counted (the textbook failure of the (1,1,1) direction).
+    let n = crossings_bvh(m, t, p.x, p.y, p.z, 0.80234, 0.49582, 0.33226);
+    return (n % 2) == 1;
+}
+
+// Signed distance to the nearest triangle: positive outside, negative inside. Unlike the
+// parity ray cast this is local, so a fragment a fraction of its size away from the other
+// surface cannot flip side, and no probe offset is needed.
+pub fn signed_dist(m: core.Mesh, t: BvhT, p: core.V3) -> float64 {
+    if (t.node_count == 0) { return 1e30; }
+    let stack: List<int32> = List.New();
+    stack.Push(0);
+    var best = 1e30;
+    var bestSign = 1.0;
+    while (stack.Len() > 0) {
+        let node = stack.Pop();
+        let o = 6 * node;
+        let dx = box_dist2(t, o, p.x, p.y, p.z);
+        if (dx > best * best) { continue; }
+        let cnt = t.count.Get(node);
+        if (cnt == 0) {
+            stack.Push(t.left.Get(node)); stack.Push(t.right.Get(node));
+            continue;
+        }
+        let first = t.first.Get(node);
+        for k in 0..cnt {
+            let ti = t.order.Get(first + k);
+            let a = t.tris.Get(3 * ti); let b = t.tris.Get(3 * ti + 1); let c = t.tris.Get(3 * ti + 2);
+            let ax = m.x.Get(a); let ay = m.y.Get(a); let az = m.z.Get(a);
+            let ux = m.x.Get(b) - ax; let uy = m.y.Get(b) - ay; let uz = m.z.Get(b) - az;
+            let vx = m.x.Get(c) - ax; let vy = m.y.Get(c) - ay; let vz = m.z.Get(c) - az;
+            let d2 = point_tri_dist2(p.x, p.y, p.z, ax, ay, az, ux, uy, uz, vx, vy, vz);
+            if (d2 >= best * best) { continue; }
+            var tnx = uy * vz - uz * vy; var tny = uz * vx - ux * vz; var tnz = ux * vy - uy * vx;
+            let tl = Math.Sqrt(tnx * tnx + tny * tny + tnz * tnz);
+            if (tl < 1e-14) { continue; }
+            tnx = tnx / tl; tny = tny / tl; tnz = tnz / tl;
+            let side = tnx * (p.x - ax) + tny * (p.y - ay) + tnz * (p.z - az);
+            best = Math.Sqrt(d2);
+            if (side < 0.0) { bestSign = -1.0; } else { bestSign = 1.0; }
+        }
+    }
+    return bestSign * best;
+}
+
+pub fn tri_count(t: BvhT) -> int32 { return t.tris.Len() / 3; }
+
+pub fn node_count(t: BvhT) -> int32 { return t.node_count; }
+// Enumerate candidate triangle pairs as (triA, triB) pairs appended to `out`.
+pub fn pair_list(a: BvhT, b: BvhT, margin: float64, out: List<int32>) {
+    if (a.node_count == 0 || b.node_count == 0) { return; }
+    let stack: List<int32> = List.New();
+    stack.Push(0); stack.Push(0);
+    while (stack.Len() > 0) {
+        let nb = stack.Pop();
+        let na = stack.Pop();
+        if (!boxes_hit(a, na, b, nb, margin)) { continue; }
+        let la = a.count.Get(na);
+        let lb = b.count.Get(nb);
+        if (la > 0 && lb > 0) {
+            let fa = a.first.Get(na);
+            let fb = b.first.Get(nb);
+            for i in 0..la {
+                for j in 0..lb {
+                    out.Push(a.order.Get(fa + i));
+                    out.Push(b.order.Get(fb + j));
+                }
+            }
+            continue;
+        }
+        if (la > 0) {
+            stack.Push(na); stack.Push(b.left.Get(nb));
+            stack.Push(na); stack.Push(b.right.Get(nb));
+        } else if (lb > 0) {
+            stack.Push(a.left.Get(na)); stack.Push(nb);
+            stack.Push(a.right.Get(na)); stack.Push(nb);
+        } else {
+            let al = a.left.Get(na); let ar = a.right.Get(na);
+            let bl = b.left.Get(nb); let br = b.right.Get(nb);
+            stack.Push(al); stack.Push(bl);
+            stack.Push(al); stack.Push(br);
+            stack.Push(ar); stack.Push(bl);
+            stack.Push(ar); stack.Push(br);
+        }
+    }
+}
+
+// True when `p` lies on the surface of `m` within `eps` and the surface normal there is
+// parallel (dot > 0.9) to (nx, ny, nz). Used to drop duplicate coplanar fragments when two
+// solids share a face.
+// 0 = not on the surface, 1 = coincident with the same orientation, 2 = coincident with the
+// opposite orientation (two walls facing each other). Distance based: a fragment centroid that
+// lands exactly on a neighbouring tessellation diagonal still reports a coincidence.
+pub fn surface_align(m: core.Mesh, t: BvhT, p: core.V3, nx: float64, ny: float64, nz: float64, eps: float64) -> int32 {
+    if (t.node_count == 0) { return 0; }
+    let stack: List<int32> = List.New();
+    stack.Push(0);
+    var best = eps * eps;
+    var bestNx = 0.0; var bestNy = 0.0; var bestNz = 0.0;
+    var found = false;
+    while (stack.Len() > 0) {
+        let node = stack.Pop();
+        let o = 6 * node;
+        let dx = box_dist2(t, o, p.x, p.y, p.z);
+        if (dx > best) { continue; }
+        let cnt = t.count.Get(node);
+        if (cnt == 0) {
+            stack.Push(t.left.Get(node)); stack.Push(t.right.Get(node));
+            continue;
+        }
+        let first = t.first.Get(node);
+        for k in 0..cnt {
+            let ti = t.order.Get(first + k);
+            let a = t.tris.Get(3 * ti); let b = t.tris.Get(3 * ti + 1); let c = t.tris.Get(3 * ti + 2);
+            let ax = m.x.Get(a); let ay = m.y.Get(a); let az = m.z.Get(a);
+            let ux = m.x.Get(b) - ax; let uy = m.y.Get(b) - ay; let uz = m.z.Get(b) - az;
+            let vx = m.x.Get(c) - ax; let vy = m.y.Get(c) - ay; let vz = m.z.Get(c) - az;
+            let d2 = point_tri_dist2(p.x, p.y, p.z, ax, ay, az, ux, uy, uz, vx, vy, vz);
+            if (d2 > best) { continue; }
+            best = d2; found = true;
+            var tnx = uy * vz - uz * vy; var tny = uz * vx - ux * vz; var tnz = ux * vy - uy * vx;
+            let tl = Math.Sqrt(tnx * tnx + tny * tny + tnz * tnz);
+            if (tl < 1e-14) { tnx = 0.0; tny = 0.0; tnz = 0.0; }
+            else { tnx = tnx / tl; tny = tny / tl; tnz = tnz / tl; }
+            bestNx = tnx; bestNy = tny; bestNz = tnz;
+        }
+    }
+    if (!found) { return 0; }
+    let align = bestNx * nx + bestNy * ny + bestNz * nz;
+    if (align >= 0.0) { return 1; }
+    return 2;
+}
+
+fn box_dist2(t: BvhT, o: int32, x: float64, y: float64, z: float64) -> float64 {
+    var dx = 0.0;
+    if (x < t.bounds.Get(o + 0)) { dx = t.bounds.Get(o + 0) - x; }
+    else if (x > t.bounds.Get(o + 3)) { dx = x - t.bounds.Get(o + 3); }
+    var dy = 0.0;
+    if (y < t.bounds.Get(o + 1)) { dy = t.bounds.Get(o + 1) - y; }
+    else if (y > t.bounds.Get(o + 4)) { dy = y - t.bounds.Get(o + 4); }
+    var dz = 0.0;
+    if (z < t.bounds.Get(o + 2)) { dz = t.bounds.Get(o + 2) - z; }
+    else if (z > t.bounds.Get(o + 5)) { dz = z - t.bounds.Get(o + 5); }
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// Squared distance from a point to a triangle given as origin + two edges.
+fn point_tri_dist2(px: float64, py: float64, pz: float64,
+                   ax: float64, ay: float64, az: float64,
+                   ux: float64, uy: float64, uz: float64,
+                   vx: float64, vy: float64, vz: float64) -> float64 {
+    let wx = px - ax; let wy = py - ay; let wz = pz - az;
+    let uu = ux * ux + uy * uy + uz * uz;
+    let uv = ux * vx + uy * vy + uz * vz;
+    let vv = vx * vx + vy * vy + vz * vz;
+    let wu = wx * ux + wy * uy + wz * uz;
+    let wv = wx * vx + wy * vy + wz * vz;
+    let den = uu * vv - uv * uv;
+    var s = 0.0;
+    var tt = 0.0;
+    if (Math.Abs(den) > 1e-20) {
+        s = (vv * wu - uv * wv) / den;
+        tt = (uu * wv - uv * wu) / den;
+    }
+    if (s < 0.0) { s = 0.0; }
+    if (tt < 0.0) { tt = 0.0; }
+    if (s + tt > 1.0) {
+        let sum = s + tt;
+        s = s / sum; tt = tt / sum;
+    }
+    let qx = ax + ux * s + vx * tt;
+    let qy = ay + uy * s + vy * tt;
+    let qz = az + uz * s + vz * tt;
+    let ex = px - qx; let ey = py - qy; let ez = pz - qz;
+    return ex * ex + ey * ey + ez * ez;
+}
+
+
+pub fn on_surface(m: core.Mesh, t: BvhT, p: core.V3, nx: float64, ny: float64, nz: float64, eps: float64) -> bool {
+    return surface_align(m, t, p, nx, ny, nz, eps) != 0;
+}

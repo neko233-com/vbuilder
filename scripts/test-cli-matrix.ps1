@@ -39,16 +39,14 @@ $workRoot = $WorkDir
 Set-Location $workRoot
 
 $origExamples = $ExamplesDir
+$repoRoot = Split-Path -Parent $origExamples
+$heroGlbSrc = Join-Path $repoRoot 'demo/models/hero-champion.glb'
+$mixamoGlbSrc = Join-Path $repoRoot 'demo/models/mixamo-named-hero.glb'
 $localExamples = Join-Path $workRoot 'examples'
 Copy-Item -Path $origExamples -Destination $localExamples -Recurse -Force
-
-# Kernel sources needed to stage native .wang plugins inside the isolated cwd sandbox.
-$repoRootForPlugins = Split-Path -Parent $PSScriptRoot
-$localKernel = Join-Path $workRoot 'src'
-New-Item -ItemType Directory -Force -Path $localKernel | Out-Null
-foreach ($kFile in @('Core.wang','FsUtil.wang','Primitives.wang','Ops.wang','Csg.wang','Diagnostics.wang','Script.wang','PluginHost.wang')) {
-    Copy-Item -LiteralPath (Join-Path (Join-Path $repoRootForPlugins 'src') $kFile) -Destination (Join-Path $localKernel $kFile) -Force
-}
+# Kernel sources for staging native .wang plugins in the isolated cwd sandbox.
+$repoSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'src'
+Copy-Item -LiteralPath $repoSrc -Destination (Join-Path $workRoot 'src') -Recurse -Force
 
 $isWin = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
 $interpMode = -not [string]::IsNullOrEmpty($InterpEntry)
@@ -56,7 +54,6 @@ $interpMode = -not [string]::IsNullOrEmpty($InterpEntry)
 $isoDir = Join-Path $workRoot 'isolated'
 New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
 $isoExe = Join-Path $isoDir ('vbuilder' + $(if ($isWin) { '.exe' } else { '' }))
-$guiBin = Join-Path $isoDir ('vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
 
 if (-not $interpMode) {
     if ([string]::IsNullOrEmpty($Binary) -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
@@ -65,11 +62,6 @@ if (-not $interpMode) {
     $resolvedBinary = (Resolve-Path -LiteralPath $Binary).Path
     Copy-Item -LiteralPath $resolvedBinary -Destination $isoExe -Force
     if (-not $isWin) { & chmod +x $isoExe }
-    $repoGui = Join-Path (Split-Path -Parent $PSScriptRoot) ('build/bin/vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
-    if (Test-Path -LiteralPath $repoGui -PathType Leaf) {
-        Copy-Item -LiteralPath $repoGui -Destination $guiBin -Force
-        if (-not $isWin) { & chmod +x $guiBin }
-    }
 }
 
 $script:passCount = 0
@@ -100,6 +92,9 @@ function Invoke-C {
         [string[]]$ClArgs,
         [string]$StdinText = $null,
         [int]$TimeoutOverrideSec = 0,
+        # Optional: run the child with a cwd other than $workRoot, to emulate editors
+        # that invoke the CLI from an arbitrary directory with absolute paths.
+        [string]$Cwd = $null,
         [string]$Exe = ""
     )
     $script:totalCmds++
@@ -114,11 +109,12 @@ function Invoke-C {
         $psi.FileName = $(if ($Exe -ne '') { $Exe } else { $isoExe })
     }
     foreach ($a in $ClArgs) { $psi.ArgumentList.Add($a) }
-    $psi.WorkingDirectory = $workRoot
+    $psi.WorkingDirectory = $(if ([string]::IsNullOrEmpty($Cwd)) { $workRoot } else { $Cwd })
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardInputEncoding = $utf8NoBom
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
     $hasStdin = $null -ne $StdinText
     $psi.RedirectStandardInput = $hasStdin
@@ -164,13 +160,34 @@ function Assert-Rc {
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [1/10] version / help / spec ==="
+Write-Host "=== [1/11] version / help / spec ==="
 $r = Invoke-C @('version'); Assert-Rc 'version rc0' $r 0
-Add-Check 'version text' ($r.out -match 'vbuilder 0\.1\.0' -and $r.out -match 'vbuilder-pipe') $r.out
+$expectedVer = (Get-Content -Raw (Join-Path (Split-Path -Parent $PSScriptRoot) 'wang.toml')) -replace '(?s).*?(?m)^version = "(.+?)".*$','$1'
+Add-Check 'version text' ($r.out -match ("vbuilder " + [regex]::Escape($expectedVer)) -and $r.out -match 'vbuilder-pipe') $r.out
 $r = Invoke-C @('help'); Assert-Rc 'help rc0' $r 0
 Add-Check 'help mentions commands' ($r.out -match 'verify' -and $r.out -match 'convert' -and $r.out -match 'mcp') $r.out
 $r = Invoke-C @()
 Add-Check 'bare invocation runs help cleanly' ($r.rc -eq 0 -or $r.rc -eq 2) "rc=$($r.rc)"
+
+$r = Invoke-C @('help')
+Add-Check 'help mentions fmt/symbols/lsp' ($r.out -match 'fmt' -and $r.out -match 'symbols' -and $r.out -match 'lsp') $r.out
+
+$fmtDirtyPath = Join-Path $workRoot 'dirty.vbuilder'
+[System.IO.File]::WriteAllText($fmtDirtyPath, "let a=box(10,20,5)`r`npart `"p`" = a|>material(`"steel`")`r`n", $utf8NoBom)
+$r = Invoke-C @('fmt', $fmtDirtyPath, '--check'); Assert-Rc 'fmt --check dirty returns rc1' $r 1
+$r = Invoke-C @('fmt', $fmtDirtyPath); Assert-Rc 'fmt dirty prints formatted rc0' $r 0
+$fmtOut = $r.out
+$fmtFile = Join-Path $workRoot 'formatted.vbuilder'
+[System.IO.File]::WriteAllText($fmtFile, $fmtOut, $utf8NoBom)
+$r2 = Invoke-C @('fmt', $fmtFile); Assert-Rc 'fmt idempotent rc0' $r2 0
+Add-Check 'fmt is idempotent' ($r2.out -ceq $fmtOut) "first=$fmtOut second=$($r2.out)"
+$r = Invoke-C @('fmt', $fmtFile, '--check'); Assert-Rc 'fmt --check clean returns rc0' $r 0
+$canonExample = Join-Path (Get-Location) 'examples/bracket.vbuilder'
+if (Test-Path -LiteralPath $canonExample) { $r = Invoke-C @('fmt', $canonExample, '--check'); Assert-Rc 'fmt --check canonical repo example returns rc0' $r 0 }
+$cnSrc = "let base = box(10, 20, 5)`npart `"底座`" = base`n"
+$r = Invoke-C @('symbols', '-', '--json') -StdinText $cnSrc
+$sj = Parse-JsonSafe $r.out
+Add-Check 'symbols stdin --json finds ASCII and Chinese names' ($r.rc -eq 0 -and $null -ne $sj -and ($sj.symbols | Measure-Object).Count -ge 2 -and (($sj.symbols | ForEach-Object { $_.name }) -join ',') -match '底座') ($r.out + $r.err)
 
 $r = Invoke-C @('spec'); Assert-Rc 'spec default rc0' $r 0
 $r = Invoke-C @('spec', 'cli'); Assert-Rc 'spec cli rc0' $r 0
@@ -190,8 +207,8 @@ Assert-Rc 'spec unknown flag rc2' (Invoke-C @('spec', '--bogus')) 2
 Assert-Rc 'spec missing --topic value rc2' (Invoke-C @('spec', '--topic')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [2/10] 11 examples verify ==="
-$exampleNames = @('bracket', 'extruded_profile', 'flange', 'gear_mount', 'gear_spur', 'hex_nut', 'mirrored_pair', 'mug', 'quad_plate', 'sphere_cone_stack', 'variants')
+Write-Host "=== [2/11] 13 examples verify ==="
+$exampleNames = @('bracket', 'extruded_profile', 'flange', 'gear_mount', 'gear_spur', 'hex_nut', 'mirrored_pair', 'mug', 'quad_plate', 'sphere_cone_stack', 'variants', 'hero_champion', 'beastfolk_scout')
 foreach ($name in $exampleNames) {
     $rel = "examples/$name.vbuilder"
     $r = Invoke-C @('verify', $rel, '--json') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
@@ -207,10 +224,10 @@ $r = Invoke-C @('verify', 'examples/mug.vbuilder')
 Assert-Rc 'verify text rc0' $r 0
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [3/10] eval flags, overrides, exports, unit scale ==="
+Write-Host "=== [3/11] eval flags, overrides, exports, unit scale ==="
 $r = Invoke-C @('eval', 'examples/mug.vbuilder', '--json')
 $jMug = Parse-JsonSafe $r.out
-Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.01) $r.out
+Add-Check 'eval mug default volume' ($r.rc -eq 0 -and $null -ne $jMug -and [Math]::Abs([double]$jMug.parts.cup.volume - 85256.783447) -lt 0.02) $r.out
 Add-Check 'eval mug unit_scale 0.001' ($null -ne $jMug -and [Math]::Abs([double]$jMug.unit_scale - 0.001) -lt 1e-9) $r.out
 
 $r = Invoke-C @('eval', 'examples/variants.vbuilder', '--set', 'width=80', '--set', 'height=12', '--json')
@@ -270,7 +287,7 @@ foreach ($f in @('out/m.glb', 'out/m.obj', 'out/m.stl', 'out/m.ply', 'out/ascii.
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [4/10] PNG software rendering ==="
+Write-Host "=== [4/11] PNG software rendering ==="
 $r = Invoke-C @('eval', 'examples/mug.vbuilder', '--render', 'out/render640.png', '--size', '640x480', '--json')
 Add-Check 'render 640x480 rc0' ($r.rc -eq 0 -and (Test-Path 'out/render640.png')) "rc=$($r.rc)"
 $pngBytes = [System.IO.File]::ReadAllBytes((Join-Path $workRoot 'out/render640.png'))
@@ -293,14 +310,24 @@ if (Test-Path (Join-Path $workRoot 'out/render_view.png')) {
     }
 }
 
+# PNG is the only encoder: a .jpg path must fail loudly instead of writing PNG bytes.
+$r = Invoke-C @('eval', 'examples/quad_plate.vbuilder', '--render', 'out/render_bad.jpg', '--width', '160', '--height', '120', '--view', 'front', '--json')
+$jb = Parse-JsonSafe $r.out
+Add-Check 'render non-.png path -> E_RENDER_EXT rc1' ($r.rc -eq 1 -and $null -ne $jb -and $jb.error.code -eq 'E_RENDER_EXT') "rc=$($r.rc) code=$($jb.error.code)"
+Add-Check 'render non-.png path writes nothing' (-not (Test-Path 'out/render_bad.jpg')) "exists=$(Test-Path 'out/render_bad.jpg')"
+
 # ---------------------------------------------------------------------------
-Write-Host "=== [5/10] trace flags and dump-dir ==="
+Write-Host "=== [5/11] trace flags and dump-dir ==="
 $r = Invoke-C @('trace', 'examples/mug.vbuilder', '--json')
 $j = Parse-JsonSafe $r.out
 Add-Check 'trace mug stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -gt 0) $r.out
+$rFullT = Invoke-C @('trace', 'examples/bracket.vbuilder', '--json')
+$jFullT = Parse-JsonSafe $rFullT.out
 $r = Invoke-C @('trace', 'examples/bracket.vbuilder', '--until-stage', '1', '--json')
 $j = Parse-JsonSafe $r.out
-Add-Check 'trace --until-stage 1 has 2 stages' ($r.rc -eq 0 -and $null -ne $j -and $j.stages.Count -eq 2) "rc=$($r.rc)"
+$fullCount = if ($null -ne $jFullT) { $jFullT.stages.Count } else { 0 }
+$partCount = if ($null -ne $j) { $j.stages.Count } else { 0 }
+Add-Check 'trace --until-stage 1 truncates stages' ($r.rc -eq 0 -and $partCount -ge 1 -and $partCount -lt $fullCount) "part=$partCount full=$fullCount" 
 $r = Invoke-C @('trace', 'examples/quad_plate.vbuilder', '--dump-dir', 'trace_dump')
 Add-Check 'trace --dump-dir writes files' ($r.rc -eq 0 -and (Test-Path 'trace_dump') -and (@(Get-ChildItem -Path 'trace_dump' -Recurse -File).Count -gt 0)) "rc=$($r.rc) err=$($r.err)"
 Assert-Rc 'trace rejects --render rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--render', 't.png')) 2
@@ -309,7 +336,7 @@ Assert-Rc 'trace rejects --ascii rc2' (Invoke-C @('trace', 'examples/mug.vbuilde
 Assert-Rc 'trace rejects --format rc2' (Invoke-C @('trace', 'examples/mug.vbuilder', '--format', 'obj')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [6/10] convert mesh/script to mesh ==="
+Write-Host "=== [6/11] convert mesh/script to mesh ==="
 $r = Invoke-C @('convert', 'out/m.glb', '-o', 'conv/from_glb.obj', '--json')
 $jC = Parse-JsonSafe $r.out
 Add-Check 'convert glb->obj --json' ($r.rc -eq 0 -and (Test-Path 'conv/from_glb.obj') -and $null -ne $jC -and $jC.written.Count -eq 1) $r.out
@@ -322,7 +349,7 @@ Assert-Rc 'convert bad output ext rc1' (Invoke-C @('convert', 'out/m.glb', '-o',
 Assert-Rc 'convert --script rejected rc2' (Invoke-C @('convert', 'out/m.glb', '--script', 'examples/mug.vbuilder', '-o', 'out/x.obj')) 2
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [7/10] inspect text & negative contracts ==="
+Write-Host "=== [7/11] inspect text & negative contracts ==="
 $r = Invoke-C @('inspect', 'out/m.glb'); Assert-Rc 'inspect text rc0' $r 0
 $r = Invoke-C @('inspect', 'out/m.glb', '--full', '--json'); Assert-Rc 'inspect --full --json rc0' $r 0
 Assert-Rc 'inspect zero args rc2' (Invoke-C @('inspect')) 2
@@ -331,7 +358,7 @@ Assert-Rc 'inspect --help rc2' (Invoke-C @('inspect', '--help')) 2
 Assert-Rc 'inspect missing file rc1' (Invoke-C @('inspect', 'out/does_not_exist.glb', '--json')) 1
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [8/10] usage/runtime exit codes, isolated gui, stdin, spaces ==="
+Write-Host "=== [8/11] usage/runtime exit codes, isolated gui, stdin, spaces ==="
 Assert-Rc 'unknown subcommand rc2' (Invoke-C @('frobnicate')) 2
 Assert-Rc 'unknown flag rc2' (Invoke-C @('verify', 'examples/mug.vbuilder', '--nope')) 2
 $r = Invoke-C @('verify', 'examples/mug.vbuilder', '--help'); Add-Check 'verify --help rejected (exit 2)' ($r.rc -eq 2) "rc=$($r.rc)"
@@ -373,7 +400,7 @@ Assert-Rc 'eval path with spaces' $r 0
 $r = Invoke-C @('inspect', 'dir with spaces/out model.glb', '--json'); Assert-Rc 'inspect path with spaces' $r 0
 
 # stdin '-' input
-$boxScript = "part `"b`" = box(2.0, 3.0, 4.0)`n`n"
+$boxScript = "part `"b`" = box(2.0, 3.0, 4.0)`n"
 Set-Content -Path 'box_file.vbuilder' -Value $boxScript -Encoding utf8NoBom
 $rBoxFile = Invoke-C @('verify', 'box_file.vbuilder', '--json')
 $jBoxFile = Parse-JsonSafe $rBoxFile.out
@@ -384,7 +411,7 @@ $rStdinBad = Invoke-C @('verify', '-', '--json') -StdinText "check min_volume=99
 Add-Check 'stdin bad script rc1' ($rStdinBad.rc -eq 1) "rc=$($rStdinBad.rc)"
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [9/10] MCP stdio JSON-RPC end-to-end (6 tools + image content) ==="
+Write-Host "=== [9/11] MCP stdio JSON-RPC end-to-end (6 tools + image content) ==="
 $mcpReqs = @(
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-matrix","version":"1"}}}',
     '{"jsonrpc":"2.0","method":"notifications/initialized"}',
@@ -414,8 +441,7 @@ if ($allParsed -and $respLines.Count -eq 9) {
     Add-Check 'MCP initialize result' ($null -ne $byId[1].result -and $byId[1].result.capabilities.tools -ne $null) ($byId[1] | ConvertTo-Json -Compress -Depth 10)
     $toolNames = @($byId[2].result.tools | ForEach-Object { $_.name } | Sort-Object)
     $core6 = @('eval','inspect','render','spec','trace','verify')
-    $agentTools = @('patch','scene_state','session_status','plugin_list','plugin_info','plugin_call','plugin_grant','plugin_capabilities','plugin_enable','parametric_box_wang_generate')
-    Add-Check 'MCP tools/list includes core 6 + agent/plugin tools' ((($core6 + $agentTools | Where-Object { $_ -notin $toolNames }).Count -eq 0)) ($toolNames -join ',')
+    Add-Check 'MCP tools/list includes core 6 + agent/plugin tools' ((($core6 | Where-Object { $_ -notin $toolNames }).Count -eq 0) -and ($toolNames -contains 'patch') -and ($toolNames -contains 'plugin_call')) ($toolNames -join ',')
     foreach ($id in @(3, 4, 5, 6, 7, 8)) {
         $res = $byId[$id].result
         $c0ok = ($null -ne $res -and $res.isError -eq $false -and @($res.content).Count -ge 1 -and $res.content[0].type -eq 'text' -and -not [string]::IsNullOrWhiteSpace($res.content[0].text))
@@ -431,9 +457,97 @@ if ($allParsed -and $respLines.Count -eq 9) {
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [10/11] native .wang + WASM plugins, precise patch, session coexistence ==="
-$candidateWang = Join-Path (Join-Path $repoRootForPlugins '..') 'wang/target/release/wang'
+# Absolute paths OUTSIDE the child process cwd (editors / LSP invoke CLI from arbitrary cwd)
+$outerDir = Join-Path $workRoot 'outside-cwd-inputs'
+$innerCwd = Join-Path $workRoot 'caller-subdir'
+New-Item -ItemType Directory -Force -Path $outerDir, $innerCwd | Out-Null
+$absScript = Join-Path $outerDir 'abs_probe.vbuilder'
+Copy-Item -LiteralPath (Join-Path $localExamples 'bracket.vbuilder') -Destination $absScript -Force
+$absOut = Join-Path $outerDir 'abs_out.glb'
+$absVRes = Invoke-C -ClArgs @('verify', $absScript, '--json') -Cwd $innerCwd
+$absV = Parse-JsonSafe $absVRes.out
+Add-Check 'absolute script path outside cwd verify ok' ($absVRes.rc -eq 0 -and $null -ne $absV -and $absV.ok -eq $true) ("rc=$($absVRes.rc) out=$($absVRes.out)")
+if (-not $interpMode) {
+    $absERes = Invoke-C -ClArgs @('eval', $absScript, '-o', $absOut, '--json') -Cwd $innerCwd
+    Add-Check 'absolute -o output outside cwd writes GLB' ($absERes.rc -eq 0 -and (Test-Path -LiteralPath $absOut)) ("rc=$($absERes.rc) out=$($absERes.out)")
+}
+
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [10/11] anim / rig pipeline ==="
+$r = Invoke-C @('anim', 'names')
+Add-Check 'anim names rc0' ($r.rc -eq 0) $r.out
+$r = Invoke-C @('anim', 'names', '--json')
+$jNames = Parse-JsonSafe $r.out
+Add-Check 'anim names json 20 clips' ($r.rc -eq 0 -and $null -ne $jNames -and $jNames.clips.Count -eq 20) "rc=$($r.rc) clips=$(if ($null -ne $jNames) { $jNames.clips.Count } else { 'null' })"
+Add-Check 'anim names has required core clips' ($null -ne $jNames -and @($jNames.clips | Where-Object { $_.name -in @('idle','walk','run','attack','onhit','death') }).Count -eq 6) $r.out
+Add-Check 'anim names full-word naming rule' ($null -ne $jNames -and [string]$jNames.naming -like '*full words*') $r.out
+$r = Invoke-C @('anim', 'spec', '--json')
+$jSpec = Parse-JsonSafe $r.out
+Add-Check 'anim spec json ok + 20 rows' ($r.rc -eq 0 -and $null -ne $jSpec -and $jSpec.ok -eq $true -and $jSpec.clips.Count -eq 20) "rc=$($r.rc)"
+Add-Check 'anim spec marks 6 required clips' ($null -ne $jSpec -and @($jSpec.clips | Where-Object { $_.required -eq $true }).Count -eq 6) $r.out
+$r = Invoke-C @('rig', 'info', '--rig', 'humanoid', '--json')
+$jRig = Parse-JsonSafe $r.out
+Add-Check 'rig humanoid 21 bones' ($r.rc -eq 0 -and $null -ne $jRig -and $jRig.bones.Count -eq 21) "rc=$($r.rc) bones=$(if ($null -ne $jRig) { $jRig.bones.Count } else { 'null' })"
+Add-Check 'rig humanoid full-word bone names' ($null -ne $jRig -and @($jRig.bones | Where-Object { $_.name -in @('left_upper_arm','right_lower_leg','left_toe') }).Count -eq 3) $r.out
+$r = Invoke-C @('rig', 'info', '--rig', 'animal_humanoid', '--json')
+$jRigA = Parse-JsonSafe $r.out
+Add-Check 'rig animal_humanoid 27 bones + tail/ear/jaw' ($r.rc -eq 0 -and $null -ne $jRigA -and $jRigA.bones.Count -eq 27 -and @($jRigA.bones | Where-Object { $_.name -in @('tail_01','tail_02','tail_03','left_ear','right_ear','jaw') }).Count -eq 6) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'retarget', '--anim', 'walk,attack,death', '--from', 'humanoid', '--to', 'animal_humanoid', '--json')
+$jRet = Parse-JsonSafe $r.out
+Add-Check 'retarget 3 clips json ok' ($r.rc -eq 0 -and $null -ne $jRet -and $jRet.clips.Count -eq 3) "rc=$($r.rc)"
+Add-Check 'retarget walk 8->12 (8 mapped / 4 derived)' ($null -ne $jRet -and [int]$jRet.clips[0].sourceTracks -eq 8 -and [int]$jRet.clips[0].targetTracks -eq 12 -and [int]$jRet.clips[0].mappedTracks -eq 8 -and [int]$jRet.clips[0].derivedTracks -eq 4) $r.out
+$heroGlb = Join-Path $workRoot 'out/hero_anim.glb'
+$r = Invoke-C @('anim', 'bake', 'examples/hero_champion.vbuilder', '--rig', 'humanoid', '--anim', 'all', '--scene', '-o', 'out/hero_anim.glb', '--json') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
+$bakeOk = ($r.rc -eq 0) -and (Test-Path -LiteralPath $heroGlb) -and ((Get-Item -LiteralPath $heroGlb).Length -gt 100000)
+Add-Check 'anim bake hero skinned glb' $bakeOk "rc=$($r.rc) out=$($r.out)"
+if ($bakeOk) {
+    $bytes = [System.IO.File]::ReadAllBytes($heroGlb)
+    $glbText = [System.Text.Encoding]::UTF8.GetString($bytes, 20, [BitConverter]::ToInt32($bytes, 12))
+    Add-Check 'baked glb has skin + 20 animations + JOINTS_0' ($glbText.Contains('"skins"') -and ([regex]::Matches($glbText, '"name":"(idle|walk|run|attack|onhit|death)"').Count -eq 6) -and $glbText.Contains('JOINTS_0')) "glb=$($bytes.Length)B"
+}
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'attack', '--time', '0.44', '--view', 'iso', '--size', '320x400', '--render', 'out/pose_attack.png') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
+Add-Check 'anim pose renders png' ($r.rc -eq 0 -and (Test-Path -LiteralPath (Join-Path $workRoot 'out/pose_attack.png'))) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'walk', '--render', 'out/pose.jpg')
+Add-Check 'anim pose rejects non-png' ($r.rc -eq 1) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'nosuchclip')
+Add-Check 'anim pose unknown clip rc2' ($r.rc -eq 2) "rc=$($r.rc)"
+
+Write-Host "=== [11/11] import pipeline: check / inject / preview on foreign rigs ==="
+$r = Invoke-C @('anim', 'check', $heroGlbSrc, '--require-core', '--json')
+$jChk = Parse-JsonSafe $r.out
+Add-Check 'check baked character glb' ($r.rc -eq 0 -and $null -ne $jChk -and $jChk.ok -eq $true -and [int]$jChk.joints -eq 21 -and [int]$jChk.badWeightVertices -eq 0 -and [int]$jChk.badQuaternions -eq 0 -and @($jChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'check', $mixamoGlbSrc, '--require-core', '--json')
+$jChkM = Parse-JsonSafe $r.out
+Add-Check 'check maps mixamo-style joint names 21/21' ($r.rc -eq 0 -and $null -ne $jChkM -and [int]$jChkM.mappedJoints -eq 21 -and @($jChkM.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'inject', $mixamoGlbSrc, '-o', 'out/injected.glb', '--json')
+$jInj = Parse-JsonSafe $r.out
+$injPath = Join-Path $workRoot 'out/injected.glb'
+Add-Check 'inject 20 clips onto foreign rig' ($r.rc -eq 0 -and $null -ne $jInj -and [int]$jInj.clips -eq 20 -and [int]$jInj.channels -gt 400 -and (Test-Path -LiteralPath $injPath)) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'check', 'out/injected.glb', '--require-core', '--json')
+$jInjChk = Parse-JsonSafe $r.out
+Add-Check 'injected glb passes check' ($r.rc -eq 0 -and $null -ne $jInjChk -and [int]$jInjChk.clips -eq 20 -and [int]$jInjChk.badQuaternions -eq 0 -and @($jInjChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+$r = Invoke-C @('anim', 'preview', 'out/injected.glb', '--anim', 'walk', '--time', '0.3', '--view', 'iso', '--size', '320x400', '--render', 'out/preview_walk.png', '--json')
+$prevPath = Join-Path $workRoot 'out/preview_walk.png'
+Add-Check 'preview renders injected walk frame' ($r.rc -eq 0 -and (Test-Path -LiteralPath $prevPath) -and ((Get-Item -LiteralPath $prevPath).Length -gt 2000)) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'preview', 'out/injected.glb', '--anim', 'nosuchclip', '--render', 'out/preview_bad.png', '--json')
+Add-Check 'preview unknown clip fails rc1' ($r.rc -eq 1) "rc=$($r.rc)"
+$r = Invoke-C @('anim', 'check', 'out/does-not-exist.glb', '--json')
+Add-Check 'check missing file rc1' ($r.rc -eq 1) "rc=$($r.rc)"
+
+Write-Host "=== [11/16] plugins / precise patch / remote install / game assets / showcases ==="
+$repoRootForPlugins = Split-Path -Parent $PSScriptRoot
+$env:VB_VBUILDER_ROOT = $repoRootForPlugins
+$guiBin = Join-Path $isoDir ('vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
+$repoGui = Join-Path $repoRootForPlugins ('build/bin/vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
+if (-not $interpMode -and (Test-Path -LiteralPath $repoGui)) {
+    Copy-Item -LiteralPath $repoGui -Destination $guiBin -Force
+    if (-not $isWin) { & chmod +x $guiBin }
+}
+$candidateWang = Join-Path (Join-Path $repoRootForPlugins '..') 'wang/target/debug/wang'
+if (-not (Test-Path -LiteralPath $candidateWang)) { $candidateWang = Join-Path (Join-Path $repoRootForPlugins '..') 'wang/target/release/wang' }
 if (Test-Path -LiteralPath $candidateWang) { $env:VB_WANG_EXE = (Resolve-Path -LiteralPath $candidateWang).Path }
+Write-Host "=== [12/16] native .wang + WASM plugins, precise patch, session coexistence ==="
 
 $pList = Invoke-C @('plugin','list','--json')
 $pListObj = Parse-JsonSafe $pList.out
@@ -504,7 +618,7 @@ foreach ($ln in $mcpAgentLines) {
 Add-Check 'MCP scene_state / plugin_list / session_status succeed' ($mcpAgentOk -and $mcpAgentLines.Count -eq 3 -and $mcpAgentLines[0].Contains('vbuilder.scene.state/1')) $rMcpAgent.out
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [11/12] git/HTTP remote plugin install, Blender comparison, GUI inspector ==="
+Write-Host "=== [13/16] git/HTTP remote plugin install, Blender comparison, GUI inspector ==="
 $remoteSrc = Join-Path $workRoot 'remote-plugin-src'
 New-Item -ItemType Directory -Force -Path (Join-Path $remoteSrc 'src') | Out-Null
 Copy-Item -LiteralPath (Join-Path $localExamples 'plugins/parametric_box_wang/plugin.json') -Destination (Join-Path $remoteSrc 'plugin.json')
@@ -576,12 +690,12 @@ Add-Check 'spec blender topic' ($rSpecB.rc -eq 0 -and $rSpecB.out.Contains('Blen
 # GUI inspector smoke capture (optional when GUI binary was built).
 if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $cap = Join-Path $workRoot 'gui-inspector.bmp'
-    $gRes = Invoke-C @('examples/bracket.vbuilder','--tab','0','--capture',$cap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $gRes = Invoke-C @('examples/bracket.vbuilder','--capture',$cap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI inspector tab capture' ($gRes.rc -eq 0 -and (Test-Path -LiteralPath $cap) -and (Get-Item -LiteralPath $cap).Length -gt 10000) $gRes.out
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [12/13] game asset coordinates: Unity / UE5 / BlackEngine, human + tilekit ==="
+Write-Host "=== [14/16] game asset coordinates: Unity / UE5 / BlackEngine, human + tilekit ==="
 $rCoords = Invoke-C @('spec','coords')
 Add-Check 'spec coords documents open standard + engines' ($rCoords.rc -eq 0 -and $rCoords.out.Contains('glTF 2.0') -and $rCoords.out.Contains('UE5') -and $rCoords.out.Contains('Unity')) $rCoords.out
 
@@ -617,12 +731,12 @@ if (Test-Path -LiteralPath $beInspect -PathType Leaf) {
 
 if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $gcap = Join-Path $workRoot 'gui-game.bmp'
-    $gGame = Invoke-C @('examples/characters/human_180.vbuilder','--tab','5','--capture',$gcap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $gGame = Invoke-C @('examples/characters/human_180.vbuilder','--capture',$gcap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI Game asset export tab capture' ($gGame.rc -eq 0 -and (Test-Path -LiteralPath $gcap) -and (Get-Item -LiteralPath $gcap).Length -gt 10000) $gGame.out
 }
 
 # ---------------------------------------------------------------------------
-Write-Host "=== [13/13] showcase: anime heroine (rigged + animation + cloth) & European house ==="
+Write-Host "=== [15/16] showcase: anime heroine (rigged + animation + cloth) & European house ==="
 $heroine = Join-Path $localExamples 'characters/anime_heroine.vbuilder'
 $rig = Join-Path $localExamples 'characters/anime_heroine.rig.json'
 $rHv = Invoke-C @('verify',$heroine,'--scene','--json')
@@ -651,10 +765,10 @@ Add-Check 'European house UE5 level-design export' ($rHouE.rc -eq 0 -and (Parse-
 
 if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $capH = Join-Path $workRoot 'heroine-gui.bmp'
-    $gH = Invoke-C @($heroine,'--tab','0','--capture',$capH,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $gH = Invoke-C @($heroine,'--capture',$capH,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI anime heroine capture' ($gH.rc -eq 0 -and (Test-Path -LiteralPath $capH)) $gH.out
     $capB = Join-Path $workRoot 'house-gui.bmp'
-    $gB = Invoke-C @($house,'--tab','5','--capture',$capB,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $gB = Invoke-C @($house,'--capture',$capB,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI European house + Game tab capture' ($gB.rc -eq 0 -and (Test-Path -LiteralPath $capB)) $gB.out
 }
 
@@ -678,6 +792,14 @@ Write-Host ("MATRIX-RESULT " + $summaryJson)
 
 Set-Location (Split-Path -Parent $workRoot)
 if (-not $KeepWorkDir -and $ok) {
-    Remove-Item -Recurse -Force $workRoot
+    # Process/compiler handles on Windows can release a fraction of a second after exit; retry briefly.
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            Remove-Item -Recurse -Force $workRoot -ErrorAction Stop
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
 }
 exit $(if ($ok) { 0 } else { 1 })

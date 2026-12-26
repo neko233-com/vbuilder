@@ -1,0 +1,477 @@
+// Project scaffolding, batch verification, batch build and external-model audit.
+// Pure Wang, pure AOT, zero GUI imports. Schemas: vbuilder.project/1, vbuilder.project.check/1, vbuilder.project.build/1.
+
+import os;
+import fs;
+import "Engine.wang" as eng;
+import "FsUtil.wang" as fsutil;
+import "ProjectTemplates.wang" as tpl;
+
+fn bool_s(b: bool) -> string {
+    if (b) { return "true"; }
+    return "false";
+}
+
+fn ends_with_local(s: string, suf: string) -> bool {
+    if (suf.Len() > s.Len()) { return false; }
+    return s.Substr(s.Len() - suf.Len(), suf.Len()) == suf;
+}
+
+fn joinp(dir: string, rel: string) -> string {
+    let d = fsutil.normalize_sep(dir);
+    let r = fsutil.normalize_sep(rel);
+    if (r.StartsWith("/")) { return r; }
+    if (r.Len() >= 2 && r.Substr(1, 1) == ":") { return r; }
+    if (d == "" || d == ".") { return r; }
+    if (ends_with_local(d, "/")) { return d + r; }
+    return d + "/" + r;
+}
+
+fn base_name(p: string) -> string {
+    let n = fsutil.normalize_sep(p);
+    let parts = n.Split("/");
+    if (parts.Len() == 0) { return n; }
+    return parts.Get(parts.Len() - 1);
+}
+
+fn stem_of(p: string) -> string {
+    let b = base_name(p);
+    var dot: int32 = -1;
+    for i in 0..b.Len() {
+        if (b.Substr(i, 1) == ".") { dot = i as int32; }
+    }
+    if (dot > 0) { return b.Substr(0, dot); }
+    return b;
+}
+
+fn url_file_name(url: string) -> string {
+    var clean = url;
+    let q = clean.IndexOf("?");
+    if (q >= 0) { clean = clean.Substr(0, q); }
+    return base_name(clean);
+}
+
+fn json_looks_valid(s: string) -> bool {
+    var depth: int32 = 0;
+    var inStr = false;
+    var esc = false;
+    var i: int32 = 0;
+    let dq = r#"a"b"#.Substr(1, 1);
+    let bs = r#"a\b"#.Substr(1, 1);
+    while (i < s.Len()) {
+        let ch = s.Substr(i, 1);
+        if (inStr) {
+            if (esc) { esc = false; }
+            else if (ch == bs) { esc = true; }
+            else if (ch == dq) { inStr = false; }
+        } else {
+            if (ch == dq) { inStr = true; }
+            else if (ch == r#"{"#) { depth += 1; }
+            else if (ch == r#"}"#) { depth -= 1; if (depth < 0) { return false; } }
+            else if (ch == r#"["#) { depth += 1; }
+            else if (ch == r#"]"#) { depth -= 1; if (depth < 0) { return false; } }
+        }
+        i += 1;
+    }
+    return !inStr && depth == 0;
+}
+
+fn make_outcome(ok: bool, code: string, msg: string, jt: string, txt: string) -> eng.Outcome {
+    if (ok) {
+        return new eng.Outcome { exit_code: 0 as int32, ok: true, json_text: jt, text_out: txt + "\n", err_text: "" };
+    }
+    var out_txt = txt;
+    if (out_txt == "") { out_txt = "FAILED [" + code + "] " + msg; }
+    return new eng.Outcome { exit_code: 1 as int32, ok: false, json_text: jt, text_out: out_txt + "\n", err_text: code + ": " + msg + "\n" };
+}
+
+fn fail_usage(text: string, as_json: bool) -> eng.Outcome {
+    let jt = r#"{"schema":"vbuilder.project.error/1","ok":false,"code":"E_USAGE","message":"# + fsutil.json_quote(text) + r#","hint":"vbuilder project <init|check|build> [dir] [--json]"}"#;
+    var txt = "usage error: " + text;
+    if (as_json) { txt = jt; }
+    return new eng.Outcome { exit_code: 2 as int32, ok: false, json_text: jt, text_out: txt + "\n", err_text: "" };
+}
+
+fn str_list(j: json, key: string) -> List<string> {
+    let out: List<string> = List.New();
+    if (!Json.Has(j, key)) { return out; }
+    let arr = Json.Get(j, key);
+    let n = Json.Len(arr);
+    for i in 0..n {
+        out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i as int64) + "]")));
+    }
+    return out;
+}
+
+fn contains_str(list: List<string>, needle: string) -> bool {
+    for i in 0..list.Len() {
+        if (list.Get(i) == needle) { return true; }
+    }
+    return false;
+}
+
+fn join_strings(parts: List<string>, sep: string) -> string {
+    var s = "";
+    for i in 0..parts.Len() {
+        if (i > 0) { s += sep; }
+        s += parts.Get(i);
+    }
+    return s;
+}
+
+fn error_message_of(jo: json) -> string {
+    if (Json.Has(jo, "error")) {
+        let e = Json.Get(jo, "error");
+        return Json.AsString(Json.Get(e, "code")) + ": " + Json.AsString(Json.Get(e, "message"));
+    }
+    return "unknown error";
+}
+
+fn load_project_manifest(dir: string) -> string {
+    let mp = joinp(dir, "vbuilder.project.json");
+    if (!fsutil.exists(mp)) { return ""; }
+    let rr = fsutil.read_text_record(mp);
+    if (!rr.ok) { return ""; }
+    let s = rr.data;
+    if (!json_looks_valid(s)) { return "INVALID"; }
+    let t = s.Trim();
+    if (!t.StartsWith(r#"{"#)) { return "INVALID"; }
+    return s;
+}
+
+fn run_init(args: List<string>, as_json_in: bool) -> eng.Outcome {
+    var as_json = as_json_in;
+    var dir = ".";
+    var name = "";
+    var force = false;
+    var gotDir = false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { as_json = true; i += 1; }
+        else if (a == "--force") { force = true; i += 1; }
+        else if (a == "--name") {
+            if (i + 1 >= args.Len()) { return fail_usage("missing value for --name", as_json); }
+            name = args.Get(i + 1); i += 2;
+        } else if (a.StartsWith("--")) {
+            return fail_usage("unknown flag for project init: " + a, as_json);
+        } else {
+            if (gotDir) { return fail_usage("project init accepts at most one directory", as_json); }
+            dir = a; gotDir = true; i += 1;
+        }
+    }
+    let manifestPath = joinp(dir, "vbuilder.project.json");
+    if (fsutil.exists(manifestPath) && !force) {
+        let jt = r#"{"schema":"vbuilder.project.init/1","ok":false,"code":"E_EXISTS","message":"vbuilder.project.json already exists (pass --force to overwrite)","dir":"# + fsutil.json_quote(dir) + r#","results":[]}"#;
+        var outText = "project already initialized: " + manifestPath + " (use --force to overwrite)";
+        if (as_json) { outText = jt; }
+        return make_outcome(false, "E_EXISTS", "vbuilder.project.json already exists", jt, outText);
+    }
+    if (name == "") {
+        name = base_name(fsutil.abs_path(dir));
+    }
+    let files: List<string> = List.New();
+    let f1 = manifestPath; fsutil.write_text(f1, tpl.project_manifest(name)); files.Push("vbuilder.project.json");
+    let f2 = joinp(dir, "models/prop.vbuilder"); fsutil.write_text(f2, tpl.prop_script()); files.Push("models/prop.vbuilder");
+    let f3 = joinp(dir, "scenes/main.vbuilder"); fsutil.write_text(f3, tpl.scene_script()); files.Push("scenes/main.vbuilder");
+    let f4 = joinp(dir, "assets/external.json"); fsutil.write_text(f4, tpl.external_manifest_json()); files.Push("assets/external.json");
+    let f5 = joinp(dir, ".gitignore"); fsutil.write_text(f5, tpl.gitignore_text()); files.Push(".gitignore");
+    let f6 = joinp(dir, "README.md"); fsutil.write_text(f6, tpl.readme_text(name)); files.Push("README.md");
+    let f7 = joinp(dir, "scripts/fetch-assets.ps1"); fsutil.write_text(f7, tpl.fetch_ps1_text()); files.Push("scripts/fetch-assets.ps1");
+    let f8 = joinp(dir, "screenshots/README.md"); fsutil.write_text(f8, "# Put rendered screenshots here (gitignore whitelists screenshots/*.png).\n"); files.Push("screenshots/README.md");
+
+    var okAll = true;
+    for k in 0..files.Len() {
+        if (!fsutil.exists(joinp(dir, files.Get(k)))) { okAll = false; }
+    }
+    let fileJs: List<string> = List.New();
+    for k in 0..files.Len() { fileJs.Push(fsutil.json_quote(files.Get(k))); }
+    let jt = r#"{"schema":"vbuilder.project.init/1","ok":"# + bool_s(okAll) + r#","name":"# + fsutil.json_quote(name) + r#","dir":"# + fsutil.json_quote(dir) + r#","files":["# + join_strings(fileJs, ",") + r#"]}"#;
+    let txt = "initialized project '" + name + "' in " + dir + " (" + ToString(files.Len() as int64) + " files)";
+    var outText = txt;
+    if (as_json) { outText = jt; }
+    return make_outcome(okAll, "E_WRITE", "failed to write scaffold files", jt, outText);
+}
+
+fn verify_one_source(dir: string, rel: string, sceneMode: bool, kind: string, results: List<string>) -> bool {
+    let full = joinp(dir, rel);
+    let rr = fsutil.read_text_record(full);
+    if (!rr.ok) {
+        let entry = r#"{"path":"# + fsutil.json_quote(rel) + r#","kind":"# + fsutil.json_quote(kind) + r#","ok":false,"mesh_hash":"","error":"E_READ: cannot read script file"}"#;
+        results.Push(entry);
+        return false;
+    }
+    let opts = eng.new_eval_options();
+    opts.scene_mode = sceneMode;
+    opts.json = true;
+    let out = eng.run_verify(opts, rr.data);
+    let jo = Json.Parse(out.json_text);
+    let ok = out.ok && Json.AsBool(Json.Get(jo, "ok"));
+    var mh = "";
+    if (Json.Has(jo, "mesh_hash")) { mh = Json.AsString(Json.Get(jo, "mesh_hash")); }
+    var err = "";
+    if (!ok) { err = error_message_of(jo); }
+    let entry = r#"{"path":"# + fsutil.json_quote(rel) + r#","kind":"# + fsutil.json_quote(kind) + r#","scene":"# + bool_s(sceneMode) + r#","ok":"# + bool_s(ok) + r#","mesh_hash":"# + fsutil.json_quote(mh) + r#","error":"# + fsutil.json_quote(err) + r#"}"#;
+    results.Push(entry);
+    return ok;
+}
+
+fn run_check(args: List<string>, as_json_in: bool) -> eng.Outcome {
+    var as_json = as_json_in;
+    var dir = ".";
+    var gotDir = false;
+    var includeExt = false;
+    var extDirOverride = "";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { as_json = true; i += 1; }
+        else if (a == "--include-external") { includeExt = true; i += 1; }
+        else if (a == "--external-dir") {
+            if (i + 1 >= args.Len()) { return fail_usage("missing value for --external-dir", as_json); }
+            extDirOverride = args.Get(i + 1); includeExt = true; i += 2;
+        } else if (a.StartsWith("--")) {
+            return fail_usage("unknown flag for project check: " + a, as_json);
+        } else {
+            if (gotDir) { return fail_usage("project check accepts at most one directory", as_json); }
+            dir = a; gotDir = true; i += 1;
+        }
+    }
+    let raw = load_project_manifest(dir);
+    if (raw == "" || raw == "INVALID") {
+        var msg = "vbuilder.project.json not found (run vbuilder project init <dir>)";
+        if (raw == "INVALID") { msg = "malformed vbuilder.project.json"; }
+        let jt = r#"{"schema":"vbuilder.project.check/1","ok":false,"code":"E_MANIFEST","message":"# + fsutil.json_quote(msg) + r#","results":[]}"#;
+        var outText = "project check FAILED: " + msg;
+        if (as_json) { outText = jt; }
+        return make_outcome(false, "E_MANIFEST", msg, jt, outText);
+    }
+    let pm = Json.Parse(raw);
+    let schema = Json.AsString(Json.Get(pm, "schema"));
+    if (schema != "vbuilder.project/1") {
+        let jt = r#"{"schema":"vbuilder.project.check/1","ok":false,"code":"E_SCHEMA","message":"unsupported schema (expected vbuilder.project/1)","results":[]}"#;
+        var outText = "unsupported project schema: " + schema;
+        if (as_json) { outText = jt; }
+        return make_outcome(false, "E_SCHEMA", "unsupported schema", jt, outText);
+    }
+    var name = "project";
+    if (Json.Has(pm, "name")) { name = Json.AsString(Json.Get(pm, "name")); }
+    let sources = str_list(pm, "sources");
+    let sceneSources = str_list(pm, "sceneSources");
+    let results: List<string> = List.New();
+    let seen: List<string> = List.New();
+    var passed: int32 = 0;
+    var failed: int32 = 0;
+    for s in 0..sources.Len() {
+        let rel = sources.Get(s);
+        if (contains_str(seen, rel)) { continue; }
+        seen.Push(rel);
+        if (verify_one_source(dir, rel, false, "source", results)) { passed += 1; } else { failed += 1; }
+    }
+    for s in 0..sceneSources.Len() {
+        let rel = sceneSources.Get(s);
+        if (contains_str(seen, rel)) { continue; }
+        seen.Push(rel);
+        if (verify_one_source(dir, rel, true, "sceneSource", results)) { passed += 1; } else { failed += 1; }
+    }
+
+    var extChecked: int32 = 0;
+    var extMissing: int32 = 0;
+    var extFailed: int32 = 0;
+    if (Json.Has(pm, "external")) {
+        let ex = Json.Get(pm, "external");
+        var mRel = "assets/external.json";
+        var cRel = ".cache/assets";
+        if (Json.Has(ex, "manifest")) { mRel = Json.AsString(Json.Get(ex, "manifest")); }
+        if (Json.Has(ex, "cacheDir")) { cRel = Json.AsString(Json.Get(ex, "cacheDir")); }
+        var extCacheDir = joinp(dir, cRel);
+        if (extDirOverride != "") { extCacheDir = extDirOverride; }
+        let extManifestPath = joinp(dir, mRel);
+        if (fsutil.exists(extManifestPath)) {
+            let er = fsutil.read_text_record(extManifestPath);
+            if (er.ok && json_looks_valid(er.data)) {
+                let ej = Json.Parse(er.data);
+                if (Json.Has(ej, "items")) {
+                    let items = Json.Get(ej, "items");
+                    let nItems = Json.Len(items);
+                    for k in 0..nItems {
+                        let it = Json.Get(items, "[" + ToString(k as int64) + "]");
+                        let iname = Json.AsString(Json.Get(it, "name"));
+                        let iurl = Json.AsString(Json.Get(it, "url"));
+                        let localFile = joinp(extCacheDir, url_file_name(iurl));
+                        var reqWt = true;
+                        if (Json.Has(it, "require_watertight")) { reqWt = Json.AsBool(Json.Get(it, "require_watertight")); }
+                        var minFaces: int64 = 1;
+                        if (Json.Has(it, "min_faces")) { minFaces = Json.AsI64(Json.Get(it, "min_faces")); }
+                        if (!fsutil.exists(localFile)) {
+                            extMissing += 1;
+                            if (includeExt) {
+                                extFailed += 1;
+                                results.Push(r#"{"path":"# + fsutil.json_quote(localFile) + r#","kind":"external","name":"# + fsutil.json_quote(iname) + r#","ok":false,"error":"external model not fetched yet (run fetch-assets.ps1)"}"#);
+                            }
+                            continue;
+                        }
+                        let io = eng.run_inspect(localFile, true, false);
+                        var eok = io.ok;
+                        var efaces: int64 = 0;
+                        var ewt = false;
+                        var eerr = "";
+                        if (io.ok) {
+                            let ij = Json.Parse(io.json_text);
+                            efaces = Json.AsI64(Json.Get(ij, "total_faces"));
+                            ewt = Json.AsBool(Json.Get(ij, "all_watertight"));
+                            if (efaces < minFaces) { eok = false; eerr = "faces below min_faces"; }
+                            if (reqWt && !ewt) { eok = false; eerr = "not watertight"; }
+                        } else {
+                            eerr = "inspect failed";
+                        }
+                        extChecked += 1;
+                        if (eok) {
+                            results.Push(r#"{"path":"# + fsutil.json_quote(localFile) + r#","kind":"external","name":"# + fsutil.json_quote(iname) + r#","ok":true,"faces":"# + ToString(efaces) + r#","watertight":"# + bool_s(ewt) + r#"}"#);
+                        } else {
+                            extFailed += 1;
+                            results.Push(r#"{"path":"# + fsutil.json_quote(localFile) + r#","kind":"external","name":"# + fsutil.json_quote(iname) + r#","ok":false,"faces":"# + ToString(efaces) + r#","watertight":"# + bool_s(ewt) + r#","error":"# + fsutil.json_quote(eerr) + r#"}"#);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let allOk = (failed == 0) && (extFailed == 0);
+    let jt = r#"{"schema":"vbuilder.project.check/1","ok":"# + bool_s(allOk) + r#","project":"# + fsutil.json_quote(name) + r#","dir":"# + fsutil.json_quote(dir) + r#","passed":"# + ToString(passed as int64) + r#","failed":"# + ToString(failed as int64) + r#","external_checked":"# + ToString(extChecked as int64) + r#","external_missing":"# + ToString(extMissing as int64) + r#","external_failed":"# + ToString(extFailed as int64) + r#","results":["# + join_strings(results, ",") + r#"]}"#;
+    var txt = "project check '" + name + "': passed=" + ToString(passed as int64) + " failed=" + ToString(failed as int64) + " external_checked=" + ToString(extChecked as int64) + " external_missing=" + ToString(extMissing as int64);
+    var outText = txt;
+    if (as_json) { outText = jt; }
+    return make_outcome(allOk, "E_CHECK", "project check failed", jt, outText);
+}
+
+fn run_build(args: List<string>, as_json_in: bool) -> eng.Outcome {
+    var as_json = as_json_in;
+    var dir = ".";
+    var gotDir = false;
+    var outOverride = "";
+    var noRender = false;
+    var width: int32 = 1000 as int32;
+    var height: int32 = 800 as int32;
+    var view = "iso";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { as_json = true; i += 1; }
+        else if (a == "--no-render") { noRender = true; i += 1; }
+        else if (a == "--out") {
+            if (i + 1 >= args.Len()) { return fail_usage("missing value for --out", as_json); }
+            outOverride = args.Get(i + 1); i += 2;
+        } else if (a == "--view") {
+            if (i + 1 >= args.Len()) { return fail_usage("missing value for --view", as_json); }
+            view = args.Get(i + 1); i += 2;
+        } else if (a == "--size") {
+            if (i + 1 >= args.Len()) { return fail_usage("missing value for --size", as_json); }
+            let wh = args.Get(i + 1).Split("x");
+            if (wh.Len() == 2) { width = wh.Get(0).ToInt() as int32; height = wh.Get(1).ToInt() as int32; }
+            i += 2;
+        } else if (a.StartsWith("--")) {
+            return fail_usage("unknown flag for project build: " + a, as_json);
+        } else {
+            if (gotDir) { return fail_usage("project build accepts at most one directory", as_json); }
+            dir = a; gotDir = true; i += 1;
+        }
+    }
+    let raw = load_project_manifest(dir);
+    if (raw == "" || raw == "INVALID") {
+        var msg = "vbuilder.project.json not found (run vbuilder project init <dir>)";
+        if (raw == "INVALID") { msg = "malformed vbuilder.project.json"; }
+        let jt = r#"{"schema":"vbuilder.project.build/1","ok":false,"code":"E_MANIFEST","message":"# + fsutil.json_quote(msg) + r#","results":[]}"#;
+        var outText = "project build FAILED: " + msg;
+        if (as_json) { outText = jt; }
+        return make_outcome(false, "E_MANIFEST", msg, jt, outText);
+    }
+    let pm = Json.Parse(raw);
+    if (Json.AsString(Json.Get(pm, "schema")) != "vbuilder.project/1") {
+        let jt = r#"{"schema":"vbuilder.project.build/1","ok":false,"code":"E_SCHEMA","message":"unsupported schema","results":[]}"#;
+        var outText = "unsupported project schema";
+        if (as_json) { outText = jt; }
+        return make_outcome(false, "E_SCHEMA", "unsupported schema", jt, outText);
+    }
+    var name = "project";
+    if (Json.Has(pm, "name")) { name = Json.AsString(Json.Get(pm, "name")); }
+    var outDir = joinp(dir, "dist");
+    if (Json.Has(pm, "outDir")) { outDir = joinp(dir, Json.AsString(Json.Get(pm, "outDir"))); }
+    if (outOverride != "") { outDir = outOverride; }
+
+    let sources = str_list(pm, "sources");
+    let sceneSources = str_list(pm, "sceneSources");
+    let results: List<string> = List.New();
+    var built: int32 = 0;
+    var failed: int32 = 0;
+    for mode_idx in 0..2 {
+        var list = sources;
+        if (mode_idx == 1) { list = sceneSources; }
+        let sceneMode = mode_idx == 1;
+        for s in 0..list.Len() {
+            let rel = list.Get(s);
+            let full = joinp(dir, rel);
+            let rr = fsutil.read_text_record(full);
+            if (!rr.ok) {
+                failed += 1;
+                results.Push(r#"{"path":"# + fsutil.json_quote(rel) + r#","ok":false,"error":"E_READ: cannot read script"}"#);
+                continue;
+            }
+            let stem = stem_of(rel);
+            let glbPath = joinp(outDir, stem + ".glb");
+            let pngPath = joinp(outDir, stem + ".png");
+            fsutil.ensure_parent(glbPath);
+            if (!noRender) { fsutil.ensure_parent(pngPath); }
+            let opts = eng.new_eval_options();
+            opts.scene_mode = sceneMode;
+            opts.json = true;
+            opts.view = view;
+            opts.width = width;
+            opts.height = height;
+            opts.outs.Push(glbPath);
+            if (!noRender) { opts.render_path = pngPath; }
+            let out = eng.run_eval(opts, rr.data);
+            if (!out.ok || !fsutil.exists(glbPath)) {
+                failed += 1;
+                var berr = "build failed";
+                if (out.json_text != "" && json_looks_valid(out.json_text)) {
+                    let bj = Json.Parse(out.json_text);
+                    berr = error_message_of(bj);
+                }
+                results.Push(r#"{"path":"# + fsutil.json_quote(rel) + r#","out":"# + fsutil.json_quote(glbPath) + r#","ok":false,"error":"# + fsutil.json_quote(berr) + r#"}"#);
+            } else {
+                let io = eng.run_inspect(glbPath, true, false);
+                var faces: int64 = 0;
+                var ewt = false;
+                if (io.ok) {
+                    let ij = Json.Parse(io.json_text);
+                    faces = Json.AsI64(Json.Get(ij, "total_faces"));
+                    ewt = Json.AsBool(Json.Get(ij, "all_watertight"));
+                }
+                let hasPng = (!noRender) && fsutil.exists(pngPath);
+                if (io.ok && (noRender || hasPng)) {
+                    built += 1;
+                    var pngOut = "";
+                    if (!noRender) { pngOut = pngPath; }
+                    results.Push(r#"{"path":"# + fsutil.json_quote(rel) + r#","ok":true,"glb":"# + fsutil.json_quote(glbPath) + r#","png":"# + fsutil.json_quote(pngOut) + r#","faces":"# + ToString(faces) + r#","watertight":"# + bool_s(ewt) + r#"}"#);
+                } else {
+                    failed += 1;
+                    results.Push(r#"{"path":"# + fsutil.json_quote(rel) + r#","ok":false,"glb":"# + fsutil.json_quote(glbPath) + r#","error":"exported GLB failed inspect round-trip or PNG missing"}"#);
+                }
+            }
+        }
+    }
+    let allOk = failed == 0;
+    let jt = r#"{"schema":"vbuilder.project.build/1","ok":"# + bool_s(allOk) + r#","project":"# + fsutil.json_quote(name) + r#","outDir":"# + fsutil.json_quote(outDir) + r#","built":"# + ToString(built as int64) + r#","failed":"# + ToString(failed as int64) + r#","results":["# + join_strings(results, ",") + r#"]}"#;
+    let txt = "project build '" + name + "': built=" + ToString(built as int64) + " failed=" + ToString(failed as int64) + " out=" + outDir;
+    var outTxtV = txt;
+        if (as_json) { outTxtV = jt; }
+        return make_outcome(allOk, "E_BUILD", "project build failed", jt, outTxtV);
+}
+
+pub fn run_project(sub: string, args: List<string>, as_json: bool) -> eng.Outcome {
+    if (sub == "init") { return run_init(args, as_json); }
+    if (sub == "check") { return run_check(args, as_json); }
+    if (sub == "build") { return run_build(args, as_json); }
+    return fail_usage("unknown project subcommand '" + sub + "' (expected init|check|build)", as_json);
+}

@@ -1,38 +1,162 @@
 # vbuilder
 
-**CLI 优先的纯 Wang 3D 建模工具集**，由自研脚本语言 **`vbuilder-pipe`**（`.vbuilder` 文件）
-驱动。AI 代理和人可以编写小型参数化脚本，验证水密性等几何不变量，逐级追踪管线以定位几何
-缺陷，并导出 GLB / OBJ / STL / PLY 以及 PNG 预览图。
+**100% 纯 Wang 编写的纯 AOT 参数化 3D 建模 CLI**（自带 `fmt`/`symbols`/`lsp --stdio`、MCP stdio 与工程化子命令），
+由自研脚本语言 **`vbuilder-pipe`**（`.vbuilder` 文件）驱动。单个自包含原生二进制即可运行，
+**不依赖 Python、不依赖外部 C 工具链或共享库插件宿主**。
 
-- 语言：`vbuilder-pipe` v0.1，扩展名 `.vbuilder`（`.vb` 作为部分命令的输入别名接受）。
-- 运行时：单个原生 Wang CLI 二进制（`build-bin`），无需 Python 运行时。
-- 预览渲染器：零 GPU 的纯 Wang 正交 Z 缓冲 Gouraud 软件光栅化器。
-- 运行模式：纯 AOT（默认，`--no-plugins`）、Hybrid AOT（native 后端内嵌插件宿主，`-Plugins`）、
-  源码解释器（`wang run src/main.wang -- ...`）。
-- GUI：**暂缓，属于可选次要功能**。后续重做 GUI 时直接复用
-  [`wang-gui`](https://github.com/neko233-com/wang-gui) 跨平台 GPU 后端（macOS Metal、
-  Windows DX12、Linux OpenGL），vbuilder 不自写窗口层和自定义 OpenGL 视口。旧的 `gui`
-  子命令与 `-WithGui` 仅作兼容保留，任何无头命令都不会隐式拉起 GUI。
+- **发布与验证平台**：自 v0.2.0 起**只做 Windows (x86_64) + macOS (arm64)**（涉及视觉的桌面应用定位）。
+  不发布 Linux 包，不做 Linux 交叉编译，也不做 Linux 验证。若有人自行从源码在 Linux 编译，永久最低基线为 Ubuntu **24.04 LTS**。
+- **默认纯 AOT**：CLI 和用户模型默认都是纯 AOT 打包（`plugins off`）。从 macOS 交叉出 Windows `.exe` 采用 Go `CGO_ENABLED=0` 式零环境交叉（内置 freestanding PE 链接器，无需 MSVC/sysroot）。`-Plugins`（Hybrid AOT）和源码解释器仅用于插件热更或解释执行实验。
+- **CLI 优先，GUI 暂缓**：内置 `fmt`、`symbols`、`lsp --stdio` 与零 npm 依赖的 VS Code 扩展。原生 `wang-gui` 编辑器（Mac Metal / Windows DX12）可用 `-WithGui` 显式开启，但当前不作为主打。
+- **预览渲染**：纯 CPU 正交 Z 缓冲光栅器，采用 45° 折痕角法线（平面锐利、孔洞圆滑）+ Gouraud + 高光。
 
-vbuilder 聚焦于**代码驱动、类 CAD 的参数化网格建模和代理工作流**。它不是通用 DCC：
-没有雕刻、绑定、UV 编辑、动画或视频合成功能。
+## 效果预览（内置光栅器直出，无 GPU）
+
+模型脚本在 `examples/`，预生成 GLB 与更多截图在 [`demo/`](demo/README.md)：
+
+| 二次元角色（`anime_character.vbuilder`，45 个零件） | 地编沙盘（`level_blockout.vbuilder`，40 个零件） |
+|---|---|
+| ![二次元角色正面](demo/screenshots/anime-front.jpg) | ![地编沙盘斜视图](demo/screenshots/level-iso.jpg) |
+
+| 二次元角色（斜视） | 干净内孔板件（`bracket.vbuilder`） |
+|---|---|
+| ![二次元角色斜视](demo/screenshots/anime-iso.jpg) | ![板件内孔斜视图](demo/screenshots/bracket-iso.jpg) |
+
+| 铠甲英雄，带骨骼 + 20 条动画（`hero_champion.vbuilder`，34 个零件） | 同一英雄 `attack` 中段（CPU 蒙皮） |
+|---|---|
+| ![英雄斜视](demo/screenshots/hero-champion-iso.jpg) | ![英雄攻击帧](demo/screenshots/hero-champion-attack.jpg) |
+
+| 兽人斥候，`animal_humanoid` 骨架（`beastfolk_scout.vbuilder`） |
+|---|
+| ![兽人斥候斜视](demo/screenshots/beastfolk-scout-iso.jpg) |
+
+更多预览： [地编顶视图](demo/screenshots/level-top.jpg) · [齿轮](demo/screenshots/gear-iso.jpg)
+预生成 GLB：[`anime-character.glb`](demo/models/anime-character.glb)（3.06 MB）· [`level-blockout.glb`](demo/models/level-blockout.glb)（0.91 MB）·
+[`hero-champion.glb`](demo/models/hero-champion.glb)（1.79 MB，带蒙皮 + 20 条动画）· [`beastfolk-scout.glb`](demo/models/beastfolk-scout.glb)（1.06 MB，带蒙皮 + 20 条动画）
+
+## 骨骼与动画（v0.3.0）
+
+任意场景都能在 CLI 内直接变成**带蒙皮、带动画的 glTF 角色**：骨架由一个数字（`--height`）生成，
+内置动画库开箱可用，动作可在人形骨架与兽人骨架之间重定向，导出的是真正的
+`JOINTS_0` / `WEIGHTS_0` / `inverseBindMatrices` + 每条 clip 一组动画采样器。
+完整规范见 **[docs/ANIMATION.md](docs/ANIMATION.md)**。
+
+```powershell
+& .\build\bin\vbuilder anim names                                   # 20 条内置 clip
+& .\build\bin\vbuilder anim spec                                    # 命名规范 + 每条 clip 意图
+& .\build\bin\vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
+& .\build\bin\vbuilder anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png
+& .\build\bin\vbuilder anim retarget --anim walk,attack --from humanoid --to animal_humanoid --json
+```
+
+**命名规范（默认模板，禁止缩写）**：全小写 ASCII、完整单词、下划线分隔——`attack_heavy`、
+`turn_left`、`idle_combat`、`onhit`、`dodge_roll`；不允许 `atk_h`、`L_upArm`、数字后缀。
+骨骼命名同理：`left_upper_arm`、`right_lower_leg`。
+
+| 分类 | Clip | 必需 |
+|---|---|---|
+| stance | `idle`、`idle_combat`、`crouch`、`block`、`stun`、`talk` | `idle` |
+| locomotion | `walk`、`run`、`jump`、`land`、`turn_left`、`turn_right`、`dodge_roll` | `walk`、`run` |
+| combat | `attack`、`attack_heavy`、`cast`、`onhit`、`death` | `attack`、`onhit`、`death` |
+| expression | `victory`、`taunt` | |
+
+| 能力 | 细节 |
+|---|---|
+| 骨架 | `humanoid`（21 骨）与 `animal_humanoid`（27 骨：`tail_01..03`、`left_ear`、`right_ear`、`jaw`） |
+| 绑定 | 按零件名关键词自动路由到骨骼 + 骨链限制 + 左右限制 + 武器/护甲刚性绑定 |
+| 动画工具 | `mirror`、`time_scale`、`blend`、`retarget`、`sample`、`pose_worlds` / `skin_part` |
+| 重定向 | `walk` 在兽人骨架上 8→12 轨、`attack` 6→10、`death` 9→13；多出的骨骼按阻尼次级运动派生 |
+| 导出 | 英雄 = 42 mesh / 1 skin / 20 animation / 14,204 三角形 / 1.79 MB |
+
+说明：英雄是基础几何拼装的 blockout 级角色（14k 三角形，PBR 配色），不是手绘 30k 面角色资产；
+可生产化的是**管线**（骨架、权重、clip、重定向、蒙皮、导出），美术本身预期由导入网格替换，而同一套 clip 继续可用。
+
+## 接入自有角色（v0.4.0）
+
+动画库不绑定 vbuilder 自己建的网格。任何带蒙皮的 glTF/GLB（Mixamo、Blender、其他 DCC 导出）都能导入、
+把 20 条内置 clip 重定向到它的骨架上、做一致性校验，并在不开建模软件的情况下渲帧检查。
+完整规范见 **[docs/IMPORT.md](docs/IMPORT.md)**。
+
+```powershell
+& .\build\bin\vbuilder anim check hero.glb --require-core --json                    # 骨骼/权重/四元数/必需 clip
+& .\build\bin\vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json    # 20 条 clip 打到它骨架上
+& .\build\bin\vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+```
+
+| 步骤 | 实际行为 |
+|---|---|
+| `check` | 逐条校验 channel 目标与 sampler accessor 越界、权重和（1 ± 0.02）、四元数模长（1 ± 0.01）；`--require-core` 时报告 `idle`/`walk`/`run`/`attack`/`onhit`/`death` 缺哪条（缺则退出码 3） |
+| `inject` | 外来骨名映射到规范骨名（`mixamorig:LeftArm`、`forearm.L`、`thigh.R` 等），按角色身高缩放位移做重定向，每条 clip 追加一组动画；原网格、材质、蒙皮 buffer 一律不动 |
+| `preview` | 在单个时间点求值节点图 → `world(joint) × inverseBindMatrix` → 4 影响 CPU LBS → 零 GPU 光栅器；属于结构与视觉门禁，不是参考级渲染器 |
+
+| 导入后的角色（绑定姿态） | 注入 clip（`walk` 0.30 s） |
+|---|---|
+| ![英雄绑定姿态](demo/screenshots/hero-bind-pose.jpg) | ![导入后行走](demo/screenshots/hero-imported-walk.jpg) |
+
+`demo/models/mixamo-named-hero.glb` 把全部骨名改成 Mixamo 写法，矩阵断言 21/21 骨映射、注入 20 条 clip、
+438 条 channel、`badQuaternions: 0`。
+
+诚实的限制：没有 IK、没有约束、没有曲线编辑器、没有 UV 展开与贴图烘焙、没有 morph target，
+不支持 FBX 与 `.gltf` + 外置 buffer。导入层级里的静态旋转在推导枢轴时被忽略；左右判定只看骨名。
+
+## 下载（Release `v0.4.0`）
+
+从 [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0) 下载：
+
+- `vbuilder-v0.3.0-windows-x64.zip`：Windows x64 纯 AOT 单文件 `vbuilder.exe`（约 1.08 MB）。
+- `vbuilder-v0.3.0-macos-arm64.zip`：macOS Apple Silicon 单文件 `vbuilder`。
+- `vbuilder-0.3.0.vsix`：VS Code 扩展（`code --install-extension` 安装）。
+- `vbuilder-v0.3.0-showcase.zip`：精选模型 GLB + 效果图打包。
+- `SHA256SUMS`：所有包的 SHA-256 校验值。
 
 ## 定位对比
 
-| 维度 | vbuilder | Bob（参考） | Blender（参考） |
+| 维度 | vbuilder | Bob（[`Bndrwe/bob`](https://github.com/Bndrwe/bob)，参考） | Blender（参考） |
 |---|---|---|---|
-| 脚本语言 | 原创 `vbuilder-pipe`，显式 `|>` 与 `check` 断言 | Bob 自有管道脚本语言 | Python / `bpy` |
-| 运行时依赖 | 单个原生 Wang 二进制，无 Python 运行时 | 基于 Python 的工具链 | 完整 Blender 安装 + Python |
-| 调试方式 | 逐级 trace、确定性 `mesh_hash`、`--until-stage` 二分定位 | 见 Bob 仓库 | 大纲视图、修改器、Python 控制台 |
-| 内置校验 | `verify` 命令：有限坐标、退化三角形、水密、体积为正、网格非空 | 见 Bob 仓库 | 几何检查插件 + 人工审查 |
-| GUI 技术 | `wang-gui` 原生 OpenGL | 见 Bob 仓库 | 原生完整 DCC 应用 |
-| 导出格式 | GLB、OBJ、STL、PLY；PNG 预览 | 见 Bob 仓库 | 丰富的网格/格式套件，含动画、UV |
-| 预览渲染 | 零 GPU 软件光栅化（正交、Gouraud + 高光、Z 缓冲） | 见 Bob 仓库 | GPU/Cycles 渲染器、路径追踪 |
-| 代理接口 | MCP stdio 服务（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | 见 Bob 仓库 | 操作符 / Python 自动化 |
-| 集成方式 | 作为兄弟目录 `../vbuilder` 自动拉取进 BlackEngine | — | 从 vbuilder 导入 GLB |
+| 脚本语言 | 原创 `vbuilder-pipe`，显式 `|>` 与 `check` 断言 | Bob / Sculta 管道脚本语言 | Python / `bpy` |
+| 运行时与二进制 | 纯 Wang **纯 AOT** 单二进制（Win exe 约 1.08 MB），无插件宿主依赖 | `v1.1.1` 也是单原生二进制（约 1.16 MB），官方 Release **只有 Linux x86_64** | 完整 Blender + 内置 Python |
+| 发布/验证平台 | **Windows x86_64 + macOS arm64** | `v1.1.1` 仅发 `bob-linux-x86_64` | 跨平台 DCC |
+| 调试方式 | 逐级 `trace`、确定性 `mesh_hash`、`--until-stage` 二分定位、导出前 `check` 门禁 | JSON eval/trace 报告 | 大纲、修改器、Python 控制台 |
+| 内置校验 | `verify` + 严格导出前拓扑门禁（边界/非流形边、有限坐标、正体积） | 拓扑诊断 | 几何检查插件 |
+| 工程化 | `project init/check/build` + SHA-256 外置模型拉取器 | `bench/` 基准脚本 | `.blend` 工程 |
+| 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
+| 导出格式 | GLB（PBR，含蒙皮与动画）、OBJ、STL、PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV/贴图格式 |
+| 角色管线 | 20 条内置 clip、**外来骨架**重定向（`anim inject`）、蒙皮+动画 GLB 导出、任意导入 GLB 的 CPU LBS 预览、`anim check` 一致性门禁 | 无——只做静态 CSG | 完整骨骼/IK/约束栈、NLA、形态键 |
+| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光（折痕角法线） | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
+| 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 
-vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe。Bob 和 Sculta 仅是产品/工作流层面的
-启发。单竖线 `|` 会被 vbuilder-pipe 拒绝，并提示改用 `|>`。
+vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe，仅借鉴工作流。`bench/tasks/bob/` 保留了未改动的 Bob MIT 基准脚本（见 `bench/LICENSE.bob`）。单竖线 `|` 会被拒绝并提示使用 `|>`。
+
+## 工程化与外置测试模型
+
+仓库 `git clone` 不拉大体积测试模型：精选模型放在 `demo/`，其余 5 个测试模型（二次元 GLB、地编 GLB、19 万面压力模型、水密地编 OBJ、故意开放的负例 OBJ）放在外置仓 `neko233-com/vbuilder-open-library` 的 GitHub Release `models-v1`，按需拉取到 `.cache/assets/` 并逐文件校验 SHA-256：
+
+```powershell
+pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
+./build/bin/vbuilder project init my-prop --name MyProp --json
+./build/bin/vbuilder project check my-prop --include-external --external-dir .cache/assets --json
+./build/bin/vbuilder project build my-prop --out my-prop/dist --json
+```
+
+## 性能对比 Bob
+
+完整可复现脚本、逐任务实测数据与短板说明见 **[docs/benchmarks.md](docs/benchmarks.md)**，一键复现：`pwsh scripts/bench.ps1`。
+
+核心实测结论（完整 17 项数据、方法与短板见 [docs/benchmarks.md](docs/benchmarks.md)）：
+
+| 指标 | vbuilder（纯 AOT） | Bob `v1.1.1` | 说明 |
+|---|---|---|---|
+| 二进制体积 | **1.08 MB**（Win exe）/ **1.28 MB**（macOS） | **1.16 MB** | 两边都是单原生二进制，均不依赖 Python |
+| 冷启动 | macOS M4 中位 **1.81 ms**；同机 VM 中位 **8.94 ms** | 同机 VM 中位 **8.49 ms** | 同机基本打平 |
+| CSG `eval` 速度（14 项严格通过几何均值，同机 VM） | 218.28 ms | 17.95 ms | **Bob 快约 12.2 倍**，且三角面数少 3–8 倍 |
+| 通过项体积误差 | 14 项全部 **0.00%** | 基准 | vbuilder 额外强制非水密不可导出 |
+| 预览渲染（640×480，非同类画质） | **约 200–370 ms** 零 GPU 光栅 | **约 1150–1370 ms** `--spp 16` 路径追踪 | 正交预览反馈快，但不等同路径追踪画质 |
+| 严格水密基准通过（v0.2.6） | **16 / 17**（`lens_cap` 已在 v0.2.4 修复） | 17 / 17 导出 | 仅剩 `pipe_tee` 未严格通过（近切向圆管相交，需精确谓词） |
+
+**v0.2.6**：布尔运算先按**包围盒**裁剪——多边形的 AABB 与其他实体 AABB 不相交时，它既不可能在其内部、也不可能被其表面切开，直接保留、不进 BSP。17 项基准几何平均 **49.4 → 45.0 ms**（`pipe_tee` **2025 → 1072 ms**，1.89x），严格水密仍 **16/17**；所有闭合夹具体积与 v0.2.5 完全一致（0.000%），三角形更少（`bracket` 2060 → 1430、`flange` 9334 → 4764）。光线奇偶分类实验把 `pipe_tee` 压到 658 ms 但严格率掉到 4/17，已记录为死路——剩下 2.5 倍差距需要换内核，不是调裁剪。
+
+一句话：**CSG 建模吞吐目前 Bob 领先约一个数量级**，vbuilder 胜在纯 Wang 纯 AOT 单文件跨 Windows/macOS 分发、
+约 1.81 ms 级 Apple Silicon 冷启动、极快的正交预览、导出前强制水密门禁，以及 LSP / VS Code / MCP / `project` 工程化链路。
 
 ## 架构
 
@@ -52,7 +176,7 @@ Diagnostics.wang  (拓扑：边界/非流形边、边界环、连通分量、
     +--> Render.wang    零 GPU 正交 Z 缓冲 PNG 预览
     +--> Engine.wang    写文件前的严格拓扑门禁、报告/错误 JSON
     +--> Mcp.wang       stdio NDJSON JSON-RPC 2.0 服务
-    +--> GuiApp.wang    wang-gui OpenGL 交互查看器
+    +--> GuiApp.wang    纯 Wang 原生 3D 编辑器 GUI（wang-gui Metal/DX12，纯 AOT，CLI 不依赖）
 ```
 
 ## 快速开始
@@ -65,25 +189,6 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 # 裸 spec 即无头冒烟测试：快速退出 0，绝不弹窗
 ./build/bin/vbuilder spec
-```
-
-### CLI 运行模式
-
-| 模式 | 命令 | 输出 | 说明 |
-|---|---|---|---|
-| 纯 AOT（默认） | `pwsh -NoProfile -File ./scripts/build.ps1` | `build/bin/vbuilder[.exe]` | Cranelift 原生 AOT + `--no-plugins`，单文件独立运行 |
-| Hybrid AOT（内嵌插件宿主） | `pwsh -NoProfile -File ./scripts/build.ps1 -Plugins -SkipTests` | `build/bin-hybrid/vbuilder[.exe]` | native 后端带热插插件宿主链接进二进制；仅限本机宿主构建（Wang 交叉编译要求 `--no-plugins`，`build.ps1` 对 `-Plugins -Target ...` 明确报错）。glibc Linux 下动态链接 libc，杜绝双 libc `dlopen` 崩溃。已验证宿主二进制 CLI 全矩阵，不把它冒充热插拔验证。 |
-| 源码解释器 | `wang run src/main.wang -- <args>` | 不产二进制 | 用 Wang 解释器直接跑源码；冷启动与大件 CSG 慢很多（`flange` 需给足超时）。 |
-| `--backend vm` WBC 镜像 | `build.ps1 -Backend vm`（仅透传） | 当前 Wang 不生成 | **上游未支持**：Wang `bd2822e5` 报 `E_WBC_INCOMPLETE`（`not a scalar register graph` / `UnsupportedCall`），如实拒绝，不伪装支持。 |
-
-交叉编译纯 AOT（`-Target windows` / `x86_64-pc-windows-msvc`、`x86_64-unknown-linux-gnu`、`linux` musl）一律 `--no-plugins`，输出在 `build/<Target>/bin/`。
-
-全量 CLI 矩阵（121 断言 / 90 次进程调用，纯 pwsh 7）：
-
-```powershell
-pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder
-# 解释器模式
-pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe ../wang/target/release/wang -InterpEntry ./src/main.wang -Label interp -TimeoutSec 900
 ```
 
 创建 `bracket.vbuilder`：
@@ -119,8 +224,8 @@ check max_tris=5000
 # 3. 用逐级 trace 二分定位出错部件
 ./build/bin/vbuilder trace bracket.vbuilder --dump-dir build/trace
 
-# 4. 打开原生 GUI（磁盘上的脚本改动后自动重载）
-./build/bin/vbuilder gui bracket.vbuilder
+# 4. 用源码解释器跑同一 CLI（免本地编译）
+wang run src/main.wang -- verify bracket.vbuilder --json
 ```
 
 ## 示例
@@ -180,71 +285,8 @@ spec`。脚本导出的 GLB 带 PBR 材质、完成 Z-up→Y-up 转换并写入 
 概念启发来源（Bob、Sculta、CSG 概念）以及 `wang-gui` 依赖的许可说明，见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-## 插件、代理精确修改与人机共存
+## 扩展代理与游戏资产工具链（本分支）
 
-vbuilder 提供借鉴 OpenIDEA 的插件宿主，支持**两种运行时**：原生 `.wang` 插件（默认，源码级热加载/热卸载，
-无需重新编译 vbuilder 宿主）与可选的纯 Wang WASM v1 沙箱（`src/Wasm.wang` + `src/WasmEmit.wang`）。
-能力（`log`、`script:eval`、`fs:read`、`fs:write`、`scene:write`）由显式授权账本
-`.vbuilder/grants.json` 控制，未授权返回 `E_DENIED`。
-
-代理通过 `vbuilder patch` / MCP `patch` 与 `scene_state` 做**精确、带版本校验的修改**，无需整文件重写。
-`.vbuilder/session.json` + `journal.ndjson` 提供 CAS 版本号：GUI 每 500 ms 实时重载并显示会话版本与作者，
-人类编辑会推进版本为 `external`，阻止过期的代理补丁覆盖人工修改。
-
-```powershell
-./build/bin/vbuilder plugin list --json
-./build/bin/vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
-./build/bin/vbuilder session status part.vbuilder --json
-./build/bin/vbuilder patch part.vbuilder --apply patch.json --json
-```
-
-完整规范见 [docs/plugins.md](docs/plugins.md)。
-
-### 远程插件、人类 GUI 与 Blender 能力对比
-
-支持从 git 仓库或 HTTP(S) JSON 包安装插件，记录 git commit / HTTP sha256 溯源，能力默认拒绝、
-需显式 `--grant` 授权；可 update / uninstall，并在 GUI 插件面板或 MCP 中管理。
-GUI 检视面板列出每个 `LET` / `STAGE` / `CHECK` 的精确行号与 `vbuilder.patch/1` 定位器——
-人与代理都能明确知道"要改哪里"，共享 CAS 版本避免互相覆盖。
-
-```powershell
-./build/bin/vbuilder plugin install https://github.com/user/plugin.git --as my_plugin --json
-./build/bin/vbuilder compare blender --json
-pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
-./build/bin/vbuilder-gui examples/bracket.vbuilder
-```
-
-33 项能力与 Blender 的诚实对照见 [docs/blender-comparison.md](docs/blender-comparison.md)，
-插件与 GUI 完整说明见 [docs/plugins.md](docs/plugins.md)。
-
-## 游戏 3D 资产：glTF 2.0 标准，一键导出 Unity / UE5 / BlackEngine
-
-vbuilder 专为**游戏 3D 资产制作**打造（人角色与地编为核心）。规范交换坐标系采用
-**glTF 2.0（右手、Y 向上、+Z 向前、米）**——也是 BlackEngine 的原生格式；建模空间保持
-右手 Z 向上（Blender/CAD 习惯）。一个 `--target` 自动解决轴向、左右手系、单位、轴心、
-朝向、面绕序翻转与导入提示：
-
-```powershell
-vbuilder asset human --height 180 -o assets/hero.vbuilder      # 23 个部件 + 命名挂点
-vbuilder export assets/hero.vbuilder --target blackengine --profile character --out assets/hero.glb
-vbuilder export assets/hero.vbuilder --target ue5 --profile character --out build/hero_ue5.glb --native-obj build/hero_ue5.obj
-vbuilder asset tilekit --grid 200 --wall 300 -o assets/tilekit.vbuilder
-vbuilder export assets/tilekit.vbuilder --target unity --profile level_tile --pivot origin --out assets/tilekit.glb
-vbuilder spec coords
-```
-
-每次导出前强制水密 + 正体积门禁，并生成 `<out>.asset.json`（原生轴向/单位、包围盒、网格尺寸、
-挂点提示与引擎导入命令）。
-
-**Blender 风格 GUI**（`pwsh ./scripts/build.ps1 -WithGui` → `./build/bin/vbuilder-gui`）：
-顶部菜单/工作区、左侧工具栏、网格 3D 视口（Wire/Grid/XYZ 轴标）、右侧 Outliner 与属性面板
-（Obj/Mod/Ses/Plug/Comp/Game）、底部带行号的脚本编辑器；直接显示精确文件行号与 patch 定位器。
-
-完整说明见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
-
-### 已验证的游戏资产样例
-
-- **二次元女角色**：`examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json`
-  —— 46 个水密部件、23 关节、3 段烘焙 glTF 动画（Idle/Walk/Wave）、8 个布料/发丝模拟部件（挂点/风场/重力/3 胶囊碰撞体）、8 个命名挂点。
-- **欧洲建筑地编**：`examples/levels/european_house.vbuilder` —— 76 个水密部件，严格 200 cm 网格，拱门/壁柱/阳台/阶梯山墙/坡屋顶。
-- 两者均已导出 Unity / UE5 / BlackEngine 坐标并经 BlackEngine `GltfInspect` 校验通过。
+- **插件（借鉴 OpenIDEA）**：默认原生 `.wang` 源码热加载/热卸载，可选纯 Wang WASM v1 沙箱；能力风险 + 授权账本（`.vbuilder/grants.json`），支持 git/HTTP 安装与溯源（`vbuilder plugin install <url>` / `update` / `uninstall` / `sources`）。见 [docs/plugins.md](docs/plugins.md)。
+- **代理精确修改 + 人机共存**：`vbuilder scene_state` / `patch` / `session` CLI 与 MCP 工具按 `let` / `part` / `stage` / `check` 精确定位，用 `base_rev` CAS 与 NDJSON 日志防覆盖；GUI Outline 同步显示行号。
+- **游戏坐标系与动画样例**：`vbuilder spec coords`、`vbuilder export --target blackengine|unity|ue5`、`vbuilder asset human|tilekit|weapon`、`vbuilder compare blender`。已验证样例：`examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json`（46 水密部件、23 关节、3 段 glTF 动画、8 个布料/发丝模拟部件、3 胶囊碰撞体）和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。

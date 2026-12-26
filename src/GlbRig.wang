@@ -1,0 +1,397 @@
+// Skinned + animated GLB writer: bone hierarchy, inverse bind matrices, per-vertex
+// JOINTS_0/WEIGHTS_0 and one glTF animation per canonical clip.
+// Model space is Z-up like the rest of vbuilder; export uses (x, z, -y) so glTF is Y-up
+// and every rotation quaternion goes through the same axis permutation.
+// JSON is assembled with jsonu.obj()/jsonu.arr()/jsonu.kv() helpers: Wang raw literals only carry braces,
+// because r#"..."# keeps a leading/trailing quote in surprising ways.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "FsUtil.wang" as fsutil;
+import binary;
+import binary_float;
+import "JsonU.wang" as jsonu;
+
+fn fallback_name(n: string, i: int32) -> string {
+    if (n.Len() > 0) { return n; }
+    return "part_" + ToString(i as int64);
+}
+
+class Buf {
+    b: List<int32>;
+    pub fn push_u8(v: int32) { self.b.Push(v % 256); }
+    pub fn push_u16(v: int32) { self.push_u8(v % 256); self.push_u8((v / 256) % 256); }
+    pub fn push_f32(v: float64) {
+        let tmp = Bytes.New(4);
+        binary_float.write_float32_le(tmp, 0, v as float32);
+        for k in 0..4 { self.b.Push(tmp[k] as int32); }
+    }
+    pub fn size() -> int32 { return self.b.Len(); }
+}
+
+// Quaternion (x,y,z,w) for XYZ Euler degrees, R = Rz * Ry * Rx (matches rig.mat_rot_t),
+// then axis-permuted into glTF space.
+fn quat_gltf(rx: float64, ry: float64, rz: float64) -> List<float64> {
+    let d = core.deg2rad() * 0.5;
+    let cr = Math.Cos(rx * d); let sr = Math.Sin(rx * d);
+    let cp = Math.Cos(ry * d); let sp = Math.Sin(ry * d);
+    let cy = Math.Cos(rz * d); let sy = Math.Sin(rz * d);
+    let w = cr * cp * cy + sr * sp * sy;
+    let x = sr * cp * cy - cr * sp * sy;
+    let y = cr * sp * cy + sr * cp * sy;
+    let z = cr * cp * sy - sr * sp * cy;
+    let q: List<float64> = List.New();
+    q.Push(x); q.Push(z); q.Push(0.0 - y); q.Push(w);
+    return q;
+}
+
+class PartRec {
+    mesh: core.Mesh;
+    weights: List<rig.Weight>;
+    posOff: int32;
+    normOff: int32;
+    jointOff: int32;
+    weightOff: int32;
+}
+
+class ChannelRec {
+    node: int32;
+    path: string;
+    timeOff: int32;
+    timeCount: int32;
+    timeAcc: int32;
+    outOff: int32;
+    outAcc: int32;
+    outCount: int32;
+    outIsVec4: bool;
+    duration: float64;
+}
+
+class ClipRec {
+    name: string;
+    duration: float64;
+    channels: List<ChannelRec>;
+}
+
+pub fn write(parts: List<core.Mesh>, r: rig.Rig, clips: List<anim.Clip>, path: string, unit_scale: float64) -> bool {
+    let kept: List<core.Mesh> = List.New();
+    for i in 0..parts.Len() {
+        if (parts.Get(i).tcount() > 0) { kept.Push(parts.Get(i)); }
+    }
+    let recs: List<PartRec> = List.New();
+    for i in 0..kept.Len() {
+        let m = kept.Get(i);
+        let forced = rig.part_bone(r, m.name, m);
+        recs.Push(new PartRec { mesh: m, weights: rig.bind_weights(r, m, forced), posOff: 0, normOff: 0, jointOff: 0, weightOff: 0 });
+    }
+
+    let buf = new Buf { b: List.New() };
+    for i in 0..recs.Len() {
+        let rec = recs.Get(i);
+        let m = rec.mesh;
+        let t = m.tcount();
+        rec.posOff = buf.size();
+        for k in 0..t {
+            for c in 0..3 {
+                let v = m.pt(m.tris.Get(3 * k + c));
+                buf.push_f32(v.x * unit_scale); buf.push_f32(v.z * unit_scale); buf.push_f32(0.0 - v.y * unit_scale);
+            }
+        }
+        rec.normOff = buf.size();
+        for k in 0..t {
+            let n = m.fnormal(k);
+            buf.push_f32(n.x); buf.push_f32(n.z); buf.push_f32(0.0 - n.y);
+        }
+        rec.jointOff = buf.size();
+        for k in 0..t {
+            for c in 0..3 {
+                let vi = m.tris.Get(3 * k + c);
+                let w = rec.weights.Get(vi);
+                buf.push_u16(w.a); buf.push_u16(w.b); buf.push_u16(w.a); buf.push_u16(w.b);
+            }
+        }
+        rec.weightOff = buf.size();
+        for k in 0..t {
+            for c in 0..3 {
+                let vi = m.tris.Get(3 * k + c);
+                let w = rec.weights.Get(vi);
+                buf.push_f32(w.wa); buf.push_f32(w.wb); buf.push_f32(0.0); buf.push_f32(0.0);
+            }
+        }
+    }
+    let ibmOff = buf.size();
+    let nb = r.count();
+    for bi in 0..nb {
+        let h = r.bones.Get(bi).head;
+        let cx = h.x * unit_scale; let cy = h.z * unit_scale; let cz = 0.0 - h.y * unit_scale;
+        buf.push_f32(1.0); buf.push_f32(0.0); buf.push_f32(0.0); buf.push_f32(0.0);
+        buf.push_f32(0.0); buf.push_f32(1.0); buf.push_f32(0.0); buf.push_f32(0.0);
+        buf.push_f32(0.0); buf.push_f32(0.0); buf.push_f32(1.0); buf.push_f32(0.0);
+        buf.push_f32(0.0 - cx); buf.push_f32(0.0 - cy); buf.push_f32(0.0 - cz); buf.push_f32(1.0);
+    }
+
+    let clipRecs: List<ClipRec> = List.New();
+    for ci in 0..clips.Len() {
+        let c = clips.Get(ci);
+        let cr = new ClipRec { name: c.name, duration: c.duration, channels: List.New() };
+        var steps = 17;
+        if (!c.loop) { steps = 13; }
+        for ti in 0..c.tracks.Len() {
+            let tr = c.tracks.Get(ti);
+            let node = r.index_of(tr.bone);
+            if (node < 0) { continue; }
+            let ch = new ChannelRec { node: node, path: "rotation", timeOff: 0, timeCount: steps, timeAcc: 0, outOff: 0, outAcc: 0, outCount: steps, outIsVec4: true, duration: c.duration };
+            ch.timeOff = buf.size();
+            for s in 0..steps {
+                let u = s as float64 / (steps - 1) as float64;
+                buf.push_f32(u * c.duration);
+            }
+            ch.outOff = buf.size();
+            for s in 0..steps {
+                let u = s as float64 / (steps - 1) as float64;
+                let k = anim.sample(c, tr.bone, u * c.duration);
+                let q = quat_gltf(k.rx, k.ry, k.rz);
+                buf.push_f32(q.Get(0)); buf.push_f32(q.Get(1)); buf.push_f32(q.Get(2)); buf.push_f32(q.Get(3));
+            }
+            cr.channels.Push(ch);
+            var moves = false;
+            for ki in 0..tr.keys.Len() {
+                let k = tr.keys.Get(ki);
+                if (Math.Abs(k.tx) + Math.Abs(k.ty) + Math.Abs(k.tz) > 1e-9) { moves = true; }
+            }
+            if (moves) {
+                let th = new ChannelRec { node: node, path: "translation", timeOff: ch.timeOff, timeCount: steps, timeAcc: 0, outOff: 0, outAcc: 0, outCount: steps, outIsVec4: false, duration: c.duration };
+                th.outOff = buf.size();
+                let bo = r.bones.Get(node);
+                var bx = 0.0; var by = 0.0; var bz = 0.0;
+                if (bo.parent >= 0) {
+                    let ph = r.bones.Get(bo.parent).head;
+                    bx = bo.head.x - ph.x; by = bo.head.y - ph.y; bz = bo.head.z - ph.z;
+                } else {
+                    bx = bo.head.x; by = bo.head.y; bz = bo.head.z;
+                }
+                for s in 0..steps {
+                    let u = s as float64 / (steps - 1) as float64;
+                    let k = anim.sample(c, tr.bone, u * c.duration);
+                    let mx = bx + k.tx; let my = by + k.ty; let mz = bz + k.tz;
+                    buf.push_f32(mx * unit_scale); buf.push_f32(mz * unit_scale); buf.push_f32(0.0 - my * unit_scale);
+                }
+                cr.channels.Push(th);
+            }
+        }
+        clipRecs.Push(cr);
+    }
+
+    // ---------- JSON ----------
+    let kids: List<string> = List.New();
+    for i in 0..nb { kids.Push(""); }
+    for i in 0..nb {
+        let p = r.bones.Get(i).parent;
+        if (p >= 0) {
+            let cur = kids.Get(p);
+            if (cur == "") { kids.Set(p, ToString(i as int64)); }
+            else { kids.Set(p, cur + "," + ToString(i as int64)); }
+        }
+    }
+
+    let nodeParts: List<string> = List.New();
+    for i in 0..nb {
+        let bo = r.bones.Get(i);
+        var bx = 0.0; var by = 0.0; var bz = 0.0;
+        if (bo.parent >= 0) {
+            let ph = r.bones.Get(bo.parent).head;
+            bx = bo.head.x - ph.x; by = bo.head.y - ph.y; bz = bo.head.z - ph.z;
+        } else {
+            bx = bo.head.x; by = bo.head.y; bz = bo.head.z;
+        }
+        let t3: List<float64> = List.New();
+        t3.Push(bx * unit_scale); t3.Push(bz * unit_scale); t3.Push(0.0 - by * unit_scale);
+        let fields: List<string> = List.New();
+        fields.Push(jsonu.kv("name", jsonu.quote(bo.name)));
+        fields.Push(jsonu.kv("translation", jsonu.nums(t3)));
+        fields.Push(jsonu.kv("rotation", "[0,0,0,1]"));
+        let kd = kids.Get(i);
+        if (kd != "") { fields.Push(jsonu.kv("children", "[" + kd + "]")); }
+        nodeParts.Push(jsonu.obj(fields));
+    }
+    for i in 0..recs.Len() {
+        let fields: List<string> = List.New();
+        fields.Push(jsonu.kv("name", jsonu.quote(fallback_name(recs.Get(i).mesh.name, i))));
+        fields.Push(jsonu.kv("mesh", ToString(i)));
+        fields.Push(jsonu.kv("skin", "0"));
+        nodeParts.Push(jsonu.obj(fields));
+    }
+
+    let meshParts: List<string> = List.New();
+    let matParts: List<string> = List.New();
+    let bvParts: List<string> = List.New();
+    let accParts: List<string> = List.New();
+    var accIdx: int32 = 0;
+    var bvIdx: int32 = 0;
+    for i in 0..recs.Len() {
+        let rec = recs.Get(i);
+        let m = rec.mesh;
+        let t = m.tcount();
+        let vcount = 3 * t;
+        let nm = fallback_name(m.name, i);
+
+        let attrs: List<string> = List.New();
+        attrs.Push(jsonu.kv("POSITION", ToString(accIdx)));
+        attrs.Push(jsonu.kv("NORMAL", ToString(accIdx + 1)));
+        attrs.Push(jsonu.kv("JOINTS_0", ToString(accIdx + 2)));
+        attrs.Push(jsonu.kv("WEIGHTS_0", ToString(accIdx + 3)));
+        let prim: List<string> = List.New();
+        prim.Push(jsonu.kv("attributes", jsonu.obj(attrs)));
+        prim.Push(jsonu.kv("material", ToString(i)));
+        let mfields: List<string> = List.New();
+        mfields.Push(jsonu.kv("name", jsonu.quote(nm)));
+        mfields.Push(jsonu.kv("primitives", jsonu.arr([jsonu.obj(prim)])));
+        meshParts.Push(jsonu.obj(mfields));
+
+        let pbr: List<string> = List.New();
+        let col: List<float64> = List.New();
+        col.Push(m.r); col.Push(m.g); col.Push(m.b); col.Push(1.0);
+        pbr.Push(jsonu.kv("baseColorFactor", jsonu.nums(col)));
+        pbr.Push(jsonu.kv("metallicFactor", jsonu.num(m.metallic)));
+        pbr.Push(jsonu.kv("roughnessFactor", jsonu.num(m.roughness)));
+        let matf: List<string> = List.New();
+        matf.Push(jsonu.kv("name", jsonu.quote(m.mat_name)));
+        matf.Push(jsonu.kv("pbrMetallicRoughness", jsonu.obj(pbr)));
+        matf.Push(jsonu.kv("doubleSided", "false"));
+        matParts.Push(jsonu.obj(matf));
+
+        var mnx = 1e300; var mny = 1e300; var mnz = 1e300;
+        var mxx = -1e300; var mxy = -1e300; var mxz = -1e300;
+        for k in 0..t {
+            for c in 0..3 {
+                let v = m.pt(m.tris.Get(3 * k + c));
+                let gx = v.x * unit_scale; let gy = v.z * unit_scale; let gz = 0.0 - v.y * unit_scale;
+                if (gx < mnx) { mnx = gx; } if (gy < mny) { mny = gy; } if (gz < mnz) { mnz = gz; }
+                if (gx > mxx) { mxx = gx; } if (gy > mxy) { mxy = gy; } if (gz > mxz) { mxz = gz; }
+            }
+        }
+
+        bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(rec.posOff)), jsonu.kv("byteLength", ToString(12 * vcount)), jsonu.kv("target", "34962")]));
+        bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(rec.normOff)), jsonu.kv("byteLength", ToString(12 * vcount)), jsonu.kv("target", "34962")]));
+        bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(rec.jointOff)), jsonu.kv("byteLength", ToString(8 * vcount)), jsonu.kv("target", "34962")]));
+        bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(rec.weightOff)), jsonu.kv("byteLength", ToString(16 * vcount)), jsonu.kv("target", "34962")]));
+
+        let mnv: List<float64> = List.New();
+        mnv.Push(mnx); mnv.Push(mny); mnv.Push(mnz);
+        let mxv: List<float64> = List.New();
+        mxv.Push(mxx); mxv.Push(mxy); mxv.Push(mxz);
+        let a0: List<string> = List.New();
+        a0.Push(jsonu.kv("bufferView", ToString(bvIdx)));
+        a0.Push(jsonu.kv("byteOffset", "0"));
+        a0.Push(jsonu.kv("componentType", "5126"));
+        a0.Push(jsonu.kv("count", ToString(vcount)));
+        a0.Push(jsonu.kv("type", jsonu.quote("VEC3")));
+        a0.Push(jsonu.kv("min", jsonu.nums(mnv)));
+        a0.Push(jsonu.kv("max", jsonu.nums(mxv)));
+        accParts.Push(jsonu.obj(a0));
+        accParts.Push(jsonu.obj([jsonu.kv("bufferView", ToString(bvIdx + 1)), jsonu.kv("byteOffset", "0"), jsonu.kv("componentType", "5126"), jsonu.kv("count", ToString(vcount)), jsonu.kv("type", jsonu.quote("VEC3"))]));
+        accParts.Push(jsonu.obj([jsonu.kv("bufferView", ToString(bvIdx + 2)), jsonu.kv("byteOffset", "0"), jsonu.kv("componentType", "5123"), jsonu.kv("count", ToString(vcount)), jsonu.kv("type", jsonu.quote("VEC4"))]));
+        accParts.Push(jsonu.obj([jsonu.kv("bufferView", ToString(bvIdx + 3)), jsonu.kv("byteOffset", "0"), jsonu.kv("componentType", "5126"), jsonu.kv("count", ToString(vcount)), jsonu.kv("type", jsonu.quote("VEC4"))]));
+        accIdx += 4;
+        bvIdx += 4;
+    }
+    bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(ibmOff)), jsonu.kv("byteLength", ToString(64 * nb))]));
+    accParts.Push(jsonu.obj([jsonu.kv("bufferView", ToString(bvIdx)), jsonu.kv("byteOffset", "0"), jsonu.kv("componentType", "5126"), jsonu.kv("count", ToString(nb)), jsonu.kv("type", jsonu.quote("MAT4"))]));
+    let ibmAcc = accIdx;
+    accIdx += 1;
+    bvIdx += 1;
+
+    let animParts: List<string> = List.New();
+    for ci in 0..clipRecs.Len() {
+        let cr = clipRecs.Get(ci);
+        let chans: List<string> = List.New();
+        let samps: List<string> = List.New();
+        for si in 0..cr.channels.Len() {
+            let ch = cr.channels.Get(si);
+            bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(ch.timeOff)), jsonu.kv("byteLength", ToString(4 * ch.timeCount))]));
+            var obytes = 12 * ch.outCount;
+            if (ch.outIsVec4) { obytes = 16 * ch.outCount; }
+            bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(ch.outOff)), jsonu.kv("byteLength", ToString(obytes))]));
+            ch.timeAcc = accIdx;
+            ch.outAcc = accIdx + 1;
+            accIdx += 2;
+            let ta: List<string> = List.New();
+            ta.Push(jsonu.kv("bufferView", ToString(bvIdx)));
+            ta.Push(jsonu.kv("byteOffset", "0"));
+            ta.Push(jsonu.kv("componentType", "5126"));
+            ta.Push(jsonu.kv("count", ToString(ch.timeCount)));
+            ta.Push(jsonu.kv("type", jsonu.quote("SCALAR")));
+            ta.Push(jsonu.kv("min", "[0]"));
+            let dmax: List<float64> = List.New();
+            dmax.Push(ch.duration);
+            ta.Push(jsonu.kv("max", jsonu.nums(dmax)));
+            accParts.Push(jsonu.obj(ta));
+            bvIdx += 1;
+            var otype = "VEC3";
+            if (ch.outIsVec4) { otype = "VEC4"; }
+            accParts.Push(jsonu.obj([jsonu.kv("bufferView", ToString(bvIdx)), jsonu.kv("byteOffset", "0"), jsonu.kv("componentType", "5126"), jsonu.kv("count", ToString(ch.outCount)), jsonu.kv("type", jsonu.quote(otype))]));
+            bvIdx += 1;
+            let tgt: List<string> = List.New();
+            tgt.Push(jsonu.kv("node", ToString(ch.node)));
+            tgt.Push(jsonu.kv("path", jsonu.quote(ch.path)));
+            chans.Push(jsonu.obj([jsonu.kv("sampler", ToString(si)), jsonu.kv("target", jsonu.obj(tgt))]));
+            samps.Push(jsonu.obj([jsonu.kv("input", ToString(ch.timeAcc)), jsonu.kv("output", ToString(ch.outAcc)), jsonu.kv("interpolation", jsonu.quote("LINEAR"))]));
+        }
+        animParts.Push(jsonu.obj([jsonu.kv("name", jsonu.quote(cr.name)), jsonu.kv("channels", jsonu.arr(chans)), jsonu.kv("samplers", jsonu.arr(samps))]));
+    }
+
+    let sceneNodes: List<string> = List.New();
+    for i in 0..nb {
+        if (r.bones.Get(i).parent < 0) { sceneNodes.Push(ToString(i)); }
+    }
+    for i in 0..recs.Len() { sceneNodes.Push(ToString(nb + i)); }
+
+    let joints: List<string> = List.New();
+    for i in 0..nb { joints.Push(ToString(i)); }
+
+    let skinf: List<string> = List.New();
+    skinf.Push(jsonu.kv("name", jsonu.quote(r.kind)));
+    skinf.Push(jsonu.kv("inverseBindMatrices", ToString(ibmAcc)));
+    skinf.Push(jsonu.kv("joints", jsonu.arr(joints)));
+    skinf.Push(jsonu.kv("skeleton", "0"));
+
+    let root: List<string> = List.New();
+    let assetf: List<string> = List.New();
+    assetf.Push(jsonu.kv("version", jsonu.quote("2.0")));
+    assetf.Push(jsonu.kv("generator", jsonu.quote("vbuilder")));
+    root.Push(jsonu.kv("asset", jsonu.obj(assetf)));
+    root.Push(jsonu.kv("scene", "0"));
+    root.Push(jsonu.kv("scenes", jsonu.arr([jsonu.obj([jsonu.kv("nodes", jsonu.arr(sceneNodes))])])));
+    root.Push(jsonu.kv("nodes", jsonu.arr(nodeParts)));
+    root.Push(jsonu.kv("meshes", jsonu.arr(meshParts)));
+    root.Push(jsonu.kv("materials", jsonu.arr(matParts)));
+    root.Push(jsonu.kv("skins", jsonu.arr([jsonu.obj(skinf)])));
+    if (animParts.Len() > 0) { root.Push(jsonu.kv("animations", jsonu.arr(animParts))); }
+    root.Push(jsonu.kv("buffers", jsonu.arr([jsonu.obj([jsonu.kv("byteLength", ToString(buf.size()))])])));
+    root.Push(jsonu.kv("bufferViews", jsonu.arr(bvParts)));
+    root.Push(jsonu.kv("accessors", jsonu.arr(accParts)));
+    let jtext = jsonu.obj(root);
+
+    let jb = jtext.AsBytes();
+    let binLen = buf.size();
+    let jsonPad = (jb.Len() + 3) / 4 * 4;
+    let binPad = (binLen + 3) / 4 * 4;
+    let total = 12 + 8 + jsonPad + 8 + binPad;
+    let out = Bytes.New(total);
+    binary.write_le(out, 0, 4, 0x46546C67);
+    binary.write_le(out, 4, 4, 2);
+    binary.write_le(out, 8, 4, total);
+    binary.write_le(out, 12, 4, jsonPad);
+    binary.write_le(out, 16, 4, 0x4E4F534A);
+    binary.copy(out, 20, jb, 0, jb.Len());
+    var pi: int32 = 20 + jb.Len();
+    while (pi < 20 + jsonPad) { out[pi] = 32; pi += 1; }
+    let binOff = 20 + jsonPad;
+    binary.write_le(out, binOff, 4, binPad);
+    binary.write_le(out, binOff + 4, 4, 0x004E4942);
+    for k in 0..binLen { out[binOff + 8 + k] = buf.b.Get(k) as int32; }
+    var bi2: int32 = binOff + 8 + binLen;
+    while (bi2 < binOff + 8 + binPad) { out[bi2] = 0; bi2 += 1; }
+    fsutil.write_bytes(path, out);
+    return true;
+}

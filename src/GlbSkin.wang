@@ -1,0 +1,565 @@
+// Bring-your-own-character pipeline: take an existing skinned glTF/GLB (Mixamo, Blender,
+// any DCC export), retarget the built-in clip library onto its skeleton, write the result
+// back as a GLB that keeps the original mesh, skin and node hierarchy untouched.
+// Also validates a character GLB (`check`): skin shape, channel targets, weight sums and
+// required clip coverage.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "FsUtil.wang" as fsutil;
+import "JsonU.wang" as jsonu;
+import binary;
+import binary_float;
+
+pub class InkRec {
+    ok: bool;
+    err: string;
+    joints: int32;
+    mapped: int32;
+    anims: int32;
+    channels: int32;
+    bytes: int64;
+    height: float64;
+}
+
+pub class ChkRec {
+    ok: bool;
+    err: string;
+    joints: int32;
+    mapped: int32;
+    anims: int32;
+    channels: int32;
+    bad_weights: int32;
+    verts_checked: int32;
+    bad_quats: int32;
+    missing: List<string>;
+    max_duration: float64;
+}
+
+class Buf {
+    b: List<int32>;
+    pub fn push_u8(v: int32) { self.b.Push(v % 256); }
+    pub fn push_f32(v: float64) {
+        let tmp = Bytes.New(4);
+        binary_float.write_float32_le(tmp, 0, v as float32);
+        for k in 0..4 { self.b.Push(tmp[k] as int32); }
+    }
+    pub fn size() -> int32 { return self.b.Len(); }
+}
+
+// Quaternion (x,y,z,w) for Rz*Ry*Rx Euler degrees in model space, axis-permuted to Y-up glTF.
+fn quat_gltf(rx: float64, ry: float64, rz: float64) -> List<float64> {
+    let d = core.deg2rad() * 0.5;
+    let cr = Math.Cos(rx * d); let sr = Math.Sin(rx * d);
+    let cp = Math.Cos(ry * d); let sp = Math.Sin(ry * d);
+    let cy = Math.Cos(rz * d); let sy = Math.Sin(rz * d);
+    let w = cr * cp * cy + sr * sp * sy;
+    let x = sr * cp * cy - cr * sp * sy;
+    let y = cr * sp * cy + sr * cp * sy;
+    let z = cr * cp * sy - sr * sp * cy;
+    let q: List<float64> = List.New();
+    q.Push(x); q.Push(z); q.Push(0.0 - y); q.Push(w);
+    return q;
+}
+
+fn digits_tail(s: string) -> int32 {
+    let n = s.Len();
+    var i = n;
+    while (i > 0) {
+        let c = s.Substr(i - 1, 1);
+        if (c >= "0" && c <= "9") { i -= 1; } else { break; }
+    }
+    if (i == n) { return -1; }
+    return i;
+}
+
+// Map a foreign joint name (Mixamo, Blender/Rigify, UE-ish, generic) to a canonical
+// vbuilder bone name. Unknown names return "" so the joint keeps its own identity.
+pub fn canonical_bone(raw: string) -> string {
+    var s = raw.Trim().ToLower();
+    let colon = s.IndexOf(":");
+    if (colon >= 0) { s = s.Substr(colon + 1, s.Len() - colon - 1); }
+    s = s.Replace("mixamorig", "").Replace(" ", "").Replace("-", "").Replace("_", "");
+    var side = "";
+    if (s.EndsWith(".l")) { side = "left"; s = s.Substr(0, s.Len() - 2); }
+    if (s.EndsWith(".r")) { side = "right"; s = s.Substr(0, s.Len() - 2); }
+    if (s.StartsWith("left")) { if (side == "") { side = "left"; } s = s.Substr(4, s.Len() - 4); }
+    if (s.StartsWith("right")) { if (side == "") { side = "right"; } s = s.Substr(5, s.Len() - 5); }
+    // trailing digits: spine001 -> spine, tail2 -> tail2 (kept for the tail index below)
+    var base = s;
+    var tailIdx = digits_tail(s);
+    if (tailIdx > 0) { base = s.Substr(0, tailIdx); }
+    if (base == "hips" || base == "hip" || base == "pelvis" || base == "root") { return "hips"; }
+    if (base == "spine") {
+        if (digits_tail(s) < 0) { return "spine"; }
+        return "chest";
+    }
+    if (base == "chest" || base == "upperchest" || base == "lowerchest") { return "chest"; }
+    if (base == "neck" || base == "neck1" || base == "neck01") { return "neck"; }
+    if (base == "head") { return "head"; }
+    if (base == "jaw") { return "jaw"; }
+    if (base == "tail") { return "tail_01"; }
+    if (base == "shoulder" || base == "clavicle") { return side + "_shoulder"; }
+    if (base == "arm" || base == "upperarm" || base == "uparm") { return side + "_upper_arm"; }
+    if (base == "forearm" || base == "lowerarm" || base == "loarm") { return side + "_lower_arm"; }
+    if (base == "hand") { return side + "_hand"; }
+    if (base == "upleg" || base == "thigh" || base == "upperleg") { return side + "_upper_leg"; }
+    if (base == "leg" || base == "shin" || base == "calf" || base == "lowerleg") { return side + "_lower_leg"; }
+    if (base == "foot") { return side + "_foot"; }
+    if (base == "toe" || base == "toebase") { return side + "_toe"; }
+    if (base == "ear") { return side + "_ear"; }
+    return "";
+}
+
+fn node_child_node(doc: json, parent: int32, child: int32) -> bool {
+    let nodes = Json.Get(doc, "nodes");
+    if (!Json.Has(nodes, "[" + ToString(parent as int64) + "].children")) { return false; }
+    let kids = Json.Get(nodes, "[" + ToString(parent as int64) + "].children");
+    let n = Json.Len(kids);
+    for i in 0..n {
+        if (Json.AsI64(Json.Get(kids, "[" + ToString(i as int64) + "]")) == child as int64) { return true; }
+    }
+    return false;
+}
+
+fn node_xyz(doc: json, idx: int32) -> List<float64> {
+    let out: List<float64> = List.New();
+    let p = "nodes[" + ToString(idx as int64) + "].translation";
+    if (Json.Has(doc, p)) {
+        let a = Json.Get(doc, p);
+        for k in 0..3 { out.Push(Json.AsF64(Json.Get(a, "[" + ToString(k as int64) + "]"))); }
+    } else {
+        out.Push(0.0); out.Push(0.0); out.Push(0.0);
+    }
+    return out;
+}
+
+fn node_name(doc: json, idx: int32) -> string {
+    let p = "nodes[" + ToString(idx as int64) + "].name";
+    if (Json.Has(doc, p)) { return Json.AsString(Json.Get(doc, p)); }
+    return "";
+}
+
+// Read a float accessor as a flat list (count * components).
+fn acc_floats(doc: json, bin: bytes, idx: int32) -> List<float64> {
+    let out: List<float64> = List.New();
+    let ap = "accessors[" + ToString(idx as int64) + "]";
+    if (!Json.Has(doc, ap)) { return out; }
+    let acc = Json.Get(doc, ap);
+    var comps = 1;
+    let ty = Json.AsString(Json.Get(acc, "type"));
+    if (ty == "VEC2") { comps = 2; }
+    if (ty == "VEC3") { comps = 3; }
+    if (ty == "VEC4") { comps = 4; }
+    let count = Json.AsI64(Json.Get(acc, "count")) as int32;
+    var accOff: int32 = 0;
+    if (Json.Has(acc, "byteOffset")) { accOff = Json.AsI64(Json.Get(acc, "byteOffset")) as int32; }
+    if (!Json.Has(acc, "bufferView")) { return out; }
+    let bvi = Json.AsI64(Json.Get(acc, "bufferView")) as int32;
+    let bp = "bufferViews[" + ToString(bvi as int64) + "]";
+    let bv = Json.Get(doc, bp);
+    var base: int32 = 0;
+    if (Json.Has(bv, "byteOffset")) { base = Json.AsI64(Json.Get(bv, "byteOffset")) as int32; }
+    var stride = comps * 4;
+    if (Json.Has(bv, "byteStride")) { stride = Json.AsI64(Json.Get(bv, "byteStride")) as int32; }
+    for i in 0..count {
+        for c in 0..comps {
+            out.Push(binary_float.read_float32_le(bin, base + accOff + i * stride + c * 4) as float64);
+        }
+    }
+    return out;
+}
+
+fn split_csv(s: string) -> List<string> {
+    let out: List<string> = List.New();
+    if (s.Len() == 0) { return out; }
+    let parts = s.Split(",");
+    for i in 0..parts.Len() {
+        let p = parts.Get(i).Trim();
+        if (p.Len() > 0) { out.Push(p); }
+    }
+    return out;
+}
+
+fn want_clip(only: List<string>, name: string) -> bool {
+    if (only.Len() == 0) { return true; }
+    for i in 0..only.Len() {
+        if (only.Get(i) == name) { return true; }
+    }
+    return false;
+}
+
+fn acc_json(count: int32, comps: int32, bvi: int32, with_minmax: bool, mn: List<float64>, mx: List<float64>) -> string {
+    let f: List<string> = List.New();
+    f.Push(jsonu.kv("bufferView", ToString(bvi as int64)));
+    f.Push(jsonu.kv("byteOffset", "0"));
+    f.Push(jsonu.kv("componentType", "5126"));
+    f.Push(jsonu.kv("count", ToString(count as int64)));
+    var ty = "SCALAR";
+    if (comps == 3) { ty = "VEC3"; }
+    if (comps == 4) { ty = "VEC4"; }
+    f.Push(jsonu.kv("type", jsonu.quote(ty)));
+    if (with_minmax) {
+        f.Push(jsonu.kv("min", jsonu.nums(mn)));
+        f.Push(jsonu.kv("max", jsonu.nums(mx)));
+    }
+    return jsonu.obj(f);
+}
+
+pub fn inject(src: string, dst: string, anims_csv: string, keep_existing: bool) -> InkRec {
+    let rec = new InkRec { ok: false, err: "", joints: 0, mapped: 0, anims: 0, channels: 0, bytes: 0, height: 0.0 };
+    if (!fsutil.exists(src)) { rec.err = "file not found: " + src; return rec; }
+    let b = fsutil.read_bytes(src);
+    if (b.Len() < 20) { rec.err = "glb: truncated"; return rec; }
+    if (b[0] != 0x67 || b[1] != 0x6C || b[2] != 0x54 || b[3] != 0x46) { rec.err = "glb: bad magic"; return rec; }
+    let jsonLen = binary.read_le(b, 12, 4) as int32;
+    let jsonType = binary.read_le(b, 16, 4);
+    if (jsonType != 0x4E4F534A) { rec.err = "glb: first chunk not JSON"; return rec; }
+    let jsonText = b.Slice(20, 20 + jsonLen).AsString();
+    let binBase = 20 + jsonLen;
+    let binLen = binary.read_le(b, binBase, 4) as int32;
+    let binType = binary.read_le(b, binBase + 4, 4);
+    if (binType != 0x004E4942) { rec.err = "glb: second chunk not BIN"; return rec; }
+    let binStart = binBase + 8;
+    let bin = b.Slice(binStart, binStart + binLen);
+    let doc = Json.Parse(jsonText);
+
+    if (!Json.Has(doc, "skins") || Json.Len(Json.Get(doc, "skins")) < 1) { rec.err = "glb: no skin (rigid mesh, nothing to retarget)"; return rec; }
+    let joints = Json.Get(doc, "skins[0].joints");
+    let jn = Json.Len(joints);
+    if (jn < 1) { rec.err = "glb: empty joint list"; return rec; }
+    let nodesLen = Json.Len(Json.Get(doc, "nodes"));
+
+    let jointNode: List<int32> = List.New();
+    let jointNames: List<string> = List.New();
+    let jointParent: List<int32> = List.New();
+    for i in 0..jn {
+        let ni = Json.AsI64(Json.Get(joints, "[" + ToString(i as int64) + "]")) as int32;
+        jointNode.Push(ni);
+        jointNames.Push(node_name(doc, ni));
+        jointParent.Push(-1);
+    }
+    for i in 0..jn {
+        let ni = jointNode.Get(i);
+        for k in 0..jn {
+            let nk = jointNode.Get(k);
+            if (node_child_node(doc, nk, ni)) { jointParent.Set(i, k); break; }
+        }
+    }
+
+    // World rest position per joint (translations only; static rest rotations in the
+    // hierarchy are ignored, which is fine for pivot placement of procedural clips).
+    let wx: List<float64> = List.New();
+    let wy: List<float64> = List.New();
+    let wz: List<float64> = List.New();
+    for i in 0..jn { wx.Push(0.0); wy.Push(0.0); wz.Push(0.0); }
+    for i in 0..jn {
+        let t = node_xyz(doc, jointNode.Get(i));
+        var px = t.Get(0); var py = t.Get(1); var pz = t.Get(2);
+        var p = jointParent.Get(i);
+        var guard = 0;
+        while (p >= 0 && guard < 64) {
+            px += wx.Get(p); py += wy.Get(p); pz += wz.Get(p);
+            p = jointParent.Get(p);
+            guard += 1;
+        }
+        wx.Set(i, px); wy.Set(i, py); wz.Set(i, pz);
+    }
+
+    var minY = 0.0; var maxY = 0.0;
+    for i in 0..jn {
+        let y = wy.Get(i);
+        if (i == 0) { minY = y; maxY = y; }
+        if (y < minY) { minY = y; }
+        if (y > maxY) { maxY = y; }
+    }
+    var hUnits = maxY - minY;
+    if (hUnits <= 0.0001) { hUnits = 1.0; }
+    rec.height = hUnits;
+    let unitsPerMm = hUnits / 1800.0;
+
+    // Rig: names are canonical where the mapping is unambiguous, else joint_<n>.
+    let bones: List<rig.Bone> = List.New();
+    let used: List<string> = List.New();
+    var mapped = 0;
+    for i in 0..jn {
+        let canon = canonical_bone(jointNames.Get(i));
+        var nm = canon;
+        if (nm == "") { nm = "joint_" + ToString(i as int64); } else { mapped += 1; }
+        var dup = false;
+        for k in 0..used.Len() {
+            if (used.Get(k) == nm) { dup = true; break; }
+        }
+        if (dup) { nm = nm + "_" + ToString(i as int64); }
+        used.Push(nm);
+        // model space is (x, -z, y); rig only needs names + relative pivots here
+        let hx = wx.Get(i);
+        let hy = 0.0 - wz.Get(i);
+        let hz = wy.Get(i);
+        bones.Push(rig.make_bone(nm, jointParent.Get(i), hx, hy, hz, hx, hy, hz + 0.02 * hUnits));
+    }
+    rec.joints = jn;
+    rec.mapped = mapped;
+    let r = rig.from_bones("imported", 1800.0, bones);
+
+    // ---- build animation data ----
+    let buf = new Buf { b: List.New() };
+    for k in 0..binLen { buf.b.Push(bin[k] as int32); }
+    let accParts: List<string> = List.New();
+    let bvParts: List<string> = List.New();
+    var accIdx = Json.Len(Json.Get(doc, "accessors"));
+    var bvIdx = Json.Len(Json.Get(doc, "bufferViews"));
+    let animParts: List<string> = List.New();
+    var channels = 0;
+
+    var csv = anims_csv;
+    if (csv == "all") { csv = ""; }
+    let only = split_csv(csv);
+    let lib = anim.library();
+    for ci in 0..lib.Len() {
+        let base = lib.Get(ci);
+        if (!want_clip(only, base.name)) { continue; }
+        let c = anim.retarget(base, r);
+        var steps = 17;
+        if (!c.loop) { steps = 13; }
+        // shared time accessor
+        let tStart = buf.size();
+        for s in 0..steps {
+            let u = s as float64 / (steps - 1) as float64;
+            buf.push_f32(u * c.duration);
+        }
+        let timeAcc = accIdx;
+        accParts.Push(acc_json(steps, 1, bvIdx, false, List.New(), List.New()));
+        let tmn: List<float64> = List.New(); tmn.Push(0.0);
+        let tmx: List<float64> = List.New(); tmx.Push(c.duration);
+        accParts.Set(accParts.Len() - 1, acc_json(steps, 1, bvIdx, true, tmn, tmx));
+        accIdx += 1;
+        bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(tStart as int64)), jsonu.kv("byteLength", ToString((buf.size() - tStart) as int64))]));
+        bvIdx += 1;
+
+        let chans: List<string> = List.New();
+        let samps: List<string> = List.New();
+        var samplerIdx = 0;
+        for j in 0..jn {
+            let bo = r.bones.Get(j);
+            let has = has_track(c, bo.name);
+            // emit rotation for every joint so the clip fully overrides the rest pose
+            let rStart = buf.size();
+            for s in 0..steps {
+                let u = s as float64 / (steps - 1) as float64;
+                let k = anim.sample(c, bo.name, u * c.duration);
+                let q = quat_gltf(k.rx, k.ry, k.rz);
+                buf.push_f32(q.Get(0)); buf.push_f32(q.Get(1)); buf.push_f32(q.Get(2)); buf.push_f32(q.Get(3));
+            }
+            accParts.Push(acc_json(steps, 4, bvIdx, false, List.New(), List.New()));
+            let rotAcc = accIdx; accIdx += 1;
+            bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(rStart as int64)), jsonu.kv("byteLength", ToString((buf.size() - rStart) as int64))]));
+            bvIdx += 1;
+            samps.Push(jsonu.obj([jsonu.kv("input", ToString(timeAcc as int64)), jsonu.kv("output", ToString(rotAcc as int64)), jsonu.kv("interpolation", jsonu.quote("LINEAR"))]));
+            chans.Push(jsonu.obj([jsonu.kv("sampler", ToString(samplerIdx as int64)), jsonu.kv("target", jsonu.obj([jsonu.kv("node", ToString(jointNode.Get(j) as int64)), jsonu.kv("path", jsonu.quote("rotation"))]))]));
+            channels += 1;
+            samplerIdx += 1;
+            // root translation (hips bob / dodge displacement), only when the clip moves
+            if (jointParent.Get(j) < 0 && has && clip_moves(c, bo.name)) {
+                let mStart = buf.size();
+                let rest = node_xyz(doc, jointNode.Get(j));
+                for s in 0..steps {
+                    let u = s as float64 / (steps - 1) as float64;
+                    let k = anim.sample(c, bo.name, u * c.duration);
+                    buf.push_f32(rest.Get(0) + k.tx * unitsPerMm);
+                    buf.push_f32(rest.Get(1) + k.tz * unitsPerMm);
+                    buf.push_f32(rest.Get(2) - k.ty * unitsPerMm);
+                }
+                accParts.Push(acc_json(steps, 3, bvIdx, false, List.New(), List.New()));
+                let movAcc = accIdx; accIdx += 1;
+                bvParts.Push(jsonu.obj([jsonu.kv("buffer", "0"), jsonu.kv("byteOffset", ToString(mStart as int64)), jsonu.kv("byteLength", ToString((buf.size() - mStart) as int64))]));
+                bvIdx += 1;
+                samps.Push(jsonu.obj([jsonu.kv("input", ToString(timeAcc as int64)), jsonu.kv("output", ToString(movAcc as int64)), jsonu.kv("interpolation", jsonu.quote("LINEAR"))]));
+                chans.Push(jsonu.obj([jsonu.kv("sampler", ToString(samplerIdx as int64)), jsonu.kv("target", jsonu.obj([jsonu.kv("node", ToString(jointNode.Get(j) as int64)), jsonu.kv("path", jsonu.quote("translation"))]))]));
+                channels += 1;
+                samplerIdx += 1;
+            }
+        }
+        animParts.Push(jsonu.obj([jsonu.kv("name", jsonu.quote(c.name)), jsonu.kv("channels", jsonu.arr(chans)), jsonu.kv("samplers", jsonu.arr(samps))]));
+        rec.anims += 1;
+    }
+    rec.channels = channels;
+    if (rec.anims == 0) { rec.err = "no clips selected"; return rec; }
+
+    // ---- splice into the document ----
+    let nAcc = Json.Len(Json.Get(doc, "accessors"));
+    for i in 0..accParts.Len() {
+        Json.Set(doc, "accessors[" + ToString((nAcc + i) as int64) + "]", Json.Parse(accParts.Get(i)));
+    }
+    let nBv = Json.Len(Json.Get(doc, "bufferViews"));
+    for i in 0..bvParts.Len() {
+        Json.Set(doc, "bufferViews[" + ToString((nBv + i) as int64) + "]", Json.Parse(bvParts.Get(i)));
+    }
+    var animText = jsonu.arr(animParts);
+    if (keep_existing && Json.Has(doc, "animations") && Json.Len(Json.Get(doc, "animations")) > 0) {
+        let old = Json.Stringify(Json.Get(doc, "animations"));
+        let inner = old.Substr(1, old.Len() - 2);
+        animText = "[" + inner + "," + animText.Substr(1, animText.Len() - 1);
+    }
+    Json.Set(doc, "animations", Json.Parse(animText));
+    Json.Set(doc, "buffers[0].byteLength", Json.FromI64(buf.size() as int64));
+
+    let outJson = Json.Stringify(doc).AsBytes();
+    let jsonPad = (outJson.Len() + 3) / 4 * 4;
+    let binPad = (buf.size() + 3) / 4 * 4;
+    let total = 12 + 8 + jsonPad + 8 + binPad;
+    let out = Bytes.New(total);
+    binary.write_le(out, 0, 4, 0x46546C67);
+    binary.write_le(out, 4, 4, 2);
+    binary.write_le(out, 8, 4, total);
+    binary.write_le(out, 12, 4, jsonPad);
+    binary.write_le(out, 16, 4, 0x4E4F534A);
+    binary.copy(out, 20, outJson, 0, outJson.Len());
+    var pi: int32 = 20 + outJson.Len();
+    while (pi < 20 + jsonPad) { out[pi] = 32; pi += 1; }
+    let binOff = 20 + jsonPad;
+    binary.write_le(out, binOff, 4, binPad);
+    binary.write_le(out, binOff + 4, 4, 0x004E4942);
+    for k in 0..buf.size() { out[binOff + 8 + k] = buf.b.Get(k) as int32; }
+    var bi: int32 = binOff + 8 + buf.size();
+    while (bi < binOff + 8 + binPad) { out[bi] = 0; bi += 1; }
+    fsutil.write_bytes(dst, out);
+    rec.bytes = total as int64;
+    rec.ok = true;
+    return rec;
+}
+
+fn has_track(c: anim.Clip, bone: string) -> bool {
+    for i in 0..c.tracks.Len() {
+        if (c.tracks.Get(i).bone == bone) { return true; }
+    }
+    return false;
+}
+
+fn clip_moves(c: anim.Clip, bone: string) -> bool {
+    for i in 0..c.tracks.Len() {
+        let tr = c.tracks.Get(i);
+        if (tr.bone != bone) { continue; }
+        for k in 0..tr.keys.Len() {
+            let key = tr.keys.Get(k);
+            if (Math.Abs(key.tx) + Math.Abs(key.ty) + Math.Abs(key.tz) > 1e-9) { return true; }
+        }
+    }
+    return false;
+}
+
+// Structural + skinning validation of a character GLB.
+pub fn check(path: string, require_core: bool) -> ChkRec {
+    let rec = new ChkRec { ok: false, err: "", joints: 0, mapped: 0, anims: 0, channels: 0, bad_weights: 0, verts_checked: 0, bad_quats: 0, missing: List.New(), max_duration: 0.0 };
+    if (!fsutil.exists(path)) { rec.err = "file not found: " + path; return rec; }
+    let b = fsutil.read_bytes(path);
+    if (b.Len() < 20) { rec.err = "glb: truncated"; return rec; }
+    if (b[0] != 0x67 || b[1] != 0x6C || b[2] != 0x54 || b[3] != 0x46) { rec.err = "glb: bad magic"; return rec; }
+    let jsonLen = binary.read_le(b, 12, 4) as int32;
+    let jsonText = b.Slice(20, 20 + jsonLen).AsString();
+    let binBase = 20 + jsonLen;
+    let binLen = binary.read_le(b, binBase, 4) as int32;
+    let bin = b.Slice(binBase + 8, binBase + 8 + binLen);
+    let doc = Json.Parse(jsonText);
+    let nodesLen = Json.Len(Json.Get(doc, "nodes"));
+    rec.err = "";
+
+    var joints = 0;
+    if (Json.Has(doc, "skins") && Json.Len(Json.Get(doc, "skins")) > 0) {
+        joints = Json.Len(Json.Get(doc, "skins[0].joints"));
+    }
+    rec.joints = joints;
+    var mapped = 0;
+    if (joints > 0) {
+        for i in 0..joints {
+            let ni = Json.AsI64(Json.Get(doc, "skins[0].joints[" + ToString(i as int64) + "]")) as int32;
+            if (ni < 0 || ni >= nodesLen) { rec.err = "skin joint " + ToString(i as int64) + " points at a missing node"; return rec; }
+            if (canonical_bone(node_name(doc, ni)) != "") { mapped += 1; }
+        }
+    }
+    rec.mapped = mapped;
+
+    // animations: channel targets and sampler references must resolve
+    let names: List<string> = List.New();
+    if (Json.Has(doc, "animations")) {
+        let anims = Json.Get(doc, "animations");
+        rec.anims = Json.Len(anims);
+        let accLen = Json.Len(Json.Get(doc, "accessors"));
+        for ai in 0..rec.anims {
+            let ap = "animations[" + ToString(ai as int64) + "]";
+            if (Json.Has(doc, ap + ".name")) { names.Push(Json.AsString(Json.Get(doc, ap + ".name"))); } else { names.Push(""); }
+            let chN = Json.Len(Json.Get(doc, ap + ".channels"));
+            let smN = Json.Len(Json.Get(doc, ap + ".samplers"));
+            for k in 0..chN {
+                let ch = Json.Get(doc, ap + ".channels[" + ToString(k as int64) + "]");
+                let ni = Json.AsI64(Json.Get(ch, "target.node")) as int32;
+                if (ni < 0 || ni >= nodesLen) { rec.err = "animation " + ToString(ai as int64) + " channel " + ToString(k as int64) + " targets a missing node"; return rec; }
+                let si = Json.AsI64(Json.Get(ch, "sampler")) as int32;
+                if (si < 0 || si >= smN) { rec.err = "animation " + ToString(ai as int64) + " channel " + ToString(k as int64) + " points at a missing sampler"; return rec; }
+                let inp = Json.AsI64(Json.Get(doc, ap + ".samplers[" + ToString(si as int64) + "].input")) as int32;
+                let outp = Json.AsI64(Json.Get(doc, ap + ".samplers[" + ToString(si as int64) + "].output")) as int32;
+                if (inp < 0 || inp >= accLen || outp < 0 || outp >= accLen) { rec.err = "animation " + ToString(ai as int64) + " sampler " + ToString(si as int64) + " references a missing accessor"; return rec; }
+                rec.channels += 1;
+                if (Json.Has(doc, ap + ".channels[" + ToString(k as int64) + "].target.path")) {
+                    if (Json.AsString(Json.Get(doc, ap + ".channels[" + ToString(k as int64) + "].target.path")) == "rotation") {
+                        let qs = acc_floats(doc, bin, outp);
+                        let qn = qs.Len() / 4;
+                        for v in 0..qn {
+                            let nx = qs.Get(4 * v); let ny = qs.Get(4 * v + 1);
+                            let nz = qs.Get(4 * v + 2); let nw = qs.Get(4 * v + 3);
+                            let norm = Math.Sqrt(nx * nx + ny * ny + nz * nz + nw * nw);
+                            if (Math.Abs(norm - 1.0) > 0.01) { rec.bad_quats += 1; }
+                        }
+                    }
+                }
+                if (Json.Has(doc, "accessors[" + ToString(inp as int64) + "].max")) {
+                    let mx = Json.Get(doc, "accessors[" + ToString(inp as int64) + "].max[0]");
+                    let d = Json.AsF64(mx);
+                    if (d > rec.max_duration) { rec.max_duration = d; }
+                }
+            }
+        }
+    }
+
+    // weight sums on the first skinned primitive
+    if (Json.Has(doc, "meshes")) {
+        let meshes = Json.Get(doc, "meshes");
+        for mi in 0..Json.Len(meshes) {
+            if (rec.verts_checked > 0) { break; }
+            let prims = Json.Len(Json.Get(meshes, "[" + ToString(mi as int64) + "].primitives"));
+            for p in 0..prims {
+                if (rec.verts_checked > 0) { break; }
+                let pp = "meshes[" + ToString(mi as int64) + "].primitives[" + ToString(p as int64) + "]";
+                if (!Json.Has(doc, pp + ".attributes.WEIGHTS_0")) { continue; }
+                let wi = Json.AsI64(Json.Get(doc, pp + ".attributes.WEIGHTS_0")) as int32;
+                if (!Json.Has(doc, "accessors[" + ToString(wi as int64) + "].bufferView")) { continue; }
+                let ws = acc_floats(doc, bin, wi);
+                let verts = ws.Len() / 4;
+                var bad = 0;
+                for v in 0..verts {
+                    let sum = ws.Get(4 * v) + ws.Get(4 * v + 1) + ws.Get(4 * v + 2) + ws.Get(4 * v + 3);
+                    if (Math.Abs(sum - 1.0) > 0.02) { bad += 1; }
+                }
+                rec.verts_checked = verts;
+                rec.bad_weights = bad;
+            }
+        }
+    }
+
+    if (require_core) {
+        let core_names: List<string> = List.New();
+        core_names.Push("idle"); core_names.Push("walk"); core_names.Push("run");
+        core_names.Push("attack"); core_names.Push("onhit"); core_names.Push("death");
+        for i in 0..core_names.Len() {
+            let want = core_names.Get(i);
+            var found = false;
+            for k in 0..names.Len() {
+                if (names.Get(k) == want) { found = true; break; }
+            }
+            if (!found) { rec.missing.Push(want); }
+        }
+    }
+    if (rec.joints <= 0) { rec.err = "glb: no skin"; return rec; }
+    rec.ok = true;
+    return rec;
+}

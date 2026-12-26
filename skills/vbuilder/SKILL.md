@@ -7,28 +7,18 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Binary lookup
 
-- CLI-first: vbuilder needs no GUI. Prefer `build/bin/vbuilder` in the repo (from BlackEngine: `../vbuilder/build/bin/vbuilder`).
-- Build pure AOT if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (outputs `build/bin/vbuilder`, `--no-plugins`).
-- Hybrid AOT (native host + plugin host, host builds only): `-Plugins -SkipTests` → `build/bin-hybrid/vbuilder`. Cross builds always use `--no-plugins`.
-- Source interpreter: `wang run src/main.wang -- <args>` (slow cold start; give heavy CSG ample timeout). `-Backend vm` WBC bundles are upstream-blocked (`E_WBC_INCOMPLETE`).
-- Linux baseline: Ubuntu 24.04 LTS minimum (glibc ≥ 2.39); musl static cross CLI runs on any Linux. GUI is deferred and would reuse `wang-gui` (Metal/DX12), never custom window code.
-- Full E2E matrix: `pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder` (or `-WangExe ... -InterpEntry src/main.wang -TimeoutSec 900`).
+- Prefer `build/bin/vbuilder` in the repo. From BlackEngine it is `../vbuilder/build/bin/vbuilder`.
+- Platforms: **Windows (x86_64) and macOS (arm64) only** (v0.2.0+). Release zip contains a single pure AOT binary (~0.38 MB zip; ~1 MB Win exe). Do not build, cross-compile or test Linux targets. Ubuntu 24.04 LTS is only the floor if someone self-builds on Linux.
+- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (CLI is **pure AOT by default** — zero plugins, no C runtime/toolchain dependency, Go `CGO_ENABLED=0`-style cross-compile). `-Plugins` builds optional Hybrid AOT for plugin experiments; `-WithGui` builds optional deferred Metal/DX12 GUI (`wang-gui`).
+- Editor subcommands: `vbuilder fmt <file|-> [--check|--write]`, `vbuilder symbols <file|-> [--json]`, `vbuilder lsp --stdio`.
+- Project workflow (`project` or `init` shortcut):
+  - `vbuilder project init <dir> [--name N] [--force] --json` -> scaffolds `vbuilder.project/1` (`vbuilder.project.json`, `models/prop.vbuilder`, `scenes/main.vbuilder`, `assets/external.json`, `scripts/fetch-assets.ps1`, etc.).
+  - `vbuilder project check <dir> [--include-external] [--external-dir DIR] --json` -> batch `verify` + external model audit (`min_faces`, `require_watertight`).
+  - `vbuilder project build <dir> [--out DIR] [--no-render] [--size WxH] --json` -> batch GLB export + round-trip `inspect` + PNG previews.
+  - Fetch external test models (anime character GLB, level blockout GLB, highpoly stress GLB, level blockout OBJ, intentional open-sheet negative OBJ) with `pwsh scripts/fetch-assets.ps1 -Json` into `.cache/assets/` (cached by SHA-256, supports `-Only`, `-VerifyOnly`, `-Offline`, `-IncludeBundle`, `-Retries`; never commit binary models outside `demo/`).
+  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `anime-character.glb` / `level-blockout.glb` immediately without downloading external packs.
 - Always run `vbuilder spec` first for the machine spec; read `docs/spec.md` for the full
-  reference, `vbuilder spec plugins` / `docs/plugins.md` for plugins and coexistence.
-- Prefer precise edits over whole-file rewrites: `vbuilder session status <file> --json` →
-  MCP `scene_state` → `vbuilder patch <file> --apply <patch.json>` (or MCP `patch`) with
-  `base_rev`; handle `E_CONFLICT` by rebasing on human/GUI edits.
-- Plugins: native `.wang` (`runtime: "wang"`, hot reload per call) is the default; optional
-  WASM sandbox (`runtime: "wasm"`) uses capability-gated `vb:host/*` imports. Install from
-  git/HTTP via `vbuilder plugin install <url> --as <id> --grant <caps>`; never auto-grant.
-  Both are driven via `vbuilder plugin ...` and MCP `plugin_*` / contributed `mcpTools`.
-- Human GUI: `pwsh ./scripts/build.ps1 -WithGui` then `./build/bin/vbuilder-gui <file>`;
-  Outline/Edit/Session/Plugins/Blender inspector tabs show exact lines and patch locators.
-- What vbuilder replaces vs Blender: `vbuilder compare blender --json` (docs/blender-comparison.md).
-- Game assets: canonical glTF 2.0 RH Y-up meters; `--target blackengine|unity|ue5` solves axes,
-  units, handedness, winding, pivot and manifest: `vbuilder export hero.vbuilder --target ue5 --profile character --out hero.glb`.
-  Generate `vbuilder asset human --height 180` (23 parts + sockets) or `vbuilder asset tilekit --grid 200` (地编).
-  Coordinate table: `vbuilder spec coords`; full guide: docs/game-assets.md.
+  reference.
 
 ## Core loop
 
@@ -63,6 +53,9 @@ check max_tris=3000
 
 ### Statements
 
+- Comments: `#` or `//` outside strings (single `/` stays division, e.g. `d/2`).
+- Optional numeric kwargs use documented defaults when omitted (`segments=32`, `rings=16`, `sx/sy/sz=1`); required missing kwargs raise `E_ARGS`.
+- Primitive placement order is `rot -> z0 -> at`; `at` array creates multi-shell copies (safe in `cut`/`union` — multi-shell booleans run per connected shell).
 - `units("m" | "cm" | "mm")` — length unit (default `m`).
 - `let name = expr` — private immutable binding; not in scene graph.
 - `part "name" = expr` — named scene node; also updates `s.last`.
@@ -90,6 +83,9 @@ check max_tris=3000
 `union(a, b, ...)` (alias `add`), `cut(a, b, ...)` (alias `subtract`), `intersect(a, b)`,
 `join(a, b, ...)` (alias `combine`), `array(count, dx=0, dy=0, dz=0)`,
 `radial(count, radius=0)`, `place_z0(z=0)` (alias `align_z0`), `center()`,
+`subdivide(levels=1)` (alias `subdiv`, Catmull-Clark; `tris x6` per level, stays watertight),
+`inset(amount=0.05)` (polygon inset, silhouette unchanged), `bevel(amount=0.02, segments=1)` (real chamfer/rounded bevel on the polygon kernel),
+`uv(padding=0.01)` (smart-project UV unwrap, exports glTF `TEXCOORD_0`; call it last),
 `material(preset="plastic", color="", metallic=..., roughness=...)`,
 `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))`.
 

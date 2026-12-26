@@ -2,6 +2,10 @@
 param(
     [string]$WangExe = "",
     [string]$Target = "",
+    # 'native' -> AOT machine code (Wang pure AOT by default; add -Plugins for hybrid AOT with hot-plugin host).
+    # 'vm'     -> Wang WBC bytecode bundle (--backend vm). Host-only (no -Target) and requires complete WBC
+    #             scalar-register-graph lowering; general OOP programs such as vbuilder are not WBC-lowering-complete.
+    #             For source interpreter execution run: wang run src/main.wang -- <args>
     [ValidateSet('native','vm')]
     [string]$Backend = 'native',
     [switch]$Plugins,
@@ -29,13 +33,20 @@ if (-not (Test-Path -Path $wang -PathType Leaf)) {
 
 $targetIsWindows = ($Target -match '^(windows|win32|x86_64-pc-windows.*|windows-arm64)$')
 $exeExt = if ($targetIsWindows) { '.exe' } elseif ($Target -eq '') { $hostExeExt } else { '' }
-$isCrossTarget = ($Target -ne '' -and -not ($Target -eq 'windows' -and $isWindowsHost))
 $isLinuxHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Linux)
+$isCrossTarget = ($Target -ne '' -and -not ($Target -eq 'windows' -and $isWindowsHost) -and -not ($Target -eq 'x86_64-unknown-linux-gnu' -and $isLinuxHost))
 
-# Wang's GUI loads X11/GLX at runtime via dlopen("libX11.so.6")/libGL. A static musl
-# ELF cannot dlopen shared libraries, so musl GUI binaries would fail at startup.
-if ($WithGui -and ($Target -eq 'linux' -or $Target -eq 'linux-arm64' -or $Target -match 'musl')) {
-    Write-Error "Linux musl static GUI is not supported (static musl cannot dlopen libX11.so.6 / libGL.so.1). Use '-Target x86_64-unknown-linux-gnu -WithGui' for cross-compiled Linux GUI, or omit -WithGui for a static musl CLI."
+if ($Backend -eq 'vm' -and $Target -ne '') {
+    Write-Error "-Backend vm (WBC bytecode bundle) is host-only; omit -Target. Wang WBC lowering also requires a complete scalar register graph, so general OOP projects use pure AOT (-Backend native), hybrid AOT (-Backend native -Plugins), or source interpreter (wang run src/main.wang -- ...)."
+    exit 1
+}
+
+# Native editor GUI (wang-gui NativeWindow) targets Metal on macOS and Direct3D 12 on Windows.
+# GUI is always pure AOT (--no-plugins) so a single self-contained binary runs anywhere.
+$guiIsApple = ($Target -match 'apple' -or ($Target -eq '' -and -not $isLinuxHost -and -not $isWindowsHost))
+$guiIsWindows = $targetIsWindows -or ($Target -eq '' -and $isWindowsHost)
+if ($WithGui -and -not ($guiIsApple -or $guiIsWindows)) {
+    Write-Error "Native editor GUI supports macOS (Metal) and Windows (DX12) targets only; Linux ships pure AOT CLI + MCP + LSP. Omit -WithGui for Linux CLI."
     exit 1
 }
 
@@ -44,7 +55,7 @@ if ($Plugins -and $Backend -ne 'native') {
     exit 1
 }
 if ($Plugins -and $isCrossTarget) {
-    Write-Error "Hybrid AOT with plugin host (-Plugins) is only supported for native host builds; Wang cross builds require --no-plugins. Omit -Plugins for pure cross AOT."
+    Write-Error "Hybrid AOT with plugin host (-Plugins) is only supported for native host builds; Wang cross builds are pure AOT by default. Omit -Plugins for pure cross AOT."
     exit 1
 }
 
@@ -58,39 +69,9 @@ $binDir = if ($defaultPureAot) { 'build/bin' }
     else { Join-Path 'build' $Target 'bin' }
 $guiDir = if ($Target -eq '') { 'build/gui' } else { Join-Path 'build' $Target 'gui' }
 
-# Cross-compiling to Linux from a non-Linux host needs a real cross C compiler.
-# If TARGET_CC / CC_<target> are not set, auto-wire zig cc (bundled musl/glibc
-# sysroots) via a generated wrapper script so `cc` never hits missing musl headers.
-if ($Target -match 'linux' -and -not $isLinuxHost -and $isCrossTarget) {
-    $targetLabel = ($Target -replace '[^A-Za-z0-9]', '_')
-    $envKey = "CC_$targetLabel"
-    $hasCustomCc = -not [string]::IsNullOrWhiteSpace($env:TARGET_CC) -or -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($envKey))
-    if (-not $hasCustomCc) {
-        $zigCmd = Get-Command zig -ErrorAction SilentlyContinue
-        $zigPath = if ($zigCmd) { $zigCmd.Source } else { '' }
-        if ([string]::IsNullOrEmpty($zigPath) -and (Test-Path '/opt/homebrew/bin/zig' -PathType Leaf)) {
-            $zigPath = '/opt/homebrew/bin/zig'
-        }
-        if ([string]::IsNullOrEmpty($zigPath)) {
-            Write-Error "Cross-compiling Linux target '$Target' requires zig on PATH (auto zig cc wrapper) or explicit TARGET_CC pointing to a cross C compiler. On macOS: brew install zig."
-            exit 1
-        }
-        # zig cc expects arch-os-abi (e.g. x86_64-linux-gnu), not Rust 4-part triples.
-        $triple = $Target -replace '-unknown-', '-'
-        if ($Target -eq 'linux') { $triple = 'x86_64-linux-musl' }
-        elseif ($Target -eq 'linux-arm64') { $triple = 'aarch64-linux-musl' }
-        $wrapperDir = Join-Path $repoRoot 'build/.cross-cc'
-        New-Item -ItemType Directory -Force -Path $wrapperDir | Out-Null
-        $wrapper = Join-Path $wrapperDir "zig-$targetLabel"
-        $escapedZig = $zigPath.Replace("'", "'\''")
-        Set-Content -Encoding ASCII -NoNewline -Path $wrapper -Value "#!/bin/sh`nexec '$escapedZig' cc -target $triple `"`$@`"`n"
-        & chmod +x $wrapper
-        if ($LASTEXITCODE -ne 0) { Write-Error "chmod +x failed for cross wrapper $wrapper"; exit 1 }
-        [Environment]::SetEnvironmentVariable('TARGET_CC', $wrapper, 'Process')
-        [Environment]::SetEnvironmentVariable($envKey, $wrapper, 'Process')
-        Write-Host "Linux cross CC: $wrapper ($triple)"
-    }
-}
+# Cross-compiling Linux pure AOT uses Wang's built-in zero-toolchain `zig cc`
+# bootstrap (gnu.2.39 baseline for glibc targets, static musl for `--target linux`)
+# when TARGET_CC / CC_<target> are not explicitly set. Explicit overrides pass through.
 
 Push-Location $repoRoot
 try {
@@ -101,7 +82,7 @@ try {
     $cliOut = Join-Path $repoRoot $binDir
     if (Test-Path $cliOut) { Remove-Item -Recurse -Force $cliOut }
     $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
-    if ($Backend -eq 'native' -and -not $Plugins) { $cliArgs += '--no-plugins' }
+    if ($Backend -eq 'native') { if ($Plugins) { $cliArgs += '--plugins' } else { $cliArgs += '--no-plugins' } }
     if ($Target -ne '') { $cliArgs += @('--target', $Target) }
     $cliArgs += @('-o', $cliOut)
     & $wang @cliArgs
@@ -144,7 +125,7 @@ try {
             @"
 [package]
 name = "vb-gui-bootstrap"
-version = "0.1.0"
+version = "0.2.3"
 entry = "src/main.wang"
 
 [dependencies]

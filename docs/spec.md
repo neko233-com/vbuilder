@@ -14,7 +14,7 @@ machine-readable spec, run `vbuilder spec --json`.
 | Report schema | `vbuilder.report/1` |
 | Spec schema | `vbuilder.spec/1` |
 | Verify schema | `vbuilder.verify/1` |
-| Product version | `0.1.0` |
+| Product version | `0.4.0` |
 
 ## 2. Files, units and coordinates
 
@@ -35,8 +35,8 @@ machine-readable spec, run `vbuilder spec --json`.
 
 ## 3. Statements and comments
 
-- Only `#` line comments, outside double-quoted strings. `"#e8f0ff"` is valid inside a string.
-  `//` comments are NOT supported.
+- Line comments `#` or `//` outside double-quoted strings. `"#e8f0ff"` is valid inside a string.
+  A single `/` stays division (e.g. `d/2`); `//` outside strings comments to end of line.
 - One statement per line; a trailing `;` is tolerated.
 - Multi-line continuation: a statement spans lines only when the current line (after stripping
   `#` comment and trimming trailing spaces) ends with `|>`, or the next trimmed line starts with
@@ -126,6 +126,10 @@ Operators work both as pipe stage `a |> op(...)` and as function `op(a, ...)`.
 | `radial(count, radius=0)` | — | `count` rotated copies around Z: placed at `+radius` along local X then rotated by `k*360/count` degrees. |
 | `place_z0(z=0)` | `align_z0` | Shifts mesh vertically so min-Z equals `z`. |
 | `center()` | — | Translates mesh so bbox center is `(0,0,0)`. |
+| `subdivide(levels=1)` | `subdiv` | Catmull-Clark subdivision surface. Each level replaces every triangle with three quads (six triangles), so `tris x6` per level; closed shells stay watertight and shrink toward the limit surface. `levels` is clamped to 1..3. |
+| `uv(padding=0.01)` | — | Smart-project UV unwrap. Faces are box-projected along their dominant normal, coplanar edge-neighbours are grouped into islands, islands are shelf-packed into 1x1 UV space with `padding` between them. Produces a corner-domain UV layer (`3 x tris` pairs) that exports to glTF `TEXCOORD_0`; geometry, hash and watertightness are unchanged. Boolean/subdivide/array drop the layer, so call `uv()` last. |
+| `inset(amount=0.05)` | --- | Polygon inset. Every face shrinks by `amount` (measured perpendicular to its edges, clamped to 45% of the shorter edge) and a quad band bridges the old boundary, so the silhouette does not move while each face gets its own editable border. Runs on the polygon kernel: the input is welded (boolean T-junctions) and straight-run vertices are dissolved first. Output stays watertight and keeps volume. |
+| `bevel(amount=0.02, segments=1)` | --- | Polygon bevel. Every face is inset, every manifold edge becomes a strip that arcs from one side to the other through a point offset by `amount` along the edge, and every original vertex closes with an angle-sorted patch. `segments=1` is a hard chamfer, higher counts round the profile through a quadratic Bezier (the apices are interior points of the strip, corners include them, so the result stays closed). Edge strips and corner patches are real polygons, so loop/quad topology survives for further editing. |
 | `material(preset="plastic", color="", metallic=..., roughness=...)` | — | Preset material; also positional `material("steel")`. `color=` overrides base color as hex `"#rrggbb"` or `(r,g,b)` floats 0..1. `metallic=` / `roughness=` override preset values in 0..1. Unknown preset without explicit color → `E_VALUE` listing presets. |
 | `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))` | — | Sets RGB color 0..1 on material; keeps metallic/roughness. |
 
