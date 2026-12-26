@@ -75,6 +75,9 @@ check max_tris=3000
 | `polygon(sides, radius, height)` | sides ≥ 3 |
 | `extrude(points, height)` | 2D polygon list, concave via ear-clipping |
 | `gear(teeth, module, height, bore=0)` | basic trapezoidal profile gear; verify before use |
+| `rounded_box(width, depth, height, radius, segments=2)` | alias `bevel_box`; beveled/rounded box |
+| `revolve(profile, segments=32)` | alias `lathe`; `profile=[(r,z), ...]` bottom→top around +Z |
+| `sweep(profile, path)` | alias `tube`; closed 2D profile swept along 3D polyline |
 
 ### Operators (pipe stage or function call)
 
@@ -86,6 +89,9 @@ check max_tris=3000
 `subdivide(levels=1)` (alias `subdiv`, Catmull-Clark; `tris x6` per level, stays watertight),
 `inset(amount=0.05)` (polygon inset, silhouette unchanged), `bevel(amount=0.02, segments=1)` (real chamfer/rounded bevel on the polygon kernel),
 `uv(padding=0.01)` (smart-project UV unwrap, exports glTF `TEXCOORD_0`; call it last),
+`smooth(iterations=2, factor=0.35)` (Taubin smoothing, topology/UV preserved),
+`decimate(ratio=0.5)` (watertight grid-clustering LOD), `weld(distance=0.001)` (merge near verts),
+`hollow(thickness=1.0)` (alias `solidify`, inverted inner shell), `flip()`, `recalc()` (alias `recalc_normals`, consistent outward winding),
 `material(preset="plastic", color="", metallic=..., roughness=...)`,
 `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))`.
 
@@ -131,3 +137,19 @@ Queries: `volume(m)`, `area(m)`, `tris(m)`.
 - `docs/architecture.md` — module map, CSG caveats, determinism, performance
 - `docs/mcp.md` — MCP protocol and tool tables
 - `skills/vbuilder/scenes.md` — practical part recipes with verification commands
+
+### Blender-style add-ons (`vbuilder addon`)
+
+Bundled native `.wang` add-ons in `examples/addons/` with category/panel/hotkey metadata:
+`quick_hardsurface`, `blender_lod_chain`, `blender_character_sockets`, `blender_modifier_stack`.
+
+```powershell
+vbuilder addon list --json
+vbuilder addon catalog --json
+vbuilder plugin grant quick_hardsurface script:eval,log   # consent is never auto-granted
+vbuilder addon run quick_hardsurface --args '{"width":80}' --json
+```
+
+MCP tools: `addon_list`, `addon_catalog`, `addon_info`, `addon_run` + add-on-contributed
+`mcpTools`. GUI **Plug** tab lists every add-on with its hotkey and runs it on click.
+See [docs/addons.md](../../docs/addons.md) and [docs/blender-comparison.md](../../docs/blender-comparison.md).

@@ -290,3 +290,17 @@ spec`。脚本导出的 GLB 带 PBR 材质、完成 Z-up→Y-up 转换并写入 
 - **插件（借鉴 OpenIDEA）**：默认原生 `.wang` 源码热加载/热卸载，可选纯 Wang WASM v1 沙箱；能力风险 + 授权账本（`.vbuilder/grants.json`），支持 git/HTTP 安装与溯源（`vbuilder plugin install <url>` / `update` / `uninstall` / `sources`）。见 [docs/plugins.md](docs/plugins.md)。
 - **代理精确修改 + 人机共存**：`vbuilder scene_state` / `patch` / `session` CLI 与 MCP 工具按 `let` / `part` / `stage` / `check` 精确定位，用 `base_rev` CAS 与 NDJSON 日志防覆盖；GUI Outline 同步显示行号。
 - **游戏坐标系与动画样例**：`vbuilder spec coords`、`vbuilder export --target blackengine|unity|ue5`、`vbuilder asset human|tilekit|weapon`、`vbuilder compare blender`。已验证样例：`examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json`（46 水密部件、23 关节、3 段 glTF 动画、8 个布料/发丝模拟部件、3 胶囊碰撞体）和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
+
+## v0.6.0 — Blender 级建模算子 + 插件包（生产可用）
+
+- **Blender 风格算子**（`src/BlenderOps.wang`，严格水密门禁）：
+  `rounded_box`、`revolve`/`lathe`、`sweep`/`tube`、`bevel`、`inset`、`subdivide`、
+  `smooth`（Taubin）、`decimate`（水密 LOD）、`weld`、`flip`、`recalc`、`hollow`/`solidify`、`uv`。
+- **Blender 风格插件包**（`vbuilder addon list|info|run|enable|disable|catalog`，MCP `addon_*`）：
+  `examples/addons/` 内置 4 个原生 `.wang` 热加载插件 —— `quick_hardsurface`、
+  `blender_lod_chain`、`blender_character_sockets`、`blender_modifier_stack` —— 带分类、属性面板、
+  快捷键、`.vbuilder` 模板，并对生成脚本做严格水密校验。
+- **参考 Blender 的原生 GUI**：视图预设（Iso/Front/Top/Right）、Grid/Wire 叠加、带行号 Outliner、
+  6 个属性页（Obj/Mod/Ses/Plug/Comp/Game）、带行号脚本编辑器、CAS 会话修订与日志、一键游戏导出。
+- 文档：[docs/addons.md](docs/addons.md)、[docs/blender-comparison.md](docs/blender-comparison.md)、
+  [docs/cli.md](docs/cli.md)、[docs/spec.md](docs/spec.md)。

@@ -345,3 +345,18 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 - **Plugins (OpenIDEA-inspired)**: native `.wang` hot-reload plugins by default + optional pure-Wang WASM v1 sandbox; capability risk + consent ledger (`.vbuilder/grants.json`), git/HTTP install with provenance (`vbuilder plugin install <url>`, `update`, `uninstall`, `sources`). See [docs/plugins.md](docs/plugins.md).
 - **Precise agent edits + human coexistence**: `vbuilder scene_state` / `patch` / `session` CLI and MCP tools edit exact `let` / `part` / `stage` / `check` lines with `base_rev` CAS and NDJSON journal; GUI outline shows line numbers so humans and agents never clobber each other.
 - **Game coordinates & animated showcases**: `vbuilder spec coords`, `vbuilder export --target blackengine|unity|ue5`, `vbuilder asset human|tilekit|weapon`, `vbuilder compare blender`. Verified examples: `examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json` (46 watertight parts, 23 joints, 3 glTF clips, 8 cloth-sim parts, 3 colliders) and `examples/levels/european_house.vbuilder` (76 watertight parts, 200 cm grid). See [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
+
+## v0.6.0 — Blender-grade modeling kit + add-ons (production)
+
+- **Blender-style operators** (`src/BlenderOps.wang`, strict watertight gate):
+  `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
+  `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
+- **Blender-style add-ons** (`vbuilder addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
+  four bundled native `.wang` hot-reload add-ons in `examples/addons/` — `quick_hardsurface`,
+  `blender_lod_chain`, `blender_character_sockets`, `blender_modifier_stack` — with category,
+  properties panel, hotkey, `.vbuilder` templates and strict verification of generated scripts.
+- **Blender-inspired native GUI**: viewport view presets (Iso/Front/Top/Right), Grid/Wire overlays,
+  Outliner with line numbers, 6 Properties tabs (Obj/Mod/Ses/Plug/Comp/Game), line-numbered Script
+  Editor, session rev + CAS journal and one-click game export.
+- Docs: [docs/addons.md](docs/addons.md), [docs/blender-comparison.md](docs/blender-comparison.md),
+  [docs/cli.md](docs/cli.md), [docs/spec.md](docs/spec.md).

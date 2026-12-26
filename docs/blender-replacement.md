@@ -25,8 +25,8 @@ a DCC suite. Targets in that lane:
 | Blender area | vbuilder today | Gap |
 |---|---|---|
 | Solid modelling, booleans | BVH parity kernel default, 16/17 strict bench, exact volumes | `pipe_tee` seams; kernel loses to BSP on 20-hole parts |
-| Primitives, extrude, revolve, sweep | yes (pipe DSL) | loft, bevel with profile, bridge loops |
-| Mesh editing ops | mirror, transform, merge, simplify, **Catmull-Clark `subdivide(levels=1..3)`** | loop cut, knife, inset, bevel profile, edge slide, sculpt |
+| Primitives, extrude, revolve, sweep | yes (pipe DSL: `rounded_box`, `revolve`, `sweep`) | loft with arbitrary sections, Bezier handles |
+| Mesh editing ops | mirror, transform, weld, **`inset` / `bevel` / `smooth` / `decimate` / `hollow` / `recalc`**, Catmull-Clark `subdivide(levels=1..3)` | interactive loop cut, knife, edge slide, sculpt |
 
 `subdivide` is a CLI capability, not an editor button: `part "rounded" = box(width=2, depth=2, height=2) |> subdivide(levels=2)`
 run through `vbuilder eval` / `trace` / MCP gives the limit-surface blob in
@@ -39,7 +39,7 @@ so boolean-then-subdivide needs a quad-friendly retopo step first.
 | Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | graph editor, NLA, blend trees |
 | Rendering | preview raster (GUI) | path tracing, GI, denoise — out of scope for the pipeline tool |
 | Scene assembly | parts, pipelines, collections in the DSL | instancing, LOD, prefab variants |
-| Scripting | the `.vbuilder` DSL + MCP | Python-level ecosystem, addons |
+| Scripting / add-ons | `.vbuilder` DSL + MCP + native `.wang` / WASM plugins + 4 bundled Blender-style add-ons (`vbuilder addon`) | Python bpy add-on ecosystem |
 | Video / VSE / compositor | none | out of scope |
 
 Rows marked out of scope are deliberate: a path tracer and a video editor are separate products,
@@ -53,9 +53,10 @@ and pretending otherwise would cost the modelling kernel the speed that is the w
    distance test). Gate: 17/17 strict, then delete `Csg.wang`'s BSP path and `repair_mesh`.
 2. **Kill the per-boolean probe cost** (`pegboard` 2047 ms vs 163 ms): the input ceiling and the
    watertight probe are the remaining tax; with (1) they should both disappear.
-3. **UV unwrap + image materials**: needed before anyone can use vbuilder output in an engine
-   without opening another tool.
-4. **Editable mesh ops** the DSL still lacks: inset, bevel with profile, edge loops.
+3. **Image materials / texture baking**: `uv()` smart project + glTF `TEXCOORD_0` are shipped;
+   image-texture PBR remains a roadmap item.
+4. **Interactive edit-mode ops**: deterministic `inset` / `bevel` / `weld` / `smooth` / `decimate`
+   / `hollow` / `recalc` are shipped; interactive loop cut / knife / edge slide remain GUI work.
 5. **Animation graph**: NLA-style clip stacking, blend trees, morph targets.
 
 Step 1 is the only one that blocks deleting the old kernel, and it is where the remaining work

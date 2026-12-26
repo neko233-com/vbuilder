@@ -141,6 +141,7 @@ Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI ma
 | `src/Patch.wang` / `src/Session.wang` | Precise semantic script patch engine + per-script CAS revision/journal for GUI/agent coexistence. |
 | `src/Coords.wang` / `src/ExportGame.wang` / `src/GameAnim.wang` | glTF 2.0 canonical coordinate standard + one-click Unity/UE5/BlackEngine export; glTF keyframe animation baker. |
 | `src/GameAssets.wang` / `src/BlenderCompare.wang` | Human/anime character blockouts with sockets, modular level tile kit + European townhouse, honest Blender capability matrix. |
+| `src/BlenderOps.wang` / `src/Addons.wang` | Blender-grade watertight operators (`rounded_box`, `revolve`, `sweep`, `smooth`, `decimate`, `weld`, `flip`, `recalc`, `hollow`) + Blender-style add-on catalog/discovery over the plugin host (`vbuilder addon`, MCP `addon_*`, GUI Plug tab); bundled add-ons in `examples/addons/`. |
 | `editors/vscode/` | Zero-npm VS Code extension (language id `vbuilder-pipe`, `.vbuilder` only) talking to `vbuilder lsp --stdio`; packaged to `.vsix` by pure pwsh 7 `scripts/build-vsix.ps1`. |
 
 ## Ownership and spec sync rules

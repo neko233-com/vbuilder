@@ -220,3 +220,13 @@ is a real human workspace, not just a viewer:
 - **Blender comparison**: `vbuilder compare blender [--json]`, `vbuilder spec blender`,
   or [docs/blender-comparison.md](blender-comparison.md) — 33 capability domains honestly
   classified as `native`, `partial`, or `not-goal`, generated from `src/BlenderCompare.wang`.
+
+## 9. Blender-style add-on pack (`vbuilder addon`)
+
+The plugin host also understands the `blenderAddon` contribution block (`category`, `panel`,
+`hotkey`, `templates`) so Blender-style add-ons are first-class citizens. Four native `.wang`
+add-ons ship in `examples/addons/`: `quick_hardsurface`, `blender_lod_chain`,
+`blender_character_sockets`, `blender_modifier_stack`. They appear in the GUI **Plug** tab
+with hotkeys and can be run directly from the GUI, `vbuilder addon run <id>`, or MCP
+`addon_run`. Consent rules are identical to all plugins: no capability is auto-granted.
+Full guide: [docs/addons.md](addons.md).

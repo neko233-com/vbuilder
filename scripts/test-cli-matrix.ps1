@@ -441,7 +441,7 @@ if ($allParsed -and $respLines.Count -eq 9) {
     Add-Check 'MCP initialize result' ($null -ne $byId[1].result -and $byId[1].result.capabilities.tools -ne $null) ($byId[1] | ConvertTo-Json -Compress -Depth 10)
     $toolNames = @($byId[2].result.tools | ForEach-Object { $_.name } | Sort-Object)
     $core6 = @('eval','inspect','render','spec','trace','verify')
-    Add-Check 'MCP tools/list includes core 6 + agent/plugin tools' ((($core6 | Where-Object { $_ -notin $toolNames }).Count -eq 0) -and ($toolNames -contains 'patch') -and ($toolNames -contains 'plugin_call')) ($toolNames -join ',')
+    Add-Check 'MCP tools/list includes core 6 + agent/plugin tools' ((($core6 | Where-Object { $_ -notin $toolNames }).Count -eq 0) -and ($toolNames -contains 'patch') -and ($toolNames -contains 'plugin_call') -and ($toolNames -contains 'addon_list') -and ($toolNames -contains 'addon_run')) ($toolNames -join ',')
     foreach ($id in @(3, 4, 5, 6, 7, 8)) {
         $res = $byId[$id].result
         $c0ok = ($null -ne $res -and $res.isError -eq $false -and @($res.content).Count -ge 1 -and $res.content[0].type -eq 'text' -and -not [string]::IsNullOrWhiteSpace($res.content[0].text))
@@ -552,7 +552,7 @@ Write-Host "=== [12/16] native .wang + WASM plugins, precise patch, session coex
 $pList = Invoke-C @('plugin','list','--json')
 $pListObj = Parse-JsonSafe $pList.out
 $pluginIds = @($pListObj.plugins | ForEach-Object { $_.id } | Sort-Object)
-Add-Check 'plugin list includes native wang + wasm plugins' (($pluginIds -join ',') -eq 'parametric_box,parametric_box_wang') ($pluginIds -join ',')
+Add-Check 'plugin list includes native wang + wasm + 4 addons' (($pluginIds -contains 'parametric_box') -and ($pluginIds -contains 'parametric_box_wang') -and ($pluginIds -contains 'quick_hardsurface') -and ($pluginIds.Count -ge 6)) ($pluginIds -join ',')
 
 $rCap = Invoke-C @('plugin','capabilities','--json')
 $capObj = Parse-JsonSafe $rCap.out
@@ -773,6 +773,83 @@ if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
 }
 
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+Write-Host "=== [16/16] v0.6.0 Blender-grade operators + add-on pack + native GUI tabs ==="
+$opsScript = Join-Path $workRoot 'blender_ops.vbuilder'
+$opsLines = @(
+    'units("cm")',
+    'part "lathe" = revolve(profile=[(0,0),(4,0),(4,12),(2,16),(0,16)], segments=24) |> material("brass")',
+    'part "tube" = sweep(profile=[(1,0),(0,1),(-1,0),(0,-1)], path=[(0,0,0),(0,0,10),(10,0,15)]) |> material("steel")',
+    'part "rb" = rounded_box(20, 12, 6, 2, segments=2) |> uv(padding=0.01) |> material("plastic")',
+    'part "sm" = sphere(6, 20, 10) |> smooth(iterations=2, factor=0.35)',
+    'part "dec" = sphere(6, 24, 12) |> decimate(ratio=0.5)',
+    'part "hl" = box(10, 10, 10) |> hollow(thickness=1.2)',
+    'part "rc" = box(4, 4, 4) |> flip() |> recalc()',
+    'check watertight'
+)
+Set-Content -LiteralPath $opsScript -Encoding UTF8 -Value ($opsLines -join "`n")
+$rOps = Invoke-C @('verify',$opsScript,'--scene','--strict','--json')
+$opsObj = Parse-JsonSafe $rOps.out
+Add-Check 'v0.6.0 Blender operators strict watertight' ($rOps.rc -eq 0 -and $opsObj.ok -eq $true -and ($opsObj.parts.PSObject.Properties.Name.Count -eq 7)) $rOps.out
+$opsGlb = Join-Path $workRoot 'blender_ops.glb'
+$rOpsE = Invoke-C @('export',$opsScript,'--target','blackengine','--out',$opsGlb,'--json')
+Add-Check 'revolve/sweep/rounded_box/hollow export to game GLB' ($rOpsE.rc -eq 0 -and (Parse-JsonSafe $rOpsE.out).ok -eq $true -and (Test-Path -LiteralPath $opsGlb)) $rOpsE.out
+if (Test-Path -LiteralPath $beInspect -PathType Leaf) {
+    $beOps = Invoke-C @($opsGlb) -Exe $beInspect
+    $beOpsObj = Parse-JsonSafe $beOps.out
+    Add-Check 'BlackEngine GltfInspect accepts v0.6.0 operator mesh' ($beOps.rc -eq 0 -and $beOpsObj.ok -eq $true -and $beOpsObj.meshes -eq 7) $beOps.out
+}
+
+$rSpecAddons = Invoke-C @('spec','--topic','addons','--json')
+$saObj = Parse-JsonSafe $rSpecAddons.out
+Add-Check 'spec --topic addons --json' ($rSpecAddons.rc -eq 0 -and $saObj.ok -eq $true -and $saObj.version -eq '0.6.0') $rSpecAddons.out
+$rCat = Invoke-C @('addon','catalog','--json')
+$catObj = Parse-JsonSafe $rCat.out
+Add-Check 'addon catalog Blender operator mapping' ($rCat.rc -eq 0 -and $catObj.ok -eq $true -and @($catObj.rows).Count -ge 18) $rCat.out
+$rAddons = Invoke-C @('addon','list','--json')
+$addonObj = Parse-JsonSafe $rAddons.out
+Add-Check 'addon list discovers bundled Blender-style add-ons' ($rAddons.rc -eq 0 -and $addonObj.ok -eq $true -and $addonObj.count -ge 4) $rAddons.out
+$addonNames = @($addonObj.addons | ForEach-Object { $_.id })
+foreach ($aid in @('quick_hardsurface','blender_lod_chain','blender_character_sockets','blender_modifier_stack')) {
+    $rInfo = Invoke-C @('addon','info',$aid,'--json')
+    $iObj = Parse-JsonSafe $rInfo.out
+    Add-Check "addon info $aid has category/panel/hotkey" ($rInfo.rc -eq 0 -and $iObj.id -eq $aid -and $iObj.blenderAddon.category -ne '' -and $iObj.blenderAddon.hotkey -ne '') $rInfo.out
+}
+$rDisable = Invoke-C @('addon','disable','quick_hardsurface','--json')
+$rEnable = Invoke-C @('addon','enable','quick_hardsurface','--json')
+Add-Check 'addon enable/disable roundtrip' ($rDisable.rc -eq 0 -and $rEnable.rc -eq 0) ($rEnable.out)
+
+foreach ($aid in $addonNames) {
+    $rGrant = Invoke-C @('plugin','grant',$aid,'script:eval,log','--json')
+    $rRun = Invoke-C @('addon','run',$aid,'--json')
+    $runObj = Parse-JsonSafe $rRun.out
+    Add-Check "addon run $aid generates verified script" ($rGrant.rc -eq 0 -and $rRun.rc -eq 0 -and $runObj.ok -eq $true -and $runObj.result_json.Length -gt 30) $rRun.out
+    $genPath = Join-Path $workRoot ('addon_' + $aid + '.vbuilder')
+    Set-Content -LiteralPath $genPath -Encoding UTF8 -Value $runObj.result_json
+    $rGenV = Invoke-C @('verify',$genPath,'--scene','--strict','--json')
+    Add-Check "generated addon script $aid is strict watertight" ($rGenV.rc -eq 0 -and (Parse-JsonSafe $rGenV.out).ok -eq $true) $rGenV.out
+}
+
+$mcpAddonReqs = @(
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli-matrix","version":"1"}}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"addon_list","arguments":{}}}',
+    '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"addon_catalog","arguments":{}}}',
+    '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"addon_run","arguments":{"id":"quick_hardsurface"}}}'
+)
+$rMcpAddon = Invoke-C @('mcp') -StdinText (($mcpAddonReqs -join "`n") + "`n") -TimeoutOverrideSec 180
+$mcpALines = @($rMcpAddon.out -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+Add-Check 'MCP addon_* tools respond without error' ($rMcpAddon.rc -eq 0 -and $mcpALines.Count -eq 4 -and ($mcpALines | Where-Object { $_.Contains('"isError":true') }).Count -eq 0) $rMcpAddon.out
+
+if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
+    foreach ($t in @(1,2,3,4,5)) {
+        $capT = Join-Path $workRoot ("gui-tab" + $t + ".bmp")
+        $rT = Invoke-C @('examples/bracket.vbuilder','--tab',("$t"),'--capture',$capT,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+        Add-Check "GUI Blender-style Properties tab $t capture" ($rT.rc -eq 0 -and (Test-Path -LiteralPath $capT) -and (Get-Item -LiteralPath $capT).Length -gt 10000) $rT.out
+    }
+}
+
 $elapsedSec = [Math]::Round($script:sumMs / 1000.0, 2)
 $ok = ($script:failures.Count -eq 0)
 $summary = [ordered]@{

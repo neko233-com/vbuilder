@@ -397,3 +397,27 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
 ./build/bin/vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
+
+## 14. `vbuilder addon <list|info|run|enable|disable|catalog>` (Blender-style add-ons)
+
+Add-ons are `plugin.json` manifests with a `blenderAddon` block (category, panel, hotkey, templates)
+discovered under `examples/addons/`, `examples/plugins/`, `plugins/` and `.vbuilder/plugins/`.
+
+| Subcommand | Notes |
+|---|---|
+| `addon list [--json]` | Returns `vbuilder.addon.list/1` with category, panel, hotkey, commands, enabled and consent state. |
+| `addon info <id> [--json]` | Full add-on manifest summary (`plugin_summary_json`). |
+| `addon run <id> [--args JSON] [--json]` | Invokes the primary contributed command; `result_json` contains a verified `.vbuilder` script. |
+| `addon enable|disable <id>` | Shared disabled list in `.vbuilder/plugin-state.json`. |
+| `addon catalog [--json]` | Returns `vbuilder.addon.catalog/1`: honest Blender-to-vbuilder operator/panel mapping. |
+
+Capabilities (`script:eval`, `log`) are never auto-granted; run
+`vbuilder plugin grant <id> script:eval,log` once before `addon run`. MCP exposes
+`addon_list`, `addon_catalog`, `addon_info`, `addon_run` plus each add-on's contributed
+`mcpTools`. See [docs/addons.md](addons.md) and [docs/blender-comparison.md](blender-comparison.md).
+
+### Blender-grade modeling operators (v0.6.0)
+
+`rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`, `smooth`,
+`decimate`, `weld`, `flip`, `recalc`/`recalc_normals`, `hollow`/`solidify`, `uv`.
+Every operator is strict-gate verified; see `docs/spec.md` §5–6 and `docs/addons.md`.

@@ -106,6 +106,9 @@ given Z.
 | `polygon(sides, radius, height)` | Regular `sides`-gon prism; `sides` integer ≥ 3, `radius > 0`, `height > 0`. |
 | `extrude(points, height)` | Extrudes 2D polygon `points=[(x,y), ...]` (CCW or CW accepted; concave supported via ear-clipping; first point auto-deduped if repeated) along local Z from `0` to `height`. Self-intersecting outlines error in strict mode (`E_VALUE`) or warn in `--no-strict`. |
 | `gear(teeth, module, height, bore=0)` | **Basic trapezoidal-tooth gear** from `Primitives.gear` (`teeth ≥ 3`). This is a profile gear, not an involute-precision engineering gear; verify watertightness before use. |
+| `rounded_box(width, depth, height, radius, segments=2)` | Alias `bevel_box`. Beveled/rounded box built on the polygon bevel kernel; `radius` is clamped to 45% of the smallest dimension. |
+| `revolve(profile, segments=32)` | Alias `lathe`. Axisymmetric solid around +Z from `profile=[(r,z), ...]` (2D pairs, bottom→top; `r=0` creates a pole instead of a flat cap). |
+| `sweep(profile, path)` | Alias `tube`. Closed 2D `profile=[(x,y), ...]` swept along a 3D polyline `path=[(x,y,z), ...]` with parallel-transport frames; caps triangulated by ear clipping. |
 
 ## 6. Mesh operators
 
@@ -130,6 +133,12 @@ Operators work both as pipe stage `a |> op(...)` and as function `op(a, ...)`.
 | `uv(padding=0.01)` | — | Smart-project UV unwrap. Faces are box-projected along their dominant normal, coplanar edge-neighbours are grouped into islands, islands are shelf-packed into 1x1 UV space with `padding` between them. Produces a corner-domain UV layer (`3 x tris` pairs) that exports to glTF `TEXCOORD_0`; geometry, hash and watertightness are unchanged. Boolean/subdivide/array drop the layer, so call `uv()` last. |
 | `inset(amount=0.05)` | --- | Polygon inset. Every face shrinks by `amount` (measured perpendicular to its edges, clamped to 45% of the shorter edge) and a quad band bridges the old boundary, so the silhouette does not move while each face gets its own editable border. Runs on the polygon kernel: the input is welded (boolean T-junctions) and straight-run vertices are dissolved first. Output stays watertight and keeps volume. |
 | `bevel(amount=0.02, segments=1)` | --- | Polygon bevel. Every face is inset, every manifold edge becomes a strip that arcs from one side to the other through a point offset by `amount` along the edge, and every original vertex closes with an angle-sorted patch. `segments=1` is a hard chamfer, higher counts round the profile through a quadratic Bezier (the apices are interior points of the strip, corners include them, so the result stays closed). Edge strips and corner patches are real polygons, so loop/quad topology survives for further editing. |
+| `smooth(iterations=2, factor=0.35)` | — | Taubin λ/μ vertex smoothing (λ=`factor`, μ=−1.06λ) using area-uniform neighbor averages. Shrinkage-free; topology, winding, UV order and watertightness are preserved. |
+| `decimate(ratio=0.5)` | — | Watertight LOD reduction via uniform 3D grid vertex clustering (cell derived from bbox and `ratio`, clamped to 0.05..1). Rejects topology-breaking collapses by returning the unmodified mesh (strict gate stays authoritative). |
+| `weld(distance=0.001)` | — | Spatial-hash union-find merge of near-coincident vertices within `distance` (T-junction / seam cleanup); drops degenerate triangles. |
+| `flip()` | — | Reverse every triangle's winding and reorder corner UVs accordingly. |
+| `recalc()` | `recalc_normals` | BFS consistent-orientation repair over welded-edge adjacency, then outward orientation via positive signed volume. |
+| `hollow(thickness=1.0)` | `solidify` | Closed-solid shelling: offsets an inverted inner skin inward along welded vertex normals and joins it with the outer skin (watertight 2-component shell with positive volume). Falls back unchanged if the offset self-intersects. |
 | `material(preset="plastic", color="", metallic=..., roughness=...)` | — | Preset material; also positional `material("steel")`. `color=` overrides base color as hex `"#rrggbb"` or `(r,g,b)` floats 0..1. `metallic=` / `roughness=` override preset values in 0..1. Unknown preset without explicit color → `E_VALUE` listing presets. |
 | `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))` | — | Sets RGB color 0..1 on material; keeps metallic/roughness. |
 
