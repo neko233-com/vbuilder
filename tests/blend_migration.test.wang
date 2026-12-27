@@ -1,0 +1,973 @@
+// Synthetic .blend migration fixtures. No binary files are checked in; all
+// files are generated under build/test-out and cover compressed input,
+// hierarchy/instances, modifiers, materials/textures and rig metadata.
+import "../src/BlendFile.wang" as file;
+import "../src/BlendMesh.wang" as blend;
+import "../src/BlendProject.wang" as jobs;
+import "../src/Formats.wang" as fmt;
+import "../src/Engine.wang" as eng;
+import "../src/ProjectFile.wang" as project;
+import "../src/FsUtil.wang" as files;
+import "../src/EditJson.wang" as j;
+import binary;
+import binary_float;
+import checksum;
+
+fn has_token(arr:json, token:string) -> bool {
+    for i in 0..Json.Len(arr) {
+        if (Json.AsString(j.row(arr,i))==token) { return true; }
+    }
+    return false;
+}
+
+fn has_degraded(arr:json, kind:string, status:string) -> bool {
+    for i in 0..Json.Len(arr) {
+        let row=j.row(arr,i);
+        if (j.text(row,"kind")==kind && j.text(row,"status")==status) { return true; }
+    }
+    return false;
+}
+
+fn find_row(rows:json, key:string, value:string) -> json {
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,key)==value) { return row; }
+    }
+    return Json.Null();
+}
+
+class Fx {
+    data: bytes;
+    p: int32;
+    sizes: Map<string,int32>;
+    structs: List<string>;
+    specs: Map<string,string>;
+    names: List<string>;
+    types: List<string>;
+
+    fn field_size(typ:string, raw:string) -> int32 {
+        var unit:int32=8;
+        if (!raw.StartsWith("*") && !raw.StartsWith("(*")) { unit=self.sizes.Get(typ); }
+        var mult:int32=1;
+        var k:int32=0;
+        while (k<raw.Len()) {
+            if (raw.Substr(k,1)=="[") {
+                k+=1;
+                var n:int32=0;
+                while (k<raw.Len() && raw.Substr(k,1)!="]") {
+                    let c=raw.AsBytes()[k] as int32;
+                    n=n*10+(c-48);
+                    k+=1;
+                }
+                if (n>0) { mult*=n; }
+            }
+            k+=1;
+        }
+        return unit*mult;
+    }
+    fn define(name:string, spec:string) {
+        let tokens=spec.Split("|");
+        var total:int32=0;
+        for i in 0..tokens.Len() {
+            let parts=tokens.Get(i).Split(" ");
+            total+=self.field_size(parts.Get(0),parts.Get(1));
+        }
+        self.sizes.Set(name,total);
+        self.structs.Push(name);
+        self.specs.Set(name,spec);
+    }
+    fn raw_name(raw:string) -> string {
+        var out="";
+        var k:int32=0;
+        while (k<raw.Len()) {
+            let ch=raw.Substr(k,1);
+            if (ch=="[") { break; }
+            if (ch!="*") { out=out+ch; }
+            k+=1;
+        }
+        return out;
+    }
+    fn field_offset(struct_name:string, field:string) -> int32 {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        var off:int32=0;
+        for i in 0..tokens.Len() {
+            let parts=tokens.Get(i).Split(" ");
+            let typ=parts.Get(0); let raw=parts.Get(1);
+            if (self.raw_name(raw)==field) { return off; }
+            off+=self.field_size(typ,raw);
+        }
+        return -1;
+    }
+    fn struct_index(name:string) -> int32 {
+        for i in 0..self.structs.Len() { if (self.structs.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn type_index(name:string) -> int32 {
+        for i in 0..self.types.Len() { if (self.types.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn name_index(raw:string) -> int32 {
+        for i in 0..self.names.Len() { if (self.names.Get(i)==raw) { return i; } }
+        Assert(false); return -1;
+    }
+    fn add_name(s:string) {
+        if (!self.names.Contains(s)) { self.names.Push(s); }
+    }
+    fn put_text(text:string) {
+        let b=text.AsBytes();
+        binary.copy(self.data,self.p,b,0,b.Len());
+        self.p+=b.Len();
+    }
+    fn align(start:int32) { self.p+=(4-(self.p-start)%4)%4; }
+    fn num(x:int32) { binary.write_le(self.data,self.p,4,x as int64); self.p+=4; }
+    fn small(x:int32) { binary.write_le(self.data,self.p,2,x as int64); self.p+=2; }
+    fn ptr(id:int32) {
+        binary.write_le(self.data,self.p,4,id as int64);
+        if (id>0) { binary.write_le(self.data,self.p+4,4,0x1234); } else { binary.write_le(self.data,self.p+4,4,0); }
+        self.p+=8;
+    }
+    fn block(code:string, id:int32, dna:int32, size:int32, count:int32) {
+        self.put_text(code);
+        self.p += 4-code.Len();
+        self.num(dna); self.ptr(id); self.num(size); self.num(0); self.num(count); self.num(0);
+    }
+    fn emit(code:string, id:int32, struct_name:string, size:int32, count:int32) -> int32 {
+        self.block(code,id,self.struct_index(struct_name),size,count);
+        let base=self.p;
+        self.p+=size;
+        return base;
+    }
+    fn write_num_at(pos:int32, width:int32, value:int64) { binary.write_le(self.data,pos,width,value); }
+    fn set_int(base:int32, struct_name:string, field:string, value:int32) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        let parts=self.field_token(struct_name,field).Split(" ");
+        let width=self.field_size(parts.Get(0),parts.Get(1));
+        binary.write_le(self.data,base+off,width,value as int64);
+    }
+    fn field_token(struct_name:string, field:string) -> string {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        for i in 0..tokens.Len() {
+            let tok=tokens.Get(i);
+            let parts=tok.Split(" ");
+            if (self.raw_name(parts.Get(1))==field) { return tok; }
+        }
+        Assert(false); return "";
+    }
+    fn set_float(base:int32, struct_name:string, field:string, value:float64) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,value as float32);
+    }
+    fn set_pointer(base:int32, struct_name:string, field:string, id:int32) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        binary.write_le(self.data,base+off,4,id as int64);
+        if (id>0) { binary.write_le(self.data,base+off+4,4,0x1234); } else { binary.write_le(self.data,base+off+4,4,0); }
+    }
+    fn set_text(base:int32, struct_name:string, field:string, text:string) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        let b=text.AsBytes();
+        binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_id(base:int32, text:string) {
+        let off=self.field_offset("ID","name");
+        Assert(off>=0);
+        let b=text.AsBytes();
+        binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_vec3(base:int32, struct_name:string, field:string, x:float64, y:float64, z:float64) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,x as float32);
+        binary_float.write_float32_le(self.data,base+off+4,y as float32);
+        binary_float.write_float32_le(self.data,base+off+8,z as float32);
+    }
+    fn set_float_at(pos:int32, value:float64) {
+        binary_float.write_float32_le(self.data,pos,value as float32);
+    }
+    fn set_list(base:int32, struct_name:string, field:string, first_id:int32, last_id:int32) {
+        let off=self.field_offset(struct_name,field);
+        Assert(off>=0);
+        binary.write_le(self.data,base+off,4,first_id as int64);
+        binary.write_le(self.data,base+off+4,4,0);
+        if (first_id>0) { binary.write_le(self.data,base+off+4,4,0x1234); }
+        binary.write_le(self.data,base+off+8,4,last_id as int64);
+        binary.write_le(self.data,base+off+12,4,0);
+        if (last_id>0) { binary.write_le(self.data,base+off+12,4,0x1234); }
+    }
+    fn setup() {
+        self.define("ID","char name[16]");
+        self.define("ListBase","void *first|void *last");
+        self.define("UnitSettings","float scale_length|int pad");
+        self.define("Collection","ID id|ListBase gobject|ListBase children");
+        self.define("CollectionObject","void *next|void *prev|Object *ob");
+        self.define("CollectionChild","void *next|void *prev|Collection *collection");
+        self.define("Material","ID id|float r|float g|float b|float metallic|float roughness|int pad|ListBase mtex|void *nodetree");
+        self.define("MTex","MTex *next|MTex *prev|int mapto|int pad|Tex *tex");
+        self.define("Tex","ID id|Image *ima|int type");
+        self.define("Image","ID id|char filepath[128]|char filepath_raw[128]|int source|ListBase packedfiles");
+        self.define("ModifierData","ModifierData *next|ModifierData *prev|int type|int mode|short flag|short pad|char name[64]");
+        self.define("MirrorModifierData","ModifierData modifier|Object *mirror_ob|short flag|short axis|short pad2|float merge_threshold");
+        self.define("ArrayModifierData","ModifierData modifier|Object *offset_ob|float offset[3]|float constant_offset_displace[3]|float relative_offset_displace[3]|float scale[3]|int count|int use_constant_offset|int use_relative_offset|int use_object_offset");
+        self.define("BevelModifierData","ModifierData modifier|float width|int segments");
+        self.define("bDeformGroup","bDeformGroup *next|bDeformGroup *prev|char name[64]");
+        self.define("MDeformWeight","int def_nr|float weight");
+        self.define("MDeformVert","int totweight|MDeformWeight *dw");
+        self.define("MVert","int pad|float co[3]");
+        self.define("MLoop","int e|int v");
+        self.define("MPoly","int totloop|int loopstart|short mat_nr|short pad2");
+        self.define("MLoopUV","float uv[2]");
+        self.define("KeyBlock","KeyBlock *next|KeyBlock *prev|char name[64]");
+        self.define("Key","ID id|ListBase block");
+        self.define("Bone","Bone *next|Bone *prev|char name[64]");
+        self.define("bArmature","ID id|ListBase bonebase");
+        self.define("bAction","ID id");
+        self.define("Mesh","ID id|int totvert|int totpoly|int totloop|int pad|MVert *mvert|MLoop *mloop|MPoly *mpoly|MLoopUV *mloopuv|short totcol|short pad2|short pad3[3]|Material **mat|MDeformVert *dvert|Key *key");
+        self.define("Object","ID id|short type|short rotmode|float loc[3]|void *data|float size[3]|int pad|Object *parent|ListBase modifiers|ListBase defbase");
+        self.define("Scene","ID id|UnitSettings unit|Collection *master_collection");
+    }
+    fn prepare_tables() {
+        let bases:List<string> = ["char","short","int","float","void"];
+        for i in 0..bases.Len() { self.types.Push(bases.Get(i)); }
+        for i in 0..self.structs.Len() { self.types.Push(self.structs.Get(i)); }
+        for s in 0..self.structs.Len() {
+            let tokens=self.specs.Get(self.structs.Get(s)).Split("|");
+            for i in 0..tokens.Len() {
+                let parts=tokens.Get(i).Split(" ");
+                self.add_name(parts.Get(1));
+            }
+        }
+    }
+    fn schema() {
+        self.prepare_tables();
+        let header=self.p;
+        self.block("DNA1",999,0,0,1);
+        let start=self.p;
+        self.put_text("SDNANAME"); self.num(self.names.Len());
+        for i in 0..self.names.Len() { self.put_text(self.names.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TYPE"); self.num(self.types.Len());
+        for i in 0..self.types.Len() { self.put_text(self.types.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TLEN");
+        for i in 0..self.types.Len() {
+            let name=self.types.Get(i);
+            self.small(self.sizes.Get(name));
+        }
+        self.align(start);
+        self.put_text("STRC"); self.num(self.structs.Len());
+        for s in 0..self.structs.Len() {
+            let sname=self.structs.Get(s);
+            let tokens=self.specs.Get(sname).Split("|");
+            self.small(self.type_index(sname));
+            self.small(tokens.Len());
+            for i in 0..tokens.Len() {
+                let parts=tokens.Get(i).Split(" ");
+                self.small(self.type_index(parts.Get(0)));
+                self.small(self.name_index(parts.Get(1)));
+            }
+        }
+        let size=self.p-start;
+        binary.write_le(self.data,header+16,4,size as int64);
+        self.block("ENDB",0,0,0,0);
+    }
+    fn obj_block(id:int32, name:string, kind:int32, data_id:int32, parent_id:int32, dx:float64) -> int32 {
+        let size=self.sizes.Get("Object");
+        let base=self.emit("OB",id,"Object",size,1);
+        self.set_id(base,"OB"+name);
+        self.set_int(base,"Object","type",kind);
+        self.set_int(base,"Object","rotmode",1);
+        self.set_vec3(base,"Object","loc",dx,0.0,0.0);
+        self.set_vec3(base,"Object","size",1.0,1.0,1.0);
+        self.set_pointer(base,"Object","data",data_id);
+        self.set_pointer(base,"Object","parent",parent_id);
+        return base;
+    }
+    fn material_block(id:int32, name:string, first_mtex:int32, nodetree:int32) {
+        let base=self.emit("MA",id,"Material",self.sizes.Get("Material"),1);
+        self.set_id(base,"MA"+name);
+        self.set_float(base,"Material","r",0.8); self.set_float(base,"Material","g",0.2);
+        self.set_float(base,"Material","b",0.1); self.set_float(base,"Material","metallic",0.25);
+        self.set_float(base,"Material","roughness",0.5);
+        self.set_list(base,"Material","mtex",first_mtex,first_mtex);
+        if (nodetree>0) { self.set_pointer(base,"Material","nodetree",nodetree); }
+    }
+    fn mtex_block(id:int32, next_id:int32, prev_id:int32, tex_id:int32) {
+        let base=self.emit("DATA",id,"MTex",self.sizes.Get("MTex"),1);
+        self.set_pointer(base,"MTex","next",next_id);
+        self.set_pointer(base,"MTex","prev",prev_id);
+        self.set_int(base,"MTex","mapto",1);
+        self.set_pointer(base,"MTex","tex",tex_id);
+    }
+    fn tex_block(id:int32, name:string, image_id:int32) {
+        let base=self.emit("TE",id,"Tex",self.sizes.Get("Tex"),1);
+        self.set_id(base,"TE"+name);
+        self.set_pointer(base,"Tex","ima",image_id);
+    }
+    fn image_block(id:int32, name:string, path:string, packed_id:int32) {
+        let base=self.emit("IM",id,"Image",self.sizes.Get("Image"),1);
+        self.set_id(base,"IM"+name);
+        self.set_text(base,"Image","filepath",path);
+        self.set_int(base,"Image","source",2);
+        if (packed_id>0) {
+            let off=self.field_offset("Image","packedfiles");
+            binary.write_le(self.data,base+off,4,packed_id as int64);
+            binary.write_le(self.data,base+off+4,4,0x1234);
+        }
+    }
+    pub fn build() -> bytes {
+        self.sizes.Set("char",1);
+        self.sizes.Set("short",2);
+        self.sizes.Set("int",4);
+        self.sizes.Set("float",4);
+        self.sizes.Set("void",8);
+        self.setup();
+        self.put_text("BLENDER17-01v0503");
+        // Scene first for unit scale.
+        let scbase=self.emit("SC",60,"Scene",self.sizes.Get("Scene"),1);
+        self.set_id(scbase,"SCPlay");
+        let unitoff=self.field_offset("Scene","unit");
+        self.set_float_at(scbase+unitoff,0.5);
+        // Armature data and bones.
+        let arbase=self.emit("AR",11,"bArmature",self.sizes.Get("bArmature"),1);
+        self.set_id(arbase,"ARArm");
+        self.set_list(arbase,"bArmature","bonebase",12,13);
+        let bone12=self.emit("DATA",12,"Bone",self.sizes.Get("Bone"),1);
+        self.set_text(bone12,"Bone","name","Root");
+        self.set_pointer(bone12,"Bone","next",13);
+        let bone13=self.emit("DATA",13,"Bone",self.sizes.Get("Bone"),1);
+        self.set_text(bone13,"Bone","name","Spine");
+        // Armature object (non-mesh parent).
+        let rig=self.obj_block(10,"Rig",25,11,0,0.0);
+        // Body mesh object with modifiers, vertex groups and parent Rig.
+        let body=self.obj_block(1,"Body",1,3,10,0.0);
+        self.set_list(body,"Object","modifiers",70,72);
+        self.set_list(body,"Object","defbase",80,81);
+        let mirror=self.emit("DATA",70,"MirrorModifierData",self.sizes.Get("MirrorModifierData"),1);
+        self.set_text(mirror,"ModifierData","name","MirrorX");
+        self.set_pointer(mirror,"ModifierData","next",71);
+        self.set_int(mirror,"ModifierData","type",5);
+        self.set_int(mirror,"MirrorModifierData","axis",1);
+        self.set_int(mirror,"MirrorModifierData","flag",1);
+        self.set_float(mirror,"MirrorModifierData","merge_threshold",0.5);
+        let arr=self.emit("DATA",71,"ArrayModifierData",self.sizes.Get("ArrayModifierData"),1);
+        self.set_text(arr,"ModifierData","name","ArrayY");
+        self.set_pointer(arr,"ModifierData","prev",70);
+        self.set_pointer(arr,"ModifierData","next",72);
+        self.set_int(arr,"ModifierData","type",12);
+        self.set_vec3(arr,"ArrayModifierData","offset",1.0,0.0,0.0);
+        self.set_vec3(arr,"ArrayModifierData","scale",1.0,1.0,1.0);
+        self.set_int(arr,"ArrayModifierData","count",3);
+        self.set_int(arr,"ArrayModifierData","use_constant_offset",1);
+        let bevel=self.emit("DATA",72,"BevelModifierData",self.sizes.Get("BevelModifierData"),1);
+        self.set_text(bevel,"ModifierData","name","Bevel1");
+        self.set_pointer(bevel,"ModifierData","prev",71);
+        self.set_int(bevel,"ModifierData","type",25);
+        self.set_float(bevel,"BevelModifierData","width",0.1);
+        let vg1=self.emit("DATA",80,"bDeformGroup",self.sizes.Get("bDeformGroup"),1);
+        self.set_text(vg1,"bDeformGroup","name","Armature");
+        self.set_pointer(vg1,"bDeformGroup","next",81);
+        let vg2=self.emit("DATA",81,"bDeformGroup",self.sizes.Get("bDeformGroup"),1);
+        self.set_text(vg2,"bDeformGroup","name","Chest");
+        self.set_pointer(vg2,"bDeformGroup","prev",80);
+        // Mesh and legacy geometry/weight arrays.
+        let mebase=self.emit("ME",3,"Mesh",self.sizes.Get("Mesh"),1);
+        self.set_id(mebase,"MEBody");
+        self.set_int(mebase,"Mesh","totvert",4);
+        self.set_int(mebase,"Mesh","totpoly",1);
+        self.set_int(mebase,"Mesh","totloop",4);
+        self.set_int(mebase,"Mesh","totcol",0);
+        self.set_pointer(mebase,"Mesh","mvert",4);
+        self.set_pointer(mebase,"Mesh","mloop",5);
+        self.set_pointer(mebase,"Mesh","mpoly",6);
+        self.set_pointer(mebase,"Mesh","mloopuv",7);
+        self.set_pointer(mebase,"Mesh","dvert",8);
+        self.set_pointer(mebase,"Mesh","key",30);
+        let mv=self.emit("DATA",4,"MVert",4*self.sizes.Get("MVert"),4);
+        let coords:List<float64> = [0.0,0.0,0.0, 1.0,0.0,0.0, 1.0,1.0,0.0, 0.0,1.0,0.0];
+        for i in 0..4 {
+            let p=mv+i*self.sizes.Get("MVert");
+            let off=self.field_offset("MVert","co");
+            self.set_float_at(p+off,coords.Get(i*3));
+            self.set_float_at(p+off+4,coords.Get(i*3+1));
+            self.set_float_at(p+off+8,coords.Get(i*3+2));
+        }
+        let ml=self.emit("DATA",5,"MLoop",4*self.sizes.Get("MLoop"),4);
+        for i in 0..4 { self.set_int(ml+i*self.sizes.Get("MLoop"),"MLoop","v",i); }
+        let mp=self.emit("DATA",6,"MPoly",self.sizes.Get("MPoly"),1);
+        self.set_int(mp,"MPoly","totloop",4);
+        self.set_int(mp,"MPoly","loopstart",0);
+        let uv=self.emit("DATA",7,"MLoopUV",4*self.sizes.Get("MLoopUV"),4);
+        let uvs:List<float64> = [0.0,0.0, 0.5,0.0, 0.5,0.5, 0.0,0.5];
+        for i in 0..4 {
+            let p=uv+i*self.sizes.Get("MLoopUV");
+            let off=self.field_offset("MLoopUV","uv");
+            self.set_float_at(p+off,uvs.Get(i*2));
+            self.set_float_at(p+off+4,uvs.Get(i*2+1));
+        }
+        let dv=self.emit("DATA",8,"MDeformVert",4*self.sizes.Get("MDeformVert"),4);
+        for i in 0..4 { self.set_int(dv+i*self.sizes.Get("MDeformVert"),"MDeformVert","totweight",1); }
+        // Shared-mesh instance child of Body.
+        self.obj_block(2,"BodyCopy",1,3,1,2.0);
+        // Shape keys linked from Mesh.key.
+        let keybase=self.emit("KE",30,"Key",self.sizes.Get("Key"),1);
+        self.set_id(keybase,"KEShape");
+        self.set_list(keybase,"Key","block",31,32);
+        let kb1=self.emit("DATA",31,"KeyBlock",self.sizes.Get("KeyBlock"),1);
+        self.set_text(kb1,"KeyBlock","name","Basis");
+        self.set_pointer(kb1,"KeyBlock","next",32);
+        let kb2=self.emit("DATA",32,"KeyBlock",self.sizes.Get("KeyBlock"),1);
+        self.set_text(kb2,"KeyBlock","name","Smile");
+        self.set_pointer(kb2,"KeyBlock","prev",31);
+        // Action ID.
+        let acbase=self.emit("AC",40,"bAction",self.sizes.Get("bAction"),1);
+        self.set_id(acbase,"ACWalk");
+        // Materials, texture links and images.
+        self.material_block(41,"Painted",50,0);
+        self.mtex_block(50,0,0,51);
+        self.tex_block(51,"TexA",52);
+        self.image_block(52,"ImgA","//textures/albedo.png",0);
+        self.material_block(42,"PackedMat",53,0);
+        self.mtex_block(53,0,0,54);
+        self.tex_block(54,"TexB",55);
+        self.image_block(55,"ImgB","//textures/packed.png",900);
+        self.material_block(43,"MissingMat",56,0);
+        self.mtex_block(56,0,0,0);
+        self.material_block(44,"NodeMat",0,888);
+        self.image_block(57,"ImgMissing","",0);
+        self.schema();
+        return self.data.Slice(0,self.p);
+    }
+}
+
+fn fixture_bytes() -> bytes {
+    let f=new Fx { data:Bytes.New(65536), p:0, sizes:Map.New(), structs:List.New(), specs:Map.New(), names:List.New(), types:List.New() };
+    return f.build();
+}
+
+fn gz_header(out:bytes, /* ignored */ dummy:int32) {}
+
+fn gzip_stored(data:bytes) -> bytes {
+    Assert(data.Len()<65536);
+    let out=Bytes.New(10+5+data.Len()+8);
+    out[0]=0x1f; out[1]=0x8b; out[2]=8; out[3]=0;
+    out[4]=0; out[5]=0; out[6]=0; out[7]=0; out[8]=0; out[9]=255;
+    out[10]=1;
+    out[11]=(data.Len()%256) as int32;
+    out[12]=(data.Len()/256) as int32;
+    let inv=65535-data.Len();
+    out[13]=(inv%256) as int32;
+    out[14]=(inv/256) as int32;
+    binary.copy(out,15,data,0,data.Len());
+    let p=15+data.Len();
+    binary.write_le(out,p,4,checksum.crc32(data));
+    binary.write_le(out,p+4,4,data.Len() as int64);
+    return out;
+}
+
+class BitOut {
+    data:bytes;
+    bitpos:int32;
+    fn bit(b:int32) {
+        let byte=self.bitpos/8;
+        let off=self.bitpos%8;
+        var place:int32=1;
+        var k:int32=0;
+        while (k<off) { place*=2; k+=1; }
+        if (b!=0) { self.data[byte]=(self.data[byte] as int32)+place; }
+        self.bitpos+=1;
+    }
+    fn bits_lsb(value:int32, count:int32) {
+        var k:int32=0;
+        while (k<count) {
+            let v=value;
+            var place:int32=1;
+            var z:int32=0;
+            while (z<k) { place*=2; z+=1; }
+            self.bit((v/place)%2);
+            k+=1;
+        }
+    }
+    fn code_msb(value:int32, count:int32) {
+        var k:int32=0;
+        while (k<count) {
+            let shift=count-1-k;
+            var place:int32=1;
+            var z:int32=0;
+            while (z<shift) { place*=2; z+=1; }
+            self.bit((value/place)%2);
+            k+=1;
+        }
+    }
+}
+
+fn gzip_fixed(data:bytes) -> bytes {
+    let body=Bytes.New(data.Len()*2+16);
+    let bits=new BitOut { data:body, bitpos:0 };
+    bits.bit(1);
+    bits.bit(1);
+    bits.bit(0);
+    for i in 0..data.Len() {
+        let b=data[i] as int32;
+        if (b<=143) { bits.code_msb(0x30+b,8); }
+        else { bits.code_msb(0x190+(b-144),9); }
+    }
+    bits.code_msb(0,7);
+    let used=(bits.bitpos+7)/8;
+    let out=Bytes.New(10+used+8);
+    out[0]=0x1f; out[1]=0x8b; out[2]=8; out[3]=0;
+    out[4]=0; out[5]=0; out[6]=0; out[7]=0; out[8]=0; out[9]=255;
+    binary.copy(out,10,body,0,used);
+    let p=10+used;
+    binary.write_le(out,p,4,checksum.crc32(data));
+    binary.write_le(out,p+4,4,data.Len() as int64);
+    return out;
+}
+
+fn zstd_raw_rle(data:bytes) -> bytes {
+    let out=Bytes.New(data.Len()*4+4096);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA0;
+    binary.write_le(out,5,4,data.Len() as int64);
+    var p:int32=9;
+    let headers:List<int32> = List.New();
+    let n=data.Len();
+    var pos:int32=0;
+    while (pos<n) {
+        let b=data[pos] as int32;
+        var run:int32=1;
+        while (pos+run<n && run<131072 && (data[pos+run] as int32)==b) { run+=1; }
+        if (run>=8) {
+            headers.Push(p);
+            binary.write_le(out,p,3,(run as int64)*8+2);
+            p+=3;
+            out[p]=(b as int32);
+            p+=1;
+            pos+=run;
+        } else {
+            let start=pos;
+            var raw_len:int32=0;
+            while (pos<n && raw_len<131072) {
+                let c=data[pos] as int32;
+                var r:int32=1;
+                while (pos+r<n && r<131072 && (data[pos+r] as int32)==c) { r+=1; }
+                if (r>=8 && raw_len>0) { break; }
+                var take=r;
+                if (take>131072-raw_len) { take=131072-raw_len; }
+                pos+=take;
+                raw_len+=take;
+            }
+            headers.Push(p);
+            binary.write_le(out,p,3,(raw_len as int64)*8);
+            p+=3;
+            binary.copy(out,p,data,start,raw_len);
+            p+=raw_len;
+        }
+    }
+    let last_pos=headers.Get(headers.Len()-1);
+    let header=binary.read_le(out,last_pos,3);
+    binary.write_le(out,last_pos,3,header+1);
+    return out.Slice(0,p);
+}
+
+fn zstd_bad_compressed_block() -> bytes {
+    let out=Bytes.New(32);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA0;
+    binary.write_le(out,5,4,10);
+    binary.write_le(out,9,3,10*8+2*2+1);
+    return out;
+}
+
+fn zstd_checksum_flag(data:bytes) -> bytes {
+    let out=Bytes.New(32);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA4;
+    binary.write_le(out,5,4,1);
+    binary.write_le(out,9,3,1*8+1);
+    out[12]=0;
+    return out;
+}
+
+fn zstd_dict_flag(data:bytes) -> bytes {
+    let out=Bytes.New(32);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA1;
+    out[5]=5;
+    binary.write_le(out,6,4,1);
+    binary.write_le(out,10,3,1*8+1);
+    out[13]=0;
+    return out;
+}
+
+fn zstd_size_mismatch(data:bytes) -> bytes {
+    let out=Bytes.New(32);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA0;
+    binary.write_le(out,5,4,5);
+    binary.write_le(out,9,3,1*8+1);
+    out[12]=(data[0] as int32);
+    return out;
+}
+
+fn zstd_too_large() -> bytes {
+    let out=Bytes.New(32);
+    out[0]=0x28; out[1]=0xb5; out[2]=0x2f; out[3]=0xfd;
+    out[4]=0xA0;
+    binary.write_le(out,5,4,268435457);
+    binary.write_le(out,9,3,1);
+    out[12]=0;
+    return out;
+}
+
+fn stem(prefix:string) -> string {
+    return "build/test-out/blend-mig-"+prefix+"-"+ToString(Time.NowMs());
+}
+fn passed(o:json) -> bool { return Json.AsBool(Json.Get(o,"ok")); }
+fn problem(o:json) -> string { return j.text(o,"code"); }
+
+@Test fn gzip_fixture_preserves_hash_and_migrates_metadata() {
+    let base=stem("gzip");
+    let raw=fixture_bytes();
+    let gz=gzip_stored(raw);
+    let path=base+".blend";
+    files.write_bytes(path,gz);
+    let expected_hash=Crypto.Sha256Hex(Crypto.HexEncode(gz));
+    let raw_hash=Crypto.Sha256Hex(Crypto.HexEncode(raw));
+    Assert(expected_hash!=raw_hash);
+    let a=file.read(path);
+    Assert(a.error=="" && a.error_code=="");
+    Assert(a.compression=="gzip" && a.uncompressed_size==raw.Len());
+    Assert(a.source_hash==expected_hash && a.source_hash!=raw_hash);
+    Assert(a.version==503);
+    let r=fmt.read_model(path);
+    Assert(r.ok);
+    let info=Json.Parse(r.blend_json);
+    Assert(j.text(info,"mode")=="static-mesh" && j.flag(info,"read_only"));
+    Assert(j.get_int(info,"version_code",-1)==503);
+    Assert(j.text(info,"source_sha256")==expected_hash);
+    Assert(j.text(info,"compression")=="gzip" && j.flag(info,"compressed"));
+    Assert(j.get_int(info,"uncompressed_bytes",-1)==raw.Len());
+    AssertEq(r.parts.Len(),2);
+    AssertEq(j.get_int(info,"objects",-1),3);
+    AssertEq(j.get_int(info,"non_mesh_objects",-1),1);
+    AssertEq(j.get_int(info,"armatures",-1),1);
+    AssertEq(j.get_int(info,"actions",-1),1);
+    // Hierarchy: Rig -> Body -> BodyCopy.
+    let hierarchy=Json.Get(info,"hierarchy");
+    AssertEq(j.get_int(hierarchy,"object_count",-1),3);
+    AssertEq(j.get_int(hierarchy,"root_count",-1),1);
+    AssertEq(j.get_int(hierarchy,"parent_link_count",-1),2);
+    AssertEq(j.get_int(hierarchy,"cycle_count",-1),0);
+    Assert(j.get_int(hierarchy,"nodes[0].parent",-1)==-1);
+    Assert(j.get_int(hierarchy,"nodes[1].parent",-1)==0);
+    Assert(j.get_int(hierarchy,"nodes[2].parent",-1)==1);
+    Assert(j.text(hierarchy,"nodes[0].kind")=="armature");
+    Assert(j.text(hierarchy,"nodes[1].kind")=="mesh");
+    Assert(j.text(hierarchy,"nodes[2].name")=="BodyCopy");
+    Assert(j.get_int(hierarchy,"nodes[2].depth",-1)==2);
+    Assert(j.get_int(hierarchy,"nodes[1].children[0]",-1)==2);
+    Assert(j.get_int(hierarchy,"nodes[2].instance_group",-1)==0);
+    Assert(j.flag(hierarchy,"nodes[2].shared_instance"));
+    Assert(j.flag(hierarchy,"nodes[2].duplicate_instance_reference"));
+    Assert(j.text(hierarchy,"nodes[1].shape_key")=="Shape");
+    Assert(Json.Len(Json.Get(hierarchy,"nodes[1].world_matrix"))==16);
+    // Instances.
+    AssertEq(j.get_int(info,"shared_mesh_groups",-1),1);
+    AssertEq(j.get_int(info,"duplicate_instance_references",-1),1);
+    AssertEq(Json.Len(Json.Get(info,"instance_groups")),1);
+    Assert(j.flag(info,"instance_groups[0].shared"));
+    AssertEq(j.get_int(info,"instance_groups[0].count",-1),2);
+    Assert(j.text(info,"instance_groups[0].objects[0]")=="Body");
+    Assert(j.text(info,"instance_groups[0].objects[1]")=="BodyCopy");
+    AssertEq(Json.Len(Json.Get(info,"instance_groups[0].parts")),2);
+    AssertEq(Json.Len(Json.Get(info,"instances")),2);
+    // Modifiers: Mirror/Array/Bevel are supported; Bevel fixture has no segments (0) so the enabled stack is not fully evaluable.
+    AssertEq(j.get_int(info,"modifier_stacks",-1),1);
+    AssertEq(j.get_int(info,"modifier_count",-1),3);
+    AssertEq(j.get_int(info,"modifiers_supported",-1),3);
+    AssertEq(j.get_int(info,"modifiers_unsupported",-1),0);
+    AssertEq(Json.Len(Json.Get(info,"modifiers")),3);
+    Assert(j.text(info,"modifiers[0].object")=="Body");
+    Assert(j.text(info,"modifiers[0].name")=="MirrorX" && j.text(info,"modifiers[0].type_name")=="Mirror");
+    Assert(j.flag(info,"modifiers[0].supported"));
+    Assert(j.get_int(info,"modifiers[0].settings.axis",-1)==1);
+    Assert(Math.Abs(Json.AsF64(Json.Get(info,"modifiers[0].settings.merge_threshold"))-0.5)<1e-6);
+    Assert(j.text(info,"modifiers[1].name")=="ArrayY" && j.text(info,"modifiers[1].type_name")=="Array");
+    Assert(j.flag(info,"modifiers[1].supported"));
+    Assert(j.get_int(info,"modifiers[1].settings.count",-1)==3);
+    AssertEq(Json.Len(Json.Get(info,"modifiers[1].settings.offset")),3);
+    Assert(j.text(info,"modifiers[2].name")=="Bevel1" && j.text(info,"modifiers[2].type_name")=="Bevel");
+    Assert(j.flag(info,"modifiers[2].supported"));
+    Assert(!j.flag(info,"modifiers[2].enabled"));
+    Assert(j.text(info,"modifiers[2].reason").Contains("disabled"));
+    // Materials, images and textures.
+    AssertEq(j.get_int(info,"material_count",-1),4);
+    AssertEq(j.get_int(info,"image_count",-1),3);
+    AssertEq(j.get_int(info,"texture_count",-1),2);
+    AssertEq(j.get_int(info,"external_images",-1),1);
+    AssertEq(j.get_int(info,"embedded_images",-1),1);
+    AssertEq(j.get_int(info,"missing_images",-1),1);
+    let painted=find_row(Json.Get(info,"material_details"),"name","Painted");
+    Assert(Json.Type(painted)=="object");
+    Assert(j.text(painted,"texture_slots[0].texture")=="TexA");
+    Assert(j.text(painted,"texture_slots[0].image_name")=="ImgA");
+    Assert(j.text(painted,"texture_slots[0].image_path")=="//textures/albedo.png");
+    Assert(j.flag(painted,"texture_slots[0].external") && !j.flag(painted,"texture_slots[0].embedded"));
+    let packed=find_row(Json.Get(info,"material_details"),"name","PackedMat");
+    Assert(j.flag(packed,"texture_slots[0].embedded") && !j.flag(packed,"texture_slots[0].external"));
+    let missing=find_row(Json.Get(info,"material_details"),"name","MissingMat");
+    Assert(j.flag(missing,"texture_slots[0].missing"));
+    let node=find_row(Json.Get(info,"material_details"),"name","NodeMat");
+    Assert(j.flag(node,"node_tree"));
+    let img_missing=find_row(Json.Get(info,"image_details"),"name","ImgMissing");
+    Assert(j.flag(img_missing,"missing"));
+    // Armature, weights, shape keys, actions.
+    AssertEq(j.get_int(info,"armature_data_blocks",-1),1);
+    AssertEq(Json.Len(Json.Get(info,"armature_details")),2);
+    let arm=find_row(Json.Get(info,"armature_details"),"kind","data");
+    Assert(j.text(arm,"name")=="Arm");
+    AssertEq(j.get_int(arm,"bone_count",-1),2);
+    Assert(j.text(arm,"bones[0]")=="Root" && j.text(arm,"bones[1]")=="Spine");
+    AssertEq(j.get_int(info,"weighted_objects",-1),2);
+    let body_weights=find_row(Json.Get(info,"weight_details"),"object","Body");
+    Assert(Json.Type(body_weights)=="object");
+    AssertEq(j.get_int(body_weights,"vertex_group_count",-1),2);
+    Assert(j.text(body_weights,"vertex_groups[0]")=="Armature" && j.text(body_weights,"vertex_groups[1]")=="Chest");
+    Assert(j.flag(body_weights,"weight_data"));
+    AssertEq(j.get_int(body_weights,"weighted_vertices",-1),4);
+    AssertEq(j.get_int(body_weights,"total_weights",-1),4);
+    AssertEq(j.get_int(info,"shape_key_blocks",-1),1);
+    Assert(j.text(info,"shape_key_details[0].name")=="Shape");
+    AssertEq(j.get_int(info,"shape_key_details[0].count",-1),2);
+    Assert(j.text(info,"shape_key_details[0].key_blocks[0]")=="Basis");
+    Assert(j.text(info,"shape_key_details[0].key_blocks[1]")=="Smile");
+    Assert(j.text(info,"action_details[0].name")=="Walk");
+    let deg=Json.Get(info,"degraded");
+    Assert(has_degraded(deg,"modifier","metadata-only"));
+    Assert(has_degraded(deg,"material_nodes","unsupported"));
+    Assert(has_degraded(deg,"image","metadata-only"));
+    Assert(has_degraded(deg,"image","missing"));
+    Assert(has_degraded(deg,"armature","unsupported"));
+    Assert(has_degraded(deg,"weights","unsupported"));
+    Assert(has_degraded(deg,"shape_keys","unsupported"));
+    Assert(has_degraded(deg,"action","unsupported"));
+    Assert(has_degraded(deg,"hierarchy","metadata-only"));
+    Assert(has_degraded(deg,"instances","metadata-only"));
+    // Inspect path.
+    let insp=eng.run_inspect(path,true,true);
+    Assert(insp.ok);
+    let ins=Json.Parse(insp.json_text);
+    Assert(j.text(ins,"blend.compression")=="gzip");
+    Assert(j.text(ins,"blend.source_sha256")==expected_hash);
+    Assert(j.get_int(ins,"blend.modifier_count",-1)==3);
+    Assert(j.text(ins,"warnings[0].code")=="W_BLEND_STATIC");
+    // Preflight + editable project manifest.
+    let dry2=jobs.execute([path,"--dry-run"]);
+    Assert(passed(dry2));
+    let pre=Json.Get(dry2,"preimport");
+    Assert(j.text(pre,"schema")=="vbuilder.import.report/1" && j.text(pre,"format")=="blend");
+    Assert(j.text(pre,"compression")=="gzip" && j.flag(pre,"compressed"));
+    Assert(j.get_int(pre,"uncompressed_bytes",-1)==raw.Len());
+    Assert(j.get_int(pre,"modifier_count",-1)==3);
+    AssertEq(Json.Len(Json.Get(pre,"modifiers")),3);
+    AssertEq(Json.Len(Json.Get(pre,"hierarchy.nodes")),3);
+    AssertEq(Json.Len(Json.Get(pre,"instance_groups")),1);
+    Assert(j.get_int(dry2,"blend_source_scene.duplicate_instance_references",-1)==1);
+    AssertEq(Json.Len(Json.Get(pre,"material_details")),4);
+    AssertEq(Json.Len(Json.Get(pre,"image_details")),3);
+    AssertEq(Json.Len(Json.Get(pre,"texture_details")),2);
+    Assert(j.get_int(pre,"skeleton.joints",-1)==2);
+    Assert(j.text(pre,"skeleton.armature_names[0]")=="Arm");
+    Assert(!j.flag(pre,"skeleton.evaluated"));
+    Assert(j.text(pre,"animation.names[0]")=="Walk");
+    Assert(j.get_int(pre,"textures.images",-1)==3 && j.get_int(pre,"textures.textures",-1)==2);
+    Assert(j.get_int(pre,"textures.external",-1)==1 && j.get_int(pre,"textures.embedded",-1)==1);
+    AssertEq(Json.Len(Json.Get(pre,"missing_dependencies")),2);
+    Assert(j.text(pre,"missing_dependencies[0].kind")=="image");
+    Assert(j.text(pre,"missing_dependencies[0].filename")=="albedo.png");
+    let will=Json.Get(pre,"will_lose_keys");
+    Assert(has_token(will,"modifier_stacks"));
+    Assert(has_token(will,"skeleton"));
+    Assert(has_token(will,"weights"));
+    Assert(has_token(will,"shape_keys"));
+    Assert(has_token(will,"animation"));
+    Assert(has_token(will,"textures"));
+    Assert(has_token(will,"hierarchy"));
+    Assert(has_token(will,"shared_instances"));
+    Assert(has_token(will,"non_mesh_objects"));
+    // Real editable project write and manifest content.
+    let dest=base+".vproject";
+    let entry_path=base+".vbuilder";
+    if (files.exists(dest)) { files.remove_path(dest); }
+    if (files.exists(entry_path)) { files.remove_path(entry_path); }
+    let saved=jobs.execute([path,"-o",dest]);
+    Assert(passed(saved));
+    let manifest=project.read(dest);
+    Assert(manifest.error=="");
+    let bi=Json.Get(manifest.doc,"blenderImport");
+    Assert(j.text(bi,"schema")=="vbuilder.blend.source/1");
+    Assert(j.text(bi,"source_sha256")==expected_hash);
+    Assert(j.text(bi,"compression")=="gzip" && j.flag(bi,"compressed"));
+    Assert(j.get_int(bi,"uncompressed_bytes",-1)==raw.Len());
+    AssertEq(Json.Len(Json.Get(bi,"modifiers")),3);
+    Assert(j.flag(bi,"modifiers[0].supported") && j.flag(bi,"modifiers[2].supported"));
+    AssertEq(Json.Len(Json.Get(bi,"hierarchy.nodes")),3);
+    AssertEq(Json.Len(Json.Get(bi,"instance_groups")),1);
+    AssertEq(Json.Len(Json.Get(bi,"instances")),2);
+    Assert(j.get_int(bi,"duplicate_instance_references",-1)==1);
+    Assert(j.get_int(bi,"shared_mesh_groups",-1)==1);
+    AssertEq(Json.Len(Json.Get(bi,"material_details")),4);
+    AssertEq(Json.Len(Json.Get(bi,"image_details")),3);
+    AssertEq(Json.Len(Json.Get(bi,"armature_details")),2);
+    AssertEq(Json.Len(Json.Get(bi,"weight_details")),2);
+    AssertEq(Json.Len(Json.Get(bi,"shape_key_details")),1);
+    AssertEq(Json.Len(Json.Get(bi,"action_details")),1);
+    Assert(Json.Len(Json.Get(bi,"degraded"))>0);
+    Assert(j.text(bi,"source_scene.schema")=="vbuilder.blend.source_scene/1");
+    AssertEq(Json.Len(Json.Get(bi,"source_scene.nodes")),3);
+    Assert(j.flag(bi,"source_scene.nodes[1].imported"));
+    Assert(j.text(bi,"source_scene.nodes[1].imported_parts[0]")=="Body");
+    Assert(j.text(bi,"source_scene.capabilities.modifiers")=="metadata-only");
+    AssertEq(Json.Len(Json.Get(bi,"parts")),2);
+    Assert(j.get_int(bi,"parts[0].parent",-2)==0);
+    Assert(j.text(bi,"parts[1].parent_name")=="Body");
+    Assert(j.flag(bi,"parts[1].shared_instance"));
+    AssertEq(Json.Len(Json.Get(bi,"parts[0].modifiers")),3);
+    // Dry-run report also carries source_scene and warnings.
+    Assert(Json.Type(Json.Get(dry2,"source_scene"))=="object");
+    let warn=Json.Get(saved,"warnings");
+    Assert(j.text(warn,"[0].code")=="W_BLEND_STATIC");
+    Assert(j.text(warn,"[1].code")=="W_BLEND_DEGRADED");
+}
+
+@Test fn gzip_fixed_huffman_and_malformed_rejection() {
+    let raw=fixture_bytes();
+    let fixed=gzip_fixed(raw);
+    let base=stem("fixed");
+    let path=base+".blend";
+    files.write_bytes(path,fixed);
+    let a=file.read(path);
+    Assert(a.error=="" && a.compression=="gzip" && a.data.Len()==raw.Len());
+    let r=fmt.read_model(path);
+    Assert(r.ok && r.parts.Len()==2);
+    let expected=Crypto.Sha256Hex(Crypto.HexEncode(fixed));
+    Assert(Json.AsString(Json.Get(Json.Parse(r.blend_json),"source_sha256"))==expected);
+    // CRC mismatch.
+    let badcrc=gzip_stored(raw);
+    badcrc[badcrc.Len()-8]=(badcrc[badcrc.Len()-8] as int32)+1;
+    files.write_bytes(path,badcrc);
+    let e1=file.read(path);
+    Assert(e1.error_code=="E_BLEND_GZIP" && e1.error.Contains("gzip") && e1.error.Contains("crc"));
+    Assert(!fmt.read_model(path).ok);
+    // ISIZE mismatch.
+    let badsize=gzip_stored(raw);
+    badsize[badsize.Len()-4]=(badsize[badsize.Len()-4] as int32)+1;
+    files.write_bytes(path,badsize);
+    let e2=file.read(path);
+    Assert(e2.error_code=="E_BLEND_GZIP" && e2.error.Contains("size"));
+    // Truncated and bad method/header.
+    let trunc=gzip_stored(raw);
+    files.write_bytes(path,trunc.Slice(0,trunc.Len()-3));
+    Assert(file.read(path).error_code=="E_BLEND_GZIP");
+    let badmethod=gzip_stored(raw);
+    badmethod[2]=9;
+    files.write_bytes(path,badmethod);
+    Assert(file.read(path).error.Contains("method"));
+    let badflags=gzip_stored(raw);
+    badflags[3]=32;
+    files.write_bytes(path,badflags);
+    Assert(file.read(path).error.Contains("reserved flags"));
+    let trailing=Bytes.New(gzip_stored(raw).Len()+1);
+    let g=gzip_stored(raw);
+    binary.copy(trailing,0,g,0,g.Len());
+    trailing[g.Len()]=0;
+    files.write_bytes(path,trailing);
+    Assert(file.read(path).error.Contains("trailing bytes"));
+    // Truncated gzip magic only (kept compatible with legacy wording).
+    let tiny=Bytes.New(2); tiny[0]=0x1f; tiny[1]=0x8b;
+    files.write_bytes(path,tiny);
+    Assert(fmt.read_model(path).err.Contains("gzip"));
+}
+
+@Test fn zstd_raw_rle_subset_and_capability_errors() {
+    let raw=fixture_bytes();
+    let zs=zstd_raw_rle(raw);
+    let base=stem("zstd");
+    let path=base+".blend";
+    files.write_bytes(path,zs);
+    let a=file.read(path);
+    Assert(a.error=="" && a.compression=="zstd" && a.uncompressed_size==raw.Len());
+    Assert(a.source_hash==Crypto.Sha256Hex(Crypto.HexEncode(zs)));
+    let r=fmt.read_model(path);
+    Assert(r.ok && r.parts.Len()==2);
+    let info=Json.Parse(r.blend_json);
+    Assert(j.text(info,"compression")=="zstd" && j.flag(info,"compressed"));
+    Assert(j.get_int(info,"version_code",-1)==503);
+    AssertEq(j.get_int(info,"modifier_count",-1),3);
+    AssertEq(j.get_int(info,"duplicate_instance_references",-1),1);
+    // Compressed blocks (type 2) are an explicit capability error.
+    files.write_bytes(path,zstd_bad_compressed_block());
+    let ec=file.read(path);
+    Assert(ec.error_code=="E_BLEND_ZSTD_COMPRESSED" && ec.error.Contains("Zstandard"));
+    Assert(ec.error.Contains("compressed blocks"));
+    Assert(!fmt.read_model(path).ok && fmt.read_model(path).err.Contains("Zstandard"));
+    let fail=jobs.execute([path,"--dry-run"]);
+    Assert(!passed(fail) && problem(fail)=="E_BLEND");
+    Assert(j.text(fail,"blend_error.code")=="E_BLEND_ZSTD_COMPRESSED");
+    Assert(j.text(fail,"blend_error.compression")=="zstd");
+    // Checksum flag.
+    files.write_bytes(path,zstd_checksum_flag(raw));
+    let ech=file.read(path);
+    Assert(ech.error_code=="E_BLEND_ZSTD_CHECKSUM" && ech.error.Contains("Zstandard"));
+    // Dictionary flag with non-zero id.
+    files.write_bytes(path,zstd_dict_flag(raw));
+    let ed=file.read(path);
+    Assert(ed.error_code=="E_BLEND_ZSTD_DICTIONARY" && ed.error.Contains("Zstandard"));
+    // Declared size mismatch and oversized frame limit.
+    files.write_bytes(path,zstd_size_mismatch(raw));
+    let em=file.read(path);
+    Assert(em.error_code=="E_BLEND_ZSTD_MALFORMED" && em.error.Contains("Zstandard"));
+    files.write_bytes(path,zstd_too_large());
+    let el=file.read(path);
+    Assert(el.error_code=="E_BLEND_ZSTD_LIMIT" && el.error.Contains("256 MiB"));
+    // Truncated / invalid magic.
+    let trunc=zs.Slice(0,zs.Len()-5);
+    files.write_bytes(path,trunc);
+    Assert(file.read(path).error_code=="E_BLEND_ZSTD_MALFORMED");
+    let badframe=Bytes.New(5);
+    badframe[0]=0x28; badframe[1]=0xb5; badframe[2]=0x2f; badframe[3]=0xfd; badframe[4]=8;
+    files.write_bytes(path,badframe);
+    Assert(file.read(path).error_code=="E_BLEND_ZSTD_MALFORMED");
+}
+
+@Test fn synthetic_5x_large_header_scope_and_report() {
+    let raw=fixture_bytes();
+    let path=stem("5x")+".blend1";
+    files.write_bytes(path,raw);
+    let a=file.read(path);
+    Assert(a.error=="" && a.large && a.version==503 && a.compression=="none");
+    let insp=eng.run_inspect(path,true,true);
+    Assert(insp.ok);
+    let info=Json.Parse(insp.json_text);
+    Assert(j.text(info,"blend.mode")=="static-mesh");
+    Assert(j.flag(info,"blend.read_only"));
+    Assert(j.get_int(info,"blend.version_code",-1)==503);
+    Assert(j.text(info,"blend.compression")=="none" && !j.flag(info,"blend.compressed"));
+    Assert(j.get_int(info,"blend.uncompressed_bytes",-1)==raw.Len());
+    AssertEq(j.get_int(info,"blend.hierarchy.object_count",-1),3);
+    AssertEq(j.get_int(info,"blend.modifier_count",-1),3);
+    Assert(j.text(info,"blend.shape_key_details[0].name")=="Shape");
+    Assert(j.text(info,"blend.action_details[0].name")=="Walk");
+    Assert(j.get_int(info,"blend.armature_data_blocks",-1)==1);
+    Assert(j.get_int(info,"blend.external_images",-1)==1);
+    Assert(j.text(info,"warnings[0].code")=="W_BLEND_STATIC");
+    let dry=jobs.execute([path,"--dry-run"]);
+    Assert(passed(dry));
+    Assert(j.text(dry,"preimport.format")=="blend");
+    Assert(j.text(dry,"preimport.compression")=="none");
+    Assert(j.text(dry,"blend_source_scene.schema")=="vbuilder.blend.source_scene/1");
+    Assert(j.get_int(dry,"blend_source_scene.hierarchy.object_count",-1)==3);
+}

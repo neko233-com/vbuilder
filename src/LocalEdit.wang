@@ -1,0 +1,227 @@
+// Reproducible proportional editing on an indexed rest mesh. One pass over
+// immutable source positions; never weld, reindex, regenerate UVs or touch materials.
+import "Core.wang" as c;
+import "Diagnostics.wang" as diag;
+
+pub class Brush {
+    center: c.V3; radius: float64; hardness: float64;
+    delta: c.V3; scale: c.V3; rotate: c.V3;
+    connected: bool; mirror: string;
+    inflate: float64; smooth: float64;
+}
+
+pub fn brush() -> Brush {
+    return new Brush {
+        center: c.v3(0,0,0), radius: 0, hardness: 0,
+        delta: c.v3(0,0,0), scale: c.v3(1,1,1), rotate: c.v3(0,0,0),
+        connected: false, mirror: "none", inflate: 0, smooth: 0
+    };
+}
+
+pub class Edit {
+    mesh: c.Mesh; error: string;
+    nearest: int32; reflected: int32; weights: List<float64>;
+    selected: int32; moved: int32; max_distance: float64;
+}
+
+fn bounded(v: c.V3) -> bool {
+    return Math.Abs(v.x)<=1e9 && Math.Abs(v.y)<=1e9 && Math.Abs(v.z)<=1e9;
+}
+
+pub fn validate(b: Brush) -> string {
+    if (!(b.radius>0 && b.radius<=1e9)) { return "radius must be positive and <= 1e9"; }
+    if (!(b.hardness>=0 && b.hardness<=1)) { return "core must be a fraction from 0 to 1"; }
+    if (!(Math.Abs(b.inflate)<=1e9)) { return "inflate must be finite and within +/-1e9"; }
+    if (!(b.smooth>=0 && b.smooth<=1)) { return "smooth must be a strength from 0 to 1"; }
+    if (!bounded(b.center) || !bounded(b.delta) || !bounded(b.scale) || !bounded(b.rotate)) {
+        return "vectors must be finite and within +/-1e9";
+    }
+    if (b.scale.x<=0 || b.scale.y<=0 || b.scale.z<=0) { return "scale must be positive on all axes"; }
+    if (b.mirror!="none" && b.mirror!="x" && b.mirror!="y" && b.mirror!="z") {
+        return "mirror must be none, x, y or z";
+    }
+    return "";
+}
+
+fn reflect(v: c.V3, axis: string) -> c.V3 {
+    if (axis=="x") { return c.v3(-v.x,v.y,v.z); }
+    if (axis=="y") { return c.v3(v.x,-v.y,v.z); }
+    return c.v3(v.x,v.y,-v.z);
+}
+
+// Strictly inside the sphere. Smoothstep from the hard core down to zero;
+// evaluate from the rim for good relative precision at tiny influences.
+fn influence(d: float64, b: Brush) -> float64 {
+    if (d>=b.radius) { return 0; }
+    if (d<=b.hardness*b.radius) { return 1; }
+    let t=(b.radius-d)/(b.radius*(1-b.hardness));
+    return t*t*(3-2*t);
+}
+
+fn nearest(m: c.Mesh, center: c.V3) -> int32 {
+    var index: int32 = -1;
+    var best = 0.0;
+    for i in 0..m.vcount() {
+        let r=c.vSub(m.pt(i),center);
+        let d=c.vDot(r,r);
+        if (index<0 || d<best) { index=i; best=d; }
+    }
+    return index;
+}
+
+fn transformed(p: c.V3, b: Brush) -> c.V3 {
+    let r=c.vSub(p,b.center);
+    let scaled=c.v3(r.x*b.scale.x,r.y*b.scale.y,r.z*b.scale.z);
+    let spun=c.vRotEuler(scaled,b.rotate.x,b.rotate.y,b.rotate.z);
+    // Express the edit as displacement, preserving exact identity even far from the origin.
+    return c.vAdd(p,c.vAdd(c.vSub(spun,r),b.delta));
+}
+
+// Accumulate area-weighted normals and the uniform graph Laplacian from the
+// original index buffer. An edge shared by two faces still counts only once.
+class Surface {
+    normals: List<c.V3>; differential: List<c.V3>; degree: List<int32>;
+}
+
+fn surface(m: c.Mesh, b: Brush, active: bool) -> Surface {
+    let s=new Surface { normals:List.New(), differential:List.New(), degree:List.New() };
+    if (!active) { return s; }
+    for i in 0..m.vcount() {
+        s.normals.Push(c.v3(0,0,0));
+        s.differential.Push(c.v3(0,0,0));
+        s.degree.Push(0);
+    }
+    let seen: Map<string,int32> = Map.New();
+    for t in 0..m.tcount() {
+        let start=3*t;
+        let p=m.pt(m.tris.Get(start));
+        let q=m.pt(m.tris.Get(start+1));
+        let r=m.pt(m.tris.Get(start+2));
+        let normal=c.vCross(c.vSub(q,p),c.vSub(r,p));
+        for k in 0..3 {
+            let i=m.tris.Get(start+k);
+            s.normals.Set(i,c.vAdd(s.normals.Get(i),normal));
+            if (b.smooth==0) { continue; }
+            let j=m.tris.Get(start+(k+1)%3);
+            if (i==j) { continue; }
+            var edge=ToString(i)+":"+ToString(j);
+            if (j<i) { edge=ToString(j)+":"+ToString(i); }
+            if (seen.Has(edge)) { continue; }
+            seen.Set(edge,1);
+            let d=c.vSub(m.pt(j),m.pt(i));
+            s.differential.Set(i,c.vAdd(s.differential.Get(i),d));
+            s.differential.Set(j,c.vSub(s.differential.Get(j),d));
+            s.degree.Set(i,s.degree.Get(i)+1);
+            s.degree.Set(j,s.degree.Get(j)+1);
+        }
+    }
+    return s;
+}
+
+fn check_topology(src: c.Mesh, dst: c.Mesh, guard_faces: bool) -> string {
+    // A single brush must not collapse or turn a surface patch inside out.
+    // Rigid rotations by large angles should be separate pipeline stages.
+    if (guard_faces) {
+        for i in 0..src.tcount() {
+            var changed=false;
+            for k in 0..3 {
+                let j=src.tris.Get(i*3+k);
+                if (src.x.Get(j)!=dst.x.Get(j) || src.y.Get(j)!=dst.y.Get(j) || src.z.Get(j)!=dst.z.Get(j)) {
+                    changed=true; break;
+                }
+            }
+            if (!changed) { continue; }
+            if (!(c.vDot(src.fnormal(i),dst.fnormal(i))>0)) {
+                return "unsafe surface edit: face collapsed or turned >=90 degrees; reduce strength";
+            }
+        }
+    }
+    let a=diag.diagnose(src);
+    let b=diag.diagnose(dst);
+    if (!b.finite || a.wverts!=b.wverts || a.edges!=b.edges || a.components!=b.components
+        || a.boundary_edges!=b.boundary_edges || a.non_manifold_edges!=b.non_manifold_edges
+        || a.inconsistent_edges!=b.inconsistent_edges || a.degenerate!=b.degenerate
+        || (a.watertight && (!b.watertight || a.signed_volume*b.signed_volume<=0))) {
+        return "edit changes welded topology, orientation or degeneracy; reduce the transform";
+    }
+    return "";
+}
+
+pub fn apply(m: c.Mesh, b: Brush, probe: bool) -> Edit {
+    let out=new Edit {
+        mesh:m.clone(), error:validate(b), nearest:-1, reflected:-1, weights:List.New(),
+        selected:0, moved:0, max_distance:0.0
+    };
+    if (out.error!="") { return out; }
+    if (m.vcount()==0) { out.error="empty mesh"; return out; }
+    out.nearest=nearest(m,b.center);
+    let mirror=b.mirror!="none";
+    let other=reflect(b.center,b.mirror);
+    if (mirror) { out.reflected=nearest(m,other); }
+    let sculpt=!probe && (b.inflate!=0 || b.smooth!=0);
+    let detail=surface(m,b,sculpt);
+
+    // Components use *index* adjacency. Coincident islands are not welded for selection.
+    let groups=new diag.Uf { p:List.New() };
+    var first: int32 = -1;
+    var second: int32 = -1;
+    if (b.connected) {
+        for i in 0..m.vcount() { groups.p.Push(i); }
+        for i in 0..m.tcount() {
+            groups.join(m.tris.Get(3*i),m.tris.Get(3*i+1));
+            groups.join(m.tris.Get(3*i),m.tris.Get(3*i+2));
+        }
+        first=groups.find(out.nearest);
+        if (mirror) { second=groups.find(out.reflected); }
+    }
+    for i in 0..m.vcount() {
+        let p=m.pt(i);
+        var group: int32 = -1;
+        if (b.connected) { group=groups.find(i); }
+        var d=b.radius;
+        var reflected_d=b.radius;
+        if (group==first) { d=c.vLen(c.vSub(p,b.center)); }
+        if (mirror && group==second) { reflected_d=c.vLen(c.vSub(p,other)); }
+        let amount=influence(Math.Min(d,reflected_d),b);
+        out.weights.Push(amount);
+        if (amount<=0) { continue; }
+        out.selected+=1;
+        if (probe) { continue; }
+
+        // Use the closest center in overlaps, not the sum of both brushes.
+        // Reflect into brush space and back, including rotations about the pivot.
+        var target=transformed(p,b);
+        if (mirror && reflected_d<=d) {
+            let opposite=reflect(transformed(reflect(p,b.mirror),b),b.mirror);
+            var side=p.x;
+            if (b.mirror=="y") { side=p.y; }
+            if (b.mirror=="z") { side=p.z; }
+            if (reflected_d<d || side<0.0) { target=opposite; }
+            else if (side==0.0) { target=c.vLerp(target,opposite,0.5); }
+        }
+        // Add source-space offsets once, even where mirrored brushes overlap.
+        // Fixed neighbours may guide smoothing; they are never written here.
+        if (b.inflate!=0) {
+            let n=c.vNorm(detail.normals.Get(i));
+            if (c.vLen(n)==0) { out.error="inflate needs oriented incident faces"; return out; }
+            target=c.vAdd(target,c.vMul(n,b.inflate));
+        }
+        if (b.smooth!=0) {
+            let count=detail.degree.Get(i);
+            if (count==0) { out.error="smooth needs indexed neighbours"; return out; }
+            target=c.vAdd(target,c.vMul(detail.differential.Get(i),b.smooth/(count as float64)));
+        }
+        let q=c.vLerp(p,target,amount);
+        if (!bounded(q)) { out.error="result outside +/-1e9"; return out; }
+        let distance=c.vLen(c.vSub(q,p));
+        if (distance>0) {
+            out.mesh.set_pt(i,q);
+            out.moved+=1;
+            out.max_distance=Math.Max(out.max_distance,distance);
+        }
+    }
+    if (out.selected==0) { out.error="empty region: no vertices inside radius"; }
+    else if (!probe && out.moved==0) { out.error="no displacement: supply delta, scale, rotate, inflate or smooth"; }
+    else if (!probe) { out.error=check_topology(m,out.mesh,sculpt); }
+    return out;
+}

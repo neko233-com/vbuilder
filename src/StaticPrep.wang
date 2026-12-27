@@ -1,0 +1,501 @@
+// Offline optimization of a single, self-contained static asset. Settings
+// contain no input or output paths and never select additional resources.
+import "StaticLod.wang" as lod;
+import "StaticCollision.wang" as proxies;
+import "Core.wang" as core;
+import "Script.wang" as script;
+import "DeliveryAudit.wang" as audit;
+import "Formats.wang" as fmt;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "MovieFile.wang" as disk;
+import "AgentPublish.wang" as writer;
+import binary;
+
+fn failure(code:string,reason:string) -> json {
+    let out=Json.Parse(r#"{"schema":"vbuilder.delivery.optimize/1","ok":false}"#);
+    let errors=Json.Array(); Json.Push(errors,Json.FromString(reason));
+    Json.Set(out,"errors",errors); Json.Set(out,"code",Json.FromString(code)); return out;
+}
+
+fn positive(x:json) -> bool { return j.number(x) && Json.AsF64(x)>=0.000001; }
+
+fn valid_vec3(v:json) -> bool { return j.vector(v,3); }
+
+fn protect_regions_error(rows:json) -> string {
+    if (Json.Type(rows)!="array" || Json.Len(rows)>128) { return "protect_regions must be an array of at most 128 regions"; }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (Json.Type(row)!="object") { return "protect_regions"+j.at(i)+": expected an object"; }
+        let bad=j.fields(row,"name kind center radius min max parts");
+        if (bad!="") { return "protect_regions"+j.at(i)+": "+bad; }
+        if (!j.label(j.text(row,"name"))) { return "protect_regions"+j.at(i)+": expected a name"; }
+        if (Json.Has(row,"kind")) {
+            let kind=j.text(row,"kind");
+            if (kind!="joint" && kind!="morph" && kind!="seam" && kind!="region") {
+                return "protect_regions"+j.at(i)+": kind must be joint, morph, seam or region";
+            }
+        }
+        let sphere=Json.Has(row,"center") || Json.Has(row,"radius");
+        let box=Json.Has(row,"min") || Json.Has(row,"max");
+        if (sphere && box) { return "protect_regions"+j.at(i)+": choose sphere or box, not both"; }
+        if (sphere) {
+            if (!Json.Has(row,"center") || !Json.Has(row,"radius") || !valid_vec3(Json.Get(row,"center")) ||
+                !j.number(Json.Get(row,"radius")) || Json.AsF64(Json.Get(row,"radius"))<=0.000001) {
+                return "protect_regions"+j.at(i)+": sphere requires center[3] and positive radius";
+            }
+        } else if (box) {
+            if (!Json.Has(row,"min") || !Json.Has(row,"max") || !valid_vec3(Json.Get(row,"min")) || !valid_vec3(Json.Get(row,"max"))) {
+                return "protect_regions"+j.at(i)+": box requires min[3] and max[3]";
+            }
+            let lo=j.point(Json.Get(row,"min")); let hi=j.point(Json.Get(row,"max"));
+            if (lo.x>hi.x || lo.y>hi.y || lo.z>hi.z) { return "protect_regions"+j.at(i)+": min must not exceed max"; }
+        } else { return "protect_regions"+j.at(i)+": expected center/radius or min/max"; }
+        if (Json.Has(row,"parts")) {
+            let parts=Json.Get(row,"parts");
+            if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>256) {
+                return "protect_regions"+j.at(i)+": parts must be a nonempty string array";
+            }
+            let seen:Map<string,bool> = Map.New();
+            for k in 0..Json.Len(parts) {
+                let s=j.text(parts,j.at(k));
+                if (!j.label(s) || seen.Has(s)) { return "protect_regions"+j.at(i)+": invalid or duplicate part name"; }
+                seen.Set(s,true);
+            }
+        }
+    }
+    return "";
+}
+
+fn options(doc:json) -> string {
+    if (j.fields(doc,"lod protect collision batch camera protect_regions")!="" ||
+        (!Json.Has(doc,"lod") && !Json.Has(doc,"collision") && !Json.Has(doc,"batch"))) {
+        return "select one or more of lod, collision and batch";
+    }
+    if (Json.Has(doc,"protect") && !Json.Has(doc,"lod")) { return "protect requires lod"; }
+    if (Json.Has(doc,"protect_regions") && (!Json.Has(doc,"lod") || Json.Type(Json.Get(doc,"protect_regions"))!="array")) {
+        return "protect_regions requires lod and an array";
+    }
+    if (Json.Has(doc,"camera")) {
+        let cam=Json.Get(doc,"camera");
+        if (Json.Type(cam)!="object" || j.fields(cam,"focal_px")!="" || !Json.Has(cam,"focal_px") ||
+            !j.number(Json.Get(cam,"focal_px")) || Json.AsF64(Json.Get(cam,"focal_px"))<=0.000001 ||
+            Json.AsF64(Json.Get(cam,"focal_px"))>1000000000) {
+            return "camera requires positive focal_px";
+        }
+    }
+    if (Json.Has(doc,"protect_regions")) {
+        let bad=protect_regions_error(Json.Get(doc,"protect_regions")); if (bad!="") { return bad; }
+    }
+    if (Json.Has(doc,"lod")) {
+        let rows=Json.Get(doc,"lod");
+        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>6) { return "expected 1..6 LODs"; }
+        var prior=100001; var have_prior=false; var distance=0.0;
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i); let at=Json.Get(row,"distance_m");
+            let bad=j.fields(row,"triangles distance_m screen_error_px");
+            if (bad!="") { return "lod"+j.at(i)+": "+bad; }
+            let has_tri=Json.Has(row,"triangles"); let has_err=Json.Has(row,"screen_error_px");
+            if (!has_tri && !has_err) { return "each LOD requires triangles or screen_error_px"; }
+            if (!positive(at) || Json.AsF64(at)<=distance) {
+                return "decrease triangle budgets and increase positive LOD distances";
+            }
+            if (has_tri) {
+                let n=j.get_int(row,"triangles",-1);
+                if (n<1 || n>=prior) { return "decrease triangle budgets and increase positive LOD distances"; }
+                prior=n; have_prior=true;
+            }
+            if (has_err) {
+                let e=Json.Get(row,"screen_error_px");
+                if (!j.number(e) || Json.AsF64(e)<=0.000001 || Json.AsF64(e)>1000000) {
+                    return "screen_error_px must be a number in 0.000001..1000000";
+                }
+            }
+            distance=Json.AsF64(at);
+        }
+    }
+    if (Json.Has(doc,"collision")) {
+        let opt=Json.Get(doc,"collision"); let kind=j.text(opt,"type");
+        if (kind=="decompose") {
+            let e=Json.Get(opt,"tolerance");
+            if (j.fields(opt,"type max_pieces tolerance")!="" || !j.integer(Json.Get(opt,"max_pieces"),1,16) ||
+                !j.number(e) || Json.AsF64(e)<0 || Json.AsF64(e)>1) { return "decompose requires max_pieces 1..16 and tolerance 0..1"; }
+        } else {
+            let supported=["box","sphere","capsule","hull"];
+            if (j.fields(opt,"type")!="" || !supported.Contains(kind)) { return "choose box, sphere, capsule, hull or decompose"; }
+        }
+    }
+    if (Json.Has(doc,"batch")) {
+        let opt=Json.Get(doc,"batch");
+        if (j.fields(opt,"cell_size keep")!="" || !positive(Json.Get(opt,"cell_size"))) { return "batch requires positive cell_size"; }
+    }
+    return "";
+}
+
+class SelectionRes {
+    ok:bool; names:List<string>;
+}
+
+fn selection(doc:json,key:string,parts:List<core.Mesh>) -> SelectionRes {
+    let names:List<string> = List.New();
+    if (!Json.Has(doc,key)) { return new SelectionRes { ok:true, names:names }; }
+    let rows=Json.Get(doc,key);
+    if (Json.Type(rows)!="array" || Json.Len(rows)>parts.Len()) { return new SelectionRes { ok:false, names:names }; }
+    for i in 0..Json.Len(rows) {
+        let name=j.text(rows,j.at(i));
+        if (names.Contains(name) || j.part_index(parts,name)<0) { return new SelectionRes { ok:false, names:names }; }
+        names.Push(name);
+    }
+    return new SelectionRes { ok:true, names:names };
+}
+
+fn focal_px(opt:json) -> float64 {
+    if (Json.Has(opt,"camera") && Json.Has(opt,"camera.focal_px")) { return Json.AsF64(Json.Get(opt,"camera.focal_px")); }
+    return 1000.0;
+}
+
+fn regions(opt:json) -> json {
+    if (Json.Has(opt,"protect_regions")) { return Json.Get(opt,"protect_regions"); }
+    return Json.Null();
+}
+
+fn regions_error(opt:json,parts:List<core.Mesh>) -> string {
+    if (!Json.Has(opt,"protect_regions")) { return ""; }
+    let rows=Json.Get(opt,"protect_regions");
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (!Json.Has(row,"parts")) { continue; }
+        let names=Json.Get(row,"parts");
+        for k in 0..Json.Len(names) {
+            if (j.part_index(parts,j.text(names,j.at(k)))<0) { return "protect_regions"+j.at(i)+": unknown part"; }
+        }
+    }
+    return "";
+}
+
+fn triangle_count(parts:List<core.Mesh>) -> int32 {
+    var n=0; for i in 0..parts.Len() { n+=parts.Get(i).tcount(); } return n;
+}
+
+// Formats.parse_glb bakes world transforms, reads only PBR factors and a
+// single UV set. Refuse unsupported authored streams rather than drop them.
+fn subset(data:bytes) -> bool {
+    let n=binary.read_le(data,12,4) as int32;
+    let doc=Json.Parse(data.Slice(20,20+n).AsString());
+    if (Json.Has(doc,"extensionsUsed") || Json.Has(doc,"extensionsRequired") || Json.Has(doc,"cameras") ||
+        Json.Len(Json.Get(doc,"images"))!=0 || Json.Len(Json.Get(doc,"scenes"))!=1 ||
+        Json.Len(Json.Get(doc,"nodes"))>1024) { return false; }
+    let materials=Json.Get(doc,"materials");
+    for i in 0..Json.Len(materials) {
+        let m=j.row(materials,i); let p=Json.Get(m,"pbrMetallicRoughness");
+        if (j.fields(m,"name pbrMetallicRoughness doubleSided alphaMode")!="" || j.flag(m,"doubleSided") ||
+            (Json.Has(m,"alphaMode") && j.text(m,"alphaMode")!="OPAQUE") ||
+            j.fields(p,"baseColorFactor metallicFactor roughnessFactor")!="" || !j.vector(Json.Get(p,"baseColorFactor"),4) ||
+            Json.AsF64(Json.Get(p,"baseColorFactor[3]"))!=1 || !j.number(Json.Get(p,"roughnessFactor")) ||
+            !j.number(Json.Get(p,"metallicFactor"))) { return false; }
+    }
+    let meshes=Json.Get(doc,"meshes");
+    for i in 0..Json.Len(meshes) {
+        let prims=Json.Get(j.row(meshes,i),"primitives");
+        for k in 0..Json.Len(prims) {
+            let p=j.row(prims,k);
+            if (!Json.Has(p,"material") || j.fields(p,"attributes mode indices material")!="" ||
+                j.fields(Json.Get(p,"attributes"),"POSITION NORMAL TEXCOORD_0")!="") { return false; }
+        }
+    }
+    return true;
+}
+
+class LoadRes {
+    parts:List<core.Mesh>; report:json; scale:float64; error:string;
+}
+
+fn load(path:string) -> LoadRes {
+    let parts:List<core.Mesh> = List.New(); let report=Json.Object(); var scale=1.0;
+    let ext=files.ext_lower(path);
+    if (ext!=".vbuilder" && ext!=".glb") { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a static .vbuilder script or .glb" }; }
+    let stat=Sys.FsStat(files.to_fs_path(path),false); files.restore_cwd_root();
+    if (!j.flag(stat,"ok") || j.flag(stat,"value.is_symlink") || !j.flag(stat,"value.is_file")) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a regular file" }; }
+    let n=Json.AsI64(Json.Get(stat,"value.size"));
+    if (n<1 || n>33554432 || (ext==".vbuilder" && n>1048576)) { return new LoadRes { parts:parts, report:report, scale:scale, error:"input exceeds the static tool limit" }; }
+    let hash=disk.sha256(path); if (hash.Len()!=64) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot fingerprint input" }; }
+    if (ext==".glb") {
+        let data=files.read_bytes(path); let r=audit.asset_profile(data,"static");
+        if (r.errors.Len()>0) { return new LoadRes { parts:parts, report:report, scale:scale, error:r.errors.Get(0) }; }
+        if (r.textures!=0 || r.max_targets!=0 || r.vertices>300000 || r.triangles>100000 || r.primitives>256 || !subset(data)) {
+            return new LoadRes { parts:parts, report:report, scale:scale, error:"use a static opaque GLB with PBR factors, one UV set and no skin, shapes, textures or extensions" };
+        }
+        let decoded=fmt.parse_glb(data);
+        if (!decoded.ok || decoded.parts.Len()!=r.primitives || triangle_count(decoded.parts)!=r.triangles) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot preserve all static primitives" }; }
+        scale=decoded.unit_scale;
+        for i in 0..decoded.parts.Len() { parts.Push(decoded.parts.Get(i).clone()); }
+        Json.Set(report,"source_scene",decoded.source_scene);
+    } else {
+        let text=files.read_text_record(path);
+        if (!text.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot read script" }; }
+        let sc=script.eval_script(text.data,false);
+        if (!sc.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid scene: "+sc.err }; }
+        scale=core.unit_scale(sc.unit);
+        for i in 0..sc.parts.Len() { parts.Push(sc.parts.Get(i).clone()); }
+    }
+    if (parts.Len()>256 || j.distinct(parts)!="" || scale<0.000001 || scale>1000000) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected 1..256 uniquely named parts at a supported unit scale" }; }
+    var count=0;
+    for i in 0..parts.Len() {
+        let p=parts.Get(i);
+        if (p.tcount()==0 || p.tcount()>100000-count || !j.label(p.mat_name) ||
+            (p.has_uv && (p.uvu.Len()!=p.tris.Len() || p.uvv.Len()!=p.tris.Len()))) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid or oversized primitive" }; }
+        count+=p.tcount();
+        for v in 0..p.vcount() {
+            let q=p.pt(v);
+            if (!audit.valid_number(q.x) || !audit.valid_number(q.y) || !audit.valid_number(q.z) ||
+                Math.Abs(q.x)>1e9 || Math.Abs(q.y)>1e9 || Math.Abs(q.z)>1e9) { return new LoadRes { parts:parts, report:report, scale:scale, error:"vertex out of range" }; }
+        }
+        for tt in 0..p.tcount() {
+            if (core.vLen(p.fnormal(tt))<0.99) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot rebuild a normal for a degenerate face" }; }
+        }
+    }
+    if (disk.sha256(path)!=hash) { return new LoadRes { parts:parts, report:report, scale:scale, error:"source changed during import" }; }
+    Json.Set(report,"input_sha256",Json.FromString(hash)); Json.Set(report,"unit_scale",Json.FromF64(scale));
+    Json.Set(report,"input_triangles",j.idx(count)); Json.Set(report,"input_batches",j.idx(parts.Len()));
+    return new LoadRes { parts:parts, report:report, scale:scale, error:"" };
+}
+
+fn same(a:core.Mesh,b:core.Mesh) -> bool {
+    return a.has_uv==b.has_uv && a.mat_name==b.mat_name && a.r==b.r && a.g==b.g && a.b==b.b &&
+           a.metallic==b.metallic && a.roughness==b.roughness;
+}
+
+fn cell(p:core.Mesh,size:float64) -> string {
+    let lo=p.pt(0); let hi=p.pt(0);
+    for i in 0..p.vcount() {
+        let v=p.pt(i);
+        lo.set(Math.Min(lo.x,v.x),Math.Min(lo.y,v.y),Math.Min(lo.z,v.z));
+        hi.set(Math.Max(hi.x,v.x),Math.Max(hi.y,v.y),Math.Max(hi.z,v.z));
+    }
+    let q=core.vLerp(lo,hi,0.5);
+    return ToString(Math.Floor(q.x/size))+","+ToString(Math.Floor(q.y/size))+","+ToString(Math.Floor(q.z/size));
+}
+
+fn group(parts:List<core.Mesh>,size:float64,keep:List<string>,ranges:json) -> List<core.Mesh> {
+    let out:List<core.Mesh> = List.New(); let cells:List<string> = List.New();
+    for i in 0..parts.Len() {
+        let src=parts.Get(i); var id=-1; var key="";
+        if (size>0 && !keep.Contains(src.name)) {
+            key=cell(src,size);
+            for k in 0..out.Len() {
+                if (cells.Get(k)==key && same(out.Get(k),src)) { id=k; break; }
+            }
+        }
+        if (id<0) {
+            id=out.Len(); var name=src.name;
+            if (key!="") {
+                name="batch_"+ToString(i+1);
+                while (j.part_index(parts,name)>=0) { name+="_"; }
+            }
+            let dst=core.new_mesh(name); dst.copy_material_from(src); out.Push(dst); cells.Push(key);
+        }
+        let batch=out.Get(id); let row=Json.Object();
+        Json.Set(row,"source_index",j.idx(i)); Json.Set(row,"source",Json.FromString(src.name));
+        Json.Set(row,"batch",Json.FromString(batch.name)); Json.Set(row,"material",Json.FromString(src.mat_name));
+        Json.Set(row,"first_triangle",j.idx(batch.tcount())); Json.Set(row,"triangles",j.idx(src.tcount()));
+        Json.Set(row,"uv",Json.FromBool(src.has_uv)); Json.Set(row,"cell",Json.FromString(key)); Json.Push(ranges,row);
+        batch.append(src);
+        if (src.has_uv) { for c in 0..src.tris.Len() { batch.add_corner_uv(src.uvu.Get(c),src.uvv.Get(c)); } }
+    }
+    return out;
+}
+
+fn emit(dir:string,name:string,parts:List<core.Mesh>,scale:float64,row:json) -> bool {
+    let count=triangle_count(parts);
+    Json.Set(row,"path",Json.FromString(name)); Json.Set(row,"triangles",j.idx(count)); Json.Set(row,"batches",j.idx(parts.Len()));
+    Json.Set(row,"vertices",j.idx(3*count));
+    var size=0;
+    for i in 0..parts.Len() {
+        let p=parts.Get(i); size+=72*p.tcount();
+        if (p.has_uv) { size+=24*p.tcount(); }
+    }
+    Json.Set(row,"vertex_bytes",j.idx(size));
+    if (dir=="") { return true; }
+    let path=dir+"/"+name;
+    if (files.exists(path) || !fmt.write_glb(parts,path,scale)) { return false; }
+    let r=audit.asset_profile(files.read_bytes(path),"static");
+    if (r.errors.Len()!=0 || r.triangles!=count || r.primitives!=parts.Len()) { return false; }
+    let hash=disk.sha256(path); if (hash.Len()!=64) { return false; }
+    Json.Set(row,"sha256",Json.FromString(hash)); return true;
+}
+
+fn render_level(dir:string,name:string,parts:List<core.Mesh>,size:float64,keep:List<string>,scale:float64,row:json) -> bool {
+    let ranges=Json.Array(); let batches=group(parts,size,keep,ranges);
+    Json.Set(row,"ranges",ranges); return emit(dir,name,batches,scale,row);
+}
+
+fn prepare(parts:List<core.Mesh>,opt:json,dir:string,out:json) -> string {
+    let scale=Json.AsF64(Json.Get(out,"unit_scale")); let input=triangle_count(parts);
+    let s_protect=selection(opt,"protect",parts); let s_keep=selection(opt,"batch.keep",parts);
+    if (!s_protect.ok || !s_keep.ok) { return "unknown or duplicate part selection"; }
+    let region_err=regions_error(opt,parts); if (region_err!="") { return region_err; }
+    let protect=s_protect.names; let keep=s_keep.names;
+    let levels=Json.Get(opt,"lod"); let rows=Json.Array();
+    if (Json.Len(levels)>0 && Json.Has(j.row(levels,0),"triangles") &&
+        j.get_int(j.row(levels,0),"triangles",0)>=input) { return "the first LOD budget must be smaller than the input"; }
+    let focal=focal_px(opt); let lock_regions=regions(opt);
+    if (Json.Type(lock_regions)=="array") { Json.Set(out,"protect_regions",lock_regions); }
+    var size=0.0; if (Json.Has(opt,"batch")) { size=Json.AsF64(Json.Get(opt,"batch.cell_size")); }
+    if (Json.Has(opt,"collision")) {
+        let colliders:List<core.Mesh> = List.New(); let reports=Json.Array(); let row=Json.Object();
+        for i in 0..parts.Len() {
+            let pr=proxies.generate(parts.Get(i),Json.Get(opt,"collision"),reports);
+            if (pr.error!="") { return pr.error+": "+parts.Get(i).name; }
+            for k in 0..pr.items.Len() { colliders.Push(pr.items.Get(k).clone()); }
+            if (colliders.Len()>512 || triangle_count(colliders)>150000) { return "collision output limit exceeded"; }
+        }
+        Json.Set(row,"proxies",reports);
+        if (!emit(dir,"collision.glb",colliders,scale,row)) { return "cannot publish collision mesh"; }
+        Json.Set(out,"collision",row);
+    }
+    if (size>0 || Json.Len(levels)>0) {
+        let main=Json.Object();
+        if (!render_level(dir,"render.glb",parts,size,keep,scale,main)) { return "cannot publish render mesh"; }
+        Json.Set(out,"render",main);
+    }
+    var current:List<core.Mesh> = List.New();
+    var locked=0;
+    for i in 0..parts.Len() {
+        let m=parts.Get(i); current.Push(m.clone());
+        if (protect.Contains(m.name)) { locked+=m.tcount(); }
+    }
+    var prev_triangles=input; var prev_vbytes:int64=0;
+    for l in 0..Json.Len(levels) {
+        let rule=j.row(levels,l); let has_tri=Json.Has(rule,"triangles"); let target=j.get_int(rule,"triangles",0);
+        let has_err=Json.Has(rule,"screen_error_px"); var screen_limit=0.0;
+        if (has_err) { screen_limit=Json.AsF64(Json.Get(rule,"screen_error_px")); }
+        let distance=Json.AsF64(Json.Get(rule,"distance_m"));
+        var max_error_model=0.0;
+        if (has_err) { max_error_model=(screen_limit*distance/focal)/scale; }
+        let row=Json.Object(); let detail=Json.Array(); let before=triangle_count(current);
+        let next:List<core.Mesh> = List.New();
+        for k in 0..current.Len() {
+            let m=current.Get(k); let part=Json.Object();
+            Json.Set(part,"name",Json.FromString(m.name)); Json.Set(part,"previous_triangles",j.idx(m.tcount()));
+            if (protect.Contains(m.name)) {
+                next.Push(m.clone()); Json.Set(part,"protected",Json.FromBool(true)); Json.Set(part,"triangles",j.idx(m.tcount()));
+                Json.Set(part,"locked_vertices",j.idx(0)); Json.Set(part,"collapses",j.idx(0));
+                Json.Set(part,"displacement_bound",Json.FromF64(0)); Json.Set(part,"seam_locked_vertices",j.idx(0));
+                Json.Set(part,"region_locked_vertices",j.idx(0)); Json.Set(part,"error_m",Json.FromF64(0));
+                Json.Set(part,"screen_error_px",Json.FromF64(0)); Json.Set(part,"face_target",Json.FromBool(has_tri));
+            } else {
+                var budget=0;
+                if (has_tri) {
+                    let available=target-locked; let previous=before-locked;
+                    let fraction=Math.Max(0.0,available as float64)/(previous as float64);
+                    budget=Math.Max(1.0,Math.Floor(fraction*(m.tcount() as float64))) as int32;
+                }
+                let reduced=lod.reduce_budget(m,budget,max_error_model,lock_regions,part);
+                let err_model=Json.AsF64(Json.Get(part,"displacement_bound")); let err_m=err_model*scale;
+                var err_px=0.0; if (distance>0) { err_px=err_m*focal/distance; }
+                Json.Set(part,"error_m",Json.FromF64(err_m)); Json.Set(part,"screen_error_px",Json.FromF64(err_px));
+                Json.Set(part,"face_target",Json.FromBool(has_tri));
+                next.Push(reduced);
+            }
+            Json.Push(detail,part);
+        }
+        current=next;
+        var max_disp_model=0.0; var max_disp_m=0.0; var max_px=0.0; var seam_locks=0; var region_locks=0; var part_locked=0;
+        for k in 0..Json.Len(detail) {
+            let p=j.row(detail,k);
+            max_disp_model=Math.Max(max_disp_model,Json.AsF64(Json.Get(p,"displacement_bound")));
+            max_disp_m=Math.Max(max_disp_m,Json.AsF64(Json.Get(p,"error_m")));
+            max_px=Math.Max(max_px,Json.AsF64(Json.Get(p,"screen_error_px")));
+            seam_locks+=j.get_int(p,"seam_locked_vertices",0);
+            region_locks+=j.get_int(p,"region_locked_vertices",0);
+            if (j.flag(p,"protected")) { part_locked+=j.get_int(p,"triangles",0); }
+        }
+        let actual=triangle_count(current);
+        var target_met=true; if (has_tri) { target_met = actual<=target; }
+        var screen_met=true; if (has_err) { screen_met = max_px<=screen_limit+0.000001; }
+        Json.Set(row,"level",j.idx(l+1)); Json.Set(row,"distance_m",Json.Get(rule,"distance_m"));
+        Json.Set(row,"target",j.idx(target)); Json.Set(row,"face_target",Json.FromBool(has_tri));
+        Json.Set(row,"target_met",Json.FromBool(target_met));
+        Json.Set(row,"screen_error_px_limit",Json.FromF64(screen_limit));
+        Json.Set(row,"screen_error_met",Json.FromBool(screen_met));
+        Json.Set(row,"displacement_bound",Json.FromF64(max_disp_model));
+        Json.Set(row,"error_m",Json.FromF64(max_disp_m)); Json.Set(row,"screen_error_px",Json.FromF64(max_px));
+        Json.Set(row,"focal_px",Json.FromF64(focal));
+        let err_obj=Json.Object();
+        Json.Set(err_obj,"max_displacement_model",Json.FromF64(max_disp_model));
+        Json.Set(err_obj,"max_displacement_m",Json.FromF64(max_disp_m));
+        Json.Set(err_obj,"screen_error_px",Json.FromF64(max_px));
+        Json.Set(err_obj,"screen_error_px_limit",Json.FromF64(screen_limit));
+        Json.Set(err_obj,"focal_px",Json.FromF64(focal)); Json.Set(err_obj,"distance_m",Json.FromF64(distance));
+        Json.Set(err_obj,"seam_locked_vertices",j.idx(seam_locks));
+        Json.Set(err_obj,"region_locked_vertices",j.idx(region_locks));
+        Json.Set(err_obj,"protected_triangles",j.idx(part_locked));
+        Json.Set(row,"error",err_obj);
+        Json.Set(row,"parts",detail);
+        if (!render_level(dir,"lod-"+ToString(l+1)+".glb",current,size,keep,scale,row)) { return "cannot publish LOD"; }
+        let vbytes=Json.AsI64(Json.Get(row,"vertex_bytes"));
+        let cost=Json.Object();
+        Json.Set(cost,"triangles",j.idx(actual)); Json.Set(cost,"vertices",Json.FromI64((actual as int64)*3));
+        Json.Set(cost,"vertex_bytes",Json.FromI64(vbytes)); Json.Set(cost,"batches",j.idx(j.get_int(row,"batches",0)));
+        Json.Set(cost,"marginal_triangles",Json.FromI64((actual as int64)-(prev_triangles as int64)));
+        Json.Set(cost,"saved_triangles_vs_previous",Json.FromI64((prev_triangles as int64)-(actual as int64)));
+        Json.Set(cost,"marginal_vertex_bytes",Json.FromI64(vbytes-prev_vbytes));
+        Json.Set(cost,"saved_triangles_vs_input",Json.FromI64((input as int64)-(actual as int64)));
+        var ratio=0.0; if (input>0) { ratio=(actual as float64)/(input as float64); }
+        Json.Set(cost,"input_fraction",Json.FromF64(ratio));
+        Json.Set(row,"cost",cost);
+        prev_triangles=actual; prev_vbytes=vbytes;
+        Json.Push(rows,row);
+    }
+    Json.Set(out,"lod",rows); return "";
+}
+
+pub fn evaluate(args:List<string>) -> json {
+    let usage="delivery optimize FILE.vbuilder|FILE.glb --settings JSON [--dry-run | --expect-source SHA256 -o NEW_DIR]";
+    var i=1; var path=""; var settings=""; var expected=""; var target=""; var dry=false;
+    while (i<args.Len()) {
+        let arg=args.Get(i); i+=1;
+        if (arg=="--json") { continue; }
+        if (arg=="--dry-run" && !dry) { dry=true; continue; }
+        if (!arg.StartsWith("-") && arg.Trim()!="" && path=="") { path=arg; continue; }
+        if (i>=args.Len() || args.Get(i).Trim()=="" || args.Get(i).StartsWith("-")) { return failure("E_USAGE",usage); }
+        if (arg=="--settings" && settings=="") { settings=args.Get(i); }
+        else if (arg=="--expect-source" && expected=="") { expected=args.Get(i); }
+        else if (arg=="-o" && target=="") { target=args.Get(i); }
+        else { return failure("E_USAGE",usage); }
+        i+=1;
+    }
+    if (path=="" || settings.AsBytes().Len()>32768 || !j.object(settings) || (target=="" && expected!="") ||
+        (target!="" && (dry || expected.Len()!=64))) { return failure("E_USAGE",usage); }
+    let opt=Json.Parse(settings); let invalid=options(opt);
+    if (invalid!="") { return failure("E_SETTINGS",invalid); }
+    let report=Json.Parse(r#"{"schema":"vbuilder.delivery.optimize/1","ok":true,"errors":[],"up":"Z","normals":"flat","space":"baked-world"}"#);
+    let loaded=load(path);
+    if (loaded.error!="") { return failure("E_INPUT",loaded.error); }
+    let parts=loaded.parts;
+    let extra=loaded.report; let extra_keys=Json.Keys(extra);
+    for i in 0..extra_keys.Len() { Json.Set(report,extra_keys.Get(i),Json.Get(extra,extra_keys.Get(i))); }
+    let source=j.text(report,"input_sha256");
+    let token=Crypto.Sha256("vbuilder.delivery.optimize/1:"+source+":"+Json.Stringify(opt));
+    Json.Set(report,"settings",opt); Json.Set(report,"source_sha256",Json.FromString(token)); Json.Set(report,"dry_run",Json.FromBool(target==""));
+    var stage="";
+    if (target!="") {
+        if (token!=expected) { return failure("E_CONFLICT","preview the current input and settings first"); }
+        let dest=files.abs_path(target); let leaf=dest.Split("/").Last();
+        if (!j.label(leaf) || leaf.Contains(":") || leaf.EndsWith(".") || files.exists(dest) || !files.exists(writer.parent(dest))) {
+            return failure("E_WRITE","choose a new directory under an existing parent");
+        }
+        stage=dest+".pending-"+ToString(Time.NowMs());
+        let created=Sys.FsMkdir(files.to_fs_path(stage)); files.restore_cwd_root();
+        if (!j.flag(created,"ok")) { return failure("E_WRITE","cannot create staging directory"); }
+    }
+    let error=prepare(parts,opt,stage,report);
+    if (error!="") { return failure("E_OPTIMIZE",error); }
+    if (disk.sha256(path)!=source) { return failure("E_CONFLICT","input changed during optimization"); }
+    if (target!="") {
+        if (!writer.write_new(stage+"/optimization.json",Json.Pretty(report)+"\n") || !disk.promote(stage,files.abs_path(target))) {
+            return failure("E_WRITE","cannot publish new directory");
+        }
+    }
+    return report;
+}

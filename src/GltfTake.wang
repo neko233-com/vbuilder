@@ -1,0 +1,182 @@
+// Re-express J*IBM as native local tracks, then verify a fresh evaluation
+// of the serialized binding and timeline against the original packed graph.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "GltfParts.wang" as parts;
+import "GltfSignal.wang" as signal;
+import "PackedTake.wang" as packed;
+import "EditJson.wang" as j;
+import "PoseWriter.wang" as writer;
+import "Anim.wang" as anim;
+import "StudioPacks.wang" as packs;
+
+fn tick(f:int32,fps:int32) -> float64 {
+    let t=f as float64/fps as float64;
+    // glTF input times are binary32. Do not land just before a STEP knot.
+    let value=t as float32; return value as float64;
+}
+
+fn take_name(clip:string,version:int32) -> string {
+    var name=clip;
+    if (name.StartsWith("custom_")) { name=name.Substr(7,name.Len()-7); }
+    name=name.ToLower().Replace("-","_").Replace(" ","_");
+    if (!packs.safe_id(name)) { name="imported"; }
+    if (version>1) {
+        let suffix="_v"+ToString(version);
+        if (name.Len()+suffix.Len()>48) { name=name.Substr(0,48-suffix.Len()); }
+        name=name+suffix;
+    }
+    if (!packs.safe_id(name)) { return "imported"; }
+    return name;
+}
+
+pub fn versioned_name(raw:string,version:int32) -> string {
+    return take_name(raw,version);
+}
+
+pub class Conversion {
+    fps:int32; frames:int32; loop:bool; clip:string; version:int32;
+    tracks:List<writer.Curve>; shapes:List<writer.Envelope>;
+    report:json; text:string; error:string;
+
+    fn sample(scene:parts.Scene,f:int32,scratch:rig.Matrix) -> string {
+        let graph=scene.graph;
+        if (!graph.tick(tick(f,self.fps))) { return "non-rigid joint scale/shear or invalid pose at frame "+ToString(f); }
+        for i in 0..self.tracks.Len() {
+            let id=graph.bones.Get(i);
+            if (id<0) { continue; }
+            let p=scene.d.r.bones.Get(i).parent;
+            let world=graph.nodes.Get(id).world.m;
+            if (p<0 || graph.bones.Get(p)<0) { self.tracks.Get(i).sample(world); }
+            else {
+                scratch.relative(graph.nodes.Get(graph.bones.Get(p)).world.m,world);
+                self.tracks.Get(i).sample(scratch.m);
+            }
+        }
+        var base=0;
+        for i in 0..scene.parts.Len() {
+            let part=scene.parts.Get(i);
+            for k in 0..part.targets.Len() {
+                let w=part.value(graph,k);
+                if (Math.Abs(w)>4) { return "animated shape weight outside -4..4"; }
+                self.shapes.Get(base).push(w); base+=1;
+            }
+        }
+        return "";
+    }
+
+    pub fn generate(scene:parts.Scene,animated:bool) -> string {
+        let graph=scene.graph; let r=scene.d.r;
+        if (self.fps<1 || self.fps>120 || graph.duration>3600.001) { return "invalid fps or duration"; }
+        let end=graph.duration*self.fps as float64;
+        // Keep original seconds; only the last picture may be held to fill
+        // a non-grid final interval. Never speed up or truncate a source take.
+        self.frames=Math.Ceil(end-0.0002) as int32;
+        if (self.frames<1) { self.frames=1; }
+        if (self.frames>3600 || (self.frames+1)*r.count()>1048576 ||
+            (self.frames+1)*graph.nodes.Len()>4194304) { return "clip exceeds the timeline sampling budget; lower --fps or split the source"; }
+        let endpoint_count=self.frames+1;
+        var packed_vertices:int64=0;
+        for i in 0..scene.parts.Len() { packed_vertices+=scene.parts.Get(i).remap.Len() as int64; }
+        if (packed_vertices*(endpoint_count as int64)>1000000000) { return "verification exceeds one billion vertex samples; split the take"; }
+        for i in 0..r.count() { self.tracks.Push(writer.curve(r,i,"joint_"+ToString(i))); }
+        for i in 0..r.shapes.items.Len() {
+            let t=r.shapes.items.Get(i); self.shapes.Push(writer.envelope(t.part,t.name,t.initial));
+        }
+        let temp=rig.matrix();
+        for f in 0..endpoint_count {
+            let bad=self.sample(scene,f,temp); if (bad!="") { return bad; }
+        }
+        let layers=Json.Array(); let envelopes=Json.Array();
+        for i in 0..self.tracks.Len() {
+            let layer=self.tracks.Get(i);
+            if (layer.nonzero) { Json.Push(layers,layer.record(self.fps)); }
+        }
+        for i in 0..self.shapes.Len() {
+            if (self.shapes.Get(i).changed) { Json.Push(envelopes,self.shapes.Get(i).record()); }
+        }
+        let changed=Json.Len(layers)>0 || Json.Len(envelopes)>0;
+        if (animated || changed) {
+            if (!changed) {
+                var first=0; if (graph.synthetic) { first=1; }
+                Json.Push(layers,self.tracks.Get(first).record(self.fps));
+            }
+            let data=Json.Object();
+            Json.Set(data,"schema",Json.FromString("vbuilder.timeline/1")); Json.Set(data,"fps",j.idx(self.fps));
+            Json.Set(data,"name",Json.FromString(take_name(self.clip,self.version)));
+            Json.Set(data,"duration",Json.FromF64(self.frames as float64/self.fps as float64));
+            Json.Set(data,"loop",Json.FromBool(self.loop)); Json.Set(data,"tracks",layers);
+            if (Json.Len(envelopes)>0) { Json.Set(data,"shapes",envelopes); }
+            self.text=Json.Stringify(data)+"\n";
+        }
+        Json.Set(self.report,"joint_tracks",j.idx(Json.Len(layers))); Json.Set(self.report,"shape_tracks",j.idx(Json.Len(envelopes)));
+        Json.Set(self.report,"default_pose_track",Json.FromBool(!animated && changed));
+        Json.Set(self.report,"source_duration",Json.FromF64(graph.duration));
+        Json.Set(self.report,"source_clip",Json.FromString(self.clip));
+        return "";
+    }
+
+    pub fn compare(scene:parts.Scene,tolerance:float64) -> string {
+        let graph=scene.graph; let d=scene.d;
+        let player=anim.sampler(d.r,d.seq.clip); let unit=graph.unit;
+        let joints:List<packed.Joint> = List.New(); let posed:List<core.Mesh> = List.New();
+        for i in 0..graph.palette.Len() {
+            joints.Push(new packed.Joint {name:"",parent:-1,rotation:signal.empty(),location:signal.empty(),
+                inverse:rig.matrix(),world:rig.matrix(),skin:rig.matrix()});
+        }
+        for i in 0..d.parts.Len() { posed.Push(d.parts.Get(i).clone()); }
+        let p=core.v3(0,0,0);
+        var peak=0.0; var count:int64=0; var joint=0.0; var basis=0.0; var shape=0.0;
+        var worst_frame=0; var worst_id=0; var worst_part="";
+        for f in 0..d.frames()+1 {
+            if (!graph.tick(tick(f,self.fps))) { return "invalid source pose"; }
+            player.tick(d.r,d.seq.clip,f as float64/self.fps as float64);
+            for i in 0..joints.Len() {
+                let n=graph.nodes.Get(graph.palette.Get(i));
+                joints.Get(i).skin.copy(n.pose.skin.m);
+                let src=n.world.m; let dst=player.worlds.Get(n.bone).m;
+                var d2=0.0;
+                for k in 0..3 {
+                    let gap=src.Get(12+k)-dst.Get(12+k); d2+=gap*gap;
+                    for c in 0..3 { basis=Math.Max(basis,Math.Abs(src.Get(4*c+k)-dst.Get(4*c+k))); }
+                }
+                joint=Math.Max(joint,unit*Math.Sqrt(d2));
+            }
+            var base=0;
+            for i in 0..scene.parts.Len() {
+                let part=scene.parts.Get(i); let mesh=d.parts.Get(i); let dst=posed.Get(i);
+                player.pose_into(d.r,mesh,d.r.skins.Get(i).weights,dst);
+                part.morph_at(graph);
+                for k in 0..part.targets.Len() {
+                    shape=Math.Max(shape,Math.Abs(player.values.Get(base)-part.value(graph,k))); base+=1;
+                }
+                for k in 0..part.remap.Len() {
+                    let id=part.remap.Get(k); part.stream.point(k,joints,p);
+                    let dx=dst.x.Get(id)*unit-p.x; let dy=dst.y.Get(id)*unit-p.y; let dz=dst.z.Get(id)*unit-p.z;
+                    let dist=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+                    if (dist>peak) { peak=dist; worst_frame=f; worst_part=mesh.name; worst_id=id; }
+                    count+=1;
+                }
+            }
+        }
+        Json.Set(self.report,"max_position_error_m",Json.FromF64(peak)); Json.Set(self.report,"positions_checked",Json.FromI64(count));
+        Json.Set(self.report,"max_joint_error_m",Json.FromF64(joint)); Json.Set(self.report,"max_joint_axis_error",Json.FromF64(basis));
+        Json.Set(self.report,"max_shape_weight_error",Json.FromF64(shape)); Json.Set(self.report,"tolerance_m",Json.FromF64(tolerance));
+        Json.Set(self.report,"worst_frame",j.idx(worst_frame)); Json.Set(self.report,"worst_vertex",j.idx(worst_id));
+        Json.Set(self.report,"worst_part",Json.FromString(worst_part));
+        Json.Set(self.report,"frames",j.idx(d.frames())); Json.Set(self.report,"fps",j.idx(self.fps));
+        if (peak>tolerance || joint>tolerance || basis>0.0001 || shape>0.00001) {
+            return "source and reconstructed skin exceed measured tolerance; check sample grid and joint scales";
+        }
+        return "";
+    }
+}
+
+pub fn create(fps:int32,loop:bool,name:string) -> Conversion {
+    return create_versioned(fps,loop,name,1);
+}
+
+pub fn create_versioned(fps:int32,loop:bool,name:string,version:int32) -> Conversion {
+    return new Conversion {fps:fps,frames:0,loop:loop,clip:name,version:version,tracks:List.New(),shapes:List.New(),
+        report:Json.Object(),text:"",error:""};
+}

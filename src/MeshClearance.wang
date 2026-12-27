@@ -1,0 +1,162 @@
+// Triangle-pair distance plus a separate, signed containment witness.
+// A nearby vertex alone cannot detect two crossing, needle-thin slabs.
+import "Core.wang" as c;
+import "Bvh.wang" as bvh;
+import "TextureBake.wang" as ray;
+import "Diagnostics.wang" as diag;
+import "EditJson.wang" as j;
+
+fn box_distance2(x:bvh.BvhT,i:int32,y:bvh.BvhT,k:int32) -> float64 {
+    var total=0.0;
+    for n in 0..3 {
+        let a=x.bounds.Get(i*6+n)-y.bounds.Get(k*6+n+3);
+        let b=y.bounds.Get(k*6+n)-x.bounds.Get(i*6+n+3);
+        let gap=Math.Max(0.0,Math.Max(a,b)); total+=gap*gap;
+    }
+    return total;
+}
+fn point(m:c.Mesh,f:int32,k:int32) -> c.V3 { return m.pt(m.tris.Get(3*f+k)); }
+
+class Nearest {
+    dist2:float64; a:c.V3; b:c.V3; scratch:bvh.Projection;
+    fn offer(x:c.V3,y:c.V3) {
+        let d=c.vSub(x,y); let dist2=c.vDot(d,d);
+        if (dist2>=self.dist2) { return; }
+        self.dist2=dist2; self.a.set(x.x,x.y,x.z); self.b.set(y.x,y.y,y.z);
+    }
+    fn project(p:c.V3,m:c.Mesh,f:int32,reverse:bool) {
+        let data=self.scratch;
+        if (!data.face(m,f,p) || data.distance2>=self.dist2) { return; }
+        let other=c.v3(data.x,data.y,data.z);
+        if (reverse) { self.offer(other,p); } else { self.offer(p,other); }
+    }
+    fn pierce(x:c.V3,y:c.V3,m:c.Mesh,f:int32) {
+        let n=m.fnormal(f); let p=point(m,f,0);
+        let a=c.vDot(c.vSub(x,p),n); let b=c.vDot(c.vSub(y,p),n);
+        if (a*b>0 || Math.Abs(a-b)<1e-14) { return; }
+        let hit=c.vLerp(x,y,a/(a-b)); let data=self.scratch;
+        if (data.face(m,f,hit) && data.distance2<1e-20) { self.offer(hit,hit); }
+    }
+    fn edges(a:c.V3,b:c.V3,p:c.V3,q:c.V3) {
+        let u=c.vSub(b,a); let v=c.vSub(q,p); let w=c.vSub(a,p);
+        let uu=c.vDot(u,u); let vv=c.vDot(v,v); let uv=c.vDot(u,v);
+        let uw=c.vDot(u,w); let vw=c.vDot(v,w); let den=uu*vv-uv*uv;
+        // Endpoints have already been projected against the entire triangle.
+        if (den<=1e-14*uu*vv) { return; }
+        let s=(uv*vw-vv*uw)/den; let t=(uu*vw-uv*uw)/den;
+        if (s>=0 && s<=1 && t>=0 && t<=1) { self.offer(c.vLerp(a,b,s),c.vLerp(p,q,t)); }
+    }
+    fn solve(a:c.Mesh,f:int32,b:c.Mesh,h:int32) {
+        self.dist2=1e300;
+        for i in 0..3 {
+            let p=point(a,f,i); let q=point(b,h,i);
+            self.project(p,b,h,false); self.project(q,a,f,true);
+            let end=point(a,f,(i+1)%3);
+            self.pierce(p,end,b,h); self.pierce(q,point(b,h,(i+1)%3),a,f);
+            if (self.dist2==0) { return; }
+            for k in 0..3 {
+                self.edges(p,end,point(b,h,k),point(b,h,(k+1)%3));
+                if (self.dist2==0) { return; }
+            }
+        }
+    }
+}
+fn nearest() -> Nearest {
+    return new Nearest {dist2:1e300,a:c.v3(0,0,0),b:c.v3(0,0,0),scratch:bvh.closest()};
+}
+
+fn invalid(m:c.Mesh) -> bool {
+    for i in 0..m.tcount() { if (c.vLen(m.fnormal(i))<0.5) { return true; } }
+    return m.tcount()==0;
+}
+
+pub class Scan {
+    distance:float64; separation:float64; contacts:int32; violations:int32; pairs:int32;
+    witness:json; rows:json; penetration:float64; inside:int32; sample:json;
+    stack:List<int32>;
+    fn push(i:int32,k:int32) { self.stack.Push(i); self.stack.Push(k); }
+    // LIFO: visit the tighter lower bound first to shrink the search radius.
+    fn branches(a:bvh.BvhT,b:bvh.BvhT,lx:int32,ly:int32,rx:int32,ry:int32) {
+        if (box_distance2(a,lx,b,ly)<box_distance2(a,rx,b,ry)) {
+            self.push(rx,ry); self.push(lx,ly);
+        } else {
+            self.push(lx,ly); self.push(rx,ry);
+        }
+    }
+    fn containment(a:c.Mesh,b:c.Mesh,tree:bvh.BvhT,side:string) {
+        let used=Bytes.New(a.vcount());
+        for i in 0..a.tris.Len() { used[a.tris.Get(i)]=1; }
+        for i in 0..a.vcount() {
+            if (used[i]==0) { continue; }
+            let p=a.pt(i);
+            if (bvh.box_dist2(tree,0,p.x,p.y,p.z)>0 || !bvh.inside(b,tree,p)) { continue; }
+            let distance=Math.Abs(bvh.signed_dist(b,tree,p)); if (distance<=1e-9) { continue; }
+            self.inside+=1;
+            if (distance<=self.penetration) { continue; }
+            self.penetration=distance;
+            Json.Set(self.sample,"part",Json.FromString(side));
+            Json.Set(self.sample,"vertex",j.idx(i)); Json.Set(self.sample,"point",j.xyz(p));
+            Json.Set(self.sample,"depth",Json.FromF64(distance));
+        }
+    }
+    pub fn run(a:c.Mesh,b:c.Mesh,gap:float64,limit:int32) -> string {
+        if (invalid(a) || invalid(b)) { return "cannot measure empty or collapsed triangles"; }
+        let first=bvh.build(a); let second=bvh.build(b);
+        let query=nearest(); let gate=Math.Max(1e-9,gap); let threshold=gate*gate;
+        self.push(0,0); var best=1e300;
+        while (self.stack.Len()>0) {
+            let y=self.stack.Pop(); let x=self.stack.Pop();
+            if (box_distance2(first,x,second,y)>Math.Max(best,threshold)) { continue; }
+            let nx=first.count.Get(x); let ny=second.count.Get(y);
+            if (nx==0 || ny==0) {
+                if (nx==0 && (ny>0 || first.bounds.Get(6*x+3)-first.bounds.Get(6*x)>=second.bounds.Get(6*y+3)-second.bounds.Get(6*y))) {
+                    self.branches(first,second,first.left.Get(x),y,first.right.Get(x),y);
+                } else { self.branches(first,second,x,second.left.Get(y),x,second.right.Get(y)); }
+                continue;
+            }
+            for i in 0..nx {
+                let f=first.order.Get(first.first.Get(x)+i);
+                for k in 0..ny {
+                    self.pairs+=1; if (self.pairs>limit) { return "triangle-pair budget exceeded"; }
+                    let h=second.order.Get(second.first.Get(y)+k); query.solve(a,f,b,h);
+                    let hit=query.dist2<=1e-18; let failed=hit || query.dist2<gap*gap;
+                    if (hit) { self.contacts+=1; } if (failed) { self.violations+=1; }
+                    if (query.dist2>=best && (!failed || Json.Len(self.rows)>=128)) { continue; }
+                    let row=Json.Object(); Json.Set(row,"face",j.idx(f)); Json.Set(row,"other_face",j.idx(h));
+                    Json.Set(row,"point",j.xyz(query.a)); Json.Set(row,"other_point",j.xyz(query.b));
+                    Json.Set(row,"distance",Json.FromF64(Math.Sqrt(query.dist2)));
+                    if (failed && Json.Len(self.rows)<128) { Json.Push(self.rows,row); }
+                    if (query.dist2<best) { best=query.dist2; self.witness=row; }
+                }
+            }
+        }
+        if (best>=1e300) { return "no measurable face pair"; }
+        self.separation=Math.Sqrt(best); self.distance=self.separation;
+        if (diag.diagnose(b).watertight) { self.containment(a,b,second,a.name); }
+        if (diag.diagnose(a).watertight) { self.containment(b,a,first,b.name); }
+        if (self.inside>0) { self.distance = -self.penetration; }
+        return "";
+    }
+    pub fn thickness(m:c.Mesh,minimum:float64) -> string {
+        let d=diag.diagnose(m);
+        if (!d.watertight || d.signed_volume<=0 || d.degenerate>0 || !d.finite) { return "thickness requires a closed, outward-wound solid"; }
+        let cast=ray.rays(m); var thinnest=1e300;
+        for f in 0..m.tcount() {
+            let origin=ray.position(m,f,1.0/3.0,1.0/3.0); let dir=c.vMul(m.fnormal(f),-1);
+            if (!cast.cast(m,origin,dir,1e300)) { return "no opposite surface at face "+ToString(f); }
+            let distance=cast.distance;
+            if (distance<minimum) { self.violations+=1; }
+            if (distance>=thinnest && (distance>=minimum || Json.Len(self.rows)>=128)) { continue; }
+            let r=Json.Object(); Json.Set(r,"face",j.idx(f)); Json.Set(r,"other_face",j.idx(cast.hit));
+            Json.Set(r,"point",j.xyz(origin)); Json.Set(r,"other_point",j.xyz(c.vAdd(origin,c.vMul(dir,distance))));
+            Json.Set(r,"distance",Json.FromF64(distance));
+            if (distance<minimum && Json.Len(self.rows)<128) { Json.Push(self.rows,r); }
+            if (distance<thinnest) { thinnest=distance; self.witness=r; }
+        }
+        self.distance=thinnest; self.separation=thinnest; self.pairs=m.tcount(); return "";
+    }
+}
+pub fn scan() -> Scan {
+    return new Scan {distance:0,separation:0,contacts:0,violations:0,pairs:0,witness:Json.Object(),rows:Json.Array(),
+        penetration:0,inside:0,sample:Json.Object(),stack:List.New()};
+}

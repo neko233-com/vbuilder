@@ -1,0 +1,210 @@
+// Portable, copy-on-write manifest editing. Nothing is inferred from a
+// filename match: a human explicitly selects each relinked path.
+import "ProjectFile.wang" as project;
+import "ProjectPlan.wang" as plan;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "AgentPublish.wang" as writer;
+import "MovieFile.wang" as disk;
+
+fn fail(doc:json,code:string,why:string) -> json {
+    let out=Json.Parse(Json.Stringify(doc));
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString(code));
+    Json.Set(out,"message",Json.FromString(why)); return out;
+}
+
+fn arguments(verb:string,args:List<string>) -> json {
+    let opts=Json.Object();
+    let flags=["--entry","--add-source","--add-scene","--views","--binding","--timeline","--review","--preset","--replace-source"];
+    var i=0;
+    while (i<args.Len()) {
+        var key=args.Get(i); i+=1;
+        if (key=="--json") { continue; }
+        if (key=="--dry-run" && verb!="locate") { Json.Set(opts,key,Json.FromBool(true)); continue; }
+        var value=key;
+        if (key.StartsWith("-")) {
+            if (verb=="locate" || (key!="-o" && key!="--expect-source" && !(verb=="link" && flags.Contains(key)))) { return Json.Null(); }
+            if (i>=args.Len()) { return Json.Null(); }
+            value=args.Get(i); i+=1;
+            if (key=="--replace-source") {
+                if (i>=args.Len() || args.Get(i).StartsWith("-") || args.Get(i).Trim()=="") { return Json.Null(); }
+                Json.Set(opts,"replacement",Json.FromString(args.Get(i))); i+=1;
+            }
+        } else { key="project"; }
+        if (Json.Has(opts,key) || value.StartsWith("-") || value.Trim()=="") { return Json.Null(); }
+        Json.Set(opts,key,Json.FromString(value));
+    }
+    if (!Json.Has(opts,"project")) { return Json.Null(); }
+    if (verb!="locate" && !j.flag(opts,"--dry-run") && (!Json.Has(opts,"--expect-source") || !Json.Has(opts,"-o"))) { return Json.Null(); }
+    return opts;
+}
+
+fn add_source(doc:json,role:string,rel:string) {
+    if (rel=="") { return; }
+    let list=Json.Array(); let before=Json.Get(doc,role);
+    for i in 0..Json.Len(before) { Json.Push(list,j.row(before,i)); }
+    Json.Push(list,Json.FromString(rel)); Json.Set(doc,role,list);
+}
+
+fn edit(m:project.Manifest,opts:json) -> json {
+    let original=j.text(opts,"--replace-source"); let replacement=j.text(opts,"replacement");
+    var active=m.active; var owner=project.legacy_owner(m.doc);
+    var doc=Json.Parse(Json.Stringify(m.doc));
+    if (original!="") {
+        doc=project.replace_source(m,original,replacement);
+        if (Json.Type(doc)!="object") { return Json.Null(); }
+        if (active==original) { active=replacement; }
+        if (owner==original) { owner=replacement; }
+    }
+    add_source(doc,"sources",j.text(opts,"--add-source"));
+    add_source(doc,"sceneSources",j.text(opts,"--add-scene"));
+    if (Json.Has(opts,"--entry")) { active=j.text(opts,"--entry"); }
+    if (active=="" || owner=="") {
+        let scenes=Json.Get(doc,"sceneSources"); let sources=Json.Get(doc,"sources");
+        if (active=="" && Json.Len(scenes)>0) { active=j.text(scenes,"[0]"); }
+        if (active=="" && Json.Len(sources)>0) { active=j.text(sources,"[0]"); }
+        if (owner=="") { owner=active; }
+    }
+    if (active!="") { Json.Set(doc,"defaultAsset",Json.FromString(owner)); Json.Set(doc,"activeScene",Json.FromString(active)); }
+    let flags=["--views","--binding","--timeline","--review","--preset"];
+    let fields=["referenceViews","binding","timeline","artReview","exportPreset"];
+    for k in 0..flags.Len() {
+        if (Json.Has(opts,flags.Get(k))) { project.link(doc,active,fields.Get(k),j.text(opts,flags.Get(k))); }
+    }
+    return doc;
+}
+
+fn changes(before:json,after:json) -> json {
+    let out=Json.Array(); let keys=Json.Keys(after);
+    for i in 0..keys.Len() {
+        let key=keys.Get(i); let old=Json.Get(before,key); let fresh=Json.Get(after,key);
+        if (Json.Stringify(old)==Json.Stringify(fresh)) { continue; }
+        let change=Json.Object(); Json.Set(change,"field",Json.FromString(key));
+        Json.Set(change,"before",old); Json.Set(change,"after",fresh); Json.Push(out,change);
+    }
+    return out;
+}
+
+fn tracked(m:project.Manifest) -> json {
+    let out=Json.Array();
+    let fields=["source","referenceViews","binding","timeline","artReview"];
+    let prior=Json.Get(m.doc,"linkIndex"); let prior_hash:Map<string,string> = Map.New();
+    if (Json.Type(prior)=="array") {
+        for i in 0..Json.Len(prior) {
+            let item=j.row(prior,i);
+            prior_hash.Set(j.text(item,"path"),j.text(item,"sha256"));
+        }
+    }
+    for i in 0..m.inputs.Len() {
+        let src=m.inputs.Get(i);
+        for k in 0..fields.Len() {
+            let field=fields.Get(k); var rel=src.rel;
+            if (k>0) { rel=j.text(src.links,field); }
+            if (rel=="") { continue; }
+            let row=Json.Object();
+            Json.Set(row,"source",Json.FromString(src.rel)); Json.Set(row,"field",Json.FromString(field));
+            Json.Set(row,"path",Json.FromString(rel));
+            let path=project.full(m.dir,rel); var hash="";
+            if (files.exists(path)) { hash=disk.sha256(path); }
+            if (hash=="" && prior_hash.Has(rel)) { hash=prior_hash.Get(rel); }
+            Json.Set(row,"sha256",Json.FromString(hash)); Json.Push(out,row);
+        }
+    }
+    return out;
+}
+
+fn suffix(path:string) -> string {
+    let lower=path.ToLower();
+    let exts=[".views.json",".review.json",".timeline.json",".binding.json",".vbuilder",".vb"];
+    for i in 0..exts.Len() { if (lower.EndsWith(exts.Get(i))) { return exts.Get(i); } }
+    return "";
+}
+
+fn locate(m:project.Manifest,report:json) -> json {
+    let out=Json.Array(); let paths=tracked(m);
+    let walk=Sys.FsWalk(files.to_fs_path(files.abs_path(m.dir))); files.restore_cwd_root();
+    if (!j.flag(walk,"ok")) { return fail(report,"E_READ","Cannot enumerate project directory"); }
+    let all=Json.Get(walk,"value");
+    if (Json.Len(all)>50000) { return fail(report,"E_LIMIT","Project search is limited to 50000 paths"); }
+    let hashes:Map<string,string> = Map.New(); var remaining:int64=536870912;
+    for i in 0..Json.Len(paths) {
+        let row=j.row(paths,i); let lost=j.text(row,"path");
+        if (files.exists(project.full(m.dir,lost))) { continue; }
+        let name=files.normalize_sep(lost).Split("/").Last().ToLower();
+        let wanted=j.text(row,"sha256"); let candidates=Json.Array();
+        for k in 0..Json.Len(all) {
+            let rel=files.normalize_sep(Json.AsString(j.row(all,k)));
+            if (!project.relative_path(rel) || rel.StartsWith(".") || rel.Contains("/.") || suffix(rel)!=suffix(lost)) { continue; }
+            let exact=rel.Split("/").Last().ToLower()==name;
+            if (!exact && wanted=="") { continue; }
+            let path=project.full(m.dir,rel);
+            if (!hashes.Has(rel)) {
+                let meta=plan.stat(path); if (!j.flag(meta,"is_file") || j.flag(meta,"is_symlink")) { continue; }
+                remaining-=Json.AsI64(Json.Get(meta,"size"));
+                if (remaining<0) { return fail(report,"E_LIMIT","Candidate scan exceeds 512 MiB"); }
+                hashes.Set(rel,disk.sha256(path));
+            }
+            let hash=hashes.Get(rel); let same=wanted!="" && wanted==hash;
+            if (!exact && !same) { continue; }
+            let option=Json.Object(); Json.Set(option,"path",Json.FromString(rel));
+            Json.Set(option,"name_match",Json.FromBool(exact)); Json.Set(option,"hash_match",Json.FromBool(same));
+            Json.Set(option,"sha256",Json.FromString(hash)); Json.Push(candidates,option);
+        }
+        Json.Set(row,"candidates",candidates); Json.Set(row,"ambiguous",Json.FromBool(Json.Len(candidates)>1)); Json.Push(out,row);
+    }
+    Json.Set(report,"ok",Json.FromBool(true)); Json.Set(report,"missing",out);
+    Json.Set(report,"read_only",Json.FromBool(true)); return Json.Parse(Json.Stringify(report));
+}
+
+fn save(path:string,dest:string,expect:string,body:string,report:json) -> json {
+    if (writer.parent(path)!=writer.parent(dest) || !dest.ToLower().EndsWith(".vproject")) {
+        return fail(report,"E_USAGE","Choose a new sibling .vproject to retain relative links");
+    }
+    if (files.exists(dest)) { return fail(report,"E_EXISTS","Destination already exists: "+dest); }
+    let lock=writer.lock(writer.parent(path)+"/.vbuilder/agent.publish.lock");
+    if (lock<0) { return fail(report,"E_BUSY","Cannot acquire project writer lock"); }
+    let current=plan.digest(path);
+    var ok=false;
+    if (current==expect) { ok=writer.write_new(dest,body); }
+    writer.release(lock);
+    if (current!=expect) { return fail(report,"E_CONFLICT","Project changed since preview"); }
+    if (!ok) { return fail(report,"E_WRITE","Cannot create "+dest); }
+    Json.Set(report,"path",Json.FromString(dest)); Json.Set(report,"ok",Json.FromBool(true)); return Json.Parse(Json.Stringify(report));
+}
+
+pub fn execute(verb:string,args:List<string>) -> json {
+    let report=Json.Object(); Json.Set(report,"schema",Json.FromString("vbuilder.project."+verb+"/1"));
+    let opts=arguments(verb,args);
+    if (Json.Type(opts)!="object") {
+        return fail(report,"E_USAGE","project locate P | project link|migrate P [options] (--dry-run | --expect-source SHA256 -o NEW.vproject)");
+    }
+    let path=project.location(j.text(opts,"project"));
+    let rec=files.read_text_record(path);
+    if (!rec.ok || !j.object(rec.data)) { return fail(report,"E_MANIFEST","Cannot read project: "+path); }
+    let before=Json.Parse(rec.data); let now=Crypto.Sha256(rec.data); let old=j.text(before,"schema");
+    Json.Set(report,"source_sha256",Json.FromString(now));
+    if (old!="vbuilder.project/1" && !(old=="vbuilder.project/0" && verb=="migrate")) {
+        Json.Set(report,"read_only",Json.FromBool(true)); Json.Set(report,"source_schema",Json.FromString(old));
+        return fail(report,"E_SCHEMA","Unsupported project schema; source left unchanged");
+    }
+    let base=Json.Parse(rec.data); Json.Set(base,"schema",Json.FromString("vbuilder.project/1"));
+    if (old=="vbuilder.project/0" && !Json.Has(base,"sceneSources") && !Json.Has(base,"sources")) {
+        add_source(base,"sceneSources",j.text(base,"entry"));
+    }
+    let m=project.parse(path,Json.Stringify(base));
+    if (m.code!="") { return fail(report,m.code,m.error); }
+    if (verb=="locate") { return locate(m,report); }
+    let dry=j.flag(opts,"--dry-run"); Json.Set(report,"dry_run",Json.FromBool(dry));
+    if (Json.Has(opts,"--expect-source") && j.text(opts,"--expect-source")!=now) {
+        return fail(report,"E_CONFLICT","Project changed since preview");
+    }
+    let doc=edit(m,opts); if (Json.Type(doc)!="object") { return fail(report,"E_SOURCE","Unknown --replace-source path"); }
+    let changed=project.parse(path,Json.Stringify(doc));
+    if (changed.code!="") { return fail(report,changed.code,changed.error); }
+    Json.Set(doc,"linkIndex",tracked(changed));
+    let body=Json.Pretty(doc)+"\n";
+    Json.Set(report,"changes",changes(before,doc)); Json.Set(report,"manifest",doc);
+    Json.Set(report,"after_sha256",Json.FromString(Crypto.Sha256(body)));
+    if (dry) { Json.Set(report,"ok",Json.FromBool(true)); return report; }
+    return save(path,j.text(opts,"-o"),now,body,report);
+}

@@ -1,0 +1,311 @@
+// Agent protocol: probe a named part, plan a soft edit, replay and verify a new
+// script before publishing. No implicit in-place editing or GUI session writes.
+import os;
+import "Core.wang" as c;
+import "Script.wang" as script;
+import "LocalEdit.wang" as localedit;
+import "Diagnostics.wang" as diag;
+import "FsUtil.wang" as files;
+import "JsonGuard.wang" as guard;
+import "Patch.wang" as patch;
+import "Session.wang" as session;
+
+class Request {
+    op: string; path: string; output: string; dry: bool; vertices: bool;
+    expect: string; source: string; limit: int64;
+    part: string; brush: localedit.Brush;
+
+    fn decode(doc: json) -> string {
+        if (Json.Type(doc)!="object" || Json.Type(Json.Get(doc,"schema"))!="string"
+            || Json.AsString(Json.Get(doc,"schema"))!="vbuilder.region/1") { return "expected vbuilder.region/1"; }
+        let keys=Json.Keys(doc);
+        for i in 0..keys.Len() {
+            let key=keys.Get(i);
+            if (key=="schema") { continue; }
+            if (key=="part" || key=="mirror") {
+                let field=Json.Get(doc,key);
+                if (Json.Type(field)!="string") { return key+" must be a string"; }
+                if (key=="part") { self.part=Json.AsString(field); }
+                else { self.brush.mirror=Json.AsString(field); }
+            } else if (key=="connected") {
+                let field=Json.Get(doc,key);
+                if (Json.Type(field)!="bool") { return "connected must be true or false"; }
+                self.brush.connected=Json.AsBool(field);
+            } else if (key=="radius" || key=="core" || key=="inflate" || key=="smooth") {
+                let field=Json.Get(doc,key);
+                if (!numeric(field)) { return key+" must be a number"; }
+                if (key=="radius") { self.brush.radius=Json.AsF64(field); }
+                else if (key=="inflate") { self.brush.inflate=Json.AsF64(field); }
+                else if (key=="smooth") { self.brush.smooth=Json.AsF64(field); }
+                else { self.brush.hardness=Json.AsF64(field); }
+            } else if (is_vec(key)) {
+                let field=Json.Get(doc,key);
+                if (!vector(field)) { return key+" must be three numbers"; }
+                if (key=="center") { self.brush.center=point(field); }
+                else if (key=="delta") { self.brush.delta=point(field); }
+                else if (key=="scale") { self.brush.scale=point(field); }
+                else { self.brush.rotate=point(field); }
+            } else { return "unknown recipe key: "+key; }
+        }
+        if (self.part.Trim()=="" || !Json.Has(doc,"center") || !Json.Has(doc,"radius")) {
+            return "part, center and radius are required";
+        }
+        return localedit.validate(self.brush);
+    }
+
+    pub fn parse(args: List<string>) -> string {
+        let usage="region probe|apply INPUT --recipe FILE [--expect HASH] [--dry-run | -o NEW.vbuilder]";
+        if (args.Len()<2 || (args.Get(0)!="probe" && args.Get(0)!="apply")) { return usage; }
+        self.op=args.Get(0);
+        self.path=args.Get(1);
+        let ext=files.ext_lower(self.path);
+        if (ext!=".vbuilder" && ext!=".vb") { return "expected a .vbuilder input"; }
+        var recipe="";
+        let seen: List<string> = List.New();
+        let doc=Json.Parse(r#"{"schema":"vbuilder.region/1"}"#);
+        var i: int32 = 2;
+        while (i<args.Len()) {
+            let arg=args.Get(i); i+=1;
+            if (seen.Contains(arg)) { return "duplicate option "+arg; }
+            seen.Push(arg);
+            if (arg=="--json") { continue; }
+            if (arg=="--dry-run") { self.dry=true; continue; }
+            if (arg=="--vertices") { self.vertices=true; continue; }
+            if (arg=="--connected") { Json.Set(doc,"connected",Json.FromBool(true)); continue; }
+            if (i>=args.Len()) { return "missing value for "+arg; }
+            let value=args.Get(i); i+=1;
+            if (value.Trim()=="" || value.StartsWith("--") || value=="-o") { return "missing value for "+arg; }
+            if (arg=="--recipe") { recipe=value; }
+            else if (arg=="-o") { self.output=value; }
+            else if (arg=="--expect") { self.expect=value; }
+            else if (arg=="--expect-source") { self.source=value.ToLower(); }
+            else if (arg=="--max-vertices") {
+                if (value.Len()>10 || !guard.valid(value)) { return "max-vertices must be a positive vertex count"; }
+                let n=Json.Parse(value);
+                if (Json.Type(n)!="int" || Json.AsI64(n)<1 || Json.AsI64(n)>2147483647) {
+                    return "max-vertices must be an integer between 1 and 2147483647";
+                }
+                self.limit=Json.AsI64(n);
+            } else if (arg=="--part" || arg=="--mirror") {
+                Json.Set(doc,arg.Substr(2,arg.Len()-2),Json.FromString(value));
+            } else if (arg=="--radius" || arg=="--core" || arg=="--inflate" || arg=="--smooth"
+                || arg=="--center" || arg=="--delta" || arg=="--scale" || arg=="--rotate") {
+                let key=arg.Substr(2,arg.Len()-2);
+                var raw=value;
+                if (is_vec(key)) { raw="["+value+"]"; }
+                if (!guard.valid(raw)) { return "invalid number or comma-separated vector for "+arg; }
+                Json.Set(doc,key,Json.Parse(raw));
+            } else { return "unknown option "+arg; }
+        }
+        if (self.op=="probe" && (self.output!="" || self.dry)) { return "probe never writes; remove -o and --dry-run"; }
+        if (self.op=="apply" && self.dry==(self.output!="")) { return "use exactly one of --dry-run or -o NEW.vbuilder"; }
+        if (self.output!="" && files.ext_lower(self.output)!=".vbuilder") { return "output must be a new .vbuilder"; }
+        if (recipe=="") { return self.decode(doc); }
+        if (Json.Keys(doc).Len()!=1) { return "use either --recipe or explicit brush options, not both"; }
+        let data=files.read_text_record(recipe);
+        if (!data.ok || data.data.Len()>65536 || !guard.valid(data.data)) { return "invalid or unreadable recipe"; }
+        return self.decode(Json.Parse(data.data));
+    }
+}
+
+fn numeric(v: json) -> bool {
+    return Json.Type(v)=="int" || Json.Type(v)=="float";
+}
+
+fn vector(v: json) -> bool {
+    if (Json.Type(v)!="array" || Json.Len(v)!=3) { return false; }
+    return numeric(Json.Get(v,"[0]")) && numeric(Json.Get(v,"[1]")) && numeric(Json.Get(v,"[2]"));
+}
+
+fn point(v: json) -> c.V3 {
+    return c.v3(Json.AsF64(Json.Get(v,"[0]")),Json.AsF64(Json.Get(v,"[1]")),Json.AsF64(Json.Get(v,"[2]")));
+}
+
+fn is_vec(key: string) -> bool {
+    return key=="center" || key=="delta" || key=="scale" || key=="rotate";
+}
+
+fn tuple(v: c.V3) -> string {
+    return "("+ToString(v.x)+","+ToString(v.y)+","+ToString(v.z)+")";
+}
+
+// Serialize typed values only; never splice raw CLI text into an executable script.
+fn stage(b: localedit.Brush) -> string {
+    var text="sculpt_region(center="+tuple(b.center)+", radius="+ToString(b.radius);
+    if (b.delta.x!=0 || b.delta.y!=0 || b.delta.z!=0) { text+=", delta="+tuple(b.delta); }
+    if (b.hardness!=0) { text+=", core="+ToString(b.hardness); }
+    if (b.connected) { text+=", connected=true"; }
+    if (b.mirror!="none") { text+=", mirror="+files.json_quote(b.mirror); }
+    if (b.scale.x!=1 || b.scale.y!=1 || b.scale.z!=1) { text+=", scale="+tuple(b.scale); }
+    if (b.rotate.x!=0 || b.rotate.y!=0 || b.rotate.z!=0) { text+=", rotate="+tuple(b.rotate); }
+    if (b.inflate!=0) { text+=", inflate="+ToString(b.inflate); }
+    if (b.smooth!=0) { text+=", smooth="+ToString(b.smooth); }
+    return text+")";
+}
+
+fn append_stage(src: string, line: int32, modifier: string) -> string {
+    let lines=patch.lines_from(src);
+    let index=line-1;
+    var eol="\n";
+    let original=lines.get(index);
+    var body=original;
+    if (original.EndsWith("\r")) { body=original.Substr(0,original.Len()-1); eol="\r\n"; }
+    else if (line==lines.len() && !lines.trailing_nl && src.Contains("\r\n")) { eol="\r\n"; }
+    var result=body+eol+"    |> "+modifier;
+    if (original.EndsWith("\r")) { result+="\r"; }
+    lines.set(index,result);
+    return lines.to_text();
+}
+
+fn same_layout(a: c.Mesh, b: c.Mesh) -> bool {
+    if (a.name!=b.name || a.vcount()!=b.vcount() || a.tris.Len()!=b.tris.Len()
+        || a.mat_name!=b.mat_name || a.r!=b.r || a.g!=b.g || a.b!=b.b
+        || a.metallic!=b.metallic || a.roughness!=b.roughness || a.has_uv!=b.has_uv
+        || a.uvu.Len()!=b.uvu.Len() || a.uvv.Len()!=b.uvv.Len()) { return false; }
+    for i in 0..a.tris.Len() { if (a.tris.Get(i)!=b.tris.Get(i)) { return false; } }
+    for i in 0..a.uvu.Len() { if (a.uvu.Get(i)!=b.uvu.Get(i)) { return false; } }
+    for i in 0..a.uvv.Len() { if (a.uvv.Get(i)!=b.uvv.Get(i)) { return false; } }
+    return true;
+}
+
+// Never rely on a quantized mesh fingerprint as proof of locality. Compare
+// unselected coordinates, every index, UV corner and material field exactly.
+fn replay_error(before: c.Scene, after: c.Scene, target: int32, edit: localedit.Edit) -> string {
+    if (!after.ok) { return after.err; }
+    if (after.unit!=before.unit || after.parts.Len()!=before.parts.Len()) { return "scene layout changed"; }
+    for i in 0..before.parts.Len() {
+        let a=before.parts.Get(i);
+        let b=after.parts.Get(i);
+        if (!same_layout(a,b)) { return "topology, UV or material changed: "+a.name; }
+        for j in 0..a.vcount() {
+            if (i==target && edit.weights.Get(j)>0) {
+                let expected=edit.mesh.pt(j);
+                if (c.vLen(c.vSub(expected,b.pt(j)))>1e-11*Math.Max(1,c.vLen(expected))) {
+                    return "replayed displacement differs from plan";
+                }
+            } else if (a.x.Get(j)!=b.x.Get(j) || a.y.Get(j)!=b.y.Get(j) || a.z.Get(j)!=b.z.Get(j)) {
+                return "vertex outside selection changed: "+a.name+"["+ToString(j)+"]";
+            }
+        }
+    }
+    return "";
+}
+
+fn push_xyz(row: json, p: c.V3) {
+    Json.Push(row,Json.FromF64(p.x));
+    Json.Push(row,Json.FromF64(p.y));
+    Json.Push(row,Json.FromF64(p.z));
+}
+
+fn xyz(p: c.V3) -> json {
+    let row=Json.Array();
+    push_xyz(row,p);
+    return row;
+}
+
+fn selection(doc: json, m: c.Mesh, edit: localedit.Edit, req: Request) {
+    Json.Set(doc,"selected_vertices",Json.FromI64(edit.selected as int64));
+    if (edit.nearest<0) { return; }
+    let p=m.pt(edit.nearest);
+    Json.Set(doc,"nearest_vertex",Json.FromI64(edit.nearest as int64));
+    Json.Set(doc,"nearest_position",xyz(p));
+    Json.Set(doc,"nearest_distance",Json.FromF64(c.vLen(c.vSub(p,req.brush.center))));
+    if (edit.reflected>=0) { Json.Set(doc,"mirror_vertex",Json.FromI64(edit.reflected as int64)); }
+    if (edit.selected==0) { return; }
+    let emit_mask=req.vertices && edit.error=="" && (req.limit==0 || edit.selected as int64<=req.limit);
+    let mask=Json.Array();
+    let lo=c.v3(1e300,1e300,1e300);
+    let hi=c.v3(-1e300,-1e300,-1e300);
+    for i in 0..edit.weights.Len() {
+        if (edit.weights.Get(i)<=0) { continue; }
+        let v=m.pt(i);
+        lo.x=Math.Min(lo.x,v.x); lo.y=Math.Min(lo.y,v.y); lo.z=Math.Min(lo.z,v.z);
+        hi.x=Math.Max(hi.x,v.x); hi.y=Math.Max(hi.y,v.y); hi.z=Math.Max(hi.z,v.z);
+        if (emit_mask) {
+            let row=Json.Array();
+            Json.Push(row,Json.FromI64(i as int64)); Json.Push(row,Json.FromF64(edit.weights.Get(i)));
+            push_xyz(row,v);
+            if (req.op=="apply") { push_xyz(row,edit.mesh.pt(i)); }
+            Json.Push(mask,row);
+        }
+    }
+    Json.Set(doc,"selected_min",xyz(lo)); Json.Set(doc,"selected_max",xyz(hi));
+    if (emit_mask) { Json.Set(doc,"vertices",mask); }
+}
+
+fn fail(doc: json, code: string, reason: string) {
+    Json.Set(doc,"code",Json.FromString(code));
+    Json.Set(doc,"error",Json.FromString(reason));
+}
+
+pub fn execute(args: List<string>) -> json {
+    let doc=Json.Parse(r#"{"schema":"vbuilder.region.report/1","ok":false}"#);
+    let req=new Request {
+        op:"", path:"", output:"", dry:false, vertices:false,
+        expect:"", source:"", limit:0, part:"", brush:localedit.brush()
+    };
+    let error=req.parse(args);
+    if (error!="") { fail(doc,"E_ARGS",error); return doc; }
+    Json.Set(doc,"operation",Json.FromString(req.op));
+    Json.Set(doc,"part",Json.FromString(req.part));
+    let src=files.read_text_record(req.path);
+    if (!src.ok) { fail(doc,"E_READ","cannot read "+req.path); return doc; }
+    let source_hash=session.sha256_text(src.data);
+    Json.Set(doc,"source_sha256",Json.FromString(source_hash));
+    if (req.source!="" && source_hash!=req.source) { fail(doc,"E_CONFLICT","source changed; probe again"); return doc; }
+    let sc=script.eval_script(src.data,true);
+    if (!sc.ok) { fail(doc,"E_SCRIPT",sc.err); return doc; }
+    var index: int32 = -1;
+    for i in 0..sc.parts.Len() { if (sc.parts.Get(i).name==req.part) { index=i; } }
+    let line=script.part_end_line(src.data,req.part);
+    if (index<0 || line<1) { fail(doc,"E_PART","expected a unique public part: "+req.part); return doc; }
+    let m=sc.parts.Get(index);
+    let fingerprint=diag.mesh_hash(m);
+    Json.Set(doc,"mesh_hash",Json.FromString(fingerprint));
+    Json.Set(doc,"unit",Json.FromString(sc.unit));
+    Json.Set(doc,"total_vertices",Json.FromI64(m.vcount() as int64));
+    if (req.expect!="" && fingerprint!=req.expect) { fail(doc,"E_CONFLICT","part mesh changed; probe again"); return doc; }
+    let edit=localedit.apply(m,req.brush,req.op=="probe");
+    selection(doc,m,edit,req);
+    if (edit.error!="") { fail(doc,"E_REGION",edit.error); return doc; }
+    if (req.limit>0 && edit.selected as int64>req.limit) {
+        fail(doc,"E_LIMIT","selection exceeds --max-vertices"); return doc;
+    }
+    if (req.op=="probe") { Json.Set(doc,"ok",Json.FromBool(true)); return doc; }
+    let modifier=stage(req.brush);
+    let candidate=append_stage(src.data,line,modifier);
+    let replayed=script.eval_script(candidate,true);
+    let issue=replay_error(sc,replayed,index,edit);
+    if (issue!="") { fail(doc,"E_REPLAY",issue); return doc; }
+    if (!req.dry) {
+        let current=files.read_text_record(req.path);
+        if (!current.ok || current.data!=src.data) { fail(doc,"E_CONFLICT","input changed while planning"); return doc; }
+        if (files.exists(req.output)) { fail(doc,"E_EXISTS","output already exists: "+req.output); return doc; }
+        files.ensure_parent(req.output);
+        let result=Sys.FsWriteTextAtomic(files.to_fs_path(req.output),candidate);
+        files.restore_cwd_root();
+        if (!Json.AsBool(Json.Get(result,"ok"))) { fail(doc,"E_WRITE","cannot write "+req.output); return doc; }
+    }
+    let untouched=m.vcount()-edit.moved;
+    let other=sc.parts.Len()-1;
+    Json.Set(doc,"ok",Json.FromBool(true));
+    Json.Set(doc,"dry_run",Json.FromBool(req.dry));
+    Json.Set(doc,"output",Json.FromString(req.output));
+    Json.Set(doc,"stage",Json.FromString(modifier));
+    Json.Set(doc,"after_sha256",Json.FromString(session.sha256_text(candidate)));
+    Json.Set(doc,"after_mesh_hash",Json.FromString(diag.mesh_hash(replayed.parts.Get(index))));
+    Json.Set(doc,"moved_vertices",Json.FromI64(edit.moved as int64));
+    Json.Set(doc,"max_displacement",Json.FromF64(edit.max_distance));
+    Json.Set(doc,"unchanged_vertices",Json.FromI64(untouched as int64));
+    Json.Set(doc,"unchanged_parts",Json.FromI64(other as int64));
+    Json.Set(doc,"topology_unchanged",Json.FromBool(true));
+    Json.Set(doc,"uv_unchanged",Json.FromBool(true));
+    return doc;
+}
+
+pub fn run(args: List<string>, as_json: bool) {
+    let doc=execute(args);
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(doc)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(doc)+"\n"); }
+    if (!Json.AsBool(Json.Get(doc,"ok"))) { os.exit(1 as int64); }
+}

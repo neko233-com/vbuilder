@@ -1,0 +1,57 @@
+# 面材质、纹理和高低模烘焙
+
+`agent apply` 把材质槽、已解码验证的 PNG 原始字节和笔触存入工程 `materialSlots`。每个槽按活动 `source`、`part`、`name` 定位，并绑定 `topology_sha256`。三维索引改变后要更新面列表或删除失效槽。此数据用于 `agent texture` 输出 UV 空间的 PNG，不会自动改变普通渲染、静态或动画 GLB 的材质；需要逐面材质拆分导出时使用下述 `TextureTools.export_slots_glb` 或在交付流程中读取同一份槽数据。
+
+## 材质计划
+
+```json
+[
+  {"op":"material.slot","part":"shell","name":"ceramic","faces":[0,1],"color":[1,0.9,0.8],"roughness":0.6,"bands":4,"shine":0.2},
+  {"op":"material.slot","part":"shell","name":"trim","faces":[2,3],"copy":"ceramic","color":[0.4,0.3,0.2]},
+  {"op":"material.paint","part":"shell","name":"trim","strokes":[
+    {"kind":"color","center":[0,1,0],"radius":0.5,"strength":0.8,"color":[0.2,0.6,1]},
+    {"kind":"mask","center":[0,1,0],"radius":0.25}
+  ]}
+]
+```
+
+- 新建槽必须提供非空面列表；在同一版本内同面不可分属两槽。未指定的面沿用原部件材质。已有槽按字段更新；`copy` 只用于新建，生成独立副本，不会随原槽再次变化。`material.remove` 需要 `part,name`。每个槽以原材质为缺省，可指定线性 `color`、`emission`、`metallic`、`roughness`、`alpha`、`mode:opaque|mask|blend`、`cutoff`、`two_sided`、`invert_back`。透明度为基色 Alpha、独立 Alpha 红通道与 alpha 常量的乘积，opaque 忽略，mask 按 cutoff 二值化。
+- `material.image` 还需 `channel,file,sha256`，文件是工程或脚本目录下的相对 PNG 路径；用 `(Get-FileHash .\paint.png -Algorithm SHA256).Hash` 获取原件摘要。仅接受非交错 RGB8/RGBA8，文件 ≤8 MiB、解码 ≤4 Mi 像素。通道为 `base/normal/roughness/metallic/occlusion/emission/alpha/mask/projection`。可设置 `space:srgb|linear`（默认仅基色、自发光、投影为 sRGB）、`filter:nearest|bilinear`、`wrap:clamp|repeat`。再次提交仅更新指定通道；损坏、尺寸改变或摘要不符均拒绝，不读取旧版本外部路径。需主动提交，不是文件监视器；记录会保存来源相对的 `file` 字段，供下述显式刷新 API 使用。
+- 通道采样语义：`base` 与 `emission` 按 sRGB 贴图线性化后参与线性运算，输出 PNG 再编码为 sRGB；`normal/roughness/metallic/occlusion` 默认按线性数据读取并原样输出线性数值。`normal` 不乘常量，缺图时返回切线空间默认值 `[0.5,0.5,1]`（字节 `128,128,255`）；`roughness/metallic` 为对应常量与贴图 RGB 逐分量相乘，缺图时为常量；`occlusion` 缺图时为 1；`emission` 显式给出 `emission` 常量时与贴图相乘，未显式给出但存在自发光贴图时按乘数 1 采样，缺图时为 `emission` 常量（默认 0）。`alpha` 模式 `opaque/mask/blend`、基色 Alpha、独立 alpha 红通道与 `alpha` 常量继续按原组合；`two_sided`、`invert_back` 保留在槽上。`space` 只线性化 RGB 三通道，Alpha 不变；`filter:nearest|bilinear`、`wrap:clamp|repeat` 作用于所有通道。
+- 自动刷新接口（纯 Wang 模块 API，供 CLI/宿主接入，不新增文件监视器）：`TextureTools.refresh(d, request)` 返回 `Refresh{error,data}`。`{"all":true}` 扫描活动 `source` 下所有带已存 `file` 的图片逐个刷新（旧记录无 `file` 的跳过）；`{"updates":[{"part":"sheet","name":"paint","channel":"base","file":"paint.png","sha256":"..."}]}` 显式刷新指定槽/通道，`slot` 可作 `name` 别名，`file` 缺省用记录内保存的路径，`sha256` 可选作固定摘要校验。报告 `data` 为 `schema:"vbuilder.texture-refresh/1"`、`ok`、`updated/unchanged/kept/skipped` 计数、`warnings` 文本数组及 `rows`（每行 `part/name/channel/file/status/message/old_sha256/new_sha256`，`status` 为 `updated/unchanged/kept`）。只有摘要和尺寸都变化且 PNG 可正常解码时才替换对应槽的该通道字节、摘要、宽高与 `file`，保留原有 `space/filter/wrap/channel`，其他槽/通道和几何不动；文件缺失、损坏、尺寸改变、超过 4 Mi 像素或可选摘要不符时原记录（最后可用字节）保持逐字节不变，行状态为 `kept` 并在 `warnings` 给出原因。请求结构错误、未知部件/槽/通道直接返回 `error` 且不改动工程；刷新只改内存文档的 `materialSlots`，由调用方按现有发布流程写回。
+- `material.slot.nodes` 为基色处理链（≤32 层），每步 `op:mix|multiply|add`，传 `color` 或已连接的 `image`，可叠加 `factor` 及 `mask` 贴图红通道。例如 `[{"op":"multiply","color":[1,0.8,0.5],"mask":"mask","factor":0.8}]`。更新节点前先导入图片。这是线性运算链而非任意节点图。
+- `material.paint` 的 `strokes` 逐条累积（总计 ≤256）；`clear:true` 清空后再追加。每笔按模型单位提供 `center,radius`，可设 `strength` 0–1，三维球形范围跨 UV 缝、受槽分配限制。类型 `color` 设置颜色；`erase` 恢复未绘制基色；`mask/unmask` 加减纹理遮罩；`clone` 传 `source_uv` 采集基色贴图单点；`project` 传正交方向 `x,y` 和正方形边长 `size`，取 `projection` 通道在笔触区域投影，透明处不覆盖。遮罩是采样纹理而非顶点色属性；手工局部投影不推断遮挡，薄片两面要分配不同槽。
+
+## 输出
+
+```powershell
+vbuilder-cli agent texture build/Next.vproject --part shell --texture '{"channel":"base","size":512}' -o build/paint.png --json
+vbuilder-cli agent texture build/Next.vproject --part low --texture '{"channel":"bake_normal","high":"high","cage":"cage","reach":2,"size":512}' -o build/normals.png --json
+vbuilder-cli agent texture build/Next.vproject --part shell --texture '{"channel":"pack","rgba":[{"channel":"occlusion"},{"channel":"roughness"},{"channel":"metallic"},{"channel":"alpha"}]}' --json
+```
+
+仅本机 CLI，省略输出只报告；带输出时目标必须是新的 `.png`。分辨率 `size` 8–2048，默认 256；UV 需在 [0,1]，重叠时先覆盖的面保留，`overlap` 统计重复的内部采样。检查 `covered`、`rays`、`misses`、`back_hits`、`miss_faces`、`back_faces`（面号各最多 128 个）和 PNG 的 `sha256`。每次限制 6400 万包围框采样、1200 万射线和 1.2 亿候选三角形，超限请降低分辨率。
+
+| channel | 语义 |
+|---|---|
+| 贴图通道名称 | 提取当前 UV 下的材质数据。基色、发光输出 sRGB，其余输出线性值。贴图乘以基色、粗糙度、金属度等对应常量，法线通道是已有贴图。 |
+| pack | 指定 `rgba` 四项，每项 `channel`、可选 `index:0..2` 和 `invert:true`；按现有采样方式重采到指定尺寸。 |
+| preview | UV 空间卡通着色，可指定 `eye:[x,y,z]`。支持槽的 `bands:2..16`、`shadow` 暗部亮度、`shine` 高光、`outline` 掠射阈值及局部阴影 mask。不是合成后的三维视口。 |
+| id / id_high | 低模或命中高模的材质编号为 `R + 256*G`，从 1 起对应 `slots` 返回顺序；未命中为洋红。 |
+| bake_normal / hits | 沿低模平滑法线偏移后反向投射，或从索引相同的 cage 逐点射向低模。前者输出切线空间法线，后者绿色命中、洋红漏射、橙色背向。仅检测指定 high，不会命中无关部件。 |
+| ao / thickness | 按目标自身几何作 12 射线半球遮蔽或向内查找厚度，按 reach 归一化。厚度未命中时透明。 |
+| position / curvature | 部件包围盒归一化位置；或平滑法线与面法线之差的长度，作为曲率近似。 |
+
+高低模模式 `bake_normal/hits/id_high` 均需同工程 `high` 和正数 `reach`；AO 与厚度也需 `reach`。默认 `bias=reach×0.0001`，可显式设置为大于 1e-9 且不超过 reach 的模型距离。高低模可提供 `cage` 替代 bias。报告的背向命中是一项穿透风险提示。`id_high` 的编号取命中高模面的材质槽，输出 `slots` 按默认槽（索引 0）加材质槽顺序列出。`curvature` 为平滑角法线与面法线之差长度（线性标量），平面为 0；`ao` 的 12 条半球射线只对目标自身几何计数，输出 `rays = 12 × covered`。
+
+### 相邻件串色报告
+
+对投射射线的通道（`bake_normal`、`hits`、`id_high`、`ao`、`thickness`），烘焙还会为除目标、`high` 与 `cage` 之外的其他工程部件建立独立 BVH，只做检测和报告，不改变主烘焙像素、`misses`/`back_hits` 或主 `rays` 计数：
+
+- 高低模射线在命中预期高模之前先撞到其他部件（或预期漏射但射线范围内撞到其他部件）计为相邻件串色。`ao` 的 12 条半球射线和 `thickness` 的向内射线在 `reach` 内撞到其他部件也各计一次。
+- 报告字段：`bleed_hits`（命中样本数）、`bleed_texels`（出现串色的不同纹素数）、`bleed_parts`（部件名数组，按工程顺序）、`bleed`（每项 `{part,hits,faces}`，`faces` 为对应部件面号最多 128 个）、`bleed_truncated`（检测用独立射线预算 1200 万耗尽时为 true）以及 `warnings`（每个串色部件一条文本，截断时追加提示）。没有其他部件时上述计数为 0、数组为空。
+- 这是射线命中级别的串色风险提示：不包含射线未经过的 UV 相邻/共享图集重叠，也不修改 AO/法线像素；非射线通道不执行该检测。
+
+### 逐面材质槽静态 GLB 导出
+
+`TextureTools.export_slots_glb(d, path, unit_scale)` 是纯 Wang 模块 API：校验槽结构后，把每个部件的活动材质槽拆成独立子网格/节点（存在多个槽时节点名为 `part.槽名`，材质名为槽名），写入槽的 PBR 标量 `baseColorFactor`（线性 `color`）、`metallicFactor`、`roughnessFactor`，保留原 UV，并在 `asset.extras` 标记 `material_slots:true`、`per_face_slots:true`。`path` 必须是尚不存在的 `.glb`，`unit_scale` 为正；原文档不被修改。该导出只覆盖静态几何与标量 PBR：不嵌入 `material.image` 贴图字节、自发光、法线/粗糙/遮蔽贴图、透明模式、双面标志、蒙皮、形态或动画；这些仍由 `agent texture` 与现有交付/动画资产路径处理。

@@ -1,0 +1,358 @@
+// Static local inspection only. No plugin loader, program, compiler, WASM
+// decoder, network request, consent write or installer is called here.
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "MeshSnapshot.wang" as snap;
+import "StudioPacks.wang" as packs;
+import "Plugin.wang" as plugins;
+
+fn stat(path:string) -> json {
+    let out=Sys.FsStat(files.to_fs_path(path),false); files.restore_cwd_root();
+    return Json.Get(out,"value");
+}
+
+fn size(path:string) -> int64 {
+    let info=stat(path);
+    if (!j.flag(info,"is_file") || j.flag(info,"is_symlink")) { return -1; }
+    return Json.AsI64(Json.Get(info,"size"));
+}
+
+fn segment(s:string) -> bool {
+    if (!j.label(s) || s.Len()>96 || s.StartsWith(".") || s.EndsWith(".")) { return false; }
+    let reserved="con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9";
+    if (reserved.Split(" ").Contains(s.ToLower().Split(".").Get(0))) { return false; }
+    for i in 0..s.Len() {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.".Contains(s.Substr(i,1))) { return false; }
+    }
+    return true;
+}
+
+fn regular_path(root:string,rel:string) -> bool {
+    if (rel.Len()>512 || rel.StartsWith("/") || rel.EndsWith("/") || rel.Contains("//")) { return false; }
+    let pieces=rel.Split("/"); var dir=root;
+    if (j.flag(stat(dir),"is_symlink")) { return false; }
+    for i in 0..pieces.Len() {
+        let s=pieces.Get(i);
+        if (!segment(s)) { return false; }
+        dir+="/"+s;
+        if (j.flag(stat(dir),"is_symlink")) { return false; }
+    }
+    return true;
+}
+
+// Numeric release triplets, not lexicographic comparison, no coercion of
+// prerelease tags or version ranges into a different version.
+fn version(text:string) -> int64 {
+    let parts=text.Split("."); if (parts.Len()!=3 || text.StartsWith(".") || text.EndsWith(".")) { return -1; }
+    var result:int64=0;
+    for k in 0..3 {
+        let s=parts.Get(k); if (s=="" || s.Len()>6 || (s.Len()>1 && s.StartsWith("0"))) { return -1; }
+        let bytes=s.AsBytes(); var n:int64=0;
+        for i in 0..bytes.Len() {
+            let digit=bytes[i] as int64;
+            if (digit<48 || digit>57) { return -1; }
+            n=n*10+digit-48;
+        }
+        result=result*1000000+n;
+    }
+    return result;
+}
+
+fn range_error(q:json) -> string {
+    var low:int64=0; var high:int64=1000000000000000000;
+    if (Json.Has(q,"min")) { low=version(j.text(q,"min")); }
+    if (Json.Has(q,"before")) { high=version(j.text(q,"before")); }
+    if (low<0 || high<=low) { return "expected numeric min < before (major.minor.patch)"; }
+    return "";
+}
+
+fn accepts(q:json,n:int64) -> bool {
+    if (Json.Has(q,"min") && n<version(j.text(q,"min"))) { return false; }
+    if (Json.Has(q,"before") && n>=version(j.text(q,"before"))) { return false; }
+    return true;
+}
+
+fn digest(path:string,n:int64) -> string {
+    if (n<0 || n>16777216) { return ""; }
+    let data=files.read_bytes(path);
+    if (data.Len() as int64!=n) { return ""; }
+    return Crypto.Sha256Hex(snap.hex_bytes(data));
+}
+
+class Candidate {
+    id:string; kind:string; version_text:string; release:int64;
+    source:string; destination:string; api:string; runtime:string;
+    reason:string; risk:string; capabilities:json; changes:json;
+    requires:json; conflicts:List<string>; identifiers:List<string>;
+    emitted:bool; total:int64; existing:bool; manifest_hash:string;
+
+    fn change(path:string,rel:string,planned:string) -> string {
+        let dest=self.destination+"/"+rel;
+        if (!regular_path(self.destination,rel)) { return "unsafe or linked destination path"; }
+        for i in 0..Json.Len(self.changes) {
+            if (j.text(j.row(self.changes,i),"target").ToLower()==dest.ToLower()) { return "duplicate destination path"; }
+        }
+        let n=size(path);
+        if (n<0 || n>16777216 || self.total+n>33554432) { return "missing, linked or oversized declared input: "+rel; }
+        self.total+=n;
+        var hash=planned;
+        if (hash=="") { hash=digest(path,n); }
+        if (hash=="") { return "cannot read declared input: "+rel; }
+        let row=Json.Object(); Json.Set(row,"source",Json.FromString(path)); Json.Set(row,"target",Json.FromString(dest));
+        Json.Set(row,"source_bytes",Json.FromI64(n)); Json.Set(row,"planned_sha256",Json.FromString(hash));
+        var state="create";
+        if (files.exists(dest)) {
+            self.existing=true;
+            let old=digest(dest,size(dest)); if (old=="") { return "cannot compare destination: "+rel; }
+            Json.Set(row,"existing_sha256",Json.FromString(old));
+            state="replace"; if (old==hash) { state="unchanged"; }
+        }
+        Json.Set(row,"change",Json.FromString(state)); Json.Push(self.changes,row); return "";
+    }
+
+    fn compatibility(q:json,host:string) -> string {
+        if (Json.Has(q,"host")) {
+            let r=Json.Get(q,"host");
+            if (j.fields(r,"min before")!="" || range_error(r)!="") { return "invalid host range"; }
+            if (!accepts(r,version(host))) { return "unsupported host version"; }
+        }
+        if (Json.Has(q,"requires")) {
+            self.requires=Json.Get(q,"requires");
+            if (Json.Type(self.requires)!="array" || Json.Len(self.requires)>128) { return "requires must contain up to 128 dependencies"; }
+            let seen:List<string> = List.New();
+            for i in 0..Json.Len(self.requires) {
+                let row=j.row(self.requires,i); let name=j.text(row,"id").ToLower();
+                if (j.fields(row,"id min before")!="" || !segment(name) || seen.Contains(name) || range_error(row)!="") {
+                    return "invalid or repeated dependency at "+j.at(i);
+                }
+                seen.Push(name);
+            }
+        }
+        if (Json.Has(q,"conflicts")) {
+            let list=Json.Get(q,"conflicts");
+            if (Json.Type(list)!="array" || Json.Len(list)>128) { return "conflicts must contain up to 128 IDs"; }
+            for i in 0..Json.Len(list) {
+                let id=j.text(list,j.at(i)).ToLower();
+                if (!segment(id) || self.conflicts.Contains(id)) { return "invalid or duplicate conflict"; }
+                self.conflicts.Push(id);
+            }
+        }
+        return "";
+    }
+
+    fn permissions(q:json) -> string {
+        if (!Json.Has(q,"capabilities")) { return ""; }
+        let rows=Json.Get(q,"capabilities");
+        if (Json.Type(rows)!="array" || Json.Len(rows)>64) { return "expected a capability list"; }
+        let catalog=plugins.capability_catalog(); let seen:List<string> = List.New(); var reason="";
+        for i in 0..Json.Len(rows) {
+            let name=j.text(rows,j.at(i)); let out=Json.Object(); var risk="unknown";
+            if (!j.label(name) || seen.Contains(name)) { return "invalid or duplicate capability"; }
+            seen.Push(name);
+            for k in 0..catalog.Len() {
+                let c=catalog.Get(k);
+                if (c.name==name) { risk=c.risk; Json.Set(out,"description",Json.FromString(c.description)); }
+            }
+            if (risk=="unknown") { reason="unknown capability: "+name; }
+            Json.Set(out,"name",Json.FromString(name)); Json.Set(out,"risk",Json.FromString(risk)); Json.Push(self.capabilities,out);
+        }
+        return reason;
+    }
+
+    fn contributions(q:json) -> string {
+        if (!Json.Has(q,"contributes")) { return ""; }
+        let block=Json.Get(q,"contributes");
+        if (Json.Type(block)!="object") { return "invalid contribution block"; }
+        let fields=["commands","mcpTools"]; let keys=["id","name"];
+        for i in 0..2 {
+            let field=fields.Get(i); if (!Json.Has(block,field)) { continue; }
+            let rows=Json.Get(block,field);
+            if (Json.Type(rows)!="array" || Json.Len(rows)>128) { return "expected contribution list"; }
+            for k in 0..Json.Len(rows) {
+                let name=j.text(j.row(rows,k),keys.Get(i)); let key=field+":"+name;
+                if (!j.label(name) || self.identifiers.Contains(key)) { return "duplicate or missing contribution"; }
+                self.identifiers.Push(key);
+            }
+        }
+        return "";
+    }
+
+    fn load(host:string) -> string {
+        let path=self.source;
+        if (files.ext_lower(path)!=".json" || size(path)<1 || size(path)>1048576) { return "expected a regular local JSON file up to 1 MiB"; }
+        let input=files.read_text_record(path);
+        if (!input.ok || !j.object(input.data)) { return "invalid JSON object"; }
+        self.manifest_hash=Crypto.Sha256(input.data);
+        let q=Json.Parse(input.data); let schema=j.text(q,"schema");
+        let base=files.parent_of(path); let leaf=path.Split("/").Last();
+        self.kind="unknown"; self.id=j.text(q,"id"); self.version_text=j.text(q,"version");
+        if (schema=="vbuilder.plugin/1") {
+            self.kind="plugin"; self.runtime=j.text(q,"runtime"); self.api=j.text(q,"api");
+            if (!Json.Has(q,"runtime")) { self.runtime="wang"; }
+            if (!segment(self.id)) { return "invalid plugin ID"; }
+            self.destination=files.abs_path(".vbuilder/plugins/"+self.id);
+            if (!regular_path(files.abs_path(".vbuilder"),"plugins/"+self.id)) { return "linked plugin destination"; }
+            var entry=""; var api="";
+            if (self.runtime=="wang") {
+                self.risk="native_code"; api="vb:wang-plugin/1"; entry=j.text(q,"entry");
+                if (!Json.Has(q,"entry")) { entry="src/plugin.wang"; }
+                if (!entry.EndsWith(".wang") || Json.Has(q,"wasm")) { return "expected a Wang source entry only"; }
+            } else if (self.runtime=="wasm") {
+                self.risk="sandbox_code"; api="vb:plugin/1"; entry=j.text(q,"wasm");
+                if ((!entry.EndsWith(".wasm") && !entry.EndsWith(".json")) || Json.Has(q,"entry")) { return "expected a WASM module or JSON IR entry only"; }
+            } else { return "unsupported runtime"; }
+            if (!Json.Has(q,"api")) { self.api=api; }
+            let cap_error=self.permissions(q);
+            if (self.api!=api) { return "API incompatible with runtime"; }
+            let contribution_error=self.contributions(q); if (contribution_error!="") { return contribution_error; }
+            let reason=self.change(path,"plugin.json",self.manifest_hash); if (reason!="") { return reason; }
+            if (!regular_path(base,entry)) { return "unsafe entry path"; }
+            let error=self.change(base+"/"+entry,entry,""); if (error!="") { return error; }
+            let fields=["files","blenderAddon.templates"];
+            for k in 0..fields.Len() {
+                if (!Json.Has(q,fields.Get(k))) { continue; }
+                let list=Json.Get(q,fields.Get(k));
+                if (Json.Type(list)!="array" || Json.Len(list)>128) { return "expected a bounded relative file list"; }
+                for i in 0..Json.Len(list) {
+                    let rel=j.text(list,j.at(i));
+                    if (!regular_path(base,rel)) { return "unsafe declared path"; }
+                    let why=self.change(base+"/"+rel,rel,""); if (why!="") { return why; }
+                }
+            }
+            if (cap_error!="") { return cap_error; }
+        } else {
+            let kinds=["locale","keymap","motion"];
+            for i in 0..kinds.Len() { if (schema=="vbuilder."+kinds.Get(i)+"/1") { self.kind=kinds.Get(i); } }
+            if (self.kind=="unknown") { return "unrecognized extension schema"; }
+            self.risk="data_only"; self.runtime="json"; self.api=schema;
+            if (leaf.Len()<=5) { return "data pack needs a filename ID"; }
+            self.id=leaf.Substr(0,leaf.Len()-5);
+            var fields="schema name version host requires conflicts";
+            if (self.kind=="locale") { fields+=" strings fallback"; }
+            if (self.kind=="keymap") { fields+=" base bindings"; }
+            if (self.kind=="motion") { fields+=" tracks duration loop"; }
+            if (j.fields(q,fields)!="") { return "data pack has unexpected or executable fields"; }
+            if (!segment(self.id) || !packs.valid_pack(self.kind,self.id,q)) { return "invalid or reserved data pack"; }
+            if (!Json.Has(q,"version")) { self.version_text="1.0.0"; }
+            self.destination=packs.home()+"/"+self.kind+"s";
+            if (!regular_path(packs.home(),self.kind+"s")) { return "linked data pack destination"; }
+            let reason=self.change(path,self.id+".json",Crypto.Sha256(Json.Pretty(q))); if (reason!="") { return reason; }
+        }
+        if (self.version_text=="") { self.version_text="1.0.0"; }
+        self.release=version(self.version_text); if (self.release<0) { return "version must be a numeric major.minor.patch"; }
+        return self.compatibility(q,host);
+    }
+
+    fn report() -> json {
+        let row=Json.Object();
+        Json.Set(row,"id",Json.FromString(self.id)); Json.Set(row,"version",Json.FromString(self.version_text));
+        Json.Set(row,"kind",Json.FromString(self.kind)); Json.Set(row,"runtime",Json.FromString(self.runtime)); Json.Set(row,"api",Json.FromString(self.api));
+        Json.Set(row,"class",Json.FromString(self.risk)); Json.Set(row,"local_source",Json.FromString(self.source));
+        Json.Set(row,"manifest_sha256",Json.FromString(self.manifest_hash)); Json.Set(row,"files",self.changes);
+        Json.Set(row,"capabilities",self.capabilities); Json.Set(row,"requires",self.requires);
+        let conflicts=Json.Array(); for i in 0..self.conflicts.Len() { Json.Push(conflicts,Json.FromString(self.conflicts.Get(i))); }
+        Json.Set(row,"conflicts",conflicts); Json.Set(row,"compatible",Json.FromBool(self.emitted));
+        Json.Set(row,"existing_target",Json.FromBool(self.existing));
+        Json.Set(row,"executable",Json.FromBool(self.kind=="plugin")); Json.Set(row,"requires_review",Json.FromBool(self.kind=="plugin" || self.existing));
+        if (self.reason!="") { Json.Set(row,"reason",Json.FromString(self.reason)); }
+        return row;
+    }
+}
+
+fn candidate(path:string) -> Candidate {
+    return new Candidate {source:files.abs_path(path),destination:"",id:"",kind:"unknown",version_text:"",release:-1,
+        risk:"unknown",runtime:"",api:"",reason:"",capabilities:Json.Array(),changes:Json.Array(),requires:Json.Array(),
+        conflicts:List.New(),identifiers:List.New(),emitted:false,total:0,existing:false,manifest_hash:""};
+}
+
+// Scope is precisely the candidate set supplied by the operator. A bad
+// candidate only blocks affected dependants; no global activation state changes.
+class Plan {
+    items:List<Candidate>; lookup:Map<string,int32>; order:json;
+
+    fn inventory() {
+        for i in 0..self.items.Len() {
+            let item=self.items.Get(i); let key=item.id.ToLower();
+            if (!segment(key)) { continue; }
+            if (self.lookup.Has(key)) {
+                let first=self.items.Get(self.lookup.Get(key));
+                first.reason="duplicate extension ID"; item.reason="duplicate extension ID";
+            } else { self.lookup.Set(key,i); }
+        }
+        let owners:Map<string,int32> = Map.New(); let unavailable:List<bool> = List.New();
+        for i in 0..self.items.Len() { unavailable.Push(self.items.Get(i).reason!=""); }
+        for i in 0..self.items.Len() {
+            if (unavailable.Get(i)) { continue; }
+            let item=self.items.Get(i);
+            for k in 0..item.conflicts.Len() {
+                let id=item.conflicts.Get(k); if (!self.lookup.Has(id)) { continue; }
+                let b=self.lookup.Get(id); if (unavailable.Get(b)) { continue; }
+                let other=self.items.Get(b);
+                item.reason="declared conflict with "+other.id; other.reason="declared conflict with "+item.id;
+            }
+            for k in 0..item.identifiers.Len() {
+                let id=item.identifiers.Get(k);
+                if (!owners.Has(id)) { owners.Set(id,i); continue; }
+                let other=self.items.Get(owners.Get(id));
+                other.reason="contribution collision: "+id; item.reason="contribution collision: "+id;
+            }
+        }
+    }
+
+    fn schedule() {
+        self.inventory();
+        for pass in 0..self.items.Len() {
+            var changed=false;
+            for i in 0..self.items.Len() {
+                let item=self.items.Get(i); if (item.emitted || item.reason!="") { continue; }
+                var ready=true;
+                for k in 0..Json.Len(item.requires) {
+                    let req=j.row(item.requires,k); let id=j.text(req,"id").ToLower();
+                    if (!self.lookup.Has(id)) { item.reason="missing dependency: "+id; break; }
+                    let dependency=self.items.Get(self.lookup.Get(id));
+                    if (dependency.reason!="") { item.reason="disabled dependency: "+id; break; }
+                    if (item.kind!="plugin" && dependency.kind=="plugin") { item.reason="data cannot request executable dependency: "+id; break; }
+                    if (!accepts(req,dependency.release)) { item.reason="dependency version mismatch: "+id; break; }
+                    if (!dependency.emitted) { ready=false; }
+                }
+                if (item.reason!="") { changed=true; continue; }
+                if (!ready) { continue; }
+                item.emitted=true; Json.Push(self.order,Json.FromString(item.id)); changed=true;
+            }
+            if (!changed) { break; }
+        }
+        for i in 0..self.items.Len() {
+            let item=self.items.Get(i);
+            if (!item.emitted && item.reason=="") { item.reason="dependency cycle or blocked by a cycle"; }
+        }
+    }
+}
+
+pub fn evaluate(args:List<string>) -> json {
+    let out=Json.Object(); let host=plugins.host_version();
+    Json.Set(out,"schema",Json.FromString("vbuilder.studio.extensions/1")); Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"host_version",Json.FromString(host)); Json.Set(out,"static_only",Json.FromBool(true));
+    Json.Set(out,"executed",Json.FromBool(false)); Json.Set(out,"written",Json.Array());
+    Json.Set(out,"scope",Json.FromString("local candidates and declared files only; no trust, activation or consent decisions"));
+    let plan=new Plan {items:List.New(),lookup:Map.New(),order:Json.Array()};
+    if (args.Len()<2 || args.Get(0)!="extensions" || args.Len()>130) {
+        Json.Set(out,"error",Json.FromString("studio extensions FILE.json ... [--json] (1..128 files)")); return out;
+    }
+    for i in 1..args.Len() {
+        let path=args.Get(i); if (path=="--json") { continue; }
+        if (path=="" || path.StartsWith("-") || files.normalize_sep(path).StartsWith("//") || path.Contains("://") || plan.items.Len()>=128) {
+            Json.Set(out,"error",Json.FromString("provide 1..128 local JSON files")); return out;
+        }
+        plan.items.Push(candidate(path));
+    }
+    if (plan.items.Len()==0) { Json.Set(out,"error",Json.FromString("provide local extension manifests")); return out; }
+    for i in 0..plan.items.Len() {
+        let item=plan.items.Get(i); item.reason=item.load(host);
+    }
+    plan.schedule();
+    let rows=Json.Array();
+    for i in 0..plan.items.Len() { Json.Push(rows,plan.items.Get(i).report()); }
+    Json.Set(out,"candidates",rows); Json.Set(out,"load_order",plan.order);
+    Json.Set(out,"disabled_count",j.idx(plan.items.Len()-Json.Len(plan.order)));
+    Json.Set(out,"ok",Json.FromBool(Json.Len(plan.order)==plan.items.Len())); return out;
+}

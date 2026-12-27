@@ -1,0 +1,1882 @@
+// One import service for the desktop and project CLI. Generate an ordinary
+// vbuilder-pipe scene. Embedded mesh records make it independent of the source.
+import binary;
+import binary_float;
+import "GltfFile.wang" as gltf;
+import "GltfContainer.wang" as container;
+import "GltfScene.wang" as gltfscene;
+import "JsonGuard.wang" as guard;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "BlendFile.wang" as file;
+import "BlendCatalog.wang" as catalog;
+import "BlendMesh.wang" as blend;
+import "MeshSnapshot.wang" as snapshot;
+import "ProjectFile.wang" as project;
+import "Script.wang" as script;
+import "Diagnostics.wang" as diag;
+import "Formats.wang" as fmt;
+import "Core.wang" as core;
+import "MovieFile.wang" as native;
+import "AgentPublish.wang" as publish;
+import "DeliveryFrames.wang" as framesig;
+
+fn leaf(path:string) -> string {
+    let parts=files.normalize_sep(path).Split("/");
+    return parts.Get(parts.Len()-1);
+}
+
+fn copy_json(v:json) -> json {
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn safe_image_rows(rows:json) -> json {
+    let out=Json.Array();
+    let keys=["index","name","uri","filename","embedded","resolved","reason","sha256","bytes","mime","file","external","ignored_by_option"];
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i); let n=Json.Object();
+        for k in 0..keys.Len() {
+            let key=keys.Get(k);
+            if (Json.Has(r,key)) { Json.Set(n,key,copy_json(Json.Get(r,key))); }
+        }
+        Json.Push(out,n);
+    }
+    return out;
+}
+
+// Strip source filesystem paths before storing glTF provenance in the project.
+fn sanitize_graph(graph:json) -> json {
+    let g=copy_json(graph);
+    Json.Set(g,"image_files",Json.Array());
+    if (Json.Has(g,"images")) { Json.Set(g,"images",safe_image_rows(Json.Get(g,"images"))); }
+    if (Json.Has(g,"all_images")) { Json.Set(g,"all_images",safe_image_rows(Json.Get(g,"all_images"))); }
+    if (Json.Has(g,"unresolved_images")) { Json.Set(g,"unresolved_images",safe_image_rows(Json.Get(g,"unresolved_images"))); }
+    return g;
+}
+
+fn material_slots_for_image(graph:json,image_index:int32) -> json {
+    let out=Json.Array();
+    let records=Json.Get(graph,"material_records");
+    for i in 0..Json.Len(records) {
+        let rec=j.row(records,i); let bindings=Json.Get(rec,"texture_bindings");
+        var found=false;
+        for k in 0..Json.Len(bindings) {
+            if (j.get_int(j.row(bindings,k),"image",-1)==image_index) { found=true; }
+        }
+        if (found) { Json.Push(out,j.idx(i)); }
+    }
+    return out;
+}
+
+fn material_names_for_slots(graph:json,slots:json) -> json {
+    let out=Json.Array();
+    let mats=Json.Get(graph,"materials");
+    for i in 0..Json.Len(slots) {
+        let slot=j.get_int(slots,j.at(i),-1);
+        if (slot>=0 && slot<Json.Len(mats)) { Json.Push(out,copy_json(Json.Get(mats,j.at(slot)))); }
+    }
+    return out;
+}
+
+fn build_source_scene(base:json, graph:json, buffers:json) -> json {
+    var out=Json.Object();
+    if (Json.Type(base)=="object" && Json.Len(base)>0) { out=copy_json(base); }
+    Json.Set(out,"schema",Json.FromString("vbuilder.gltf.source_scene/1"));
+    Json.Set(out,"space",Json.FromString("gltf-y-up-m"));
+    Json.Set(out,"mode",Json.FromString("static-world-snapshots"));
+    Json.Set(out,"scene",copy_json(Json.Get(graph,"scene")));
+    Json.Set(out,"scenes",copy_json(Json.Get(graph,"scenes")));
+    Json.Set(out,"roots",copy_json(Json.Get(graph,"roots")));
+    let gn=Json.Get(graph,"nodes");
+    let nodes=Json.Array();
+    for i in 0..Json.Len(gn) {
+        let n=copy_json(j.row(gn,i));
+        Json.Set(n,"node",j.idx(i));
+        Json.Set(n,"local",copy_json(Json.Get(n,"local_matrix")));
+        Json.Push(nodes,n);
+    }
+    Json.Set(out,"nodes",nodes); Json.Set(out,"node_count",j.idx(nodes.Len()));
+    let mats=Json.Get(graph,"materials");
+    Json.Set(out,"material_names",copy_json(mats));
+    Json.Set(out,"materials",j.idx(Json.Len(mats)));
+    let mrecs=Json.Get(graph,"material_records");
+    Json.Set(out,"material_slots",copy_json(mrecs));
+    Json.Set(out,"material_records",copy_json(mrecs));
+    let gm=Json.Get(graph,"meshes");
+    let base_prims=Json.Get(base,"primitives");
+    let prims=Json.Array();
+    for i in 0..Json.Len(base_prims) {
+        let row=copy_json(j.row(base_prims,i));
+        let node=j.get_int(row,"node",-1); let mesh=j.get_int(row,"mesh",-1);
+        let pidx=j.get_int(row,"primitive",-1); let slot=j.get_int(row,"material",-1);
+        Json.Set(row,"index",j.idx(i)); Json.Set(row,"node",j.idx(node)); Json.Set(row,"mesh",j.idx(mesh));
+        Json.Set(row,"primitive",j.idx(pidx)); Json.Set(row,"material",j.idx(slot));
+        var node_name=""; var mesh_name="";
+        var local=Json.Array(); var world=Json.Array();
+        if (node>=0 && node<Json.Len(nodes)) {
+            let nr=j.row(nodes,node);
+            node_name=j.text(nr,"name");
+            local=copy_json(Json.Get(nr,"local_matrix"));
+            world=copy_json(Json.Get(nr,"world_matrix"));
+        }
+        if (mesh>=0 && mesh<Json.Len(gm)) { mesh_name=j.text(j.row(gm,mesh),"name"); }
+        Json.Set(row,"node_name",Json.FromString(node_name));
+        Json.Set(row,"mesh_name",Json.FromString(mesh_name));
+        Json.Set(row,"local_matrix",local); Json.Set(row,"world_matrix",world);
+        var mat_name="";
+        if (slot>=0 && slot<Json.Len(mats)) { mat_name=Json.AsString(Json.Get(mats,j.at(slot))); }
+        Json.Set(row,"material_name",Json.FromString(mat_name));
+        Json.Push(prims,row);
+    }
+    Json.Set(out,"primitives",prims);
+    Json.Set(out,"meshes",copy_json(gm));
+    Json.Set(out,"instance_groups",copy_json(Json.Get(graph,"instance_groups")));
+    Json.Set(out,"instances",copy_json(Json.Get(graph,"instances")));
+    Json.Set(out,"buffers",copy_json(buffers));
+    Json.Set(out,"orientation",copy_json(Json.Get(graph,"orientation")));
+    Json.Set(out,"unit",copy_json(Json.Get(graph,"unit")));
+    Json.Set(out,"texture_records",copy_json(Json.Get(graph,"texture_records")));
+    Json.Set(out,"dependencies",copy_json(Json.Get(graph,"dependencies")));
+    Json.Set(out,"losses",copy_json(Json.Get(graph,"losses")));
+    let hints=Json.Array();
+    let all_imgs=Json.Get(graph,"all_images");
+    for i in 0..Json.Len(all_imgs) {
+        let img=j.row(all_imgs,i);
+        if (!j.flag(img,"embedded") && !j.flag(img,"resolved")) {
+            let uri=j.text(img,"uri");
+            if (uri!="") { Json.Push(hints,Json.FromString(uri)); }
+        }
+    }
+    Json.Set(out,"unresolved_images",hints);
+    return out;
+}
+
+fn enrich_source_scene(scene:json, mapping:json) -> json {
+    let out=copy_json(scene);
+    let base_prims=Json.Get(out,"primitives");
+    let prims=Json.Array();
+    for i in 0..Json.Len(base_prims) {
+        let row=copy_json(j.row(base_prims,i));
+        var matched=Json.Null();
+        for k in 0..Json.Len(mapping) {
+            let cand=j.row(mapping,k);
+            if (j.get_int(cand,"source_index",-1)==i) { matched=cand; break; }
+        }
+        if (Json.Type(matched)=="object") {
+            let mr=copy_json(matched);
+            Json.Set(row,"part",copy_json(Json.Get(mr,"part")));
+            Json.Set(row,"object",copy_json(Json.Get(mr,"object")));
+            Json.Set(row,"snapshot",copy_json(Json.Get(mr,"snapshot")));
+            Json.Set(row,"vertices",copy_json(Json.Get(mr,"vertices")));
+            Json.Set(row,"triangles",copy_json(Json.Get(mr,"triangles")));
+            Json.Set(row,"uv",copy_json(Json.Get(mr,"uv")));
+            Json.Set(row,"material_name",Json.FromString(j.text(mr,"material")));
+        } else if (i<Json.Len(mapping)) {
+            let mr=j.row(mapping,i);
+            Json.Set(row,"part",copy_json(Json.Get(mr,"part")));
+            Json.Set(row,"object",copy_json(Json.Get(mr,"object")));
+            Json.Set(row,"snapshot",copy_json(Json.Get(mr,"snapshot")));
+            Json.Set(row,"vertices",copy_json(Json.Get(mr,"vertices")));
+            Json.Set(row,"triangles",copy_json(Json.Get(mr,"triangles")));
+            Json.Set(row,"uv",copy_json(Json.Get(mr,"uv")));
+            Json.Set(row,"material_name",Json.FromString(j.text(mr,"material")));
+        }
+        Json.Push(prims,row);
+    }
+    Json.Set(out,"primitives",prims);
+    let mesh_src=Json.Get(out,"meshes");
+    let meshes=Json.Array();
+    for mi in 0..Json.Len(mesh_src) {
+        let mrow=copy_json(j.row(mesh_src,mi));
+        let inst=Json.Array(); let part_names=Json.Array(); let nodes=Json.Array();
+        let seen:List<int32> = List.New();
+        for i in 0..Json.Len(mapping) {
+            let mr=j.row(mapping,i);
+            if (j.get_int(mr,"mesh",-1)!=mi) { continue; }
+            let node=j.get_int(mr,"node",-1);
+            let ref=Json.Object();
+            Json.Set(ref,"part",copy_json(Json.Get(mr,"part")));
+            Json.Set(ref,"object",copy_json(Json.Get(mr,"object")));
+            Json.Set(ref,"node",j.idx(node));
+            Json.Set(ref,"node_name",Json.FromString(j.text(mr,"node_name")));
+            Json.Set(ref,"mesh",j.idx(mi));
+            Json.Set(ref,"primitive",copy_json(Json.Get(mr,"primitive")));
+            Json.Set(ref,"material_slot",copy_json(Json.Get(mr,"material_slot")));
+            Json.Set(ref,"material_name",Json.FromString(j.text(mr,"material")));
+            Json.Set(ref,"local_matrix",copy_json(Json.Get(mr,"local_matrix")));
+            Json.Set(ref,"world_matrix",copy_json(Json.Get(mr,"world_matrix")));
+            Json.Set(ref,"snapshot",copy_json(Json.Get(mr,"snapshot")));
+            Json.Push(inst,ref);
+            Json.Push(part_names,copy_json(Json.Get(mr,"part")));
+            if (!seen.Contains(node)) { seen.Push(node); Json.Push(nodes,j.idx(node)); }
+        }
+        Json.Set(mrow,"part_instances",inst);
+        Json.Set(mrow,"parts",part_names);
+        Json.Set(mrow,"instance_nodes",nodes);
+        Json.Set(mrow,"shared",Json.FromBool(seen.Len()>1));
+        Json.Push(meshes,mrow);
+    }
+    Json.Set(out,"meshes",meshes);
+    Json.Set(out,"parts",copy_json(mapping));
+    Json.Set(out,"part_count",j.idx(Json.Len(mapping)));
+    return out;
+}
+
+fn option_loss(code:string,category:string,count:int32,detail:string,selected:bool) -> json {
+    let row=Json.Object();
+    Json.Set(row,"code",Json.FromString(code)); Json.Set(row,"category",Json.FromString(category));
+    Json.Set(row,"count",j.idx(count)); Json.Set(row,"detail",Json.FromString(detail));
+    Json.Set(row,"selected_option",Json.FromBool(selected));
+    return row;
+}
+
+fn obj_tokens(text:string,key:string) -> json {
+    let out=Json.Array();
+    let lines=text.Split("\n");
+    for i in 0..lines.Len() {
+        let line=lines.Get(i).Trim();
+        if (line==key || line.StartsWith(key+" ")) {
+            var rest="";
+            if (line.Len()>key.Len()) { rest=line.Substr(key.Len()+1,line.Len()-key.Len()-1).Trim(); }
+            let toks=rest.Split(" ");
+            for k in 0..toks.Len() {
+                if (toks.Get(k)!="") { Json.Push(out,Json.FromString(toks.Get(k))); }
+            }
+        }
+    }
+    return out;
+}
+
+fn blend_rig_metadata(source:blend.Import) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.blend.rig/1"));
+    let bones=Json.Array();
+    for i in 0..Json.Len(source.armature_metadata) {
+        let row=j.row(source.armature_metadata,i);
+        if (j.text(row,"kind")=="data") {
+            let details=Json.Get(row,"bone_details");
+            if (Json.Type(details)=="array") {
+                for k in 0..Json.Len(details) {
+                    let bone=copy_json(j.row(details,k));
+                    Json.Set(bone,"armature",copy_json(Json.Get(row,"name")));
+                    Json.Push(bones,bone);
+                }
+            }
+        }
+    }
+    Json.Set(out,"bones",bones);
+    Json.Set(out,"armatures",copy_json(source.armature_metadata));
+    Json.Set(out,"structured",Json.FromBool(source.rig_structured>0));
+    Json.Set(out,"evaluated",Json.FromBool(source.armature_evaluated>0));
+    Json.Set(out,"armature_receipts",copy_json(source.armature_receipts));
+    if (source.armature_evaluated>0) {
+        Json.Set(out,"reason",Json.FromString("Bone hierarchy/head/tail/roll metadata extracted; armature rest/pose skinning was evaluated into supported meshes with receipts in modifiers[]."));
+    } else {
+        Json.Set(out,"reason",Json.FromString("Bone hierarchy/head/tail/roll metadata extracted; armature deformation was not evaluated for any mesh."));
+    }
+    return out;
+}
+
+fn blend_skin_metadata(source:blend.Import) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.blend.skin/1"));
+    Json.Set(out,"objects",copy_json(source.weight_metadata));
+    Json.Set(out,"structured",Json.FromBool(source.weight_structured>0));
+    Json.Set(out,"evaluated",Json.FromBool(source.armature_evaluated>0));
+    Json.Set(out,"armature_receipts",copy_json(source.armature_receipts));
+    if (source.armature_evaluated>0) {
+        Json.Set(out,"reason",Json.FromString("Vertex group mapping, per-vertex weights and armature receipts retained; supported rest/pose skinning is baked into imported base geometry."));
+    } else {
+        Json.Set(out,"reason",Json.FromString("Vertex group mapping and per-vertex weights extracted; skinning was not evaluated for any mesh."));
+    }
+    return out;
+}
+
+fn blend_morph_metadata(source:blend.Import) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.blend.morphs/1"));
+    Json.Set(out,"shape_keys",copy_json(source.shape_key_metadata));
+    Json.Set(out,"structured",Json.FromBool(source.shape_key_structured>0));
+    Json.Set(out,"applied",Json.FromBool(source.shape_keys_applied>0));
+    Json.Set(out,"shape_key_receipts",copy_json(source.shape_receipts));
+    if (source.shape_keys_applied>0) {
+        Json.Set(out,"reason",Json.FromString("Current shape key mix was blended into base vertex coordinates using KeyBlock weights; morph target definitions remain as metadata."));
+    } else {
+        Json.Set(out,"reason",Json.FromString("Shape key targets/deltas extracted; no non-zero current shape key mix was applied to editable geometry."));
+    }
+    return out;
+}
+
+fn blend_morph_definitions(shape_keys:json,mapping:json) -> json {
+    let out=Json.Array();
+    if (Json.Type(shape_keys)!="array") { return out; }
+    for ki in 0..Json.Len(shape_keys) {
+        let krow=j.row(shape_keys,ki);
+        let targets=Json.Get(krow,"targets");
+        if (Json.Type(targets)!="array" || Json.Len(targets)==0) { continue; }
+        let kname=j.text(krow,"name");
+        let objects=Json.Get(krow,"objects");
+        for mi in 0..Json.Len(mapping) {
+            let row=j.row(mapping,mi);
+            let obj=j.text(row,"object");
+            var applies=false;
+            if (Json.Type(objects)=="array") {
+                for oi in 0..Json.Len(objects) {
+                    if (Json.AsString(j.row(objects,oi))==obj) { applies=true; break; }
+                }
+            }
+            if (!applies) { continue; }
+            let def=Json.Object();
+            Json.Set(def,"object",Json.FromString(obj));
+            Json.Set(def,"part",copy_json(Json.Get(row,"part")));
+            Json.Set(def,"shape_key",Json.FromString(kname));
+            Json.Set(def,"targets",copy_json(targets));
+            Json.Set(def,"applied",Json.FromBool(j.flag(krow,"applied")));
+            if (Json.Has(krow,"applied_targets")) { Json.Set(def,"applied_targets",copy_json(Json.Get(krow,"applied_targets"))); }
+            if (Json.Has(krow,"applied_delta_count")) { Json.Set(def,"applied_delta_count",copy_json(Json.Get(krow,"applied_delta_count"))); }
+            if (Json.Has(krow,"applied_max_delta")) { Json.Set(def,"applied_max_delta",copy_json(Json.Get(krow,"applied_max_delta"))); }
+            Json.Push(out,def);
+        }
+    }
+    return out;
+}
+
+fn blend_timeline_documents(source:blend.Import) -> json {
+    let out=Json.Array();
+    for i in 0..Json.Len(source.action_timelines) {
+        let row=j.row(source.action_timelines,i);
+        let tl=Json.Get(row,"timeline");
+        var has_doc=false;
+        var has_scale=false;
+        if (Json.Type(tl)=="object") {
+            if (Json.Has(tl,"document") && Json.Type(Json.Get(tl,"document"))=="object") { has_doc=true; }
+            if (Json.Has(tl,"scale_document") && Json.Type(Json.Get(tl,"scale_document"))=="object") { has_scale=true; }
+        }
+        if (has_doc || has_scale) {
+            let entry=Json.Object();
+            Json.Set(entry,"action",copy_json(Json.Get(row,"action")));
+            Json.Set(entry,"status",copy_json(Json.Get(tl,"status")));
+            Json.Set(entry,"fps",copy_json(Json.Get(tl,"fps")));
+            Json.Set(entry,"duration",copy_json(Json.Get(tl,"duration")));
+            if (has_doc) { Json.Set(entry,"document",copy_json(Json.Get(tl,"document"))); }
+            else { Json.Set(entry,"document",Json.Null()); }
+            if (has_scale) {
+                Json.Set(entry,"scale_tracks",copy_json(Json.Get(tl,"scale_tracks")));
+                Json.Set(entry,"scale_document",copy_json(Json.Get(tl,"scale_document")));
+            }
+            if (Json.Has(tl,"conversion_notes")) { Json.Set(entry,"conversion_notes",copy_json(Json.Get(tl,"conversion_notes"))); }
+            Json.Push(out,entry);
+        }
+    }
+    return out;
+}
+
+fn blend_capabilities(source:blend.Import) -> json {
+    let caps=Json.Object();
+    var mesh_eval="static-base-mesh";
+    if (source.modifier_evaluated>0 || source.shape_keys_applied>0 || source.armature_evaluated>0) {
+        mesh_eval="static-base-plus-scoped-evaluation";
+    }
+    Json.Set(caps,"mesh_evaluation",Json.FromString(mesh_eval));
+    var mod_cap="metadata-only";
+    if (source.modifier_evaluated>0) { mod_cap="scoped-modifier-stack-evaluated"; }
+    Json.Set(caps,"modifiers",Json.FromString(mod_cap));
+    Json.Set(caps,"modifiers_evaluated",j.idx(source.modifier_evaluated));
+    var mat_cap="viewport-color-and-scalar-factors";
+    if (source.material_node_parsed>0) { mat_cap="viewport-and-principled-node-factors"; }
+    Json.Set(caps,"materials",Json.FromString(mat_cap));
+    Json.Set(caps,"material_nodes_parsed",j.idx(source.material_node_parsed));
+    Json.Set(caps,"textures",Json.FromString("metadata-only"));
+    var rig_cap="metadata-only";
+    if (source.armature_evaluated>0) { rig_cap="rest-and-pose-skinning-evaluated"; }
+    else if (source.rig_structured>0) { rig_cap="structured-bones-not-evaluated"; }
+    Json.Set(caps,"armatures",Json.FromString(rig_cap));
+    var skin_cap="metadata-only";
+    if (source.armature_evaluated>0) { skin_cap="linear-blend-skinning-evaluated"; }
+    else if (source.weight_structured>0) { skin_cap="structured-weights-not-skinned"; }
+    Json.Set(caps,"weights",Json.FromString(skin_cap));
+    var sk_cap="metadata-only";
+    if (source.shape_keys_applied>0) { sk_cap="current-mix-applied-targets-retained"; }
+    else if (source.shape_key_structured>0) { sk_cap="targets-and-deltas-not-blended"; }
+    Json.Set(caps,"shape_keys",Json.FromString(sk_cap));
+    var anim_cap="metadata-only";
+    if (source.animation_with_curves>0) { anim_cap="curves-bezier-quaternion-scale-layered-timeline-candidates"; }
+    Json.Set(caps,"actions",Json.FromString(anim_cap));
+    var attr_cap="legacy-customdata-known-layers";
+    if (source.custom_attribute_count>0) { attr_cap="attribute-storage-metadata-and-bounded-samples"; }
+    Json.Set(caps,"attributes",Json.FromString(attr_cap));
+    Json.Set(caps,"custom_attributes_decoded",j.idx(source.custom_attribute_decoded));
+    Json.Set(caps,"hierarchy",Json.FromString("metadata-only"));
+    Json.Set(caps,"instances",Json.FromString("expanded-world-parts-with-mapping"));
+    return caps;
+}
+
+fn build_blend_source_scene(source:blend.Import, scene:string, collection:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.blend.source_scene/1"));
+    Json.Set(out,"space",Json.FromString("blender-z-up-m"));
+    Json.Set(out,"mode",Json.FromString("static-world-snapshots"));
+    Json.Set(out,"scene",Json.FromString(scene));
+    Json.Set(out,"collection",Json.FromString(collection));
+    Json.Set(out,"hierarchy",copy_json(source.hierarchy));
+    if (Json.Has(source.hierarchy,"nodes")) { Json.Set(out,"nodes",copy_json(Json.Get(source.hierarchy,"nodes"))); }
+    if (Json.Has(source.hierarchy,"roots")) { Json.Set(out,"roots",copy_json(Json.Get(source.hierarchy,"roots"))); }
+    Json.Set(out,"instance_groups",copy_json(source.instance_groups));
+    Json.Set(out,"instances",copy_json(source.instances));
+    Json.Set(out,"shared_mesh_groups",j.idx(source.shared_mesh_groups));
+    Json.Set(out,"duplicate_instance_references",j.idx(source.duplicate_instance_references));
+    Json.Set(out,"modifiers",copy_json(source.modifiers));
+    Json.Set(out,"materials",copy_json(source.material_metadata));
+    Json.Set(out,"images",copy_json(source.image_metadata));
+    Json.Set(out,"textures",copy_json(source.texture_metadata));
+    Json.Set(out,"armatures",copy_json(source.armature_metadata));
+    Json.Set(out,"weights",copy_json(source.weight_metadata));
+    Json.Set(out,"shape_keys",copy_json(source.shape_key_metadata));
+    Json.Set(out,"actions",copy_json(source.action_metadata));
+    Json.Set(out,"action_timelines",copy_json(source.action_timelines));
+    Json.Set(out,"timelines",blend_timeline_documents(source));
+    Json.Set(out,"rig",blend_rig_metadata(source));
+    Json.Set(out,"skin",blend_skin_metadata(source));
+    Json.Set(out,"morphs",blend_morph_metadata(source));
+    Json.Set(out,"modifiers_evaluated",j.idx(source.modifier_evaluated));
+    Json.Set(out,"custom_attributes",copy_json(source.custom_attributes));
+    Json.Set(out,"color_layers",copy_json(source.color_layers));
+    Json.Set(out,"custom_attribute_count",j.idx(source.custom_attribute_count));
+    Json.Set(out,"custom_attributes_decoded",j.idx(source.custom_attribute_decoded));
+    Json.Set(out,"custom_attributes_skipped",j.idx(source.custom_attribute_skipped));
+    Json.Set(out,"shape_key_receipts",copy_json(source.shape_receipts));
+    Json.Set(out,"shape_keys_applied",j.idx(source.shape_keys_applied));
+    Json.Set(out,"armature_receipts",copy_json(source.armature_receipts));
+    Json.Set(out,"armature_evaluated",j.idx(source.armature_evaluated));
+    Json.Set(out,"material_nodes_parsed",j.idx(source.material_node_parsed));
+    Json.Set(out,"nla",copy_json(source.action_nla));
+    Json.Set(out,"degraded",copy_json(source.degraded));
+    Json.Set(out,"compression",Json.FromString(source.compression));
+    Json.Set(out,"compressed",Json.FromBool(source.compressed));
+    Json.Set(out,"uncompressed_bytes",j.idx(source.uncompressed_bytes));
+    Json.Set(out,"capabilities",blend_capabilities(source));
+    return out;
+}
+
+fn enrich_blend_scene(scene:json, mapping:json) -> json {
+    let out=copy_json(scene);
+    let src_nodes=Json.Get(out,"nodes");
+    let nodes=Json.Array();
+    for i in 0..Json.Len(src_nodes) {
+        let n=copy_json(j.row(src_nodes,i));
+        let parts=Json.Array();
+        let oname=j.text(n,"name");
+        for k in 0..Json.Len(mapping) {
+            let row=j.row(mapping,k);
+            if (j.text(row,"object")==oname) { Json.Push(parts,copy_json(Json.Get(row,"part"))); }
+        }
+        Json.Set(n,"imported_parts",parts);
+        Json.Set(n,"imported",Json.FromBool(Json.Len(parts)>0));
+        Json.Push(nodes,n);
+    }
+    Json.Set(out,"nodes",copy_json(nodes));
+    if (Json.Has(out,"hierarchy")) {
+        let h=copy_json(Json.Get(out,"hierarchy"));
+        Json.Set(h,"nodes",copy_json(nodes));
+        Json.Set(out,"hierarchy",h);
+    }
+    let groups=Json.Get(out,"instance_groups");
+    let new_groups=Json.Array();
+    for gi in 0..Json.Len(groups) {
+        let g=copy_json(j.row(groups,gi));
+        let objs=Json.Get(g,"objects");
+        let parts=Json.Array();
+        for oi in 0..Json.Len(objs) {
+            let oname=Json.AsString(j.row(objs,oi));
+            for k in 0..Json.Len(mapping) {
+                let row=j.row(mapping,k);
+                if (j.text(row,"object")==oname) { Json.Push(parts,copy_json(Json.Get(row,"part"))); }
+            }
+        }
+        Json.Set(g,"imported_parts",parts);
+        Json.Set(g,"imported_count",j.idx(Json.Len(parts)));
+        Json.Push(new_groups,g);
+    }
+    Json.Set(out,"instance_groups",copy_json(new_groups));
+    Json.Set(out,"parts",copy_json(mapping));
+    Json.Set(out,"part_count",j.idx(Json.Len(mapping)));
+    return out;
+}
+
+class Job {
+    input:string; output:string; expected:string;
+    scene:string; collection:string; dry:bool; plain:bool;
+    objects:List<string>; used:Map<string,bool>;
+    report:json; options:json; inputs:container.Package;
+    images:json; image_files:List<string>; image_hashes:List<string>; image_resolved:json;
+    drop_anim:bool; drop_skel:bool; drop_tex:bool; drop_cam:bool;
+    rigid:bool; mesh_only:bool; keep_hierarchy:bool;
+
+    fn parse(args:List<string>) -> string {
+        let seen:List<string> = List.New();
+        var i:int32=0;
+        while (i<args.Len()) {
+            var k=args.Get(i); i+=1;
+            if (!k.StartsWith("-")) {
+                if (self.input!="") { return "expected one input project"; }
+                self.input=k; continue;
+            }
+            if (k=="--out") { k="-o"; }
+            if (seen.Contains(k) && k!="--object") { return "duplicate option "+k; }
+            seen.Push(k);
+            if (k=="--static") { self.plain=true; continue; }
+            if (k=="--rigid") { self.rigid=true; self.drop_anim=true; self.drop_skel=true; continue; }
+            if (k=="--mesh-only") { self.mesh_only=true; self.rigid=true; self.drop_anim=true; self.drop_skel=true; continue; }
+            if (k=="--drop-animation" || k=="--drop-animations" || k=="--drop-anim" || k=="--no-animation") { self.drop_anim=true; continue; }
+            if (k=="--drop-skeleton" || k=="--drop-skins" || k=="--drop-skin" || k=="--drop-armature" || k=="--no-skins") { self.drop_skel=true; continue; }
+            if (k=="--drop-textures" || k=="--drop-texture" || k=="--drop-images" || k=="--no-textures" || k=="--allow-missing-images") { self.drop_tex=true; continue; }
+            if (k=="--drop-cameras" || k=="--drop-camera" || k=="--no-cameras") { self.drop_cam=true; continue; }
+            if (k=="--keep-hierarchy") { self.keep_hierarchy=true; continue; }
+            if (k=="--json") { continue; }
+            if (k=="--dry-run") { self.dry=true; continue; }
+            if (i==args.Len()) { return "missing value for "+k; }
+            let s=args.Get(i); i+=1;
+            if (s.Trim()=="" || (s.StartsWith("--") && k!="--object")) { return "missing value for "+k; }
+            if (k=="--buffers") {
+                if (!guard.valid(s) || Json.Type(Json.Parse(s))!="array") { return "expected --buffers JSON array"; }
+                Json.Set(self.options,"buffers",Json.Parse(s));
+            }
+            else if (k=="--images") {
+                if (!guard.valid(s) || Json.Type(Json.Parse(s))!="array") { return "expected --images JSON array"; }
+                let list=Json.Parse(s);
+                for z in 0..Json.Len(list) { if (Json.Type(j.row(list,z))!="string") { return "expected --images array of local paths"; } }
+                self.images=list;
+            }
+            else if (k=="-o") { self.output=s; }
+            else if (k=="--scene") { self.scene=s; }
+            else if (k=="--collection") { self.collection=s; }
+            else if (k=="--object") {
+                if (self.objects.Contains(s)) { return "duplicate object "+s; }
+                self.objects.Push(s);
+            }
+            else if (k=="--expect-source") { self.expected=s.ToLower(); }
+            else { return "unknown option "+k; }
+        }
+        let ext=files.ext_lower(self.input);
+        if (ext==".obj") { self.plain=true; }
+        if (!self.plain && (ext==".glb" || ext==".gltf") &&
+            (self.rigid || self.mesh_only || self.drop_anim || self.drop_skel || self.drop_tex || self.drop_cam || self.keep_hierarchy)) {
+            self.plain=true;
+        }
+        if (Json.Has(self.options,"buffers") && ext!=".gltf") { return "--buffers requires .gltf"; }
+        if (Json.Type(self.images)=="array" && ext!=".gltf" && ext!=".glb") { return "--images requires .gltf or .glb"; }
+        if (Json.Type(self.images)=="array" && self.drop_tex) { return "cannot combine --images with --drop-textures"; }
+        if (self.plain) {
+            if (ext!=".obj" && ext!=".glb" && ext!=".gltf") { return "--static requires .obj, .glb or .gltf"; }
+            if (self.scene!="" || self.collection!="") { return "scene/collection filters require Blender input"; }
+        } else if (ext!=".blend" && ext!=".blend1") { return "expected an uncompressed .blend or .blend1 file"; }
+        if (self.output=="" && !self.dry) { return "use -o NEW.vproject or --dry-run"; }
+        if (self.output!="" && (!self.output.ToLower().EndsWith(".vproject") || leaf(self.output).Len()<=9)) {
+            return "choose a new named .vproject file";
+        }
+        return "";
+    }
+
+    fn gltf_options() -> json {
+        let o=Json.Object();
+        Json.Set(o,"static",Json.FromBool(true));
+        Json.Set(o,"rigid",Json.FromBool(self.rigid));
+        Json.Set(o,"mesh_only",Json.FromBool(self.mesh_only));
+        Json.Set(o,"drop_animation",Json.FromBool(self.drop_anim));
+        Json.Set(o,"drop_skeleton",Json.FromBool(self.drop_skel));
+        Json.Set(o,"drop_textures",Json.FromBool(self.drop_tex));
+        Json.Set(o,"drop_cameras",Json.FromBool(self.drop_cam));
+        Json.Set(o,"keep_hierarchy",Json.FromBool(true));
+        return o;
+    }
+
+    fn option_summary() -> json {
+        let opt=Json.Object();
+        Json.Set(opt,"selected",gltfscene.selected(self.gltf_options()));
+        Json.Set(opt,"available",gltfscene.option_catalog());
+        return opt;
+    }
+
+    fn set_preimport(pre:json) {
+        let p=copy_json(pre);
+        Json.Set(self.report,"preimport",p);
+        Json.Set(self.report,"import_report",copy_json(p));
+        let keys=["orientation","unit","objects","object_count","skeleton","animation","textures","dependencies","missing_dependencies","will_lose","will_lose_keys","options","ready"];
+        for i in 0..keys.Len() {
+            let key=keys.Get(i);
+            if (Json.Has(p,key)) { Json.Set(self.report,key,copy_json(Json.Get(p,key))); }
+        }
+    }
+
+    fn part_name(name:string,n:int32) -> string {
+        var candidate=name;
+        if (!snapshot.allowed_name(candidate)) { candidate="Mesh_"+ToString(n+1); }
+        let stem=candidate;
+        var number:int32=1;
+        while (self.used.Has(candidate)) { candidate=stem+"_"+ToString(number); number+=1; }
+        self.used.Set(candidate,true);
+        return candidate;
+    }
+
+    fn fail(code:string,message:string) {
+        Json.Set(self.report,"code",Json.FromString(code));
+        Json.Set(self.report,"message",Json.FromString(message));
+        if (Json.Has(self.report,"preimport")) {
+            let p=Json.Get(self.report,"preimport");
+            Json.Set(p,"ok",Json.FromBool(false));
+            Json.Set(p,"ready",Json.FromBool(false));
+            Json.Set(p,"code",Json.FromString(code));
+            Json.Set(p,"error",Json.FromString(message));
+            Json.Set(self.report,"preimport",copy_json(p));
+            Json.Set(self.report,"import_report",copy_json(p));
+        }
+    }
+
+    fn build_obj_preimport(digest:string, model:fmt.FormatsResult) -> json {
+        let pre=Json.Object();
+        Json.Set(pre,"schema",Json.FromString("vbuilder.import.report/1"));
+        Json.Set(pre,"ok",Json.FromBool(true)); Json.Set(pre,"ready",Json.FromBool(true));
+        Json.Set(pre,"format",Json.FromString("obj"));
+        Json.Set(pre,"source_sha256",Json.FromString(digest));
+        let orient=Json.Object();
+        Json.Set(orient,"source_up",Json.FromString("Z")); Json.Set(orient,"target_up",Json.FromString("Z"));
+        Json.Set(orient,"handedness",Json.FromString("right")); Json.Set(orient,"coordinate_system",Json.FromString("Wavefront OBJ"));
+        Json.Set(orient,"conversion",Json.FromString("assumed-z-up-model-units"));
+        Json.Set(orient,"axis_map",Json.FromString("(x, y, z)"));
+        let rot=Json.Array(); Json.Push(rot,Json.FromF64(0)); Json.Push(rot,Json.FromF64(0)); Json.Push(rot,Json.FromF64(0));
+        Json.Set(orient,"rotation_degrees",rot);
+        Json.Set(pre,"orientation",orient);
+        let unit=Json.Object();
+        Json.Set(unit,"source",Json.FromString("unknown")); Json.Set(unit,"target",Json.FromString("m"));
+        Json.Set(unit,"unit_scale",Json.FromF64(model.unit_scale)); Json.Set(unit,"scale_to_meters",Json.FromF64(model.unit_scale));
+        Json.Set(unit,"scale_source",Json.FromString("Formats OBJ reader default"));
+        Json.Set(pre,"unit",unit);
+        let objects=Json.Array();
+        for i in 0..model.parts.Len() {
+            let m=model.parts.Get(i); let row=Json.Object();
+            Json.Set(row,"name",Json.FromString(m.name)); Json.Set(row,"part",Json.FromString(m.name));
+            Json.Set(row,"mesh",j.idx(i));
+            Json.Set(row,"vertices",j.idx(m.vcount())); Json.Set(row,"triangles",j.idx(m.tcount()));
+            Json.Set(row,"material",Json.FromString(m.mat_name)); Json.Set(row,"uv",Json.FromBool(m.has_uv));
+            Json.Push(objects,row);
+        }
+        Json.Set(pre,"objects",objects); Json.Set(pre,"object_count",j.idx(Json.Len(objects)));
+        let skel=Json.Object();
+        Json.Set(skel,"present",Json.FromBool(false)); Json.Set(skel,"skins",j.idx(0)); Json.Set(skel,"joints",j.idx(0)); Json.Set(skel,"retained",Json.FromBool(false));
+        Json.Set(pre,"skeleton",skel);
+        let anim=Json.Object();
+        Json.Set(anim,"present",Json.FromBool(false)); Json.Set(anim,"count",j.idx(0)); Json.Set(anim,"names",Json.Array());
+        Json.Set(anim,"channels",j.idx(0)); Json.Set(anim,"retained",Json.FromBool(false));
+        Json.Set(pre,"animation",anim);
+        let text=files.read_text(self.input);
+        let mtllibs=obj_tokens(text,"mtllib"); let usemtl=obj_tokens(text,"usemtl");
+        let tex=Json.Object();
+        Json.Set(tex,"present",Json.FromBool(false)); Json.Set(tex,"images",j.idx(0)); Json.Set(tex,"textures",j.idx(0));
+        Json.Set(tex,"external",j.idx(0)); Json.Set(tex,"embedded",j.idx(0)); Json.Set(tex,"resolved",j.idx(0)); Json.Set(tex,"unresolved",j.idx(0));
+        Json.Set(tex,"material_libraries",mtllibs); Json.Set(tex,"material_refs",usemtl);
+        Json.Set(pre,"textures",tex);
+        let deps=Json.Array();
+        for i in 0..Json.Len(mtllibs) {
+            let row=Json.Object(); Json.Set(row,"kind",Json.FromString("material_library"));
+            Json.Set(row,"index",j.idx(i)); Json.Set(row,"uri",copy_json(Json.Get(mtllibs,j.at(i))));
+            Json.Set(row,"filename",Json.FromString(leaf(Json.AsString(Json.Get(mtllibs,j.at(i))))));
+            Json.Set(row,"resolved",Json.FromBool(false)); Json.Set(row,"embedded",Json.FromBool(false));
+            Json.Set(row,"unsupported",Json.FromBool(true));
+            Json.Set(row,"reason",Json.FromString("OBJ material library is not read by the static importer"));
+            Json.Push(deps,row);
+        }
+        Json.Set(pre,"dependencies",deps);
+        let missing=Json.Array();
+        for i in 0..Json.Len(deps) { Json.Push(missing,copy_json(j.row(deps,i))); }
+        Json.Set(pre,"missing_dependencies",missing);
+        let items=Json.Array();
+        Json.Push(items,option_loss("hierarchy","hierarchy",1,"OBJ object/group names become part names only; hierarchy and transforms are not imported.",false));
+        Json.Push(items,option_loss("normals","geometry",1,"OBJ vn normals are ignored; face normals are regenerated.",false));
+        if (Json.Len(mtllibs)>0 || Json.Len(usemtl)>0) {
+            Json.Push(items,option_loss("materials","materials",Json.Len(mtllibs)+Json.Len(usemtl),"OBJ mtllib/usemtl material bindings are not imported as editable materials.",false));
+        }
+        Json.Set(pre,"will_lose",items);
+        let keys=Json.Array();
+        for i in 0..Json.Len(items) { Json.Push(keys,Json.FromString(j.text(j.row(items,i),"code"))); }
+        Json.Set(pre,"will_lose_keys",keys);
+        Json.Set(pre,"options",self.option_summary());
+        Json.Set(pre,"losses",Json.Parse(r#"{"static_only":true}"#));
+        Json.Set(pre,"source_scene",Json.Parse(r#"{"space":"model-z-up","parts":[]}"#));
+        return pre;
+    }
+
+    fn build_blend_preimport(digest:string, source:blend.Import, scene_meta:json) -> json {
+        let pre=Json.Object();
+        Json.Set(pre,"schema",Json.FromString("vbuilder.import.report/1"));
+        Json.Set(pre,"ok",Json.FromBool(true)); Json.Set(pre,"ready",Json.FromBool(true));
+        Json.Set(pre,"format",Json.FromString("blend"));
+        Json.Set(pre,"source_sha256",Json.FromString(digest));
+        let orient=Json.Object();
+        Json.Set(orient,"source_up",Json.FromString("Z")); Json.Set(orient,"target_up",Json.FromString("Z"));
+        Json.Set(orient,"handedness",Json.FromString("right")); Json.Set(orient,"coordinate_system",Json.FromString("Blender"));
+        Json.Set(orient,"conversion",Json.FromString("blender-z-up-to-model-z-up"));
+        Json.Set(orient,"axis_map",Json.FromString("(x, y, z)"));
+        let rot=Json.Array(); Json.Push(rot,Json.FromF64(0)); Json.Push(rot,Json.FromF64(0)); Json.Push(rot,Json.FromF64(0));
+        Json.Set(orient,"rotation_degrees",rot);
+        Json.Set(pre,"orientation",orient);
+        let unit=Json.Object();
+        Json.Set(unit,"source",Json.FromString("blender-units")); Json.Set(unit,"target",Json.FromString("m"));
+        Json.Set(unit,"unit_scale",Json.FromF64(source.scale)); Json.Set(unit,"scale_to_meters",Json.FromF64(source.scale));
+        Json.Set(unit,"scale_source",Json.FromString("UnitSettings.scale_length"));
+        Json.Set(pre,"unit",unit);
+        let rig_meta=blend_rig_metadata(source);
+        let skin_meta=blend_skin_metadata(source);
+        let morph_meta=blend_morph_metadata(source);
+        Json.Set(pre,"rig",rig_meta);
+        Json.Set(pre,"skin",skin_meta);
+        Json.Set(pre,"morphs",morph_meta);
+        let objects=Json.Array();
+        for i in 0..source.parts.Len() {
+            let m=source.parts.Get(i); let row=Json.Object();
+            var oname=m.name;
+            if (i<source.object_names.Len()) { oname=source.object_names.Get(i); }
+            Json.Set(row,"name",Json.FromString(oname)); Json.Set(row,"part",Json.FromString(m.name));
+            Json.Set(row,"mesh",j.idx(i));
+            var slot=-1; if (i<source.material_slots.Len()) { slot=source.material_slots.Get(i); }
+            Json.Set(row,"material_slot",j.idx(slot));
+            Json.Set(row,"material",Json.FromString(m.mat_name));
+            Json.Set(row,"vertices",j.idx(m.vcount())); Json.Set(row,"triangles",j.idx(m.tcount()));
+            Json.Set(row,"uv",Json.FromBool(m.has_uv));
+            if (Json.Has(scene_meta,"nodes")) {
+                let snodes=Json.Get(scene_meta,"nodes");
+                for ni in 0..Json.Len(snodes) {
+                    let nr=j.row(snodes,ni);
+                    if (j.text(nr,"name")==oname) {
+                        Json.Set(row,"source_node",j.idx(ni));
+                        Json.Set(row,"parent_name",copy_json(Json.Get(nr,"parent_name")));
+                        Json.Set(row,"parent",copy_json(Json.Get(nr,"parent")));
+                        Json.Set(row,"children",copy_json(Json.Get(nr,"children")));
+                        Json.Set(row,"mesh_block",copy_json(Json.Get(nr,"mesh_block")));
+                        Json.Set(row,"mesh_name",copy_json(Json.Get(nr,"mesh_name")));
+                        Json.Set(row,"instance_group",copy_json(Json.Get(nr,"instance_group")));
+                        Json.Set(row,"shared_instance",copy_json(Json.Get(nr,"shared_instance")));
+                        Json.Set(row,"duplicate_instance_reference",copy_json(Json.Get(nr,"duplicate_instance_reference")));
+                        break;
+                    }
+                }
+            }
+            Json.Push(objects,row);
+        }
+        Json.Set(pre,"objects",objects); Json.Set(pre,"object_count",j.idx(Json.Len(objects)));
+        let armature_names=Json.Array();
+        var bone_total:int32=0;
+        let arm_details=source.armature_metadata;
+        for i in 0..Json.Len(arm_details) {
+            let ar=j.row(arm_details,i);
+            if (j.text(ar,"kind")=="data") {
+                bone_total+=j.get_int(ar,"bone_count",0);
+                Json.Push(armature_names,copy_json(Json.Get(ar,"name")));
+            }
+        }
+        let skel=Json.Object();
+        Json.Set(skel,"present",Json.FromBool(source.rigs>0 || source.armature_data_count>0));
+        Json.Set(skel,"armatures",j.idx(source.rigs+source.armature_data_count));
+        Json.Set(skel,"skins",j.idx(source.rigs));
+        Json.Set(skel,"joints",j.idx(bone_total));
+        Json.Set(skel,"armature_names",armature_names);
+        Json.Set(skel,"weights_objects",j.idx(source.weighted_objects));
+        Json.Set(skel,"bones",copy_json(Json.Get(rig_meta,"bones")));
+        Json.Set(skel,"structured",Json.FromBool(source.rig_structured>0));
+        Json.Set(skel,"evaluated",Json.FromBool(source.armature_evaluated>0));
+        Json.Set(skel,"retained",Json.FromBool(source.rig_structured>0));
+        Json.Set(skel,"armature_receipts",copy_json(source.armature_receipts));
+        if (source.rig_structured>0) {
+            if (source.armature_evaluated>0) {
+                Json.Set(skel,"reason",Json.FromString("Structured bone list extracted; rest/pose armature skinning was evaluated for supported modifier stacks with receipts."));
+            } else {
+                Json.Set(skel,"reason",Json.FromString("Structured bone list extracted; armature deformation was not evaluated for any mesh."));
+            }
+        } else {
+            Json.Set(skel,"reason",Json.FromString("Armature, bones and skin weights are reported as metadata only; no rig or skin evaluation is performed."));
+        }
+        Json.Set(pre,"skeleton",skel);
+        let action_names=Json.Array();
+        for i in 0..Json.Len(source.action_metadata) {
+            Json.Push(action_names,copy_json(Json.Get(j.row(source.action_metadata,i),"name")));
+        }
+        let anim=Json.Object();
+        Json.Set(anim,"present",Json.FromBool(source.actions>0)); Json.Set(anim,"count",j.idx(source.actions));
+        Json.Set(anim,"actions",j.idx(source.actions)); Json.Set(anim,"names",action_names);
+        Json.Set(anim,"channels",j.idx(source.animation_channels));
+        Json.Set(anim,"keyframes",j.idx(source.animation_keyframes));
+        Json.Set(anim,"actions_with_curves",j.idx(source.animation_with_curves));
+        Json.Set(anim,"timeline_tracks",j.idx(source.animation_tracks));
+        Json.Set(anim,"timelines",copy_json(Json.Get(Json.Get(self.report,"blend"),"action_timelines")));
+        Json.Set(anim,"nla",copy_json(source.action_nla));
+        Json.Set(anim,"nla_objects",j.idx(Json.Len(source.action_nla)));
+        Json.Set(anim,"retained",Json.FromBool(source.animation_with_curves>0));
+        Json.Set(anim,"evaluated",Json.FromBool(false));
+        if (source.animation_with_curves>0) {
+            Json.Set(anim,"reason",Json.FromString("Action curves were extracted into channel/keyframe rows, layered/NLA metadata and vbuilder.timeline/1 + scale companion candidates; bezier/quaternion curves are sampled whole-frame; playback is not baked into the static scene."));
+        } else {
+            Json.Set(anim,"reason",Json.FromString("Action names are metadata only; animation curves are not migrated."));
+        }
+        Json.Set(pre,"animation",anim);
+        let tex=Json.Object();
+        let has_tex=source.image_count>0 || source.texture_count>0;
+        Json.Set(tex,"present",Json.FromBool(has_tex));
+        Json.Set(tex,"images",j.idx(source.image_count)); Json.Set(tex,"textures",j.idx(source.texture_count));
+        Json.Set(tex,"external",j.idx(source.external_image_count)); Json.Set(tex,"embedded",j.idx(source.embedded_image_count));
+        Json.Set(tex,"resolved",j.idx(0)); Json.Set(tex,"unresolved",j.idx(source.external_image_count+source.missing_image_count));
+        Json.Set(tex,"missing",j.idx(source.missing_image_count));
+        Json.Set(tex,"with_material",j.idx(source.materials)); Json.Set(tex,"libraries",j.idx(source.libraries));
+        Json.Set(tex,"materials",j.idx(source.material_count));
+        Json.Set(tex,"report_only",Json.FromBool(true));
+        Json.Set(pre,"textures",tex);
+        let deps=Json.Array(); let missing=Json.Array();
+        for i in 0..Json.Len(source.image_metadata) {
+            let img=j.row(source.image_metadata,i);
+            let external_flag=j.flag(img,"external");
+            let missing_flag=j.flag(img,"missing");
+            if (external_flag || missing_flag) {
+                let dep=Json.Object();
+                Json.Set(dep,"kind",Json.FromString("image"));
+                Json.Set(dep,"index",j.idx(i));
+                Json.Set(dep,"name",copy_json(Json.Get(img,"name")));
+                Json.Set(dep,"uri",copy_json(Json.Get(img,"path")));
+                Json.Set(dep,"filename",copy_json(Json.Get(img,"filename")));
+                Json.Set(dep,"resolved",Json.FromBool(false));
+                Json.Set(dep,"embedded",Json.FromBool(false));
+                Json.Set(dep,"external",Json.FromBool(external_flag));
+                Json.Set(dep,"unsupported",Json.FromBool(true));
+                if (external_flag) {
+                    Json.Set(dep,"reason",Json.FromString("External image bytes are not read or copied; texture references are metadata only."));
+                } else {
+                    Json.Set(dep,"reason",Json.FromString("Image reference has no readable path or packed file."));
+                }
+                Json.Push(deps,dep);
+                Json.Push(missing,copy_json(dep));
+            }
+        }
+        Json.Set(pre,"dependencies",deps); Json.Set(pre,"missing_dependencies",missing);
+        let items=Json.Array();
+        if (source.modified>0) {
+            if (source.modifier_evaluated>0) {
+                Json.Push(items,option_loss("modifier_stacks","geometry",source.modified,"Supported scoped modifier stacks (Mirror/Array/Bevel/Subsurf/Solidify/Smooth/Decimate/Armature) were evaluated into imported geometry; unsupported, non-unit or disabled modifiers remain metadata/degraded.",false));
+            } else {
+                Json.Push(items,option_loss("modifier_stacks","geometry",source.modified,"Modifier stack names/types/order and scoped parameters are retained as metadata; enabled stacks outside the supported evaluable subset are not evaluated and base meshes are imported.",false));
+            }
+        }
+        if (source.rigs>0 || source.armature_data_count>0) {
+            if (source.rig_structured>0) {
+                if (source.armature_evaluated>0) {
+                    Json.Push(items,option_loss("skeleton","skeleton",source.rigs,"Structured bone names, hierarchy, head/tail and roll are retained in metadata; supported rest/pose armature skinning was evaluated into geometry with receipts for imported parts.",self.drop_skel));
+                } else {
+                    Json.Push(items,option_loss("skeleton","skeleton",source.rigs,"Structured bone names, hierarchy, head/tail and roll are retained in metadata; armature deformation was not baked into editable parts.",self.drop_skel));
+                }
+            } else {
+                Json.Push(items,option_loss("skeleton","skeleton",source.rigs,"Armature and bone names are metadata only; rigs are not imported into the editable static scene.",self.drop_skel));
+            }
+        }
+        if (source.weighted_objects>0) {
+            if (source.weight_structured>0) {
+                if (source.armature_evaluated>0) {
+                    Json.Push(items,option_loss("weights","skeleton",source.weighted_objects,"Vertex group mappings and per-vertex weights are retained as structured metadata; source weight arrays are not imported as editable skin, while supported armature skinning was baked with receipts.",self.drop_skel));
+                } else {
+                    Json.Push(items,option_loss("weights","skeleton",source.weighted_objects,"Vertex group mappings and per-vertex weights are retained as structured metadata; skinning is not baked into editable geometry.",self.drop_skel));
+                }
+            } else {
+                Json.Push(items,option_loss("weights","skeleton",source.weighted_objects,"Vertex groups and skin weights are metadata only; no skinning or deformation is evaluated.",self.drop_skel));
+            }
+        }
+        if (source.shape_key_count>0) {
+            if (source.shape_key_structured>0) {
+                if (source.shape_keys_applied>0) {
+                    Json.Push(items,option_loss("shape_keys","geometry",source.shape_key_count,"Shape key targets/deltas are emitted as morph metadata; the current per-key curval/value mix was blended into base vertex coordinates with receipts.",false));
+                } else {
+                    Json.Push(items,option_loss("shape_keys","geometry",source.shape_key_count,"Shape key targets/deltas are emitted as morph metadata; no non-zero current mix was blended into the editable base mesh.",false));
+                }
+            } else {
+                Json.Push(items,option_loss("shape_keys","geometry",source.shape_key_count,"Shape key names are metadata only; shape key deformation is not evaluated.",false));
+            }
+        }
+        if (source.actions>0) {
+            if (source.animation_with_curves>0) {
+                Json.Push(items,option_loss("animation","animation",source.actions,"Action curves, layered/NLA metadata, bezier/quaternion whole-frame timeline candidates and a separate scale companion document are emitted; unsupported curve/strip features are reported and playback is not baked into the static scene.",self.drop_anim));
+            } else {
+                Json.Push(items,option_loss("animation","animation",source.actions,"Action names are metadata only; animation curves are not imported into the editable static scene.",self.drop_anim));
+            }
+        }
+        if (has_tex) { Json.Push(items,option_loss("textures","textures",source.image_count+source.texture_count,"Image and texture references are reported as metadata only; external bytes are not read or copied.",self.drop_tex)); }
+        if (source.hierarchy_parent_links>0) { Json.Push(items,option_loss("hierarchy","hierarchy",source.hierarchy_parent_links,"Parent-child hierarchy is preserved in source metadata; editable parts remain world-space meshes.",false)); }
+        if (source.duplicate_instance_references>0) { Json.Push(items,option_loss("shared_instances","scene",source.duplicate_instance_references,"Shared mesh instances are expanded into world-space parts; instance groups and duplicate references are retained in source metadata.",false)); }
+        if (source.cameras>0 || source.lights>0) { Json.Push(items,option_loss("cameras","cameras",source.cameras+source.lights,"Cameras and lights are not imported.",self.drop_cam)); }
+        if (source.non_mesh>0) { Json.Push(items,option_loss("non_mesh_objects","objects",source.non_mesh,"Non-mesh Blender objects are skipped.",false)); }
+        if (source.libraries>0) { Json.Push(items,option_loss("libraries","dependencies",source.libraries,"Linked external Blender libraries are not followed.",false)); }
+        if (items.Len()==0) { Json.Push(items,option_loss("scene_metadata","scene",1,"Only base static meshes and material slots are imported.",false)); }
+        Json.Set(pre,"will_lose",items);
+        let keys=Json.Array();
+        for i in 0..Json.Len(items) { Json.Push(keys,Json.FromString(j.text(j.row(items,i),"code"))); }
+        Json.Set(pre,"will_lose_keys",keys);
+        Json.Set(pre,"options",self.option_summary());
+        Json.Set(pre,"compression",Json.FromString(source.compression));
+        Json.Set(pre,"compressed",Json.FromBool(source.compressed));
+        Json.Set(pre,"uncompressed_bytes",j.idx(source.uncompressed_bytes));
+        Json.Set(pre,"modifier_count",j.idx(source.modifier_count));
+        Json.Set(pre,"modifiers_supported",j.idx(source.modifier_supported));
+        Json.Set(pre,"modifiers_unsupported",j.idx(source.modifier_unsupported));
+        Json.Set(pre,"modifiers_evaluated",j.idx(source.modifier_evaluated));
+        Json.Set(pre,"capabilities",blend_capabilities(source));
+        Json.Set(pre,"action_timelines",copy_json(source.action_timelines));
+        Json.Set(pre,"timelines",blend_timeline_documents(source));
+        Json.Set(pre,"shared_mesh_groups",j.idx(source.shared_mesh_groups));
+        Json.Set(pre,"duplicate_instance_references",j.idx(source.duplicate_instance_references));
+        Json.Set(pre,"hierarchy",copy_json(Json.Get(scene_meta,"hierarchy")));
+        Json.Set(pre,"instance_groups",copy_json(source.instance_groups));
+        Json.Set(pre,"instances",copy_json(source.instances));
+        Json.Set(pre,"modifiers",copy_json(source.modifiers));
+        Json.Set(pre,"material_details",copy_json(source.material_metadata));
+        Json.Set(pre,"image_details",copy_json(source.image_metadata));
+        Json.Set(pre,"texture_details",copy_json(source.texture_metadata));
+        Json.Set(pre,"armature_details",copy_json(source.armature_metadata));
+        Json.Set(pre,"weight_details",copy_json(source.weight_metadata));
+        Json.Set(pre,"shape_key_details",copy_json(source.shape_key_metadata));
+        Json.Set(pre,"action_details",copy_json(source.action_metadata));
+        Json.Set(pre,"animation_nla",copy_json(source.action_nla));
+        Json.Set(pre,"custom_attributes",copy_json(source.custom_attributes));
+        Json.Set(pre,"custom_attribute_count",j.idx(source.custom_attribute_count));
+        Json.Set(pre,"custom_attributes_decoded",j.idx(source.custom_attribute_decoded));
+        Json.Set(pre,"custom_attributes_skipped",j.idx(source.custom_attribute_skipped));
+        Json.Set(pre,"color_layers",copy_json(source.color_layers));
+        Json.Set(pre,"shape_key_receipts",copy_json(source.shape_receipts));
+        Json.Set(pre,"shape_keys_applied",j.idx(source.shape_keys_applied));
+        Json.Set(pre,"armature_receipts",copy_json(source.armature_receipts));
+        Json.Set(pre,"armature_evaluated",j.idx(source.armature_evaluated));
+        Json.Set(pre,"material_nodes_parsed",j.idx(source.material_node_parsed));
+        Json.Set(pre,"degraded",copy_json(source.degraded));
+        Json.Set(pre,"source_scene",copy_json(scene_meta));
+        Json.Set(pre,"losses",Json.Get(self.report,"blend"));
+        return pre;
+    }
+
+    pub fn run(args:List<string>) {
+        let bad=self.parse(args);
+        if (bad!="") { self.fail("E_USAGE",bad); return; }
+        Json.Set(self.report,"dry_run",Json.FromBool(self.dry));
+        Json.Set(self.report,"input",Json.FromString(self.input));
+        if (!files.exists(self.input)) { self.fail("E_READ","missing project: "+self.input); return; }
+        var name="imported";
+        if (self.output!="") {
+            let filename=leaf(self.output);
+            name=filename.Substr(0,filename.Len()-9);
+        }
+        let rel=name+".vbuilder";
+        let entry=project.directory(self.output)+"/"+rel;
+        if (self.output!="") {
+            Json.Set(self.report,"project",Json.FromString(self.output));
+            Json.Set(self.report,"entry",Json.FromString(entry));
+            if (files.exists(self.output) || files.exists(entry)) {
+                self.fail("E_EXISTS","project or scene path already exists; choose another base name"); return;
+            }
+        }
+        if (self.plain) {
+            if (files.ext_lower(self.input)!=".obj") {
+                let why=self.inputs.load(self.input,self.options);
+                if (why!="") {
+                    if (files.ext_lower(self.input)==".gltf" && files.exists(self.input)) {
+                        let rawtext=files.read_text(self.input);
+                        if (guard.valid(rawtext)) {
+                            let rawpre=gltfscene.preimport(Json.Parse(rawtext),self.images,self.gltf_options());
+                            Json.Set(rawpre,"format",Json.FromString("gltf"));
+                            Json.Set(rawpre,"source_sha256",Json.FromString(native.sha256(self.input)));
+                            self.set_preimport(rawpre);
+                        }
+                    }
+                    self.fail("E_READ",why); return;
+                }
+                var digest=self.inputs.digest;
+                Json.Set(self.report,"source_sha256",Json.FromString(digest));
+                Json.Set(self.report,"buffers",copy_json(self.inputs.external));
+                let graph=gltfscene.analyze_bytes(self.inputs.data,self.images);
+                if (!Json.AsBool(Json.Get(graph,"ok"))) {
+                    let err=Json.AsString(Json.Get(graph,"error"));
+                    if (err.StartsWith("image count mismatch")) { self.fail("E_READ",err); return; }
+                    self.fail("E_GLTF",err); return;
+                }
+                let unresolved=Json.Get(graph,"unresolved_images");
+                let unresolved_ext=Json.Array();
+                for i in 0..Json.Len(unresolved) {
+                    let u=j.row(unresolved,i);
+                    if (!j.flag(u,"embedded")) { Json.Push(unresolved_ext,copy_json(u)); }
+                }
+                let opts=self.gltf_options();
+                let base_pre=gltfscene.preimport_bytes(self.inputs.data,self.images,opts);
+                var fmt_name="gltf";
+                if (files.ext_lower(self.input)==".glb") { fmt_name="glb"; }
+                Json.Set(base_pre,"format",Json.FromString(fmt_name));
+                Json.Set(base_pre,"source_sha256",Json.FromString(digest));
+                // Record supplied/merged external buffer dependencies even though
+                // container packing removed their URIs from the merged GLB.
+                var base_deps=Json.Get(base_pre,"dependencies");
+                if (Json.Type(base_deps)!="array") { base_deps=Json.Array(); }
+                let extb=self.inputs.external;
+                for i in 0..Json.Len(extb) {
+                    let row=Json.Object();
+                    Json.Set(row,"kind",Json.FromString("buffer")); Json.Set(row,"index",j.idx(i));
+                    Json.Set(row,"uri",copy_json(Json.Get(extb,j.at(i))));
+                    Json.Set(row,"filename",Json.FromString(leaf(Json.AsString(Json.Get(extb,j.at(i))))));
+                    Json.Set(row,"resolved",Json.FromBool(true)); Json.Set(row,"embedded",Json.FromBool(false));
+                    Json.Set(row,"resolved_from",Json.FromString("--buffers"));
+                    Json.Push(base_deps,row);
+                }
+                Json.Set(base_pre,"dependencies",base_deps);
+                self.set_preimport(base_pre);
+                let supplied=Json.Type(self.images)=="array";
+                if (supplied) {
+                    if (Json.Len(unresolved_ext)>0) {
+                        let u=j.row(unresolved_ext,0);
+                        self.fail("E_READ","external image not resolved: "+j.text(u,"filename")+": "+j.text(u,"reason")); return;
+                    }
+                    let image_hashes=Json.Get(graph,"image_hashes");
+                    var all=digest;
+                    for z in 0..Json.Len(image_hashes) { all+=":"+Json.AsString(j.row(image_hashes,z)); }
+                    digest=Crypto.Sha256("vbuilder.gltf-images/1:"+all);
+                    self.image_hashes=List.New(); self.image_files=List.New();
+                    let paths=Json.Get(graph,"image_files");
+                    for z in 0..Json.Len(paths) {
+                        self.image_files.Push(Json.AsString(j.row(paths,z)));
+                        self.image_hashes.Push(Json.AsString(j.row(image_hashes,z)));
+                    }
+                } else if (Json.Len(unresolved_ext)>0 && !self.drop_tex) {
+                    let u=j.row(unresolved_ext,0);
+                    self.fail("E_READ","missing image sidecar: "+j.text(u,"filename")+" ("+j.text(u,"reason")+"); pass --images JSON or --drop-textures"); return;
+                }
+                self.image_resolved=copy_json(Json.Get(graph,"images"));
+                Json.Set(self.report,"source_sha256",Json.FromString(digest));
+                Json.Set(self.report,"gltf_scene",graph);
+                if (self.expected!="" && self.expected!=digest) { self.fail("E_CONFLICT","glTF source set changed"); return; }
+                let pre=copy_json(Json.Get(self.report,"preimport"));
+                Json.Set(pre,"source_sha256",Json.FromString(digest));
+                // Keep missing dependencies synchronized with the final digest path.
+                self.set_preimport(pre);
+                let model=fmt.parse_glb(self.inputs.data);
+                if (!model.ok) { self.fail("E_MESH",model.err); return; }
+                let scene_meta=build_source_scene(model.source_scene,graph,self.inputs.external);
+                Json.Set(self.report,"source_scene",scene_meta);
+                let names:List<string> = List.New(); let slots:List<int32> = List.New();
+                for i in 0..model.parts.Len() {
+                    names.Push(model.parts.Get(i).name);
+                    slots.Push(j.get_int(model.source_scene,"primitives"+j.at(i)+".material",-1));
+                }
+                self.assemble(model.parts,names,slots,model.unit_scale,digest,0,name,entry,rel);
+                return;
+            }
+            let digest=native.sha256(self.input);
+            Json.Set(self.report,"source_sha256",Json.FromString(digest));
+            if (digest=="") { self.fail("E_READ","cannot hash source"); return; }
+            if (self.expected!="" && self.expected!=digest) { self.fail("E_CONFLICT","mesh changed; reopen it first"); return; }
+            let model=fmt.read_model(self.input);
+            if (!model.ok) { self.fail("E_MESH",model.err); return; }
+            self.set_preimport(self.build_obj_preimport(digest,model));
+            let names:List<string> = List.New(); let slots:List<int32> = List.New();
+            for i in 0..model.parts.Len() { names.Push(model.parts.Get(i).name); slots.Push(-1); }
+            if (native.sha256(self.input)!=digest) { self.fail("E_CONFLICT","mesh changed during import"); return; }
+            self.assemble(model.parts,names,slots,model.unit_scale,digest,0,name,entry,rel);
+            return;
+        }
+        let a=file.read(self.input);
+        Json.Set(self.report,"source_sha256",Json.FromString(a.source_hash));
+        if (self.expected!="" && self.expected!=a.source_hash) {
+            self.fail("E_CONFLICT","the Blender file changed; inspect the new version first"); return;
+        }
+        if (a.error!="") {
+            let err=Json.Object();
+            Json.Set(err,"code",Json.FromString(a.error_code));
+            Json.Set(err,"compression",Json.FromString(a.compression));
+            Json.Set(err,"message",Json.FromString(a.error));
+            Json.Set(self.report,"blend_error",err);
+            self.fail("E_BLEND",a.error); return;
+        }
+        let by_scene=catalog.members(a,self.scene,"");
+        let by_group=catalog.members(a,"",self.collection);
+        if (by_scene.error!="" || by_group.error!="") { self.fail("E_SELECTION",by_scene.error+by_group.error); return; }
+        let source=blend.extract(a,by_scene,by_group,self.objects);
+        Json.Set(self.report,"blend",Json.Parse(source.report()));
+        if (source.error!="") { self.fail("E_BLEND",source.error); return; }
+        let scene_meta=build_blend_source_scene(source,self.scene,self.collection);
+        Json.Set(self.report,"blend_source_scene",scene_meta);
+        self.set_preimport(self.build_blend_preimport(a.source_hash,source,scene_meta));
+        self.assemble(source.parts,source.object_names,source.material_slots,source.scale,a.source_hash,a.version,name,entry,rel);
+    }
+
+    fn assemble(parts:List<core.Mesh>,objects:List<string>,slots:List<int32>,scale:float64,digest:string,version:int32,name:string,entry:string,rel:string) {
+        let statements:List<string> = List.New();
+        let records:List<string> = List.New();
+        let payloads:Map<string,bool> = Map.New();
+        let selected:List<string> = List.New();
+        let matched:Map<string,bool> = Map.New();
+        let mapping=Json.Array();
+        let open=Json.Array(); let repair=Json.Array();
+        let has_source_scene=Json.Has(self.report,"source_scene");
+        let has_gltf=Json.Has(self.report,"gltf_scene");
+        let has_blend_scene=Json.Has(self.report,"blend_source_scene");
+        statements.Push("# Editable static mesh import. Keep the #@vmesh1 data records below.");
+        statements.Push("units(\"m\")");
+        var bytes_total:int64=0;
+        var triangles:int64=0;
+        for i in 0..parts.Len() {
+            let m=parts.Get(i);
+            let object_name=objects.Get(i);
+            if (self.objects.Len()!=0 && !self.objects.Contains(object_name) && !self.objects.Contains(m.name)) { continue; }
+            bytes_total+=snapshot.byte_size(m);
+            if (bytes_total>134217728) { self.fail("E_LIMIT","over 128 MiB of geometry; select fewer objects"); return; }
+            let id=self.part_name(m.name,i);
+            let payload=snapshot.encode(m,scale);
+            if (payload=="") { self.fail("E_SNAPSHOT","cannot encode "+id); return; }
+            let fingerprint=Crypto.Sha256Hex(payload);
+            statements.Push("part "+files.json_quote(id)+" = mesh_snapshot("+files.json_quote(fingerprint)+")");
+            if (!payloads.Has(fingerprint)) {
+                records.Push("#@vmesh1 "+fingerprint+" "+payload);
+                payloads.Set(fingerprint,true);
+            }
+            let row=Json.Object();
+            Json.Set(row,"object",Json.FromString(object_name));
+            Json.Set(row,"material_slot",Json.FromI64(slots.Get(i) as int64));
+            Json.Set(row,"part",Json.FromString(id));
+            Json.Set(row,"snapshot",Json.FromString(fingerprint));
+            Json.Set(row,"vertices",Json.FromI64(m.vcount() as int64));
+            Json.Set(row,"triangles",Json.FromI64(m.tcount() as int64));
+            Json.Set(row,"uv",Json.FromBool(m.has_uv));
+            Json.Set(row,"material",Json.FromString(m.mat_name));
+            Json.Set(row,"source_index",j.idx(i));
+            if (has_source_scene) {
+                let base_prims=Json.Get(self.report,"source_scene.primitives");
+                if (i<Json.Len(base_prims)) {
+                    let sp=j.row(base_prims,i);
+                    Json.Set(row,"instance",copy_json(sp));
+                    Json.Set(row,"node",copy_json(Json.Get(sp,"node")));
+                    Json.Set(row,"mesh",copy_json(Json.Get(sp,"mesh")));
+                    Json.Set(row,"primitive",copy_json(Json.Get(sp,"primitive")));
+                    Json.Set(row,"node_name",copy_json(Json.Get(sp,"node_name")));
+                    Json.Set(row,"mesh_name",copy_json(Json.Get(sp,"mesh_name")));
+                    Json.Set(row,"local_matrix",copy_json(Json.Get(sp,"local_matrix")));
+                    Json.Set(row,"world_matrix",copy_json(Json.Get(sp,"world_matrix")));
+                }
+            }
+            if (has_gltf) {
+                let gs=Json.Get(self.report,"gltf_scene");
+                let mslot=j.get_int(row,"material_slot",-1);
+                let mnames=Json.Get(gs,"materials");
+                var mname=m.mat_name;
+                if (mslot>=0 && mslot<Json.Len(mnames)) {
+                    let candidate=Json.AsString(Json.Get(mnames,j.at(mslot)));
+                    if (candidate!="") { mname=candidate; }
+                }
+                Json.Set(row,"material_name",Json.FromString(mname));
+            } else {
+                Json.Set(row,"material_name",Json.FromString(m.mat_name));
+            }
+            if (has_blend_scene) {
+                let snodes=Json.Get(self.report,"blend_source_scene.nodes");
+                for ni in 0..Json.Len(snodes) {
+                    let nr=j.row(snodes,ni);
+                    if (j.text(nr,"name")==object_name) {
+                        Json.Set(row,"source_node",j.idx(ni));
+                        Json.Set(row,"parent",copy_json(Json.Get(nr,"parent")));
+                        Json.Set(row,"parent_name",copy_json(Json.Get(nr,"parent_name")));
+                        Json.Set(row,"children",copy_json(Json.Get(nr,"children")));
+                        Json.Set(row,"mesh_block",copy_json(Json.Get(nr,"mesh_block")));
+                        Json.Set(row,"mesh_name",copy_json(Json.Get(nr,"mesh_name")));
+                        Json.Set(row,"instance_group",copy_json(Json.Get(nr,"instance_group")));
+                        Json.Set(row,"instance_ordinal",copy_json(Json.Get(nr,"instance_ordinal")));
+                        Json.Set(row,"shared_instance",copy_json(Json.Get(nr,"shared_instance")));
+                        Json.Set(row,"duplicate_instance_reference",copy_json(Json.Get(nr,"duplicate_instance_reference")));
+                        let mods=Json.Array();
+                        let allmods=Json.Get(self.report,"blend.modifiers");
+                        for mi in 0..Json.Len(allmods) {
+                            if (j.text(j.row(allmods,mi),"object")==object_name) { Json.Push(mods,copy_json(j.row(allmods,mi))); }
+                        }
+                        Json.Set(row,"modifiers",mods);
+                        break;
+                    }
+                }
+            }
+            Json.Push(mapping,row);
+            selected.Push(m.name);
+            matched.Set(m.name,true); matched.Set(object_name,true);
+            triangles+=m.tcount() as int64;
+        }
+        for j in 0..self.objects.Len() {
+            if (!matched.Has(self.objects.Get(j))) {
+                self.fail("E_SELECTION","no mesh in this selection: "+self.objects.Get(j)); return;
+            }
+        }
+        if (selected.Len()==0) { self.fail("E_SELECTION","no mesh objects in this scope"); return; }
+        for j in 0..records.Len() { statements.Push(records.Get(j)); }
+        let body=snapshot.assemble(statements);
+        // Replay with the normal evaluator, not a parallel approximation. Check
+        // complete geometry, corner UVs and material scalars after decoding.
+        let replay=script.eval_script(body,true);
+        if (!replay.ok || replay.parts.Len()!=selected.Len()) {
+            self.fail("E_REPLAY","cannot reopen imported scene: "+replay.err); return;
+        }
+        for j in 0..replay.parts.Len() {
+            let m=replay.parts.Get(j);
+            let row=Json.Get(mapping,"["+ToString(j)+"]");
+            if (m.name!=Json.AsString(Json.Get(row,"part")) ||
+                Crypto.Sha256Hex(snapshot.encode(m,1.0))!=Json.AsString(Json.Get(row,"snapshot"))) {
+                self.fail("E_REPLAY","mesh attributes changed during replay"); return;
+            }
+            let quality=diag.diagnose(m);
+            if (diag.open_surface(quality)) { Json.Push(open,Json.FromString(m.name)); }
+            else if (!quality.watertight || quality.degenerate>0 || !quality.finite) { Json.Push(repair,Json.FromString(m.name)); }
+        }
+        // Explicitly supplied external glTF images are copied into a new
+        // project-relative texture folder; source paths never enter the manifest.
+        let texture_rows=Json.Array(); let texture_sources:List<string> = List.New();
+        let texture_dir=name+".textures"; let used_leaves:List<string> = List.New();
+        for i in 0..self.image_resolved.Len() {
+            let img=j.row(self.image_resolved,i);
+            if (!j.flag(img,"resolved")) { continue; }
+            let uri=files.normalize_sep(j.text(img,"uri"));
+            let file_leaf=uri.Split("/").Last();
+            if (used_leaves.Contains(file_leaf.ToLower())) {
+                self.fail("E_CONFLICT","duplicate external image basename: "+file_leaf); return;
+            }
+            used_leaves.Push(file_leaf.ToLower());
+            let row=Json.Object();
+            Json.Set(row,"uri",Json.FromString(j.text(img,"uri")));
+            Json.Set(row,"file",Json.FromString(texture_dir+"/"+file_leaf));
+            Json.Set(row,"filename",Json.FromString(file_leaf));
+            Json.Set(row,"sha256",copy_json(Json.Get(img,"sha256")));
+            Json.Set(row,"bytes",copy_json(Json.Get(img,"bytes")));
+            Json.Set(row,"mime",copy_json(Json.Get(img,"mime")));
+            let image_index=j.get_int(img,"index",-1);
+            Json.Set(row,"image_index",j.idx(image_index));
+            if (has_gltf) {
+                let gs=Json.Get(self.report,"gltf_scene");
+                let mslots=material_slots_for_image(gs,image_index);
+                Json.Set(row,"material_slots",mslots);
+                Json.Set(row,"material_names",material_names_for_slots(gs,mslots));
+            }
+            Json.Push(texture_rows,row);
+            texture_sources.Push(j.text(img,"path"));
+        }
+        var source_scene_final=Json.Null();
+        if (has_source_scene) {
+            source_scene_final=enrich_source_scene(Json.Get(self.report,"source_scene"),mapping);
+            Json.Set(source_scene_final,"textures",copy_json(texture_rows));
+            Json.Set(self.report,"source_scene",copy_json(source_scene_final));
+        }
+        var blend_scene_final=Json.Null();
+        if (has_blend_scene) {
+            blend_scene_final=enrich_blend_scene(Json.Get(self.report,"blend_source_scene"),mapping);
+            Json.Set(self.report,"source_scene",copy_json(blend_scene_final));
+        }
+        let provenance=Json.Parse(r#"{"schema":"vbuilder.blend.source/1","mode":"static-mesh"}"#);
+        Json.Set(provenance,"file",Json.FromString(leaf(self.input)));
+        Json.Set(provenance,"source_sha256",Json.FromString(digest));
+        if (self.plain) { Json.Set(provenance,"schema",Json.FromString("vbuilder.mesh.source/1")); }
+        else { Json.Set(provenance,"version_code",Json.FromI64(version as int64)); }
+        Json.Set(provenance,"scale_to_meters",Json.FromF64(scale));
+        Json.Set(provenance,"scene",Json.FromString(self.scene));
+        Json.Set(provenance,"collection",Json.FromString(self.collection));
+        Json.Set(provenance,"parts",copy_json(mapping));
+        if (has_source_scene && Json.Type(source_scene_final)=="object") {
+            Json.Set(provenance,"source_scene",copy_json(source_scene_final));
+            Json.Set(provenance,"buffers",copy_json(self.inputs.external));
+            Json.Set(provenance,"textures",copy_json(texture_rows));
+        }
+        if (has_gltf) {
+            let gsafe=sanitize_graph(Json.Get(self.report,"gltf_scene"));
+            Json.Set(provenance,"gltf_scene",gsafe);
+            Json.Set(provenance,"textures",copy_json(texture_rows));
+            if (Json.Has(self.report,"source_scene")) { Json.Set(provenance,"source_scene",copy_json(Json.Get(self.report,"source_scene"))); }
+        }
+        if (has_blend_scene && Json.Type(blend_scene_final)=="object") {
+            Json.Set(provenance,"source_scene",copy_json(blend_scene_final));
+            Json.Set(provenance,"hierarchy",copy_json(Json.Get(blend_scene_final,"hierarchy")));
+            Json.Set(provenance,"instance_groups",copy_json(Json.Get(blend_scene_final,"instance_groups")));
+            Json.Set(provenance,"instances",copy_json(Json.Get(blend_scene_final,"instances")));
+            Json.Set(provenance,"shared_mesh_groups",copy_json(Json.Get(blend_scene_final,"shared_mesh_groups")));
+            Json.Set(provenance,"duplicate_instance_references",copy_json(Json.Get(blend_scene_final,"duplicate_instance_references")));
+            Json.Set(provenance,"modifiers",copy_json(Json.Get(blend_scene_final,"modifiers")));
+            Json.Set(provenance,"material_details",copy_json(Json.Get(blend_scene_final,"materials")));
+            Json.Set(provenance,"image_details",copy_json(Json.Get(blend_scene_final,"images")));
+            Json.Set(provenance,"texture_details",copy_json(Json.Get(blend_scene_final,"textures")));
+            Json.Set(provenance,"armature_details",copy_json(Json.Get(blend_scene_final,"armatures")));
+            Json.Set(provenance,"weight_details",copy_json(Json.Get(blend_scene_final,"weights")));
+            Json.Set(provenance,"shape_key_details",copy_json(Json.Get(blend_scene_final,"shape_keys")));
+            Json.Set(provenance,"action_details",copy_json(Json.Get(blend_scene_final,"actions")));
+            Json.Set(provenance,"action_timelines",copy_json(Json.Get(blend_scene_final,"action_timelines")));
+            Json.Set(provenance,"timelines",copy_json(Json.Get(blend_scene_final,"timelines")));
+            Json.Set(provenance,"rig",copy_json(Json.Get(blend_scene_final,"rig")));
+            Json.Set(provenance,"skin",copy_json(Json.Get(blend_scene_final,"skin")));
+            Json.Set(provenance,"morphs",copy_json(Json.Get(blend_scene_final,"morphs")));
+            Json.Set(provenance,"morph_definitions",blend_morph_definitions(Json.Get(blend_scene_final,"shape_keys"),mapping));
+            Json.Set(provenance,"modifiers_evaluated",copy_json(Json.Get(blend_scene_final,"modifiers_evaluated")));
+            Json.Set(provenance,"custom_attributes",copy_json(Json.Get(blend_scene_final,"custom_attributes")));
+            Json.Set(provenance,"color_layers",copy_json(Json.Get(blend_scene_final,"color_layers")));
+            Json.Set(provenance,"custom_attribute_count",copy_json(Json.Get(blend_scene_final,"custom_attribute_count")));
+            Json.Set(provenance,"custom_attributes_decoded",copy_json(Json.Get(blend_scene_final,"custom_attributes_decoded")));
+            Json.Set(provenance,"custom_attributes_skipped",copy_json(Json.Get(blend_scene_final,"custom_attributes_skipped")));
+            Json.Set(provenance,"shape_key_receipts",copy_json(Json.Get(blend_scene_final,"shape_key_receipts")));
+            Json.Set(provenance,"shape_keys_applied",copy_json(Json.Get(blend_scene_final,"shape_keys_applied")));
+            Json.Set(provenance,"armature_receipts",copy_json(Json.Get(blend_scene_final,"armature_receipts")));
+            Json.Set(provenance,"armature_evaluated",copy_json(Json.Get(blend_scene_final,"armature_evaluated")));
+            Json.Set(provenance,"material_nodes_parsed",copy_json(Json.Get(blend_scene_final,"material_nodes_parsed")));
+            Json.Set(provenance,"nla",copy_json(Json.Get(blend_scene_final,"nla")));
+            Json.Set(provenance,"degraded",copy_json(Json.Get(blend_scene_final,"degraded")));
+            Json.Set(provenance,"compression",copy_json(Json.Get(blend_scene_final,"compression")));
+            Json.Set(provenance,"compressed",copy_json(Json.Get(blend_scene_final,"compressed")));
+            Json.Set(provenance,"uncompressed_bytes",copy_json(Json.Get(blend_scene_final,"uncompressed_bytes")));
+            Json.Set(provenance,"capabilities",copy_json(Json.Get(blend_scene_final,"capabilities")));
+        }
+        let manifest=Json.Parse(r#"{"schema":"vbuilder.project/1","version":"0.1.0","outDir":"dist","sources":[]}"#);
+        let list=Json.Array(); Json.Push(list,Json.FromString(rel));
+        Json.Set(manifest,"sceneSources",list); Json.Set(manifest,"name",Json.FromString(name));
+        if (self.plain) { Json.Set(manifest,"meshImport",provenance); }
+        else { Json.Set(manifest,"blenderImport",provenance); }
+        let raw=Json.Pretty(manifest)+"\n";
+        var manifest_path=self.output;
+        if (manifest_path=="") { manifest_path="imported.vproject"; }
+        let parsed=project.parse(manifest_path,raw);
+        if (parsed.code!="") { self.fail(parsed.code,parsed.error); return; }
+        Json.Set(self.report,"mapping",copy_json(mapping));
+        Json.Set(self.report,"open_surfaces",open);
+        Json.Set(self.report,"repair_required",repair);
+        Json.Set(self.report,"scale_to_meters",Json.FromF64(scale));
+        Json.Set(self.report,"triangles",Json.FromI64(triangles));
+        Json.Set(self.report,"script_sha256",Json.FromString(Crypto.Sha256(body)));
+        Json.Set(self.report,"texture_rows",copy_json(texture_rows));
+        let warnings=Json.Array();
+        if (self.plain) {
+            Json.Push(warnings,Json.Parse(r#"{"code":"W_MESH_STATIC","message":"Static world triangles and first UV layer. glTF node graph, matrices, material slots and references are retained in source metadata for reference and re-export."}"#));
+            if (Json.Has(self.report,"gltf_scene")) {
+                let gs=Json.Get(self.report,"gltf_scene");
+                let unresolved=Json.Get(gs,"unresolved_images");
+                if (Json.Len(unresolved)>0) {
+                    Json.Push(warnings,Json.Parse(r#"{"code":"W_GLTF_IMAGES","message":"Unresolved external or embedded images are listed in gltf_scene.unresolved_images and missing_dependencies; pass explicit --images PATH... to copy PNG/JPEG files into the project or --drop-textures."}"#));
+                }
+                let losses=Json.Get(gs,"losses");
+                if (j.get_int(losses,"animations",0)>0 || j.get_int(losses,"skins",0)>0 || j.get_int(losses,"morph_targets",0)>0) {
+                    Json.Push(warnings,Json.Parse(r#"{"code":"W_GLTF_ANIMATION","message":"Animation, skins and morph targets are not part of the static import; use project import skin.glb/gltf for rigged intake."}"#));
+                }
+            }
+        } else {
+            var eval_note="";
+            if (has_blend_scene) {
+                let bl=Json.Get(self.report,"blend");
+                let mev=j.get_int(bl,"modifiers_evaluated",0);
+                let ska=j.get_int(bl,"shape_keys_applied",0);
+                let aev=j.get_int(bl,"armature_evaluated",0);
+                if (mev>0) { eval_note=eval_note+" "+ToString(mev)+" scoped modifier step(s) evaluated."; }
+                if (ska>0) { eval_note=eval_note+" Current shape key mix applied to "+ToString(ska)+" mesh(es)."; }
+                if (aev>0) { eval_note=eval_note+" Armature rest/pose skinning evaluated with receipts."; }
+            }
+            let static_warn=Json.Object();
+            Json.Set(static_warn,"code",Json.FromString("W_BLEND_STATIC"));
+            Json.Set(static_warn,"message",Json.FromString("Static base meshes with scoped extraction."+eval_note+" Animation is timeline/scale candidates only; external image bytes and linked libraries are not read."));
+            Json.Push(warnings,static_warn);
+            if (has_blend_scene) {
+                let deg=Json.Get(self.report,"blend.degraded");
+                if (Json.Type(deg)=="array" && Json.Len(deg)>0) {
+                    Json.Push(warnings,Json.Parse(r#"{"code":"W_BLEND_DEGRADED","message":"Some modifiers, textures, rig/skin, shape keys, actions or hierarchy/instance links are metadata-only, partial or unsupported; check degraded[] before treating the import as complete."}"#));
+                }
+            }
+        }
+        if (Json.Len(repair)>0) {
+            Json.Push(warnings,Json.Parse(r#"{"code":"W_REPAIR","message":"Repair topology before project check/build. --allow-open does not waive non-manifold or degenerate geometry."}"#));
+        }
+        if (Json.Len(open)>0) {
+            Json.Push(warnings,Json.Parse(r#"{"code":"W_OPEN_SURFACE","message":"For intentional open surfaces use project check/build --allow-open."}"#));
+        }
+        Json.Set(self.report,"warnings",warnings);
+        let written=Json.Array();
+        if (!self.dry) {
+            if (self.inputs.paths.Len()>0) {
+                for i in 0..self.inputs.paths.Len() {
+                    if (native.sha256(self.inputs.paths.Get(i))!=self.inputs.hashes.Get(i)) {
+                        self.fail("E_CONFLICT","source set changed before publication"); return;
+                    }
+                }
+            } else if (native.sha256(self.input)!=digest) {
+                self.fail("E_CONFLICT","source changed before publication"); return;
+            }
+            for i in 0..self.image_files.Len() {
+                if (native.sha256(self.image_files.Get(i))!=self.image_hashes.Get(i)) {
+                    self.fail("E_CONFLICT","external image changed before publication"); return;
+                }
+            }
+            var dest_project=self.output; if (dest_project=="") { dest_project="imported.vproject"; }
+            let project_dir=project.directory(dest_project);
+            for i in 0..texture_rows.Len() {
+                let tr=j.row(texture_rows,i);
+                let target=project.full(project_dir,j.text(tr,"file"));
+                if (files.exists(target)) {
+                    Json.Set(self.report,"written",written);
+                    self.fail("E_EXISTS","texture destination already exists: "+target); return;
+                }
+                files.ensure_parent(target);
+                let img_bytes=files.read_bytes(texture_sources.Get(i));
+                if (framesig.signature(img_bytes)!=j.text(tr,"sha256") || !publish.write_new_bytes(target,img_bytes)) {
+                    Json.Set(self.report,"written",written);
+                    self.fail("E_WRITE","cannot publish texture: "+target); return;
+                }
+                Json.Push(written,Json.FromString(target));
+            }
+            // Write the manifest last; never publish a project with a missing entry.
+            if (!publish.write_new(entry,body)) { self.fail("E_WRITE","cannot create scene: "+entry); return; }
+            Json.Push(written,Json.FromString(entry));
+            if (!publish.write_new(self.output,raw)) {
+                Json.Set(self.report,"written",written);
+                self.fail("E_WRITE","scene created but manifest could not be committed: "+self.output); return;
+            }
+            Json.Push(written,Json.FromString(self.output));
+        }
+        Json.Set(self.report,"written",written);
+        Json.Set(self.report,"ok",Json.FromBool(true));
+    }
+}
+
+pub fn execute(args:List<string>) -> json {
+    let job=new Job {input:"",output:"",expected:"",scene:"",collection:"",dry:false,plain:false,
+        objects:List.New(),used:Map.New(),options:Json.Object(),inputs:container.empty(),report:Json.Parse(r#"{"schema":"vbuilder.project.import/1","ok":false,"written":[]}"#),
+        images:Json.Null(),image_files:List.New(),image_hashes:List.New(),image_resolved:Json.Array(),
+        drop_anim:false,drop_skel:false,drop_tex:false,drop_cam:false,rigid:false,mesh_only:false,keep_hierarchy:false};
+    job.run(args);
+    if (!Json.Has(job.report,"preimport")) {
+        let ext=files.ext_lower(job.input);
+        var fmt_name=ext;
+        if (ext==".glb") { fmt_name="glb"; }
+        else if (ext==".gltf") { fmt_name="gltf"; }
+        else if (ext==".obj") { fmt_name="obj"; }
+        else if (ext==".blend" || ext==".blend1") { fmt_name="blend"; }
+        else if (ext.StartsWith(".")) { fmt_name=ext.Substr(1,ext.Len()-1); }
+        let pre=Json.Object();
+        Json.Set(pre,"schema",Json.FromString("vbuilder.import.report/1"));
+        Json.Set(pre,"ok",Json.FromBool(false)); Json.Set(pre,"ready",Json.FromBool(false));
+        Json.Set(pre,"format",Json.FromString(fmt_name));
+        Json.Set(pre,"code",Json.FromString(j.text(job.report,"code")));
+        Json.Set(pre,"error",Json.FromString(j.text(job.report,"message")));
+        Json.Set(pre,"orientation",Json.Object()); Json.Set(pre,"unit",Json.Object());
+        Json.Set(pre,"objects",Json.Array()); Json.Set(pre,"object_count",j.idx(0));
+        let skel=Json.Object(); Json.Set(skel,"present",Json.FromBool(false)); Json.Set(skel,"skins",j.idx(0)); Json.Set(skel,"joints",j.idx(0));
+        Json.Set(pre,"skeleton",skel);
+        let anim=Json.Object(); Json.Set(anim,"present",Json.FromBool(false)); Json.Set(anim,"count",j.idx(0)); Json.Set(anim,"names",Json.Array());
+        Json.Set(pre,"animation",anim);
+        let tex=Json.Object(); Json.Set(tex,"present",Json.FromBool(false)); Json.Set(tex,"images",j.idx(0)); Json.Set(tex,"textures",j.idx(0));
+        Json.Set(pre,"textures",tex);
+        Json.Set(pre,"dependencies",Json.Array());
+        Json.Set(pre,"missing_dependencies",Json.Array());
+        Json.Set(pre,"will_lose",Json.Array()); Json.Set(pre,"will_lose_keys",Json.Array());
+        let opt=Json.Object();
+        Json.Set(opt,"selected",gltfscene.selected(job.gltf_options()));
+        Json.Set(opt,"available",gltfscene.option_catalog());
+        Json.Set(pre,"options",opt);
+        Json.Set(job.report,"preimport",pre);
+        Json.Set(job.report,"import_report",copy_json(pre));
+    }
+    return job.report;
+}
+
+// File-level unified pre-import dry-run report for agent/CLI integration.
+// options may carry booleans (rigid, mesh_only, drop_animation, drop_skeleton,
+// drop_textures, drop_cameras) and explicit buffers/images path arrays.
+pub fn preflight(path:string, options:json) -> json {
+    let args:List<string> = List.New();
+    args.Push(path); args.Push("--dry-run");
+    let ext=files.ext_lower(path);
+    if (ext==".glb" || ext==".gltf" || ext==".obj") { args.Push("--static"); }
+    if (Json.Type(options)=="object") {
+        if (Json.Has(options,"buffers") && Json.Type(Json.Get(options,"buffers"))=="array") {
+            args.Push("--buffers"); args.Push(Json.Stringify(Json.Get(options,"buffers")));
+        }
+        if (Json.Has(options,"images") && Json.Type(Json.Get(options,"images"))=="array") {
+            args.Push("--images"); args.Push(Json.Stringify(Json.Get(options,"images")));
+        }
+        if (j.flag(options,"rigid")) { args.Push("--rigid"); }
+        if (j.flag(options,"mesh_only")) { args.Push("--mesh-only"); }
+        if (j.flag(options,"drop_animation")) { args.Push("--drop-animation"); }
+        if (j.flag(options,"drop_skeleton")) { args.Push("--drop-skeleton"); }
+        if (j.flag(options,"drop_textures") || j.flag(options,"drop_images")) { args.Push("--drop-textures"); }
+        if (j.flag(options,"drop_cameras")) { args.Push("--drop-cameras"); }
+        if (j.flag(options,"keep_hierarchy")) { args.Push("--keep-hierarchy"); }
+    }
+    return execute(args);
+}
+
+// ---------------- Scene-structure re-export ----------------
+// Rebuild a glTF/GLB from an imported project's editable world-space parts plus
+// the retained source_scene metadata: original node hierarchy/local matrices,
+// shared mesh references when instance geometry still matches, multi-primitive
+// meshes and material slots. Requires a new output path.
+
+fn local_primitive_bytes(part:core.Mesh,inv:List<float64>) -> bytes {
+    let tri=part.tcount();
+    var stride=12;
+    if (part.has_uv) { stride=20; }
+    let b=Bytes.New(3*tri*stride);
+    var p=0;
+    for t in 0..tri {
+        for c in 0..3 {
+            let vi=part.tris.Get(3*t+c);
+            let v=part.pt(vi);
+            let world=core.v3(v.x,v.z,-v.y);
+            let local=gltfscene.apply_point(inv,world);
+            binary_float.write_float32_le(b,p,local.x as float32);
+            binary_float.write_float32_le(b,p+4,local.y as float32);
+            binary_float.write_float32_le(b,p+8,local.z as float32);
+            p+=12;
+            if (part.has_uv) {
+                let ci=3*t+c;
+                binary_float.write_float32_le(b,p,part.uvu.Get(ci) as float32);
+                binary_float.write_float32_le(b,p+4,part.uvv.Get(ci) as float32);
+                p+=8;
+            }
+        }
+    }
+    return b;
+}
+
+fn node_primitive_rows(mapping:json,node:int32) -> json {
+    let idx=Json.Array();
+    for i in 0..Json.Len(mapping) {
+        if (j.get_int(j.row(mapping,i),"node",-1)==node) { Json.Push(idx,j.idx(i)); }
+    }
+    // Stable sort by source primitive index (tiny row counts; insertion sort).
+    var out=Json.Array();
+    for i in 0..Json.Len(idx) {
+        let cur=j.get_int(idx,"["+ToString(i)+"]",-1);
+        let cur_p=j.get_int(j.row(mapping,cur),"primitive",0);
+        var pos=Json.Len(out);
+        var k:int32=0;
+        while (k<Json.Len(out)) {
+            let other=j.get_int(out,j.at(k),-1);
+            if (j.get_int(j.row(mapping,other),"primitive",0)>cur_p) { pos=k; break; }
+            k+=1;
+        }
+        let rebuilt=Json.Array();
+        for q in 0..Json.Len(out) {
+            if (q==pos) { Json.Push(rebuilt,j.idx(cur)); }
+            Json.Push(rebuilt,copy_json(Json.Get(out,j.at(q))));
+        }
+        if (pos==Json.Len(out)) { Json.Push(rebuilt,j.idx(cur)); }
+        out=rebuilt;
+    }
+    return out;
+}
+
+fn reexport_fail(code:string,msg:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.gltf.reexport/1"));
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString(code));
+    Json.Set(out,"error",Json.FromString(msg));
+    return out;
+}
+
+fn copy_floats(src:List<float64>) -> List<float64> {
+    let out:List<float64> = List.New();
+    for i in 0..src.Len() { out.Push(src.Get(i)); }
+    return out;
+}
+
+fn matrix_from_json(v:json,fallback:List<float64>) -> List<float64> {
+    let out:List<float64> = List.New();
+    if (Json.Type(v)!="array" || Json.Len(v)!=16) { return copy_floats(fallback); }
+    for i in 0..16 {
+        if (!j.number(j.row(v,i))) { return copy_floats(fallback); }
+        out.Push(Json.AsF64(j.row(v,i)));
+    }
+    return out;
+}
+
+fn parts_by_name(parts:List<core.Mesh>) -> Map<string,int32> {
+    let out:Map<string,int32> = Map.New();
+    for i in 0..parts.Len() { out.Set(parts.Get(i).name,i); }
+    return out;
+}
+
+fn source_node_view(source:json, fallback_graph:json, node_index:int32) -> json {
+    let nodes=Json.Get(source,"nodes");
+    if (Json.Type(nodes)=="array" && node_index<Json.Len(nodes)) { return j.row(nodes,node_index); }
+    let gn=Json.Get(fallback_graph,"nodes");
+    if (Json.Type(gn)=="array" && node_index<Json.Len(gn)) { return j.row(gn,node_index); }
+    return Json.Object();
+}
+
+pub fn reexport_scene(manifest_path:string, output_path:string) -> json {
+    let ext=files.ext_lower(output_path);
+    if (ext!=".glb" && ext!=".gltf") { return reexport_fail("E_USAGE","choose a new .glb or .gltf output path"); }
+    if (files.exists(output_path)) { return reexport_fail("E_EXISTS","output already exists: "+output_path); }
+    if (ext==".gltf" && files.exists(gltf.sidecar(output_path))) { return reexport_fail("E_EXISTS","sidecar already exists: "+gltf.sidecar(output_path)); }
+    let manifest=project.read(manifest_path);
+    if (manifest.error!="") { return reexport_fail(manifest.code,manifest.error); }
+    let info=Json.Get(manifest.doc,"meshImport");
+    if (Json.Type(info)!="object") { return reexport_fail("E_SCHEMA","project has no glTF meshImport metadata"); }
+    let source=Json.Get(info,"source_scene");
+    if (Json.Type(source)!="object") { return reexport_fail("E_SCHEMA","meshImport.source_scene is missing"); }
+    var graph=Json.Get(info,"gltf_scene");
+    if (Json.Type(graph)!="object") { graph=Json.Object(); }
+    let mapping=Json.Get(info,"parts");
+    if (Json.Type(mapping)!="array" || Json.Len(mapping)==0) { return reexport_fail("E_SCHEMA","meshImport.parts mapping is missing"); }
+    let rec=files.read_text_record(manifest.entry);
+    if (!rec.ok) { return reexport_fail("E_READ","cannot read scene: "+manifest.entry); }
+    let sc=script.eval_script(rec.data,true);
+    if (!sc.ok) { return reexport_fail("E_SCRIPT",sc.err); }
+    let by_name=parts_by_name(sc.parts);
+    var src_nodes=Json.Get(source,"nodes");
+    if (Json.Type(src_nodes)!="array") { src_nodes=Json.Get(graph,"nodes"); }
+    if (Json.Type(src_nodes)!="array") { return reexport_fail("E_SCHEMA","source_scene.nodes is missing"); }
+    var src_mats=Json.Get(source,"material_slots");
+    if (Json.Type(src_mats)!="array") { src_mats=Json.Get(graph,"material_records"); }
+    if (Json.Type(src_mats)!="array") { src_mats=Json.Array(); }
+    let src_scenes=Json.Get(source,"scenes");
+    let src_roots=Json.Get(source,"roots");
+    // First pass: group editable parts by source node and fingerprint local
+    // geometry so unedited shared instances keep one shared glTF mesh.
+    let node_mesh:List<int32> = List.New();
+    for i in 0..Json.Len(src_nodes) { node_mesh.Push(-1); }
+    let mesh_defs=Json.Array();
+    let fingerprints:Map<string,int32> = Map.New();
+    var max_slot:int32=-1;
+    for ni in 0..Json.Len(src_nodes) {
+        let rows=node_primitive_rows(mapping,ni);
+        if (Json.Len(rows)==0) { continue; }
+        let node=source_node_view(source,graph,ni);
+        let wm=matrix_from_json(Json.Get(node,"world_matrix"),gltfscene.identity());
+        let inv=gltfscene.invert_affine(wm);
+        var key="";
+        let prim_slots=Json.Array();
+        for ri in 0..Json.Len(rows) {
+            let row=j.row(mapping,j.get_int(rows,j.at(ri),0));
+            let pname=j.text(row,"part");
+            if (!by_name.Has(pname)) { return reexport_fail("E_SCHEMA","missing editable part: "+pname); }
+            let part=sc.parts.Get(by_name.Get(pname));
+            let slot=j.get_int(row,"material_slot",-1);
+            if (slot>max_slot) { max_slot=slot; }
+            let packed=local_primitive_bytes(part,inv);
+            key+="|"+ToString(j.get_int(row,"primitive",ri))+":"+ToString(slot)+":"+ToString(part.has_uv)+":"+framesig.signature(packed);
+            Json.Push(prim_slots,Json.FromI64(slot as int64));
+        }
+        var target=-1;
+        if (fingerprints.Has(key)) {
+            target=fingerprints.Get(key);
+        } else {
+            target=Json.Len(mesh_defs);
+            fingerprints.Set(key,target);
+            let def=Json.Object();
+            Json.Set(def,"node",j.idx(ni));
+            Json.Set(def,"rows",copy_json(rows));
+            let pnames=Json.Array();
+            for ri in 0..Json.Len(rows) {
+                let row=j.row(mapping,j.get_int(rows,j.at(ri),0));
+                Json.Push(pnames,copy_json(Json.Get(row,"part")));
+            }
+            Json.Set(def,"parts",pnames);
+            Json.Set(def,"material_slots",prim_slots);
+            Json.Push(mesh_defs,def);
+        }
+        node_mesh.Set(ni,target);
+    }
+    if (Json.Len(mesh_defs)==0) { return reexport_fail("E_SCHEMA","no mapped editable parts for source nodes"); }
+    // Build materials from the retained source slots.
+    let materials=Json.Array();
+    for si in 0..(max_slot+1) {
+        let mat=Json.Object();
+        var name="Material_"+ToString(si);
+        var r=1.0; var g=1.0; var b=1.0; var metal=1.0; var rough=1.0; var double_sided=false;
+        var bindings=Json.Array();
+        if (si<Json.Len(src_mats)) {
+            let rec=j.row(src_mats,si);
+            if (j.text(rec,"name")!="") { name=j.text(rec,"name"); }
+            let bc=Json.Get(rec,"base_color");
+            if (Json.Type(bc)=="array" && Json.Len(bc)>=3) {
+                r=Json.AsF64(j.row(bc,0)); g=Json.AsF64(j.row(bc,1)); b=Json.AsF64(j.row(bc,2));
+            }
+            if (j.number(Json.Get(rec,"metallic"))) { metal=Json.AsF64(Json.Get(rec,"metallic")); }
+            if (j.number(Json.Get(rec,"roughness"))) { rough=Json.AsF64(Json.Get(rec,"roughness")); }
+            if (j.flag(rec,"double_sided")) { double_sided=true; }
+            if (Json.Has(rec,"texture_bindings")) { bindings=copy_json(Json.Get(rec,"texture_bindings")); }
+        }
+        // Prefer current editable part material values; preserve the source
+        // material slot name when one was recorded.
+        var got_part=false;
+        for ri in 0..Json.Len(mapping) {
+            let row=j.row(mapping,ri);
+            if (j.get_int(row,"material_slot",-1)!=si) { continue; }
+            let pname=j.text(row,"part");
+            if (!by_name.Has(pname)) { continue; }
+            let part=sc.parts.Get(by_name.Get(pname));
+            if (part.mat_name!="") { name=part.mat_name; }
+            r=part.r; g=part.g; b=part.b; metal=part.metallic; rough=part.roughness;
+            got_part=true; break;
+        }
+        Json.Set(mat,"name",Json.FromString(name));
+        let pbr=Json.Object();
+        let color=Json.Array();
+        Json.Push(color,Json.FromF64(r)); Json.Push(color,Json.FromF64(g)); Json.Push(color,Json.FromF64(b)); Json.Push(color,Json.FromF64(1.0));
+        Json.Set(pbr,"baseColorFactor",color);
+        Json.Set(pbr,"metallicFactor",Json.FromF64(metal)); Json.Set(pbr,"roughnessFactor",Json.FromF64(rough));
+        Json.Set(mat,"pbrMetallicRoughness",pbr);
+        Json.Set(mat,"doubleSided",Json.FromBool(double_sided));
+        if (Json.Len(bindings)>0) {
+            let extras=Json.Object();
+            Json.Set(extras,"vbuilder_texture_bindings",bindings);
+            Json.Set(mat,"extras",extras);
+        }
+        Json.Push(materials,mat);
+    }
+    // Compute binary size and build accessors/bufferViews/meshes.
+    let accessors=Json.Array(); let views=Json.Array(); let meshes=Json.Array();
+    var bin_len:int64=0;
+    for di in 0..Json.Len(mesh_defs) {
+        let def=j.row(mesh_defs,di);
+        let rows=Json.Get(def,"rows");
+        for ri in 0..Json.Len(rows) {
+            let row=j.row(mapping,j.get_int(rows,j.at(ri),0));
+            let pname=j.text(row,"part");
+            let part=sc.parts.Get(by_name.Get(pname));
+            let n=3*part.tcount();
+            bin_len+=n*12;
+            if (part.has_uv) { bin_len+=n*8; }
+        }
+    }
+    if (bin_len>536870912) { return reexport_fail("E_LIMIT","re-export exceeds 512 MiB binary buffer"); }
+    let bin=Bytes.New(bin_len as int32);
+    var off:int32=0;
+    for di in 0..Json.Len(mesh_defs) {
+        let def=j.row(mesh_defs,di);
+        let ni=j.get_int(def,"node",-1);
+        let rows=Json.Get(def,"rows");
+        let node=source_node_view(source,graph,ni);
+        let wm=matrix_from_json(Json.Get(node,"world_matrix"),gltfscene.identity());
+        let inv=gltfscene.invert_affine(wm);
+        let prims=Json.Array();
+        for ri in 0..Json.Len(rows) {
+            let row=j.row(mapping,j.get_int(rows,j.at(ri),0));
+            let pname=j.text(row,"part");
+            let part=sc.parts.Get(by_name.Get(pname));
+            let tri=part.tcount(); let n=3*tri;
+            let pos_view=Json.Len(views); let pos_offset=off;
+            var minx=1e30; var miny=1e30; var minz=1e30; var maxx=-1e30; var maxy=-1e30; var maxz=-1e30;
+            for t in 0..tri {
+                for c in 0..3 {
+                    let vi=part.tris.Get(3*t+c);
+                    let v=part.pt(vi);
+                    let world=core.v3(v.x,v.z,-v.y);
+                    let local=gltfscene.apply_point(inv,world);
+                    if (local.x<minx) { minx=local.x; } if (local.y<miny) { miny=local.y; } if (local.z<minz) { minz=local.z; }
+                    if (local.x>maxx) { maxx=local.x; } if (local.y>maxy) { maxy=local.y; } if (local.z>maxz) { maxz=local.z; }
+                    binary_float.write_float32_le(bin,off,local.x as float32);
+                    binary_float.write_float32_le(bin,off+4,local.y as float32);
+                    binary_float.write_float32_le(bin,off+8,local.z as float32);
+                    off+=12;
+                }
+            }
+            let vb=Json.Object();
+            Json.Set(vb,"buffer",j.idx(0)); Json.Set(vb,"byteOffset",j.idx(pos_offset)); Json.Set(vb,"byteLength",j.idx(n*12));
+            Json.Push(views,vb);
+            let pos_acc=Json.Len(accessors); let pa=Json.Object();
+            Json.Set(pa,"bufferView",j.idx(pos_view)); Json.Set(pa,"byteOffset",j.idx(0)); Json.Set(pa,"componentType",j.idx(5126));
+            Json.Set(pa,"count",j.idx(n)); Json.Set(pa,"type",Json.FromString("VEC3"));
+            let mn=Json.Array(); Json.Push(mn,Json.FromF64(minx)); Json.Push(mn,Json.FromF64(miny)); Json.Push(mn,Json.FromF64(minz));
+            let mx=Json.Array(); Json.Push(mx,Json.FromF64(maxx)); Json.Push(mx,Json.FromF64(maxy)); Json.Push(mx,Json.FromF64(maxz));
+            Json.Set(pa,"min",mn); Json.Set(pa,"max",mx); Json.Push(accessors,pa);
+            let attrs=Json.Object(); Json.Set(attrs,"POSITION",j.idx(pos_acc));
+            if (part.has_uv) {
+                let uv_view=Json.Len(views); let uv_offset=off;
+                for t in 0..tri {
+                    for c in 0..3 {
+                        let ci=3*t+c;
+                        binary_float.write_float32_le(bin,off,part.uvu.Get(ci) as float32);
+                        binary_float.write_float32_le(bin,off+4,part.uvv.Get(ci) as float32);
+                        off+=8;
+                    }
+                }
+                let uv_bv=Json.Object();
+                Json.Set(uv_bv,"buffer",j.idx(0)); Json.Set(uv_bv,"byteOffset",j.idx(uv_offset)); Json.Set(uv_bv,"byteLength",j.idx(n*8));
+                Json.Push(views,uv_bv);
+                let uv_acc=Json.Len(accessors); let ua=Json.Object();
+                Json.Set(ua,"bufferView",j.idx(uv_view)); Json.Set(ua,"byteOffset",j.idx(0)); Json.Set(ua,"componentType",j.idx(5126));
+                Json.Set(ua,"count",j.idx(n)); Json.Set(ua,"type",Json.FromString("VEC2")); Json.Push(accessors,ua);
+                Json.Set(attrs,"TEXCOORD_0",j.idx(uv_acc));
+            }
+            let prim=Json.Object(); Json.Set(prim,"attributes",attrs);
+            let slot=j.get_int(row,"material_slot",-1);
+            if (slot>=0) { Json.Set(prim,"material",j.idx(slot)); }
+            Json.Set(prim,"mode",j.idx(4));
+            Json.Push(prims,prim);
+        }
+        let mesh=Json.Object(); Json.Set(mesh,"name",Json.FromString(j.text(def,"mesh_name")));
+        if (j.text(def,"mesh_name")=="") {
+            let first_row=j.row(mapping,j.get_int(rows,j.at(0),0));
+            Json.Set(mesh,"name",Json.FromString(j.text(first_row,"mesh_name")));
+        }
+        Json.Set(mesh,"primitives",prims); Json.Push(meshes,mesh);
+    }
+    // Nodes/scenes: keep original hierarchy, names, local transforms and mesh refs.
+    let nodes=Json.Array(); let used_roots=Json.Array();
+    for ni in 0..Json.Len(src_nodes) {
+        let sn=j.row(src_nodes,ni); let node=Json.Object();
+        Json.Set(node,"name",Json.FromString(j.text(sn,"name")));
+        if (Json.Has(sn,"children") && Json.Type(Json.Get(sn,"children"))=="array") {
+            Json.Set(node,"children",copy_json(Json.Get(sn,"children")));
+        }
+        let mi=node_mesh.Get(ni);
+        if (mi>=0) { Json.Set(node,"mesh",j.idx(mi)); }
+        if (Json.Has(sn,"matrix")) { Json.Set(node,"matrix",copy_json(Json.Get(sn,"matrix"))); }
+        if (Json.Has(sn,"translation")) { Json.Set(node,"translation",copy_json(Json.Get(sn,"translation"))); }
+        if (Json.Has(sn,"rotation")) { Json.Set(node,"rotation",copy_json(Json.Get(sn,"rotation"))); }
+        if (Json.Has(sn,"scale")) { Json.Set(node,"scale",copy_json(Json.Get(sn,"scale"))); }
+        Json.Push(nodes,node);
+    }
+    let scenes=Json.Array();
+    if (Json.Type(src_scenes)=="array" && Json.Len(src_scenes)>0) {
+        for i in 0..Json.Len(src_scenes) {
+            let s=copy_json(j.row(src_scenes,i)); Json.Push(scenes,s);
+        }
+    } else {
+        var roots=Json.Array();
+        if (Json.Type(src_roots)=="array") { roots=copy_json(src_roots); }
+        else {
+            for ni in 0..Json.Len(src_nodes) {
+                if (j.get_int(j.row(src_nodes,ni),"parent",-1)<0) { Json.Push(roots,j.idx(ni)); }
+            }
+        }
+        let scene=Json.Object(); Json.Set(scene,"name",Json.FromString("Scene")); Json.Set(scene,"nodes",roots); Json.Push(scenes,scene);
+    }
+    var active_scene=0;
+    if (j.integer(Json.Get(source,"scene"),0,Json.Len(scenes)-1)) { active_scene=j.get_int(source,"scene",0); }
+    let doc=Json.Object();
+    let asset=Json.Object(); Json.Set(asset,"version",Json.FromString("2.0")); Json.Set(asset,"generator",Json.FromString("vbuilder"));
+    let extras=Json.Object(); let vb=Json.Object();
+    Json.Set(vb,"reexport",Json.FromBool(true)); Json.Set(vb,"source_manifest",Json.FromString(leaf(manifest_path)));
+    Json.Set(extras,"vbuilder",vb); Json.Set(asset,"extras",extras);
+    Json.Set(doc,"asset",asset);
+    Json.Set(doc,"scene",j.idx(active_scene));
+    Json.Set(doc,"scenes",scenes); Json.Set(doc,"nodes",nodes);
+    Json.Set(doc,"meshes",meshes); Json.Set(doc,"materials",materials);
+    let buffer=Json.Object(); Json.Set(buffer,"byteLength",Json.FromI64(bin_len));
+    let buffers=Json.Array(); Json.Push(buffers,buffer);
+    Json.Set(doc,"buffers",buffers); Json.Set(doc,"bufferViews",views); Json.Set(doc,"accessors",accessors);
+    let json_text=Json.Stringify(doc);
+    files.ensure_parent(output_path);
+    if (ext==".glb") {
+        files.write_bytes(output_path,gltf.pack(json_text,bin));
+    } else {
+        if (!gltf.save(output_path,json_text,bin,true)) { return reexport_fail("E_WRITE","cannot write glTF output: "+output_path); }
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.gltf.reexport/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"output",Json.FromString(output_path));
+    Json.Set(out,"nodes",j.idx(Json.Len(nodes)));
+    Json.Set(out,"meshes",j.idx(Json.Len(meshes)));
+    Json.Set(out,"materials",j.idx(Json.Len(materials)));
+    Json.Set(out,"parts",j.idx(Json.Len(mapping)));
+    var shared=0;
+    for mi in 0..Json.Len(meshes) {
+        // Count mesh refs from nodes for a transparent reuse summary.
+        var refs=0;
+        for ni in 0..Json.Len(nodes) { if (j.get_int(j.row(nodes,ni),"mesh",-1)==mi) { refs+=1; } }
+        if (refs>1) { shared+=1; }
+    }
+    Json.Set(out,"shared_meshes",j.idx(shared));
+    return out;
+}

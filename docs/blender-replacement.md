@@ -5,14 +5,11 @@ the gap list is written down instead of rediscovered every release.
 
 ## The short version
 
-"Replace Blender" is a direction, not a switch. Blender is ~10M lines, 25 years of work, and a
-large part of it is not modelling at all: sequencer, compositor, 2D animation paint tools,
-NURBS surface design, a full Python addon ecosystem. Chasing feature parity line by line loses
-to Blender on Blender's own ground.
-
-What vbuilder can win, and is being built for: **an agent-operable, headless, scriptable, fast
-solid modeller with a stable text format** - the pipeline node a game team actually needs, not
-a DCC suite. Targets in that lane:
+The goal is a reliable game model and animation pipeline: a native editor for artists,
+Wang automation for repeatable generation, and a standalone CLI for validation and
+engine handoff. Delivery is measured by editable scenes, valid meshes, skinning and
+clip data, then real imports and performance tests in the target game. This is not
+a claim of feature parity or a certified production budget.
 
 1. Solids and booleans that are correct (watertight, exact volume) and fast enough to be run on
    every save, not once per day.
@@ -28,8 +25,8 @@ a DCC suite. Targets in that lane:
 | Primitives, extrude, revolve, sweep | yes (pipe DSL: `rounded_box`, `revolve`, `sweep`) | loft with arbitrary sections, Bezier handles |
 | Mesh editing ops | mirror, transform, weld, **`inset` / `bevel` / `smooth` / `decimate` / `hollow` / `recalc`**, Catmull-Clark `subdivide(levels=1..3)` | interactive loop cut, knife, edge slide, sculpt |
 
-`subdivide` is a CLI capability, not an editor button: `part "rounded" = box(width=2, depth=2, height=2) |> subdivide(levels=2)`
-run through `vbuilder eval` / `trace` / MCP gives the limit-surface blob in
+`subdivide` is available in Modify and from scripts: `part "rounded" = box(width=2, depth=2, height=2) |> subdivide(levels=2)`
+run through `vbuilder-cli eval` / `trace` / MCP gives the limit-surface blob in
 `demo/screenshots/subdiv-box-l2.png`. On fan-triangulated boolean output (a hole rim fanned to the
 corners) it ripples: Catmull-Clark inherits the input triangulation, same as Blender tris + subsurf,
 so boolean-then-subdivide needs a quad-friendly retopo step first.
@@ -39,7 +36,7 @@ so boolean-then-subdivide needs a quad-friendly retopo step first.
 | Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | graph editor, NLA, blend trees |
 | Rendering | preview raster (GUI) | path tracing, GI, denoise — out of scope for the pipeline tool |
 | Scene assembly | parts, pipelines, collections in the DSL | instancing, LOD, prefab variants |
-| Scripting / add-ons | `.vbuilder` DSL + MCP + native `.wang` / WASM plugins + 4 bundled Blender-style add-ons (`vbuilder addon`) | Python bpy add-on ecosystem |
+| Scripting / add-ons | `.vbuilder` DSL + MCP + native `.wang` / WASM plugins + 4 bundled Blender-style add-ons (`vbuilder-cli addon`) | Third-party DCC add-ons |
 | Video / VSE / compositor | none | out of scope |
 
 Rows marked out of scope are deliberate: a path tracer and a video editor are separate products,

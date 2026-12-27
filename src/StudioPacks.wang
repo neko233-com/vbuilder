@@ -1,0 +1,840 @@
+// Data-only extensions. Do not load plugins or run project code to change controls.
+import os;
+import fs;
+import "FsUtil.wang" as files;
+import "JsonGuard.wang" as guard;
+import "StudioDefaults.wang" as defaults;
+
+pub fn home() -> string {
+    let custom = os.env("VBUILDER_HOME");
+    if (custom != "") { return files.abs_path(custom); }
+    if (os.platform() == "windows" && os.env("LOCALAPPDATA") != "") {
+        return files.normalize_sep(os.env("LOCALAPPDATA"))+"/vbuilder";
+    }
+    if (os.env("HOME") != "") { return os.env("HOME")+"/.vbuilder"; }
+    return files.abs_path(".vbuilder");
+}
+
+pub fn safe_id(s: string) -> bool {
+    if (s.Len() < 1 || s.Len() > 48) { return false; }
+    for i in 0..s.Len() {
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".Contains(s.Substr(i,1))) { return false; }
+    }
+    return true;
+}
+
+pub fn kind_ok(k: string) -> bool { return k == "locale" || k == "keymap" || k == "motion"; }
+pub fn message_id(label: string) -> string { return label.Replace(".","_"); }
+
+// Shortcut contexts shared with OperationRegistry (VB-098). Kept in this
+// lightweight module so Anim/Timeline can import packs without pulling SpecInfo.
+pub fn context_defs() -> json {
+    return Json.Parse(r##"[
+        {"id":"document","label":"Document","flags":{"file":false,"selection":false,"motion":false}},
+        {"id":"file","label":"File","flags":{"file":true,"selection":false,"motion":false}},
+        {"id":"layout","label":"Layout","flags":{"file":true,"selection":true,"motion":false}},
+        {"id":"motion","label":"Motion","flags":{"file":true,"selection":false,"motion":true}},
+        {"id":"full","label":"Selection + Motion","flags":{"file":true,"selection":true,"motion":true}}
+    ]"##);
+}
+pub fn context_ok(name: string) -> bool {
+    return name == "document" || name == "file" || name == "layout" || name == "motion" || name == "full";
+}
+fn in_list(list: string, value: string) -> bool {
+    let words = list.Split(" ");
+    for i in 0..words.Len() { if (words.Get(i) == value) { return true; } }
+    return false;
+}
+// Single requirement category: "", file, selection, motion, project.
+pub fn action_requires(action: string) -> string {
+    let motion = "play bones prev_frame next_frame prev_clip next_clip";
+    if (in_list(motion, action)) { return "motion"; }
+    let selection = "move rotate scale focus duplicate fit";
+    if (in_list(selection, action)) { return "selection"; }
+    let file = "open save save_as new reload export export_glb_missing settings evaluate commands search undo redo script layout motion shade wire solid material studio grid projection front right top isolate";
+    if (in_list(file, action)) { return "file"; }
+    return "";
+}
+pub fn action_active_in(action: string, context: string) -> bool {
+    let defs = context_defs();
+    var flags = Json.Null();
+    for i in 0..Json.Len(defs) {
+        let row = Json.Get(defs,"["+ToString(i)+"]");
+        if (Json.AsString(Json.Get(row,"id")) == context) { flags = Json.Get(row,"flags"); }
+    }
+    if (Json.Type(flags) != "object") { return false; }
+    let req = action_requires(action);
+    if (req == "") { return true; }
+    if (req == "file") { return Json.AsBool(Json.Get(flags,"file")); }
+    if (req == "selection") { return Json.AsBool(Json.Get(flags,"selection")); }
+    if (req == "motion") { return Json.AsBool(Json.Get(flags,"motion")); }
+    if (req == "project") { return Json.AsBool(Json.Get(flags,"file")); }
+    return true;
+}
+
+pub fn load_doc(path: string) -> json {
+    let rec = files.read_text_record(path);
+    if (rec.ok && rec.data.Len() <= 1048576 && guard.valid(rec.data)) { return Json.Parse(rec.data); }
+    return Json.Null();
+}
+
+pub class Pack {
+    id: string; kind: string; name: string; raw: string; doc: json;
+    alias: bool; alias_of: string;
+    pub fn snapshot() -> Pack {
+        return new Pack { id: self.id, name: self.name, kind: self.kind, raw: self.raw, doc: Json.Parse(self.raw), alias: self.alias, alias_of: self.alias_of };
+    }
+}
+
+fn reserved(kind: string, id: string) -> bool {
+    if (kind == "locale") { return id.ToLower() == "en" || id.ToLower() == "zh-cn"; }
+    if (kind == "keymap") { return defaults.names().Contains(id.ToLower()); }
+    return false;
+}
+
+fn chord_ok(key: string) -> bool {
+    if (key == "") { return true; }
+    let plain = key.ToLower().Replace("ctrl+","").Replace("shift+","");
+    if (plain == "") { return false; }
+    for c in 0..192 {
+        if (defaults.chord(c as int64,false,false).ToLower() == plain) {
+            let x = key.ToLower();
+            return x == plain || x == "ctrl+"+plain || x == "shift+"+plain || x == "ctrl+shift+"+plain;
+        }
+    }
+    return false;
+}
+
+fn valid_motion(j: json) -> bool {
+    let dt = Json.Type(Json.Get(j,"duration"));
+    if (dt != "int" && dt != "float") { return false; }
+    let duration = Json.AsF64(Json.Get(j,"duration"));
+    if (!(duration > 0.01 && duration <= 600) || Json.Type(Json.Get(j,"loop")) != "bool") { return false; }
+    let tracks = Json.Get(j,"tracks");
+    if (Json.Type(tracks) != "object" || Json.Keys(tracks).Len() == 0) { return false; }
+    let joints = Json.Keys(tracks);
+    for i in 0..joints.Len() {
+        let name = joints.Get(i);
+        let bones = ["hips","spine","chest","neck","head","left_shoulder","right_shoulder","left_upper_arm","right_upper_arm",
+            "left_lower_arm","right_lower_arm","left_hand","right_hand","left_upper_leg","right_upper_leg","left_lower_leg","right_lower_leg",
+            "left_foot","right_foot","left_toe","right_toe"];
+        if (!bones.Contains(name)) { return false; }
+        let keys = Json.Get(tracks,name);
+        if (Json.Type(keys) != "array" || Json.Len(keys) < 2 || Json.Len(keys) > 1024) { return false; }
+        var prev = -1.0;
+        for k in 0..Json.Len(keys) {
+            let row = Json.Get(keys,"["+ToString(k)+"]");
+            if (Json.Type(row) != "array" || (Json.Len(row) != 4 && Json.Len(row) != 7)) { return false; }
+            for j2 in 0..Json.Len(row) {
+                let field = Json.Get(row,"["+ToString(j2)+"]");
+                if ((Json.Type(field) != "float" && Json.Type(field) != "int") || !(Math.Abs(Json.AsF64(field)) < 100000.0)) { return false; }
+            }
+            let u = Json.AsF64(Json.Get(row,"[0]"));
+            if (u <= prev || u > 1.0 || (k == 0 && u != 0)) { return false; }
+            prev = u;
+        }
+        if (prev != 1.0) { return false; }
+    }
+    return true;
+}
+
+// Optional locale fallback chain. Old packs have no field and keep the
+// implicit English source fallback. A chain is data-only: IDs of built-in
+// locales or installed locale packs, checked for shape, self/duplicate and
+// cross-pack missing/cycle references.
+pub fn locale_fallbacks(doc: json) -> List<string> {
+    let out: List<string> = List.New();
+    if (Json.Type(doc) != "object" || !Json.Has(doc,"fallback")) { return out; }
+    let raw = Json.Get(doc,"fallback");
+    if (Json.Type(raw) == "string") { out.Push(Json.AsString(raw)); return out; }
+    if (Json.Type(raw) == "array") {
+        for i in 0..Json.Len(raw) { out.Push(Json.AsString(Json.Get(raw,"["+ToString(i)+"]"))); }
+    }
+    return out;
+}
+
+pub fn fallback_syntax_error(doc: json, id: string) -> string {
+    if (Json.Type(doc) != "object" || !Json.Has(doc,"fallback")) { return ""; }
+    let raw = Json.Get(doc,"fallback"); let ty = Json.Type(raw);
+    if (ty != "string" && ty != "array") { return "fallback must be a locale ID or list"; }
+    let list: List<string> = List.New();
+    if (ty == "string") { list.Push(Json.AsString(raw)); }
+    else {
+        if (Json.Len(raw) < 1 || Json.Len(raw) > 16) { return "fallback list must contain 1..16 locale IDs"; }
+        for i in 0..Json.Len(raw) {
+            if (Json.Type(Json.Get(raw,"["+ToString(i)+"]")) != "string") { return "fallback IDs must be strings"; }
+            list.Push(Json.AsString(Json.Get(raw,"["+ToString(i)+"]")));
+        }
+    }
+    let seen: List<string> = List.New();
+    for i in 0..list.Len() {
+        let fid = list.Get(i); let low = fid.ToLower();
+        if (fid == "" || fid.Len() > 48 || !safe_id(fid)) { return "invalid fallback ID: "+fid; }
+        if (id != "" && low == id.ToLower()) { return "locale cannot fall back to itself"; }
+        if (seen.Contains(low)) { return "duplicate fallback ID: "+fid; }
+        seen.Push(low);
+    }
+    return "";
+}
+
+fn canonical_locale_doc(store: Store, id: string) -> json {
+    var idx = store.lookup("locale",id); var steps = 0;
+    while (idx >= 0 && store.items.Get(idx).alias && steps < 8) {
+        idx = store.lookup("locale",store.items.Get(idx).alias_of); steps += 1;
+    }
+    if (idx >= 0 && !store.items.Get(idx).alias) { return Json.Parse(Json.Stringify(store.items.Get(idx).doc)); }
+    return Json.Null();
+}
+
+fn fallback_walk(store: Store, doc: json, stack: List<string>, depth: int32) -> string {
+    if (depth > 16) { return "fallback chain exceeds 16 hops"; }
+    let refs = locale_fallbacks(doc);
+    for i in 0..refs.Len() {
+        let cur = refs.Get(i); let low = cur.ToLower();
+        if (stack.Contains(low)) { return "fallback cycle: "+cur; }
+        if (cur == "en" || cur == "zh-CN") { continue; }
+        let next_doc = canonical_locale_doc(store,cur);
+        if (Json.Type(next_doc) != "object") { return "missing fallback: "+cur; }
+        let child: List<string> = List.New();
+        for j in 0..stack.Len() { child.Push(stack.Get(j)); }
+        child.Push(low);
+        let why = fallback_walk(store,next_doc,child,depth+1);
+        if (why != "") { return why; }
+    }
+    return "";
+}
+
+pub fn fallback_chain_error(store: Store, id: string, doc: json) -> string {
+    let syntax = fallback_syntax_error(doc,id);
+    if (syntax != "") { return syntax; }
+    let stack: List<string> = List.New();
+    if (id != "") { stack.Push(id.ToLower()); }
+    return fallback_walk(store,doc,stack,0);
+}
+
+pub fn valid_pack(kind: string, id: string, doc: json) -> bool {
+    if (!safe_id(id) || !kind_ok(kind) || reserved(kind,id) || Json.Type(doc) != "object") { return false; }
+    if (Json.AsString(Json.Get(doc,"schema")) != "vbuilder."+kind+"/1") { return false; }
+    if (Json.Type(Json.Get(doc,"name")) != "string") { return false; }
+    let name = Json.AsString(Json.Get(doc,"name"));
+    if (name.Trim() == "" || name.Len() > 60) { return false; }
+    if (kind == "locale" && fallback_syntax_error(doc,id) != "") { return false; }
+    if (kind == "motion") { return valid_motion(doc); }
+    var field = "strings";
+    if (kind == "keymap") {
+        field = "bindings";
+        if (!defaults.names().Contains(Json.AsString(Json.Get(doc,"base")))) { return false; }
+    }
+    let data = Json.Get(doc,field);
+    if (Json.Type(data) != "object") { return false; }
+    let keys = Json.Keys(data); let standard = defaults.keys("vbuilder");
+    if (keys.Len() < 1 || keys.Len() > 2048) { return false; }
+    var seen: List<string> = List.New();
+    for i in 0..keys.Len() {
+        let k = keys.Get(i);
+        if (k == "" || k.Contains(".") || k.Contains("[") || Json.Type(Json.Get(data,k)) != "string") { return false; }
+        let s = Json.AsString(Json.Get(data,k));
+        if (s.Len() > 500) { return false; }
+        if (kind == "keymap") {
+            if (!Json.Has(standard,k) || !chord_ok(s) || (s != "" && seen.Contains(s.ToLower()))) { return false; }
+            seen.Push(s.ToLower());
+        }
+    }
+    return true;
+}
+
+fn pack_key(kind: string, id: string) -> string { return kind+":"+id; }
+
+pub class Store {
+    dir: string; items: List<Pack>; invalid: List<string>; revision: int64;
+    pub fn lookup(kind: string, id: string) -> int32 {
+        for i in 0..self.items.Len() {
+            let p = self.items.Get(i);
+            if (p.kind == kind && p.id == id) { return i; }
+        }
+        return -1;
+    }
+    pub fn path(kind: string, id: string) -> string { return self.dir+"/"+kind+"s/"+id+".json"; }
+
+    // Follow a rename alias (old id -> new id) without changing the old id's
+    // last usable state. Returns id itself when no alias applies.
+    pub fn rename_of(kind: string, id: string) -> string {
+        var cur = id; var steps = 0;
+        while (steps < 8) {
+            var found = "";
+            for i in 0..self.items.Len() {
+                let p = self.items.Get(i);
+                if (p.kind == kind && p.id == cur && p.alias) { found = p.alias_of; break; }
+            }
+            if (found == "" || found == cur) { break; }
+            cur = found; steps += 1;
+        }
+        return cur;
+    }
+
+    // Scan only flat, identified files. A broken edit retains the last valid
+    // revision of that file. Renaming a pack keeps an alias of its previous ID
+    // so the active locale/keymap/motion choice keeps its last usable state;
+    // deleting the renamed target later drops the alias for a safe fallback.
+    pub fn refresh() -> bool {
+        let fresh: List<Pack> = List.New(); let errors: List<string> = List.New();
+        var changed = false;
+        let kinds = ["locale","keymap","motion"];
+        for k in 0..kinds.Len() {
+            let kind = kinds.Get(k); let folder = self.dir+"/"+kind+"s";
+            if (!files.exists(folder)) { continue; }
+            let result = Sys.FsWalk(files.to_fs_path(folder)); files.restore_cwd_root();
+            if (!Json.AsBool(Json.Get(result,"ok"))) { errors.Push(folder); continue; }
+            let list = Json.Get(result,"value");
+            for i in 0..Json.Len(list) {
+                let filename = files.normalize_sep(Json.AsString(Json.Get(list,"["+ToString(i)+"]")));
+                if (!filename.EndsWith(".json") || filename.Contains("/")) { continue; }
+                let id = filename.Substr(0,filename.Len()-5);
+                if (!safe_id(id) || reserved(kind,id)) { errors.Push(filename); continue; }
+                let path = self.path(kind,id);
+                let old = self.lookup(kind,id);
+                let rec = files.read_text_record(path);
+                if (old >= 0 && !self.items.Get(old).alias && rec.ok && self.items.Get(old).raw == rec.data) {
+                    fresh.Push(self.items.Get(old).snapshot()); continue;
+                }
+                var doc = Json.Null();
+                if (rec.ok && rec.data.Len() <= 1048576 && guard.valid(rec.data)) { doc = Json.Parse(rec.data); }
+                if (!valid_pack(kind,id,doc)) {
+                    errors.Push(filename);
+                    if (old >= 0) { fresh.Push(self.items.Get(old).snapshot()); }
+                    continue;
+                }
+                changed = true;
+                fresh.Push(new Pack { kind: kind, id: id, name: Json.AsString(Json.Get(doc,"name")), raw: rec.data, doc: doc, alias: false, alias_of: "" });
+            }
+        }
+        // Detect same-kind renames by identical content among removed old
+        // revisions and newly appeared files. Ambiguous matches are ignored.
+        let new_index: Map<string,int32> = Map.New();
+        for i in 0..fresh.Len() { let p = fresh.Get(i); new_index.Set(pack_key(p.kind,p.id),i); }
+        let old_real: Map<string,int32> = Map.New();
+        for i in 0..self.items.Len() {
+            let p = self.items.Get(i);
+            if (!p.alias) { old_real.Set(pack_key(p.kind,p.id),i); }
+        }
+        let removed: List<int32> = List.New();
+        for i in 0..self.items.Len() {
+            let p = self.items.Get(i);
+            if (p.alias) { continue; }
+            if (!new_index.Has(pack_key(p.kind,p.id))) { removed.Push(i); }
+        }
+        let added: List<int32> = List.New();
+        for i in 0..fresh.Len() {
+            let p = fresh.Get(i);
+            if (!old_real.Has(pack_key(p.kind,p.id))) { added.Push(i); }
+        }
+        let rename_target: Map<string,string> = Map.New();
+        let used_new: Map<string,bool> = Map.New();
+        for r in 0..removed.Len() {
+            let old = self.items.Get(removed.Get(r));
+            var match = ""; var count = 0;
+            for a in 0..added.Len() {
+                let np = fresh.Get(added.Get(a)); let nkey = pack_key(np.kind,np.id);
+                if (used_new.Has(nkey) || np.kind != old.kind) { continue; }
+                if (np.raw == old.raw) { match = np.id; count += 1; }
+            }
+            if (count == 1 && match != "") {
+                rename_target.Set(pack_key(old.kind,old.id),match);
+                used_new.Set(pack_key(old.kind,match),true);
+            }
+        }
+        // Rename with a same-name edit: match unique identical pack titles.
+        for r in 0..removed.Len() {
+            let old = self.items.Get(removed.Get(r));
+            let rkey = pack_key(old.kind,old.id);
+            if (rename_target.Has(rkey) || old.name == "") { continue; }
+            var match = ""; var count = 0;
+            for a in 0..added.Len() {
+                let np = fresh.Get(added.Get(a)); let nkey = pack_key(np.kind,np.id);
+                if (used_new.Has(nkey) || np.kind != old.kind) { continue; }
+                if (np.name == old.name) { match = np.id; count += 1; }
+            }
+            if (count == 1 && match != "") {
+                rename_target.Set(rkey,match); used_new.Set(pack_key(old.kind,match),true);
+            }
+        }
+        // Single removed + single added of the same kind is a rename/edit move.
+        let kinds2 = ["locale","keymap","motion"];
+        for k in 0..kinds2.Len() {
+            let kind = kinds2.Get(k);
+            var old_id = ""; var old_count = 0; var old_idx = -1;
+            for r in 0..removed.Len() {
+                let old = self.items.Get(removed.Get(r));
+                if (old.kind == kind && !rename_target.Has(pack_key(old.kind,old.id))) { old_id = old.id; old_count += 1; old_idx = removed.Get(r); }
+            }
+            var new_id = ""; var new_count = 0;
+            for a in 0..added.Len() {
+                let np = fresh.Get(added.Get(a)); let nkey = pack_key(np.kind,np.id);
+                if (np.kind == kind && !used_new.Has(nkey)) { new_id = np.id; new_count += 1; }
+            }
+            if (old_count == 1 && new_count == 1 && old_idx >= 0) {
+                let old = self.items.Get(old_idx);
+                rename_target.Set(pack_key(kind,old.id),new_id);
+                used_new.Set(pack_key(kind,new_id),true);
+            }
+        }
+        let aliases: List<Pack> = List.New();
+        // Keep prior aliases while their target exists; follow chained renames.
+        for i in 0..self.items.Len() {
+            let old = self.items.Get(i);
+            if (!old.alias) { continue; }
+            var target = old.alias_of;
+            let rkey = pack_key(old.kind,target);
+            if (rename_target.Has(rkey)) { target = rename_target.Get(rkey); }
+            let tkey = pack_key(old.kind,target);
+            if (!new_index.Has(tkey) || new_index.Has(pack_key(old.kind,old.id))) { continue; }
+            let tp = fresh.Get(new_index.Get(tkey));
+            aliases.Push(new Pack { kind: old.kind, id: old.id, name: tp.name, raw: tp.raw, doc: tp.doc, alias: true, alias_of: target });
+        }
+        // New aliases for renamed real packs.
+        for r in 0..removed.Len() {
+            let old = self.items.Get(removed.Get(r));
+            let rkey = pack_key(old.kind,old.id);
+            if (!rename_target.Has(rkey) || new_index.Has(rkey)) { continue; }
+            let target = rename_target.Get(rkey);
+            let tkey = pack_key(old.kind,target);
+            if (!new_index.Has(tkey)) { continue; }
+            let tp = fresh.Get(new_index.Get(tkey));
+            aliases.Push(new Pack { kind: old.kind, id: old.id, name: tp.name, raw: tp.raw, doc: tp.doc, alias: true, alias_of: target });
+        }
+        let combined: List<Pack> = List.New();
+        for i in 0..fresh.Len() { combined.Push(fresh.Get(i)); }
+        for i in 0..aliases.Len() { combined.Push(aliases.Get(i)); }
+        // Cross-check locale fallback references against the new pack set. A
+        // bad edge keeps the last valid revision and is reported in invalid.
+        let temp = new Store { dir: self.dir, items: combined, invalid: List.New(), revision: 0 };
+        let final_items: List<Pack> = List.New();
+        for i in 0..combined.Len() {
+            let p = combined.Get(i);
+            if (!p.alias && p.kind == "locale") {
+                let why = fallback_chain_error(temp,p.id,p.doc);
+                if (why != "") {
+                    errors.Push(p.id+".json");
+                    let old = self.lookup(p.kind,p.id);
+                    if (old >= 0 && !self.items.Get(old).alias) { final_items.Push(self.items.Get(old).snapshot()); }
+                    changed = true;
+                    continue;
+                }
+            }
+            final_items.Push(p);
+        }
+        if (final_items.Len() != self.items.Len() || self.invalid.Len() != errors.Len()) { changed = true; }
+        self.items = final_items; self.invalid = errors;
+        if (changed) { self.revision += 1; }
+        return changed;
+    }
+
+    pub fn remove(kind: string, id: string) -> bool {
+        if (!kind_ok(kind) || !safe_id(id) || reserved(kind,id)) { return false; }
+        let path = self.path(kind,id);
+        if (!files.exists(path)) { return false; }
+        // Deletion is explicit, non-recursive, restricted to a regular .json
+        // in the selected pack folder. Restore capabilities before rescanning.
+        let rel = files.to_fs_path(path);
+        let meta = Sys.FsStat(rel,false);
+        if (rel != id+".json" || !Json.AsBool(Json.Get(meta,"value.is_file"))) {
+            files.restore_cwd_root(); return false;
+        }
+        let had_delete = fs.caps().Contains("delete");
+        if (!had_delete) { Sys.FsGrant("delete"); }
+        let res = Sys.FsRemove(rel);
+        if (!had_delete) { Sys.FsRevoke("delete"); }
+        files.restore_cwd_root();
+        self.refresh();
+        return Json.AsBool(Json.Get(res,"ok")) && !files.exists(path);
+    }
+
+    pub fn install_file(source: string) -> bool {
+        let path = files.normalize_sep(source);
+        if (files.ext_lower(path) != ".json") { return false; }
+        let components = path.Split("/");
+        let base = components.Get(components.Len()-1);
+        if (base.Len() <= 5) { return false; }
+        let id = base.Substr(0,base.Len()-5);
+        let schema = Json.AsString(Json.Get(load_doc(source),"schema"));
+        let kinds = ["locale","keymap","motion"];
+        for i in 0..kinds.Len() {
+            let kind = kinds.Get(i);
+            if (schema == "vbuilder."+kind+"/1") { return self.install(kind,id,source); }
+        }
+        return false;
+    }
+
+    pub fn install(kind: string, id: string, source: string) -> bool {
+        let doc = load_doc(source);
+        if (!valid_pack(kind,id,doc) || files.exists(self.path(kind,id))) { return false; }
+        if (kind == "locale" && fallback_chain_error(self,id,doc) != "") { return false; }
+        files.write_text_atomic(self.path(kind,id),Json.Pretty(doc));
+        self.refresh();
+        return self.lookup(kind,id) >= 0;
+    }
+}
+
+pub fn store(dir: string) -> Store {
+    var d=files.normalize_sep(dir);
+    while (d.Len()>1 && d.EndsWith("/")) { d=d.Substr(0,d.Len()-1); }
+    let st = new Store { dir: d, items: List.New(), invalid: List.New(), revision: 0 };
+    st.refresh();
+    return st;
+}
+
+pub class Preferences {
+    packs: Store; lang: string; keymap: string; base: string; labels: json; bindings: json;
+    personal:json; layouts:json; customCommands:json;
+    languages: List<string>; maps: List<string>; configured: bool;
+    chain: List<string>; migrated: bool;
+
+    pub fn reload() {
+        let languages: List<string> = List.New(); languages.Push("zh-CN"); languages.Push("en");
+        let maps = defaults.names();
+        for i in 0..self.packs.items.Len() {
+            let p = self.packs.items.Get(i);
+            if (p.alias) { continue; }
+            if (p.kind == "locale") { languages.Push(p.id); }
+            if (p.kind == "keymap") { maps.Push(p.id); }
+        }
+        self.languages = languages; self.maps = maps;
+        if (!self.languages.Contains(self.lang)) {
+            let renamed = self.packs.rename_of("locale",self.lang);
+            if (renamed != self.lang && self.languages.Contains(renamed)) { self.lang = renamed; }
+            else {
+                var picked = "";
+                for i in 0..self.chain.Len() {
+                    let c = self.chain.Get(i);
+                    if (self.languages.Contains(c)) { picked = c; break; }
+                }
+                if (picked == "") { picked = "en"; }
+                self.lang = picked;
+            }
+        }
+        if (!self.maps.Contains(self.keymap)) {
+            let renamed = self.packs.rename_of("keymap",self.keymap);
+            if (renamed != self.keymap && self.maps.Contains(renamed)) { self.keymap = renamed; }
+            else { self.keymap = "vbuilder"; }
+        }
+        // Resolve the active locale plus its declared fallback chain. The
+        // chain never loops; missing entries are skipped and English source
+        // labels remain the final non-destructive fallback.
+        let chain: List<string> = List.New(); chain.Push(self.lang);
+        let li = self.packs.lookup("locale",self.lang);
+        if (li >= 0 && !self.packs.items.Get(li).alias) {
+            let refs = locale_fallbacks(self.packs.items.Get(li).doc);
+            for i in 0..refs.Len() {
+                let fid = refs.Get(i);
+                if (self.languages.Contains(fid) && !chain.Contains(fid)) { chain.Push(fid); }
+            }
+        }
+        if (self.lang == "zh-CN" && !chain.Contains("en")) { chain.Push("en"); }
+        if (!chain.Contains("en")) { chain.Push("en"); }
+        self.labels = Json.Object();
+        var ci = chain.Len()-1;
+        while (ci >= 0) {
+            let lid = chain.Get(ci); var source = Json.Null();
+            if (lid == "zh-CN") { source = defaults.chinese(); }
+            else if (lid != "en") {
+                let pi = self.packs.lookup("locale",lid);
+                if (pi >= 0 && !self.packs.items.Get(pi).alias) { source = Json.Get(self.packs.items.Get(pi).doc,"strings"); }
+            }
+            if (Json.Type(source) == "object") {
+                let sk = Json.Keys(source);
+                for i in 0..sk.Len() { Json.Set(self.labels,sk.Get(i),Json.Get(source,sk.Get(i))); }
+            }
+            ci -= 1;
+        }
+        self.chain = chain;
+        var ki = self.packs.lookup("keymap",self.keymap);
+        if (ki >= 0 && self.packs.items.Get(ki).alias) { ki = -1; }
+        self.base = self.keymap;
+        if (ki >= 0) { self.base = Json.AsString(Json.Get(self.packs.items.Get(ki).doc,"base")); }
+        let keys = defaults.keys(self.base);
+        if (ki >= 0) {
+            let over = Json.Get(self.packs.items.Get(ki).doc,"bindings");
+            let extra = Json.Keys(over); let known = Json.Keys(keys);
+            // A user override claims its chord instead of leaving an ambiguous shortcut.
+            for i in 0..extra.Len() {
+                let k = extra.Get(i); let chord = Json.AsString(Json.Get(over,k)).ToLower();
+                for j in 0..known.Len() {
+                    let action = known.Get(j);
+                    if (chord != "" && Json.AsString(Json.Get(keys,action)).ToLower() == chord) {
+                        Json.Set(keys,action,Json.FromString(""));
+                    }
+                }
+                Json.Set(keys,k,Json.Get(over,k));
+            }
+        }
+        let edits=Json.Get(self.personal,self.keymap);
+        if (Json.Type(edits)=="object" && Json.Keys(edits).Len()>0) {
+            let ids=Json.Keys(keys); let seen:List<string> = List.New();
+            let proposed=Json.Parse(Json.Stringify(keys)); var consistent=true;
+            for i in 0..ids.Len() {
+                let name=ids.Get(i);
+                if (Json.Has(edits,name)) {
+                    let value=Json.Get(edits,name);
+                    if (Json.Type(value)!="string" || Json.AsString(value)=="" || !chord_ok(Json.AsString(value))) {
+                        consistent=false; break;
+                    }
+                    Json.Set(proposed,name,value);
+                }
+                let chord=Json.AsString(Json.Get(proposed,name)).ToLower();
+                if (chord=="") { continue; }
+                if (seen.Contains(chord)) { consistent=false; break; }
+                seen.Push(chord);
+            }
+            if (consistent) { self.bindings=proposed; return; }
+        }
+        self.bindings=keys;
+    }
+    pub fn rebind(id:string,key:string) -> string {
+        if (!Json.Has(self.bindings,id) || !chord_ok(key)) { return "Invalid shortcut"; }
+        let other=self.action(key);
+        if (key!="" && other!="" && other!=id) { return "Shortcut in use: "+other; }
+        let old=Json.Parse(Json.Stringify(self.personal));
+        let current=Json.Get(old,self.keymap); let delta=Json.Object();
+        if (Json.Type(current)=="object") {
+            let ids=Json.Keys(current);
+            for i in 0..ids.Len() {
+                let k=ids.Get(i); if (k!=id) { Json.Set(delta,k,Json.Get(current,k)); }
+            }
+        }
+        if (key!="") { Json.Set(delta,id,Json.FromString(key)); }
+        Json.Set(self.personal,self.keymap,delta); self.reload();
+        let changes=Json.Keys(delta);
+        for i in 0..changes.Len() {
+            let name=changes.Get(i);
+            if (self.key(name)!=Json.AsString(Json.Get(delta,name))) {
+                self.personal=old; self.reload(); return "Shortcut in use: "+name;
+            }
+        }
+        if (!self.save()) {
+            self.personal=old; self.reload(); return "Could not save shortcut";
+        }
+        return "";
+    }
+    // Context-aware conflict check: only actions active in the given context compete.
+    pub fn conflicts_for_key(id:string,key:string,context:string) -> string {
+        if (key=="" || !context_ok(context)) { return ""; }
+        if (!action_active_in(id,context)) { return ""; }
+        let target=key.ToLower();
+        let actions=Json.Keys(self.bindings);
+        for i in 0..actions.Len() {
+            let name=actions.Get(i);
+            if (name==id) { continue; }
+            if (self.key(name).ToLower()!=target) { continue; }
+            if (action_active_in(name,context)) { return name; }
+        }
+        return "";
+    }
+    pub fn conflict_contexts(id:string,key:string) -> string {
+        if (key=="") { return ""; }
+        let defs=context_defs(); var out="";
+        for i in 0..Json.Len(defs) {
+            let row=Json.Get(defs,"["+ToString(i)+"]");
+            let cid=Json.AsString(Json.Get(row,"id"));
+            if (self.conflicts_for_key(id,key,cid)!="") {
+                if (out!="") { out=out+","; }
+                out=out+cid;
+            }
+        }
+        return out;
+    }
+    // Resolve/edit a single shortcut in a named context, refusing collisions
+    // inside that context first and reporting residual collisions elsewhere.
+    pub fn rebind_in(id:string,key:string,context:string) -> string {
+        if (!context_ok(context)) { return "Unknown context"; }
+        if (!Json.Has(self.bindings,id) || !chord_ok(key)) { return "Invalid shortcut"; }
+        let local=self.conflicts_for_key(id,key,context);
+        if (local!="") { return "Shortcut in use in "+context+": "+local; }
+        let res=self.rebind(id,key);
+        if (res=="") { return ""; }
+        if (res.StartsWith("Shortcut in use:")) {
+            let colon=res.IndexOf(":");
+            let other=res.Substr(colon+1,res.Len()-colon-1).Trim();
+            let contexts=self.conflict_contexts(id,key);
+            if (contexts!="") { return "Shortcut in use in "+contexts+": "+other; }
+        }
+        return res;
+    }
+    pub fn choose(lang: string, keymap: string) -> bool {
+        if (!self.languages.Contains(lang) || !self.maps.Contains(keymap)) { return false; }
+        self.lang = lang; self.keymap = keymap; self.reload(); return true;
+    }
+    pub fn adopt(other:Preferences) {
+        self.lang=other.lang; self.keymap=other.keymap;
+        self.personal=Json.Parse(Json.Stringify(other.personal));
+        self.layouts=Json.Parse(Json.Stringify(other.layouts));
+        self.customCommands=Json.Parse(Json.Stringify(other.customCommands));
+        self.reload();
+    }
+
+    pub fn save() -> bool {
+        let doc = Json.Object();
+        Json.Set(doc,"schema",Json.FromString("vbuilder.preferences/1"));
+        Json.Set(doc,"language",Json.FromString(self.lang)); Json.Set(doc,"keymap",Json.FromString(self.keymap));
+        Json.Set(doc,"personal",self.personal);
+        if (Json.Type(self.layouts)=="object" && Json.Keys(self.layouts).Len()>0) { Json.Set(doc,"layouts",self.layouts); }
+        if (Json.Type(self.customCommands)=="array" && Json.Len(self.customCommands)>0) { Json.Set(doc,"customCommands",self.customCommands); }
+        let path = self.packs.dir+"/preferences.json";
+        files.ensure_parent(path);
+        let res = Sys.FsWriteTextAtomic(files.to_fs_path(path),Json.Pretty(doc)); files.restore_cwd_root();
+        if (!Json.AsBool(Json.Get(res,"ok"))) { return false; }
+        self.configured = true; return true;
+    }
+    pub fn tr(s: string) -> string {
+        if (self.lang == "en" || s == "") { return s; }
+        let key = message_id(s);
+        if (Json.Has(self.labels,key)) { return Json.AsString(Json.Get(self.labels,key)); }
+        if (Json.Has(self.labels,s)) { return Json.AsString(Json.Get(self.labels,s)); }
+        return s;
+    }
+    pub fn status(s: string) -> string {
+        let colon = s.IndexOf(":");
+        if (colon <= 0) { return self.tr(s); }
+        return self.tr(s.Substr(0,colon))+s.Substr(colon,s.Len()-colon);
+    }
+
+    pub fn title(kind: string, id: string) -> string {
+        if (kind == "locale" && id == "zh-CN") { return "简体中文"; }
+        if (kind == "locale" && id == "en") { return "English"; }
+        if (kind == "keymap") {
+            let names = defaults.names();
+            for i in 0..names.Len() { if (id == names.Get(i)) { return defaults.titles().Get(i); } }
+        }
+        let idx = self.packs.lookup(kind,id);
+        if (idx >= 0) { return self.packs.items.Get(idx).name; }
+        return id;
+    }
+    pub fn key(action: string) -> string { return Json.AsString(Json.Get(self.bindings,action)); }
+    pub fn action(input: string) -> string {
+        if (input == "") { return ""; }
+        let k = input.ToLower();
+        let actions = Json.Keys(self.bindings);
+        for i in 0..actions.Len() {
+            let name = actions.Get(i);
+            if (self.key(name).ToLower() == k) { return name; }
+        }
+        if (k.StartsWith("num") && k.Len() == 4) { return self.action(k.Substr(3,1)); }
+        if (k == "home") { return "fit"; }
+        if (k == "ctrl+enter") { return "evaluate"; }
+        if (k == "ctrl+shift+z") { return "redo"; }
+        return "";
+    }
+}
+
+pub fn read(dir: string) -> Preferences {
+    let p = new Preferences { packs: store(dir), lang: "zh-CN", keymap: "vbuilder", base: "vbuilder",
+        labels: Json.Object(), personal:Json.Object(), layouts:Json.Object(), customCommands:Json.Array(), bindings: Json.Object(), languages: List.New(), maps: List.New(), configured: false, chain: List.New(), migrated: false };
+    let doc = load_doc(p.packs.dir+"/preferences.json");
+    if (Json.Type(doc) == "object") {
+        let schema = Json.AsString(Json.Get(doc,"schema"));
+        if (schema == "vbuilder.preferences/1" || schema == "vbuilder.preferences/0") {
+            p.lang = Json.AsString(Json.Get(doc,"language")); p.keymap = Json.AsString(Json.Get(doc,"keymap"));
+            if (Json.Type(Json.Get(doc,"personal"))=="object") { p.personal=Json.Get(doc,"personal"); }
+            if (Json.Type(Json.Get(doc,"layouts"))=="object") { p.layouts=Json.Get(doc,"layouts"); }
+            if (Json.Type(Json.Get(doc,"customCommands"))=="array") { p.customCommands=Json.Get(doc,"customCommands"); }
+            p.configured = true;
+            p.migrated = schema == "vbuilder.preferences/0";
+        }
+    }
+    p.reload();
+    return p;
+}
+
+// Read-only preview of old extension/preference config migration. Never writes.
+pub fn preferences_migration(raw: string) -> json {
+    let out = Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.preferences.migration/1"));
+    Json.Set(out,"dry_run",Json.FromBool(true)); Json.Set(out,"written",Json.FromBool(false));
+    if (raw.Len() > 1048576 || !guard.valid(raw)) {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString("E_JSON"));
+        Json.Set(out,"message",Json.FromString("malformed or oversized preferences JSON"));
+        return out;
+    }
+    let doc = Json.Parse(raw);
+    if (Json.Type(doc) != "object") {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString("E_SCHEMA"));
+        Json.Set(out,"message",Json.FromString("preferences must be a JSON object"));
+        return out;
+    }
+    let schema = Json.AsString(Json.Get(doc,"schema"));
+    Json.Set(out,"source_schema",Json.FromString(schema));
+    if (schema != "vbuilder.preferences/1" && schema != "vbuilder.preferences/0") {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString("E_SCHEMA"));
+        Json.Set(out,"read_only",Json.FromBool(true));
+        Json.Set(out,"message",Json.FromString("Unsupported preferences schema; source left unchanged"));
+        return out;
+    }
+    let target = Json.Parse(Json.Stringify(doc));
+    Json.Set(target,"schema",Json.FromString("vbuilder.preferences/1"));
+    if (Json.Type(Json.Get(target,"language")) != "string") { Json.Set(target,"language",Json.FromString("zh-CN")); }
+    if (Json.Type(Json.Get(target,"keymap")) != "string") { Json.Set(target,"keymap",Json.FromString("vbuilder")); }
+    if (Json.Type(Json.Get(target,"personal")) != "object") { Json.Set(target,"personal",Json.Object()); }
+    let changes = Json.Array();
+    if (schema != "vbuilder.preferences/1") {
+        let row = Json.Object(); Json.Set(row,"field",Json.FromString("schema"));
+        Json.Set(row,"before",Json.FromString(schema)); Json.Set(row,"after",Json.FromString("vbuilder.preferences/1"));
+        Json.Push(changes,row);
+    }
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"to_schema",Json.FromString("vbuilder.preferences/1"));
+    Json.Set(out,"changed",Json.FromBool(Json.Stringify(doc) != Json.Stringify(target)));
+    Json.Set(out,"changes",changes); Json.Set(out,"document",Json.Parse(Json.Stringify(target)));
+    return out;
+}
+
+pub class TemplateDoc {
+    ok: bool; error: string; doc: json; delta: bool; count: int32; total: int32;
+}
+
+// Locale template from the standard built-in message keys. Full templates keep
+// the active translation values; delta templates contain only standard keys
+// missing or empty in the active installed pack or an explicit --from file.
+pub fn locale_template_doc(p: Preferences, delta: bool, from_path: string) -> TemplateDoc {
+    let out = new TemplateDoc { ok:false, error:"", doc:Json.Object(), delta:delta, count:0, total:0 };
+    let raw = defaults.chinese(); let rawkeys = Json.Keys(raw);
+    let labels: Map<string,string> = Map.New(); let order: List<string> = List.New();
+    for i in 0..rawkeys.Len() {
+        let label = rawkeys.Get(i); let id = message_id(label);
+        if (!labels.Has(id)) { labels.Set(id,label); order.Push(id); }
+    }
+    out.total = order.Len();
+    var ref = Json.Null(); var has_ref = false;
+    if (from_path != "") {
+        let rdoc = load_doc(from_path);
+        if (Json.Type(rdoc) != "object" || Json.Type(Json.Get(rdoc,"strings")) != "object") {
+            out.error = "Cannot read locale reference: "+from_path; return out;
+        }
+        ref = Json.Get(rdoc,"strings"); has_ref = true;
+    } else if (delta) {
+        if (p.lang == "en" || p.lang == "zh-CN") { ref = defaults.chinese(); has_ref = true; }
+        else {
+            let idx = p.packs.lookup("locale",p.lang);
+            if (idx >= 0 && !p.packs.items.Get(idx).alias) {
+                ref = Json.Get(p.packs.items.Get(idx).doc,"strings"); has_ref = true;
+            } else { ref = Json.Object(); has_ref = true; }
+        }
+    }
+    let strings = Json.Object(); var count = 0;
+    for i in 0..order.Len() {
+        let id = order.Get(i); let label = labels.Get(id);
+        var include = true;
+        if (delta && has_ref && Json.Type(ref) == "object") {
+            if (Json.Has(ref,id) && Json.Type(Json.Get(ref,id)) == "string" && Json.AsString(Json.Get(ref,id)).Trim() != "") {
+                include = false;
+            }
+        }
+        if (!include) { continue; }
+        var text = label;
+        if (!delta) { text = p.tr(label); }
+        Json.Set(strings,id,Json.FromString(text)); count += 1;
+    }
+    let doc = Json.Object();
+    Json.Set(doc,"schema",Json.FromString("vbuilder.locale/1"));
+    Json.Set(doc,"name",Json.FromString("My locale"));
+    Json.Set(doc,"strings",strings);
+    out.ok = true; out.doc = doc; out.count = count;
+    return out;
+}

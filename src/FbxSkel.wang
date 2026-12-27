@@ -1,0 +1,2643 @@
+// FBX 7.4 ASCII skeletal exchange subset (VB-182/P09).
+// Pure Wang: deterministic numeric text, bounded sizes, escaped names and a
+// self-contained validator. Model space stays Z-up internally; emitted FBX
+// coordinates use Y-up (x, z, -y), matching vbuilder's static ASCII FBX subset.
+// One animation take is exported as linear baked curves derived from the
+// compiled Timeline.Sequence clip, with fps/loop stored as explicit custom
+// AnimationStack properties and mirrored in Takes metadata.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "Timeline.wang" as timeline;
+
+let MAX_TEXT_BYTES: int32 = 33554432;
+let MAX_BONES: int32 = 1024;
+let MAX_MESHES: int32 = 256;
+let MAX_MESH_VERTS: int32 = 200000;
+let MAX_MESH_TRIS: int32 = 400000;
+let MAX_TOTAL_VERTS: int32 = 400000;
+let MAX_TOTAL_TRIS: int32 = 800000;
+let MAX_KEYS_PER_CURVE: int32 = 10000;
+let MAX_TOTAL_KEYS: int32 = 2000000;
+let MAX_CURVES: int32 = 12288;
+let MAX_CLUSTER_ENTRIES: int32 = 2000000;
+let MAX_ERRORS: int32 = 32;
+let MAX_NAME_BYTES: int32 = 256;
+let MAX_VALUE: float64 = 1000000000.0;
+let MAX_TIME_SECONDS: float64 = 3600.0;
+let TICKS_PER_SECOND: int64 = 46186158000;
+let MAX_TICKS: int64 = 166270168800000;
+
+// ---------- deterministic formatting and small helpers ----------
+
+fn qmark() -> string {
+    return r#"a"b"#.Substr(1, 1);
+}
+
+fn bslash() -> string {
+    return r#"\"#;
+}
+
+fn lbrace() -> string {
+    return r#"{"#;
+}
+
+fn rbrace() -> string {
+    return r#"}"#;
+}
+
+fn qstr(s: string) -> string {
+    let q = qmark();
+    return q + s + q;
+}
+
+fn esc_name(s: string) -> string {
+    let q = qmark();
+    let bs = bslash();
+    var out = "";
+    for i in 0..s.Len() {
+        let ch = s.Substr(i, 1);
+        if (ch == bs) { out = out + bs + bs; }
+        else if (ch == q) { out = out + bs + q; }
+        else if (ch == "\n") { out = out + bs + "n"; }
+        else if (ch == "\r") { out = out + bs + "r"; }
+        else if (ch == "\t") { out = out + bs + "t"; }
+        else { out = out + ch; }
+    }
+    return out;
+}
+
+class Unesc { ok: bool; value: string; error: string; }
+
+fn unesc_name(s: string) -> Unesc {
+    let q = qmark();
+    let bs = bslash();
+    var out = "";
+    var i = 0;
+    while (i < s.Len()) {
+        let ch = s.Substr(i, 1);
+        if (ch == bs) {
+            if (i + 1 >= s.Len()) { return new Unesc { ok: false, value: "", error: "dangling escape" }; }
+            let nx = s.Substr(i + 1, 1);
+            if (nx == bs || nx == q) { out = out + nx; }
+            else if (nx == "n") { out = out + "\n"; }
+            else if (nx == "r") { out = out + "\r"; }
+            else if (nx == "t") { out = out + "\t"; }
+            else { return new Unesc { ok: false, value: "", error: "unknown escape" }; }
+            i += 2;
+        } else {
+            out = out + ch;
+            i += 1;
+        }
+    }
+    return new Unesc { ok: true, value: out, error: "" };
+}
+
+fn valid_name(s: string) -> string {
+    let b = s.AsBytes();
+    if (b.Len() < 1 || b.Len() > MAX_NAME_BYTES) { return "name must be 1..256 bytes"; }
+    for i in 0..b.Len() {
+        let c = b[i] as int32;
+        if (c == 127) { return "name contains a control character"; }
+        if (c < 32 && c != 9 && c != 10 && c != 13) { return "name contains a control character"; }
+    }
+    return "";
+}
+
+fn parsed_name_ok(name: string) -> bool {
+    return name != "" && name.AsBytes().Len() <= 1024;
+}
+
+fn finite_ok(x: float64, limit: float64) -> bool {
+    return (x == x) && Math.Abs(x) <= limit;
+}
+
+fn fixed_digits(x: float64, digits: int32) -> string {
+    if (!(x == x)) { return "0"; }
+    var v = x;
+    if (Math.Abs(v) < 1e-12) { return "0"; }
+    let neg = v < 0.0;
+    if (neg) { v = 0.0 - v; }
+    var scale = 1.0;
+    for i in 0..digits { scale = scale * 10.0; }
+    let rounded = Math.Round(v * scale);
+    if (rounded <= 0.0) { return "0"; }
+    let total = rounded as int64;
+    var div: int64 = 1;
+    for i in 0..digits { div = div * 10; }
+    let whole = total / div;
+    let frac = total % div;
+    var fs = ToString(frac);
+    while (fs.Len() < digits) { fs = "0" + fs; }
+    while (fs.Len() > 0 && fs.EndsWith("0")) { fs = fs.Substr(0, fs.Len() - 1); }
+    var out = ToString(whole);
+    if (fs.Len() > 0) { out = out + "." + fs; }
+    if (neg) { out = "-" + out; }
+    return out;
+}
+
+fn fmt6(x: float64) -> string {
+    return fixed_digits(x, 6);
+}
+
+fn time_ticks(t: float64) -> int64 {
+    let tps = TICKS_PER_SECOND as float64;
+    let raw = t * tps;
+    let rounded = Math.Round(raw);
+    return rounded as int64;
+}
+
+fn ticks_seconds(t: int64) -> float64 {
+    let tf = t as float64;
+    let tps = TICKS_PER_SECOND as float64;
+    return tf / tps;
+}
+
+fn take_name(take: timeline.Sequence) -> string {
+    if (take.clip.name == "") { return "take"; }
+    return take.clip.name;
+}
+
+fn track_moves(tr: anim.Track) -> bool {
+    for i in 0..tr.keys.Len() {
+        let k = tr.keys.Get(i);
+        if (Math.Abs(k.tx) > 1e-9 || Math.Abs(k.ty) > 1e-9 || Math.Abs(k.tz) > 1e-9) { return true; }
+    }
+    return false;
+}
+
+fn brief(s: string) -> string {
+    if (s.Len() > 80) { return s.Substr(0, 80) + "..."; }
+    return s;
+}
+
+class Out {
+    tail: string;
+    chunks: List<string>;
+    pub fn put(s: string) {
+        self.tail += s;
+        if (self.tail.Len() >= 4096) { self.chunks.Push(self.tail); self.tail = ""; }
+    }
+    pub fn str() -> string {
+        return combine_out(self.chunks, 0, self.chunks.Len()) + self.tail;
+    }
+}
+
+fn combine_out(buf: List<string>, a: int32, b: int32) -> string {
+    if (a >= b) { return ""; }
+    if (a + 1 == b) { return buf.Get(a); }
+    let mid = (a + b) / 2;
+    return combine_out(buf, a, mid) + combine_out(buf, mid, b);
+}
+
+fn new_out() -> Out {
+    return new Out { tail: "", chunks: List.New() };
+}
+
+fn put_oo(links: Out, src: int32, dst: int32) {
+    links.put(r#"    C: "OO","# + ToString(src) + "," + ToString(dst) + "\n");
+}
+
+fn put_op(links: Out, src: int32, dst: int32, prop: string) {
+    links.put(r#"    C: "OP","# + ToString(src) + "," + ToString(dst) + "," + qstr(prop) + "\n");
+}
+
+fn skin_for_mesh(skins: List<rig.Skin>, m: core.Mesh, mi: int32) -> int32 {
+    if (mi >= 0 && mi < skins.Len()) {
+        if (skins.Get(mi).part == m.name) { return mi; }
+    }
+    for i in 0..skins.Len() {
+        if (skins.Get(i).part == m.name) { return i; }
+    }
+    return -1;
+}
+
+// ---------- export preflight and loss report ----------
+
+pub fn export_error(r: rig.Rig, meshes: List<core.Mesh>, skins: List<rig.Skin>, take: timeline.Sequence) -> string {
+    if (r.count() < 1 || r.count() > MAX_BONES) { return "expected 1..1024 bones"; }
+    let bc = r.count();
+    for i in 0..bc {
+        let b = r.bones.Get(i);
+        let ne = valid_name(b.name);
+        if (ne != "") { return "bone " + ToString(i) + ": " + ne; }
+        for j in 0..i {
+            if (r.bones.Get(j).name == b.name) { return "duplicate bone name: " + b.name; }
+        }
+        if (b.parent < -1 || b.parent >= bc) { return "bone " + b.name + ": parent index out of range"; }
+        if (b.parent == i) { return "bone " + b.name + ": parent cycle"; }
+        if (!finite_ok(b.head.x, MAX_VALUE) || !finite_ok(b.head.y, MAX_VALUE) || !finite_ok(b.head.z, MAX_VALUE)) {
+            return "bone " + b.name + ": head is not a bounded finite coordinate";
+        }
+    }
+    for i in 0..bc {
+        var cur = r.bones.Get(i).parent;
+        var hops = 0;
+        while (cur >= 0) {
+            if (cur == i) { return "bone hierarchy cycle at: " + r.bones.Get(i).name; }
+            hops += 1;
+            if (hops > bc) { return "bone hierarchy cycle"; }
+            cur = r.bones.Get(cur).parent;
+        }
+    }
+    if (meshes.Len() > MAX_MESHES * 4) { return "too many mesh inputs"; }
+    var emitted = 0;
+    var total_v = 0;
+    var total_t = 0;
+    var estimated: int64 = 4096;
+    let text_cap = MAX_TEXT_BYTES as int64;
+    for i in 0..meshes.Len() {
+        let m = meshes.Get(i);
+        if (m.tcount() == 0) { continue; }
+        emitted += 1;
+        if (emitted > MAX_MESHES) { return "too many non-empty meshes"; }
+        let ne = valid_name(m.name);
+        if (ne != "") { return "mesh " + ToString(i) + ": " + ne; }
+        if (m.vcount() < 1) { return "mesh " + m.name + ": has no vertices"; }
+        if (m.tris.Len() != m.tcount() * 3) { return "mesh " + m.name + ": triangle indices not divisible by 3"; }
+        if (m.tcount() > MAX_MESH_TRIS) { return "mesh " + m.name + ": too many triangles"; }
+        if (m.vcount() > MAX_MESH_VERTS) { return "mesh " + m.name + ": too many vertices"; }
+        total_v += m.vcount();
+        total_t += m.tcount();
+        if (total_v > MAX_TOTAL_VERTS) { return "total vertices exceed limit"; }
+        if (total_t > MAX_TOTAL_TRIS) { return "total triangles exceed limit"; }
+        for v in 0..m.vcount() {
+            if (!finite_ok(m.x.Get(v), MAX_VALUE) || !finite_ok(m.y.Get(v), MAX_VALUE) || !finite_ok(m.z.Get(v), MAX_VALUE)) {
+                return "mesh " + m.name + ": non-finite or oversized vertex";
+            }
+        }
+        for t in 0..m.tris.Len() {
+            let vi = m.tris.Get(t);
+            if (vi < 0 || vi >= m.vcount()) { return "mesh " + m.name + ": triangle index out of range"; }
+        }
+        if (m.mat_name != "") {
+            let mn = valid_name(m.mat_name);
+            if (mn != "") { return "mesh " + m.name + ": material name: " + mn; }
+        }
+        if (!finite_ok(m.r, MAX_VALUE) || !finite_ok(m.g, MAX_VALUE) || !finite_ok(m.b, MAX_VALUE) ||
+            !finite_ok(m.metallic, MAX_VALUE) || !finite_ok(m.roughness, MAX_VALUE)) {
+            return "mesh " + m.name + ": non-finite or oversized material factor";
+        }
+        if (m.has_uv) {
+            if (m.uvu.Len() != m.tris.Len() || m.uvv.Len() != m.tris.Len()) {
+                return "mesh " + m.name + ": UV layer length must equal triangle corner count";
+            }
+            for t in 0..m.tris.Len() {
+                if (!finite_ok(m.uvu.Get(t), MAX_VALUE) || !finite_ok(m.uvv.Get(t), MAX_VALUE)) {
+                    return "mesh " + m.name + ": non-finite or oversized UV";
+                }
+            }
+        }
+        let est_v = m.vcount() as int64;
+        let est_t = m.tris.Len() as int64;
+        estimated += est_v * 96 + est_t * 140;
+        if (estimated > text_cap) { return "export exceeds FBX text size limit"; }
+        let si = skin_for_mesh(skins, m, i);
+        if (si >= 0) {
+            let s = skins.Get(si);
+            if (s.weights.Len() != m.vcount()) {
+                return "skin " + s.part + ": weight count " + ToString(s.weights.Len()) +
+                    " does not match vertex count " + ToString(m.vcount());
+            }
+            for v in 0..s.weights.Len() {
+                let w = s.weights.Get(v);
+                for slot in 0..4 {
+                    let amt = w.amount(slot);
+                    if (amt == amt && amt > 0.0 && amt <= MAX_VALUE) {
+                        let j = w.joint(slot);
+                        if (j < 0 || j >= bc) {
+                            return "skin " + s.part + ": joint index out of range at vertex " + ToString(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!take.ok) { return "timeline sequence is not compiled or valid"; }
+    if (take.fps < 1 || take.fps > 120) { return "take fps must be in 1..120"; }
+    if (take.frames < 1 || take.frames > 3600) { return "take frames must be in 1..3600"; }
+    let dur = take.clip.duration;
+    if (!finite_ok(dur, MAX_TIME_SECONDS) || dur <= 0.0) { return "take duration must be in (0, 3600] seconds"; }
+    if (take.clip.name != "") {
+        let tn = valid_name(take.clip.name);
+        if (tn != "") { return "take name: " + tn; }
+    }
+    var curves = 0;
+    var keys_total = 0;
+    for ti in 0..take.clip.tracks.Len() {
+        let tr = take.clip.tracks.Get(ti);
+        if (r.index_of(tr.bone) < 0) { return "take track references unknown bone: " + tr.bone; }
+        if (tr.keys.Len() < 1 || tr.keys.Len() > MAX_KEYS_PER_CURVE) {
+            return "curve " + tr.bone + ": key count must be in 1.." + ToString(MAX_KEYS_PER_CURVE);
+        }
+        var prev_u = -1.0;
+        var prev_tick: int64 = -1;
+        for k in 0..tr.keys.Len() {
+            let key = tr.keys.Get(k);
+            if (!finite_ok(key.u, 1.0) || key.u < 0.0) {
+                return "curve " + tr.bone + ": key time must be in [0,1]";
+            }
+            if (key.u < prev_u) { return "curve " + tr.bone + ": key times must be ascending"; }
+            prev_u = key.u;
+            if (!finite_ok(key.rx, 1000000.0) || !finite_ok(key.ry, 1000000.0) || !finite_ok(key.rz, 1000000.0) ||
+                !finite_ok(key.tx, 1000000.0) || !finite_ok(key.ty, 1000000.0) || !finite_ok(key.tz, 1000000.0)) {
+                return "curve " + tr.bone + ": key values must be finite and bounded";
+            }
+            let tick = time_ticks(key.u * dur);
+            if (tick < prev_tick) { return "curve " + tr.bone + ": key ticks must be ascending"; }
+            if (tick < 0 || tick > MAX_TICKS) { return "curve " + tr.bone + ": key time out of range"; }
+            prev_tick = tick;
+            keys_total += 1;
+        }
+        if (keys_total > MAX_TOTAL_KEYS) { return "take exceeds maximum total keys"; }
+        let est_k = tr.keys.Len() as int64;
+        estimated += est_k * 210;
+        if (estimated > text_cap) { return "export exceeds FBX text size limit"; }
+        if (track_moves(tr)) { curves += 6; } else { curves += 3; }
+        if (curves > MAX_CURVES) { return "take exceeds maximum curves"; }
+    }
+    return "";
+}
+
+fn ji(v: int32) -> json {
+    return Json.FromI64(v as int64);
+}
+
+fn capability_commands() -> json {
+    let commands = Json.Object();
+    Json.Set(commands, "anim_bake", Json.FromString("vbuilder-cli anim bake FILE.vbuilder --anim CLIP -o NEW.fbx"));
+    Json.Set(commands, "timeline_bake", Json.FromString("vbuilder-cli timeline bake TAKE [--model SCENE] -o NEW.fbx"));
+    Json.Set(commands, "cli_losses", Json.FromString("vbuilder-cli delivery losses fbx --json"));
+    Json.Set(commands, "mcp_tool", Json.FromString("fbx_losses"));
+    return commands;
+}
+
+fn capability_fields() -> json {
+    let f = Json.Object();
+    let retained = ["hierarchy", "bind_pose", "mesh", "uv", "material_factors", "skin_weights", "animation_clips", "fps_loop"];
+    for i in 0..retained.Len() { Json.Set(f, retained.Get(i), Json.FromString("retained")); }
+    let lost = ["textures", "morph", "cameras", "lights", "constraints", "material_nodes",
+        "exact_interpolation_easing", "time_markers", "authoring_strips", "original_splits",
+        "vertex_locks", "shape_keys", "ik_controllers"];
+    for i in 0..lost.Len() { Json.Set(f, lost.Get(i), Json.FromString("lost")); }
+    let unsupported = ["multiple_animation_clips", "morph_tracks", "material_graphs", "authoring_layers"];
+    for i in 0..unsupported.Len() { Json.Set(f, unsupported.Get(i), Json.FromString("unsupported")); }
+    return f;
+}
+
+fn capability_details() -> json {
+    let d = Json.Object();
+    Json.Set(d, "hierarchy", Json.FromString("Bone hierarchy (LimbNode parent/child chain) is retained."));
+    Json.Set(d, "bind_pose", Json.FromString("Bind pose is retained through Pose/BindPose and local rest transforms."));
+    Json.Set(d, "mesh", Json.FromString("Static triangle meshes are retained."));
+    Json.Set(d, "uv", Json.FromString("Corner UVs are retained when present on the input mesh."));
+    Json.Set(d, "material_factors", Json.FromString("Base material color, metallic and roughness factors are retained."));
+    Json.Set(d, "skin_weights", Json.FromString("Skin weights are retained as normalized clusters with up to four influences per vertex."));
+    Json.Set(d, "animation_clips", Json.FromString("One compiled animation clip per FBX is retained as linear baked Lcl Translation/Rotation curves."));
+    Json.Set(d, "fps_loop", Json.FromString("FPS and loop flag are retained as custom AnimationStack properties and Takes metadata."));
+    Json.Set(d, "textures", Json.FromString("Textures are lost: no image files, texture links or UV texture nodes are written."));
+    Json.Set(d, "morph", Json.FromString("Morph targets and shape keys are lost: no blend shape channels or morph tracks are written."));
+    Json.Set(d, "cameras", Json.FromString("Cameras are lost: camera nodes and film-back settings are not written."));
+    Json.Set(d, "lights", Json.FromString("Lights are lost: light nodes, types and intensities are not written."));
+    Json.Set(d, "constraints", Json.FromString("Constraints are lost: rig constraints, IK chains and controller rigs are not written."));
+    Json.Set(d, "material_nodes", Json.FromString("Material node graphs and texture nodes are lost."));
+    Json.Set(d, "exact_interpolation_easing", Json.FromString("Exact interpolation and easing are lost; animation is baked to linear curves."));
+    Json.Set(d, "time_markers", Json.FromString("Time markers are lost."));
+    Json.Set(d, "authoring_strips", Json.FromString("Authoring strips and non-linear animation layers are lost."));
+    Json.Set(d, "original_splits", Json.FromString("Original mesh splits and scene assembly are lost."));
+    Json.Set(d, "vertex_locks", Json.FromString("Vertex locks and editing metadata are lost."));
+    Json.Set(d, "shape_keys", Json.FromString("Shape keys are lost; only the exported bind mesh is written."));
+    Json.Set(d, "ik_controllers", Json.FromString("IK chains and controller rigs are lost."));
+    Json.Set(d, "multiple_animation_clips", Json.FromString("Unsupported: one FBX carries one baked clip; write one FBX per clip."));
+    Json.Set(d, "morph_tracks", Json.FromString("Unsupported: facial morph animation tracks are not represented."));
+    Json.Set(d, "material_graphs", Json.FromString("Unsupported: procedural material graphs are not represented."));
+    Json.Set(d, "authoring_layers", Json.FromString("Unsupported: non-linear authoring layers and strips are not represented."));
+    return d;
+}
+
+fn capability_retained() -> json {
+    let a = Json.Array();
+    let names = ["hierarchy", "bind_pose", "skin_weights", "animation_clips", "mesh", "uv", "material_factors", "fps_loop"];
+    for i in 0..names.Len() { Json.Push(a, Json.FromString(names.Get(i))); }
+    return a;
+}
+
+fn capability_lost() -> json {
+    let a = Json.Array();
+    let names = ["textures", "morph", "cameras", "lights", "constraints", "material_nodes",
+        "exact_interpolation_easing", "time_markers", "authoring_strips", "original_splits",
+        "vertex_locks", "shape_keys", "ik_controllers"];
+    for i in 0..names.Len() { Json.Push(a, Json.FromString(names.Get(i))); }
+    return a;
+}
+
+fn capability_unsupported() -> json {
+    let a = Json.Array();
+    let names = ["multiple_animation_clips", "morph_tracks", "material_graphs", "authoring_layers"];
+    for i in 0..names.Len() { Json.Push(a, Json.FromString(names.Get(i))); }
+    return a;
+}
+
+pub fn capability_report() -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("vbuilder.fbx.loss/1"));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "format", Json.FromString("fbx"));
+    Json.Set(out, "format_version", Json.FromString("7.4"));
+    Json.Set(out, "encoding", Json.FromString("ascii"));
+    Json.Set(out, "variant", Json.FromString("ascii_7.4_skeletal_subset"));
+    Json.Set(out, "scope", Json.FromString("Skeletal FBX 7.4 ASCII subset emitted by anim bake and timeline bake; describes writer capabilities, not DCC import compatibility or asset content."));
+    Json.Set(out, "fields", capability_fields());
+    Json.Set(out, "details", capability_details());
+    Json.Set(out, "retained", capability_retained());
+    Json.Set(out, "lost", capability_lost());
+    Json.Set(out, "unsupported", capability_unsupported());
+    Json.Set(out, "commands", capability_commands());
+    let notes = Json.Array();
+    Json.Push(notes, Json.FromString("One compiled take per FBX as linear baked curves; write separate files for multiple clips."));
+    Json.Push(notes, Json.FromString("Internal Z-up converts to FBX Y-up (x, z, -y); skin weights are normalized to up to four influences."));
+    Json.Set(out, "notes", notes);
+    return out;
+}
+
+pub fn loss_report(r: rig.Rig, meshes: List<core.Mesh>, take: timeline.Sequence) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("vbuilder.fbx.loss/1"));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "format", Json.FromString("fbx"));
+    Json.Set(out, "format_version", Json.FromString("7.4"));
+    Json.Set(out, "encoding", Json.FromString("ascii"));
+    Json.Set(out, "variant", Json.FromString("ascii_7.4_skeletal_subset"));
+    Json.Set(out, "scope", Json.FromString("Skeletal FBX 7.4 ASCII subset emitted by anim bake and timeline bake; describes writer capabilities, not DCC import compatibility or asset content."));
+    let preserved = Json.Array();
+    let p = ["hierarchy", "bind_pose", "mesh", "uv", "material_factors", "skin_weights",
+        "animation_curves", "fps", "loop"];
+    for i in 0..p.Len() { Json.Push(preserved, Json.FromString(p.Get(i))); }
+    Json.Set(out, "preserved", preserved);
+    let dropped = Json.Array();
+    let d = ["textures", "constraints", "shape_keys", "exact_interpolation_easing",
+        "material_nodes", "cameras_lights", "ik_controllers"];
+    for i in 0..d.Len() { Json.Push(dropped, Json.FromString(d.Get(i))); }
+    Json.Set(out, "dropped", dropped);
+    let also = Json.Array();
+    let more = ["time_markers", "authoring_strips", "original_splits", "vertex_locks", "morph_tracks"];
+    for i in 0..more.Len() { Json.Push(also, Json.FromString(more.Get(i))); }
+    Json.Set(out, "also_dropped", also);
+    let counts = Json.Object();
+    Json.Set(counts, "bones", ji(r.count()));
+    Json.Set(counts, "meshes", ji(meshes.Len()));
+    Json.Set(counts, "skins", ji(r.skins.Len()));
+    Json.Set(counts, "fps", ji(take.fps));
+    Json.Set(counts, "frames", ji(take.frames));
+    Json.Set(counts, "tracks", ji(take.clip.tracks.Len()));
+    Json.Set(counts, "markers", ji(take.markers.Len()));
+    Json.Set(counts, "shapes", ji(r.shapes.items.Len()));
+    Json.Set(counts, "take_shapes", ji(take.clip.shapes.items.Len()));
+    Json.Set(counts, "loop", Json.FromBool(take.clip.loop));
+    Json.Set(counts, "take", Json.FromString(take.clip.name));
+    Json.Set(out, "counts", counts);
+    let notes = Json.Array();
+    Json.Push(notes, Json.FromString("ASCII FBX 7.4 subset: Y-up (x, z, -y); unit scale metadata 100."));
+    Json.Push(notes, Json.FromString("Skin weights are normalized per vertex; non-positive influences are dropped and an all-zero row falls back to bone 0."));
+    Json.Push(notes, Json.FromString("Animation is baked to linear curves sampled from the compiled take clip; authoring interpolation/easing is not preserved."));
+    Json.Push(notes, Json.FromString("Textures, constraints, shape keys, material node graphs, cameras/lights and IK/controller rigs are not represented."));
+    Json.Set(out, "notes", notes);
+    Json.Set(out, "fields", capability_fields());
+    Json.Set(out, "details", capability_details());
+    Json.Set(out, "retained", capability_retained());
+    Json.Set(out, "lost", capability_lost());
+    Json.Set(out, "unsupported", capability_unsupported());
+    Json.Set(out, "commands", capability_commands());
+    return out;
+}
+
+// ---------- export writers ----------
+
+fn write_bone_model(out: Out, r: rig.Rig, bi: int32) {
+    let b = r.bones.Get(bi);
+    var lx = b.head.x;
+    var ly = b.head.y;
+    var lz = b.head.z;
+    if (b.parent >= 0) {
+        let p = r.bones.Get(b.parent).head;
+        lx = b.head.x - p.x;
+        ly = b.head.y - p.y;
+        lz = b.head.z - p.z;
+    }
+    let id = 1000 + bi;
+    out.put("    Model: " + ToString(id) + ", " + qstr("Model::" + esc_name(b.name)) + r##", "LimbNode" {
+        Version: 232
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A","## + fmt6(lx) + "," + fmt6(lz) + "," + fmt6(0.0 - ly) + "\n");
+    out.put(r##"            P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+            P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+        }
+        Shading: T
+        Culling: "CullingOff"
+    }
+"##);
+}
+
+fn write_geometry(out: Out, m: core.Mesh, em: int32) {
+    let gid = 20000 + em;
+    out.put("    Geometry: " + ToString(gid) + ", " + qstr("Geometry::" + esc_name(m.name)) + r##", "Mesh" {
+        GeometryVersion: 124
+        Vertices: *"## + ToString(m.vcount() * 3) + r##" {
+            a: "##);
+    for j in 0..m.vcount() {
+        if (j > 0) { out.put(","); }
+        out.put(fmt6(m.x.Get(j)) + "," + fmt6(m.z.Get(j)) + "," + fmt6(0.0 - m.y.Get(j)));
+    }
+    out.put(r##"
+        }
+        PolygonVertexIndex: *"## + ToString(m.tris.Len()) + r##" {
+            a: "##);
+    for j in 0..m.tris.Len() {
+        if (j > 0) { out.put(","); }
+        var v = m.tris.Get(j);
+        if (j % 3 == 2) { v = -1 - v; }
+        out.put(ToString(v));
+    }
+    out.put(r##"
+        }
+        LayerElementNormal: 0 {
+            Version: 101
+            Name: ""
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "Direct"
+            Normals: *"## + ToString(m.tris.Len() * 3) + r##" {
+                a: "##);
+    for t in 0..m.tcount() {
+        if (t > 0) { out.put(","); }
+        let n = m.fnormal(t);
+        let nx = fmt6(n.x);
+        let ny = fmt6(n.z);
+        let nz = fmt6(0.0 - n.y);
+        out.put(nx + "," + ny + "," + nz + "," + nx + "," + ny + "," + nz + "," + nx + "," + ny + "," + nz);
+    }
+    out.put(r##"
+            }
+        }
+"##);
+    if (m.has_uv) {
+        out.put(r##"        LayerElementUV: 0 {
+            Version: 101
+            Name: "UVMap"
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "Direct"
+            UV: *"## + ToString(m.tris.Len() * 2) + r##" {
+                a: "##);
+        for j in 0..m.tris.Len() {
+            if (j > 0) { out.put(","); }
+            out.put(fmt6(m.uvu.Get(j)) + "," + fmt6(m.uvv.Get(j)));
+        }
+        out.put(r##"
+            }
+        }
+"##);
+    }
+    out.put(r##"        LayerElementMaterial: 0 {
+            Version: 101
+            Name: ""
+            MappingInformationType: "AllSame"
+            ReferenceInformationType: "IndexToDirect"
+            Materials: *1 {
+                a: 0
+            }
+        }
+        Layer: 0 {
+            Version: 100
+            LayerElement: {
+                Type: "LayerElementNormal"
+                TypedIndex: 0
+            }
+            LayerElement: {
+                Type: "LayerElementMaterial"
+                TypedIndex: 0
+            }
+"##);
+    if (m.has_uv) {
+        out.put(r##"            LayerElement: {
+                Type: "LayerElementUV"
+                TypedIndex: 0
+            }
+"##);
+    }
+    out.put(r##"        }
+    }
+"##);
+}
+
+fn write_mesh_model(out: Out, m: core.Mesh, em: int32) {
+    let id = 10000 + em;
+    out.put("    Model: " + ToString(id) + ", " + qstr("Model::" + esc_name(m.name)) + r##", "Mesh" {
+        Version: 232
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+            P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+            P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+        }
+        Shading: T
+        Culling: "CullingOff"
+    }
+"##);
+}
+
+fn material_name(m: core.Mesh) -> string {
+    if (m.mat_name == "") { return "material"; }
+    return m.mat_name;
+}
+
+fn write_material(out: Out, m: core.Mesh, em: int32) {
+    let id = 30000 + em;
+    out.put("    Material: " + ToString(id) + ", " + qstr("Material::" + esc_name(material_name(m))) + r##", "" {
+        Version: 102
+        ShadingModel: "lambert"
+        Properties70: {
+            P: "DiffuseColor", "Color", "", "A","## + fmt6(m.r) + "," + fmt6(m.g) + "," + fmt6(m.b) + "\n");
+    out.put(r##"            P: "Metallic", "Number", "", "A","## + fmt6(m.metallic) + "\n");
+    out.put(r##"            P: "Roughness", "Number", "", "A","## + fmt6(m.roughness) + "\n");
+    out.put(r##"        }
+    }
+"##);
+}
+
+fn write_clusters(out: Out, links: Out, r: rig.Rig, m: core.Mesh, skin: rig.Skin, em: int32, geom_id: int32) {
+    let nb = r.count();
+    let vc = m.vcount();
+    let nj: List<int32> = List.New();
+    let nw: List<float64> = List.New();
+    let bj: List<int32> = List.New();
+    let bw: List<float64> = List.New();
+    for v in 0..vc {
+        bj.Clear();
+        bw.Clear();
+        let w = skin.weights.Get(v);
+        for slot in 0..4 {
+            let amt = w.amount(slot);
+            if (amt == amt && amt > 0.0 && amt <= MAX_VALUE) {
+                let j = w.joint(slot);
+                var found = -1;
+                for k in 0..bj.Len() {
+                    if (bj.Get(k) == j) { found = k; break; }
+                }
+                if (found >= 0) {
+                    let old = bw.Get(found);
+                    bw.Set(found, old + amt);
+                } else {
+                    bj.Push(j);
+                    bw.Push(amt);
+                }
+            }
+        }
+        var sum = 0.0;
+        for k in 0..bw.Len() { sum = sum + bw.Get(k); }
+        if (bj.Len() == 0 || sum <= 0.0) {
+            nj.Push(0); nw.Push(1.0);
+            nj.Push(-1); nw.Push(0.0);
+            nj.Push(-1); nw.Push(0.0);
+            nj.Push(-1); nw.Push(0.0);
+        } else {
+            for k in 0..bj.Len() {
+                nj.Push(bj.Get(k));
+                nw.Push(bw.Get(k) / sum);
+            }
+            var pad = 4 - bj.Len();
+            while (pad > 0) {
+                nj.Push(-1);
+                nw.Push(0.0);
+                pad -= 1;
+            }
+        }
+    }
+    for b in 0..nb {
+        let idx: List<int32> = List.New();
+        let wv: List<float64> = List.New();
+        for v in 0..vc {
+            for s in 0..4 {
+                if (nj.Get(v * 4 + s) == b) {
+                    idx.Push(v);
+                    wv.Push(nw.Get(v * 4 + s));
+                    break;
+                }
+            }
+        }
+        if (idx.Len() == 0) { continue; }
+        let cid = 100000 + em * nb + b + 1;
+        let bone = r.bones.Get(b);
+        let cname = esc_name(m.name + "_" + bone.name);
+        out.put("    Deformer: " + ToString(cid) + ", " + qstr("Deformer::" + cname) + r##", "Cluster" {
+            Version: 100
+            Indexes: *"## + ToString(idx.Len()) + r##" {
+                a: "##);
+        for k in 0..idx.Len() {
+            if (k > 0) { out.put(","); }
+            out.put(ToString(idx.Get(k)));
+        }
+        out.put(r##"
+            }
+            Weights: *"## + ToString(wv.Len()) + r##" {
+                a: "##);
+        for k in 0..wv.Len() {
+            if (k > 0) { out.put(","); }
+            out.put(fmt6(wv.Get(k)));
+        }
+        let h = bone.head;
+        out.put(r##"
+            }
+            Transform: *16 {
+                a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+            }
+            TransformLink: *16 {
+                a: 1,0,0,0,0,1,0,0,0,0,1,0,"## + fmt6(h.x) + "," + fmt6(h.z) + "," + fmt6(0.0 - h.y) + r##",1
+            }
+        }
+"##);
+        put_oo(links, cid, geom_id);
+        put_oo(links, cid, 1000 + b);
+    }
+}
+
+fn write_pose(out: Out, links: Out, r: rig.Rig, emitted: List<int32>) {
+    let total = r.count() + emitted.Len();
+    out.put("    Pose: 900000, " + qstr("Pose::BIND_POSES") + r##", "BindPose" {
+        Type: "BindPose"
+        Version: 100
+        NbPoseNodes: "## + ToString(total) + "\n");
+    for i in 0..r.count() {
+        let h = r.bones.Get(i).head;
+        out.put(r##"        PoseNode: {
+            Node: "## + ToString(1000 + i) + r##"
+            Matrix: *16 {
+                a: 1,0,0,0,0,1,0,0,0,0,1,0,"## + fmt6(h.x) + "," + fmt6(h.z) + "," + fmt6(0.0 - h.y) + r##",1
+            }
+        }
+"##);
+    }
+    for em in 0..emitted.Len() {
+        out.put(r##"        PoseNode: {
+            Node: "## + ToString(10000 + em) + r##"
+            Matrix: *16 {
+                a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+            }
+        }
+"##);
+    }
+    out.put(r##"    }
+"##);
+    put_oo(links, 900000, 0);
+}
+
+fn axis_channel(axis: int32) -> string {
+    if (axis == 0) { return "d|X"; }
+    if (axis == 1) { return "d|Y"; }
+    return "d|Z";
+}
+
+fn axis_value(k: anim.Key, axis: int32, translate: bool) -> float64 {
+    if (!translate) {
+        if (axis == 0) { return k.rx; }
+        if (axis == 1) { return k.ry; }
+        return k.rz;
+    }
+    if (axis == 0) { return k.tx; }
+    if (axis == 1) { return k.ty; }
+    return k.tz;
+}
+
+fn write_curve_node(out: Out, links: Out, node_id: int32, bone_id: int32, prop: string, tag: string, layer_id: int32) {
+    out.put("    AnimationCurveNode: " + ToString(node_id) + ", " + qstr("AnimCurveNode::" + tag + "_" + ToString(bone_id)) + r##", "" {
+        Properties70: {
+            P: "d|X", "Number", "", "A",0
+            P: "d|Y", "Number", "", "A",0
+            P: "d|Z", "Number", "", "A",0
+        }
+    }
+"##);
+    put_oo(links, node_id, layer_id);
+    put_op(links, node_id, 1000 + bone_id, prop);
+}
+
+fn write_curve(out: Out, links: Out, curve_id: int32, node_id: int32, channel: string, tr: anim.Track, axis: int32, translate: bool, duration: float64) {
+    let n = tr.keys.Len();
+    out.put("    AnimationCurve: " + ToString(curve_id) + ", " + qstr("AnimCurve::") + r##", "" {
+        Default: 0
+        KeyVer: 4008
+        KeyTime: *"## + ToString(n) + r##" {
+            a: "##);
+    for k in 0..n {
+        if (k > 0) { out.put(","); }
+        let key = tr.keys.Get(k);
+        let tick = time_ticks(key.u * duration);
+        out.put(ToString(tick));
+    }
+    out.put(r##"
+        }
+        KeyValueFloat: *"## + ToString(n) + r##" {
+            a: "##);
+    for k in 0..n {
+        if (k > 0) { out.put(","); }
+        let key = tr.keys.Get(k);
+        out.put(fmt6(axis_value(key, axis, translate)));
+    }
+    out.put(r##"
+        }
+    }
+"##);
+    put_op(links, curve_id, node_id, channel);
+}
+
+fn write_animation(out: Out, links: Out, r: rig.Rig, take: timeline.Sequence) {
+    let tname = esc_name(take_name(take));
+    let duration = take.clip.duration;
+    let ticks = time_ticks(duration);
+    var loop_flag = 0;
+    if (take.clip.loop) { loop_flag = 1; }
+    out.put("    AnimationStack: 1000000, " + qstr("AnimStack::" + tname) + r##", "" {
+        Properties70: {
+            P: "LocalStart", "KTime", "Time", "",0
+            P: "LocalStop", "KTime", "Time", "","## + ToString(ticks) + "\n");
+    out.put(r##"            P: "ReferenceStart", "KTime", "Time", "",0
+            P: "ReferenceStop", "KTime", "Time", "","## + ToString(ticks) + "\n");
+    out.put(r##"            P: "vbuilder_fps", "int", "Integer", "","## + ToString(take.fps) + "\n");
+    out.put(r##"            P: "vbuilder_loop", "bool", "", "","## + ToString(loop_flag) + "\n");
+    out.put(r##"        }
+    }
+    AnimationLayer: 1000001, "AnimLayer::BaseLayer", "" {
+    }
+"##);
+    put_oo(links, 1000000, 0);
+    put_oo(links, 1000001, 1000000);
+    var node_id = 1100000;
+    var curve_id = 1200000;
+    for ti in 0..take.clip.tracks.Len() {
+        let tr = take.clip.tracks.Get(ti);
+        let bi = r.index_of(tr.bone);
+        if (bi < 0) { continue; }
+        write_curve_node(out, links, node_id, bi, "Lcl Rotation", "R", 1000001);
+        for axis in 0..3 {
+            write_curve(out, links, curve_id, node_id, axis_channel(axis), tr, axis, false, duration);
+            curve_id += 1;
+        }
+        node_id += 1;
+        if (track_moves(tr)) {
+            write_curve_node(out, links, node_id, bi, "Lcl Translation", "T", 1000001);
+            for axis in 0..3 {
+                write_curve(out, links, curve_id, node_id, axis_channel(axis), tr, axis, true, duration);
+                curve_id += 1;
+            }
+            node_id += 1;
+        }
+    }
+}
+
+pub fn export_ascii(r: rig.Rig, meshes: List<core.Mesh>, skins: List<rig.Skin>, take: timeline.Sequence) -> string {
+    let why = export_error(r, meshes, skins, take);
+    if (why != "") { return ""; }
+    let out = new_out();
+    let links = new_out();
+    out.put(r##"; FBX 7.4.0 project file
+; vbuilder skeletal exchange subset (VB-182/P09)
+FBXHeaderExtension: {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+    Creator: "vbuilder"
+}
+GlobalSettings: {
+    Version: 1000
+    Properties70: {
+        P: "UpAxis", "int", "Integer", "",1
+        P: "UpAxisSign", "int", "Integer", "",1
+        P: "FrontAxis", "int", "Integer", "",2
+        P: "FrontAxisSign", "int", "Integer", "",-1
+        P: "CoordAxis", "int", "Integer", "",0
+        P: "CoordAxisSign", "int", "Integer", "",1
+        P: "UnitScaleFactor", "double", "Number", "",100
+        P: "OriginalUnitScaleFactor", "double", "Number", "",100
+    }
+}
+Objects: {
+"##);
+    for i in 0..r.count() { write_bone_model(out, r, i); }
+    for i in 0..r.count() {
+        let p = r.bones.Get(i).parent;
+        var target = 0;
+        if (p >= 0) { target = 1000 + p; }
+        put_oo(links, 1000 + i, target);
+    }
+    let emitted: List<int32> = List.New();
+    for i in 0..meshes.Len() {
+        if (meshes.Get(i).tcount() > 0) { emitted.Push(i); }
+    }
+    for em in 0..emitted.Len() {
+        let mi = emitted.Get(em);
+        let m = meshes.Get(mi);
+        let geom_id = 20000 + em;
+        let mesh_id = 10000 + em;
+        let mat_id = 30000 + em;
+        write_geometry(out, m, em);
+        write_mesh_model(out, m, em);
+        write_material(out, m, em);
+        put_oo(links, mesh_id, 0);
+        put_oo(links, geom_id, mesh_id);
+        put_oo(links, mat_id, mesh_id);
+        let si = skin_for_mesh(skins, m, mi);
+        if (si >= 0) { write_clusters(out, links, r, m, skins.Get(si), em, geom_id); }
+    }
+    write_pose(out, links, r, emitted);
+    write_animation(out, links, r, take);
+    out.put(rbrace() + "\n");
+    out.put("Connections: " + lbrace() + "\n");
+    out.put(links.str());
+    out.put(rbrace() + "\n");
+    let tname = esc_name(take_name(take));
+    out.put(r##"Takes: {
+    Current: "## + qstr(tname) + "\n");
+    out.put(r##"    Take: "## + qstr(tname) + r##" {
+        FileName: "## + qstr(tname + ".tak") + "\n");
+    out.put(r##"        LocalTime: 0, "## + fmt6(take.clip.duration) + "\n");
+    out.put(r##"        ReferenceTime: 0, "## + fmt6(take.clip.duration) + "\n");
+    var loop_word = "false";
+    if (take.clip.loop) { loop_word = "true"; }
+    out.put("        Comment: " + qstr("vbuilder fps=" + ToString(take.fps) + " loop=" + loop_word) + "\n");
+    out.put(r##"    }
+}
+"##);
+    let text = out.str();
+    let bytes = text.AsBytes();
+    if (bytes.Len() > MAX_TEXT_BYTES) { return ""; }
+    return text;
+}
+
+// ---------- ASCII subset parser ----------
+
+class HeaderRow { ok: bool; kind: string; id: int32; name: string; subtype: string; error: string; }
+class Block { lines: List<string>; next: int32; closed: bool; }
+class ReadStr { ok: bool; value: string; pos: int32; error: string; }
+class ArrayRow { found: bool; declared: int32; tokens: List<string>; error: string; }
+class I64Val { ok: bool; value: int64; }
+class FVal { ok: bool; value: float64; }
+class TimePair { ok: bool; a: float64; b: float64; }
+
+class ModelRow {
+    id: int32;
+    kind: string;
+    name: string;
+    tx: float64;
+    ty: float64;
+    tz: float64;
+    parent: int32;
+    linked_geom: int32;
+    linked_mat: int32;
+    bone_index: int32;
+}
+
+class GeoRow {
+    id: int32;
+    name: string;
+    vcount: int32;
+    tris: int32;
+    corners: int32;
+    uv_values: int32;
+    has_uv: bool;
+}
+
+class MatRow {
+    id: int32;
+    name: string;
+    r: float64;
+    g: float64;
+    b: float64;
+    metallic: float64;
+    roughness: float64;
+}
+
+class ClusterRow {
+    id: int32;
+    name: string;
+    indexes: List<int32>;
+    weights: List<float64>;
+    mesh_geo: int32;
+    bone_model: int32;
+    wmin: float64;
+    wmax: float64;
+}
+
+class PoseNodeRow { id: int32; tx: float64; ty: float64; tz: float64; }
+
+class PoseRow {
+    id: int32;
+    name: string;
+    subtype: string;
+    declared: int32;
+    nodes: List<int32>;
+}
+
+class StackRow { id: int32; name: string; fps: int32; loop: bool; ticks: int64; }
+class LayerRow { id: int32; name: string; stack: int32; }
+class CNodeRow { id: int32; name: string; layer: int32; target_model: int32; property: string; }
+class CurveRow { id: int32; key_count: int32; first_ticks: int64; last_ticks: int64; node_index: int32; channel: string; }
+class ConnRow { kind: string; src: int32; dst: int32; prop: string; }
+class TakeRow { name: string; start: float64; end: float64; ref_start: float64; ref_end: float64; }
+
+fn header_fail(msg: string) -> HeaderRow {
+    return new HeaderRow { ok: false, kind: "", id: 0, name: "", subtype: "", error: msg };
+}
+
+fn float_syntax_ok(tok: string) -> bool {
+    let t = tok.Trim();
+    let bytes = t.AsBytes();
+    let n = bytes.Len();
+    if (n == 0 || n > 64) { return false; }
+    var i = 0;
+    var c = bytes[0] as int32;
+    if (c == 45) { i = 1; }
+    var digits = 0;
+    while (i < n) {
+        c = bytes[i] as int32;
+        if (c < 48 || c > 57) { break; }
+        digits += 1;
+        i += 1;
+    }
+    if (i < n) {
+        c = bytes[i] as int32;
+        if (c == 46) {
+            i += 1;
+            var frac = 0;
+            while (i < n) {
+                c = bytes[i] as int32;
+                if (c < 48 || c > 57) { break; }
+                frac += 1;
+                digits += 1;
+                i += 1;
+            }
+            if (frac == 0) { return false; }
+        }
+    }
+    if (digits == 0) { return false; }
+    if (i < n) {
+        c = bytes[i] as int32;
+        if (c == 69 || c == 101) {
+            i += 1;
+            if (i < n) {
+                let sc = bytes[i] as int32;
+                if (sc == 43 || sc == 45) { i += 1; }
+            }
+            var exp = 0;
+            var ed = 0;
+            while (i < n) {
+                c = bytes[i] as int32;
+                if (c < 48 || c > 57) { break; }
+                let dv = c - 48;
+                exp = exp * 10 + dv;
+                ed += 1;
+                i += 1;
+                if (ed > 2 || exp > 30) { return false; }
+            }
+            if (ed == 0) { return false; }
+        }
+    }
+    return i == n;
+}
+
+fn parse_f64_tok(tok: string, limit: float64) -> FVal {
+    if (!float_syntax_ok(tok)) { return new FVal { ok: false, value: 0.0 }; }
+    let t = tok.Trim();
+    let v = t.ToF64();
+    if (!(v == v) || Math.Abs(v) > limit) { return new FVal { ok: false, value: 0.0 }; }
+    return new FVal { ok: true, value: v };
+}
+
+fn parse_i64_tok(tok: string, limit: int64) -> I64Val {
+    let t = tok.Trim();
+    let bytes = t.AsBytes();
+    let n = bytes.Len();
+    if (n == 0 || n > 19) { return new I64Val { ok: false, value: 0 }; }
+    var i = 0;
+    var neg = false;
+    if (bytes[0] as int32 == 45) { neg = true; i = 1; }
+    if (i >= n) { return new I64Val { ok: false, value: 0 }; }
+    var acc: int64 = 0;
+    while (i < n) {
+        let c = bytes[i] as int32;
+        if (c < 48 || c > 57) { return new I64Val { ok: false, value: 0 }; }
+        let dv = c - 48;
+        let add = dv as int64;
+        if (acc > limit / 10) { return new I64Val { ok: false, value: 0 }; }
+        acc = acc * 10 + add;
+        if (acc > limit) { return new I64Val { ok: false, value: 0 }; }
+        i += 1;
+    }
+    if (neg) { acc = 0 - acc; }
+    return new I64Val { ok: true, value: acc };
+}
+
+fn parse_quoted(s: string, start: int32) -> ReadStr {
+    let q = qmark();
+    let bs = bslash();
+    var i = start;
+    while (i < s.Len() && s.Substr(i, 1) == " ") { i += 1; }
+    if (i >= s.Len() || s.Substr(i, 1) != q) {
+        return new ReadStr { ok: false, value: "", pos: start, error: "expected quoted string" };
+    }
+    i += 1;
+    var raw = "";
+    var done = false;
+    while (i < s.Len() && !done) {
+        let ch = s.Substr(i, 1);
+        if (ch == bs) {
+            if (i + 1 >= s.Len()) { return new ReadStr { ok: false, value: "", pos: i, error: "dangling escape" }; }
+            raw = raw + bs + s.Substr(i + 1, 1);
+            i += 2;
+        } else if (ch == q) {
+            done = true;
+            i += 1;
+        } else {
+            raw = raw + ch;
+            i += 1;
+        }
+    }
+    if (!done) { return new ReadStr { ok: false, value: "", pos: i, error: "unterminated quoted string" }; }
+    let u = unesc_name(raw);
+    if (!u.ok) { return new ReadStr { ok: false, value: "", pos: i, error: u.error }; }
+    return new ReadStr { ok: true, value: u.value, pos: i, error: "" };
+}
+
+fn parse_header(line: string) -> HeaderRow {
+    let colon = line.IndexOf(":");
+    if (colon < 0) { return header_fail("object header missing colon"); }
+    let kind = line.Substr(0, colon).Trim();
+    let comma = line.IndexOf(",");
+    if (comma <= colon) { return header_fail(kind + ": missing object id"); }
+    let idText = line.Substr(colon + 1, comma - colon - 1).Trim();
+    let iv = parse_i64_tok(idText, 2147483647);
+    if (!iv.ok) { return header_fail(kind + ": invalid object id"); }
+    let idVal = iv.value as int32;
+    let after = line.Substr(comma + 1, line.Len() - comma - 1);
+    let first = parse_quoted(after, 0);
+    if (!first.ok) { return header_fail(kind + ": " + first.error); }
+    var pos2 = first.pos;
+    while (pos2 < after.Len()) {
+        let sep = after.Substr(pos2, 1);
+        if (sep != " " && sep != ",") { break; }
+        pos2 += 1;
+    }
+    let second = parse_quoted(after, pos2);
+    if (!second.ok) { return header_fail(kind + ": " + second.error); }
+    let full = first.value;
+    let cut = full.IndexOf("::");
+    var name = full;
+    if (cut >= 0) { name = full.Substr(cut + 2, full.Len() - cut - 2); }
+    return new HeaderRow { ok: true, kind: kind, id: idVal, name: name, subtype: second.value, error: "" };
+}
+
+fn brace_delta(line: string) -> int32 {
+    let lb = lbrace();
+    let rb = rbrace();
+    if (!line.Contains(lb) && !line.Contains(rb)) { return 0; }
+    let q = qmark();
+    let bs = bslash();
+    var d = 0;
+    var inq = false;
+    var esc = false;
+    for i in 0..line.Len() {
+        let ch = line.Substr(i, 1);
+        if (inq) {
+            if (esc) { esc = false; }
+            else if (ch == bs) { esc = true; }
+            else if (ch == q) { inq = false; }
+        } else {
+            if (ch == q) { inq = true; }
+            else if (ch == lb) { d += 1; }
+            else if (ch == rb) { d -= 1; }
+        }
+    }
+    return d;
+}
+
+fn collect_block(lines: List<string>, start: int32, opener: string) -> Block {
+    let body: List<string> = List.New();
+    var depth = brace_delta(opener);
+    if (depth <= 0) { return new Block { lines: body, next: start, closed: false }; }
+    var i = start;
+    var closed = false;
+    while (i < lines.Len()) {
+        let ln = lines.Get(i);
+        i += 1;
+        depth += brace_delta(ln);
+        if (depth <= 0) {
+            closed = true;
+            break;
+        }
+        body.Push(ln);
+    }
+    return new Block { lines: body, next: i, closed: closed };
+}
+
+fn find_array(body: List<string>, key: string) -> ArrayRow {
+    let prefix = key + ":";
+    var headerIndex = -1;
+    var headerLine = "";
+    for i in 0..body.Len() {
+        let t = body.Get(i).Trim();
+        if (t.StartsWith(prefix)) {
+            headerIndex = i;
+            headerLine = t;
+            break;
+        }
+    }
+    if (headerIndex < 0) {
+        return new ArrayRow { found: false, declared: 0, tokens: List.New(), error: "" };
+    }
+    let star = headerLine.IndexOf("*");
+    if (star < 0) {
+        return new ArrayRow { found: true, declared: -1, tokens: List.New(), error: "missing *count" };
+    }
+    let bytes = headerLine.AsBytes();
+    var pos = star + 1;
+    var count: int64 = 0;
+    var digits = 0;
+    while (pos < bytes.Len()) {
+        let c = bytes[pos] as int32;
+        if (c < 48 || c > 57) { break; }
+        let dv = c - 48;
+        let add = dv as int64;
+        count = count * 10 + add;
+        digits += 1;
+        if (digits > 8 || count > 5000000) {
+            return new ArrayRow { found: true, declared: -1, tokens: List.New(), error: "count too large" };
+        }
+        pos += 1;
+    }
+    if (digits == 0) {
+        return new ArrayRow { found: true, declared: -1, tokens: List.New(), error: "missing count digits" };
+    }
+    let declared = count as int32;
+    let start = headerIndex + 1;
+    var aIndex = -1;
+    for j in start..body.Len() {
+        let t = body.Get(j).Trim();
+        if (t == "") { continue; }
+        aIndex = j;
+        break;
+    }
+    if (aIndex < 0) {
+        return new ArrayRow { found: true, declared: declared, tokens: List.New(), error: "missing a: values" };
+    }
+    let aLine = body.Get(aIndex).Trim();
+    if (!aLine.StartsWith("a:")) {
+        return new ArrayRow { found: true, declared: declared, tokens: List.New(), error: "expected a: values" };
+    }
+    let content = aLine.Substr(2, aLine.Len() - 2).Trim();
+    let tokens: List<string> = List.New();
+    if (content != "") {
+        let parts = content.Split(",");
+        for k in 0..parts.Len() {
+            let tok = parts.Get(k).Trim();
+            if (tok == "") {
+                return new ArrayRow { found: true, declared: declared, tokens: List.New(), error: "empty array element" };
+            }
+            tokens.Push(tok);
+        }
+    }
+    if (tokens.Len() != declared) {
+        return new ArrayRow { found: true, declared: declared, tokens: tokens, error: "declared count does not match values" };
+    }
+    return new ArrayRow { found: true, declared: declared, tokens: tokens, error: "" };
+}
+
+fn is_object_line(t: string) -> bool {
+    if (!t.EndsWith(lbrace())) { return false; }
+    let kinds = ["Model:", "Geometry:", "Material:", "Deformer:", "Pose:",
+        "AnimationStack:", "AnimationLayer:", "AnimationCurveNode:", "AnimationCurve:"];
+    for i in 0..kinds.Len() {
+        if (t.StartsWith(kinds.Get(i))) { return true; }
+    }
+    return false;
+}
+
+fn prop_name(line: string) -> string {
+    let t = line.Trim();
+    if (!t.StartsWith("P:")) { return ""; }
+    let after = t.Substr(2, t.Len() - 2);
+    let rs = parse_quoted(after, 0);
+    if (!rs.ok) { return ""; }
+    return rs.value;
+}
+
+fn prop_last(line: string) -> string {
+    let parts = line.Split(",");
+    if (parts.Len() == 0) { return ""; }
+    return parts.Get(parts.Len() - 1).Trim();
+}
+
+fn prop_tail(line: string, count: int32) -> List<string> {
+    let out: List<string> = List.New();
+    let parts = line.Split(",");
+    if (parts.Len() < count) { return out; }
+    let start = parts.Len() - count;
+    for i in start..parts.Len() { out.Push(parts.Get(i).Trim()); }
+    return out;
+}
+
+fn after_colon(line: string) -> string {
+    let c = line.IndexOf(":");
+    if (c < 0) { return ""; }
+    return line.Substr(c + 1, line.Len() - c - 1).Trim();
+}
+
+fn parse_time_pair(s: string) -> TimePair {
+    let parts = s.Split(",");
+    if (parts.Len() != 2) { return new TimePair { ok: false, a: 0.0, b: 0.0 }; }
+    let a = parse_f64_tok(parts.Get(0), MAX_TIME_SECONDS);
+    let b = parse_f64_tok(parts.Get(1), MAX_TIME_SECONDS);
+    if (!a.ok || !b.ok) { return new TimePair { ok: false, a: 0.0, b: 0.0 }; }
+    if (a.value < 0.0 || b.value < a.value) { return new TimePair { ok: false, a: 0.0, b: 0.0 }; }
+    return new TimePair { ok: true, a: a.value, b: b.value };
+}
+
+class Parse {
+    errors: List<string>;
+    version: int32;
+    header_ok: bool;
+    header_block: bool;
+    has_objects: bool;
+    has_connections: bool;
+    has_takes: bool;
+    models: List<ModelRow>;
+    geos: List<GeoRow>;
+    mats: List<MatRow>;
+    clusters: List<ClusterRow>;
+    poses: List<PoseRow>;
+    stacks: List<StackRow>;
+    layers: List<LayerRow>;
+    cnodes: List<CNodeRow>;
+    curves: List<CurveRow>;
+    pose_nodes: List<PoseNodeRow>;
+    conns: List<ConnRow>;
+    takes: List<TakeRow>;
+    take_current: string;
+    take_current_found: bool;
+    ids: Map<int32, bool>;
+    model_map: Map<int32, int32>;
+    geo_map: Map<int32, int32>;
+    mat_map: Map<int32, int32>;
+    cluster_map: Map<int32, int32>;
+    pose_map: Map<int32, int32>;
+    stack_map: Map<int32, int32>;
+    layer_map: Map<int32, int32>;
+    cnode_map: Map<int32, int32>;
+    curve_map: Map<int32, int32>;
+    pose_node_map: Map<int32, int32>;
+    first_curve_times: List<int64>;
+    first_curve_set: bool;
+    total_keys: int32;
+    total_cluster_entries: int32;
+    total_verts: int32;
+    total_tris: int32;
+    key_min_ticks: int64;
+    key_max_ticks: int64;
+    w_min: float64;
+    w_max: float64;
+    w_sum_min: float64;
+    w_sum_max: float64;
+    w_max_err: float64;
+    w_unweighted: int32;
+    w_weighted: int32;
+    w_skinned_geos: int32;
+    w_normalized: bool;
+    bind_complete: bool;
+
+    fn fail(msg: string) {
+        if (self.errors.Len() < MAX_ERRORS) { self.errors.Push(msg); }
+    }
+
+    fn object_exists(id: int32) -> bool {
+        if (self.model_map.Has(id)) { return true; }
+        if (self.geo_map.Has(id)) { return true; }
+        if (self.mat_map.Has(id)) { return true; }
+        if (self.cluster_map.Has(id)) { return true; }
+        if (self.pose_map.Has(id)) { return true; }
+        if (self.stack_map.Has(id)) { return true; }
+        if (self.layer_map.Has(id)) { return true; }
+        if (self.cnode_map.Has(id)) { return true; }
+        if (self.curve_map.Has(id)) { return true; }
+        return false;
+    }
+
+    fn claim_id(id: int32, kind: string) -> bool {
+        if (id <= 0) { self.fail(kind + " object id must be positive"); return false; }
+        if (self.ids.Has(id)) { self.fail("duplicate object id: " + ToString(id)); return false; }
+        self.ids.Set(id, true);
+        return true;
+    }
+
+    pub fn run(text: string) {
+        let rawBytes = text.AsBytes();
+        if (rawBytes.Len() > MAX_TEXT_BYTES) { self.fail("FBX text exceeds 33554432 bytes"); return; }
+        if (text.Trim() == "") { self.fail("empty FBX text"); return; }
+        let raw = text.Split("\n");
+        let lines: List<string> = List.New();
+        for i in 0..raw.Len() { lines.Push(raw.Get(i).Trim()); }
+        var first = "";
+        for i in 0..lines.Len() {
+            let t = lines.Get(i);
+            if (t == "") { continue; }
+            first = t;
+            break;
+        }
+        if (first.StartsWith("; FBX 7.4.0")) { self.header_ok = true; }
+        else { self.fail("expected ; FBX 7.4.0 header"); }
+        var i = 0;
+        while (i < lines.Len()) {
+            let t = lines.Get(i);
+            i += 1;
+            if (t == "" || t.StartsWith(";")) { continue; }
+            if (t.StartsWith("FBXHeaderExtension:")) {
+                if (!t.EndsWith(lbrace())) { self.fail("expected block after FBXHeaderExtension"); continue; }
+                let blk = collect_block(lines, i, t);
+                i = blk.next;
+                if (!blk.closed) { self.fail("unterminated FBXHeaderExtension block"); }
+                self.header_block = true;
+                self.parse_header_block(blk.lines);
+                continue;
+            }
+            if (t.StartsWith("GlobalSettings:")) {
+                if (!t.EndsWith(lbrace())) { self.fail("expected block after GlobalSettings"); continue; }
+                let blk = collect_block(lines, i, t);
+                i = blk.next;
+                if (!blk.closed) { self.fail("unterminated GlobalSettings block"); }
+                continue;
+            }
+            if (t.StartsWith("Objects:")) {
+                if (self.has_objects) { self.fail("duplicate Objects section"); }
+                if (!t.EndsWith(lbrace())) { self.fail("expected block after Objects"); continue; }
+                let blk = collect_block(lines, i, t);
+                i = blk.next;
+                if (!blk.closed) { self.fail("unterminated Objects block"); }
+                self.has_objects = true;
+                self.parse_objects(blk.lines);
+                continue;
+            }
+            if (t.StartsWith("Connections:")) {
+                if (self.has_connections) { self.fail("duplicate Connections section"); }
+                if (!t.EndsWith(lbrace())) { self.fail("expected block after Connections"); continue; }
+                let blk = collect_block(lines, i, t);
+                i = blk.next;
+                if (!blk.closed) { self.fail("unterminated Connections block"); }
+                self.has_connections = true;
+                self.parse_connections(blk.lines);
+                continue;
+            }
+            if (t.StartsWith("Takes:")) {
+                if (self.has_takes) { self.fail("duplicate Takes section"); }
+                if (!t.EndsWith(lbrace())) { self.fail("expected block after Takes"); continue; }
+                let blk = collect_block(lines, i, t);
+                i = blk.next;
+                if (!blk.closed) { self.fail("unterminated Takes block"); }
+                self.has_takes = true;
+                self.parse_takes(blk.lines);
+                continue;
+            }
+            self.fail("unexpected top-level line: " + brief(t));
+        }
+        if (!self.header_block) { self.fail("missing FBXHeaderExtension"); }
+        if (self.version != 7400) { self.fail("FBXVersion must be 7400 (FBX 7.4)"); }
+        if (!self.has_objects) { self.fail("missing Objects section"); }
+        if (!self.has_connections) { self.fail("missing Connections section"); }
+        if (!self.has_takes) { self.fail("missing Takes section"); }
+        self.analyze();
+    }
+
+    fn parse_header_block(body: List<string>) {
+        var found = false;
+        for i in 0..body.Len() {
+            let t = body.Get(i).Trim();
+            if (t.StartsWith("FBXVersion:")) {
+                let s = after_colon(t);
+                let n = parse_i64_tok(s, 1000000);
+                if (!n.ok) { self.fail("invalid FBXVersion"); }
+                else {
+                    self.version = n.value as int32;
+                    found = true;
+                }
+            }
+        }
+        if (!found) { self.fail("missing FBXVersion"); }
+    }
+
+    fn parse_objects(body: List<string>) {
+        var i = 0;
+        while (i < body.Len()) {
+            let t = body.Get(i).Trim();
+            if (t == "" || t.StartsWith(";") || t == rbrace()) { i += 1; continue; }
+            if (!is_object_line(t)) {
+                self.fail("unexpected line in Objects: " + brief(t));
+                i += 1;
+                continue;
+            }
+            let hr = parse_header(t);
+            let blk = collect_block(body, i + 1, t);
+            if (!blk.closed) { self.fail("unterminated object block: " + brief(t)); }
+            i = blk.next;
+            if (!hr.ok) { self.fail(hr.error); continue; }
+            if (!self.claim_id(hr.id, hr.kind)) { continue; }
+            if (hr.kind == "Model") { self.parse_model(hr, blk.lines); }
+            else if (hr.kind == "Geometry") { self.parse_geometry(hr, blk.lines); }
+            else if (hr.kind == "Material") { self.parse_material(hr, blk.lines); }
+            else if (hr.kind == "Deformer") { self.parse_cluster(hr, blk.lines); }
+            else if (hr.kind == "Pose") { self.parse_pose(hr, blk.lines); }
+            else if (hr.kind == "AnimationStack") { self.parse_stack(hr, blk.lines); }
+            else if (hr.kind == "AnimationLayer") { self.parse_layer(hr, blk.lines); }
+            else if (hr.kind == "AnimationCurveNode") { self.parse_cnode(hr, blk.lines); }
+            else if (hr.kind == "AnimationCurve") { self.parse_curve(hr, blk.lines); }
+            else { self.fail("unsupported object kind: " + hr.kind); }
+        }
+    }
+
+    fn parse_model(hr: HeaderRow, body: List<string>) {
+        if (hr.subtype != "LimbNode" && hr.subtype != "Mesh") {
+            self.fail("Model " + hr.name + ": unsupported subtype " + hr.subtype);
+            return;
+        }
+        if (!parsed_name_ok(hr.name)) { self.fail("Model has an invalid name"); return; }
+        let row = new ModelRow {
+            id: hr.id, kind: hr.subtype, name: hr.name,
+            tx: 0.0, ty: 0.0, tz: 0.0, parent: -2, linked_geom: -1, linked_mat: -1, bone_index: -1
+        };
+        for j in 0..body.Len() {
+            let t = body.Get(j).Trim();
+            if (prop_name(t) == "Lcl Translation") {
+                let tail = prop_tail(t, 3);
+                if (tail.Len() != 3) {
+                    self.fail("Model " + hr.name + ": Lcl Translation expects 3 numbers");
+                } else {
+                    let fx = parse_f64_tok(tail.Get(0), MAX_VALUE);
+                    let fy = parse_f64_tok(tail.Get(1), MAX_VALUE);
+                    let fz = parse_f64_tok(tail.Get(2), MAX_VALUE);
+                    if (!fx.ok || !fy.ok || !fz.ok) {
+                        self.fail("Model " + hr.name + ": Lcl Translation has invalid numbers");
+                    } else {
+                        row.tx = fx.value;
+                        row.ty = fy.value;
+                        row.tz = fz.value;
+                    }
+                }
+                break;
+            }
+        }
+        let idx = self.models.Len();
+        self.model_map.Set(hr.id, idx);
+        self.models.Push(row);
+    }
+
+    fn parse_geometry(hr: HeaderRow, body: List<string>) {
+        if (hr.subtype != "Mesh") { self.fail("Geometry " + hr.name + ": unsupported subtype " + hr.subtype); return; }
+        if (!parsed_name_ok(hr.name)) { self.fail("Geometry has an invalid name"); return; }
+        let verts = find_array(body, "Vertices");
+        if (!verts.found) { self.fail("Geometry " + hr.name + ": missing Vertices"); return; }
+        if (verts.error != "") { self.fail("Geometry " + hr.name + ": Vertices: " + verts.error); return; }
+        if (verts.declared < 3 || verts.declared % 3 != 0) {
+            self.fail("Geometry " + hr.name + ": vertices count must be a positive multiple of 3");
+            return;
+        }
+        let vcount = verts.declared / 3;
+        if (vcount > MAX_MESH_VERTS) { self.fail("Geometry " + hr.name + ": too many vertices"); return; }
+        for k in 0..verts.tokens.Len() {
+            let fv = parse_f64_tok(verts.tokens.Get(k), MAX_VALUE);
+            if (!fv.ok) { self.fail("Geometry " + hr.name + ": invalid vertex coordinate"); return; }
+        }
+        let poly = find_array(body, "PolygonVertexIndex");
+        if (!poly.found) { self.fail("Geometry " + hr.name + ": missing PolygonVertexIndex"); return; }
+        if (poly.error != "") { self.fail("Geometry " + hr.name + ": PolygonVertexIndex: " + poly.error); return; }
+        if (poly.declared < 3 || poly.declared % 3 != 0) {
+            self.fail("Geometry " + hr.name + ": polygon index count must be a positive multiple of 3");
+            return;
+        }
+        let corners = poly.declared;
+        let tris = corners / 3;
+        if (tris > MAX_MESH_TRIS) { self.fail("Geometry " + hr.name + ": too many triangles"); return; }
+        for k in 0..poly.tokens.Len() {
+            let iv = parse_i64_tok(poly.tokens.Get(k), 2147483647);
+            if (!iv.ok) { self.fail("Geometry " + hr.name + ": invalid polygon index"); return; }
+            let raw = iv.value as int32;
+            var vi = raw;
+            if (k % 3 == 2) {
+                if (raw >= 0) { self.fail("Geometry " + hr.name + ": final triangle corner must be negative"); return; }
+                vi = -1 - raw;
+            } else if (raw < 0) {
+                self.fail("Geometry " + hr.name + ": non-final triangle corner must be non-negative");
+                return;
+            }
+            if (vi < 0 || vi >= vcount) {
+                self.fail("Geometry " + hr.name + ": polygon index out of range");
+                return;
+            }
+        }
+        var has_uv = false;
+        var uv_values = 0;
+        let uv = find_array(body, "UV");
+        if (uv.found) {
+            if (uv.error != "") { self.fail("Geometry " + hr.name + ": UV: " + uv.error); return; }
+            if (uv.declared % 2 != 0) { self.fail("Geometry " + hr.name + ": UV count must be even"); return; }
+            if (uv.declared / 2 != corners) { self.fail("Geometry " + hr.name + ": UV corners must match triangles"); return; }
+            for k in 0..uv.tokens.Len() {
+                let fv = parse_f64_tok(uv.tokens.Get(k), MAX_VALUE);
+                if (!fv.ok) { self.fail("Geometry " + hr.name + ": invalid UV value"); return; }
+            }
+            has_uv = true;
+            uv_values = uv.declared;
+        }
+        let nrm = find_array(body, "Normals");
+        if (nrm.found) {
+            if (nrm.error != "") { self.fail("Geometry " + hr.name + ": Normals: " + nrm.error); return; }
+            if (nrm.declared != corners * 3) { self.fail("Geometry " + hr.name + ": normals count must be 3 per corner"); return; }
+            for k in 0..nrm.tokens.Len() {
+                let fv = parse_f64_tok(nrm.tokens.Get(k), MAX_VALUE);
+                if (!fv.ok) { self.fail("Geometry " + hr.name + ": invalid normal value"); return; }
+            }
+        }
+        if (self.total_verts + vcount > MAX_TOTAL_VERTS) { self.fail("total vertices exceed limit"); return; }
+        if (self.total_tris + tris > MAX_TOTAL_TRIS) { self.fail("total triangles exceed limit"); return; }
+        self.total_verts += vcount;
+        self.total_tris += tris;
+        let idx = self.geos.Len();
+        let row = new GeoRow {
+            id: hr.id, name: hr.name, vcount: vcount, tris: tris, corners: corners,
+            uv_values: uv_values, has_uv: has_uv
+        };
+        self.geo_map.Set(hr.id, idx);
+        self.geos.Push(row);
+    }
+
+    fn parse_material(hr: HeaderRow, body: List<string>) {
+        if (!parsed_name_ok(hr.name)) { self.fail("Material has an invalid name"); return; }
+        let row = new MatRow {
+            id: hr.id, name: hr.name, r: 0.0, g: 0.0, b: 0.0, metallic: 0.0, roughness: 0.0
+        };
+        for j in 0..body.Len() {
+            let t = body.Get(j).Trim();
+            let pn = prop_name(t);
+            if (pn == "DiffuseColor") {
+                let tail = prop_tail(t, 3);
+                if (tail.Len() != 3) { self.fail("Material " + hr.name + ": DiffuseColor expects 3 numbers"); }
+                else {
+                    let fr = parse_f64_tok(tail.Get(0), MAX_VALUE);
+                    let fg = parse_f64_tok(tail.Get(1), MAX_VALUE);
+                    let fb = parse_f64_tok(tail.Get(2), MAX_VALUE);
+                    if (!fr.ok || !fg.ok || !fb.ok) { self.fail("Material " + hr.name + ": invalid DiffuseColor"); }
+                    else { row.r = fr.value; row.g = fg.value; row.b = fb.value; }
+                }
+            } else if (pn == "Metallic") {
+                let fm = parse_f64_tok(prop_last(t), MAX_VALUE);
+                if (!fm.ok) { self.fail("Material " + hr.name + ": invalid Metallic"); }
+                else { row.metallic = fm.value; }
+            } else if (pn == "Roughness") {
+                let fr = parse_f64_tok(prop_last(t), MAX_VALUE);
+                if (!fr.ok) { self.fail("Material " + hr.name + ": invalid Roughness"); }
+                else { row.roughness = fr.value; }
+            }
+        }
+        let idx = self.mats.Len();
+        self.mat_map.Set(hr.id, idx);
+        self.mats.Push(row);
+    }
+
+    fn parse_cluster(hr: HeaderRow, body: List<string>) {
+        if (hr.subtype != "Cluster") { self.fail("Deformer " + hr.name + ": unsupported subtype " + hr.subtype); return; }
+        let idxArr = find_array(body, "Indexes");
+        let wArr = find_array(body, "Weights");
+        if (!idxArr.found || !wArr.found) { self.fail("Cluster " + hr.name + ": missing Indexes or Weights"); return; }
+        if (idxArr.error != "") { self.fail("Cluster " + hr.name + ": Indexes: " + idxArr.error); return; }
+        if (wArr.error != "") { self.fail("Cluster " + hr.name + ": Weights: " + wArr.error); return; }
+        if (idxArr.declared != wArr.declared) { self.fail("Cluster " + hr.name + ": Indexes and Weights counts differ"); return; }
+        let trans = find_array(body, "Transform");
+        let link = find_array(body, "TransformLink");
+        if (!trans.found || !link.found) { self.fail("Cluster " + hr.name + ": missing Transform or TransformLink"); return; }
+        if (trans.error != "") { self.fail("Cluster " + hr.name + ": Transform: " + trans.error); return; }
+        if (link.error != "") { self.fail("Cluster " + hr.name + ": TransformLink: " + link.error); return; }
+        if (trans.declared != 16 || link.declared != 16) { self.fail("Cluster " + hr.name + ": matrix arrays must have 16 values"); return; }
+        for k in 0..trans.tokens.Len() {
+            let fv = parse_f64_tok(trans.tokens.Get(k), MAX_VALUE);
+            if (!fv.ok) { self.fail("Cluster " + hr.name + ": invalid Transform matrix value"); return; }
+        }
+        for k in 0..link.tokens.Len() {
+            let fv = parse_f64_tok(link.tokens.Get(k), MAX_VALUE);
+            if (!fv.ok) { self.fail("Cluster " + hr.name + ": invalid TransformLink matrix value"); return; }
+        }
+        let count = idxArr.declared;
+        if (count < 1) { self.fail("Cluster " + hr.name + ": empty weight cluster"); return; }
+        if (self.total_cluster_entries + count > MAX_CLUSTER_ENTRIES) { self.fail("too many cluster weights"); return; }
+        let indexes: List<int32> = List.New();
+        let weights: List<float64> = List.New();
+        var wmin = 1.0;
+        var wmax = 0.0;
+        for k in 0..count {
+            let iv = parse_i64_tok(idxArr.tokens.Get(k), 2147483647);
+            if (!iv.ok) { self.fail("Cluster " + hr.name + ": invalid vertex index"); return; }
+            let vi = iv.value as int32;
+            if (vi < 0) { self.fail("Cluster " + hr.name + ": negative vertex index"); return; }
+            let fv = parse_f64_tok(wArr.tokens.Get(k), 1.000001);
+            if (!fv.ok) { self.fail("Cluster " + hr.name + ": weight is not a bounded number"); return; }
+            if (fv.value < 0.0 || fv.value > 1.000001) { self.fail("Cluster " + hr.name + ": weight out of range"); return; }
+            if (fv.value < wmin) { wmin = fv.value; }
+            if (fv.value > wmax) { wmax = fv.value; }
+            indexes.Push(vi);
+            weights.Push(fv.value);
+        }
+        self.total_cluster_entries += count;
+        let idx = self.clusters.Len();
+        let row = new ClusterRow {
+            id: hr.id, name: hr.name, indexes: indexes, weights: weights,
+            mesh_geo: -1, bone_model: -1, wmin: wmin, wmax: wmax
+        };
+        self.cluster_map.Set(hr.id, idx);
+        self.clusters.Push(row);
+    }
+
+    fn parse_pose(hr: HeaderRow, body: List<string>) {
+        if (hr.subtype != "BindPose") { self.fail("Pose " + hr.name + ": unsupported subtype " + hr.subtype); return; }
+        let nodes: List<int32> = List.New();
+        var declared = -1;
+        var parsed = 0;
+        var i = 0;
+        while (i < body.Len()) {
+            let t = body.Get(i).Trim();
+            if (t.StartsWith("NbPoseNodes:")) {
+                let iv = parse_i64_tok(after_colon(t), 100000);
+                if (!iv.ok) { self.fail("Pose " + hr.name + ": invalid NbPoseNodes"); }
+                else { declared = iv.value as int32; }
+                i += 1;
+                continue;
+            }
+            if (t.StartsWith("PoseNode:")) {
+                if (!t.EndsWith(lbrace())) { self.fail("Pose " + hr.name + ": PoseNode missing block"); i += 1; continue; }
+                let blk = collect_block(body, i + 1, t);
+                if (!blk.closed) { self.fail("Pose " + hr.name + ": unterminated PoseNode"); }
+                i = blk.next;
+                parsed += 1;
+                var node_id = -1;
+                for j in 0..blk.lines.Len() {
+                    let ln = blk.lines.Get(j).Trim();
+                    if (ln.StartsWith("Node:")) {
+                        let iv = parse_i64_tok(after_colon(ln), 2147483647);
+                        if (!iv.ok) { self.fail("Pose " + hr.name + ": invalid PoseNode Node id"); }
+                        else { node_id = iv.value as int32; }
+                    }
+                }
+                let mat = find_array(blk.lines, "Matrix");
+                if (node_id < 0 || !mat.found || mat.error != "" || mat.declared != 16) {
+                    self.fail("Pose " + hr.name + ": PoseNode requires Node and 16-value Matrix");
+                    continue;
+                }
+                var vals: List<float64> = List.New();
+                var bad = false;
+                for k in 0..mat.tokens.Len() {
+                    let fv = parse_f64_tok(mat.tokens.Get(k), MAX_VALUE);
+                    if (!fv.ok) { bad = true; break; }
+                    vals.Push(fv.value);
+                }
+                if (bad || vals.Len() != 16) {
+                    self.fail("Pose " + hr.name + ": invalid PoseNode Matrix");
+                    continue;
+                }
+                let nidx = self.pose_nodes.Len();
+                let row = new PoseNodeRow { id: node_id, tx: vals.Get(12), ty: vals.Get(13), tz: vals.Get(14) };
+                self.pose_nodes.Push(row);
+                nodes.Push(nidx);
+                continue;
+            }
+            i += 1;
+        }
+        if (declared < 0) { self.fail("Pose " + hr.name + ": missing NbPoseNodes"); }
+        else if (declared != parsed) { self.fail("Pose " + hr.name + ": NbPoseNodes does not match PoseNode count"); }
+        let idx = self.poses.Len();
+        let row = new PoseRow { id: hr.id, name: hr.name, subtype: hr.subtype, declared: declared, nodes: nodes };
+        self.pose_map.Set(hr.id, idx);
+        self.poses.Push(row);
+    }
+
+    fn parse_stack(hr: HeaderRow, body: List<string>) {
+        var fps = -1;
+        var fps_found = false;
+        var loop = false;
+        var loop_found = false;
+        var ticks: int64 = -1;
+        var tick_found = false;
+        for i in 0..body.Len() {
+            let t = body.Get(i).Trim();
+            let pn = prop_name(t);
+            if (pn == "vbuilder_fps") {
+                let iv = parse_i64_tok(prop_last(t), 1000);
+                if (!iv.ok) { self.fail("AnimationStack " + hr.name + ": invalid fps"); }
+                else { fps = iv.value as int32; fps_found = true; }
+            } else if (pn == "vbuilder_loop") {
+                let iv = parse_i64_tok(prop_last(t), 1);
+                if (!iv.ok || iv.value < 0 || iv.value > 1) { self.fail("AnimationStack " + hr.name + ": invalid loop flag"); }
+                else { loop = iv.value == 1; loop_found = true; }
+            } else if (pn == "LocalStop") {
+                let iv = parse_i64_tok(prop_last(t), MAX_TICKS);
+                if (!iv.ok || iv.value < 0) { self.fail("AnimationStack " + hr.name + ": invalid LocalStop"); }
+                else { ticks = iv.value; tick_found = true; }
+            }
+        }
+        if (!fps_found || fps < 1 || fps > 120) { self.fail("AnimationStack " + hr.name + ": fps missing or out of range"); }
+        if (!loop_found) { self.fail("AnimationStack " + hr.name + ": missing vbuilder_loop"); }
+        if (!tick_found) { self.fail("AnimationStack " + hr.name + ": missing LocalStop"); }
+        let idx = self.stacks.Len();
+        let row = new StackRow { id: hr.id, name: hr.name, fps: fps, loop: loop, ticks: ticks };
+        self.stack_map.Set(hr.id, idx);
+        self.stacks.Push(row);
+    }
+
+    fn parse_layer(hr: HeaderRow, body: List<string>) {
+        let idx = self.layers.Len();
+        let row = new LayerRow { id: hr.id, name: hr.name, stack: -1 };
+        self.layer_map.Set(hr.id, idx);
+        self.layers.Push(row);
+    }
+
+    fn parse_cnode(hr: HeaderRow, body: List<string>) {
+        let idx = self.cnodes.Len();
+        let row = new CNodeRow { id: hr.id, name: hr.name, layer: -1, target_model: -1, property: "" };
+        self.cnode_map.Set(hr.id, idx);
+        self.cnodes.Push(row);
+    }
+
+    fn parse_curve(hr: HeaderRow, body: List<string>) {
+        let kt = find_array(body, "KeyTime");
+        let kv = find_array(body, "KeyValueFloat");
+        if (!kt.found || !kv.found) { self.fail("AnimationCurve " + hr.name + ": missing KeyTime or KeyValueFloat"); return; }
+        if (kt.error != "") { self.fail("AnimationCurve " + hr.name + ": KeyTime: " + kt.error); return; }
+        if (kv.error != "") { self.fail("AnimationCurve " + hr.name + ": KeyValueFloat: " + kv.error); return; }
+        if (kt.declared != kv.declared) { self.fail("AnimationCurve " + hr.name + ": key time/value counts differ"); return; }
+        let count = kt.declared;
+        if (count < 1 || count > MAX_KEYS_PER_CURVE) { self.fail("AnimationCurve " + hr.name + ": key count out of range"); return; }
+        if (self.total_keys + count > MAX_TOTAL_KEYS) { self.fail("animation exceeds maximum total keys"); return; }
+        var prev_tick: int64 = -1;
+        var first_tick: int64 = 0;
+        var last_tick: int64 = 0;
+        let times: List<int64> = List.New();
+        for k in 0..count {
+            let iv = parse_i64_tok(kt.tokens.Get(k), MAX_TICKS);
+            if (!iv.ok || iv.value < 0) { self.fail("AnimationCurve " + hr.name + ": invalid key time"); return; }
+            if (iv.value < prev_tick) { self.fail("AnimationCurve " + hr.name + ": key times must be ascending"); return; }
+            prev_tick = iv.value;
+            if (k == 0) { first_tick = iv.value; }
+            last_tick = iv.value;
+            times.Push(iv.value);
+            let fv = parse_f64_tok(kv.tokens.Get(k), MAX_VALUE);
+            if (!fv.ok) { self.fail("AnimationCurve " + hr.name + ": invalid key value"); return; }
+        }
+        if (!self.first_curve_set) {
+            for k in 0..times.Len() { self.first_curve_times.Push(times.Get(k)); }
+            self.first_curve_set = true;
+        }
+        if (self.key_min_ticks < 0 || first_tick < self.key_min_ticks) { self.key_min_ticks = first_tick; }
+        if (last_tick > self.key_max_ticks) { self.key_max_ticks = last_tick; }
+        self.total_keys += count;
+        let idx = self.curves.Len();
+        let row = new CurveRow {
+            id: hr.id, key_count: count, first_ticks: first_tick, last_ticks: last_tick,
+            node_index: -1, channel: ""
+        };
+        self.curve_map.Set(hr.id, idx);
+        self.curves.Push(row);
+    }
+
+    fn parse_connections(body: List<string>) {
+        for i in 0..body.Len() {
+            let t = body.Get(i).Trim();
+            if (t == "" || t.StartsWith(";") || t == rbrace() || t == lbrace()) { continue; }
+            if (!t.StartsWith("C:")) { self.fail("unexpected line in Connections: " + brief(t)); continue; }
+            let rest = t.Substr(2, t.Len() - 2).Trim();
+            let comma = rest.IndexOf(",");
+            if (comma < 0) { self.fail("malformed connection line: " + brief(t)); continue; }
+            let kindPart = rest.Substr(0, comma).Trim();
+            let ks = parse_quoted(kindPart, 0);
+            if (!ks.ok) { self.fail("connection kind must be quoted"); continue; }
+            if (ks.value != "OO" && ks.value != "OP") { self.fail("unsupported connection kind: " + ks.value); continue; }
+            let after = rest.Substr(comma + 1, rest.Len() - comma - 1);
+            let parts = after.Split(",");
+            if (ks.value == "OO") {
+                if (parts.Len() != 2) { self.fail("OO connection expects source and target"); continue; }
+                let a = parse_i64_tok(parts.Get(0), 2147483647);
+                let b = parse_i64_tok(parts.Get(1), 2147483647);
+                if (!a.ok || !b.ok) { self.fail("connection ids must be integers"); continue; }
+                let src = a.value as int32;
+                let dst = b.value as int32;
+                self.conns.Push(new ConnRow { kind: "OO", src: src, dst: dst, prop: "" });
+            } else {
+                if (parts.Len() != 3) { self.fail("OP connection expects source, target and property"); continue; }
+                let a = parse_i64_tok(parts.Get(0), 2147483647);
+                let b = parse_i64_tok(parts.Get(1), 2147483647);
+                if (!a.ok || !b.ok) { self.fail("connection ids must be integers"); continue; }
+                let ps = parse_quoted(parts.Get(2), 0);
+                if (!ps.ok) { self.fail("OP connection property must be quoted"); continue; }
+                let src = a.value as int32;
+                let dst = b.value as int32;
+                self.conns.Push(new ConnRow { kind: "OP", src: src, dst: dst, prop: ps.value });
+            }
+        }
+    }
+
+    fn parse_take_body(name: string, body: List<string>) -> TakeRow {
+        var ls = -1.0;
+        var le = -1.0;
+        var rs = -1.0;
+        var re = -1.0;
+        var have_l = false;
+        var have_r = false;
+        for i in 0..body.Len() {
+            let t = body.Get(i).Trim();
+            if (t.StartsWith("LocalTime:")) {
+                let pair = parse_time_pair(after_colon(t));
+                if (!pair.ok) { self.fail("Take " + name + ": invalid LocalTime"); }
+                else { ls = pair.a; le = pair.b; have_l = true; }
+            } else if (t.StartsWith("ReferenceTime:")) {
+                let pair = parse_time_pair(after_colon(t));
+                if (!pair.ok) { self.fail("Take " + name + ": invalid ReferenceTime"); }
+                else { rs = pair.a; re = pair.b; have_r = true; }
+            }
+        }
+        if (!have_l) { self.fail("Take " + name + ": missing LocalTime"); }
+        if (!have_r) { self.fail("Take " + name + ": missing ReferenceTime"); }
+        return new TakeRow { name: name, start: ls, end: le, ref_start: rs, ref_end: re };
+    }
+
+    fn parse_takes(body: List<string>) {
+        var i = 0;
+        while (i < body.Len()) {
+            let t = body.Get(i).Trim();
+            if (t == "" || t.StartsWith(";") || t == rbrace() || t == lbrace()) { i += 1; continue; }
+            if (t.StartsWith("Current:")) {
+                let rs = parse_quoted(after_colon(t), 0);
+                if (!rs.ok) { self.fail("Takes Current: " + rs.error); }
+                else { self.take_current = rs.value; self.take_current_found = true; }
+                i += 1;
+                continue;
+            }
+            if (t.StartsWith("Take:")) {
+                if (!t.EndsWith(lbrace())) { self.fail("Take line missing block"); i += 1; continue; }
+                let after = t.Substr(5, t.Len() - 5);
+                let rs = parse_quoted(after, 0);
+                let blk = collect_block(body, i + 1, t);
+                if (!blk.closed) { self.fail("unterminated Take block"); }
+                i = blk.next;
+                if (!rs.ok) { self.fail("Take name: " + rs.error); continue; }
+                let tr = self.parse_take_body(rs.value, blk.lines);
+                self.takes.Push(tr);
+                continue;
+            }
+            self.fail("unexpected line in Takes: " + brief(t));
+            i += 1;
+        }
+    }
+
+    fn conn_model(c: ConnRow) {
+        let mi = self.model_map.Get(c.src);
+        let m = self.models.Get(mi);
+        if (c.kind != "OO") { self.fail("Model " + m.name + ": connection must be OO"); return; }
+        if (m.kind == "LimbNode") {
+            if (c.dst == 0) {
+                if (m.parent != -2) { self.fail("LimbNode " + m.name + ": duplicate parent connection"); return; }
+                m.parent = -1;
+            } else if (self.model_map.Has(c.dst)) {
+                let pi = self.model_map.Get(c.dst);
+                let p = self.models.Get(pi);
+                if (p.kind != "LimbNode") { self.fail("LimbNode " + m.name + ": parent must be a LimbNode or 0"); return; }
+                if (m.parent != -2) { self.fail("LimbNode " + m.name + ": duplicate parent connection"); return; }
+                m.parent = pi;
+            } else {
+                self.fail("LimbNode " + m.name + ": parent target must be a LimbNode or 0");
+            }
+        } else if (m.kind == "Mesh") {
+            if (c.dst != 0) { self.fail("Mesh model " + m.name + ": expected root connection to 0"); }
+        }
+    }
+
+    fn conn_geo(c: ConnRow) {
+        let gi = self.geo_map.Get(c.src);
+        if (c.kind != "OO") { self.fail("Geometry connection must be OO"); return; }
+        if (!self.model_map.Has(c.dst)) { self.fail("Geometry must connect to a Mesh model"); return; }
+        let mi = self.model_map.Get(c.dst);
+        let m = self.models.Get(mi);
+        if (m.kind != "Mesh") { self.fail("Geometry must connect to a Mesh model"); return; }
+        if (m.linked_geom >= 0) { self.fail("Mesh model " + m.name + ": duplicate Geometry connection"); return; }
+        m.linked_geom = gi;
+    }
+
+    fn conn_mat(c: ConnRow) {
+        if (c.kind != "OO") { self.fail("Material connection must be OO"); return; }
+        if (!self.model_map.Has(c.dst)) { self.fail("Material must connect to a Mesh model"); return; }
+        let mi = self.model_map.Get(c.dst);
+        let m = self.models.Get(mi);
+        if (m.kind != "Mesh") { self.fail("Material must connect to a Mesh model"); return; }
+        if (m.linked_mat >= 0) { self.fail("Mesh model " + m.name + ": duplicate Material connection"); return; }
+        m.linked_mat = self.mat_map.Get(c.src);
+    }
+
+    fn conn_cluster(c: ConnRow) {
+        let ci = self.cluster_map.Get(c.src);
+        let cr = self.clusters.Get(ci);
+        if (c.kind != "OO") { self.fail("Cluster connection must be OO"); return; }
+        if (self.geo_map.Has(c.dst)) {
+            if (cr.mesh_geo >= 0) { self.fail("Cluster " + cr.name + ": duplicate Geometry connection"); return; }
+            cr.mesh_geo = self.geo_map.Get(c.dst);
+            return;
+        }
+        if (self.model_map.Has(c.dst)) {
+            let mi = self.model_map.Get(c.dst);
+            let m = self.models.Get(mi);
+            if (m.kind != "LimbNode") { self.fail("Cluster " + cr.name + ": bone target must be a LimbNode"); return; }
+            if (cr.bone_model >= 0) { self.fail("Cluster " + cr.name + ": duplicate LimbNode connection"); return; }
+            cr.bone_model = mi;
+            return;
+        }
+        self.fail("Cluster " + cr.name + ": connection must target Geometry or LimbNode");
+    }
+
+    fn conn_stack(c: ConnRow) {
+        if (c.kind != "OO" || c.dst != 0) { self.fail("AnimationStack must connect OO to 0"); }
+    }
+
+    fn conn_layer(c: ConnRow) {
+        let li = self.layer_map.Get(c.src);
+        let lr = self.layers.Get(li);
+        if (c.kind != "OO") { self.fail("AnimationLayer connection must be OO"); return; }
+        if (!self.stack_map.Has(c.dst)) { self.fail("AnimationLayer must connect to an AnimationStack"); return; }
+        if (lr.stack >= 0) { self.fail("AnimationLayer " + lr.name + ": duplicate AnimationStack connection"); return; }
+        lr.stack = self.stack_map.Get(c.dst);
+    }
+
+    fn conn_cnode(c: ConnRow) {
+        let ni = self.cnode_map.Get(c.src);
+        let nr = self.cnodes.Get(ni);
+        if (c.kind == "OO") {
+            if (!self.layer_map.Has(c.dst)) { self.fail("AnimationCurveNode must connect OO to an AnimationLayer"); return; }
+            if (nr.layer >= 0) { self.fail("AnimationCurveNode " + nr.name + ": duplicate layer connection"); return; }
+            nr.layer = self.layer_map.Get(c.dst);
+            return;
+        }
+        if (c.kind == "OP") {
+            if (!self.model_map.Has(c.dst)) { self.fail("AnimationCurveNode target must be a LimbNode"); return; }
+            let mi = self.model_map.Get(c.dst);
+            let m = self.models.Get(mi);
+            if (m.kind != "LimbNode") { self.fail("AnimationCurveNode target must be a LimbNode"); return; }
+            if (c.prop != "Lcl Rotation" && c.prop != "Lcl Translation") {
+                self.fail("AnimationCurveNode property must be Lcl Rotation or Lcl Translation");
+                return;
+            }
+            if (nr.target_model >= 0) { self.fail("AnimationCurveNode " + nr.name + ": duplicate target connection"); return; }
+            nr.target_model = mi;
+            nr.property = c.prop;
+            return;
+        }
+        self.fail("AnimationCurveNode has unsupported connection");
+    }
+
+    fn conn_curve(c: ConnRow) {
+        let ri = self.curve_map.Get(c.src);
+        let rr = self.curves.Get(ri);
+        if (c.kind != "OP") { self.fail("AnimationCurve must connect OP to an AnimationCurveNode"); return; }
+        if (!self.cnode_map.Has(c.dst)) { self.fail("AnimationCurve must connect to an AnimationCurveNode"); return; }
+        if (c.prop != "d|X" && c.prop != "d|Y" && c.prop != "d|Z") {
+            self.fail("AnimationCurve channel must be d|X, d|Y or d|Z");
+            return;
+        }
+        if (rr.node_index >= 0) { self.fail("AnimationCurve duplicate node connection"); return; }
+        rr.node_index = self.cnode_map.Get(c.dst);
+        rr.channel = c.prop;
+    }
+
+    fn conn_pose(c: ConnRow) {
+        if (c.kind != "OO" || c.dst != 0) { self.fail("Pose must connect OO to 0"); }
+    }
+
+    fn analyze_connections() {
+        for i in 0..self.conns.Len() {
+            let c = self.conns.Get(i);
+            if (!self.object_exists(c.src)) { self.fail("connection references unknown source id " + ToString(c.src)); continue; }
+            if (c.dst != 0 && !self.object_exists(c.dst)) { self.fail("connection references unknown target id " + ToString(c.dst)); continue; }
+            if (self.model_map.Has(c.src)) { self.conn_model(c); continue; }
+            if (self.geo_map.Has(c.src)) { self.conn_geo(c); continue; }
+            if (self.mat_map.Has(c.src)) { self.conn_mat(c); continue; }
+            if (self.cluster_map.Has(c.src)) { self.conn_cluster(c); continue; }
+            if (self.stack_map.Has(c.src)) { self.conn_stack(c); continue; }
+            if (self.layer_map.Has(c.src)) { self.conn_layer(c); continue; }
+            if (self.cnode_map.Has(c.src)) { self.conn_cnode(c); continue; }
+            if (self.curve_map.Has(c.src)) { self.conn_curve(c); continue; }
+            if (self.pose_map.Has(c.src)) { self.conn_pose(c); continue; }
+        }
+    }
+
+    fn analyze_models() {
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind == "LimbNode") {
+                if (m.parent == -2) { self.fail("LimbNode " + m.name + ": missing parent/root connection"); }
+            } else if (m.kind == "Mesh") {
+                if (m.linked_geom < 0) { self.fail("Mesh model " + m.name + ": missing Geometry connection"); }
+                if (m.linked_mat < 0) { self.fail("Mesh model " + m.name + ": missing Material connection"); }
+            }
+        }
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind != "LimbNode") { continue; }
+            var cur = m.parent;
+            var hops = 0;
+            var bad = false;
+            while (cur >= 0) {
+                if (cur == i) { bad = true; break; }
+                hops += 1;
+                if (hops > self.models.Len()) { bad = true; break; }
+                let pm = self.models.Get(cur);
+                if (pm.kind != "LimbNode") { bad = true; break; }
+                cur = pm.parent;
+            }
+            if (bad) { self.fail("bone hierarchy cycle at: " + m.name); }
+        }
+        let counts: List<int32> = List.New();
+        for g in 0..self.geos.Len() { counts.Push(0); }
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind == "Mesh" && m.linked_geom >= 0 && m.linked_geom < self.geos.Len()) {
+                let g = m.linked_geom;
+                let old = counts.Get(g);
+                counts.Set(g, old + 1);
+            }
+        }
+        for g in 0..self.geos.Len() {
+            if (counts.Get(g) == 0) { self.fail("Geometry " + self.geos.Get(g).name + ": no Mesh model connection"); }
+            else if (counts.Get(g) > 1) { self.fail("Geometry " + self.geos.Get(g).name + ": connected to multiple Mesh models"); }
+        }
+    }
+
+    fn analyze_pose() {
+        var complete = true;
+        for i in 0..self.pose_nodes.Len() {
+            let pn = self.pose_nodes.Get(i);
+            if (self.pose_node_map.Has(pn.id)) {
+                self.fail("duplicate bind pose node id: " + ToString(pn.id));
+                complete = false;
+            } else {
+                self.pose_node_map.Set(pn.id, i);
+            }
+        }
+        if (self.poses.Len() != 1) {
+            self.fail("expected exactly one BindPose Pose object");
+            complete = false;
+        } else {
+            let pose = self.poses.Get(0);
+            if (pose.subtype != "BindPose") { self.fail("Pose " + pose.name + ": subtype must be BindPose"); complete = false; }
+            if (pose.declared != pose.nodes.Len()) { complete = false; }
+        }
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (!self.pose_node_map.Has(m.id)) {
+                self.fail("bind pose missing model: " + m.name);
+                complete = false;
+            }
+        }
+        for i in 0..self.pose_nodes.Len() {
+            let pn = self.pose_nodes.Get(i);
+            if (!self.model_map.Has(pn.id)) {
+                self.fail("bind pose node is not a Model: " + ToString(pn.id));
+                complete = false;
+            }
+        }
+        if (self.pose_nodes.Len() != self.models.Len()) {
+            self.fail("bind pose node count does not match model count");
+            complete = false;
+        }
+        if (complete && self.poses.Len() == 1 && self.pose_nodes.Len() == self.models.Len()) {
+            self.bind_complete = true;
+        } else {
+            self.bind_complete = false;
+        }
+    }
+
+    fn analyze_weights() {
+        let sums: List<List<float64>> = List.New();
+        for g in 0..self.geos.Len() {
+            let empty: List<float64> = List.New();
+            sums.Push(empty);
+        }
+        var wmin = 1e300;
+        var wmax = -1e300;
+        var entries = 0;
+        for ci in 0..self.clusters.Len() {
+            let cr = self.clusters.Get(ci);
+            if (cr.mesh_geo < 0) { self.fail("Cluster " + cr.name + ": missing Geometry connection"); }
+            if (cr.bone_model < 0) { self.fail("Cluster " + cr.name + ": missing LimbNode connection"); }
+            if (cr.bone_model >= 0 && cr.bone_model < self.models.Len()) {
+                let bm = self.models.Get(cr.bone_model);
+                if (bm.kind != "LimbNode") { self.fail("Cluster " + cr.name + ": target is not a LimbNode"); }
+            }
+            if (cr.mesh_geo >= 0 && cr.mesh_geo < self.geos.Len()) {
+                let g = self.geos.Get(cr.mesh_geo);
+                if (sums.Get(cr.mesh_geo).Len() == 0) {
+                    for v in 0..g.vcount { sums.Get(cr.mesh_geo).Push(0.0); }
+                }
+                for k in 0..cr.indexes.Len() {
+                    let vi = cr.indexes.Get(k);
+                    if (vi < 0 || vi >= g.vcount) {
+                        self.fail("Cluster " + cr.name + ": vertex index out of range");
+                    } else {
+                        let w = cr.weights.Get(k);
+                        let old = sums.Get(cr.mesh_geo).Get(vi);
+                        sums.Get(cr.mesh_geo).Set(vi, old + w);
+                        if (w < wmin) { wmin = w; }
+                        if (w > wmax) { wmax = w; }
+                        entries += 1;
+                    }
+                }
+            }
+        }
+        var sum_min = 1e300;
+        var sum_max = -1e300;
+        var max_err = 0.0;
+        var unweighted = 0;
+        var weighted = 0;
+        var skinned_geos = 0;
+        for g in 0..self.geos.Len() {
+            if (sums.Get(g).Len() == 0) { continue; }
+            skinned_geos += 1;
+            var reported = false;
+            for v in 0..sums.Get(g).Len() {
+                let s = sums.Get(g).Get(v);
+                if (s == 0.0) {
+                    unweighted += 1;
+                    if (!reported) {
+                        self.fail("Geometry " + self.geos.Get(g).name + ": skinned vertices are unweighted");
+                        reported = true;
+                    }
+                } else {
+                    weighted += 1;
+                    if (s < sum_min) { sum_min = s; }
+                    if (s > sum_max) { sum_max = s; }
+                    let err = Math.Abs(s - 1.0);
+                    if (err > max_err) { max_err = err; }
+                    if (err > 0.002 && !reported) {
+                        self.fail("Geometry " + self.geos.Get(g).name + ": vertex weights are not normalized");
+                        reported = true;
+                    }
+                }
+            }
+        }
+        if (entries == 0) {
+            wmin = 0.0;
+            wmax = 0.0;
+        }
+        if (skinned_geos == 0) {
+            sum_min = 0.0;
+            sum_max = 0.0;
+            max_err = 0.0;
+        }
+        self.w_min = wmin;
+        self.w_max = wmax;
+        self.w_sum_min = sum_min;
+        self.w_sum_max = sum_max;
+        self.w_max_err = max_err;
+        self.w_unweighted = unweighted;
+        self.w_weighted = weighted;
+        self.w_skinned_geos = skinned_geos;
+        if (entries == 0) {
+            self.w_normalized = true;
+        } else {
+            self.w_normalized = wmin >= 0.0 && wmax <= 1.000001 && max_err <= 0.002 && unweighted == 0 && weighted > 0;
+        }
+    }
+
+    fn analyze_animation() {
+        for i in 0..self.layers.Len() {
+            let lr = self.layers.Get(i);
+            if (lr.stack < 0) { self.fail("AnimationLayer " + lr.name + ": missing AnimationStack connection"); }
+        }
+        for i in 0..self.cnodes.Len() {
+            let cn = self.cnodes.Get(i);
+            if (cn.layer < 0) { self.fail("AnimationCurveNode " + cn.name + ": missing AnimationLayer connection"); }
+            if (cn.target_model < 0) { self.fail("AnimationCurveNode " + cn.name + ": missing target LimbNode connection"); }
+            else if (cn.target_model < self.models.Len()) {
+                let m = self.models.Get(cn.target_model);
+                if (m.kind != "LimbNode") { self.fail("AnimationCurveNode " + cn.name + ": target is not a LimbNode"); }
+            }
+        }
+        for i in 0..self.curves.Len() {
+            let cr = self.curves.Get(i);
+            if (cr.node_index < 0) { self.fail("AnimationCurve: missing AnimationCurveNode connection"); }
+        }
+        if (self.stacks.Len() != 1) { self.fail("expected exactly one AnimationStack"); }
+        if (self.layers.Len() != 1) { self.fail("expected exactly one AnimationLayer"); }
+        if (self.takes.Len() != 1) { self.fail("expected exactly one Take"); }
+        if (!self.take_current_found) {
+            self.fail("Takes missing Current");
+        } else if (self.takes.Len() == 1) {
+            let tr = self.takes.Get(0);
+            if (tr.name != self.take_current) { self.fail("Takes Current does not match Take name"); }
+        }
+        if (self.stacks.Len() == 1 && self.takes.Len() == 1) {
+            let st = self.stacks.Get(0);
+            let tr = self.takes.Get(0);
+            if (st.ticks <= 0) { self.fail("AnimationStack LocalStop must be positive"); }
+            if (st.name != tr.name) { self.fail("Take name does not match AnimationStack name"); }
+            let sd = ticks_seconds(st.ticks);
+            let td = tr.end - tr.start;
+            if (td <= 0.0) { self.fail("Take duration must be positive"); }
+            if (Math.Abs(sd - td) > 0.002) { self.fail("Take LocalTime duration does not match AnimationStack LocalStop"); }
+            let rd = tr.ref_end - tr.ref_start;
+            if (Math.Abs(rd - td) > 0.002) { self.fail("Take LocalTime and ReferenceTime durations differ"); }
+        }
+    }
+
+    fn analyze() {
+        if (self.models.Len() == 0) { self.fail("Objects contains no Model"); }
+        var limbs = 0;
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind == "LimbNode") {
+                m.bone_index = limbs;
+                limbs += 1;
+            }
+        }
+        if (limbs < 1) { self.fail("expected at least one LimbNode model"); }
+        self.analyze_connections();
+        self.analyze_models();
+        self.analyze_pose();
+        self.analyze_weights();
+        self.analyze_animation();
+    }
+
+    pub fn report() -> json {
+        let out = Json.Object();
+        Json.Set(out, "schema", Json.FromString("vbuilder.fbx.skel/1"));
+        let ok = self.errors.Len() == 0;
+        Json.Set(out, "ok", Json.FromBool(ok));
+        let errs = Json.Array();
+        for i in 0..self.errors.Len() { Json.Push(errs, Json.FromString(self.errors.Get(i))); }
+        Json.Set(out, "errors", errs);
+        Json.Set(out, "fbx_version", ji(self.version));
+        var limbnodes = 0;
+        var mesh_models = 0;
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind == "LimbNode") { limbnodes += 1; }
+            else if (m.kind == "Mesh") { mesh_models += 1; }
+        }
+        var total_uvs = 0;
+        var uv_geos = 0;
+        for i in 0..self.geos.Len() {
+            let g = self.geos.Get(i);
+            total_uvs += g.uv_values;
+            if (g.has_uv) { uv_geos += 1; }
+        }
+        let counts = Json.Object();
+        Json.Set(counts, "models", ji(self.models.Len()));
+        Json.Set(counts, "limbnodes", ji(limbnodes));
+        Json.Set(counts, "limbs", ji(limbnodes));
+        Json.Set(counts, "joints", ji(limbnodes));
+        Json.Set(counts, "meshes", ji(mesh_models));
+        Json.Set(counts, "geometries", ji(self.geos.Len()));
+        Json.Set(counts, "materials", ji(self.mats.Len()));
+        Json.Set(counts, "clusters", ji(self.clusters.Len()));
+        Json.Set(counts, "cluster_weights", ji(self.total_cluster_entries));
+        Json.Set(counts, "poses", ji(self.poses.Len()));
+        Json.Set(counts, "pose_nodes", ji(self.pose_nodes.Len()));
+        Json.Set(counts, "stacks", ji(self.stacks.Len()));
+        Json.Set(counts, "layers", ji(self.layers.Len()));
+        Json.Set(counts, "curve_nodes", ji(self.cnodes.Len()));
+        Json.Set(counts, "curves", ji(self.curves.Len()));
+        Json.Set(counts, "keys", ji(self.total_keys));
+        Json.Set(counts, "vertices", ji(self.total_verts));
+        Json.Set(counts, "triangles", ji(self.total_tris));
+        Json.Set(counts, "uv", ji(total_uvs));
+        Json.Set(counts, "uv_values", ji(total_uvs));
+        Json.Set(counts, "uv_geometries", ji(uv_geos));
+        Json.Set(counts, "connections", ji(self.conns.Len()));
+        Json.Set(counts, "takes", ji(self.takes.Len()));
+        Json.Set(out, "counts", counts);
+        let joints = Json.Array();
+        let roots = Json.Array();
+        for i in 0..self.models.Len() {
+            let m = self.models.Get(i);
+            if (m.kind != "LimbNode") { continue; }
+            let row = Json.Object();
+            Json.Set(row, "name", Json.FromString(m.name));
+            var parent_name = "";
+            if (m.parent >= 0 && m.parent < self.models.Len()) {
+                parent_name = self.models.Get(m.parent).name;
+            } else if (m.parent == -1) {
+                Json.Push(roots, Json.FromString(m.name));
+            }
+            Json.Set(row, "parent", Json.FromString(parent_name));
+            Json.Set(row, "id", ji(m.id));
+            let local = Json.Array();
+            Json.Push(local, Json.FromF64(m.tx));
+            Json.Push(local, Json.FromF64(m.ty));
+            Json.Push(local, Json.FromF64(m.tz));
+            Json.Set(row, "local_translation", local);
+            let bind = Json.Array();
+            if (self.pose_node_map.Has(m.id)) {
+                let pi = self.pose_node_map.Get(m.id);
+                let pn = self.pose_nodes.Get(pi);
+                Json.Push(bind, Json.FromF64(pn.tx));
+                Json.Push(bind, Json.FromF64(pn.ty));
+                Json.Push(bind, Json.FromF64(pn.tz));
+            } else {
+                Json.Push(bind, Json.FromF64(0.0));
+                Json.Push(bind, Json.FromF64(0.0));
+                Json.Push(bind, Json.FromF64(0.0));
+            }
+            Json.Set(row, "bind_translation", bind);
+            Json.Push(joints, row);
+        }
+        Json.Set(out, "joint_count", ji(limbnodes));
+        Json.Set(out, "joints", joints);
+        Json.Set(out, "roots", roots);
+        let weights = Json.Object();
+        Json.Set(weights, "clusters", ji(self.clusters.Len()));
+        Json.Set(weights, "entries", ji(self.total_cluster_entries));
+        Json.Set(weights, "min", Json.FromF64(self.w_min));
+        Json.Set(weights, "max", Json.FromF64(self.w_max));
+        Json.Set(weights, "min_weight", Json.FromF64(self.w_min));
+        Json.Set(weights, "max_weight", Json.FromF64(self.w_max));
+        Json.Set(weights, "vertex_sum_min", Json.FromF64(self.w_sum_min));
+        Json.Set(weights, "vertex_sum_max", Json.FromF64(self.w_sum_max));
+        Json.Set(weights, "max_sum_error", Json.FromF64(self.w_max_err));
+        Json.Set(weights, "weighted_vertices", ji(self.w_weighted));
+        Json.Set(weights, "unweighted_vertices", ji(self.w_unweighted));
+        Json.Set(weights, "skinned_geometries", ji(self.w_skinned_geos));
+        Json.Set(weights, "normalized", Json.FromBool(self.w_normalized));
+        Json.Set(out, "weights", weights);
+        let bp = Json.Object();
+        Json.Set(bp, "type", Json.FromString("BindPose"));
+        Json.Set(bp, "poses", ji(self.poses.Len()));
+        Json.Set(bp, "pose_nodes", ji(self.pose_nodes.Len()));
+        Json.Set(bp, "models", ji(self.models.Len()));
+        Json.Set(bp, "complete", Json.FromBool(self.bind_complete));
+        Json.Set(out, "bind_pose", bp);
+        let mats = Json.Array();
+        for i in 0..self.mats.Len() {
+            let m = self.mats.Get(i);
+            let row = Json.Object();
+            Json.Set(row, "name", Json.FromString(m.name));
+            let col = Json.Array();
+            Json.Push(col, Json.FromF64(m.r));
+            Json.Push(col, Json.FromF64(m.g));
+            Json.Push(col, Json.FromF64(m.b));
+            Json.Set(row, "diffuse", col);
+            Json.Set(row, "metallic", Json.FromF64(m.metallic));
+            Json.Set(row, "roughness", Json.FromF64(m.roughness));
+            Json.Push(mats, row);
+        }
+        Json.Set(out, "materials", mats);
+        let animation = Json.Object();
+        var tname = "";
+        var fps = 0;
+        var loop = false;
+        var duration = 0.0;
+        if (self.stacks.Len() > 0) {
+            let st = self.stacks.Get(0);
+            tname = st.name;
+            fps = st.fps;
+            loop = st.loop;
+            duration = ticks_seconds(st.ticks);
+        }
+        Json.Set(animation, "take", Json.FromString(tname));
+        Json.Set(animation, "fps", ji(fps));
+        Json.Set(animation, "loop", Json.FromBool(loop));
+        Json.Set(animation, "duration", Json.FromF64(duration));
+        Json.Set(animation, "stacks", ji(self.stacks.Len()));
+        Json.Set(animation, "layers", ji(self.layers.Len()));
+        Json.Set(animation, "curve_nodes", ji(self.cnodes.Len()));
+        Json.Set(animation, "curves", ji(self.curves.Len()));
+        Json.Set(animation, "curve_count", ji(self.curves.Len()));
+        Json.Set(animation, "keys", ji(self.total_keys));
+        Json.Set(animation, "key_count", ji(self.total_keys));
+        var kmin = 0.0;
+        var kmax = 0.0;
+        if (self.total_keys > 0) {
+            kmin = ticks_seconds(self.key_min_ticks);
+            kmax = ticks_seconds(self.key_max_ticks);
+        }
+        Json.Set(animation, "key_time_min", Json.FromF64(kmin));
+        Json.Set(animation, "key_time_max", Json.FromF64(kmax));
+        let first = Json.Array();
+        for i in 0..self.first_curve_times.Len() {
+            Json.Push(first, Json.FromF64(ticks_seconds(self.first_curve_times.Get(i))));
+        }
+        Json.Set(animation, "first_curve_times", first);
+        let rows = Json.Array();
+        for i in 0..self.curves.Len() {
+            let cv = self.curves.Get(i);
+            let row = Json.Object();
+            var bone_name = "";
+            var prop = "";
+            if (cv.node_index >= 0 && cv.node_index < self.cnodes.Len()) {
+                let node = self.cnodes.Get(cv.node_index);
+                prop = node.property;
+                if (node.target_model >= 0 && node.target_model < self.models.Len()) {
+                    bone_name = self.models.Get(node.target_model).name;
+                }
+            }
+            Json.Set(row, "bone", Json.FromString(bone_name));
+            Json.Set(row, "property", Json.FromString(prop));
+            Json.Set(row, "channel", Json.FromString(cv.channel));
+            Json.Set(row, "keys", ji(cv.key_count));
+            Json.Set(row, "first_time", Json.FromF64(ticks_seconds(cv.first_ticks)));
+            Json.Set(row, "last_time", Json.FromF64(ticks_seconds(cv.last_ticks)));
+            Json.Push(rows, row);
+        }
+        Json.Set(animation, "curve_rows", rows);
+        Json.Set(out, "animation", animation);
+        let takes = Json.Object();
+        Json.Set(takes, "count", ji(self.takes.Len()));
+        Json.Set(takes, "current", Json.FromString(self.take_current));
+        let trows = Json.Array();
+        for i in 0..self.takes.Len() {
+            let tr = self.takes.Get(i);
+            let row = Json.Object();
+            Json.Set(row, "name", Json.FromString(tr.name));
+            Json.Set(row, "start", Json.FromF64(tr.start));
+            Json.Set(row, "end", Json.FromF64(tr.end));
+            Json.Set(row, "reference_start", Json.FromF64(tr.ref_start));
+            Json.Set(row, "reference_end", Json.FromF64(tr.ref_end));
+            Json.Push(trows, row);
+        }
+        Json.Set(takes, "rows", trows);
+        Json.Set(out, "takes", takes);
+        return out;
+    }
+}
+
+fn new_parse() -> Parse {
+    return new Parse {
+        errors: List.New(),
+        version: 0,
+        header_ok: false,
+        header_block: false,
+        has_objects: false,
+        has_connections: false,
+        has_takes: false,
+        models: List.New(),
+        geos: List.New(),
+        mats: List.New(),
+        clusters: List.New(),
+        poses: List.New(),
+        stacks: List.New(),
+        layers: List.New(),
+        cnodes: List.New(),
+        curves: List.New(),
+        pose_nodes: List.New(),
+        conns: List.New(),
+        takes: List.New(),
+        take_current: "",
+        take_current_found: false,
+        ids: Map.New(),
+        model_map: Map.New(),
+        geo_map: Map.New(),
+        mat_map: Map.New(),
+        cluster_map: Map.New(),
+        pose_map: Map.New(),
+        stack_map: Map.New(),
+        layer_map: Map.New(),
+        cnode_map: Map.New(),
+        curve_map: Map.New(),
+        pose_node_map: Map.New(),
+        first_curve_times: List.New(),
+        first_curve_set: false,
+        total_keys: 0,
+        total_cluster_entries: 0,
+        total_verts: 0,
+        total_tris: 0,
+        key_min_ticks: -1,
+        key_max_ticks: 0,
+        w_min: 0.0,
+        w_max: 0.0,
+        w_sum_min: 0.0,
+        w_sum_max: 0.0,
+        w_max_err: 0.0,
+        w_unweighted: 0,
+        w_weighted: 0,
+        w_skinned_geos: 0,
+        w_normalized: true,
+        bind_complete: false
+    };
+}
+
+pub fn parse_subset(text: string) -> json {
+    let p = new_parse();
+    p.run(text);
+    return p.report();
+}
+
+pub fn validate_as_text(text: string) -> json {
+    return parse_subset(text);
+}
+
+pub fn import_subset(text: string) -> json {
+    let out = parse_subset(text);
+    let ok = Json.AsBool(Json.Get(out, "ok"));
+    Json.Set(out, "importable", Json.FromBool(ok));
+    return out;
+}

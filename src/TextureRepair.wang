@@ -1,0 +1,712 @@
+// H08 manual multi-view projection repair. Pure data/API module: no CLI or
+// project mutation. RGBA8 atlases follow TextureTools/ViewAtlas conventions
+// (size*size*4 bytes, top-left origin, pixel centres x+0.5/y+0.5, UV in [0,1]).
+// Reports are deterministic JSON; the repaired atlas is also returned as bytes
+// and as an encoded RGBA8 PNG.
+import "Core.wang" as c;
+import "DeliveryFrames.wang" as frames;
+import "EditJson.wang" as j;
+import png;
+
+pub class View {
+    name:string; kind:string; width:int32; height:int32; pixels:bytes;
+    center:c.V3; right:c.V3; up:c.V3; scale:float64;
+    // Orthographic sample: pixel centres are integer + 0.5.
+    pub fn sample_index(p:c.V3) -> int32 {
+        let rel=c.vSub(p,self.center);
+        let sx=c.vDot(rel,self.right)*self.scale;
+        let sy=c.vDot(rel,self.up)*self.scale;
+        let fx=self.width as float64*0.5+sx;
+        let fy=self.height as float64*0.5-sy;
+        let ix=Math.Floor(fx) as int32;
+        let iy=Math.Floor(fy) as int32;
+        if (ix<0 || iy<0 || ix>=self.width || iy>=self.height) { return -1; }
+        return iy*self.width+ix;
+    }
+}
+
+fn clone_v3(v:c.V3) -> c.V3 {
+    return c.v3(v.x,v.y,v.z);
+}
+pub fn front_view(width:int32,height:int32,pixels:bytes,center:c.V3,scale:float64) -> View {
+    return new View {name:"front",kind:"front",width:width,height:height,pixels:copy_bytes(pixels),
+        center:clone_v3(center),right:c.v3(1.0,0.0,0.0),up:c.v3(0.0,0.0,1.0),scale:scale};
+}
+pub fn side_view(width:int32,height:int32,pixels:bytes,center:c.V3,scale:float64) -> View {
+    return new View {name:"side",kind:"side",width:width,height:height,pixels:copy_bytes(pixels),
+        center:clone_v3(center),right:c.v3(0.0,1.0,0.0),up:c.v3(0.0,0.0,1.0),scale:scale};
+}
+pub fn back_view(width:int32,height:int32,pixels:bytes,center:c.V3,scale:float64) -> View {
+    return new View {name:"back",kind:"back",width:width,height:height,pixels:copy_bytes(pixels),
+        center:clone_v3(center),right:c.v3(-1.0,0.0,0.0),up:c.v3(0.0,0.0,1.0),scale:scale};
+}
+pub fn extra_view(name:string,width:int32,height:int32,pixels:bytes,center:c.V3,
+    right:c.V3,up:c.V3,scale:float64) -> View {
+    return new View {name:name,kind:"extra",width:width,height:height,pixels:copy_bytes(pixels),
+        center:clone_v3(center),right:clone_v3(right),up:clone_v3(up),scale:scale};
+}
+
+fn clamp_byte(value:int32) -> int32 {
+    if (value<0) { return 0; }
+    if (value>255) { return 255; }
+    return value;
+}
+
+pub fn solid(width:int32,height:int32,r:int32,g:int32,b:int32,a:int32) -> bytes {
+    if (width<=0 || height<=0) { return Bytes.New(0); }
+    let out=Bytes.New(width*height*4);
+    let rr=clamp_byte(r); let gg=clamp_byte(g); let bb=clamp_byte(b); let aa=clamp_byte(a);
+    for i in 0..width*height {
+        out[4*i]=rr; out[4*i+1]=gg; out[4*i+2]=bb; out[4*i+3]=aa;
+    }
+    return out;
+}
+
+fn copy_bytes(b:bytes) -> bytes {
+    let out=Bytes.New(b.Len());
+    for i in 0..b.Len() { out[i]=b[i]; }
+    return out;
+}
+
+fn count_mask(mask:bytes) -> int32 {
+    var count:int32=0;
+    for i in 0..mask.Len() { if (mask[i]!=0) { count+=1; } }
+    return count;
+}
+
+fn mean_channel(sum:int32,count:int32) -> int32 {
+    let avg=Math.Round(sum as float64/count as float64) as int32;
+    return clamp_byte(avg);
+}
+
+fn find_view(views:List<View>,name:string) -> int32 {
+    for i in 0..views.Len() {
+        if (views.Get(i).name==name) { return i; }
+    }
+    return -1;
+}
+
+pub class Rule {
+    kind:string; faces:List<int32>; x:int32; y:int32; w:int32; h:int32; source:string;
+}
+
+pub class Outcome {
+    error:string; data:json; pixels:bytes; covered:bytes; png_bytes:bytes; size:int32;
+    pub fn ok() -> bool { return self.error==""; }
+    pub fn png_data() -> bytes { return copy_bytes(self.png_bytes); }
+    pub fn report_json() -> string { return Json.Stringify(self.data); }
+}
+
+fn fail(message:string) -> Outcome {
+    return new Outcome {error:message,data:Json.Object(),pixels:Bytes.New(0),covered:Bytes.New(0),
+        png_bytes:Bytes.New(0),size:0};
+}
+
+pub class Job {
+    size:int32; pixels:bytes; covered:bytes; locked:bytes;
+    views:List<View>; rules:List<Rule>; default_source:string;
+    fallback:bytes; use_fallback:bool; seam:bool; fill_radius:int32; alpha_cutoff:int32;
+
+    pub fn add_view(v:View) -> string {
+        if (v.kind!="front" && v.kind!="side" && v.kind!="back" && v.kind!="extra") {
+            return "view kind must be front, side, back or extra";
+        }
+        if (!j.label(v.name)) { return "expected a non-empty view name"; }
+        if (v.kind!="extra" && v.name!=v.kind) { return v.kind+" view must be named "+v.kind; }
+        if (find_view(self.views,v.name)>=0) { return "duplicate view name: "+v.name; }
+        if (v.width<1 || v.height<1 || v.width>4096 || v.height>4096) { return "view edge must be 1..4096"; }
+        let total=v.width*v.height;
+        if (total>4194304) { return "view exceeds 4 MiPixels"; }
+        if (v.pixels.Len()!=total*4) { return "view pixels must be RGBA8 width*height*4"; }
+        if (!(v.scale>0.0) || v.scale>1e9) { return "view scale must be positive"; }
+        if (!(Math.Abs(v.center.x)<=1e9) || !(Math.Abs(v.center.y)<=1e9) || !(Math.Abs(v.center.z)<=1e9)) {
+            return "view center out of range";
+        }
+        let rl=c.vLen(v.right); let ul=c.vLen(v.up);
+        if (!(rl>=1e-9) || !(ul>=1e-9)) { return "view right/up axes must be non-zero"; }
+        let right=c.vMul(v.right,1.0/rl); let up=c.vMul(v.up,1.0/ul);
+        if (Math.Abs(c.vDot(right,up))>1e-6) { return "view right/up axes must be orthogonal"; }
+        let normalized=new View {name:v.name,kind:v.kind,width:v.width,height:v.height,
+            pixels:copy_bytes(v.pixels),center:clone_v3(v.center),right:right,up:up,scale:v.scale};
+        self.views.Push(normalized);
+        return "";
+    }
+
+    pub fn set_default(source:string) -> string {
+        if (source=="") { self.default_source=""; return ""; }
+        if (find_view(self.views,source)<0) { return "unknown source view: "+source; }
+        self.default_source=source; return "";
+    }
+
+    pub fn assign_face(face:int32, source:string) -> string {
+        let faces:List<int32> = List.New();
+        faces.Push(face);
+        return self.assign_faces(faces,source);
+    }
+
+    pub fn assign_faces(faces:List<int32>, source:string) -> string {
+        if (find_view(self.views,source)<0) { return "unknown source view: "+source; }
+        if (faces.Len()==0) { return "face list must not be empty"; }
+        let copy:List<int32> = List.New();
+        for i in 0..faces.Len() {
+            let f=faces.Get(i);
+            if (f<0) { return "face indices must be non-negative"; }
+            copy.Push(f);
+        }
+        self.rules.Push(new Rule {kind:"faces",faces:copy,x:0,y:0,w:0,h:0,source:source});
+        return "";
+    }
+
+    pub fn assign_rect(x:int32,y:int32,w:int32,h:int32,source:string) -> string {
+        if (find_view(self.views,source)<0) { return "unknown source view: "+source; }
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        if (x<0 || y<0 || w<1 || h<1 || x+w>self.size || y+h>self.size) {
+            return "region rect must lie inside the atlas";
+        }
+        self.rules.Push(new Rule {kind:"rect",faces:List.New(),x:x,y:y,w:w,h:h,source:source});
+        return "";
+    }
+
+    pub fn set_image(pixels:bytes,covered:bytes,locked:bytes) -> string {
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        let n=self.size*self.size;
+        if (pixels.Len()!=n*4) { return "pixels must be RGBA8 size*size*4"; }
+        if (covered.Len()!=n) { return "covered mask must be size*size bytes"; }
+        if (locked.Len()!=n) { return "locked mask must be size*size bytes"; }
+        self.pixels=copy_bytes(pixels);
+        self.covered=Bytes.New(n); self.locked=Bytes.New(n);
+        for i in 0..n {
+            if (covered[i]!=0) { self.covered[i]=1; }
+            if (locked[i]!=0) { self.locked[i]=1; }
+        }
+        return "";
+    }
+
+    pub fn set_locked(mask:bytes) -> string {
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        let n=self.size*self.size;
+        if (mask.Len()!=n) { return "locked mask must be size*size bytes"; }
+        self.locked=Bytes.New(n);
+        for i in 0..n { if (mask[i]!=0) { self.locked[i]=1; } }
+        return "";
+    }
+
+    pub fn lock_mask(mask:bytes) -> string {
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        let n=self.size*self.size;
+        if (mask.Len()!=n) { return "locked mask must be size*size bytes"; }
+        for i in 0..n { if (mask[i]!=0) { self.locked[i]=1; } }
+        return "";
+    }
+
+    pub fn lock_rect(x:int32,y:int32,w:int32,h:int32) -> string {
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        if (x<0 || y<0 || w<1 || h<1 || x+w>self.size || y+h>self.size) {
+            return "lock rect must lie inside the atlas";
+        }
+        for py in y..y+h {
+            for px in x..x+w {
+                self.locked[py*self.size+px]=1;
+            }
+        }
+        return "";
+    }
+
+    pub fn set_fallback(r:int32,g:int32,b:int32,a:int32) -> string {
+        if (r<0 || r>255 || g<0 || g>255 || b<0 || b>255 || a<0 || a>255) {
+            return "fallback channels must be 0..255";
+        }
+        self.fallback=Bytes.New(4);
+        self.fallback[0]=r; self.fallback[1]=g; self.fallback[2]=b; self.fallback[3]=a;
+        self.use_fallback=true;
+        return "";
+    }
+
+    pub fn set_options(seam:bool,fill_radius:int32,use_fallback:bool) -> string {
+        if (self.size<8 || self.size>2048) { return "atlas size must be 8..2048"; }
+        if (fill_radius<0 || fill_radius>self.size) { return "fill radius must be 0..size"; }
+        if (use_fallback && self.fallback.Len()!=4) { return "fallback color not set"; }
+        self.seam=seam; self.fill_radius=fill_radius; self.use_fallback=use_fallback;
+        return "";
+    }
+
+    pub fn set_alpha_cutoff(cut:int32) -> string {
+        if (cut<1 || cut>255) { return "alpha cutoff must be 1..255"; }
+        self.alpha_cutoff=cut; return "";
+    }
+
+    pub fn repair(m:c.Mesh) -> Outcome {
+        let why=validate_mesh(m);
+        if (why!="") { return fail(why); }
+        if (self.size<8 || self.size>2048) { return fail("atlas size must be 8..2048"); }
+        let n=self.size*self.size;
+        if (self.pixels.Len()!=n*4 || self.covered.Len()!=n || self.locked.Len()!=n) {
+            return fail("atlas buffers must match size");
+        }
+        if (self.default_source!="" && find_view(self.views,self.default_source)<0) {
+            return fail("unknown default source view: "+self.default_source);
+        }
+        if (self.use_fallback && self.fallback.Len()!=4) { return fail("fallback color not set"); }
+        if (self.alpha_cutoff<1 || self.alpha_cutoff>255) { return fail("alpha cutoff must be 1..255"); }
+        if (self.fill_radius<0 || self.fill_radius>self.size) { return fail("fill radius must be 0..size"); }
+        for ri in 0..self.rules.Len() {
+            let rule=self.rules.Get(ri);
+            if (find_view(self.views,rule.source)<0) { return fail("unknown source view: "+rule.source); }
+            if (rule.kind=="faces") {
+                if (rule.faces.Len()==0) { return fail("face list must not be empty"); }
+                for k in 0..rule.faces.Len() {
+                    let f=rule.faces.Get(k);
+                    if (f<0 || f>=m.tcount()) { return fail("face index out of range: "+ToString(f)); }
+                }
+            } else if (rule.kind=="rect") {
+                if (rule.x<0 || rule.y<0 || rule.w<1 || rule.h<1 || rule.x+rule.w>self.size || rule.y+rule.h>self.size) {
+                    return fail("region rect must lie inside the atlas");
+                }
+            } else { return fail("unknown rule kind"); }
+        }
+        let before_pixels=copy_bytes(self.pixels);
+        let before_covered=copy_bytes(self.covered);
+        let pixels=copy_bytes(self.pixels);
+        let covered=copy_bytes(self.covered);
+        let locked=copy_bytes(self.locked);
+        let size=self.size;
+        let map=new TexelMap {size:size,owner:List.New(),face_island:List.New(),island_count:0,overlap:0,work:0};
+        let built=map.build(m,size);
+        if (built!="") { return fail(built); }
+
+        // Source view per asset face: default, then face rules; rect rules override afterwards.
+        let face_src:List<int32> = List.New();
+        var default_id=-1;
+        if (self.default_source!="") { default_id=find_view(self.views,self.default_source); }
+        for f in 0..m.tcount() { face_src.Push(default_id); }
+        for ri in 0..self.rules.Len() {
+            let rule=self.rules.Get(ri);
+            if (rule.kind!="faces") { continue; }
+            let vid=find_view(self.views,rule.source);
+            for k in 0..rule.faces.Len() { face_src.Set(rule.faces.Get(k),vid); }
+        }
+        let texel_src:List<int32> = List.New();
+        for i in 0..n {
+            let owner=map.owner.Get(i);
+            var src=-1;
+            if (owner>=0) { src=face_src.Get(owner); }
+            texel_src.Push(src);
+        }
+        for ri in 0..self.rules.Len() {
+            let rule=self.rules.Get(ri);
+            if (rule.kind!="rect") { continue; }
+            let vid=find_view(self.views,rule.source);
+            for py in rule.y..rule.y+rule.h {
+                for px in rule.x..rule.x+rule.w {
+                    let i=py*size+px;
+                    if (map.owner.Get(i)>=0) { texel_src.Set(i,vid); }
+                }
+            }
+        }
+
+        // Projection pass.
+        var projected:int32=0; var projected_changed:int32=0; var projected_filled:int32=0;
+        var projection_misses:int32=0; var skipped_projection:int32=0;
+        for i in 0..n {
+            let owner=map.owner.Get(i);
+            let vid=texel_src.Get(i);
+            if (owner<0 || vid<0) { continue; }
+            let px=(i%size) as float64+0.5; let py=(i/size) as float64+0.5;
+            let view=self.views.Get(vid);
+            let hit=project_texel(view,m,owner,px,py,size);
+            if (hit<0) { projection_misses+=1; continue; }
+            let a=view.pixels[4*hit+3] as int32;
+            if (a<self.alpha_cutoff) { projection_misses+=1; continue; }
+            let r=view.pixels[4*hit] as int32;
+            let g=view.pixels[4*hit+1] as int32;
+            let b=view.pixels[4*hit+2] as int32;
+            var differs=covered[i]==0;
+            if (!differs) {
+                if ((pixels[4*i] as int32)!=r || (pixels[4*i+1] as int32)!=g
+                    || (pixels[4*i+2] as int32)!=b || (pixels[4*i+3] as int32)!=a) { differs=true; }
+            }
+            if (locked[i]!=0) {
+                if (differs) { skipped_projection+=1; }
+                continue;
+            }
+            projected+=1;
+            if (covered[i]==0) {
+                covered[i]=1; projected_filled+=1;
+            } else if (differs) {
+                projected_changed+=1;
+            }
+            pixels[4*i]=r; pixels[4*i+1]=g; pixels[4*i+2]=b; pixels[4*i+3]=a;
+        }
+
+        // Boundary texel mask on the post-projection coverage and UV islands.
+        let boundary=Bytes.New(n);
+        var boundary_texels:int32=0;
+        for y in 0..size {
+            for x in 0..size {
+                let i=y*size+x;
+                if (map.is_boundary(i,x,y,covered)) { boundary[i]=1; boundary_texels+=1; }
+            }
+        }
+
+        // Seam repair: 1-ring boundary texels use interior same-island neighbours.
+        var seam_repaired:int32=0; var skipped_seam:int32=0;
+        if (self.seam) {
+            let changes:List<int32> = List.New();
+            for y in 0..size {
+                for x in 0..size {
+                    let i=y*size+x;
+                    if (boundary[i]==0) { continue; }
+                    let owner=map.owner.Get(i);
+                    let isl=map.face_island.Get(owner);
+                    var sr:int32=0; var sg:int32=0; var sb:int32=0; var sa:int32=0; var count:int32=0;
+                    for oy in 0..3 {
+                        for ox in 0..3 {
+                            if (ox==1 && oy==1) { continue; }
+                            let nx=x+ox-1; let ny=y+oy-1;
+                            if (nx<0 || ny<0 || nx>=size || ny>=size) { continue; }
+                            let ni=ny*size+nx;
+                            if (boundary[ni]!=0 || covered[ni]==0) { continue; }
+                            let no=map.owner.Get(ni);
+                            if (no<0 || map.face_island.Get(no)!=isl) { continue; }
+                            sr+=pixels[4*ni] as int32; sg+=pixels[4*ni+1] as int32;
+                            sb+=pixels[4*ni+2] as int32; sa+=pixels[4*ni+3] as int32; count+=1;
+                        }
+                    }
+                    if (count==0) {
+                        for oy in 0..3 {
+                            for ox in 0..3 {
+                                if (ox==1 && oy==1) { continue; }
+                                let nx=x+ox-1; let ny=y+oy-1;
+                                if (nx<0 || ny<0 || nx>=size || ny>=size) { continue; }
+                                let ni=ny*size+nx;
+                                if (covered[ni]==0) { continue; }
+                                let no=map.owner.Get(ni);
+                                if (no<0 || map.face_island.Get(no)!=isl) { continue; }
+                                sr+=pixels[4*ni] as int32; sg+=pixels[4*ni+1] as int32;
+                                sb+=pixels[4*ni+2] as int32; sa+=pixels[4*ni+3] as int32; count+=1;
+                            }
+                        }
+                    }
+                    if (count==0) { continue; }
+                    let nr=mean_channel(sr,count); let ng=mean_channel(sg,count);
+                    let nb=mean_channel(sb,count); let na=mean_channel(sa,count);
+                    if ((pixels[4*i] as int32)==nr && (pixels[4*i+1] as int32)==ng
+                        && (pixels[4*i+2] as int32)==nb && (pixels[4*i+3] as int32)==na) { continue; }
+                    if (locked[i]!=0) { skipped_seam+=1; continue; }
+                    changes.Push(i); changes.Push(nr); changes.Push(ng); changes.Push(nb); changes.Push(na);
+                }
+            }
+            let groups=changes.Len()/5;
+            for k in 0..groups {
+                let i=changes.Get(5*k);
+                pixels[4*i]=changes.Get(5*k+1); pixels[4*i+1]=changes.Get(5*k+2);
+                pixels[4*i+2]=changes.Get(5*k+3); pixels[4*i+3]=changes.Get(5*k+4);
+            }
+            seam_repaired=groups;
+        }
+
+        // Uncovered fill: synchronous 8-neighbour dilation, then fallback colour.
+        let fill_locked=Bytes.New(n);
+        var fill_neighbor:int32=0; var fill_fallback:int32=0; var skipped_fill:int32=0;
+        if (self.fill_radius>0) {
+            var pass:int32=0; var again=pass<self.fill_radius;
+            while (again) {
+                again=false;
+                let targets:List<int32> = List.New();
+                let colors:List<int32> = List.New();
+                for y in 0..size {
+                    for x in 0..size {
+                        let i=y*size+x;
+                        if (covered[i]!=0) { continue; }
+                        var sr:int32=0; var sg:int32=0; var sb:int32=0; var sa:int32=0; var count:int32=0;
+                        for oy in 0..3 {
+                            for ox in 0..3 {
+                                if (ox==1 && oy==1) { continue; }
+                                let nx=x+ox-1; let ny=y+oy-1;
+                                if (nx<0 || ny<0 || nx>=size || ny>=size) { continue; }
+                                let ni=ny*size+nx;
+                                if (covered[ni]==0) { continue; }
+                                sr+=pixels[4*ni] as int32; sg+=pixels[4*ni+1] as int32;
+                                sb+=pixels[4*ni+2] as int32; sa+=pixels[4*ni+3] as int32; count+=1;
+                            }
+                        }
+                        if (count==0) { continue; }
+                        if (locked[i]!=0) {
+                            if (fill_locked[i]==0) { fill_locked[i]=1; skipped_fill+=1; }
+                            continue;
+                        }
+                        let nr=mean_channel(sr,count); let ng=mean_channel(sg,count);
+                        let nb=mean_channel(sb,count); let na=mean_channel(sa,count);
+                        targets.Push(i); colors.Push(nr); colors.Push(ng); colors.Push(nb); colors.Push(na);
+                    }
+                }
+                for t in 0..targets.Len() {
+                    let i=targets.Get(t);
+                    let k=4*t;
+                    pixels[4*i]=colors.Get(k); pixels[4*i+1]=colors.Get(k+1);
+                    pixels[4*i+2]=colors.Get(k+2); pixels[4*i+3]=colors.Get(k+3);
+                    covered[i]=1; fill_neighbor+=1;
+                    again=true;
+                }
+                pass+=1;
+                if (pass>=self.fill_radius) { again=false; }
+            }
+        }
+        if (self.use_fallback) {
+            let fb_r=self.fallback[0] as int32; let fb_g=self.fallback[1] as int32;
+            let fb_b=self.fallback[2] as int32; let fb_a=self.fallback[3] as int32;
+            for i in 0..n {
+                if (covered[i]!=0) { continue; }
+                if (locked[i]!=0) {
+                    if (fill_locked[i]==0) { fill_locked[i]=1; skipped_fill+=1; }
+                    continue;
+                }
+                pixels[4*i]=fb_r; pixels[4*i+1]=fb_g; pixels[4*i+2]=fb_b; pixels[4*i+3]=fb_a;
+                covered[i]=1; fill_fallback+=1;
+            }
+        }
+
+        // Final deterministic counts.
+        let covered_before=count_mask(before_covered);
+        let covered_after=count_mask(covered);
+        var repaired:int32=0;
+        for i in 0..n {
+            if (before_covered[i]==0 || covered[i]==0) { continue; }
+            var differs=false;
+            for k in 0..4 { if (before_pixels[4*i+k]!=pixels[4*i+k]) { differs=true; } }
+            if (differs) { repaired+=1; }
+        }
+        let filled=fill_neighbor+fill_fallback;
+        let uncovered_remaining=n-covered_after;
+        let skipped_locked=skipped_projection+skipped_seam+skipped_fill;
+        let encoded=png.encode_rgba8(pixels,0,size,size,size*4,33554432);
+        if (!encoded.ok) { return fail("cannot encode atlas PNG"); }
+        let report=Json.Object();
+        Json.Set(report,"schema",Json.FromString("vbuilder.texture-repair/1"));
+        Json.Set(report,"part",Json.FromString(m.name));
+        Json.Set(report,"size",Json.FromI64(size as int64));
+        let names=Json.Array();
+        for vi in 0..self.views.Len() { Json.Push(names,Json.FromString(self.views.Get(vi).name)); }
+        Json.Set(report,"views",names);
+        Json.Set(report,"islands",Json.FromI64(map.island_count as int64));
+        Json.Set(report,"boundary_texels",Json.FromI64(boundary_texels as int64));
+        Json.Set(report,"locked_texels",Json.FromI64(count_mask(locked) as int64));
+        Json.Set(report,"covered_before",Json.FromI64(covered_before as int64));
+        Json.Set(report,"covered_after",Json.FromI64(covered_after as int64));
+        Json.Set(report,"repaired",Json.FromI64(repaired as int64));
+        Json.Set(report,"projected",Json.FromI64(projected as int64));
+        Json.Set(report,"projected_changed",Json.FromI64(projected_changed as int64));
+        Json.Set(report,"projected_filled",Json.FromI64(projected_filled as int64));
+        Json.Set(report,"projection_misses",Json.FromI64(projection_misses as int64));
+        Json.Set(report,"seam_repaired",Json.FromI64(seam_repaired as int64));
+        Json.Set(report,"filled",Json.FromI64(filled as int64));
+        Json.Set(report,"fill_neighbor",Json.FromI64(fill_neighbor as int64));
+        Json.Set(report,"fill_fallback",Json.FromI64(fill_fallback as int64));
+        Json.Set(report,"skipped_locked",Json.FromI64(skipped_locked as int64));
+        Json.Set(report,"skipped_locked_projection",Json.FromI64(skipped_projection as int64));
+        Json.Set(report,"skipped_locked_seam",Json.FromI64(skipped_seam as int64));
+        Json.Set(report,"skipped_locked_fill",Json.FromI64(skipped_fill as int64));
+        Json.Set(report,"uncovered_remaining",Json.FromI64(uncovered_remaining as int64));
+        Json.Set(report,"overlap_samples",Json.FromI64(map.overlap as int64));
+        Json.Set(report,"sha256",Json.FromString(frames.signature(encoded.data)));
+        return new Outcome {error:"",data:report,pixels:pixels,covered:covered,
+            png_bytes:encoded.data,size:size};
+    }
+}
+
+pub fn job(size:int32) -> Job {
+    var n:int32=0;
+    if (size>=8 && size<=2048) { n=size*size; }
+    return new Job {size:size,pixels:Bytes.New(n*4),covered:Bytes.New(n),locked:Bytes.New(n),
+        views:List.New(),rules:List.New(),default_source:"",fallback:Bytes.New(0),use_fallback:false,
+        seam:true,fill_radius:1,alpha_cutoff:128};
+}
+
+fn validate_mesh(m:c.Mesh) -> string {
+    if (!m.has_uv) { return "a UV mapped mesh is required"; }
+    if (m.tcount()==0) { return "mesh has no triangles"; }
+    if (m.uvu.Len()!=m.tris.Len() || m.uvv.Len()!=m.tris.Len()) {
+        return "UV layers must have three corners per triangle";
+    }
+    for i in 0..m.tris.Len() {
+        let vi=m.tris.Get(i);
+        if (vi<0 || vi>=m.vcount()) { return "triangle vertex index out of range"; }
+    }
+    for i in 0..m.uvu.Len() {
+        let u=m.uvu.Get(i); let v=m.uvv.Get(i);
+        if (!(u>=0.0 && u<=1.0 && v>=0.0 && v<=1.0)) { return "UV outside [0,1]"; }
+    }
+    for f in 0..m.tcount() {
+        let k=3*f;
+        let x0=m.uvu.Get(k); let y0=m.uvv.Get(k);
+        let dx=m.uvu.Get(k+1)-x0; let dy=m.uvv.Get(k+1)-y0;
+        let ex=m.uvu.Get(k+2)-x0; let ey=m.uvv.Get(k+2)-y0;
+        if (Math.Abs(dx*ey-dy*ex)<1e-12) { return "collapsed UV triangle: "+ToString(f); }
+    }
+    return "";
+}
+
+class TexelMap {
+    size:int32;
+    owner:List<int32>;
+    face_island:List<int32>;
+    island_count:int32;
+    overlap:int32;
+    work:int64;
+
+    fn build(m:c.Mesh,size:int32) -> string {
+        let n=size*size;
+        for i in 0..n { self.owner.Push(-1); }
+        let fs=size as float64;
+        for f in 0..m.tcount() {
+            let k=3*f;
+            let x0=m.uvu.Get(k)*fs; let y0=m.uvv.Get(k)*fs;
+            let x1=m.uvu.Get(k+1)*fs; let y1=m.uvv.Get(k+1)*fs;
+            let x2=m.uvu.Get(k+2)*fs; let y2=m.uvv.Get(k+2)*fs;
+            let dx=x1-x0; let dy=y1-y0; let ex=x2-x0; let ey=y2-y0;
+            let det=dx*ey-dy*ex;
+            var left=Math.Floor(Math.Min(x0,Math.Min(x1,x2))) as int32;
+            var top=Math.Floor(Math.Min(y0,Math.Min(y1,y2))) as int32;
+            var right=Math.Ceil(Math.Max(x0,Math.Max(x1,x2))) as int32;
+            var bottom=Math.Ceil(Math.Max(y0,Math.Max(y1,y2))) as int32;
+            if (left<0) { left=0; }
+            if (top<0) { top=0; }
+            if (right>size) { right=size; }
+            if (bottom>size) { bottom=size; }
+            self.work+=((right-left)*(bottom-top)) as int64;
+            if (self.work>64000000) { return "atlas raster budget exceeded"; }
+            for py in top..bottom {
+                let v=py as float64+0.5-y0;
+                for px in left..right {
+                    let u=px as float64+0.5-x0;
+                    let h=(u*ey-v*ex)/det;
+                    let q=(v*dx-u*dy)/det;
+                    if (h< -1e-9 || q< -1e-9 || h+q>1.000000001) { continue; }
+                    let i=py*size+px;
+                    if (self.owner.Get(i)>=0) {
+                        if (h>1e-7 && q>1e-7 && h+q<0.9999999) { self.overlap+=1; }
+                        continue;
+                    }
+                    self.owner.Set(i,f);
+                }
+            }
+        }
+        let faces=m.tcount();
+        let parent:List<int32> = List.New();
+        for f in 0..faces { parent.Push(f); }
+        let edge_ids:Map<string,int32> = Map.New();
+        let e_count:List<int32> = List.New();
+        let e_face0:List<int32> = List.New();
+        let e_face1:List<int32> = List.New();
+        let e_uv0:List<float64> = List.New();
+        let e_uv1:List<float64> = List.New();
+        let e_match:List<bool> = List.New();
+        for f in 0..faces {
+            for k in 0..3 {
+                let ca=3*f+k;
+                var cb=3*f+k+1;
+                if (k==2) { cb=3*f; }
+                let va=m.tris.Get(ca); let vb=m.tris.Get(cb);
+                let ua=m.uvu.Get(ca); let va_uv=m.uvv.Get(ca);
+                let ub=m.uvu.Get(cb); let vb_uv=m.uvv.Get(cb);
+                var lo=va; var hi=vb; var ulo=ua; var vlo=va_uv; var uhi=ub; var vhi=vb_uv;
+                if (va>vb) {
+                    lo=vb; hi=va; ulo=ub; vlo=vb_uv; uhi=ua; vhi=va_uv;
+                }
+                let key=ToString(lo)+":"+ToString(hi);
+                var eid=-1;
+                if (edge_ids.Has(key)) { eid=edge_ids.Get(key); }
+                else {
+                    eid=e_count.Len(); edge_ids.Set(key,eid);
+                    e_count.Push(0); e_face0.Push(-1); e_face1.Push(-1); e_match.Push(false);
+                    for z in 0..4 { e_uv0.Push(0.0); e_uv1.Push(0.0); }
+                }
+                let cnt=e_count.Get(eid);
+                if (cnt==0) {
+                    e_face0.Set(eid,f);
+                    e_uv0.Set(4*eid,ulo); e_uv0.Set(4*eid+1,vlo);
+                    e_uv0.Set(4*eid+2,uhi); e_uv0.Set(4*eid+3,vhi);
+                } else if (cnt==1) {
+                    e_face1.Set(eid,f);
+                    e_uv1.Set(4*eid,ulo); e_uv1.Set(4*eid+1,vlo);
+                    e_uv1.Set(4*eid+2,uhi); e_uv1.Set(4*eid+3,vhi);
+                    let same=e_uv0.Get(4*eid)==ulo && e_uv0.Get(4*eid+1)==vlo
+                        && e_uv0.Get(4*eid+2)==uhi && e_uv0.Get(4*eid+3)==vhi;
+                    e_match.Set(eid,same);
+                } else {
+                    e_match.Set(eid,false);
+                }
+                e_count.Set(eid,cnt+1);
+            }
+        }
+        for eid in 0..e_count.Len() {
+            if (e_count.Get(eid)==2 && e_match.Get(eid)) {
+                let a=e_face0.Get(eid); let b=e_face1.Get(eid);
+                var ra=a; while (parent.Get(ra)!=ra) { ra=parent.Get(ra); }
+                var rb=b; while (parent.Get(rb)!=rb) { rb=parent.Get(rb); }
+                if (ra!=rb) {
+                    if (ra<rb) { parent.Set(rb,ra); } else { parent.Set(ra,rb); }
+                }
+            }
+        }
+        let ids:Map<int32,int32> = Map.New();
+        self.island_count=0;
+        for f in 0..faces {
+            var root=f;
+            while (parent.Get(root)!=root) { root=parent.Get(root); }
+            var id=-1;
+            if (ids.Has(root)) { id=ids.Get(root); }
+            else { id=self.island_count; self.island_count+=1; ids.Set(root,id); }
+            self.face_island.Push(id);
+        }
+        return "";
+    }
+
+    fn is_boundary(i:int32,x:int32,y:int32,covered:bytes) -> bool {
+        if (covered[i]==0) { return false; }
+        let owner=self.owner.Get(i);
+        if (owner<0) { return false; }
+        let isl=self.face_island.Get(owner);
+        for oy in 0..3 {
+            for ox in 0..3 {
+                if (ox==1 && oy==1) { continue; }
+                if (ox==0 || ox==2) { if (oy==0 || oy==2) { continue; } }
+                let nx=x+ox-1; let ny=y+oy-1;
+                if (nx<0 || ny<0 || nx>=self.size || ny>=self.size) { return true; }
+                let ni=ny*self.size+nx;
+                if (covered[ni]==0) { return true; }
+                let no=self.owner.Get(ni);
+                if (no<0 || self.face_island.Get(no)!=isl) { return true; }
+            }
+        }
+        return false;
+    }
+}
+
+fn project_texel(view:View,m:c.Mesh,f:int32,px:float64,py:float64,size:int32) -> int32 {
+    let k=3*f; let fs=size as float64;
+    let x0=m.uvu.Get(k)*fs; let y0=m.uvv.Get(k)*fs;
+    let x1=m.uvu.Get(k+1)*fs; let y1=m.uvv.Get(k+1)*fs;
+    let x2=m.uvu.Get(k+2)*fs; let y2=m.uvv.Get(k+2)*fs;
+    let dx=x1-x0; let dy=y1-y0; let ex=x2-x0; let ey=y2-y0;
+    let det=dx*ey-dy*ex;
+    let u=px-x0; let v=py-y0;
+    let h=(u*ey-v*ex)/det;
+    let q=(v*dx-u*dy)/det;
+    let ia=m.tris.Get(k); let ib=m.tris.Get(k+1); let ic=m.tris.Get(k+2);
+    let ax=m.x.Get(ia); let ay=m.y.Get(ia); let az=m.z.Get(ia);
+    let bx=m.x.Get(ib); let by=m.y.Get(ib); let bz=m.z.Get(ib);
+    let cx=m.x.Get(ic); let cy=m.y.Get(ic); let cz=m.z.Get(ic);
+    let wx=ax+(bx-ax)*h+(cx-ax)*q;
+    let wy=ay+(by-ay)*h+(cy-ay)*q;
+    let wz=az+(bz-az)*h+(cz-az)*q;
+    let rx=wx-view.center.x; let ry=wy-view.center.y; let rz=wz-view.center.z;
+    let sx=(rx*view.right.x+ry*view.right.y+rz*view.right.z)*view.scale;
+    let sy=(rx*view.up.x+ry*view.up.y+rz*view.up.z)*view.scale;
+    let fx=view.width as float64*0.5+sx;
+    let fy=view.height as float64*0.5-sy;
+    let ix=Math.Floor(fx) as int32;
+    let iy=Math.Floor(fy) as int32;
+    if (ix<0 || iy<0 || ix>=view.width || iy>=view.height) { return -1; }
+    return iy*view.width+ix;
+}

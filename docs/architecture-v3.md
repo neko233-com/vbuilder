@@ -69,23 +69,11 @@ command with JSON in/out**, because that is what an agent-operated pipeline cons
 | Animation | clip import (Mixamo naming), retarget, bake, GLB out | + NLA-style stacking, blend trees, morph targets |
 | Scene assembly | parts, pipelines, collections | + instancing, LOD, modifier stack with cache |
 
-## 5. Plugins: exec, not ABI
+## 5. Desktop and automation boundaries
 
-An in-process plugin ABI would freeze `PolyMesh`'s layout on day one and poison S2-S5. Plugins are
-therefore external executables:
-
-```
-vbuilder plugin <name> --in in.glb --out out.glb [--json] [-- <args>]
-```
-
-Contract: exit 0 plus a valid mesh file, or non-zero plus a JSON error on stderr. No shared memory,
-no dynamic loading, no versioned struct layout. This also keeps the `CGO_ENABLED=0` /
-no-shared-library rule that the rest of the toolchain already follows, and lets a plugin be written
-in any language, including Blender's own Python when someone needs one specific Blender-only
-algorithm during migration.
-
-## 6. Non-goals, so they stop being re-litigated
-
-Path tracing / GI / denoise, video editing, sculpting brushes at Blender's level, Python addon
-compatibility, a GUI modeller. If a task needs one of these, the answer is "use Blender for that
-step", and the pipeline keeps working because GLB is the interchange.
+The current product is a desktop model and animation editor with a separate headless CLI.
+Executable automation uses trusted Wang programs. Add-ons can use native Wang or the
+optional WASM sandbox. See [current architecture](architecture.md), [plugin APIs](plugins.md)
+and the [BlackEngine handoff test](game-assets.md#native-blackengine-handoff-check).
+Path tracing, video editing, high-end sculpting and other DCC runtime compatibility
+remain outside this game-asset workflow.

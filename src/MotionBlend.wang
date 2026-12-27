@@ -1,0 +1,2390 @@
+// Runtime motion blending and state-machine preview for vbuilder-pipe.
+// Schema: vbuilder.motion-blend/1
+//
+// Document:
+//   schema: "vbuilder.motion-blend/1"
+//   clips: 1..512 entries, each with a unique safe name:
+//     name, fps (1..240), duration (seconds, >0), loop (bool, default false),
+//     and exactly one of:
+//       tracks: [{bone, keys:[[u,rx,ry,rz(,tx,ty,tz)], ...]}]  // u in 0..1, increasing
+//       frames: [{frame,rx?,ry?,rz?,tx?,ty?,tz?}] + optional bone (default "root")
+//   spaces: 0..512 blend spaces (1d / 2d), each with 1..64 samples:
+//     1d: parameter, samples:[{clip, at}]
+//     2d: x, y, optional scheme "barycentric" (default) or "nearest",
+//         samples:[{clip, x, y}]
+//     optional sync (default true) and phase_duration (>0 seconds).
+//   states: 1..512 entries {name, clip}; the first state is the entry state.
+//   transitions: 0..512 entries {id?, from, to, conditions?, duration?, priority?, can_interrupt?}
+//     duration is frames (0..3600, default 0), priority is -1000..1000 (default 0),
+//     can_interrupt defaults to true. Conditions are ANDed:
+//       {"param":"speed","op":">=|<=|>|<|==|!=","value":number}
+//       {"trigger":"attack"}
+//       {"exit_time":0.0..1.0}   // fraction of the state clip frame span
+//   events: 0..512 window entries {name, start_frame, end_frame, state?};
+//     frames are inclusive and state-bound windows must fit the state clip span.
+//
+// Semantics:
+//   - validate returns "" when valid, otherwise the first deterministic error.
+//     It rejects duplicates, unknown clips/states, malformed fields, out-of-bound
+//     collections, and unreachable states (first state is the root). Cycles are
+//     allowed and visited safely.
+//   - blend_space samples looping clips on a shared normalised phase
+//     u = frac(t / phase_duration), where phase_duration defaults to the largest
+//     clip duration in the space. Non-looping clips clamp t to [0,duration].
+//     With sync=false each looping clip wraps at t mod duration individually.
+//     1D weights are clamped linear segment weights. 2D barycentric mode picks
+//     the containing sample triangle with the largest minimum barycentric weight
+//     (lexicographic tie break) and falls back to nearest sample outside the hull
+//     or when all samples are collinear; "nearest" always picks one nearest sample
+//     (lowest sample index on distance ties). Contributors sum to 1.
+//   - machine_step evaluates outgoing transitions in deterministic order:
+//     priority descending, can_interrupt=true first, then declaration order.
+//     All conditions must pass; exit_time is compared with elapsed_frames against
+//     the state clip frame span (round(duration*fps), at least 1). A transition
+//     with can_interrupt=false is eligible only after elapsed_frames reaches that
+//     span. One transition fires per step. On firing, progress=0/blend_weight=0 if
+//     duration>0, otherwise 1/1; next elapsed_frames is 0 after firing and
+//     elapsed_frames+1 when staying. blend_weight/progress refer to next_state.
+//   - Event windows are inclusive [start_frame,end_frame]. A forward step visits
+//     (prev,current]; entry fires when start_frame is in (prev,current]. A backward
+//     non-loop step visits [current,prev) and enters at end_frame. A loop wrap
+//     (loop && current<prev) visits (prev,duration-1] then [0,current] and fires
+//     windows entered in either segment once. Frame slots are 0..duration-1.
+import "EditJson.wang" as j;
+
+// ---------- generic helpers ----------
+
+fn error_json(message:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(message));
+    return out;
+}
+
+fn lerp(a:float64, b:float64, t:float64) -> float64 {
+    return a+(b-a)*t;
+}
+
+fn safe_name(s:string) -> bool {
+    let b=s.AsBytes();
+    if (b.Len()<1 || b.Len()>64) { return false; }
+    for i in 0..b.Len() {
+        let c=b[i] as int32;
+        if (c>=48 && c<=57) { continue; }
+        if (c>=65 && c<=90) { continue; }
+        if (c>=97 && c<=122) { continue; }
+        if (c==95) { continue; }
+        return false;
+    }
+    return true;
+}
+
+fn find_named(rows:json, name:string) -> int32 {
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (Json.Type(row)=="object" && Json.Has(row,"name") && Json.Type(Json.Get(row,"name"))=="string") {
+            if (Json.AsString(Json.Get(row,"name"))==name) { return i; }
+        }
+    }
+    return -1;
+}
+
+fn clip_loop(c:json) -> bool {
+    if (!Json.Has(c,"loop")) { return false; }
+    return Json.AsBool(Json.Get(c,"loop"));
+}
+
+fn clip_duration(c:json) -> float64 {
+    return Json.AsF64(Json.Get(c,"duration"));
+}
+
+fn clip_frames(c:json) -> int32 {
+    let dur=clip_duration(c);
+    let fps_i=Json.AsI64(Json.Get(c,"fps")) as int32;
+    let raw=dur*(fps_i as float64);
+    let rounded=Math.Floor(raw+0.5);
+    let span=rounded as int32;
+    if (span<1) { return 1; }
+    return span;
+}
+
+// ---------- validation ----------
+
+fn validate_track(tr:json, prefix:string) -> string {
+    if (Json.Type(tr)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(tr,"bone keys");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(tr,"bone") || Json.Type(Json.Get(tr,"bone"))!="string") { return prefix+": bone must be a string"; }
+    if (!safe_name(Json.AsString(Json.Get(tr,"bone")))) { return prefix+": invalid bone name"; }
+    if (!Json.Has(tr,"keys")) { return prefix+": keys is required"; }
+    let keys=Json.Get(tr,"keys");
+    if (Json.Type(keys)!="array" || Json.Len(keys)<1 || Json.Len(keys)>1024) {
+        return prefix+": keys must contain 1..1024 rows";
+    }
+    var width=0;
+    var prev=0.0;
+    for i in 0..Json.Len(keys) {
+        let key=j.row(keys,i);
+        let loc=prefix+" keys"+j.at(i);
+        if (Json.Type(key)!="array") { return loc+": expected an array"; }
+        let w=Json.Len(key);
+        if (w!=4 && w!=7) { return loc+": expected 4 or 7 columns"; }
+        if (i==0) { width=w; }
+        else if (w!=width) { return loc+": keys must keep a consistent width"; }
+        for k in 0..w {
+            if (!j.number(j.row(key,k))) { return loc+": expected finite numbers"; }
+        }
+        let u=Json.AsF64(j.row(key,0));
+        if (u<0.0 || u>1.0) { return loc+": key time must be within 0..1"; }
+        if (i>0 && u<=prev) { return loc+": key times must be strictly increasing"; }
+        prev=u;
+    }
+    return "";
+}
+
+fn validate_clip(c:json, idx:int32) -> string {
+    let prefix="clips"+j.at(idx);
+    if (Json.Type(c)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(c,"name fps duration loop tracks frames bone");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(c,"name") || Json.Type(Json.Get(c,"name"))!="string") { return prefix+": name must be a string"; }
+    if (!safe_name(Json.AsString(Json.Get(c,"name")))) { return prefix+": invalid name"; }
+    if (!Json.Has(c,"fps") || !j.integer(Json.Get(c,"fps"),1,240)) {
+        return prefix+": fps must be an integer from 1 to 240";
+    }
+    if (!Json.Has(c,"duration") || !j.number(Json.Get(c,"duration"))) {
+        return prefix+": duration must be a finite number";
+    }
+    let duration=Json.AsF64(Json.Get(c,"duration"));
+    if (duration<=0.0 || duration>3600.0) { return prefix+": duration must be within (0, 3600] seconds"; }
+    let fps_i=Json.AsI64(Json.Get(c,"fps")) as int32;
+    let raw=duration*(fps_i as float64);
+    let rounded=Math.Floor(raw+0.5);
+    let span64=rounded as int64;
+    if (span64<1 || span64>1000000) { return prefix+": duration must span 1..1000000 frames"; }
+    let span=span64 as int32;
+    if (Json.Has(c,"loop") && Json.Type(Json.Get(c,"loop"))!="bool") { return prefix+": loop must be boolean"; }
+    let has_tracks=Json.Has(c,"tracks");
+    let has_frames=Json.Has(c,"frames");
+    if (has_tracks && has_frames) { return prefix+": provide exactly one of tracks or frames"; }
+    if (!has_tracks && !has_frames) { return prefix+": provide exactly one of tracks or frames"; }
+    if (has_tracks) {
+        if (Json.Has(c,"bone")) { return prefix+": bone is only valid with frames"; }
+        let tracks=Json.Get(c,"tracks");
+        if (Json.Type(tracks)!="array" || Json.Len(tracks)<1 || Json.Len(tracks)>128) {
+            return prefix+": tracks must contain 1..128 tracks";
+        }
+        let seen:List<string> =List.New();
+        for i in 0..Json.Len(tracks) {
+            let tr=j.row(tracks,i);
+            let why=validate_track(tr,prefix+" tracks"+j.at(i));
+            if (why!="") { return why; }
+            let bone=Json.AsString(Json.Get(tr,"bone"));
+            if (seen.Contains(bone)) { return prefix+": duplicate track bone: "+bone; }
+            seen.Push(bone);
+        }
+        return "";
+    }
+    if (Json.Has(c,"bone")) {
+        if (Json.Type(Json.Get(c,"bone"))!="string" || !safe_name(Json.AsString(Json.Get(c,"bone")))) {
+            return prefix+": invalid bone name";
+        }
+    }
+    let frames=Json.Get(c,"frames");
+    if (Json.Type(frames)!="array" || Json.Len(frames)<1 || Json.Len(frames)>1024) {
+        return prefix+": frames must contain 1..1024 rows";
+    }
+    var prev_frame=-1;
+    let chans=["rx","ry","rz","tx","ty","tz"];
+    for i in 0..Json.Len(frames) {
+        let fr=j.row(frames,i);
+        let loc=prefix+" frames"+j.at(i);
+        if (Json.Type(fr)!="object") { return loc+": expected an object"; }
+        let fe=j.fields(fr,"frame rx ry rz tx ty tz");
+        if (fe!="") { return loc+": "+fe; }
+        if (!Json.Has(fr,"frame") || !j.integer(Json.Get(fr,"frame"),0,span)) {
+            return loc+": frame must be an integer from 0 to "+ToString(span);
+        }
+        let f64=Json.AsI64(Json.Get(fr,"frame"));
+        let f=f64 as int32;
+        if (f<=prev_frame) { return loc+": frames must be strictly increasing"; }
+        prev_frame=f;
+        for k in 0..6 {
+            let field=chans.Get(k);
+            if (Json.Has(fr,field) && !j.number(Json.Get(fr,field))) {
+                return loc+": "+field+" must be a finite number";
+            }
+        }
+    }
+    return "";
+}
+
+fn validate_space(sp:json, idx:int32, clips:json) -> string {
+    let prefix="spaces"+j.at(idx);
+    if (Json.Type(sp)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(sp,"name kind parameter x y samples scheme sync phase_duration");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(sp,"name") || Json.Type(Json.Get(sp,"name"))!="string") { return prefix+": name must be a string"; }
+    if (!safe_name(Json.AsString(Json.Get(sp,"name")))) { return prefix+": invalid name"; }
+    if (!Json.Has(sp,"kind") || Json.Type(Json.Get(sp,"kind"))!="string") { return prefix+": kind must be 1d or 2d"; }
+    let kind=Json.AsString(Json.Get(sp,"kind"));
+    if (kind!="1d" && kind!="2d") { return prefix+": kind must be 1d or 2d"; }
+    if (Json.Has(sp,"sync") && Json.Type(Json.Get(sp,"sync"))!="bool") { return prefix+": sync must be boolean"; }
+    if (Json.Has(sp,"phase_duration")) {
+        if (!j.number(Json.Get(sp,"phase_duration"))) { return prefix+": phase_duration must be a positive number"; }
+        let pd=Json.AsF64(Json.Get(sp,"phase_duration"));
+        if (pd<=0.0 || pd>3600.0) { return prefix+": phase_duration must be within (0, 3600]"; }
+    }
+    if (!Json.Has(sp,"samples")) { return prefix+": samples is required"; }
+    let samples=Json.Get(sp,"samples");
+    if (Json.Type(samples)!="array" || Json.Len(samples)<1 || Json.Len(samples)>64) {
+        return prefix+": samples must contain 1..64 entries";
+    }
+    if (kind=="1d") {
+        if (Json.Has(sp,"x") || Json.Has(sp,"y") || Json.Has(sp,"scheme")) {
+            return prefix+": 1d space uses parameter and samples only";
+        }
+        if (!Json.Has(sp,"parameter") || Json.Type(Json.Get(sp,"parameter"))!="string" ||
+            !safe_name(Json.AsString(Json.Get(sp,"parameter")))) {
+            return prefix+": parameter must be a valid name";
+        }
+        let seen_at:List<float64> =List.New();
+        for i in 0..Json.Len(samples) {
+            let sample=j.row(samples,i);
+            let loc=prefix+" samples"+j.at(i);
+            if (Json.Type(sample)!="object") { return loc+": expected an object"; }
+            let se=j.fields(sample,"clip at");
+            if (se!="") { return loc+": "+se; }
+            if (!Json.Has(sample,"clip") || Json.Type(Json.Get(sample,"clip"))!="string") {
+                return loc+": clip must be a string";
+            }
+            let cname=Json.AsString(Json.Get(sample,"clip"));
+            if (find_named(clips,cname)<0) { return loc+": unknown clip: "+cname; }
+            if (!Json.Has(sample,"at") || !j.number(Json.Get(sample,"at"))) {
+                return loc+": at must be a finite number";
+            }
+            let atv=Json.AsF64(Json.Get(sample,"at"));
+            for k in 0..seen_at.Len() {
+                if (Math.Abs(seen_at.Get(k)-atv)<=1e-12) { return loc+": duplicate parameter position"; }
+            }
+            seen_at.Push(atv);
+        }
+        return "";
+    }
+    if (Json.Has(sp,"parameter")) { return prefix+": 2d space uses x and y"; }
+    if (!Json.Has(sp,"x") || Json.Type(Json.Get(sp,"x"))!="string" ||
+        !safe_name(Json.AsString(Json.Get(sp,"x")))) {
+        return prefix+": x must be a valid parameter name";
+    }
+    if (!Json.Has(sp,"y") || Json.Type(Json.Get(sp,"y"))!="string" ||
+        !safe_name(Json.AsString(Json.Get(sp,"y")))) {
+        return prefix+": y must be a valid parameter name";
+    }
+    let xname=Json.AsString(Json.Get(sp,"x"));
+    let yname=Json.AsString(Json.Get(sp,"y"));
+    if (xname==yname) { return prefix+": x and y must be different parameters"; }
+    if (Json.Has(sp,"scheme")) {
+        if (Json.Type(Json.Get(sp,"scheme"))!="string") { return prefix+": scheme must be barycentric or nearest"; }
+        let scheme=Json.AsString(Json.Get(sp,"scheme"));
+        if (scheme!="barycentric" && scheme!="nearest") { return prefix+": scheme must be barycentric or nearest"; }
+    }
+    let seen_x:List<float64> =List.New();
+    let seen_y:List<float64> =List.New();
+    for i in 0..Json.Len(samples) {
+        let sample=j.row(samples,i);
+        let loc=prefix+" samples"+j.at(i);
+        if (Json.Type(sample)!="object") { return loc+": expected an object"; }
+        let se=j.fields(sample,"clip x y");
+        if (se!="") { return loc+": "+se; }
+        if (!Json.Has(sample,"clip") || Json.Type(Json.Get(sample,"clip"))!="string") {
+            return loc+": clip must be a string";
+        }
+        let cname=Json.AsString(Json.Get(sample,"clip"));
+        if (find_named(clips,cname)<0) { return loc+": unknown clip: "+cname; }
+        if (!Json.Has(sample,"x") || !j.number(Json.Get(sample,"x"))) { return loc+": x must be a finite number"; }
+        if (!Json.Has(sample,"y") || !j.number(Json.Get(sample,"y"))) { return loc+": y must be a finite number"; }
+        let sx=Json.AsF64(Json.Get(sample,"x"));
+        let sy=Json.AsF64(Json.Get(sample,"y"));
+        for k in 0..seen_x.Len() {
+            if (Math.Abs(seen_x.Get(k)-sx)<=1e-12 && Math.Abs(seen_y.Get(k)-sy)<=1e-12) {
+                return loc+": duplicate sample position";
+            }
+        }
+        seen_x.Push(sx);
+        seen_y.Push(sy);
+    }
+    return "";
+}
+
+fn validate_state(st:json, idx:int32, clips:json) -> string {
+    let prefix="states"+j.at(idx);
+    if (Json.Type(st)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(st,"name clip");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(st,"name") || Json.Type(Json.Get(st,"name"))!="string") { return prefix+": name must be a string"; }
+    if (!safe_name(Json.AsString(Json.Get(st,"name")))) { return prefix+": invalid name"; }
+    if (!Json.Has(st,"clip") || Json.Type(Json.Get(st,"clip"))!="string") { return prefix+": clip must be a string"; }
+    let cname=Json.AsString(Json.Get(st,"clip"));
+    if (find_named(clips,cname)<0) { return prefix+": unknown clip: "+cname; }
+    return "";
+}
+
+fn validate_condition(cond:json, prefix:string) -> string {
+    if (Json.Type(cond)!="object") { return prefix+": expected an object"; }
+    let has_param=Json.Has(cond,"param");
+    let has_trigger=Json.Has(cond,"trigger");
+    let has_exit=Json.Has(cond,"exit_time");
+    var kinds=0;
+    if (has_param) { kinds+=1; }
+    if (has_trigger) { kinds+=1; }
+    if (has_exit) { kinds+=1; }
+    if (kinds!=1) { return prefix+": condition must specify exactly one of param, trigger or exit_time"; }
+    if (has_param) {
+        let err=j.fields(cond,"param op value");
+        if (err!="") { return prefix+": "+err; }
+        if (Json.Type(Json.Get(cond,"param"))!="string" || !safe_name(Json.AsString(Json.Get(cond,"param")))) {
+            return prefix+": param must be a valid name";
+        }
+        if (Json.Type(Json.Get(cond,"op"))!="string") { return prefix+": op must be a comparison operator"; }
+        let op=Json.AsString(Json.Get(cond,"op"));
+        if (op!="<" && op!="<=" && op!=">" && op!=">=" && op!="==" && op!="!=") {
+            return prefix+": op must be one of < <= > >= == !=";
+        }
+        if (!j.number(Json.Get(cond,"value"))) { return prefix+": value must be a finite number"; }
+        return "";
+    }
+    if (has_trigger) {
+        let err=j.fields(cond,"trigger");
+        if (err!="") { return prefix+": "+err; }
+        if (Json.Type(Json.Get(cond,"trigger"))!="string" || !safe_name(Json.AsString(Json.Get(cond,"trigger")))) {
+            return prefix+": trigger must be a valid name";
+        }
+        return "";
+    }
+    let err=j.fields(cond,"exit_time");
+    if (err!="") { return prefix+": "+err; }
+    if (!j.number(Json.Get(cond,"exit_time"))) { return prefix+": exit_time must be a number from 0 to 1"; }
+    let et=Json.AsF64(Json.Get(cond,"exit_time"));
+    if (et<0.0 || et>1.0) { return prefix+": exit_time must be a number from 0 to 1"; }
+    return "";
+}
+
+fn validate_transition(tr:json, idx:int32, states:json) -> string {
+    let prefix="transitions"+j.at(idx);
+    if (Json.Type(tr)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(tr,"id from to conditions duration priority can_interrupt");
+    if (err!="") { return prefix+": "+err; }
+    if (Json.Has(tr,"id")) {
+        if (Json.Type(Json.Get(tr,"id"))!="string" || !safe_name(Json.AsString(Json.Get(tr,"id")))) {
+            return prefix+": id must be a valid name";
+        }
+    }
+    if (!Json.Has(tr,"from") || Json.Type(Json.Get(tr,"from"))!="string") { return prefix+": from must be a state name"; }
+    if (!Json.Has(tr,"to") || Json.Type(Json.Get(tr,"to"))!="string") { return prefix+": to must be a state name"; }
+    let src=Json.AsString(Json.Get(tr,"from"));
+    let dst=Json.AsString(Json.Get(tr,"to"));
+    if (find_named(states,src)<0) { return prefix+": unknown state: "+src; }
+    if (find_named(states,dst)<0) { return prefix+": unknown state: "+dst; }
+    if (Json.Has(tr,"duration") && !j.integer(Json.Get(tr,"duration"),0,3600)) {
+        return prefix+": duration must be an integer from 0 to 3600 frames";
+    }
+    if (Json.Has(tr,"priority") && !j.integer(Json.Get(tr,"priority"),-1000,1000)) {
+        return prefix+": priority must be an integer from -1000 to 1000";
+    }
+    if (Json.Has(tr,"can_interrupt") && Json.Type(Json.Get(tr,"can_interrupt"))!="bool") {
+        return prefix+": can_interrupt must be boolean";
+    }
+    if (Json.Has(tr,"conditions")) {
+        let conds=Json.Get(tr,"conditions");
+        if (Json.Type(conds)!="array" || Json.Len(conds)>16) {
+            return prefix+": conditions must contain at most 16 entries";
+        }
+        for i in 0..Json.Len(conds) {
+            let why=validate_condition(j.row(conds,i),prefix+" conditions"+j.at(i));
+            if (why!="") { return why; }
+        }
+    }
+    return "";
+}
+
+fn vector3(value:json) -> bool {
+    if (Json.Type(value)!="array" || Json.Len(value)!=3) { return false; }
+    for i in 0..3 { if (!j.number(j.row(value,i))) { return false; } }
+    return true;
+}
+
+fn valid_event_kind(kind:string) -> bool {
+    return kind=="event" || kind=="cue" || kind=="hitbox" || kind=="footstep" ||
+        kind=="equipment_switch" || kind=="socket_switch" || kind=="skill" || kind=="contact";
+}
+
+fn validate_hitbox(value:json, prefix:string) -> string {
+    if (Json.Type(value)!="object") { return prefix+": hitbox must be an object"; }
+    let why=j.fields(value,"id bone offset size");
+    if (why!="") { return prefix+": hitbox "+why; }
+    if (!Json.Has(value,"id") || Json.Type(Json.Get(value,"id"))!="string" || !safe_name(Json.AsString(Json.Get(value,"id")))) {
+        return prefix+": hitbox id must be a valid name";
+    }
+    if (Json.Has(value,"bone") && (Json.Type(Json.Get(value,"bone"))!="string" || !safe_name(Json.AsString(Json.Get(value,"bone"))))) {
+        return prefix+": hitbox bone must be a valid name";
+    }
+    if (Json.Has(value,"offset") && !vector3(Json.Get(value,"offset"))) { return prefix+": hitbox offset must be [x,y,z]"; }
+    if (!Json.Has(value,"size") || !vector3(Json.Get(value,"size"))) { return prefix+": hitbox size must be [x,y,z]"; }
+    for i in 0..3 {
+        if (Json.AsF64(j.row(Json.Get(value,"size"),i))<0.0) { return prefix+": hitbox size must be nonnegative"; }
+    }
+    return "";
+}
+
+fn validate_equipment(value:json, prefix:string) -> string {
+    if (Json.Type(value)!="object") { return prefix+": equipment must be an object"; }
+    let why=j.fields(value,"slot item");
+    if (why!="") { return prefix+": equipment "+why; }
+    if (!Json.Has(value,"slot") || Json.Type(Json.Get(value,"slot"))!="string" || !safe_name(Json.AsString(Json.Get(value,"slot")))) {
+        return prefix+": equipment slot must be a valid name";
+    }
+    if (!Json.Has(value,"item") || Json.Type(Json.Get(value,"item"))!="string" || !safe_name(Json.AsString(Json.Get(value,"item")))) {
+        return prefix+": equipment item must be a valid name";
+    }
+    return "";
+}
+
+fn validate_socket(value:json, prefix:string) -> string {
+    if (Json.Type(value)!="object") { return prefix+": socket must be an object"; }
+    let why=j.fields(value,"from to");
+    if (why!="") { return prefix+": socket "+why; }
+    if (!Json.Has(value,"from") || Json.Type(Json.Get(value,"from"))!="string" || !safe_name(Json.AsString(Json.Get(value,"from")))) {
+        return prefix+": socket from must be a valid name";
+    }
+    if (!Json.Has(value,"to") || Json.Type(Json.Get(value,"to"))!="string" || !safe_name(Json.AsString(Json.Get(value,"to")))) {
+        return prefix+": socket to must be a valid name";
+    }
+    return "";
+}
+
+fn validate_event_basic(ev:json, prefix:string) -> string {
+    if (Json.Type(ev)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(ev,"name start_frame end_frame state kind hitbox foot equipment socket");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(ev,"name") || Json.Type(Json.Get(ev,"name"))!="string") { return prefix+": name must be a string"; }
+    if (!safe_name(Json.AsString(Json.Get(ev,"name")))) { return prefix+": invalid name"; }
+    if (!Json.Has(ev,"start_frame") || !j.integer(Json.Get(ev,"start_frame"),0,1000000)) {
+        return prefix+": start_frame must be an integer from 0 to 1000000";
+    }
+    if (!Json.Has(ev,"end_frame") || !j.integer(Json.Get(ev,"end_frame"),0,1000000)) {
+        return prefix+": end_frame must be an integer from 0 to 1000000";
+    }
+    let start64=Json.AsI64(Json.Get(ev,"start_frame"));
+    let end64=Json.AsI64(Json.Get(ev,"end_frame"));
+    if (end64<start64) { return prefix+": end_frame must be at least start_frame"; }
+    if (Json.Has(ev,"state")) {
+        if (Json.Type(Json.Get(ev,"state"))!="string" || !safe_name(Json.AsString(Json.Get(ev,"state")))) {
+            return prefix+": state must be a valid state name";
+        }
+    }
+    var kind="event";
+    if (Json.Has(ev,"kind")) {
+        if (Json.Type(Json.Get(ev,"kind"))!="string" || !valid_event_kind(Json.AsString(Json.Get(ev,"kind")))) {
+            return prefix+": unknown event kind";
+        }
+        kind=Json.AsString(Json.Get(ev,"kind"));
+    }
+    if (Json.Has(ev,"hitbox")) {
+        let why=validate_hitbox(Json.Get(ev,"hitbox"),prefix);
+        if (why!="") { return why; }
+    }
+    if (Json.Has(ev,"foot")) {
+        if (Json.Type(Json.Get(ev,"foot"))!="string") { return prefix+": foot must be left or right"; }
+        let foot=Json.AsString(Json.Get(ev,"foot"));
+        if (foot!="left" && foot!="right") { return prefix+": foot must be left or right"; }
+    }
+    if (Json.Has(ev,"equipment")) {
+        let why=validate_equipment(Json.Get(ev,"equipment"),prefix);
+        if (why!="") { return why; }
+    }
+    if (Json.Has(ev,"socket")) {
+        let why=validate_socket(Json.Get(ev,"socket"),prefix);
+        if (why!="") { return why; }
+    }
+    if (kind=="hitbox" && !Json.Has(ev,"hitbox")) { return prefix+": hitbox event requires hitbox data"; }
+    if (kind=="footstep" && !Json.Has(ev,"foot")) { return prefix+": footstep event requires foot left or right"; }
+    if (kind=="equipment_switch" && !Json.Has(ev,"equipment")) { return prefix+": equipment_switch event requires equipment data"; }
+    if (kind=="socket_switch" && !Json.Has(ev,"socket")) { return prefix+": socket_switch event requires socket data"; }
+    return "";
+}
+
+fn validate_interaction(row:json, idx:int32, clips:json) -> string {
+    let prefix="interactions"+j.at(idx);
+    if (Json.Type(row)!="object") { return prefix+": expected an object"; }
+    let err=j.fields(row,"id clip_a clip_b bone_a bone_b frame_offset offset_a offset_b tolerance alignment_frames contacts");
+    if (err!="") { return prefix+": "+err; }
+    if (!Json.Has(row,"id") || Json.Type(Json.Get(row,"id"))!="string" || !safe_name(Json.AsString(Json.Get(row,"id")))) {
+        return prefix+": id must be a valid name";
+    }
+    let pairs=["clip_a","clip_b"];
+    for k in 0..2 {
+        let key=pairs.Get(k);
+        if (!Json.Has(row,key) || Json.Type(Json.Get(row,key))!="string" || find_named(clips,Json.AsString(Json.Get(row,key)))<0) {
+            return prefix+": unknown clip in "+key;
+        }
+    }
+    let bones=["bone_a","bone_b"];
+    for k in 0..2 {
+        let key=bones.Get(k);
+        if (!Json.Has(row,key) || Json.Type(Json.Get(row,key))!="string" || !safe_name(Json.AsString(Json.Get(row,key)))) {
+            return prefix+": "+key+" must be a valid bone name";
+        }
+    }
+    if (Json.Has(row,"frame_offset") && !j.integer(Json.Get(row,"frame_offset"),-100000,100000)) {
+        return prefix+": frame_offset must be an integer";
+    }
+    if (Json.Has(row,"offset_a") && !vector3(Json.Get(row,"offset_a"))) { return prefix+": offset_a must be [x,y,z]"; }
+    if (Json.Has(row,"offset_b") && !vector3(Json.Get(row,"offset_b"))) { return prefix+": offset_b must be [x,y,z]"; }
+    if (Json.Has(row,"tolerance") && (!j.number(Json.Get(row,"tolerance")) || Json.AsF64(Json.Get(row,"tolerance"))<=0.0)) {
+        return prefix+": tolerance must be positive";
+    }
+    if (Json.Has(row,"alignment_frames")) {
+        let frames=Json.Get(row,"alignment_frames");
+        if (Json.Type(frames)!="array" || Json.Len(frames)>256) { return prefix+": alignment_frames must have at most 256 entries"; }
+        var prev=-1;
+        for k in 0..Json.Len(frames) {
+            let item=j.row(frames,k);
+            if (Json.Type(item)!="int") { return prefix+": alignment_frames must be integers"; }
+            let fv=Json.AsI64(item);
+            if (fv<0 || fv<prev as int64) { return prefix+": alignment_frames must be nonnegative and sorted"; }
+            prev=fv as int32;
+        }
+    }
+    if (Json.Has(row,"contacts")) {
+        let contacts=Json.Get(row,"contacts");
+        if (Json.Type(contacts)!="array" || Json.Len(contacts)>64) { return prefix+": contacts must have at most 64 entries"; }
+        let names:List<string> = List.New();
+        for k in 0..Json.Len(contacts) {
+            let c=j.row(contacts,k);
+            let cloc=prefix+" contacts"+j.at(k);
+            if (Json.Type(c)!="object") { return cloc+": expected an object"; }
+            let ce=j.fields(c,"name bone_a bone_b start_frame end_frame offset tolerance");
+            if (ce!="") { return cloc+": "+ce; }
+            if (!Json.Has(c,"name") || Json.Type(Json.Get(c,"name"))!="string" || !safe_name(Json.AsString(Json.Get(c,"name")))) {
+                return cloc+": name must be a valid name";
+            }
+            let cname=Json.AsString(Json.Get(c,"name"));
+            if (names.Contains(cname)) { return cloc+": duplicate contact name: "+cname; }
+            names.Push(cname);
+            let cbs=["bone_a","bone_b"];
+            for b in 0..2 {
+                let key=cbs.Get(b);
+                if (Json.Has(c,key) && (Json.Type(Json.Get(c,key))!="string" || !safe_name(Json.AsString(Json.Get(c,key))))) {
+                    return cloc+": "+key+" must be a valid bone name";
+                }
+            }
+            if (!Json.Has(c,"start_frame") || !j.integer(Json.Get(c,"start_frame"),0,1000000)) {
+                return cloc+": start_frame must be an integer from 0 to 1000000";
+            }
+            if (!Json.Has(c,"end_frame") || !j.integer(Json.Get(c,"end_frame"),0,1000000)) {
+                return cloc+": end_frame must be an integer from 0 to 1000000";
+            }
+            if (Json.AsI64(Json.Get(c,"end_frame"))<Json.AsI64(Json.Get(c,"start_frame"))) {
+                return cloc+": end_frame must be at least start_frame";
+            }
+            if (Json.Has(c,"offset") && !vector3(Json.Get(c,"offset"))) { return cloc+": offset must be [x,y,z]"; }
+            if (Json.Has(c,"tolerance") && (!j.number(Json.Get(c,"tolerance")) || Json.AsF64(Json.Get(c,"tolerance"))<=0.0)) {
+                return cloc+": tolerance must be positive";
+            }
+        }
+    }
+    return "";
+}
+
+fn validate_event(ev:json, idx:int32, states:json, clips:json) -> string {
+    let prefix="events"+j.at(idx);
+    let why=validate_event_basic(ev,prefix);
+    if (why!="") { return why; }
+    if (!Json.Has(ev,"state")) { return ""; }
+    let sname=Json.AsString(Json.Get(ev,"state"));
+    let si=find_named(states,sname);
+    if (si<0) { return prefix+": unknown state: "+sname; }
+    let state=j.row(states,si);
+    let cname=Json.AsString(Json.Get(state,"clip"));
+    let ci=find_named(clips,cname);
+    if (ci<0) { return prefix+": unknown clip: "+cname; }
+    let span=clip_frames(j.row(clips,ci));
+    let end64=Json.AsI64(Json.Get(ev,"end_frame"));
+    let endf=end64 as int32;
+    if (endf>=span) {
+        return prefix+": end_frame must be below state clip frame count "+ToString(span);
+    }
+    return "";
+}
+
+pub fn validate(doc:json) -> string {
+    let top=j.fields(doc,"schema clips spaces states transitions events interactions");
+    if (top!="") { return top; }
+    if (!Json.Has(doc,"schema") || Json.Type(Json.Get(doc,"schema"))!="string") {
+        return "expected schema vbuilder.motion-blend/1";
+    }
+    if (Json.AsString(Json.Get(doc,"schema"))!="vbuilder.motion-blend/1") {
+        return "expected schema vbuilder.motion-blend/1";
+    }
+    if (!Json.Has(doc,"clips")) { return "clips is required"; }
+    let clips=Json.Get(doc,"clips");
+    if (Json.Type(clips)!="array" || Json.Len(clips)<1 || Json.Len(clips)>512) {
+        return "clips must contain 1..512 clips";
+    }
+    let clip_names:List<string> =List.New();
+    for i in 0..Json.Len(clips) {
+        let clip=j.row(clips,i);
+        let why=validate_clip(clip,i);
+        if (why!="") { return why; }
+        let name=Json.AsString(Json.Get(clip,"name"));
+        if (clip_names.Contains(name)) { return "duplicate clip: "+name; }
+        clip_names.Push(name);
+    }
+    if (Json.Has(doc,"spaces")) {
+        let spaces=Json.Get(doc,"spaces");
+        if (Json.Type(spaces)!="array" || Json.Len(spaces)>512) {
+            return "spaces must contain at most 512 blend spaces";
+        }
+        let space_names:List<string> =List.New();
+        for i in 0..Json.Len(spaces) {
+            let sp=j.row(spaces,i);
+            let why=validate_space(sp,i,clips);
+            if (why!="") { return why; }
+            let name=Json.AsString(Json.Get(sp,"name"));
+            if (space_names.Contains(name)) { return "duplicate blend space: "+name; }
+            space_names.Push(name);
+        }
+    }
+    if (!Json.Has(doc,"states")) { return "states is required"; }
+    let states=Json.Get(doc,"states");
+    if (Json.Type(states)!="array" || Json.Len(states)<1 || Json.Len(states)>512) {
+        return "states must contain 1..512 states";
+    }
+    let state_names:List<string> =List.New();
+    for i in 0..Json.Len(states) {
+        let st=j.row(states,i);
+        let why=validate_state(st,i,clips);
+        if (why!="") { return why; }
+        let name=Json.AsString(Json.Get(st,"name"));
+        if (state_names.Contains(name)) { return "duplicate state: "+name; }
+        state_names.Push(name);
+    }
+    var transitions=Json.Array();
+    if (Json.Has(doc,"transitions")) {
+        transitions=Json.Get(doc,"transitions");
+        if (Json.Type(transitions)!="array" || Json.Len(transitions)>512) {
+            return "transitions must contain at most 512 entries";
+        }
+        let tids:List<string> =List.New();
+        for i in 0..Json.Len(transitions) {
+            let tr=j.row(transitions,i);
+            let why=validate_transition(tr,i,states);
+            if (why!="") { return why; }
+            if (Json.Has(tr,"id")) {
+                let id=Json.AsString(Json.Get(tr,"id"));
+                if (tids.Contains(id)) { return "duplicate transition id: "+id; }
+                tids.Push(id);
+            }
+        }
+    }
+    if (Json.Has(doc,"events")) {
+        let events=Json.Get(doc,"events");
+        if (Json.Type(events)!="array" || Json.Len(events)>512) {
+            return "events must contain at most 512 entries";
+        }
+        let seen_events:List<string> =List.New();
+        for i in 0..Json.Len(events) {
+            let ev=j.row(events,i);
+            let why=validate_event(ev,i,states,clips);
+            if (why!="") { return why; }
+            let ename=Json.AsString(Json.Get(ev,"name"));
+            let s64=Json.AsI64(Json.Get(ev,"start_frame"));
+            let e64=Json.AsI64(Json.Get(ev,"end_frame"));
+            let s32=s64 as int32;
+            let e32=e64 as int32;
+            var estate="";
+            if (Json.Has(ev,"state")) { estate=Json.AsString(Json.Get(ev,"state")); }
+            let key=ename+"|"+ToString(s32)+"|"+ToString(e32)+"|"+estate;
+            if (seen_events.Contains(key)) { return "duplicate event window: "+ename; }
+            seen_events.Push(key);
+        }
+    }
+    if (Json.Has(doc,"interactions")) {
+        let interactions=Json.Get(doc,"interactions");
+        if (Json.Type(interactions)!="array" || Json.Len(interactions)>64) {
+            return "interactions must contain at most 64 entries";
+        }
+        let iids:List<string> = List.New();
+        for i in 0..Json.Len(interactions) {
+            let row=j.row(interactions,i);
+            let why=validate_interaction(row,i,clips);
+            if (why!="") { return why; }
+            let id=Json.AsString(Json.Get(row,"id"));
+            if (iids.Contains(id)) { return "duplicate interaction id: "+id; }
+            iids.Push(id);
+        }
+    }
+    let n=Json.Len(states);
+    let visited:List<int32> =List.New();
+    for i in 0..n { visited.Push(0); }
+    let queue:List<int32> =List.New();
+    visited.Set(0,1);
+    queue.Push(0);
+    var head=0;
+    while (head<queue.Len()) {
+        let si=queue.Get(head);
+        head+=1;
+        let sname=Json.AsString(Json.Get(j.row(states,si),"name"));
+        for ti in 0..Json.Len(transitions) {
+            let tr=j.row(transitions,ti);
+            let src=Json.AsString(Json.Get(tr,"from"));
+            if (src!=sname) { continue; }
+            let dst=Json.AsString(Json.Get(tr,"to"));
+            let di=find_named(states,dst);
+            if (di>=0 && visited.Get(di)==0) {
+                visited.Set(di,1);
+                queue.Push(di);
+            }
+        }
+    }
+    for i in 0..n {
+        if (visited.Get(i)==0) {
+            let name=Json.AsString(Json.Get(j.row(states,i),"name"));
+            return "unreachable state: "+name;
+        }
+    }
+    return "";
+}
+
+// ---------- clip sampling ----------
+
+fn clip_phase(c:json, seconds:float64) -> float64 {
+    let dur=clip_duration(c);
+    var s=seconds;
+    if (clip_loop(c)) {
+        let cycles=Math.Floor(s/dur);
+        s=s-cycles*dur;
+        if (s<0.0) { s+=dur; }
+        if (s>=dur) { s=0.0; }
+    } else {
+        if (s<0.0) { s=0.0; }
+        if (s>dur) { s=dur; }
+    }
+    return s/dur;
+}
+
+fn make_channels(rx:float64, ry:float64, rz:float64, tx:float64, ty:float64, tz:float64) -> json {
+    let ch=Json.Object();
+    Json.Set(ch,"rx",Json.FromF64(rx));
+    Json.Set(ch,"ry",Json.FromF64(ry));
+    Json.Set(ch,"rz",Json.FromF64(rz));
+    Json.Set(ch,"tx",Json.FromF64(tx));
+    Json.Set(ch,"ty",Json.FromF64(ty));
+    Json.Set(ch,"tz",Json.FromF64(tz));
+    return ch;
+}
+
+fn key_val(row:json, index:int32, width:int32) -> float64 {
+    if (index>=width) { return 0.0; }
+    return Json.AsF64(j.row(row,index));
+}
+
+fn sample_track_channels(tr:json, u:float64) -> json {
+    let keys=Json.Get(tr,"keys");
+    let n=Json.Len(keys);
+    let width=Json.Len(j.row(keys,0));
+    var k0=j.row(keys,0);
+    var k1=j.row(keys,0);
+    var f=0.0;
+    let first_u=Json.AsF64(j.row(j.row(keys,0),0));
+    if (u<=first_u) {
+        k0=j.row(keys,0); k1=j.row(keys,0); f=0.0;
+    } else {
+        let last_u=Json.AsF64(j.row(j.row(keys,n-1),0));
+        if (u>=last_u) {
+            k0=j.row(keys,n-1); k1=j.row(keys,n-1); f=0.0;
+        } else {
+            for i in 1..n {
+                let b=j.row(keys,i);
+                let bu=Json.AsF64(j.row(b,0));
+                if (u<=bu) {
+                    let a=j.row(keys,i-1);
+                    let au=Json.AsF64(j.row(a,0));
+                    let span=bu-au;
+                    if (span>0.0) { f=(u-au)/span; }
+                    k0=a; k1=b;
+                    break;
+                }
+            }
+        }
+    }
+    let rx=lerp(key_val(k0,1,width),key_val(k1,1,width),f);
+    let ry=lerp(key_val(k0,2,width),key_val(k1,2,width),f);
+    let rz=lerp(key_val(k0,3,width),key_val(k1,3,width),f);
+    let tx=lerp(key_val(k0,4,width),key_val(k1,4,width),f);
+    let ty=lerp(key_val(k0,5,width),key_val(k1,5,width),f);
+    let tz=lerp(key_val(k0,6,width),key_val(k1,6,width),f);
+    return make_channels(rx,ry,rz,tx,ty,tz);
+}
+
+fn frame_val(entry:json, field:string) -> float64 {
+    if (!Json.Has(entry,field)) { return 0.0; }
+    return Json.AsF64(Json.Get(entry,field));
+}
+
+fn sample_frames_channels(c:json, u:float64) -> json {
+    let entries=Json.Get(c,"frames");
+    let n=Json.Len(entries);
+    let fc=clip_frames(c);
+    let pos=u*(fc as float64);
+    let f0i=Json.AsI64(Json.Get(j.row(entries,0),"frame")) as int32;
+    let f0=f0i as float64;
+    var e0=j.row(entries,0);
+    var e1=j.row(entries,0);
+    var f=0.0;
+    if (pos<=f0) {
+        e0=j.row(entries,0); e1=j.row(entries,0); f=0.0;
+    } else {
+        let last_i=Json.AsI64(Json.Get(j.row(entries,n-1),"frame")) as int32;
+        let last_f=last_i as float64;
+        if (pos>=last_f) {
+            e0=j.row(entries,n-1); e1=j.row(entries,n-1); f=0.0;
+        } else {
+            for i in 1..n {
+                let b=j.row(entries,i);
+                let bi=Json.AsI64(Json.Get(b,"frame")) as int32;
+                let bf=bi as float64;
+                if (pos<=bf) {
+                    let a=j.row(entries,i-1);
+                    let ai=Json.AsI64(Json.Get(a,"frame")) as int32;
+                    let af=ai as float64;
+                    let span=bf-af;
+                    if (span>0.0) { f=(pos-af)/span; }
+                    e0=a; e1=b;
+                    break;
+                }
+            }
+        }
+    }
+    let rx=lerp(frame_val(e0,"rx"),frame_val(e1,"rx"),f);
+    let ry=lerp(frame_val(e0,"ry"),frame_val(e1,"ry"),f);
+    let rz=lerp(frame_val(e0,"rz"),frame_val(e1,"rz"),f);
+    let tx=lerp(frame_val(e0,"tx"),frame_val(e1,"tx"),f);
+    let ty=lerp(frame_val(e0,"ty"),frame_val(e1,"ty"),f);
+    let tz=lerp(frame_val(e0,"tz"),frame_val(e1,"tz"),f);
+    return make_channels(rx,ry,rz,tx,ty,tz);
+}
+
+fn sample_clip_pose(c:json, seconds:float64) -> json {
+    let u=clip_phase(c,seconds);
+    let pose=Json.Object();
+    if (Json.Has(c,"tracks")) {
+        let tracks=Json.Get(c,"tracks");
+        for i in 0..Json.Len(tracks) {
+            let tr=j.row(tracks,i);
+            let bone=Json.AsString(Json.Get(tr,"bone"));
+            Json.Set(pose,bone,sample_track_channels(tr,u));
+        }
+        return pose;
+    }
+    var bone="root";
+    if (Json.Has(c,"bone")) { bone=Json.AsString(Json.Get(c,"bone")); }
+    Json.Set(pose,bone,sample_frames_channels(c,u));
+    return pose;
+}
+
+// ---------- blend spaces ----------
+
+class Pick {
+    clip: string;
+    weight: float64;
+    a: float64;
+    b: float64;
+}
+
+class Weighting {
+    picks: List<Pick>;
+    method: string;
+    error: string;
+}
+
+fn empty_weighting() -> Weighting {
+    let picks:List<Pick> =List.New();
+    return new Weighting { picks: picks, method: "", error: "" };
+}
+
+fn make_pick(clip:string, weight:float64, a:float64, b:float64) -> Pick {
+    return new Pick { clip: clip, weight: weight, a: a, b: b };
+}
+
+fn sample_clip_name(s:json) -> string {
+    return Json.AsString(Json.Get(s,"clip"));
+}
+
+fn sample_at_1d(s:json) -> float64 {
+    return Json.AsF64(Json.Get(s,"at"));
+}
+
+fn sample_x(s:json) -> float64 {
+    return Json.AsF64(Json.Get(s,"x"));
+}
+
+fn sample_y(s:json) -> float64 {
+    return Json.AsF64(Json.Get(s,"y"));
+}
+
+fn weights_1d(samples:json, p:float64) -> Weighting {
+    let w=empty_weighting();
+    let n=Json.Len(samples);
+    if (n<1) {
+        w.error="blend space has no samples";
+        return w;
+    }
+    let s0=j.row(samples,0);
+    var min_i=0;
+    var max_i=0;
+    var min_v=sample_at_1d(s0);
+    var max_v=min_v;
+    for i in 1..n {
+        let v=sample_at_1d(j.row(samples,i));
+        if (v<min_v) { min_v=v; min_i=i; }
+        if (v>max_v) { max_v=v; max_i=i; }
+    }
+    if (p<=min_v) {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,min_i)),1.0,min_v,0.0));
+        w.method="linear";
+        return w;
+    }
+    if (p>=max_v) {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,max_i)),1.0,max_v,0.0));
+        w.method="linear";
+        return w;
+    }
+    var lo=-1;
+    var hi=-1;
+    var lo_v=0.0;
+    var hi_v=0.0;
+    for i in 0..n {
+        let v=sample_at_1d(j.row(samples,i));
+        if (v<=p && (lo<0 || v>lo_v)) { lo=i; lo_v=v; }
+        if (v>=p && (hi<0 || v<hi_v)) { hi=i; hi_v=v; }
+    }
+    if (lo<0 || hi<0) {
+        w.error="cannot bracket parameter";
+        return w;
+    }
+    if (lo==hi || hi_v-lo_v<=1e-12) {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,lo)),1.0,lo_v,0.0));
+        w.method="linear";
+        return w;
+    }
+    let f=(p-lo_v)/(hi_v-lo_v);
+    if (f<=1e-12) {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,lo)),1.0,lo_v,0.0));
+    } else if (f>=1.0-1e-12) {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,hi)),1.0,hi_v,0.0));
+    } else {
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,lo)),1.0-f,lo_v,0.0));
+        w.picks.Push(make_pick(sample_clip_name(j.row(samples,hi)),f,hi_v,0.0));
+    }
+    w.method="linear";
+    return w;
+}
+
+fn nearest_sample(samples:json, px:float64, py:float64) -> int32 {
+    let n=Json.Len(samples);
+    var best=0;
+    let s0=j.row(samples,0);
+    let dx0=sample_x(s0)-px;
+    let dy0=sample_y(s0)-py;
+    var best_d=dx0*dx0+dy0*dy0;
+    for i in 1..n {
+        let s=j.row(samples,i);
+        let dx=sample_x(s)-px;
+        let dy=sample_y(s)-py;
+        let d=dx*dx+dy*dy;
+        if (d<best_d-1e-12) {
+            best_d=d;
+            best=i;
+        }
+    }
+    return best;
+}
+
+fn weights_2d(samples:json, px:float64, py:float64, scheme:string) -> Weighting {
+    let w=empty_weighting();
+    let n=Json.Len(samples);
+    if (scheme=="nearest") {
+        let idx=nearest_sample(samples,px,py);
+        let s=j.row(samples,idx);
+        w.picks.Push(make_pick(sample_clip_name(s),1.0,sample_x(s),sample_y(s)));
+        w.method="nearest";
+        return w;
+    }
+    for i in 0..n {
+        let s=j.row(samples,i);
+        let sx=sample_x(s);
+        let sy=sample_y(s);
+        if (Math.Abs(sx-px)<=1e-12 && Math.Abs(sy-py)<=1e-12) {
+            w.picks.Push(make_pick(sample_clip_name(s),1.0,sx,sy));
+            w.method="barycentric";
+            return w;
+        }
+    }
+    var found=false;
+    var best_min=-1000000000.0;
+    var bi=0;
+    var bj=0;
+    var bk=0;
+    var bw0=0.0;
+    var bw1=0.0;
+    var bw2=0.0;
+    for i in 0..n {
+        for jj in 0..n {
+            if (jj<=i) { continue; }
+            for kk in 0..n {
+                if (kk<=jj) { continue; }
+                let a=j.row(samples,i);
+                let b=j.row(samples,jj);
+                let c=j.row(samples,kk);
+                let ax=sample_x(a); let ay=sample_y(a);
+                let bx=sample_x(b); let by=sample_y(b);
+                let cx=sample_x(c); let cy=sample_y(c);
+                let denom=(by-cy)*(ax-cx)+(cx-bx)*(ay-cy);
+                if (Math.Abs(denom)<=1e-12) { continue; }
+                let w0=((by-cy)*(px-cx)+(cx-bx)*(py-cy))/denom;
+                let w1=((cy-ay)*(px-cx)+(ax-cx)*(py-cy))/denom;
+                let w2=1.0-w0-w1;
+                if (w0<-1e-10 || w1<-1e-10 || w2<-1e-10) { continue; }
+                var minw=w0;
+                if (w1<minw) { minw=w1; }
+                if (w2<minw) { minw=w2; }
+                if (!found || minw>best_min+1e-12) {
+                    found=true;
+                    best_min=minw;
+                    bi=i; bj=jj; bk=kk;
+                    bw0=w0; bw1=w1; bw2=w2;
+                }
+            }
+        }
+    }
+    if (found) {
+        var w0=bw0;
+        var w1=bw1;
+        var w2=bw2;
+        if (w0<0.0) { w0=0.0; }
+        if (w1<0.0) { w1=0.0; }
+        if (w2<0.0) { w2=0.0; }
+        let total=w0+w1+w2;
+        if (total<=0.0) {
+            w.error="degenerate barycentric weights";
+            return w;
+        }
+        if (w0>1e-12) {
+            let sa=j.row(samples,bi);
+            w.picks.Push(make_pick(sample_clip_name(sa),w0/total,sample_x(sa),sample_y(sa)));
+        }
+        if (w1>1e-12) {
+            let sb=j.row(samples,bj);
+            w.picks.Push(make_pick(sample_clip_name(sb),w1/total,sample_x(sb),sample_y(sb)));
+        }
+        if (w2>1e-12) {
+            let sc=j.row(samples,bk);
+            w.picks.Push(make_pick(sample_clip_name(sc),w2/total,sample_x(sc),sample_y(sc)));
+        }
+        w.method="barycentric";
+        return w;
+    }
+    let idx=nearest_sample(samples,px,py);
+    let s=j.row(samples,idx);
+    w.picks.Push(make_pick(sample_clip_name(s),1.0,sample_x(s),sample_y(s)));
+    w.method="nearest";
+    return w;
+}
+
+class PoseSum {
+    bones: List<string>;
+    values: List<float64>;
+    fn add(pose:json, weight:float64) {
+        let names=Json.Keys(pose);
+        let chans=["rx","ry","rz","tx","ty","tz"];
+        for bi in 0..names.Len() {
+            let bone=names.Get(bi);
+            let ch=Json.Get(pose,bone);
+            var slot=-1;
+            for k in 0..self.bones.Len() {
+                if (self.bones.Get(k)==bone) { slot=k; break; }
+            }
+            if (slot<0) {
+                self.bones.Push(bone);
+                for k in 0..6 { self.values.Push(0.0); }
+                slot=self.bones.Len()-1;
+            }
+            let base=slot*6;
+            for c in 0..6 {
+                let field=chans.Get(c);
+                let v=Json.AsF64(Json.Get(ch,field));
+                self.values.Set(base+c,self.values.Get(base+c)+v*weight);
+            }
+        }
+    }
+}
+
+fn new_pose_sum() -> PoseSum {
+    let bones:List<string> =List.New();
+    let values:List<float64> =List.New();
+    return new PoseSum { bones: bones, values: values };
+}
+
+fn pose_json(ps:PoseSum) -> json {
+    let out=Json.Object();
+    let chans=["rx","ry","rz","tx","ty","tz"];
+    for i in 0..ps.bones.Len() {
+        let ch=Json.Object();
+        let base=i*6;
+        for c in 0..6 {
+            Json.Set(ch,chans.Get(c),Json.FromF64(ps.values.Get(base+c)));
+        }
+        Json.Set(out,ps.bones.Get(i),ch);
+    }
+    return out;
+}
+
+fn weights_json(picks:List<Pick>) -> json {
+    let names:List<string> =List.New();
+    let sums:List<float64> =List.New();
+    for i in 0..picks.Len() {
+        let pick=picks.Get(i);
+        var slot=-1;
+        for k in 0..names.Len() {
+            if (names.Get(k)==pick.clip) { slot=k; break; }
+        }
+        if (slot<0) {
+            names.Push(pick.clip);
+            sums.Push(pick.weight);
+        } else {
+            sums.Set(slot,sums.Get(slot)+pick.weight);
+        }
+    }
+    let out=Json.Object();
+    for i in 0..names.Len() {
+        Json.Set(out,names.Get(i),Json.FromF64(sums.Get(i)));
+    }
+    return out;
+}
+
+pub fn blend_space(doc:json, space_name:string, params:json, t:float64) -> json {
+    let doc_err=validate(doc);
+    if (doc_err!="") { return error_json(doc_err); }
+    if (!Json.Has(doc,"spaces")) { return error_json("unknown blend space: "+space_name); }
+    let spaces=Json.Get(doc,"spaces");
+    let si=find_named(spaces,space_name);
+    if (si<0) { return error_json("unknown blend space: "+space_name); }
+    let sp=j.row(spaces,si);
+    if (Json.Type(params)!="object") { return error_json("params must be an object"); }
+    let clips=Json.Get(doc,"clips");
+    let samples=Json.Get(sp,"samples");
+    let kind=Json.AsString(Json.Get(sp,"kind"));
+    var weighting=empty_weighting();
+    var p1=0.0;
+    var p2=0.0;
+    let out_params=Json.Object();
+    if (kind=="1d") {
+        let pname=Json.AsString(Json.Get(sp,"parameter"));
+        if (!Json.Has(params,pname) || !j.number(Json.Get(params,pname))) {
+            return error_json("missing or invalid parameter: "+pname);
+        }
+        p1=Json.AsF64(Json.Get(params,pname));
+        Json.Set(out_params,pname,Json.FromF64(p1));
+        weighting=weights_1d(samples,p1);
+    } else {
+        let xname=Json.AsString(Json.Get(sp,"x"));
+        let yname=Json.AsString(Json.Get(sp,"y"));
+        if (!Json.Has(params,xname) || !j.number(Json.Get(params,xname))) {
+            return error_json("missing or invalid parameter: "+xname);
+        }
+        if (!Json.Has(params,yname) || !j.number(Json.Get(params,yname))) {
+            return error_json("missing or invalid parameter: "+yname);
+        }
+        p1=Json.AsF64(Json.Get(params,xname));
+        p2=Json.AsF64(Json.Get(params,yname));
+        Json.Set(out_params,xname,Json.FromF64(p1));
+        Json.Set(out_params,yname,Json.FromF64(p2));
+        var scheme="barycentric";
+        if (Json.Has(sp,"scheme")) { scheme=Json.AsString(Json.Get(sp,"scheme")); }
+        weighting=weights_2d(samples,p1,p2,scheme);
+    }
+    if (weighting.error!="") { return error_json(weighting.error); }
+    var sync=true;
+    if (Json.Has(sp,"sync")) { sync=Json.AsBool(Json.Get(sp,"sync")); }
+    var sync_dur=0.0;
+    if (Json.Has(sp,"phase_duration")) {
+        sync_dur=Json.AsF64(Json.Get(sp,"phase_duration"));
+    } else {
+        for i in 0..Json.Len(samples) {
+            let cname=sample_clip_name(j.row(samples,i));
+            let ci=find_named(clips,cname);
+            if (ci<0) { return error_json("unknown clip: "+cname); }
+            let dur=clip_duration(j.row(clips,ci));
+            if (dur>sync_dur) { sync_dur=dur; }
+        }
+    }
+    if (sync_dur<=0.0) { sync_dur=1.0; }
+    var phase=t/sync_dur;
+    phase=phase-Math.Floor(phase);
+    if (phase<0.0) { phase+=1.0; }
+    if (phase>=1.0) { phase=0.0; }
+    let contributors=Json.Array();
+    let ps=new_pose_sum();
+    let picks=weighting.picks;
+    for i in 0..picks.Len() {
+        let pick=picks.Get(i);
+        let ci=find_named(clips,pick.clip);
+        if (ci<0) { return error_json("unknown clip: "+pick.clip); }
+        let clip=j.row(clips,ci);
+        let dur=clip_duration(clip);
+        var sample_time=t;
+        if (clip_loop(clip) && sync) { sample_time=phase*dur; }
+        let cphase=clip_phase(clip,sample_time);
+        let actual_time=cphase*dur;
+        let pose=sample_clip_pose(clip,actual_time);
+        ps.add(pose,pick.weight);
+        let c=Json.Object();
+        Json.Set(c,"clip",Json.FromString(pick.clip));
+        Json.Set(c,"weight",Json.FromF64(pick.weight));
+        if (kind=="1d") {
+            Json.Set(c,"at",Json.FromF64(pick.a));
+        } else {
+            let at=Json.Array();
+            Json.Push(at,Json.FromF64(pick.a));
+            Json.Push(at,Json.FromF64(pick.b));
+            Json.Set(c,"at",at);
+        }
+        Json.Set(c,"time",Json.FromF64(actual_time));
+        Json.Set(c,"phase",Json.FromF64(cphase));
+        Json.Push(contributors,c);
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.sample/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"space",Json.FromString(space_name));
+    Json.Set(out,"kind",Json.FromString(kind));
+    Json.Set(out,"method",Json.FromString(weighting.method));
+    Json.Set(out,"params",out_params);
+    Json.Set(out,"sync",Json.FromBool(sync));
+    Json.Set(out,"phase_duration",Json.FromF64(sync_dur));
+    Json.Set(out,"phase",Json.FromF64(phase));
+    Json.Set(out,"contributors",contributors);
+    Json.Set(out,"weights",weights_json(picks));
+    Json.Set(out,"pose",pose_json(ps));
+    return out;
+}
+
+// ---------- event windows ----------
+
+fn validate_events_array(events:json) -> string {
+    if (Json.Type(events)!="array") { return "events must be an array"; }
+    if (Json.Len(events)>512) { return "events must contain at most 512 entries"; }
+    for i in 0..Json.Len(events) {
+        let why=validate_event_basic(j.row(events,i),"events"+j.at(i));
+        if (why!="") { return why; }
+    }
+    return "";
+}
+
+fn event_window_row(ev:json) -> json {
+    let row=Json.Object();
+    Json.Set(row,"name",Json.FromString(Json.AsString(Json.Get(ev,"name"))));
+    Json.Set(row,"start_frame",Json.FromI64(Json.AsI64(Json.Get(ev,"start_frame"))));
+    Json.Set(row,"end_frame",Json.FromI64(Json.AsI64(Json.Get(ev,"end_frame"))));
+    if (Json.Has(ev,"state")) {
+        Json.Set(row,"state",Json.FromString(Json.AsString(Json.Get(ev,"state"))));
+    }
+    let meta=["kind","hitbox","foot","equipment","socket"];
+    for i in 0..meta.Len() {
+        let key=meta.Get(i);
+        if (Json.Has(ev,key)) { Json.Set(row,key,Json.Parse(Json.Stringify(Json.Get(ev,key)))); }
+    }
+    return row;
+}
+
+fn fired_event_row(ev:json, entry_frame:int32, wrapped:bool) -> json {
+    let row=event_window_row(ev);
+    Json.Set(row,"entry_frame",Json.FromI64(entry_frame as int64));
+    Json.Set(row,"wrapped",Json.FromBool(wrapped));
+    return row;
+}
+
+pub fn events_in_window(frame:int32, events:json) -> json {
+    let why=validate_events_array(events);
+    if (why!="") { return error_json(why); }
+    if (frame<0) { return error_json("frame must be nonnegative"); }
+    let hits=Json.Array();
+    var count=0;
+    for i in 0..Json.Len(events) {
+        let ev=j.row(events,i);
+        let start64=Json.AsI64(Json.Get(ev,"start_frame"));
+        let end64=Json.AsI64(Json.Get(ev,"end_frame"));
+        let start=start64 as int32;
+        let end=end64 as int32;
+        if (start<=frame && frame<=end) {
+            Json.Push(hits,event_window_row(ev));
+            count+=1;
+        }
+    }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"frame",Json.FromI64(frame as int64));
+    Json.Set(out,"count",Json.FromI64(count as int64));
+    Json.Set(out,"events",hits);
+    return out;
+}
+
+pub fn window_events_on_step(prev_frame:int32, current_frame:int32, loop:bool, duration:int32, events:json) -> json {
+    let why=validate_events_array(events);
+    if (why!="") { return error_json(why); }
+    if (duration<1 || duration>1000000) { return error_json("duration must be an integer from 1 to 1000000"); }
+    if (current_frame<0 || current_frame>=duration) {
+        return error_json("current_frame must be within 0..duration-1");
+    }
+    if (prev_frame<-1 || prev_frame>=duration) {
+        return error_json("prev_frame must be within -1..duration-1");
+    }
+    var direction="none";
+    if (prev_frame==current_frame) { direction="none"; }
+    else if (current_frame>prev_frame) { direction="forward"; }
+    else if (loop) { direction="wrap"; }
+    else { direction="backward"; }
+    let wrapped=direction=="wrap";
+    let fired=Json.Array();
+    var count=0;
+    for i in 0..Json.Len(events) {
+        let ev=j.row(events,i);
+        let start64=Json.AsI64(Json.Get(ev,"start_frame"));
+        let end64=Json.AsI64(Json.Get(ev,"end_frame"));
+        let start=start64 as int32;
+        let end=end64 as int32;
+        var did=false;
+        var at=0;
+        if (direction=="forward") {
+            if (prev_frame<start && start<=current_frame) { did=true; at=start; }
+        } else if (direction=="backward") {
+            if (current_frame<=end && end<prev_frame) { did=true; at=end; }
+        } else if (direction=="wrap") {
+            if (prev_frame<start && start<=duration-1) { did=true; at=start; }
+            else if (start<=current_frame) { did=true; at=start; }
+        }
+        if (did) {
+            Json.Push(fired,fired_event_row(ev,at,wrapped));
+            count+=1;
+        }
+    }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"prev_frame",Json.FromI64(prev_frame as int64));
+    Json.Set(out,"current_frame",Json.FromI64(current_frame as int64));
+    Json.Set(out,"loop",Json.FromBool(loop));
+    Json.Set(out,"duration",Json.FromI64(duration as int64));
+    Json.Set(out,"direction",Json.FromString(direction));
+    Json.Set(out,"wrapped",Json.FromBool(wrapped));
+    Json.Set(out,"count",Json.FromI64(count as int64));
+    Json.Set(out,"fired",fired);
+    return out;
+}
+
+// ---------- state machine ----------
+
+fn trigger_active(triggers:json, name:string) -> bool {
+    let ty=Json.Type(triggers);
+    if (ty=="array") {
+        for i in 0..Json.Len(triggers) {
+            let item=j.row(triggers,i);
+            if (Json.Type(item)=="string" && Json.AsString(item)==name) { return true; }
+        }
+        return false;
+    }
+    if (ty=="object") {
+        if (!Json.Has(triggers,name)) { return false; }
+        let v=Json.Get(triggers,name);
+        let vt=Json.Type(v);
+        if (vt=="bool") { return Json.AsBool(v); }
+        if (vt=="int") { return Json.AsI64(v)!=0; }
+        if (vt=="float") { return Json.AsF64(v)!=0.0; }
+        return false;
+    }
+    return false;
+}
+
+fn condition_pass(cond:json, state_frames:int32, elapsed_frames:int32, params:json, triggers:json) -> bool {
+    if (Json.Has(cond,"param")) {
+        let name=Json.AsString(Json.Get(cond,"param"));
+        if (!Json.Has(params,name)) { return false; }
+        let raw=Json.Get(params,name);
+        if (!j.number(raw)) { return false; }
+        let pv=Json.AsF64(raw);
+        let op=Json.AsString(Json.Get(cond,"op"));
+        let target=Json.AsF64(Json.Get(cond,"value"));
+        if (op=="<") { return pv<target; }
+        if (op=="<=") { return pv<=target; }
+        if (op==">") { return pv>target; }
+        if (op==">=") { return pv>=target; }
+        if (op=="==") { return Math.Abs(pv-target)<=1e-9; }
+        if (op=="!=") { return Math.Abs(pv-target)>1e-9; }
+        return false;
+    }
+    if (Json.Has(cond,"trigger")) {
+        return trigger_active(triggers,Json.AsString(Json.Get(cond,"trigger")));
+    }
+    if (Json.Has(cond,"exit_time")) {
+        let frac=Json.AsF64(Json.Get(cond,"exit_time"));
+        let threshold=frac*(state_frames as float64);
+        return (elapsed_frames as float64)+1e-9>=threshold;
+    }
+    return false;
+}
+
+fn conditions_pass(tr:json, state_frames:int32, elapsed_frames:int32, params:json, triggers:json) -> bool {
+    if (!Json.Has(tr,"conditions")) { return true; }
+    let conds=Json.Get(tr,"conditions");
+    for i in 0..Json.Len(conds) {
+        if (!condition_pass(j.row(conds,i),state_frames,elapsed_frames,params,triggers)) { return false; }
+    }
+    return true;
+}
+
+fn transition_priority(tr:json) -> int32 {
+    if (!Json.Has(tr,"priority")) { return 0; }
+    return Json.AsI64(Json.Get(tr,"priority")) as int32;
+}
+
+fn transition_duration(tr:json) -> int32 {
+    if (!Json.Has(tr,"duration")) { return 0; }
+    return Json.AsI64(Json.Get(tr,"duration")) as int32;
+}
+
+fn transition_can_interrupt(tr:json) -> bool {
+    if (!Json.Has(tr,"can_interrupt")) { return true; }
+    return Json.AsBool(Json.Get(tr,"can_interrupt"));
+}
+
+fn transition_id(tr:json) -> string {
+    if (Json.Has(tr,"id") && Json.Type(Json.Get(tr,"id"))=="string") { return Json.AsString(Json.Get(tr,"id")); }
+    return Json.AsString(Json.Get(tr,"from"))+"->"+Json.AsString(Json.Get(tr,"to"));
+}
+
+fn state_events(doc:json, state_name:string, frame:int32, span:int32, looped:bool) -> json {
+    let out=Json.Array();
+    if (!Json.Has(doc,"events")) { return out; }
+    let events=Json.Get(doc,"events");
+    if (Json.Type(events)!="array") { return out; }
+    var pos=frame;
+    if (span>0 && looped) { pos=frame%span; }
+    for i in 0..Json.Len(events) {
+        let ev=j.row(events,i);
+        if (Json.Has(ev,"state")) {
+            if (Json.Type(Json.Get(ev,"state"))=="string" && Json.AsString(Json.Get(ev,"state"))!=state_name) { continue; }
+        }
+        let start=Json.AsI64(Json.Get(ev,"start_frame")) as int32;
+        if (start!=pos) { continue; }
+        let row=event_window_row(ev);
+        Json.Set(row,"frame",Json.FromI64(frame as int64));
+        Json.Push(out,row);
+    }
+    return out;
+}
+
+fn clip_span_info(doc:json, state:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    let clips=Json.Get(doc,"clips");
+    let cname=Json.AsString(Json.Get(state,"clip"));
+    let ci=find_named(clips,cname);
+    if (ci<0) { Json.Set(out,"error",Json.FromString("unknown clip: "+cname)); return out; }
+    let clip=j.row(clips,ci);
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"span",Json.FromI64(clip_frames(clip) as int64));
+    Json.Set(out,"loop",Json.FromBool(clip_loop(clip)));
+    return out;
+}
+
+pub fn machine_step(doc:json, state_name:string, frame:int32, params:json, triggers:json, elapsed_frames:int32) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    if (Json.Type(params)!="object") { return error_json("params must be an object"); }
+    if (frame<0 || frame>1000000) { return error_json("frame must be 0..1000000"); }
+    if (elapsed_frames<0 || elapsed_frames>1000000) { return error_json("elapsed_frames must be nonnegative"); }
+    let states=Json.Get(doc,"states");
+    let si=find_named(states,state_name);
+    if (si<0) { return error_json("unknown state: "+state_name); }
+    let state=j.row(states,si);
+    let info=clip_span_info(doc,state);
+    if (!Json.AsBool(Json.Get(info,"ok"))) { return error_json(Json.AsString(Json.Get(info,"error"))); }
+    let state_frames=Json.AsI64(Json.Get(info,"span")) as int32;
+    let transitions=Json.Get(doc,"transitions");
+    var chosen=-1; var chosen_prio=-2147483648;
+    for i in 0..Json.Len(transitions) {
+        let tr=j.row(transitions,i);
+        if (Json.AsString(Json.Get(tr,"from"))!=state_name) { continue; }
+        if (!conditions_pass(tr,state_frames,elapsed_frames,params,triggers)) { continue; }
+        if (!transition_can_interrupt(tr)) {
+            var blocked=false;
+            if (Json.Has(tr,"conditions")) {
+                let conds=Json.Get(tr,"conditions");
+                for k in 0..Json.Len(conds) {
+                    let cond=j.row(conds,k);
+                    if (Json.Has(cond,"exit_time")) {
+                        let threshold=Json.AsF64(Json.Get(cond,"exit_time"))*(state_frames as float64);
+                        if ((elapsed_frames as float64)<=threshold+1e-9) { blocked=true; }
+                    }
+                }
+            }
+            if (blocked) { continue; }
+        }
+        let prio=transition_priority(tr);
+        if (chosen<0 || prio>chosen_prio) { chosen=i; chosen_prio=prio; }
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.step/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"state",Json.FromString(state_name));
+    Json.Set(out,"frame",Json.FromI64(frame as int64));
+    let fired=Json.Array();
+    var next_state=state_name;
+    var next_elapsed=elapsed_frames+1;
+    var progress=1.0; var blend_weight=1.0; var active=false;
+    if (chosen>=0) {
+        let tr=j.row(transitions,chosen);
+        let dur=transition_duration(tr);
+        next_state=Json.AsString(Json.Get(tr,"to"));
+        next_elapsed=0; active=dur>0;
+        if (dur==0) { progress=1.0; blend_weight=1.0; } else { progress=0.0; blend_weight=0.0; }
+        let row=Json.Object();
+        Json.Set(row,"id",Json.FromString(transition_id(tr)));
+        Json.Set(row,"from",Json.Get(tr,"from")); Json.Set(row,"to",Json.Get(tr,"to"));
+        Json.Set(row,"priority",Json.FromI64(chosen_prio as int64));
+        Json.Set(row,"duration",Json.FromI64(dur as int64));
+        Json.Set(row,"progress",Json.FromF64(progress)); Json.Set(row,"blend_weight",Json.FromF64(blend_weight));
+        Json.Push(fired,row);
+        Json.Set(out,"transitioned",Json.FromBool(true));
+    } else {
+        Json.Set(out,"transitioned",Json.FromBool(false));
+    }
+    Json.Set(out,"previous_state",Json.FromString(state_name));
+    Json.Set(out,"next_state",Json.FromString(next_state));
+    Json.Set(out,"fired",fired);
+    Json.Set(out,"progress",Json.FromF64(progress));
+    Json.Set(out,"blend_weight",Json.FromF64(blend_weight));
+    Json.Set(out,"elapsed_frames",Json.FromI64(next_elapsed as int64));
+    let blend=Json.Object();
+    Json.Set(blend,"active",Json.FromBool(active));
+    Json.Set(blend,"progress",Json.FromF64(progress));
+    Json.Set(blend,"weight",Json.FromF64(blend_weight));
+    Json.Set(out,"blend",blend);
+    let next_state_row=j.row(states,find_named(states,next_state));
+    let ninfo=clip_span_info(doc,next_state_row);
+    if (!Json.AsBool(Json.Get(ninfo,"ok"))) { return error_json(Json.AsString(Json.Get(ninfo,"error"))); }
+    let evs=state_events(doc,next_state,frame,Json.AsI64(Json.Get(ninfo,"span")) as int32,Json.AsBool(Json.Get(ninfo,"loop")));
+    Json.Set(out,"events",evs);
+    Json.Set(out,"event_count",Json.FromI64(Json.Len(evs) as int64));
+    return out;
+}
+
+// ---------- interaction sync, event tracks, export and CLI-callable evaluate ----------
+
+fn clip_fps_of(c:json) -> int32 { return Json.AsI64(Json.Get(c,"fps")) as int32; }
+
+fn zero_vec() -> json {
+    let out=Json.Array();
+    Json.Push(out,Json.FromF64(0.0)); Json.Push(out,Json.FromF64(0.0)); Json.Push(out,Json.FromF64(0.0));
+    return out;
+}
+fn vec_comp(value:json, index:int32) -> float64 {
+    if (Json.Type(value)!="array" || index>=Json.Len(value)) { return 0.0; }
+    return Json.AsF64(j.row(value,index));
+}
+
+fn point_list(pose:json, bone:string) -> List<float64> {
+    let out:List<float64> = List.New();
+    var tx=0.0; var ty=0.0; var tz=0.0;
+    if (Json.Has(pose,bone)) {
+        let ch=Json.Get(pose,bone);
+        if (Json.Has(ch,"tx")) { tx=Json.AsF64(Json.Get(ch,"tx")); }
+        if (Json.Has(ch,"ty")) { ty=Json.AsF64(Json.Get(ch,"ty")); }
+        if (Json.Has(ch,"tz")) { tz=Json.AsF64(Json.Get(ch,"tz")); }
+    }
+    out.Push(tx); out.Push(ty); out.Push(tz);
+    return out;
+}
+
+fn actor_point(doc:json, clip_name:string, bone:string, frame:int32, offset:json) -> List<float64> {
+    let clips=Json.Get(doc,"clips");
+    let ci=find_named(clips,clip_name);
+    let c=j.row(clips,ci);
+    let fps_i=clip_fps_of(c);
+    let seconds=frame as float64/fps_i as float64;
+    let pose=sample_clip_pose(c,seconds);
+    let p=point_list(pose,bone);
+    let out:List<float64> = List.New();
+    out.Push(p.Get(0)+vec_comp(offset,0));
+    out.Push(p.Get(1)+vec_comp(offset,1));
+    out.Push(p.Get(2)+vec_comp(offset,2));
+    return out;
+}
+
+fn json_numbers(values:List<string>) -> json {
+    let out=Json.Array();
+    for i in 0..values.Len() { Json.Push(out,Json.FromString(values.Get(i))); }
+    return out;
+}
+
+pub fn interaction_sync(doc:json, interaction_id:string) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    if (!Json.Has(doc,"interactions")) { return error_json("unknown interaction: "+interaction_id); }
+    let interactions=Json.Get(doc,"interactions");
+    var ii=-1;
+    for i in 0..Json.Len(interactions) {
+        if (j.text(j.row(interactions,i),"id")==interaction_id) { ii=i; }
+    }
+    if (ii<0) { return error_json("unknown interaction: "+interaction_id); }
+    let row=j.row(interactions,ii);
+    let clip_a=Json.AsString(Json.Get(row,"clip_a"));
+    let clip_b=Json.AsString(Json.Get(row,"clip_b"));
+    let bone_a=Json.AsString(Json.Get(row,"bone_a"));
+    let bone_b=Json.AsString(Json.Get(row,"bone_b"));
+    var frame_offset=0;
+    if (Json.Has(row,"frame_offset")) { frame_offset=Json.AsI64(Json.Get(row,"frame_offset")) as int32; }
+    var tolerance=1.0;
+    if (Json.Has(row,"tolerance")) { tolerance=Json.AsF64(Json.Get(row,"tolerance")); }
+    var offset_a=zero_vec();
+    if (Json.Has(row,"offset_a")) { offset_a=Json.Get(row,"offset_a"); }
+    var offset_b=zero_vec();
+    if (Json.Has(row,"offset_b")) { offset_b=Json.Get(row,"offset_b"); }
+
+    let alignment=Json.Array();
+    var applied=0; var failed=0;
+    var adj_x=0.0; var adj_y=0.0; var adj_z=0.0;
+    if (Json.Has(row,"alignment_frames")) {
+        let frames=Json.Get(row,"alignment_frames");
+        for i in 0..Json.Len(frames) {
+            let f=Json.AsI64(j.row(frames,i)) as int32;
+            let fb=f+frame_offset;
+            let pa=actor_point(doc,clip_a,bone_a,f,offset_a);
+            let pb=actor_point(doc,clip_b,bone_b,fb,offset_b);
+            let dx=pa.Get(0)-pb.Get(0); let dy=pa.Get(1)-pb.Get(1); let dz=pa.Get(2)-pb.Get(2);
+            let residual=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+            let aligned=residual<=tolerance+1e-9;
+            if (aligned) { applied+=1; } else { failed+=1; }
+            adj_x+=dx; adj_y+=dy; adj_z+=dz;
+            let out_row=Json.Object();
+            Json.Set(out_row,"frame",j.idx(f)); Json.Set(out_row,"frame_b",j.idx(fb));
+            Json.Set(out_row,"residual",Json.FromF64(residual));
+            let delta=Json.Array(); Json.Push(delta,Json.FromF64(dx)); Json.Push(delta,Json.FromF64(dy)); Json.Push(delta,Json.FromF64(dz));
+            Json.Set(out_row,"delta",delta);
+            Json.Set(out_row,"aligned",Json.FromBool(aligned));
+            Json.Push(alignment,out_row);
+        }
+    }
+    let align_count=Json.Len(alignment);
+    var suggested=Json.Array();
+    Json.Push(suggested,Json.FromF64(0.0)); Json.Push(suggested,Json.FromF64(0.0)); Json.Push(suggested,Json.FromF64(0.0));
+    if (align_count>0) {
+        let avg=Json.Array();
+        Json.Push(avg,Json.FromF64(adj_x/align_count as float64));
+        Json.Push(avg,Json.FromF64(adj_y/align_count as float64));
+        Json.Push(avg,Json.FromF64(adj_z/align_count as float64));
+        suggested=avg;
+    }
+    let contacts_out=Json.Array();
+    var contacts_ok=true;
+    if (Json.Has(row,"contacts")) {
+        let contacts=Json.Get(row,"contacts");
+        for i in 0..Json.Len(contacts) {
+            let c=j.row(contacts,i);
+            let name=Json.AsString(Json.Get(c,"name"));
+            var cba=bone_a; var cbb=bone_b;
+            if (Json.Has(c,"bone_a")) { cba=Json.AsString(Json.Get(c,"bone_a")); }
+            if (Json.Has(c,"bone_b")) { cbb=Json.AsString(Json.Get(c,"bone_b")); }
+            var coff=zero_vec();
+            if (Json.Has(c,"offset")) { coff=Json.Get(c,"offset"); }
+            var ctol=tolerance;
+            if (Json.Has(c,"tolerance")) { ctol=Json.AsF64(Json.Get(c,"tolerance")); }
+            let start=Json.AsI64(Json.Get(c,"start_frame")) as int32;
+            let end=Json.AsI64(Json.Get(c,"end_frame")) as int32;
+            var rmax=0.0; var rmin=1e300; var aligned_frames=0; var frame_count=0;
+            for f in start..end+1 {
+                let fb=f+frame_offset;
+                let pa=actor_point(doc,clip_a,cba,f,offset_a);
+                let pb=actor_point(doc,clip_b,cbb,fb,offset_b);
+                let dx=pa.Get(0)-(pb.Get(0)+vec_comp(coff,0));
+                let dy=pa.Get(1)-(pb.Get(1)+vec_comp(coff,1));
+                let dz=pa.Get(2)-(pb.Get(2)+vec_comp(coff,2));
+                let residual=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+                rmax=Math.Max(rmax,residual); rmin=Math.Min(rmin,residual);
+                frame_count+=1;
+                if (residual<=ctol+1e-9) { aligned_frames+=1; }
+            }
+            let aligned=frame_count>0 && aligned_frames==frame_count;
+            if (!aligned) { contacts_ok=false; }
+            let cr=Json.Object();
+            Json.Set(cr,"name",Json.FromString(name));
+            Json.Set(cr,"bone_a",Json.FromString(cba)); Json.Set(cr,"bone_b",Json.FromString(cbb));
+            Json.Set(cr,"start_frame",j.idx(start)); Json.Set(cr,"end_frame",j.idx(end));
+            Json.Set(cr,"offset",Json.Parse(Json.Stringify(coff)));
+            Json.Set(cr,"tolerance",Json.FromF64(ctol));
+            Json.Set(cr,"frame_count",j.idx(frame_count));
+            Json.Set(cr,"residual_max",Json.FromF64(rmax));
+            Json.Set(cr,"residual_min",Json.FromF64(rmin));
+            Json.Set(cr,"aligned_frames",j.idx(aligned_frames));
+            Json.Set(cr,"aligned",Json.FromBool(aligned));
+            Json.Push(contacts_out,cr);
+        }
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.interaction-sync/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"interaction",Json.FromString(interaction_id));
+    Json.Set(out,"clip_a",Json.FromString(clip_a)); Json.Set(out,"clip_b",Json.FromString(clip_b));
+    Json.Set(out,"bone_a",Json.FromString(bone_a)); Json.Set(out,"bone_b",Json.FromString(bone_b));
+    Json.Set(out,"frame_offset",j.idx(frame_offset));
+    Json.Set(out,"tolerance",Json.FromF64(tolerance));
+    Json.Set(out,"spatial_offset_a",Json.Parse(Json.Stringify(offset_a)));
+    Json.Set(out,"spatial_offset_b",Json.Parse(Json.Stringify(offset_b)));
+    Json.Set(out,"alignment_frames",alignment);
+    Json.Set(out,"alignment_count",j.idx(align_count));
+    Json.Set(out,"alignment_aligned",j.idx(applied));
+    Json.Set(out,"alignment_failed",j.idx(failed));
+    Json.Set(out,"alignment_ok",Json.FromBool(failed==0));
+    Json.Set(out,"suggested_offset_adjustment",suggested);
+    Json.Set(out,"contacts",contacts_out);
+    Json.Set(out,"contacts_aligned",Json.FromBool(contacts_ok));
+    return out;
+}
+
+pub fn event_track(doc:json) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    let ranges=Json.Array();
+    let hitboxes=Json.Array(); let footsteps=Json.Array(); let equipment=Json.Array();
+    let sockets=Json.Array(); let skills=Json.Array();
+    let counts=Json.Object();
+    let kinds=["event","cue","hitbox","footstep","equipment_switch","socket_switch","skill","contact"];
+    for i in 0..kinds.Len() { Json.Set(counts,kinds.Get(i),j.idx(0)); }
+    var total=0;
+    if (Json.Has(doc,"events")) {
+        let events=Json.Get(doc,"events");
+        for i in 0..Json.Len(events) {
+            let ev=j.row(events,i);
+            let row=event_window_row(ev);
+            var kind="event";
+            if (Json.Has(ev,"kind")) { kind=Json.AsString(Json.Get(ev,"kind")); }
+            Json.Set(row,"kind",Json.FromString(kind));
+            let start=Json.AsI64(Json.Get(ev,"start_frame"));
+            let end=Json.AsI64(Json.Get(ev,"end_frame"));
+            Json.Set(row,"duration_frames",Json.FromI64(end-start+1));
+            Json.Push(ranges,Json.Parse(Json.Stringify(row)));
+            let current=Json.AsI64(Json.Get(counts,kind)) as int32;
+            Json.Set(counts,kind,j.idx(current+1));
+            total+=1;
+            if (kind=="hitbox") { Json.Push(hitboxes,Json.Parse(Json.Stringify(row))); }
+            if (kind=="footstep") { Json.Push(footsteps,Json.Parse(Json.Stringify(row))); }
+            if (kind=="equipment_switch") { Json.Push(equipment,Json.Parse(Json.Stringify(row))); }
+            if (kind=="socket_switch") { Json.Push(sockets,Json.Parse(Json.Stringify(row))); }
+            if (kind=="skill") { Json.Push(skills,Json.Parse(Json.Stringify(row))); }
+        }
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.events/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"ranges",ranges);
+    Json.Set(out,"hitboxes",hitboxes);
+    Json.Set(out,"footsteps",footsteps);
+    Json.Set(out,"equipment_switches",equipment);
+    Json.Set(out,"socket_switches",sockets);
+    Json.Set(out,"skills",skills);
+    Json.Set(out,"counts",counts);
+    Json.Set(out,"total_events",j.idx(total));
+    return out;
+}
+
+pub fn export_runtime(doc:json) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    let clips_in=Json.Get(doc,"clips");
+    let states_in=Json.Get(doc,"states");
+    let clips_out=Json.Array();
+    for i in 0..Json.Len(clips_in) {
+        let c=j.row(clips_in,i); let row=Json.Object();
+        Json.Set(row,"name",Json.Get(c,"name"));
+        Json.Set(row,"fps",Json.Get(c,"fps"));
+        Json.Set(row,"duration",Json.Get(c,"duration"));
+        Json.Set(row,"frames",j.idx(clip_frames(c)));
+        Json.Set(row,"loop",Json.FromBool(clip_loop(c)));
+        if (Json.Has(c,"tracks")) { Json.Set(row,"kind",Json.FromString("tracks")); }
+        else { Json.Set(row,"kind",Json.FromString("frames")); }
+        if (Json.Has(c,"bone")) { Json.Set(row,"bone",Json.Get(c,"bone")); }
+        Json.Push(clips_out,row);
+    }
+    let states_out=Json.Array();
+    for i in 0..Json.Len(states_in) {
+        let st=j.row(states_in,i); let cname=Json.AsString(Json.Get(st,"clip"));
+        let ci=find_named(clips_in,cname); let clip=j.row(clips_in,ci);
+        let row=Json.Object();
+        Json.Set(row,"name",Json.Get(st,"name")); Json.Set(row,"clip",Json.FromString(cname));
+        Json.Set(row,"frames",j.idx(clip_frames(clip)));
+        Json.Set(row,"duration",Json.Get(clip,"duration"));
+        Json.Set(row,"loop",Json.FromBool(clip_loop(clip)));
+        Json.Push(states_out,row);
+    }
+    let spaces_out=Json.Array();
+    let space_names:List<string> = List.New();
+    var has_spaces=false;
+    if (Json.Has(doc,"spaces")) {
+        let spaces=Json.Get(doc,"spaces");
+        for i in 0..Json.Len(spaces) {
+            let sp=j.row(spaces,i);
+            let row=Json.Parse(Json.Stringify(sp));
+            if (!Json.Has(row,"sync")) { Json.Set(row,"sync",Json.FromBool(true)); }
+            Json.Push(spaces_out,row);
+            space_names.Push(Json.AsString(Json.Get(sp,"name")));
+            has_spaces=true;
+        }
+    }
+    let transitions=Json.Get(doc,"transitions");
+    let trans_out=Json.Array();
+    let param_ids:List<string> = List.New(); let param_ops:List<string> = List.New();
+    let trigger_ids:List<string> = List.New(); let trigger_names:List<string> = List.New();
+    let exit_ids:List<string> = List.New(); let fade_ids:List<string> = List.New();
+    let locked_ids:List<string> = List.New();
+    for i in 0..Json.Len(transitions) {
+        let tr=j.row(transitions,i);
+        let tid=transition_id(tr);
+        let from=Json.AsString(Json.Get(tr,"from"));
+        let to=Json.AsString(Json.Get(tr,"to"));
+        let dur=transition_duration(tr);
+        let row=Json.Object();
+        Json.Set(row,"id",Json.FromString(tid));
+        Json.Set(row,"from",Json.FromString(from)); Json.Set(row,"to",Json.FromString(to));
+        Json.Set(row,"duration_frames",j.idx(dur));
+        Json.Set(row,"priority",j.idx(transition_priority(tr)));
+        Json.Set(row,"can_interrupt",Json.FromBool(transition_can_interrupt(tr)));
+        if (dur>0 && !fade_ids.Contains(tid)) { fade_ids.Push(tid); }
+        if (!transition_can_interrupt(tr) && !locked_ids.Contains(tid)) { locked_ids.Push(tid); }
+        let si=find_named(states_in,from);
+        let src_state=j.row(states_in,si);
+        let ci=find_named(clips_in,Json.AsString(Json.Get(src_state,"clip")));
+        let state_frames=clip_frames(j.row(clips_in,ci));
+        Json.Set(row,"state_frames",j.idx(state_frames));
+        let conditions=Json.Array();
+        if (Json.Has(tr,"conditions")) {
+            let conds=Json.Get(tr,"conditions");
+            for k in 0..Json.Len(conds) {
+                let cond=j.row(conds,k);
+                let crow=Json.Object();
+                if (Json.Has(cond,"param")) {
+                    let op=Json.AsString(Json.Get(cond,"op"));
+                    Json.Set(crow,"kind",Json.FromString("param"));
+                    Json.Set(crow,"param",Json.Get(cond,"param")); Json.Set(crow,"op",Json.FromString(op));
+                    Json.Set(crow,"value",Json.Get(cond,"value"));
+                    if (!param_ids.Contains(tid)) { param_ids.Push(tid); }
+                    if (!param_ops.Contains(op)) { param_ops.Push(op); }
+                } else if (Json.Has(cond,"trigger")) {
+                    let trig=Json.AsString(Json.Get(cond,"trigger"));
+                    Json.Set(crow,"kind",Json.FromString("trigger"));
+                    Json.Set(crow,"trigger",Json.FromString(trig));
+                    if (!trigger_ids.Contains(tid)) { trigger_ids.Push(tid); }
+                    if (!trigger_names.Contains(trig)) { trigger_names.Push(trig); }
+                } else {
+                    let frac=Json.AsF64(Json.Get(cond,"exit_time"));
+                    Json.Set(crow,"kind",Json.FromString("exit_time"));
+                    Json.Set(crow,"fraction",Json.FromF64(frac));
+                    Json.Set(crow,"frame_threshold",Json.FromF64(frac*state_frames as float64));
+                    if (!exit_ids.Contains(tid)) { exit_ids.Push(tid); }
+                }
+                Json.Push(conditions,crow);
+            }
+        }
+        Json.Set(row,"conditions",conditions);
+        Json.Push(trans_out,row);
+    }
+    let events=event_track(doc);
+    let interactions_out=Json.Array();
+    let interaction_ids:List<string> = List.New();
+    if (Json.Has(doc,"interactions")) {
+        let interactions=Json.Get(doc,"interactions");
+        for i in 0..Json.Len(interactions) {
+            let it=j.row(interactions,i);
+            interaction_ids.Push(Json.AsString(Json.Get(it,"id")));
+            Json.Push(interactions_out,Json.Parse(Json.Stringify(it)));
+        }
+    }
+    let adaptation=Json.Array();
+    if (param_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("parameter_conditions"));
+        Json.Set(item,"transitions",json_numbers(param_ids));
+        Json.Set(item,"ops",json_numbers(param_ops));
+        Json.Set(item,"detail",Json.FromString("evaluate parameter comparisons in transition priority order"));
+        Json.Push(adaptation,item);
+    }
+    if (trigger_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("trigger_events"));
+        Json.Set(item,"transitions",json_numbers(trigger_ids));
+        Json.Set(item,"triggers",json_numbers(trigger_names));
+        Json.Set(item,"detail",Json.FromString("consume matching one-shot triggers when a transition fires"));
+        Json.Push(adaptation,item);
+    }
+    if (exit_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("normalized_exit_time"));
+        Json.Set(item,"transitions",json_numbers(exit_ids));
+        Json.Set(item,"detail",Json.FromString("compare elapsed frames against fraction * state frame count"));
+        Json.Push(adaptation,item);
+    }
+    if (fade_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("crossfade_blending"));
+        Json.Set(item,"transitions",json_numbers(fade_ids));
+        Json.Set(item,"detail",Json.FromString("blend previous and next state poses over duration_frames"));
+        Json.Push(adaptation,item);
+    }
+    if (locked_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("non_interruptible_windows"));
+        Json.Set(item,"transitions",json_numbers(locked_ids));
+        Json.Set(item,"detail",Json.FromString("transition only when elapsed frames exceed the source state span"));
+        Json.Push(adaptation,item);
+    }
+    if (has_spaces) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("blend_space_sampling"));
+        Json.Set(item,"spaces",json_numbers(space_names));
+        Json.Set(item,"detail",Json.FromString("sample weighted clips using the exported 1d/2d sample layout"));
+        Json.Push(adaptation,item);
+    }
+    if (Json.AsI64(Json.Get(events,"total_events"))>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("gameplay_event_hooks"));
+        Json.Set(item,"hitboxes",Json.FromI64(Json.Len(Json.Get(events,"hitboxes")) as int64));
+        Json.Set(item,"footsteps",Json.FromI64(Json.Len(Json.Get(events,"footsteps")) as int64));
+        Json.Set(item,"equipment_switches",Json.FromI64(Json.Len(Json.Get(events,"equipment_switches")) as int64));
+        Json.Set(item,"socket_switches",Json.FromI64(Json.Len(Json.Get(events,"socket_switches")) as int64));
+        Json.Set(item,"detail",Json.FromString("fire each event range once per entry and attach hitbox/footstep/equipment metadata"));
+        Json.Push(adaptation,item);
+    }
+    if (interaction_ids.Len()>0) {
+        let item=Json.Object();
+        Json.Set(item,"feature",Json.FromString("synchronized_interactions"));
+        Json.Set(item,"interactions",json_numbers(interaction_ids));
+        Json.Set(item,"detail",Json.FromString("align shared contact points at alignment frames using spatial offsets"));
+        Json.Push(adaptation,item);
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.export/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"entry_state",Json.Get(j.row(states_in,0),"name"));
+    Json.Set(out,"clips",clips_out);
+    Json.Set(out,"states",states_out);
+    Json.Set(out,"spaces",spaces_out);
+    Json.Set(out,"transitions",trans_out);
+    Json.Set(out,"events",Json.Get(events,"ranges"));
+    Json.Set(out,"event_track",events);
+    Json.Set(out,"interactions",interactions_out);
+    Json.Set(out,"adaptation",adaptation);
+    return out;
+}
+
+// ---------- draggable event ranges, preview panel and interaction edits ----------
+
+fn clone_json(v:json) -> json { return Json.Parse(Json.Stringify(v)); }
+
+fn event_state_max_frame(doc:json, ev:json) -> int32 {
+    if (!Json.Has(ev,"state")) { return 1000000; }
+    let sname=Json.AsString(Json.Get(ev,"state"));
+    let states=Json.Get(doc,"states");
+    let si=find_named(states,sname);
+    if (si<0) { return 1000000; }
+    let state=j.row(states,si);
+    let clips=Json.Get(doc,"clips");
+    let ci=find_named(clips,Json.AsString(Json.Get(state,"clip")));
+    if (ci<0) { return 1000000; }
+    let span=clip_frames(j.row(clips,ci))-1;
+    if (span<0) { return 0; }
+    return span;
+}
+
+fn event_drag_controls(row:json, doc:json, ev:json) -> json {
+    let start=Json.AsI64(Json.Get(ev,"start_frame"));
+    let end=Json.AsI64(Json.Get(ev,"end_frame"));
+    let drag=Json.Object();
+    Json.Set(drag,"editable",Json.FromBool(true));
+    Json.Set(drag,"max_frame",Json.FromI64(event_state_max_frame(doc,ev) as int64));
+    let sh=Json.Object(); Json.Set(sh,"action",Json.FromString("resize_start")); Json.Set(sh,"frame",Json.FromI64(start));
+    let eh=Json.Object(); Json.Set(eh,"action",Json.FromString("resize_end")); Json.Set(eh,"frame",Json.FromI64(end));
+    let mh=Json.Object(); Json.Set(mh,"action",Json.FromString("move")); Json.Set(mh,"frame",Json.FromI64(start));
+    Json.Set(mh,"duration_frames",Json.FromI64(end-start+1));
+    Json.Set(drag,"start",sh); Json.Set(drag,"end",eh); Json.Set(drag,"move",mh);
+    Json.Set(row,"drag",drag);
+    return clone_json(row);
+}
+
+pub fn event_preview(doc:json, frame:int32) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    if (frame<0 || frame>1000000) { return error_json("frame must be 0..1000000"); }
+    let track=event_track(doc);
+    let src=Json.Get(doc,"events");
+    let ranges=Json.Array();
+    let rows=Json.Get(track,"ranges");
+    for i in 0..Json.Len(rows) {
+        let row=clone_json(j.row(rows,i));
+        let ev=j.row(src,i);
+        Json.Push(ranges,event_drag_controls(row,doc,ev));
+    }
+    var events=Json.Array();
+    if (Json.Type(src)=="array") { events=src; }
+    let active=events_in_window(frame,events);
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.event-preview/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"frame",j.idx(frame));
+    Json.Set(out,"ranges",ranges);
+    Json.Set(out,"active",Json.Get(active,"events"));
+    Json.Set(out,"active_count",Json.Get(active,"count"));
+    Json.Set(out,"hitboxes",Json.Get(track,"hitboxes"));
+    Json.Set(out,"footsteps",Json.Get(track,"footsteps"));
+    Json.Set(out,"equipment_switches",Json.Get(track,"equipment_switches"));
+    Json.Set(out,"socket_switches",Json.Get(track,"socket_switches"));
+    Json.Set(out,"skills",Json.Get(track,"skills"));
+    Json.Set(out,"counts",Json.Get(track,"counts"));
+    Json.Set(out,"total_events",Json.Get(track,"total_events"));
+    return out;
+}
+
+fn clamp_frame(value:int32, lo:int32, hi:int32) -> int32 {
+    if (value<lo) { return lo; }
+    if (value>hi) { return hi; }
+    return value;
+}
+
+pub fn event_edit(doc:json, op:json) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    let bad=j.fields(op,"action index name edge delta_frames start_frame end_frame");
+    if (bad!="") { return error_json(bad); }
+    if (!Json.Has(doc,"events") || Json.Type(Json.Get(doc,"events"))!="array" || Json.Len(Json.Get(doc,"events"))==0) {
+        return error_json("document has no events");
+    }
+    let next=clone_json(doc);
+    let events=Json.Get(next,"events");
+    var idx=-1;
+    if (Json.Has(op,"index")) {
+        if (!j.integer(Json.Get(op,"index"),0,1000000)) { return error_json("index must be a nonnegative integer"); }
+        idx=j.get_int(op,"index",-1);
+    } else if (Json.Has(op,"name")) {
+        let name=j.text(op,"name");
+        for i in 0..Json.Len(events) {
+            if (j.text(j.row(events,i),"name")==name) { idx=i; }
+        }
+    } else if (Json.Has(op,"edge")) {
+        // edge-only selection defaults to first range for viewport drag helpers
+        idx=0;
+    } else { return error_json("event_edit requires index or name"); }
+    if (idx<0 || idx>=Json.Len(events)) { return error_json("unknown event range"); }
+    let ev=clone_json(j.row(events,idx));
+    var action=j.text(op,"action");
+    if (action=="") { action=j.text(op,"edge"); }
+    if (action=="start") { action="resize_start"; }
+    if (action=="end") { action="resize_end"; }
+    if (action=="drag") { action="move"; }
+    if (action!="move" && action!="resize_start" && action!="resize_end" && action!="set") {
+        return error_json("event action must be move, resize_start, resize_end or set");
+    }
+    let max_frame=event_state_max_frame(next,ev);
+    let old_start=Json.AsI64(Json.Get(ev,"start_frame")) as int32;
+    let old_end=Json.AsI64(Json.Get(ev,"end_frame")) as int32;
+    var new_start=old_start; var new_end=old_end; var delta=0;
+    if (Json.Has(op,"delta_frames")) {
+        if (!j.integer(Json.Get(op,"delta_frames"),-1000000,1000000)) { return error_json("delta_frames must be an integer"); }
+        delta=j.get_int(op,"delta_frames",0);
+    }
+    var clamped=false;
+    if (action=="set") {
+        if (!Json.Has(op,"start_frame") || !j.integer(Json.Get(op,"start_frame"),0,max_frame) ||
+            !Json.Has(op,"end_frame") || !j.integer(Json.Get(op,"end_frame"),0,max_frame)) {
+            return error_json("set requires valid start_frame and end_frame within 0.."+ToString(max_frame));
+        }
+        new_start=j.get_int(op,"start_frame",old_start);
+        new_end=j.get_int(op,"end_frame",old_end);
+        if (new_end<new_start) { return error_json("end_frame must be at least start_frame"); }
+    } else if (action=="move") {
+        let duration=old_end-old_start;
+        var hi=max_frame-duration;
+        if (hi<0) { hi=0; }
+        let want=old_start+delta;
+        new_start=clamp_frame(want,0,hi);
+        if (new_start!=want) { clamped=true; }
+        new_end=new_start+duration;
+    } else if (action=="resize_start") {
+        let want=old_start+delta;
+        new_start=clamp_frame(want,0,old_end);
+        if (new_start!=want) { clamped=true; }
+    } else {
+        let want=old_end+delta;
+        new_end=clamp_frame(want,old_start,max_frame);
+        if (new_end!=want) { clamped=true; }
+    }
+    Json.Set(ev,"start_frame",j.idx(new_start));
+    Json.Set(ev,"end_frame",j.idx(new_end));
+    Json.Set(events,j.at(idx),ev);
+    Json.Set(next,"events",events);
+    let verify=validate(next);
+    if (verify!="") { return error_json(verify); }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.event-edit/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"action",Json.FromString(action));
+    Json.Set(out,"index",j.idx(idx));
+    Json.Set(out,"name",Json.Get(ev,"name"));
+    Json.Set(out,"clamped",Json.FromBool(clamped));
+    Json.Set(out,"event",ev);
+    Json.Set(out,"doc",next);
+    Json.Set(out,"preview",event_preview(next,new_start));
+    return out;
+}
+
+pub fn interaction_edit(doc:json, interaction_id:string, op:json) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    let bad=j.fields(op,"action value contact start_frame end_frame");
+    if (bad!="") { return error_json(bad); }
+    if (!Json.Has(doc,"interactions") || Json.Type(Json.Get(doc,"interactions"))!="array") {
+        return error_json("document has no interactions");
+    }
+    let next=clone_json(doc);
+    let interactions=Json.Get(next,"interactions");
+    var idx=-1;
+    for i in 0..Json.Len(interactions) {
+        if (j.text(j.row(interactions,i),"id")==interaction_id) { idx=i; }
+    }
+    if (idx<0) { return error_json("unknown interaction: "+interaction_id); }
+    let row=clone_json(j.row(interactions,idx));
+    let action=j.text(op,"action");
+    let value=Json.Get(op,"value");
+    if (action=="frame_offset") {
+        if (!Json.Has(op,"value") || !j.integer(value,-100000,100000)) { return error_json("frame_offset value must be an integer"); }
+        Json.Set(row,"frame_offset",value);
+    } else if (action=="offset_a" || action=="offset_b") {
+        if (!Json.Has(op,"value") || !vector3(value)) { return error_json(action+" value must be [x,y,z]"); }
+        Json.Set(row,action,clone_json(value));
+    } else if (action=="tolerance") {
+        if (!Json.Has(op,"value") || !j.number(value) || Json.AsF64(value)<=0.0) { return error_json("tolerance value must be positive"); }
+        Json.Set(row,"tolerance",Json.FromF64(Json.AsF64(value)));
+    } else if (action=="contact_offset" || action=="contact_window") {
+        let contact=j.text(op,"contact");
+        let contacts=Json.Get(row,"contacts");
+        if (Json.Type(contacts)!="array") { return error_json("interaction has no contacts"); }
+        var cit=-1;
+        for i in 0..Json.Len(contacts) {
+            if (j.text(j.row(contacts,i),"name")==contact) { cit=i; }
+        }
+        if (cit<0) { return error_json("unknown contact: "+contact); }
+        let c=clone_json(j.row(contacts,cit));
+        if (action=="contact_offset") {
+            if (!Json.Has(op,"value") || !vector3(value)) { return error_json("contact offset must be [x,y,z]"); }
+            Json.Set(c,"offset",clone_json(value));
+        } else {
+            if (!Json.Has(op,"start_frame") || !j.integer(Json.Get(op,"start_frame"),0,1000000) ||
+                !Json.Has(op,"end_frame") || !j.integer(Json.Get(op,"end_frame"),0,1000000)) {
+                return error_json("contact window requires integer start_frame and end_frame");
+            }
+            let s=j.get_int(op,"start_frame",0); let e=j.get_int(op,"end_frame",0);
+            if (e<s) { return error_json("contact end_frame must be at least start_frame"); }
+            Json.Set(c,"start_frame",j.idx(s)); Json.Set(c,"end_frame",j.idx(e));
+        }
+        Json.Set(contacts,j.at(cit),c);
+        Json.Set(row,"contacts",contacts);
+    } else if (action=="apply_suggested") {
+        let sync=interaction_sync(next,interaction_id);
+        if (!Json.AsBool(Json.Get(sync,"ok"))) { return sync; }
+        let adj=Json.Get(sync,"suggested_offset_adjustment");
+        var old=zero_vec();
+        if (Json.Has(row,"offset_b")) { old=Json.Get(row,"offset_b"); }
+        let updated=Json.Array();
+        Json.Push(updated,Json.FromF64(vec_comp(old,0)+vec_comp(adj,0)));
+        Json.Push(updated,Json.FromF64(vec_comp(old,1)+vec_comp(adj,1)));
+        Json.Push(updated,Json.FromF64(vec_comp(old,2)+vec_comp(adj,2)));
+        Json.Set(row,"offset_b",updated);
+    } else {
+        return error_json("interaction action must be frame_offset, offset_a, offset_b, tolerance, contact_offset, contact_window or apply_suggested");
+    }
+    Json.Set(interactions,j.at(idx),row);
+    Json.Set(next,"interactions",interactions);
+    let verify=validate(next);
+    if (verify!="") { return error_json(verify); }
+    let sync=interaction_sync(next,interaction_id);
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.interaction-edit/1"));
+    Json.Set(out,"ok",Json.FromBool(Json.AsBool(Json.Get(sync,"ok"))));
+    Json.Set(out,"error",Json.FromString(Json.AsString(Json.Get(sync,"error"))));
+    Json.Set(out,"action",Json.FromString(action));
+    Json.Set(out,"interaction",Json.FromString(interaction_id));
+    Json.Set(out,"row",row);
+    Json.Set(out,"doc",next);
+    Json.Set(out,"sync",sync);
+    return out;
+}
+
+pub fn panel(doc:json, state_name:string, frame:int32, params:json, triggers:json,
+             elapsed_frames:int32, space_name:string, t:float64) -> json {
+    let why=validate(doc);
+    if (why!="") { return error_json(why); }
+    if (Json.Type(params)!="object") { return error_json("params must be an object"); }
+    let states=Json.Get(doc,"states");
+    var st=state_name;
+    if (st=="") { st=Json.AsString(Json.Get(j.row(states,0),"name")); }
+    let step=machine_step(doc,st,frame,params,triggers,elapsed_frames);
+    if (!Json.AsBool(Json.Get(step,"ok"))) { return step; }
+    var sample=Json.Null();
+    if (space_name!="") {
+        sample=blend_space(doc,space_name,params,t);
+        if (!Json.AsBool(Json.Get(sample,"ok"))) { return sample; }
+    }
+    let exported=export_runtime(doc);
+    let events=event_preview(doc,frame);
+    let state_rows=Json.Array();
+    for i in 0..Json.Len(states) {
+        let s=j.row(states,i);
+        let row=Json.Object();
+        Json.Set(row,"name",Json.Get(s,"name")); Json.Set(row,"clip",Json.Get(s,"clip"));
+        Json.Push(state_rows,row);
+    }
+    let space_rows=Json.Array();
+    if (Json.Has(doc,"spaces")) {
+        let spaces=Json.Get(doc,"spaces");
+        for i in 0..Json.Len(spaces) {
+            let sp=j.row(spaces,i);
+            let row=Json.Object();
+            Json.Set(row,"name",Json.Get(sp,"name")); Json.Set(row,"kind",Json.Get(sp,"kind"));
+            Json.Push(space_rows,row);
+        }
+    }
+    let interactions=Json.Array();
+    var has_interactions=false;
+    if (Json.Has(doc,"interactions")) {
+        has_interactions=true;
+        let rows=Json.Get(doc,"interactions");
+        for i in 0..Json.Len(rows) {
+            let it=j.row(rows,i);
+            let id=j.text(it,"id");
+            let row=Json.Object();
+            Json.Set(row,"id",Json.FromString(id));
+            Json.Set(row,"clip_a",Json.Get(it,"clip_a")); Json.Set(row,"clip_b",Json.Get(it,"clip_b"));
+            Json.Set(row,"bone_a",Json.Get(it,"bone_a")); Json.Set(row,"bone_b",Json.Get(it,"bone_b"));
+            Json.Set(row,"frame_offset",Json.Get(it,"frame_offset"));
+            if (Json.Has(it,"offset_a")) { Json.Set(row,"offset_a",Json.Get(it,"offset_a")); }
+            if (Json.Has(it,"offset_b")) { Json.Set(row,"offset_b",Json.Get(it,"offset_b")); }
+            if (Json.Has(it,"tolerance")) { Json.Set(row,"tolerance",Json.Get(it,"tolerance")); }
+            if (Json.Has(it,"alignment_frames")) { Json.Set(row,"alignment_frames",Json.Get(it,"alignment_frames")); }
+            if (Json.Has(it,"contacts")) { Json.Set(row,"contacts",Json.Get(it,"contacts")); }
+            Json.Set(row,"sync",interaction_sync(doc,id));
+            Json.Push(interactions,row);
+        }
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.motion-blend.panel/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"state",Json.FromString(st));
+    Json.Set(out,"state_names",state_rows);
+    Json.Set(out,"states",states);
+    Json.Set(out,"spaces",space_rows);
+    Json.Set(out,"space",Json.FromString(space_name));
+    Json.Set(out,"frame",j.idx(frame));
+    Json.Set(out,"elapsed_frames",Json.Get(step,"elapsed_frames"));
+    Json.Set(out,"params",clone_json(params));
+    Json.Set(out,"triggers",clone_json(triggers));
+    Json.Set(out,"step",step);
+    Json.Set(out,"sample",sample);
+    Json.Set(out,"events",events);
+    Json.Set(out,"interactions",interactions);
+    Json.Set(out,"has_interactions",Json.FromBool(has_interactions));
+    Json.Set(out,"transition_adaptation",Json.Get(exported,"adaptation"));
+    Json.Set(out,"adaptation",Json.Get(exported,"adaptation"));
+    Json.Set(out,"export",exported);
+    return out;
+}
+
+pub fn evaluate(request:json) -> json {
+    let bad=j.fields(request,"action doc op space_name params t state frame triggers elapsed_frames prev_frame current_frame loop duration events interaction");
+    if (bad!="") { return error_json(bad); }
+    let action=j.text(request,"action");
+    var out=Json.Object();
+    if (action=="validate") {
+        let err=validate(Json.Get(request,"doc"));
+        out=Json.Object();
+        Json.Set(out,"ok",Json.FromBool(err==""));
+        Json.Set(out,"error",Json.FromString(err));
+    } else if (action=="blend_space") {
+        var t=0.0;
+        if (Json.Has(request,"t") && j.number(Json.Get(request,"t"))) { t=Json.AsF64(Json.Get(request,"t")); }
+        var params=Json.Object();
+        if (Json.Has(request,"params")) { params=Json.Get(request,"params"); }
+        out=blend_space(Json.Get(request,"doc"),j.text(request,"space_name"),params,t);
+    } else if (action=="machine_step") {
+        var params=Json.Object();
+        if (Json.Has(request,"params")) { params=Json.Get(request,"params"); }
+        var triggers=Json.Array();
+        if (Json.Has(request,"triggers")) { triggers=Json.Get(request,"triggers"); }
+        var frame=0; var elapsed=0;
+        if (Json.Has(request,"frame")) { frame=j.get_int(request,"frame",0); }
+        if (Json.Has(request,"elapsed_frames")) { elapsed=j.get_int(request,"elapsed_frames",0); }
+        out=machine_step(Json.Get(request,"doc"),j.text(request,"state"),frame,params,triggers,elapsed);
+    } else if (action=="events_in_window") {
+        out=events_in_window(j.get_int(request,"frame",0),Json.Get(request,"events"));
+    } else if (action=="window_events_on_step") {
+        var loop=false; if (Json.Has(request,"loop")) { loop=j.flag(request,"loop"); }
+        out=window_events_on_step(j.get_int(request,"prev_frame",0),j.get_int(request,"current_frame",0),loop,
+            j.get_int(request,"duration",0),Json.Get(request,"events"));
+    } else if (action=="export_runtime") {
+        out=export_runtime(Json.Get(request,"doc"));
+    } else if (action=="event_track") {
+        out=event_track(Json.Get(request,"doc"));
+    } else if (action=="interaction_sync") {
+        var id=j.text(request,"interaction");
+        if (id=="") { id=j.text(request,"state"); }
+        out=interaction_sync(Json.Get(request,"doc"),id);
+    } else if (action=="event_preview") {
+        out=event_preview(Json.Get(request,"doc"),j.get_int(request,"frame",0));
+    } else if (action=="event_edit") {
+        out=event_edit(Json.Get(request,"doc"),Json.Get(request,"op"));
+    } else if (action=="interaction_edit") {
+        out=interaction_edit(Json.Get(request,"doc"),j.text(request,"interaction"),Json.Get(request,"op"));
+    } else if (action=="panel") {
+        var pparams=Json.Object();
+        if (Json.Has(request,"params")) { pparams=Json.Get(request,"params"); }
+        var ptriggers=Json.Array();
+        if (Json.Has(request,"triggers")) { ptriggers=Json.Get(request,"triggers"); }
+        var pt=0.0;
+        if (Json.Has(request,"t") && j.number(Json.Get(request,"t"))) { pt=Json.AsF64(Json.Get(request,"t")); }
+        out=panel(Json.Get(request,"doc"),j.text(request,"state"),j.get_int(request,"frame",0),pparams,ptriggers,
+            j.get_int(request,"elapsed_frames",0),j.text(request,"space_name"),pt);
+    } else {
+        return error_json("unknown action: "+action);
+    }
+    if (Json.Type(out)=="object" && !Json.Has(out,"action")) {
+        Json.Set(out,"action",Json.FromString(action));
+    }
+    return out;
+}
+
+pub fn evaluate_text(text:string) -> json {
+    if (!j.object(text)) { return error_json("expected a JSON request object"); }
+    return evaluate(Json.Parse(text));
+}

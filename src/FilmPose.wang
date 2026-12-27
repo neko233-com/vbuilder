@@ -1,0 +1,269 @@
+// Shared numerical stage: identical source-time, hierarchy and camera math
+// for single-frame queries, the studio preview and streamed movie encoding.
+import "Film.wang" as film;
+import "Viewport.wang" as vp;
+import "Core.wang" as c;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+import "EditJson.wang" as j;
+
+pub class Node {
+    transform:rig.Matrix; local:rig.Matrix; socket:rig.Matrix; parent:rig.Matrix; sampler:anim.Sampler;
+    p:c.V3; r:c.V3; source_frame:float64; scale:float64; first:int32; count:int32;
+
+    pub fn socket_into(idx:int32,world:rig.Matrix) {
+        self.socket.copy(self.sampler.worlds.Get(idx).m); self.socket.scale_origin(self.scale);
+        world.product(self.transform.m,self.socket.m);
+    }
+    pub fn joint(idx:int32) -> List<float64> {
+        let m=rig.matrix(); self.socket_into(idx,m); return m.m;
+    }
+    pub fn tick(f:film.Film,stage:Stage,idx:int32) -> string {
+        if (self.count==0) { return ""; }
+        let actor=f.shots.Get(stage.ix).actors.Get(idx); let asset=f.assets.Get(actor.asset); let d=asset.d;
+        let t=stage.local as float64;
+        actor.position.read(t,0,0,0,self.p); actor.rotation.read(t,0,0,0,self.r);
+        self.local.transform(self.r.x,self.r.y,self.r.z,self.p.x,self.p.y,self.p.z);
+        self.local.scale_by(actor.scale.value(t,1));
+        if (actor.parent<0) { self.transform.copy(self.local.m); }
+        else {
+            let parent=stage.nodes.Get(actor.parent);
+            if (actor.socket>=0) {
+                parent.socket_into(actor.socket,self.parent); self.transform.product(self.parent.m,self.local.m);
+            } else { self.transform.product(parent.transform.m,self.local.m); }
+        }
+        for k in 0..16 {
+            if (!(Math.Abs(self.transform.m.Get(k))<=1e9)) { return "actor hierarchy transform overflow: "+actor.id; }
+        }
+        self.source_frame=actor.at(stage.local,d.fps(),f.num,f.den);
+        self.sampler.tick(d.r,d.seq.clip,self.source_frame/d.fps() as float64);
+        for k in 0..self.count {
+            let id=actor.parts.Get(k); let orig=d.parts.Get(id);
+            let part=stage.parts.Get(self.first+k);
+            let shaped=self.sampler.values.Len()>0;
+            if (shaped) { self.sampler.mix_into(d.r,orig,part); }
+            for v in 0..orig.vcount() {
+                var x=orig.x.Get(v); var y=orig.y.Get(v); var z=orig.z.Get(v);
+                if (shaped) { x=part.x.Get(v); y=part.y.Get(v); z=part.z.Get(v); }
+                if (d.animated()) { self.sampler.deform_point(asset.weights.Get(id).Get(v),x,y,z,self.p); }
+                else { self.p.set(x,y,z); }
+                self.transform.point(self.p.x*self.scale,self.p.y*self.scale,self.p.z*self.scale,self.r);
+                if (!(Math.Abs(self.r.x)+Math.Abs(self.r.y)+Math.Abs(self.r.z)<1e9)) { return "invalid position: "+actor.id+"/"+orig.name; }
+                part.set_pt(v,self.r);
+            }
+        }
+        return "";
+    }
+}
+pub class Fit {
+    center:c.V3; span:float64; bottom:float64; index:int32;
+    pub fn clone() -> Fit { return new Fit {center:c.vMul(self.center,1),span:self.span,bottom:self.bottom,index:self.index}; }
+}
+pub fn empty_fit() -> Fit {
+    return new Fit {center:c.v3(0,0,0),span:1,bottom:0,index:-1};
+}
+
+pub class Stage {
+    ix:int32; local:int32; nodes:List<Node>; parts:List<c.Mesh>; error:string; generation:string;
+    fn add(f:film.Film,idx:int32) {
+        let actor=f.shots.Get(self.ix).actors.Get(idx);
+        let asset=f.assets.Get(actor.asset); let d=asset.d;
+        let node=new Node {transform:rig.matrix(),local:rig.matrix(),socket:rig.matrix(),parent:rig.matrix(),sampler:anim.sampler(d.r,d.seq.clip),
+            p:c.v3(0,0,0),r:c.v3(0,0,0),source_frame:0,scale:c.unit_scale(d.unit),first:self.parts.Len(),count:0};
+        if (actor.visible(self.local)) {
+            asset.prepare(); node.count=actor.parts.Len();
+            for k in 0..actor.parts.Len() { self.parts.Push(d.parts.Get(actor.parts.Get(k)).clone()); }
+        }
+        self.nodes.Push(node);
+    }
+
+    pub fn tick(f:film.Film,ix:int32,frame:int32) -> string {
+        if (ix<0 || ix>=f.shots.Len()) { return "shot index outside film"; }
+        let shot=f.shots.Get(ix); self.local=frame-shot.start;
+        if (self.local<0 || self.local>=shot.frames) { return "frame outside shot"; }
+        var build=self.ix!=ix || self.generation!=f.revision;
+        if (!build) {
+            for i in 0..shot.actors.Len() {
+                if (shot.actors.Get(i).visible(self.local)!=(self.nodes.Get(i).count>0)) { build=true; break; }
+            }
+        }
+        if (build) {
+            self.nodes=List.New(); self.parts=List.New(); self.ix=ix; self.generation=f.revision;
+            for i in 0..shot.actors.Len() { self.add(f,i); }
+        }
+        for i in 0..self.nodes.Len() {
+            let why=self.nodes.Get(i).tick(f,self,i);
+            if (why!="") { return why; }
+        }
+        return "";
+    }
+
+    pub fn fit(w:int32,h:int32) -> Fit {
+        let lo=c.v3(1e30,1e30,1e30); let hi=c.v3(-1e30,-1e30,-1e30);
+        for i in 0..self.parts.Len() {
+            let mesh=self.parts.Get(i);
+            for k in 0..mesh.vcount() {
+                let x=mesh.x.Get(k); let y=mesh.y.Get(k); let z=mesh.z.Get(k);
+                lo.x=Math.Min(lo.x,x); lo.y=Math.Min(lo.y,y); lo.z=Math.Min(lo.z,z);
+                hi.x=Math.Max(hi.x,x); hi.y=Math.Max(hi.y,y); hi.z=Math.Max(hi.z,z);
+            }
+        }
+        let span=Math.Max(0.000001,c.vLen(c.vSub(hi,lo))*1.2*Math.Max(1,h as float64/w as float64));
+        return new Fit {index:self.ix,center:c.vMul(c.vAdd(lo,hi),0.5),span:span,bottom:lo.z};
+    }
+}
+
+pub fn empty() -> Stage {
+    return new Stage {ix:-1,local:0,nodes:List.New(),parts:List.New(),error:"",generation:""};
+}
+
+pub fn evaluate(f:film.Film,ix:int32,frame:int32) -> Stage {
+    let stage=empty(); stage.error=stage.tick(f,ix,frame); return stage;
+}
+
+pub class Framing {
+    recent:Fit; prior:Fit; error:string;
+    pub fn lens(f:film.Film,stage:Stage) -> vp.Lens {
+        let cam=vp.lens(); self.focus(f,stage,cam); return cam;
+    }
+    pub fn focus(f:film.Film,stage:Stage,cam:vp.Lens) {
+        let shot=f.shots.Get(stage.ix);
+        if (self.recent.index!=stage.ix && self.prior.index!=stage.ix) {
+            self.prior=self.recent.clone();
+            if (stage.local==0) { self.recent=stage.fit(f.width,f.height); }
+            else {
+                let first=evaluate(f,stage.ix,shot.start);
+                if (first.error!="") { self.error=first.error; return; }
+                self.recent=first.fit(f.width,f.height);
+            }
+        }
+        var fit=self.recent;
+        if (fit.index!=stage.ix) { fit=self.prior; }
+        shot.camera.fetch(stage.local as float64,fit.center,fit.span,fit.bottom,cam);
+    }
+}
+pub fn framing() -> Framing { return new Framing {recent:empty_fit(),prior:empty_fit(),error:""}; }
+
+fn camera_data(cam:vp.Lens) -> json {
+    let q=Json.Object();
+    Json.Set(q,"target_m",j.xyz(cam.target)); Json.Set(q,"height_m",Json.FromF64(cam.height));
+    Json.Set(q,"distance_m",Json.FromF64(cam.distance)); Json.Set(q,"floor_m",Json.FromF64(cam.floor_z));
+    Json.Set(q,"yaw",Json.FromF64(cam.yaw)); Json.Set(q,"pitch",Json.FromF64(cam.pitch));
+    Json.Set(q,"offset_x",Json.FromF64(cam.offset_x)); Json.Set(q,"offset_y",Json.FromF64(cam.offset_y));
+    Json.Set(q,"key",Json.FromF64(cam.key)); Json.Set(q,"fill",Json.FromF64(cam.fill)); Json.Set(q,"rim",Json.FromF64(cam.rim));
+    Json.Set(q,"sky",j.xyz(cam.sky)); Json.Set(q,"ground",j.xyz(cam.ground)); Json.Set(q,"shadows",Json.FromBool(cam.shadows));
+    return q;
+}
+fn matrix_data(m:List<float64>) -> json {
+    let a=Json.Array();
+    for k in 0..16 { Json.Push(a,Json.FromF64(m.Get(k))); }
+    return a;
+}
+fn point_data(proj:vp.Projection,p:c.V3) -> json {
+    let q=Json.Object(); let s=proj.project(p.x,p.y,p.z);
+    Json.Set(q,"world_m",j.xyz(p)); Json.Set(q,"x_px",Json.FromF64(s.x)); Json.Set(q,"y_px",Json.FromF64(s.y));
+    return q;
+}
+
+// Same projection statistics for interactive probes and full-timeline audit.
+// No JSON objects or per-vertex vector allocations in the time-scan loop.
+pub class Bounds {
+    min_x:float64; min_y:float64; max_x:float64; max_y:float64;
+    outside:int32; vertices:int32; crossing:int32; screen:c.V3;
+
+    pub fn measure(f:film.Film,s:Stage,proj:vp.Projection,node:Node) {
+        self.min_x=1e30; self.min_y=1e30; self.max_x= -1e30; self.max_y= -1e30;
+        self.outside=0; self.vertices=0; self.crossing=0;
+        for k in node.first..node.first+node.count {
+            let m=s.parts.Get(k);
+            for v in 0..m.vcount() {
+                let x=m.x.Get(v); let y=m.y.Get(v); let z=m.z.Get(v);
+                proj.project_into(x,y,z,self.screen);
+                let depth=(z-proj.cz)*proj.sp+((x-proj.cx)*proj.sa-(y-proj.cy)*proj.ca)*proj.cp;
+                if (proj.inv_dist*depth>=0.99) { self.crossing+=1; }
+                let u=self.screen.x; let t=self.screen.y;
+                self.min_x=Math.Min(self.min_x,u); self.min_y=Math.Min(self.min_y,t);
+                self.max_x=Math.Max(self.max_x,u); self.max_y=Math.Max(self.max_y,t);
+                if (u<0 || t<0 || u>f.width as float64 || t>f.height as float64) { self.outside+=1; }
+                self.vertices+=1;
+            }
+        }
+    }
+    pub fn rectangle() -> json {
+        let a=Json.Array();
+        Json.Push(a,Json.FromF64(self.min_x)); Json.Push(a,Json.FromF64(self.min_y));
+        Json.Push(a,Json.FromF64(self.max_x)); Json.Push(a,Json.FromF64(self.max_y)); return a;
+    }
+}
+pub fn bounds() -> Bounds {
+    return new Bounds {min_x:0,min_y:0,max_x:0,max_y:0,outside:0,vertices:0,crossing:0,screen:c.v3(0,0,0)};
+}
+
+pub class Sample {
+    rows:json; error:string; matched:bool;
+    fn record(f:film.Film,s:Stage,cam:vp.Lens,opacity:float64,sel:json) -> string {
+        let shot=f.shots.Get(s.ix); let q=Json.Object();
+        let proj=vp.optics(cam,f.width,f.height);
+        Json.Set(q,"shot",Json.FromString(shot.id)); Json.Set(q,"local_frame",j.idx(s.local));
+        Json.Set(q,"opacity",Json.FromF64(opacity)); Json.Set(q,"gain",Json.FromF64(shot.gain(s.local)));
+        Json.Set(q,"camera",camera_data(cam));
+        let rows=Json.Array();
+        for i in 0..s.nodes.Len() {
+            let node=s.nodes.Get(i); if (node.count==0) { continue; }
+            let actor=shot.actors.Get(i); let asset=f.assets.Get(actor.asset);
+            let row=Json.Object(); Json.Set(row,"id",Json.FromString(actor.id)); Json.Set(row,"asset",Json.FromString(asset.id));
+            Json.Set(row,"source_frame",Json.FromF64(node.source_frame)); Json.Set(row,"world_matrix",matrix_data(node.transform.m));
+            let box=bounds(); box.measure(f,s,proj,node);
+            Json.Set(row,"bounds_px",box.rectangle()); Json.Set(row,"vertices",j.idx(box.vertices));
+            Json.Set(row,"outside",j.idx(box.outside)); Json.Set(row,"near_clipped",j.idx(box.crossing));
+            if (actor.id==j.text(sel,"actor") && (!Json.Has(sel,"shot") || j.text(sel,"shot")==shot.id)) {
+                self.matched=true;
+                if (Json.Has(sel,"bone")) {
+                    let bone=j.text(sel,"bone"); let b=asset.d.r.index_of(bone);
+                    if (!asset.d.has_pose() || b<0) { return "unknown bone: "+bone; }
+                    let mat=node.joint(b);
+                    let head=point_data(proj,rig.mat_apply(mat,c.v3(0,0,0))); Json.Set(head,"name",Json.FromString(bone));
+                    Json.Set(head,"world_matrix",matrix_data(mat)); Json.Set(row,"bone",head);
+                }
+                if (Json.Has(sel,"part") || Json.Has(sel,"vertex")) {
+                    let part=j.text(sel,"part"); let v=j.get_int(sel,"vertex",-1);
+                    var found=false;
+                    for k in node.first..node.first+node.count {
+                        let m=s.parts.Get(k); if (m.name!=part) { continue; }
+                        if (v<0 || v>=m.vcount()) { return "vertex outside source mesh: "+part; }
+                        let p=point_data(proj,m.pt(v)); Json.Set(p,"part",Json.FromString(part)); Json.Set(p,"vertex",j.idx(v));
+                        Json.Set(row,"point",p); found=true;
+                    }
+                    if (!found) { return "part not in actor: "+part; }
+                }
+            }
+            Json.Push(rows,row);
+        }
+        Json.Set(q,"actors",rows); Json.Push(self.rows,q); return "";
+    }
+
+    fn run(f:film.Film,frame:int32,sel:json,camera:Framing) -> string {
+        let ix=f.locate(frame); if (ix<0) { return "frame outside film"; }
+        let shot=f.shots.Get(ix); let alpha=shot.opacity(frame-shot.start);
+        var start=ix;
+        if (alpha<1) { start-=1; }
+        for k in start..ix+1 {
+            var a=alpha; if (k!=ix) { a=1-a; }
+            let stage=evaluate(f,k,frame); if (stage.error!="") { return stage.error; }
+            let cam=camera.lens(f,stage); if (camera.error!="") { return camera.error; }
+            let err=self.record(f,stage,cam,a,sel); if (err!="") { return err; }
+        }
+        if (!self.matched && (Json.Has(sel,"actor") || Json.Has(sel,"shot") || Json.Has(sel,"part") || Json.Has(sel,"vertex") || Json.Has(sel,"bone"))) {
+            return "specify a visible actor and optionally a shot in this frame";
+        }
+        return "";
+    }
+}
+
+pub fn sample(f:film.Film,frame:int32,selection:json) -> Sample {
+    return sample_with(f,frame,selection,framing());
+}
+pub fn sample_with(f:film.Film,frame:int32,selection:json,camera:Framing) -> Sample {
+    let r=new Sample {rows:Json.Array(),error:"",matched:false};
+    r.error=r.run(f,frame,selection,camera); return r;
+}

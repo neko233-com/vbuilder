@@ -1,0 +1,507 @@
+// Cross-view annotation workspace, semantic part templates and stop gates.
+// Pure data models: no renderer, retopo, generation or project mutation.
+import "EditJson.wang" as j;
+
+fn bad(message:string) -> json {
+    let r=Json.Object(); Json.Set(r,"ok",Json.FromBool(false)); Json.Set(r,"error",Json.FromString(message));
+    return r;
+}
+fn text(v:json,key:string,def:string) -> string {
+    if (!Json.Has(v,key)) { return def; }
+    if (Json.Type(Json.Get(v,key))!="string") { return ""; }
+    return Json.AsString(Json.Get(v,key));
+}
+fn num(v:json,key:string,def:float64) -> float64 {
+    if (!Json.Has(v,key)) { return def; }
+    let n=Json.Get(v,key);
+    if (Json.Type(n)!="int" && Json.Type(n)!="float") { return -999999999.0; }
+    return Json.AsF64(n);
+}
+fn pixel_ok(v:json) -> bool {
+    if (Json.Type(v)!="array" || Json.Len(v)!=2) { return false; }
+    for i in 0..2 {
+        let n=j.row(v,i);
+        if (Json.Type(n)!="int" && Json.Type(n)!="float") { return false; }
+        if (!(Json.AsF64(n)>=-1000000 && Json.AsF64(n)<=1000000)) { return false; }
+    }
+    return true;
+}
+fn copy(v:json) -> json { return Json.Parse(Json.Stringify(v)); }
+fn suite() -> json {
+    return Json.Parse(r##"{
+      "head_body":{"groups":[
+        {"name":"head","landmarks":["crown","forehead","chin","jaw_L","jaw_R"]},
+        {"name":"neck","landmarks":["neck_base"]},
+        {"name":"torso","landmarks":["sternum","navel"]},
+        {"name":"pelvis","landmarks":["hip_L","hip_R","crotch"]},
+        {"name":"limbs","landmarks":["shoulder_L","shoulder_R","elbow_L","elbow_R","wrist_L","wrist_R","knee_L","knee_R","ankle_L","ankle_R"]}
+      ]},
+      "bony_pivots":{"groups":[
+        {"name":"spine","landmarks":["c7","t12","sacrum"]},
+        {"name":"appendicular","landmarks":["shoulder_L","shoulder_R","elbow_L","elbow_R","wrist_L","wrist_R","hip_L","hip_R","knee_L","knee_R","ankle_L","ankle_R"]},
+        {"name":"skull","landmarks":["crown","chin","jaw_L","jaw_R"]}
+      ]},
+      "local_detail":{"groups":[
+        {"name":"face","landmarks":["eye_L","eye_R","nose","mouth_L","mouth_R","ear_L","ear_R"]},
+        {"name":"hand_L","landmarks":["wrist_L","thumb_L","index_L","pinky_L"]},
+        {"name":"hand_R","landmarks":["wrist_R","thumb_R","index_R","pinky_R"]},
+        {"name":"garment","landmarks":["collar_L","collar_R","hem_L","hem_R"]}
+      ]}
+    }"##);
+}
+fn suite_groups(name:string) -> json {
+    let s=suite();
+    if (!Json.Has(s,name)) { return Json.Array(); }
+    let t=Json.Get(s,name);
+    if (!Json.Has(t,"groups")) { return Json.Array(); }
+    return Json.Get(t,"groups");
+}
+fn template_names(ws:json) -> List<string> {
+    let out:List<string> = List.New();
+    let groups=Json.Get(ws,"groups");
+    for i in 0..Json.Len(groups) {
+        let marks=Json.Get(j.row(groups,i),"landmarks");
+        for k in 0..Json.Len(marks) { out.Push(Json.AsString(j.row(marks,k))); }
+    }
+    return out;
+}
+fn group_exists(ws:json,name:string) -> bool {
+    let groups=Json.Get(ws,"groups");
+    for i in 0..Json.Len(groups) { if (j.text(j.row(groups,i),"name")==name) { return true; } }
+    return false;
+}
+fn asset_index(ws:json,id:string) -> int32 {
+    let assets=Json.Get(ws,"assets");
+    for i in 0..Json.Len(assets) { if (j.text(j.row(assets,i),"id")==id) { return i; } }
+    return -1;
+}
+fn mark_index(asset:json,id:string) -> int32 {
+    let marks=Json.Get(asset,"landmarks");
+    for i in 0..Json.Len(marks) { if (j.text(j.row(marks,i),"id")==id) { return i; } }
+    return -1;
+}
+fn swap_lr_asset(asset:json) -> json {
+    let marks=Json.Get(asset,"landmarks");
+    let count=Json.Len(marks);
+    for i in 0..count {
+        let row=j.row(marks,i); let side=j.text(row,"side");
+        if (side=="left") { Json.Set(row,"side",Json.FromString("right")); }
+        else if (side=="right") { Json.Set(row,"side",Json.FromString("left")); }
+        Json.Set(marks,j.at(i),row);
+    }
+    for i in 0..count {
+        let row=j.row(marks,i); let id=j.text(row,"id");
+        if (!id.EndsWith("_L")) { continue; }
+        let want=id.Substr(0,id.Len()-2)+"_R";
+        let at=mark_index(asset,want);
+        if (at<0 || at<=i) { continue; }
+        let other=j.row(marks,at);
+        let p1=copy(Json.Get(row,"pixel")); let p2=copy(Json.Get(other,"pixel"));
+        Json.Set(row,"pixel",p2); Json.Set(other,"pixel",p1);
+        Json.Set(marks,j.at(i),row); Json.Set(marks,j.at(at),other);
+    }
+    Json.Set(asset,"landmarks",marks);
+    return copy(asset);
+}
+
+fn aggregate(ws:json) -> json {
+    let expected=template_names(ws);
+    let assets=Json.Get(ws,"assets");
+    let roles=["fit","holdout","guess"];
+    let totals=Json.Object(); var overallMatched=0; let overallExpected=expected.Len()*Json.Len(assets);
+    for r in 0..roles.Len() {
+        let o=Json.Object(); Json.Set(o,"count",j.idx(0)); Json.Set(o,"coverage",Json.FromF64(0));
+        Json.Set(o,"bias_x_px",Json.FromF64(0)); Json.Set(o,"bias_y_px",Json.FromF64(0));
+        Json.Set(totals,roles.Get(r),o);
+    }
+    for a in 0..Json.Len(assets) {
+        let asset=j.row(assets,a); let marks=Json.Get(asset,"landmarks");
+        let ref=j.row(assets,0);
+        var matched=0;
+        for i in 0..Json.Len(marks) {
+            let m=j.row(marks,i); let id=j.text(m,"id"); let role=j.text(m,"role");
+            if (expected.Contains(id)) { matched+=1; }
+            if (!roles.Contains(role)) { continue; }
+            let entry=Json.Get(totals,role);
+            let count=j.get_int(entry,"count",0)+1;
+            Json.Set(entry,"count",j.idx(count));
+            let bp=Json.Get(m,"pixel");
+            var rx=0.0; var ry=0.0; var hasRef=false;
+            if (a>0) {
+                let ri=mark_index(ref,id);
+                if (ri>=0) {
+                    let rp=Json.Get(j.row(Json.Get(ref,"landmarks"),ri),"pixel");
+                    rx=Json.AsF64(j.row(rp,0))-Json.AsF64(j.row(bp,0));
+                    ry=Json.AsF64(j.row(rp,1))-Json.AsF64(j.row(bp,1));
+                    hasRef=true;
+                }
+            }
+            if (hasRef) {
+                Json.Set(entry,"bias_x_px",Json.FromF64(Json.AsF64(Json.Get(entry,"bias_x_px"))*((count-1) as float64)/count as float64+rx/count as float64));
+                Json.Set(entry,"bias_y_px",Json.FromF64(Json.AsF64(Json.Get(entry,"bias_y_px"))*((count-1) as float64)/count as float64+ry/count as float64));
+            }
+            Json.Set(totals,role,entry);
+        }
+        overallMatched+=matched;
+        var expn=expected.Len(); if (expn<1) { expn=1; }
+        if (Json.Len(assets)>0) { Json.Set(totals,"last_asset_coverage",Json.FromF64((matched as float64)/(expn as float64))); }
+    }
+    for r in 0..roles.Len() {
+        let role=roles.Get(r); let entry=Json.Get(totals,role);
+        let count=j.get_int(entry,"count",0);
+        var denom=Json.Len(assets)*expected.Len(); if (denom<1) { denom=1; }
+        Json.Set(entry,"coverage",Json.FromF64((count as float64)/(denom as float64)));
+        Json.Set(totals,role,entry);
+    }
+    let stats=Json.Object(); Json.Set(stats,"roles",totals);
+    Json.Set(stats,"template_landmarks",j.idx(expected.Len()));
+    var cover=0.0; if (overallExpected>0) { cover=overallMatched as float64/overallExpected as float64; }
+    Json.Set(stats,"coverage",Json.FromF64(cover));
+    var vis=0; let groups=Json.Get(ws,"groups");
+    for i in 0..Json.Len(groups) { if (j.flag(j.row(groups,i),"visible")) { vis+=1; } }
+    Json.Set(stats,"visible_groups",j.idx(vis)); Json.Set(stats,"groups",j.idx(Json.Len(groups)));
+    return stats;
+}
+
+pub fn annotate(plan:json) -> json {
+    if (Json.Type(plan)!="object") { return bad("expected annotation plan object"); }
+    let badf=j.fields(plan,"schema template assets ops state"); if (badf!="") { return bad(badf); }
+    var ws=Json.Object();
+    if (Json.Has(plan,"state")) {
+        let st=Json.Get(plan,"state");
+        if (Json.Type(st)!="object" || !Json.Has(st,"groups") || !Json.Has(st,"assets")) { return bad("state must be a workspace object with groups and assets"); }
+        ws=copy(st);
+    } else {
+        let tname=text(plan,"template","head_body");
+        let groups=suite_groups(tname);
+        if (Json.Len(groups)==0) { return bad("unknown landmark template: "+tname); }
+        let wsGroups=Json.Array();
+        for i in 0..Json.Len(groups) {
+            let g=j.row(groups,i); let copyg=copy(g);
+            Json.Set(copyg,"visible",Json.FromBool(true));
+            Json.Push(wsGroups,copyg);
+        }
+        Json.Set(ws,"schema",Json.FromString("vbuilder.annotations/1"));
+        Json.Set(ws,"template",Json.FromString(tname)); Json.Set(ws,"groups",wsGroups);
+        let wsAssets=Json.Array();
+        if (!Json.Has(plan,"assets")) { return bad("expected assets array"); }
+        let assets=Json.Get(plan,"assets");
+        if (Json.Type(assets)!="array" || Json.Len(assets)<1 || Json.Len(assets)>16) { return bad("expected 1..16 annotation assets"); }
+        let seenIds:List<string> = List.New();
+        for ai in 0..Json.Len(assets) {
+            let asset=j.row(assets,ai); let af=j.fields(asset,"id landmarks"); if (af!="") { return bad("asset: "+af); }
+            let id=j.text(asset,"id");
+            if (!j.label(id) || seenIds.Contains(id)) { return bad("invalid or duplicate asset id"); }
+            seenIds.Push(id);
+            if (!Json.Has(asset,"landmarks")) { return bad(id+": expected landmarks array"); }
+            let marks=Json.Get(asset,"landmarks");
+            if (Json.Type(marks)!="array" || Json.Len(marks)>256) { return bad(id+": expected up to 256 landmarks"); }
+            let out=Json.Array(); let seenMarks:List<string> = List.New();
+            for mi in 0..Json.Len(marks) {
+                let m=j.row(marks,mi); let mf=j.fields(m,"id group pixel side role"); if (mf!="") { return bad(id+": "+mf); }
+                let mid=text(m,"id",""); let grp=text(m,"group","");
+                if (!j.label(mid) || seenMarks.Contains(mid)) { return bad(id+": invalid or duplicate landmark id"); }
+                if (!group_exists(ws,grp)) { return bad(id+": unknown landmark group "+grp); }
+                if (!pixel_ok(Json.Get(m,"pixel"))) { return bad(id+"/"+mid+": pixel must be [x,y]"); }
+                var side=text(m,"side","center");
+                if (side!="left" && side!="right" && side!="center" && side!="") { return bad(id+"/"+mid+": invalid side"); }
+                if (side=="") { side="center"; }
+                var role=text(m,"role","fit");
+                if (role!="fit" && role!="holdout" && role!="guess") { return bad(id+"/"+mid+": role must be fit, holdout or guess"); }
+                seenMarks.Push(mid);
+                let rec=Json.Object(); Json.Set(rec,"id",Json.FromString(mid)); Json.Set(rec,"group",Json.FromString(grp));
+                Json.Set(rec,"pixel",copy(Json.Get(m,"pixel"))); Json.Set(rec,"side",Json.FromString(side));
+                Json.Set(rec,"role",Json.FromString(role)); Json.Push(out,rec);
+            }
+            let a=Json.Object(); Json.Set(a,"id",Json.FromString(id)); Json.Set(a,"landmarks",out);
+            Json.Push(wsAssets,a);
+        }
+        Json.Set(ws,"assets",wsAssets);
+    }
+    let ops=Json.Get(plan,"ops");
+    if (Json.Has(plan,"ops") && (Json.Type(ops)!="array" || Json.Len(ops)>512)) { return bad("expected up to 512 annotation ops"); }
+    let stack:List<string> = List.New(); let errors=Json.Array();
+    for oi in 0..Json.Len(ops) {
+        let op=j.row(ops,oi); let kind=text(op,"op","");
+        if (kind=="undo") {
+            if (j.fields(op,"op")!="") { return bad("op "+ToString(oi)+": unknown field"); }
+            if (stack.Len()==0) { Json.Push(errors,Json.FromString("undo: nothing to undo")); }
+            else { ws=Json.Parse(stack.Pop()); }
+            continue;
+        }
+        if (kind=="hide" || kind=="show") {
+            if (j.fields(op,"op group groups")!="") { return bad("op "+ToString(oi)+": expected group or groups"); }
+            let names:List<string> = List.New();
+            if (Json.Has(op,"group")) {
+                if (Json.Type(Json.Get(op,"group"))!="string") { return bad("op "+ToString(oi)+": group must be string"); }
+                names.Push(j.text(op,"group"));
+            }
+            if (Json.Has(op,"groups")) {
+                let gs=Json.Get(op,"groups");
+                if (Json.Type(gs)!="array") { return bad("op "+ToString(oi)+": groups must be array"); }
+                for k in 0..Json.Len(gs) {
+                    if (Json.Type(j.row(gs,k))!="string") { return bad("op "+ToString(oi)+": group name must be string"); }
+                    names.Push(Json.AsString(j.row(gs,k)));
+                }
+            }
+            if (names.Len()==0) { return bad("op "+ToString(oi)+": expected group or groups"); }
+            for k in 0..names.Len() { if (!group_exists(ws,names.Get(k))) { return bad("unknown group: "+names.Get(k)); } }
+            stack.Push(Json.Stringify(ws));
+            let groups=Json.Get(ws,"groups");
+            for i in 0..Json.Len(groups) {
+                let row=j.row(groups,i);
+                if (names.Contains(j.text(row,"name"))) {
+                    Json.Set(row,"visible",Json.FromBool(kind=="show")); Json.Set(groups,j.at(i),row);
+                }
+            }
+            Json.Set(ws,"groups",groups);
+        } else if (kind=="hide_all" || kind=="show_all") {
+            if (j.fields(op,"op")!="") { return bad("op "+ToString(oi)+": unknown field"); }
+            stack.Push(Json.Stringify(ws));
+            let groups=Json.Get(ws,"groups");
+            for i in 0..Json.Len(groups) {
+                let row=j.row(groups,i); Json.Set(row,"visible",Json.FromBool(kind=="show_all")); Json.Set(groups,j.at(i),row);
+            }
+            Json.Set(ws,"groups",groups);
+        } else if (kind=="swap_lr") {
+            if (j.fields(op,"op asset")!="") { return bad("op "+ToString(oi)+": only asset allowed"); }
+            var target=-1;
+            if (Json.Has(op,"asset")) {
+                if (Json.Type(Json.Get(op,"asset"))!="string") { return bad("op "+ToString(oi)+": asset must be string"); }
+                target=asset_index(ws,j.text(op,"asset"));
+                if (target<0) { return bad("unknown asset: "+j.text(op,"asset")); }
+            }
+            stack.Push(Json.Stringify(ws));
+            let assets=Json.Get(ws,"assets");
+            for i in 0..Json.Len(assets) {
+                if (target>=0 && i!=target) { continue; }
+                let a=swap_lr_asset(j.row(assets,i)); Json.Set(assets,j.at(i),a);
+            }
+            Json.Set(ws,"assets",assets);
+        } else if (kind=="move") {
+            if (j.fields(op,"op asset id pixel")!="") { return bad("op "+ToString(oi)+": expected asset, id, pixel"); }
+            let ai=asset_index(ws,j.text(op,"asset")); if (ai<0) { return bad("unknown asset: "+j.text(op,"asset")); }
+            if (!pixel_ok(Json.Get(op,"pixel"))) { return bad("op "+ToString(oi)+": invalid pixel"); }
+            stack.Push(Json.Stringify(ws));
+            let assets=Json.Get(ws,"assets"); let a=j.row(assets,ai);
+            let marks=Json.Get(a,"landmarks"); let mi=mark_index(a,j.text(op,"id")); if (mi<0) { return bad("unknown landmark: "+j.text(op,"id")); }
+            let m=j.row(marks,mi); Json.Set(m,"pixel",copy(Json.Get(op,"pixel"))); Json.Set(marks,j.at(mi),m);
+            Json.Set(a,"landmarks",marks); Json.Set(assets,j.at(ai),a); Json.Set(ws,"assets",assets);
+        } else { return bad("op "+ToString(oi)+": unknown op "+kind); }
+    }
+    let round=Json.Parse(Json.Stringify(ws));
+    let roundtrip=Json.Stringify(round)==Json.Stringify(ws);
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"workspace",ws);
+    Json.Set(out,"undo_depth",j.idx(stack.Len())); Json.Set(out,"errors",errors);
+    Json.Set(out,"stats",aggregate(ws)); Json.Set(out,"roundtrip_ok",Json.FromBool(roundtrip));
+    return out;
+}
+
+fn find_template(templates:json,id:string) -> int32 {
+    for i in 0..Json.Len(templates) { if (j.text(j.row(templates,i),"id")==id) { return i; } }
+    return -1;
+}
+pub fn part_library() -> json {
+    return Json.Parse(r##"{
+      "schema":"vbuilder.parts/1",
+      "templates":[
+        {"id":"head","category":"head","description":"Cranium and jaw blockout","params":{
+          "width_mm":{"default":150,"min":80,"max":260,"unit":"mm"},
+          "height_mm":{"default":220,"min":120,"max":360,"unit":"mm"},
+          "depth_mm":{"default":190,"min":100,"max":320,"unit":"mm"},
+          "jaw_taper":{"default":0.65,"min":0.2,"max":1,"unit":"ratio"},
+          "cranium_roundness":{"default":0.7,"min":0.1,"max":1,"unit":"ratio"},
+          "brow_ridge_mm":{"default":4,"min":0,"max":20,"unit":"mm"}}},
+        {"id":"torso","category":"torso","description":"Ribcage, waist and pelvis blockout","params":{
+          "shoulder_width_mm":{"default":360,"min":150,"max":650,"unit":"mm"},
+          "chest_depth_mm":{"default":220,"min":100,"max":400,"unit":"mm"},
+          "waist_width_mm":{"default":280,"min":120,"max":600,"unit":"mm"},
+          "hip_width_mm":{"default":340,"min":140,"max":650,"unit":"mm"},
+          "height_mm":{"default":560,"min":250,"max":1000,"unit":"mm"},
+          "neck_taper":{"default":0.5,"min":0.1,"max":1,"unit":"ratio"}}},
+        {"id":"arm","category":"limbs","description":"Upper arm, forearm and hand","params":{
+          "upper_length_mm":{"default":290,"min":100,"max":600,"unit":"mm"},
+          "forearm_length_mm":{"default":250,"min":100,"max":550,"unit":"mm"},
+          "hand_length_mm":{"default":180,"min":60,"max":350,"unit":"mm"},
+          "shoulder_radius_mm":{"default":52,"min":15,"max":160,"unit":"mm"},
+          "wrist_radius_mm":{"default":28,"min":10,"max":100,"unit":"mm"}}},
+        {"id":"leg","category":"limbs","description":"Thigh, shin and foot","params":{
+          "thigh_length_mm":{"default":410,"min":150,"max":800,"unit":"mm"},
+          "shin_length_mm":{"default":390,"min":150,"max":750,"unit":"mm"},
+          "foot_length_mm":{"default":250,"min":80,"max":450,"unit":"mm"},
+          "hip_radius_mm":{"default":70,"min":20,"max":220,"unit":"mm"},
+          "ankle_radius_mm":{"default":34,"min":12,"max":120,"unit":"mm"}}},
+        {"id":"skirt","category":"garments","description":"Flared skirt shell","params":{
+          "waist_radius_mm":{"default":140,"min":50,"max":400,"unit":"mm"},
+          "hem_radius_mm":{"default":260,"min":80,"max":700,"unit":"mm"},
+          "length_mm":{"default":420,"min":100,"max":1200,"unit":"mm"},
+          "flare":{"default":0.7,"min":0,"max":1,"unit":"ratio"},
+          "thickness_mm":{"default":4,"min":1,"max":20,"unit":"mm"}}},
+        {"id":"coat","category":"garments","description":"Long coat shell with sleeves","params":{
+          "shoulder_width_mm":{"default":420,"min":180,"max":750,"unit":"mm"},
+          "length_mm":{"default":900,"min":250,"max":1800,"unit":"mm"},
+          "sleeve_length_mm":{"default":560,"min":200,"max":1100,"unit":"mm"},
+          "collar_height_mm":{"default":80,"min":0,"max":260,"unit":"mm"},
+          "open_front":{"default":0.3,"min":0,"max":1,"unit":"ratio"},
+          "thickness_mm":{"default":6,"min":1,"max":30,"unit":"mm"}}},
+        {"id":"sleeve","category":"garments","description":"Separate sleeve tube","params":{
+          "length_mm":{"default":520,"min":120,"max":1100,"unit":"mm"},
+          "top_radius_mm":{"default":70,"min":20,"max":220,"unit":"mm"},
+          "cuff_radius_mm":{"default":44,"min":12,"max":160,"unit":"mm"},
+          "thickness_mm":{"default":4,"min":1,"max":20,"unit":"mm"}}},
+        {"id":"bag","category":"accessories","description":"Satchel body and strap","params":{
+          "width_mm":{"default":260,"min":60,"max":600,"unit":"mm"},
+          "height_mm":{"default":320,"min":80,"max":800,"unit":"mm"},
+          "depth_mm":{"default":120,"min":30,"max":350,"unit":"mm"},
+          "strap_width_mm":{"default":35,"min":8,"max":120,"unit":"mm"},
+          "buckle_size_mm":{"default":40,"min":8,"max":160,"unit":"mm"}}},
+        {"id":"strap","category":"accessories","description":"Belt or harness strap","params":{
+          "length_mm":{"default":900,"min":150,"max":2200,"unit":"mm"},
+          "width_mm":{"default":40,"min":8,"max":150,"unit":"mm"},
+          "thickness_mm":{"default":5,"min":1,"max":20,"unit":"mm"}}},
+        {"id":"collar","category":"accessories","description":"Neck collar or scarf ring","params":{
+          "radius_mm":{"default":96,"min":35,"max":240,"unit":"mm"},
+          "height_mm":{"default":80,"min":12,"max":300,"unit":"mm"},
+          "thickness_mm":{"default":6,"min":1,"max":30,"unit":"mm"}}}
+      ]
+    }"##);
+}
+pub fn parts(plan:json) -> json {
+    if (Json.Type(plan)!="object") { return bad("expected parts plan object"); }
+    let badf=j.fields(plan,"schema category id query selection"); if (badf!="") { return bad(badf); }
+    if (Json.Has(plan,"schema") && Json.Type(Json.Get(plan,"schema"))!="string") { return bad("schema must be string"); }
+    if (text(plan,"schema","vbuilder.parts/1")!="vbuilder.parts/1") { return bad("expected vbuilder.parts/1"); }
+    let lib=part_library(); let templates=Json.Get(lib,"templates");
+    var category=text(plan,"category",""); var id=text(plan,"id",""); var query=text(plan,"query","");
+    let filtered=Json.Array();
+    for i in 0..Json.Len(templates) {
+        let t=j.row(templates,i);
+        let okCategory=category=="" || j.text(t,"category")==category;
+        let okId=id=="" || j.text(t,"id")==id;
+        var okQuery=true;
+        if (query!="") {
+            let q=query.ToLower();
+            okQuery=j.text(t,"id").ToLower().Contains(q) || j.text(t,"category").ToLower().Contains(q) || j.text(t,"description").ToLower().Contains(q);
+        }
+        if (okCategory && okId && okQuery) { Json.Push(filtered,copy(t)); }
+    }
+    let selected=Json.Array();
+    if (Json.Has(plan,"selection")) {
+        let sel=Json.Get(plan,"selection");
+        if (Json.Type(sel)!="array" || Json.Len(sel)>32) { return bad("expected up to 32 template selections"); }
+        for si in 0..Json.Len(sel) {
+            let item=j.row(sel,si);
+            if (Json.Type(item)!="object") { return bad("selection entry must be an object"); }
+            let sf=j.fields(item,"id params"); if (sf!="") { return bad("selection: "+sf); }
+            let sid=text(item,"id",""); let ti=find_template(templates,sid);
+            if (ti<0) { return bad("unknown part template: "+sid); }
+            let tmpl=j.row(templates,ti); let params=Json.Get(tmpl,"params");
+            let resolved=Json.Object();
+            let keys=Json.Keys(params);
+            for k in 0..keys.Len() {
+                let cfg=Json.Get(params,keys.Get(k));
+                Json.Set(resolved,keys.Get(k),Json.FromF64(num(cfg,"default",0)));
+            }
+            let overrides=Json.Object();
+            if (Json.Has(item,"params")) {
+                let given=Json.Get(item,"params");
+                if (Json.Type(given)!="object") { return bad(sid+": params must be an object"); }
+                let gkeys=Json.Keys(given);
+                for k in 0..gkeys.Len() {
+                    let key=gkeys.Get(k);
+                    if (!Json.Has(params,key)) { return bad(sid+": unknown parameter "+key); }
+                    let v=Json.Get(given,key);
+                    if (!j.number(v)) { return bad(sid+"."+key+": numeric parameter required"); }
+                    let cfg=Json.Get(params,key);
+                    let sval=Json.AsF64(v);
+                    if (sval<num(cfg,"min",-1e9) || sval>num(cfg,"max",1e9)) { return bad(sid+"."+key+": out of range"); }
+                    Json.Set(resolved,key,Json.FromF64(sval)); Json.Set(overrides,key,Json.FromF64(sval));
+                }
+            }
+            let rec=Json.Object(); Json.Set(rec,"id",Json.FromString(sid));
+            Json.Set(rec,"category",Json.Get(tmpl,"category")); Json.Set(rec,"params",resolved);
+            Json.Set(rec,"overrides",overrides); Json.Set(rec,"replace_existing",Json.FromBool(false));
+            Json.Push(selected,rec);
+        }
+    }
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"schema",Json.FromString("vbuilder.parts/1"));
+    Json.Set(out,"templates",filtered); Json.Set(out,"total",j.idx(Json.Len(templates)));
+    Json.Set(out,"selected",selected); Json.Set(out,"manual_models_untouched",Json.FromBool(true));
+    return out;
+}
+pub fn stop_gate(plan:json) -> json {
+    if (Json.Type(plan)!="object") { return bad("expected stop workflow plan object"); }
+    let badf=j.fields(plan,"schema target target_exists direction decision fingerprint expired differences requested"); if (badf!="") { return bad(badf); }
+    if (text(plan,"schema","")!="vbuilder.stop/1") { return bad("expected vbuilder.stop/1"); }
+    var target="";
+    if (Json.Has(plan,"target")) {
+        if (Json.Type(Json.Get(plan,"target"))!="string") { return bad("target must be a string"); }
+        target=j.text(plan,"target");
+    }
+    var exists=true;
+    if (Json.Has(plan,"target_exists")) {
+        if (Json.Type(Json.Get(plan,"target_exists"))!="bool") { return bad("target_exists must be boolean"); }
+        exists=Json.AsBool(Json.Get(plan,"target_exists"));
+    }
+    var direction="ok";
+    if (Json.Has(plan,"direction")) {
+        if (Json.Type(Json.Get(plan,"direction"))!="string") { return bad("direction must be ok, wrong or unknown"); }
+        direction=j.text(plan,"direction");
+        if (direction!="ok" && direction!="wrong" && direction!="unknown") { return bad("direction must be ok, wrong or unknown"); }
+    }
+    var fingerprint="";
+    if (Json.Has(plan,"fingerprint")) {
+        if (Json.Type(Json.Get(plan,"fingerprint"))!="string") { return bad("fingerprint must be string"); }
+        fingerprint=j.text(plan,"fingerprint");
+    }
+    var expired=false;
+    if (Json.Has(plan,"expired")) {
+        if (Json.Type(Json.Get(plan,"expired"))!="bool") { return bad("expired must be boolean"); }
+        expired=Json.AsBool(Json.Get(plan,"expired"));
+    }
+    if (Json.Has(plan,"decision")) {
+        let d=Json.Get(plan,"decision");
+        if (Json.Type(d)!="object") { return bad("decision must be an object"); }
+        let df=j.fields(d,"fingerprint verdict"); if (df!="") { return bad("decision: "+df); }
+        let dfp=j.text(d,"fingerprint");
+        if (dfp!=fingerprint) { expired=true; }
+    }
+    let reasons=Json.Array();
+    if (target=="" || !exists) { Json.Push(reasons,Json.FromString("missing_target")); }
+    if (direction=="wrong") { Json.Push(reasons,Json.FromString("wrong_direction")); }
+    if (direction=="unknown") { Json.Push(reasons,Json.FromString("direction_unverified")); }
+    if (expired) { Json.Push(reasons,Json.FromString("decision_expired")); }
+    let blocked=Json.Len(reasons)>0;
+    let suggestions=Json.Array();
+    for i in 0..Json.Len(reasons) {
+        let r=Json.AsString(j.row(reasons,i));
+        if (r=="missing_target") { Json.Push(suggestions,Json.FromString("Supply the missing first-frame target before any generation, mesh edit, retopo or bake.")); }
+        else if (r=="wrong_direction") { Json.Push(suggestions,Json.FromString("Wrong direction; stop and list differences instead of rendering another view or modifying the model.")); }
+        else if (r=="direction_unverified") { Json.Push(suggestions,Json.FromString("Direction is unverified; confirm orientation manually before continuing.")); }
+        else if (r=="decision_expired") { Json.Push(suggestions,Json.FromString("Decision fingerprint expired; re-measure and obtain a new human decision.")); }
+    }
+    Json.Push(suggestions,Json.FromString("Default to diffs and suggestions only; never auto-generate a second view, retopo a mesh or bake a full motion set."));
+    var diffs=Json.Array();
+    if (Json.Has(plan,"differences")) { diffs=copy(Json.Get(plan,"differences")); }
+    let blockedActions=Json.Array();
+    if (blocked && Json.Has(plan,"requested")) {
+        let req=Json.Get(plan,"requested");
+        if (Json.Type(req)=="array") {
+            for i in 0..Json.Len(req) { Json.Push(blockedActions,copy(j.row(req,i))); }
+        }
+    }
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(true));
+    var action="suggest"; if (blocked) { action="stop"; }
+    Json.Set(out,"action",Json.FromString(action));
+    Json.Set(out,"mode",Json.FromString("suggestions_only"));
+    Json.Set(out,"auto_actions",Json.Array()); Json.Set(out,"executed_actions",Json.Array());
+    Json.Set(out,"blocked_actions",blockedActions);
+    Json.Set(out,"requires_user_approval",Json.FromBool(true));
+    Json.Set(out,"allow_generation",Json.FromBool(false)); Json.Set(out,"allow_retopo",Json.FromBool(false));
+    Json.Set(out,"allow_bake",Json.FromBool(false)); Json.Set(out,"allow_model_edit",Json.FromBool(false));
+    Json.Set(out,"blocked",Json.FromBool(blocked));
+    Json.Set(out,"blocked_reasons",reasons); Json.Set(out,"differences",diffs);
+    Json.Set(out,"suggestions",suggestions);
+    return out;
+}

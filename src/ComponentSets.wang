@@ -1,0 +1,281 @@
+// Project-level selections follow the active asset, never a display row.
+// A vertex move preserves identity. A re-index invalidates the entire set.
+import "Core.wang" as core;
+import "AgentDoc.wang" as doc;
+import "AgentSelect.wang" as sel;
+import "EditJson.wang" as j;
+import "MeshSnapshot.wang" as snapshot;
+import binary;
+
+pub fn signature(m:core.Mesh) -> string {
+    let data=Bytes.New(4+4*m.tris.Len());
+    binary.write_le(data,0,4,m.vcount() as int64);
+    for i in 0..m.tris.Len() { binary.write_le(data,4+4*i,4,m.tris.Get(i) as int64); }
+    return Crypto.Sha256Hex(snapshot.hex_bytes(data));
+}
+
+fn matches(d:doc.Document,row:json,part:string) -> bool {
+    return j.text(row,"source")==d.links.active && j.text(row,"part")==part;
+}
+
+pub fn describe(d:doc.Document,m:core.Mesh) -> json {
+    let result=Json.Array(); let rows=Json.Get(d.links.doc,"componentSets");
+    var hash="";
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i); if (!matches(d,r,m.name)) { continue; }
+        if (hash=="") { hash=signature(m); }
+        let out=Json.Object(); Json.Set(out,"name",Json.Get(r,"name"));
+        Json.Set(out,"locked",Json.Get(r,"locked"));
+        Json.Set(out,"domain",Json.Get(r,"domain"));
+        Json.Set(out,"count",j.idx(Json.Len(Json.Get(r,"ids"))));
+        Json.Set(out,"stale",Json.FromBool(hash!=j.text(r,"topology_sha256")));
+        Json.Push(result,out);
+    }
+    return result;
+}
+
+fn selection(r:json) -> json {
+    let component=Json.Object();
+    Json.Set(component,"domain",Json.Get(r,"domain")); Json.Set(component,"ids",Json.Get(r,"ids"));
+    return component;
+}
+
+// Caller owns q. Never modify the original plan used to compute its digest.
+pub fn expand(d:doc.Document,m:core.Mesh,q:json) -> string {
+    let ref=Json.Get(q,"component");
+    if (!Json.Has(ref,"named")) { return ""; }
+    let bad=j.fields(ref,"named grow shrink add subtract invert barrier falloff"); if (bad!="") { return bad; }
+    let name=j.text(ref,"named");
+    let rows=Json.Get(d.links.doc,"componentSets");
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (!matches(d,r,m.name) || name!=j.text(r,"name")) { continue; }
+        if (signature(m)!=j.text(r,"topology_sha256")) { return "stale component set: "+name; }
+        let component=selection(r); let keys=Json.Keys(ref);
+        for k in 0..keys.Len() {
+            let key=keys.Get(k);
+            if (key!="named") { Json.Set(component,key,Json.Get(ref,key)); }
+        }
+        Json.Set(q,"component",component); return "";
+    }
+    return "unknown component set: "+name;
+}
+
+pub fn edit(d:doc.Document,index:int32,op:json) -> string {
+    let action=j.text(op,"op"); let name=j.text(op,"name");
+    let m=d.parts.Get(index);
+    if (!j.label(name)) { return "expected a selection name"; }
+    let create=action=="selection.save";
+    let lock=action=="selection.lock";
+    if (!create && !lock && action!="selection.remove") { return "unknown selection operation"; }
+    var keys="op part name";
+    if (create) { keys+=" component"; }
+    if (create || lock) { keys+=" locked"; }
+    let bad=j.fields(op,keys); if (bad!="") { return bad; }
+    if ((Json.Has(op,"locked") || lock) && Json.Type(Json.Get(op,"locked"))!="bool") { return "expected boolean locked"; }
+    let rows=Json.Get(d.links.doc,"componentSets"); let kept=Json.Array();
+    if (Json.Has(d.links.doc,"componentSets") && Json.Type(rows)!="array") { return "invalid componentSets"; }
+    var found=false;
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (!matches(d,row,m.name) || j.text(row,"name")!=name) { Json.Push(kept,row); continue; }
+        if (create || found) { return "duplicate component set: "+name; }
+        found=true;
+        if (lock) {
+            if (j.flag(op,"locked") && signature(m)!=j.text(row,"topology_sha256")) { return "stale component set"; }
+            Json.Set(row,"locked",Json.Get(op,"locked")); Json.Push(kept,row);
+        } else if (j.flag(row,"locked")) { return "unlock before removing a set"; }
+    }
+    if (create) {
+        if (!Json.Has(op,"component") || Json.Has(op,"component.falloff")) { return "save an exact component set without falloff"; }
+        let s=sel.vertices(m,op); if (s.error!="") { return s.error; }
+        let row=selection(s.component);
+        Json.Set(row,"source",Json.FromString(d.links.active)); Json.Set(row,"part",Json.FromString(m.name));
+        Json.Set(row,"name",Json.FromString(name)); Json.Set(row,"locked",Json.FromBool(j.flag(op,"locked")));
+        Json.Set(row,"topology_sha256",Json.FromString(signature(m)));
+        Json.Push(kept,row);
+    } else if (!found) { return "unknown component set: "+name; }
+    Json.Set(d.links.doc,"componentSets",kept);
+    return "";
+}
+
+// Existing locks protect the whole transaction, even if an unlock occurs
+// within it. Unlocking and editing previously locked IDs are separate revisions.
+pub fn protect(d:doc.Document,guard:json) -> string {
+    let rows=Json.Get(d.links.doc,"componentSets");
+    if (!Json.Has(d.links.doc,"componentSets")) { return ""; }
+    if (Json.Type(rows)!="array") { return "invalid componentSets"; }
+    var groups=Json.Array();
+    if (Json.Has(guard,"vertices")) {
+        groups=Json.Get(guard,"vertices");
+        if (Json.Type(groups)!="array") { return "expected protect.vertices array"; }
+    }
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (j.text(r,"source")!=d.links.active || !j.flag(r,"locked")) { continue; }
+        let p=j.part_index(d.parts,j.text(r,"part")); if (p<0) { return "locked part no longer exists"; }
+        let m=d.parts.Get(p);
+        if (signature(m)!=j.text(r,"topology_sha256")) { return "stale locked selection: "+j.text(r,"name"); }
+        let q=Json.Object(); Json.Set(q,"component",selection(r));
+        let s=sel.vertices(m,q); if (s.error!="") { return s.error; }
+        let ids=Json.Array();
+        for k in 0..s.ids.Len() { Json.Push(ids,j.idx(s.ids.Get(k))); }
+        let row=Json.Object(); Json.Set(row,"part",Json.FromString(m.name)); Json.Set(row,"vertices",ids);
+        Json.Push(groups,row);
+    }
+    Json.Set(guard,"vertices",groups); return "";
+}
+
+// ------------------------------------------------------------------ preflight
+class SetInfo {
+    name:string; locked:bool; count:int32; stale:bool; touched:int32;
+}
+
+fn candidate_vertices(d:doc.Document,m:core.Mesh,op:json) -> sel.Selection {
+    let active=sel.empty(m.vcount());
+    let copy=Json.Parse(Json.Stringify(op));
+    let direct=Json.Has(copy,"component") || Json.Has(copy,"vertices") ||
+        Json.Has(copy,"all") || Json.Has(copy,"range") || Json.Has(copy,"region");
+    if (direct) {
+        if (Json.Has(copy,"component")) {
+            let why=expand(d,m,copy); if (why!="") { active.error=why; return active; }
+        }
+        let v=sel.vertices(m,copy);
+        if (v.error!="") { active.error=v.error; return active; }
+        for i in 0..v.ids.Len() { active.active.Set(v.ids.Get(i),true); }
+        return active;
+    }
+    if (Json.Has(copy,"faces")) {
+        let f=sel.indices(Json.Get(copy,"faces"),m.tcount());
+        if (f.error!="") { active.error=f.error; return active; }
+        for i in 0..f.ids.Len() {
+            let face=f.ids.Get(i);
+            for k in 0..3 { active.active.Set(m.tris.Get(3*face+k),true); }
+        }
+        return active;
+    }
+    if (Json.Has(copy,"edge")) {
+        let e=sel.indices(Json.Get(copy,"edge"),m.vcount());
+        if (e.error!="") { active.error=e.error; return active; }
+        for i in 0..e.ids.Len() { active.active.Set(e.ids.Get(i),true); }
+        return active;
+    }
+    let groups=["rails","edges","loop","other"];
+    for i in 0..groups.Len() {
+        let key=groups.Get(i);
+        if (!Json.Has(copy,key)) { continue; }
+        let values=Json.Get(copy,key);
+        if (Json.Type(values)!="array") { active.error="expected an array"; return active; }
+        for k in 0..Json.Len(values) {
+            let row=j.row(values,k);
+            if (j.integer(row,0,m.vcount()-1)) {
+                active.active.Set(Json.AsI64(row) as int32,true); continue;
+            }
+            if (Json.Type(row)=="array" && Json.Len(row)==2 &&
+                j.integer(j.row(row,0),0,m.vcount()-1) && j.integer(j.row(row,1),0,m.vcount()-1)) {
+                active.active.Set(j.get_int(row,"[0]",-1),true);
+                active.active.Set(j.get_int(row,"[1]",-1),true);
+                continue;
+            }
+            active.error="invalid affected vertex reference at "+j.at(k); return active;
+        }
+        return active;
+    }
+    // Whole-mesh or metadata operations conservatively affect every vertex.
+    for i in 0..m.vcount() { active.active.Set(i,true); }
+    return active;
+}
+
+// Explicit impact report for an operation before it reaches the protected
+// gate. Counts are exact; touched IDs are capped at 128. A dry-run or caller
+// can inspect blocking/stale sets before attempting a locked edit.
+pub fn preflight(d:doc.Document,index:int32,op:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"part",Json.FromString(""));
+    Json.Set(out,"candidate_vertices",j.idx(0));
+    Json.Set(out,"locked_sets",j.idx(0)); Json.Set(out,"locked_vertices",j.idx(0));
+    Json.Set(out,"stale_locked_sets",j.idx(0)); Json.Set(out,"touched_sets",j.idx(0));
+    Json.Set(out,"touched_locked_vertices",j.idx(0)); Json.Set(out,"touched_locked_ids",Json.Array());
+    Json.Set(out,"blocking",Json.FromBool(false)); Json.Set(out,"sets",Json.Array());
+    if (index<0 || index>=d.parts.Len()) {
+        Json.Set(out,"error",Json.FromString("preflight requires an existing part index")); return out;
+    }
+    let m=d.parts.Get(index);
+    Json.Set(out,"part",Json.FromString(m.name));
+    if (Json.Has(op,"part") && j.text(op,"part")!=m.name) {
+        Json.Set(out,"error",Json.FromString("preflight part does not match the selected part")); return out;
+    }
+    let cand=candidate_vertices(d,m,op);
+    if (cand.error!="") {
+        Json.Set(out,"error",Json.FromString(cand.error)); return out;
+    }
+    var candidates=0;
+    for i in 0..cand.active.Len() { if (cand.active.Get(i)) { candidates+=1; } }
+    Json.Set(out,"candidate_vertices",j.idx(candidates));
+    let infos:List<SetInfo> = List.New();
+    let members:List<List<bool>> = List.New();
+    let rows=Json.Get(d.links.doc,"componentSets");
+    if (Json.Has(d.links.doc,"componentSets") && Json.Type(rows)!="array") {
+        Json.Set(out,"error",Json.FromString("invalid componentSets")); return out;
+    }
+    var locked_sets=0; var locked_vertices=0; var stale_locked=0; var hash="";
+    let union:List<bool> = List.New();
+    for i in 0..m.vcount() { union.Push(false); }
+    if (Json.Has(d.links.doc,"componentSets") && Json.Type(rows)=="array") {
+        for i in 0..Json.Len(rows) {
+            let r=j.row(rows,i);
+            if (!matches(d,r,m.name)) { continue; }
+            let locked=j.flag(r,"locked");
+            let active:List<bool> = List.New();
+            for k in 0..m.vcount() { active.Push(false); }
+            let q=Json.Object(); Json.Set(q,"component",selection(r));
+            let s=sel.vertices(m,q);
+            var count=0;
+            if (s.error=="") {
+                count=s.ids.Len();
+                for k in 0..s.ids.Len() { active.Set(s.ids.Get(k),true); }
+            }
+            var stale=s.error!="";
+            if (locked) {
+                locked_sets+=1;
+                if (hash=="") { hash=signature(m); }
+                if (j.text(r,"topology_sha256")!=hash) { stale=true; }
+                if (stale) { stale_locked+=1; }
+                else {
+                    for k in 0..m.vcount() {
+                        if (active.Get(k) && !union.Get(k)) { union.Set(k,true); locked_vertices+=1; }
+                    }
+                }
+            }
+            let info=new SetInfo { name:j.text(r,"name"), locked:locked, count:count, stale:stale, touched:0 };
+            infos.Push(info); members.Push(active);
+        }
+    }
+    let touched_ids=Json.Array(); var touched_union=0;
+    for k in 0..m.vcount() {
+        if (cand.active.Get(k) && union.Get(k)) {
+            touched_union+=1;
+            if (Json.Len(touched_ids)<128) { Json.Push(touched_ids,j.idx(k)); }
+        }
+    }
+    var touched_sets=0; let sets_out=Json.Array();
+    for i in 0..infos.Len() {
+        let info=infos.Get(i); let active=members.Get(i); var touched=0;
+        for k in 0..m.vcount() { if (cand.active.Get(k) && active.Get(k)) { touched+=1; } }
+        info.touched=touched;
+        if (info.locked && touched>0) { touched_sets+=1; }
+        let row=Json.Object(); Json.Set(row,"name",Json.FromString(info.name));
+        Json.Set(row,"locked",Json.FromBool(info.locked)); Json.Set(row,"count",j.idx(info.count));
+        Json.Set(row,"touched",j.idx(touched)); Json.Set(row,"stale",Json.FromBool(info.stale));
+        Json.Push(sets_out,row);
+    }
+    Json.Set(out,"locked_sets",j.idx(locked_sets)); Json.Set(out,"locked_vertices",j.idx(locked_vertices));
+    Json.Set(out,"stale_locked_sets",j.idx(stale_locked)); Json.Set(out,"touched_sets",j.idx(touched_sets));
+    Json.Set(out,"touched_locked_vertices",j.idx(touched_union));
+    Json.Set(out,"touched_locked_ids",touched_ids);
+    Json.Set(out,"blocking",Json.FromBool(touched_union>0 || stale_locked>0));
+    Json.Set(out,"sets",sets_out);
+    Json.Set(out,"ok",Json.FromBool(true));
+    return out;
+}

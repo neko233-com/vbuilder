@@ -1,0 +1,495 @@
+// Material node graph parsing for .blend imports. Reads DNA-exposed
+// bNodeTree/bNode/bNodeSocket/bNodeLink data through the archive schema and
+// folds unlinked Principled BSDF defaults into material factors. External
+// image bytes are never read here.
+import "BlendFile.wang" as file;
+import "BlendCatalog.wang" as catalog;
+import "EditJson.wang" as j;
+
+class SockRec {
+    block:int32;
+    identifier:string;
+    name:string;
+    value:json;
+    linked:bool;
+}
+
+class NodeRec {
+    block:int32;
+    idname:string;
+    name:string;
+    label:string;
+    locx:float64;
+    locy:float64;
+    inputs:List<SockRec>;
+    outputs:List<SockRec>;
+    image:json;
+}
+
+class LinkRec {
+    from_node_block:int32;
+    to_node_block:int32;
+    from_sock_block:int32;
+    to_sock_block:int32;
+    from_node:string;
+    from_socket:string;
+    to_node:string;
+    to_socket:string;
+}
+
+pub class MaterialGraph {
+    row:json;
+    status:string;
+    reason:string;
+    node_count:int32;
+    link_count:int32;
+    image_count:int32;
+    truncated:bool;
+    has_base_color:bool;
+    base_r:float64;
+    base_g:float64;
+    base_b:float64;
+    has_metallic:bool;
+    metallic:float64;
+    has_roughness:bool;
+    roughness:float64;
+    has_alpha:bool;
+    alpha:float64;
+}
+
+fn finite(v:float64) -> bool {
+    return v>=-1.0e12 && v<=1.0e12;
+}
+
+fn clamp01(v:float64) -> float64 {
+    if (!finite(v)) { return 0.0; }
+    if (v<0.0) { return 0.0; }
+    if (v>1.0) { return 1.0; }
+    return v;
+}
+
+fn scope_owner(a:file.Archive, block:int32) -> int32 {
+    var i=block;
+    while (i>=0) {
+        if (a.blocks.Get(i).code!="DATA") { return i; }
+        i-=1;
+    }
+    return -1;
+}
+
+fn ref(a:file.Archive, owner:int32, ptr_loc:int32) -> int32 {
+    if (ptr_loc<0 || a.empty_ptr(ptr_loc)) { return -1; }
+    let bi=a.resolve(owner,ptr_loc);
+    if (bi>=0) { return bi; }
+    return a.resolve(-1,ptr_loc);
+}
+
+fn field_ptr(a:file.Archive, owner:int32, base:int32, id:string) -> int32 {
+    if (!a.offsets.Has(id) || a.widths.Get(id)!=a.ptr) { return -1; }
+    let p=a.field(base,id,a.ptr);
+    if (p<0) { return -1; }
+    return ref(a,owner,p);
+}
+
+fn list_first(a:file.Archive, owner:int32, base:int32, id:string) -> int32 {
+    if (!a.offsets.Has(id)) { return -1; }
+    let ls=a.stride("ListBase");
+    let w=a.field_width(id);
+    if (ls>0 && w==ls) {
+        let list=a.field(base,id,ls);
+        if (list<0) { return -1; }
+        let first=a.field(list,"ListBase.first",a.ptr);
+        if (first<0 || a.empty_ptr(first)) { return -1; }
+        return ref(a,owner,first);
+    }
+    if (w==a.ptr) {
+        let p=a.field(base,id,a.ptr);
+        let lbi=ref(a,owner,p);
+        if (lbi<0) { return -1; }
+        let list=a.blocks.Get(lbi).start;
+        let first=a.field(list,"ListBase.first",a.ptr);
+        if (first<0 || a.empty_ptr(first)) { return -1; }
+        return ref(a,owner,first);
+    }
+    return -1;
+}
+
+fn text(a:file.Archive, base:int32, id:string) -> string {
+    if (!a.offsets.Has(id)) { return ""; }
+    return a.text_field(base,id);
+}
+
+fn flex_float(a:file.Archive, base:int32, id:string, def:float64) -> float64 {
+    if (!a.offsets.Has(id)) { return def; }
+    let p=a.field(base,id,1);
+    let w=a.field_width(id);
+    if (p<0) { return def; }
+    if (w<4) { return def; }
+    let v=a.real(p);
+    if (!finite(v)) { return def; }
+    return v;
+}
+
+fn socket_value(a:file.Archive, owner:int32, sbase:int32) -> json {
+    if (!a.offsets.Has("bNodeSocket.default_value") || a.field_width("bNodeSocket.default_value")!=a.ptr) {
+        return Json.Null();
+    }
+    let bi=field_ptr(a,owner,sbase,"bNodeSocket.default_value");
+    if (bi<0) { return Json.Null(); }
+    let st=a.structure(bi);
+    let base=a.blocks.Get(bi).start;
+    if (st=="bNodeSocketValueFloat") {
+        return Json.FromF64(flex_float(a,base,"bNodeSocketValueFloat.value",0.0));
+    }
+    if (st=="bNodeSocketValueInt") {
+        var v=0;
+        if (a.offsets.Has("bNodeSocketValueInt.value")) { v=a.int_field(base,"bNodeSocketValueInt.value",4,0); }
+        return Json.FromF64(v as float64);
+    }
+    if (st=="bNodeSocketValueBoolean") {
+        var b=0;
+        if (a.offsets.Has("bNodeSocketValueBoolean.value")) {
+            let p=a.field(base,"bNodeSocketValueBoolean.value",1);
+            if (p>=0 && p<a.data.Len()) { b=a.data[p] as int32; }
+        }
+        return Json.FromF64(b as float64);
+    }
+    if (st=="bNodeSocketValueVector") {
+        if (!a.offsets.Has("bNodeSocketValueVector.value")) { return Json.Null(); }
+        let w=a.field_width("bNodeSocketValueVector.value");
+        var n=w/4;
+        if (n<1) { return Json.Null(); }
+        if (n>4) { n=4; }
+        let p=a.field(base,"bNodeSocketValueVector.value",w);
+        if (p<0) { return Json.Null(); }
+        let arr=Json.Array();
+        for i in 0..n { Json.Push(arr,Json.FromF64(a.real(p+i*4))); }
+        return arr;
+    }
+    if (st=="bNodeSocketValueRGBA") {
+        if (!a.offsets.Has("bNodeSocketValueRGBA.value")) { return Json.Null(); }
+        let w=a.field_width("bNodeSocketValueRGBA.value");
+        var n=w/4;
+        if (n<1) { return Json.Null(); }
+        if (n>4) { n=4; }
+        let p=a.field(base,"bNodeSocketValueRGBA.value",w);
+        if (p<0) { return Json.Null(); }
+        let arr=Json.Array();
+        for i in 0..n { Json.Push(arr,Json.FromF64(a.real(p+i*4))); }
+        return arr;
+    }
+    return Json.Null();
+}
+
+pub fn prune_copy(v:json) -> json {
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn image_ref(a:file.Archive, bi:int32) -> json {
+    let row=Json.Object();
+    let name=catalog.raw_label(a,bi,"IM");
+    let base=a.blocks.Get(bi).start;
+    var path=a.text_field(base,"Image.filepath");
+    if (path=="") { path=a.text_field(base,"Image.filepath_raw"); }
+    let packed=a.list_nonempty_field(base,"Image.packedfiles") || a.nonempty_field_ptr(base,"Image.packedfile");
+    let external=path!="" && !packed;
+    Json.Set(row,"block",j.idx(bi));
+    Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"filepath",Json.FromString(path));
+    Json.Set(row,"packed",Json.FromBool(packed));
+    Json.Set(row,"external",Json.FromBool(external));
+    return row;
+}
+
+fn read_sockets(a:file.Archive, owner:int32, nbase:int32, field_name:string) -> List<SockRec> {
+    let out:List<SockRec> = List.New();
+    var cursor=list_first(a,owner,nbase,field_name);
+    var count=0;
+    while (cursor>=0 && count<256) {
+        let base=a.blocks.Get(cursor).start;
+        var idn=text(a,base,"bNodeSocket.identifier");
+        if (idn=="") { idn=text(a,base,"bNodeSocket.name"); }
+        var sn=text(a,base,"bNodeSocket.name");
+        let rec=new SockRec {block:cursor,identifier:idn,name:sn,value:socket_value(a,owner,base),linked:false};
+        out.Push(rec);
+        let next=field_ptr(a,owner,base,"bNodeSocket.next");
+        if (next<0) { break; }
+        cursor=next;
+        count+=1;
+    }
+    return out;
+}
+
+fn normalize_key(s:string) -> string {
+    let lower=s.ToLower();
+    let bytes=lower.AsBytes();
+    var out="";
+    for i in 0..bytes.Len() {
+        let c=bytes[i] as int32;
+        if ((c>=97 && c<=122) || (c>=48 && c<=57)) { out=out+lower.Substr(i,1); }
+    }
+    return out;
+}
+
+fn socket_find(socks:List<SockRec>, key:string) -> int32 {
+    for i in 0..socks.Len() {
+        let s=socks.Get(i);
+        if (normalize_key(s.identifier)==key || normalize_key(s.name)==key) { return i; }
+    }
+    return -1;
+}
+
+pub fn parse(a:file.Archive, ma_block:int32, ma:int32) -> MaterialGraph {
+    let out=new MaterialGraph {row:Json.Object(),status:"empty",reason:"",node_count:0,link_count:0,image_count:0,
+        truncated:false,has_base_color:false,base_r:0.8,base_g:0.8,base_b:0.8,has_metallic:false,metallic:0.0,
+        has_roughness:false,roughness:0.5,has_alpha:false,alpha:1.0};
+    if (!a.offsets.Has("Material.nodetree")) {
+        out.reason="Material.nodetree layout unavailable";
+        return out;
+    }
+    let tree_ptr=a.field(ma,"Material.nodetree",a.ptr);
+    if (tree_ptr<0 || a.empty_ptr(tree_ptr)) {
+        out.reason="material has no node tree";
+        return out;
+    }
+    var owner=ma_block;
+    let tree_bi=ref(a,owner,tree_ptr);
+    if (tree_bi<0) {
+        out.status="unsupported";
+        out.reason="Material.nodetree points to an unresolved or linked node tree";
+        return out;
+    }
+    let tree_base=a.blocks.Get(tree_bi).start;
+    if (a.blocks.Get(tree_bi).code=="DATA" && scope_owner(a,tree_bi)>=0) { owner=scope_owner(a,tree_bi); }
+    if (a.structure(tree_bi)!="bNodeTree") {
+        out.status="unsupported";
+        out.reason="Material.nodetree target is not a readable bNodeTree";
+        return out;
+    }
+    if (!a.offsets.Has("bNodeTree.nodes") || !a.offsets.Has("bNodeTree.links")) {
+        out.status="unsupported";
+        out.reason="bNodeTree node/link list layout is unavailable";
+        return out;
+    }
+    if (!a.offsets.Has("bNode.next") || !a.offsets.Has("bNode.idname")
+        || !a.offsets.Has("bNode.inputs") || !a.offsets.Has("bNode.outputs")
+        || !a.offsets.Has("bNodeSocket.next") || !a.offsets.Has("bNodeSocket.identifier")) {
+        out.status="unsupported";
+        out.reason="bNode/bNodeSocket layout is incomplete in DNA";
+        return out;
+    }
+    let nodes:List<NodeRec> = List.New();
+    var cursor=list_first(a,owner,tree_base,"bNodeTree.nodes");
+    var ncount:int32=0;
+    while (cursor>=0 && ncount<4096) {
+        let nbase=a.blocks.Get(cursor).start;
+        let rec=new NodeRec {block:cursor,idname:text(a,nbase,"bNode.idname"),name:text(a,nbase,"bNode.name"),
+            label:text(a,nbase,"bNode.label"),locx:0.0,locy:0.0,inputs:List.New(),outputs:List.New(),image:Json.Null()};
+        if (a.offsets.Has("bNode.location") && a.field_width("bNode.location")>=8) {
+            let lp=a.field(nbase,"bNode.location",8);
+            if (lp>=0) { rec.locx=a.real(lp); rec.locy=a.real(lp+4); }
+        } else {
+            if (a.offsets.Has("bNode.locx")) { rec.locx=flex_float(a,nbase,"bNode.locx",0.0); }
+            if (a.offsets.Has("bNode.locy")) { rec.locy=flex_float(a,nbase,"bNode.locy",0.0); }
+        }
+        rec.inputs=read_sockets(a,owner,nbase,"bNode.inputs");
+        rec.outputs=read_sockets(a,owner,nbase,"bNode.outputs");
+        let idbi=field_ptr(a,owner,nbase,"bNode.id");
+        if (idbi>=0 && a.blocks.Get(idbi).code=="IM") { rec.image=image_ref(a,idbi); }
+        nodes.Push(rec);
+        let next=field_ptr(a,owner,nbase,"bNode.next");
+        if (next<0) { break; }
+        cursor=next;
+        ncount+=1;
+    }
+    if (ncount>=4096) { out.truncated=true; }
+    // Links
+    let links:List<LinkRec> = List.New();
+    let linked_from:Map<string,bool> = Map.New();
+    let linked_to:Map<string,bool> = Map.New();
+    if (a.offsets.Has("bNodeLink.next") && a.offsets.Has("bNodeLink.fromsock") && a.offsets.Has("bNodeLink.tosock")) {
+        var lcur=list_first(a,owner,tree_base,"bNodeTree.links");
+        var lcount:int32=0;
+        while (lcur>=0 && lcount<4096) {
+            let lb=a.blocks.Get(lcur).start;
+            let fnbi=field_ptr(a,owner,lb,"bNodeLink.fromnode");
+            let tnbi=field_ptr(a,owner,lb,"bNodeLink.tonode");
+            let fsbi=field_ptr(a,owner,lb,"bNodeLink.fromsock");
+            let tsbi=field_ptr(a,owner,lb,"bNodeLink.tosock");
+            var fnm=""; var tnm=""; var fsi=""; var tsi="";
+            if (fnbi>=0) { fnm=text(a,a.blocks.Get(fnbi).start,"bNode.name"); }
+            if (tnbi>=0) { tnm=text(a,a.blocks.Get(tnbi).start,"bNode.name"); }
+            if (fsbi>=0) {
+                fsi=text(a,a.blocks.Get(fsbi).start,"bNodeSocket.identifier");
+                if (fsi=="") { fsi=text(a,a.blocks.Get(fsbi).start,"bNodeSocket.name"); }
+            }
+            if (tsbi>=0) {
+                tsi=text(a,a.blocks.Get(tsbi).start,"bNodeSocket.identifier");
+                if (tsi=="") { tsi=text(a,a.blocks.Get(tsbi).start,"bNodeSocket.name"); }
+            }
+            let lr=new LinkRec {from_node_block:fnbi,to_node_block:tnbi,from_sock_block:fsbi,to_sock_block:tsbi,
+                from_node:fnm,from_socket:fsi,to_node:tnm,to_socket:tsi};
+            links.Push(lr);
+            if (fsbi>=0) { linked_from.Set(ToString(fsbi),true); }
+            if (tsbi>=0) { linked_to.Set(ToString(tsbi),true); }
+            let next=field_ptr(a,owner,lb,"bNodeLink.next");
+            if (next<0) { break; }
+            lcur=next;
+            lcount+=1;
+        }
+        if (lcount>=4096) { out.truncated=true; }
+    }
+    // Serialize nodes with linked socket state and locate Principled defaults.
+    let nodes_json=Json.Array();
+    let images_json=Json.Array();
+    var has_principled=false;
+    let princ=Json.Object();
+    for ni in 0..nodes.Len() {
+        let n=nodes.Get(ni);
+        let nrow=Json.Object();
+        Json.Set(nrow,"name",Json.FromString(n.name));
+        Json.Set(nrow,"idname",Json.FromString(n.idname));
+        Json.Set(nrow,"label",Json.FromString(n.label));
+        Json.Set(nrow,"block",j.idx(n.block));
+        if (a.offsets.Has("bNode.type")) { Json.Set(nrow,"type_code",j.idx(int_field_any(a,a.blocks.Get(n.block).start,"bNode.type",-1))); }
+        let loc=Json.Array(); Json.Push(loc,Json.FromF64(n.locx)); Json.Push(loc,Json.FromF64(n.locy));
+        Json.Set(nrow,"location",loc);
+        let in_rows=Json.Array();
+        for si in 0..n.inputs.Len() {
+            let s=n.inputs.Get(si);
+            let linked=s.linked || linked_to.Has(ToString(s.block));
+            let sr=Json.Object();
+            Json.Set(sr,"identifier",Json.FromString(s.identifier));
+            Json.Set(sr,"name",Json.FromString(s.name));
+            Json.Set(sr,"value",Json.Parse(Json.Stringify(s.value)));
+            Json.Set(sr,"linked",Json.FromBool(linked));
+            Json.Set(sr,"block",j.idx(s.block));
+            Json.Push(in_rows,sr);
+        }
+        let out_rows=Json.Array();
+        for si in 0..n.outputs.Len() {
+            let s=n.outputs.Get(si);
+            let linked=s.linked || linked_from.Has(ToString(s.block));
+            let sr=Json.Object();
+            Json.Set(sr,"identifier",Json.FromString(s.identifier));
+            Json.Set(sr,"name",Json.FromString(s.name));
+            Json.Set(sr,"value",Json.Parse(Json.Stringify(s.value)));
+            Json.Set(sr,"linked",Json.FromBool(linked));
+            Json.Set(sr,"block",j.idx(s.block));
+            Json.Push(out_rows,sr);
+        }
+        Json.Set(nrow,"inputs",in_rows);
+        Json.Set(nrow,"outputs",out_rows);
+        Json.Set(nrow,"image",Json.Parse(Json.Stringify(n.image)));
+        Json.Push(nodes_json,nrow);
+        let key=normalize_key(n.idname);
+        let is_image=key.Contains("teximage") || key.Contains("imagetexture");
+        if (is_image) {
+            let ir=Json.Object();
+            Json.Set(ir,"node",Json.FromString(n.name));
+            Json.Set(ir,"idname",Json.FromString(n.idname));
+            Json.Set(ir,"image",Json.Parse(Json.Stringify(n.image)));
+            Json.Push(images_json,ir);
+        }
+        let is_principled=(key=="shadernodebsdfprincipled" || key.Contains("principledbsdf") || key.Contains("principled"));
+        if (is_principled && !has_principled) {
+            has_principled=true;
+            Json.Set(princ,"node",Json.FromString(n.name));
+            let bc=socket_find(n.inputs,"basecolor");
+            if (bc>=0) {
+                let sv=n.inputs.Get(bc).value;
+                if (Json.Type(sv)=="array" && Json.Len(sv)>=3) {
+                    let r=j.row(sv,0); let g=j.row(sv,1); let b=j.row(sv,2);
+                    if (j.number(r) && j.number(g) && j.number(b)) {
+                        out.has_base_color=true;
+                        out.base_r=clamp01(Json.AsF64(r)); out.base_g=clamp01(Json.AsF64(g)); out.base_b=clamp01(Json.AsF64(b));
+                        Json.Set(princ,"base_color",Json.Parse(Json.Stringify(sv)));
+                        Json.Set(princ,"base_color_linked",Json.FromBool(linked_to.Has(ToString(n.inputs.Get(bc).block))));
+                    }
+                }
+            }
+            let me=socket_find(n.inputs,"metallic");
+            if (me>=0) {
+                let sv=n.inputs.Get(me).value;
+                if (j.number(sv)) {
+                    out.has_metallic=true; out.metallic=clamp01(Json.AsF64(sv));
+                    Json.Set(princ,"metallic",Json.FromF64(Json.AsF64(sv)));
+                    Json.Set(princ,"metallic_linked",Json.FromBool(linked_to.Has(ToString(n.inputs.Get(me).block))));
+                }
+            }
+            let ro=socket_find(n.inputs,"roughness");
+            if (ro>=0) {
+                let sv=n.inputs.Get(ro).value;
+                if (j.number(sv)) {
+                    out.has_roughness=true; out.roughness=clamp01(Json.AsF64(sv));
+                    Json.Set(princ,"roughness",Json.FromF64(Json.AsF64(sv)));
+                    Json.Set(princ,"roughness_linked",Json.FromBool(linked_to.Has(ToString(n.inputs.Get(ro).block))));
+                }
+            }
+            let al=socket_find(n.inputs,"alpha");
+            if (al>=0) {
+                let sv=n.inputs.Get(al).value;
+                if (j.number(sv)) {
+                    out.has_alpha=true; out.alpha=clamp01(Json.AsF64(sv));
+                    Json.Set(princ,"alpha",Json.FromF64(Json.AsF64(sv)));
+                    Json.Set(princ,"alpha_linked",Json.FromBool(linked_to.Has(ToString(n.inputs.Get(al).block))));
+                }
+            }
+        }
+    }
+    let links_json=Json.Array();
+    for li in 0..links.Len() {
+        let l=links.Get(li);
+        let lr=Json.Object();
+        Json.Set(lr,"from_node",Json.FromString(l.from_node));
+        Json.Set(lr,"from_socket",Json.FromString(l.from_socket));
+        Json.Set(lr,"to_node",Json.FromString(l.to_node));
+        Json.Set(lr,"to_socket",Json.FromString(l.to_socket));
+        Json.Push(links_json,lr);
+    }
+    out.status="parsed";
+    out.node_count=nodes.Len();
+    out.link_count=links.Len();
+    out.image_count=Json.Len(images_json);
+    Json.Set(out.row,"status",Json.FromString(out.status));
+    Json.Set(out.row,"reason",Json.FromString(""));
+    Json.Set(out.row,"node_count",j.idx(out.node_count));
+    Json.Set(out.row,"link_count",j.idx(out.link_count));
+    Json.Set(out.row,"image_texture_count",j.idx(out.image_count));
+    Json.Set(out.row,"truncated",Json.FromBool(out.truncated));
+    Json.Set(out.row,"principled_found",Json.FromBool(has_principled));
+    if (has_principled) { Json.Set(out.row,"principled",princ); }
+    else { Json.Set(out.row,"principled",Json.Null()); }
+    Json.Set(out.row,"nodes",nodes_json);
+    Json.Set(out.row,"links",links_json);
+    Json.Set(out.row,"image_textures",images_json);
+    return out;
+}
+
+pub fn unsupported_row(reason:string) -> json {
+    let row=Json.Object();
+    Json.Set(row,"status",Json.FromString("unsupported"));
+    Json.Set(row,"reason",Json.FromString(reason));
+    Json.Set(row,"node_count",j.idx(0));
+    Json.Set(row,"link_count",j.idx(0));
+    Json.Set(row,"image_texture_count",j.idx(0));
+    Json.Set(row,"truncated",Json.FromBool(false));
+    Json.Set(row,"principled_found",Json.FromBool(false));
+    Json.Set(row,"principled",Json.Null());
+    Json.Set(row,"nodes",Json.Array());
+    Json.Set(row,"links",Json.Array());
+    Json.Set(row,"image_textures",Json.Array());
+    return row;
+}
+
+fn int_field_any(a:file.Archive, base:int32, id:string, fallback:int32) -> int32 {
+    if (!a.offsets.Has(id)) { return fallback; }
+    let w=a.widths.Get(id);
+    if (w>=4) { return a.int_field(base,id,4,fallback); }
+    if (w>=2) { return a.int_field(base,id,2,fallback); }
+    if (w==1) {
+        let p=a.field(base,id,1);
+        if (p>=0 && p<a.data.Len()) { return a.data[p] as int32; }
+    }
+    return fallback;
+}

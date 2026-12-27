@@ -1,0 +1,118 @@
+# 体素合并与几何诊断
+
+`geometry` 读取 `.vbuilder` 或 `.vproject` 当前场景的命名部件，使用工程的绑定、表情和动作姿态。坐标、厚度、间隙均用原模型单位 `unit`，不使用导出缩放。以下例子假定场景中有对应部件，使用 PowerShell 7。
+
+## 合并粗坯
+
+```powershell
+$r = vbuilder-cli geometry remesh build/draft.vbuilder --part body --part neck --grid 40 --dry-run --json | ConvertFrom-Json
+if ($r.ok) {
+    vbuilder-cli geometry remesh build/draft.vbuilder --part body --part neck --grid 40 --expect-source $r.revision_sha256 -o build/sculpt.vbuilder --json
+}
+```
+
+选 1–64 个各自连通、封闭、无退化面且朝外的实体；用 `--frame N` 指定静态快照帧，默认 0。按联合包围盒最长轴划分 `--grid 16..96`（默认 40），体素中心通过 BVH 奇偶射线确定各实体内外，取占据并集，在补空边界的网格上以共享顶点的四面体剖分生成单壳表面。若部件完全漏采、输出不连通或无法生成闭合曲面则拒绝。采样会抹去比格距小的特征，也可能跨越很窄的间隙。需要保留尺寸精度或局部细节时不要替代精确布尔运算。
+
+`--dry-run` 不写文件，仍执行重建和脚本回读。正式写入必须指定输入的 `revision_sha256` 并选择不存在的 .vbuilder 路径。两种模式都返回 `sources[].samples`、`spacing`（格距）、`occupied`（占据单元数）、`vertices`、`triangles`、`volume` 和新脚本的 `source_sha256`。最多输入 100 万三角形、执行 800 万次单元内外查询、输出 20 万三角形。新脚本只含单一 `remesh` 部件，可继续编辑；它不继承原索引、材质槽、UV、绑定、形态键、动作或过程历史。输入不改写。
+
+## 穿插、间隙和厚度
+
+```powershell
+vbuilder-cli geometry clearance build/actor.vproject --part jacket --against torso --min-gap 0.5 --first 0 --last 48 --step 2 --json
+vbuilder-cli geometry thickness build/draft.vbuilder --part body --min-thickness 1.2 --json
+```
+
+- `clearance` 需要两个不同部件。双树剪枝后计算三角形距离，考虑顶点投影、边与边最近点以及边穿过另一三角形。两面距离不大于 1e-9 时计为接触，或距离严格小于 `--min-gap` 时报告间隙不足。开放曲面仅参与表面距离检测；对闭合实体还检查另一部件的顶点是否落在内部，避免完全包覆时漏报。发现内部顶点时，`min_distance` 为最深采样顶点到表面的距离取负，实际最近表面距离另见 `frames[].surface_distance`。它不是精确的最小分离平移量。
+- `thickness` 从闭合朝外实体每个面心沿反法线发射射线，取首个相对表面的距离。小于 `--min-thickness` 报告不足。此项是面心采样，不能保证找出局部最薄点。
+- 阈值默认为 0。两个命令都支持 `--expect-source REV`，默认从第 0 帧到动作末帧，静态场景仅第 0 帧。步长默认为 1；即使步长未整除区间，也包含末帧。这只检测离散采样帧，不能保证帧间无碰撞。任务最多 1024 帧、累计 1600 万个场景顶点、800 万次三角形对或面心检测。
+
+返回 `vbuilder.geometry/1`。`ok` 代表执行成功，**是否满足要求请读取 `passed`**。逐帧结果中 `violations` 统计未达阈值或接触的面或面对应次数，不是碰撞区域数。间隙检测还返回 `contacts` 与 `inside_vertices`，内部顶点会独立导致失败。按有符号最小距离选取 `worst_frame`，相同时优先违规更多者。该帧的 `nearest` 及最多 128 个 `examples` 包含从 0 开始的 `face`、`other_face`，对应的 `point`、`other_point` 与 `distance`。若检测到包含关系，`deepest_vertex` 给出内部点所属部件、顶点、坐标和深度。
+
+## 自相交与线性形变扫掠
+
+`geometry self FILE --part NAME [--first N --last N --step N --substeps N --limit N]` 检查单件网格中不共享顶点的三角形对是否相交，并对相邻采样帧之间的线性形变插入 `--substeps` 个中间分数（默认 2，最多 64）；任一帧或中间分数有命中时 `passed:false`，`collisions` 记录帧、子步、比例、命中数与最多 64 个面对样例。默认忽略共享顶点的相邻三角形，避免封闭流形接缝误报；退化三角形、拓扑不一致或超过面对预算会明确报错。它是有限预算的离散/线性扫掠检查，不等同于连续碰撞求解或布料自碰撞模拟。
+
+## 带孔面、重拓扑草稿、分支缝合与局部重算
+
+以下四个文件驱动子命令共用 `vbuilder.geometry/1` 结果外壳，均接受全局 `--json` 标志（仅影响 CLI 是否紧凑输出，不改变 JSON 字段）。成功返回 `schema:"vbuilder.geometry/1","ok":true`；参数错误返回 `code:"E_USAGE"`，文件读取/JSON 语法/规格解析错误返回 `code:"E_INPUT"`（文件不存在时 retopo 参考文件可能返回读取错误码），执行失败返回 `code:"E_GEOMETRY"` 等，`ok` 为 `false` 时 CLI 以非零状态退出。这些子命令不改写输入；原有 `remesh|clearance|thickness|self` 行为保持不变。
+
+### 带孔平面多边形 `geometry holes`
+
+```powershell
+vbuilder-cli geometry holes build/plate.json [--fix] --json
+```
+
+`FILE.json` 必须为 `.json`，内容遵循 `PolyHoles.parse`（见 `docs/poly-holes.md`）：必填 `outer`，可选 `holes` 数组与 `normal`；每个环可为点数组或 `{"points":[...],"closed":true}`。默认按严格朝向校验：在给定/推导法向下外环逆时针、每个洞顺时针；朝向错误时返回 `ok:false,code:"E_INPUT",detail:"orientation"`。传入 `--fix` 会反转错误朝向的环并继续，回执中 `fix:true` 且 `report.reversed_outer` / `report.reversed_holes` 记录修正。解析错误（结构、闭合、退化、自相交、不共面、包含/交叉/嵌套、净面积非正）返回 `ok:false,code:"E_INPUT"`，`message` 为模块错误文本，`detail` 为 `PolyHoles` 错误码（如 `malformed`、`closure`、`degenerate`、`orientation`、`coplanar`、`containment`、`hole_crossing`、`hole_nested`、`area`）。
+
+成功结果字段：`report`（含 `ok`、`orientation_ok`、`outer_ccw`、`holes_cw`、`reversed_outer`、`reversed_holes`、`face`、`areas`）、顶层 `areas`（`normal`、`outer_signed`、`outer_area`、`holes_signed`、`holes_area`、`holes_total`、`net_signed`、`net_area`）、`face` 统计（`outer_points`、`hole_count`、`hole_points`、`total_points`、`normal`）、`vertices`、`triangles`（数量）、`triangle_indices`（按输出顺序的 `[a,b,c]` 数组）以及 `mesh`（`AgentDoc.diagnostics` 拓扑/包围盒统计；三角化后的平面开放曲面）。
+
+### 重拓扑草稿构建 `geometry retopo`
+
+```powershell
+vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder --part body -o build/retopo.vbuilder --json
+vbuilder-cli geometry retopo build/draft.json --json
+```
+
+`DRAFT.json` 必须为 `.json` 且是 `RetopoDraft.save()` 产生的 `vbuilder.retopo-draft/1` 文档；命令用 `RetopoDraft.reopen` 完整校验后调用 `build_mesh`。`--reference` 可省略；提供时必须是 `.vbuilder` 文件，加载活动场景后：只有一个部件时自动选用，多个部件时必须用 `--part NAME` 指定（未知部件返回 `E_INPUT`，场景有多个部件但未指定返回 `E_USAGE`）。参考网格用于按最近面法向投票统一输出绕向并复制材质（草稿配置了 `uv_axis` 时同时输出平面 UV）；省略参考时使用模块的确定性质心回退。`-o NEW.vbuilder` 可选，必须指向尚不存在的 `.vbuilder`（存在返回 `E_EXISTS`）；写入前生成内嵌 `mesh_snapshot` 的单部件脚本并回读校验网格哈希，单位使用参考文档的单位（无参考时为 `mm`），部件名为 `retopo`。写入失败返回 `E_WRITE`。
+
+成功结果字段：`points`、`edges`、`faces`、`vertices`、`triangles`、`unit`、`reference`（`used`，以及使用时 `path`、`part`、`vertices`、`triangles`、`unit`）、`mesh`（诊断统计）以及写入时的 `output`。畸形 JSON、错误 schema、无效草稿（含无面草稿）返回 `E_INPUT`。
+
+### 分支缝合 `geometry branch`
+
+```powershell
+vbuilder-cli geometry branch build/seams.json --json
+```
+
+`SPEC.json` 必须为 `.json`，内容为 `BranchTopology.parse_spec` 接受的紧凑规格（`schema` 可选，提供时必须为 `vbuilder.branch-spec/1`）：
+
+```json
+{
+  "schema": "vbuilder.branch-spec/1",
+  "allow_open": false,
+  "shells": [
+    {
+      "name": "lower",
+      "layer": "body",
+      "rings": [
+        {"cx": 0, "cy": 0, "z": 0, "rx": 0.5, "ry": 0.5, "n": 6},
+        {"cx": 0, "cy": 0, "z": 1, "rx": 0.5, "ry": 0.5, "n": 6}
+      ],
+      "cap_start": true,
+      "cap_end": false
+    }
+  ],
+  "seams": [
+    {"a_shell": "lower", "a_loop": 0, "b_shell": "upper", "b_loop": 0, "samples": 0, "rows": 1}
+  ]
+}
+```
+
+- `shells` 为 1–64 个壳体；`name`/`layer` 为非空标签且 `name` 唯一。`rings` 为 2–64 个同心环参数（`cx`/`cy`/`z` 默认 0，`rx`/`ry` 为正数，`n` 为 3–256 的整数且同一壳体所有环 `n` 相同），用 `make_ring` 生成并以 `loft` 放样；`cap_start`/`cap_end` 默认 `false`，不封口的端部成为边界环（封闭两端则得到无边界壳体）。
+- `seams` 可选，最多 256 条；`a_shell`/`b_shell` 为壳体名，`a_loop`/`b_loop` 为该壳体边界环的 0 起始序号（与 `BranchTopology.analyze` 的环顺序一致），`samples` 默认 0（0–1024），`rows` 默认 1（1–16）。
+- 未知字段、类型错误、越界数量或未知壳体名返回 `ok:false,code:"E_INPUT"`。规格解析成功后调用 `BranchTopology.stitch`：缝合或流形校验失败返回 `ok:false,code:"E_GEOMETRY"`，并保留部分结果与 `error`/`message`；成功返回 `shell_count`、`layer_count`、`loop_count`、`sewn_loops`、`seam_count`、`added_vertices`、`added_triangles`、`vertices`、`triangles`、`components`、`boundary_edges`、`non_manifold_edges`、`inconsistent_edges`、`watertight`、`outward`、`signed_volume`、`volume`、`layers[]`（含每层统计与 `mesh` 诊断）和 `seams[]`（原始/采样环顶点数、对齐、周长、新增三角形等）。该命令只做拓扑缝合，不检查自相交或碰撞，详见 `docs/branch-topology.md`。
+
+### 局部重算事务 `geometry rebuild`
+
+```powershell
+vbuilder-cli geometry rebuild build/prior.json build/candidate.json build/request.json --json
+```
+
+三个参数必须为 `.json` 文件；命令读取并解析后直接调用 `PartRebuild.transaction(prior,candidate,request)` 并原样输出其 JSON（`schema:"vbuilder.part-rebuild/1"`）。成功回执包含 `status`（`applied`/`noop`）、`digest`、`snapshot`/`document` 与逐字节保持检查；语义错误由事务返回 `ok:false` 及 `E_INVALID`/`E_MISSING_PART`/`E_STRUCTURE`/`E_NEEDS_APPROVAL`/`E_INTEGRITY`。命令行参数不符合 3 个输入或扩展名不是 `.json` 时返回几何外壳的 `E_USAGE`；JSON 读取或语法错误返回 `E_INPUT`。详见 `docs/part-rebuild.md`。
+
+
+## 重拓扑吸附、对称投射、穿透限制与高低模对应（VB-136 扩展）
+
+`geometry retopo` 在保留既有 `DRAFT.json` 校验、参考场景选件、绕向/UV/材质与 `-o NEW.vbuilder` 内嵌 `mesh_snapshot` 回放流程的基础上，增加对称平面与穿透带选项，并将每个低模点对应到高模参考面的元数据写入草稿 JSON 与输出快照：
+
+```powershell
+vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder --part body `
+  --offset 0 --inside-tolerance 0.04 --outside-tolerance 0.08 `
+  --symmetry-axis x --symmetry-origin 0 --symmetry-tolerance 0.05 `
+  -o build/retopo.vbuilder --json
+```
+
+- 草稿选项新增 `inside_tolerance`（默认 `0.0`，允许的最大参考面内侧穿透深度）与 `outside_tolerance`（默认 `1e9`，允许的最大参考面外侧高度）；`offset` 为沿参考面法向的有符号偏移（正值向外、负值向内）。这些值既可由 `RetopoDraft.configure` / `add_point` 设置，也可用上述 CLI 标志覆盖校验；标志值非法、重复或缺失返回 `E_USAGE`，覆盖后与已存对应关系冲突返回 `E_INPUT`。
+- `RetopoDraft.add_point` 先将请求偏移夹到 `[-inside_tolerance, +outside_tolerance]`（大负偏移不会穿模到参考体另一侧），再加上参考面法向偏移；若配置 `symmetry_axis` 且轴坐标在 `symmetry_tolerance` 内，则精确投影到 `symmetry_origin`；随后按最近面法向有符号距离（外正内负）把点夹回允许带，并保持对称平面约束。无法同时满足时拒绝且不修改草稿。`PointResult` 增加 `face`、`signed_distance`、`symmetry_projected`、`clamped`、`penetration_clamped`、`outside_clamped`。
+- 草稿首次成功吸附时记录参考身份（`name`、`vertices`、`triangles`、`sha256 = SHA-256(MeshSnapshot.encode(ref, 1))`）；每个点按 ID 顺序记录 `vbuilder.retopo-correspondence/1` 对应行（参考面/三顶点、重心权重、参考位置/法向、原始偏差/偏移、最终有符号距离、对称投影与夹紧标记）。`save()` 将 `reference` 与 `correspondence` 写入 `vbuilder.retopo-draft/1`，`reopen()` 完整校验并在无对应元数据的旧草稿上保持兼容。`build_mesh(ref)` 在提供非空参考时校验参考指纹，不匹配返回 `reference mesh does not match draft correspondence`，成功结果的 `EmitResult.correspondence` / `correspondence_sha256` 携带同一元数据。
+- 写入 `NEW.vbuilder` 时仍生成并回读校验单部件 `retopo` 脚本（`mesh_snapshot` 哈希一致），同时附加惰性注释行 `#@retopo1 <correspondence_sha256> <hex(Json(Stringify(correspondence)))>`；`RetopoDraft.snapshot_correspondence(text)` 可提取并校验该记录。CLI 成功结果除既有字段外返回 `options`、`correspondence`、`correspondence_sha256`、`symmetry`（`correspondence.symmetry` 别名）与 `penetration`（`correspondence.limits` 别名）。参考缺失/选件错误/多部件未指定 `--part`、畸形草稿/对应关系、参考指纹不匹配等仍按原有 `E_READ`/`E_USAGE`/`E_INPUT`/`E_EXISTS` 规则失败。
+- 本扩展只做局部最近面有符号距离带与对称平面约束，不是全局连续碰撞/自相交求解，也不自动镜像另一侧拓扑；几何极限与字段详见 `docs/retopo-draft.md`。`tests/retopo_chain.test.wang`（4 个原生测试）覆盖高模球面吸附与对称四边面、穿透/外侧夹紧、对应元数据 save/reopen/build 与快照提取、CLI 标志及畸形/参考错误。

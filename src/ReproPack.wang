@@ -1,0 +1,230 @@
+// Opt-in support artifact. Build every field from a public vocabulary, never
+// redact by replacing guessed secret patterns in a copy of the source.
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "AgentPublish.wang" as writer;
+import "Script.wang" as pipe;
+
+fn fail(code:string,reason:string) -> json {
+    // No raw diagnostics, CLI text or partial selections on failure.
+    let out=Json.Parse(r#"{"schema":"vbuilder.repro.preview/1","ok":false}"#);
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"error",Json.FromString(reason));
+    return out;
+}
+
+fn choice(s:string,vocab:string) -> bool { return vocab.Split(" ").Contains(s); }
+
+fn digit(c:string) -> bool { return c!="" && "0123456789".Contains(c); }
+fn letter(c:string) -> bool { return c!="" && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_".Contains(c); }
+
+fn local_name(path:string,suffix:string) -> bool {
+    if (path=="" || path.AsBytes().Len()>2048 || path.Trim()!=path) { return false; }
+    let s=files.normalize_sep(path);
+    if (s.StartsWith("//") || !s.ToLower().EndsWith(suffix)) { return false; }
+    var body=s;
+    if (s.Len()>3 && s.Substr(1,2)==":/" && letter(s.Substr(0,1))) { body=s.Substr(3,s.Len()-3); }
+    if (body.Contains(":")) { return false; }
+    let parts=body.Split("/");
+    for i in 0..parts.Len() {
+        let item=parts.Get(i);
+        if (item=="" || item=="." || item=="..") { continue; }
+        if (!j.label(item) || item.EndsWith(".")) { return false; }
+        let base=item.ToLower().Split(".").Get(0).Trim();
+        if (choice(base,"con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9")) { return false; }
+    }
+    return parts.Last().Len()>suffix.Len();
+}
+
+fn selected(path:string,suffix:string,limit:int64) -> string {
+    if (!local_name(path,suffix)) { return ""; }
+    let info=Sys.FsStat(files.to_fs_path(path),false); files.restore_cwd_root();
+    if (!j.flag(info,"ok") || !j.flag(info,"value.is_file") || j.flag(info,"value.is_symlink")) { return ""; }
+    let n=Json.AsI64(Json.Get(info,"value.size"));
+    if (n<=0 || n>limit) { return ""; }
+    let r=files.read_text_record(path);
+    if (!r.ok || r.data.AsBytes().Len() as int64>limit) { return ""; }
+    return r.data;
+}
+
+fn parameters(raw:string) -> json {
+    if (raw.AsBytes().Len()>1024 || !j.object(raw)) { return Json.Null(); }
+    let doc=Json.Parse(raw); let out=Json.Object();
+    if (j.fields(doc,"command strict view width height until_stage")!="") { return Json.Null(); }
+    let command=j.text(doc,"command");
+    if (!choice(command,"eval verify trace")) { return Json.Null(); }
+    Json.Set(out,"command",Json.FromString(command));
+    if (Json.Has(doc,"strict")) {
+        if (Json.Type(Json.Get(doc,"strict"))!="bool") { return Json.Null(); }
+        Json.Set(out,"strict",Json.FromBool(j.flag(doc,"strict")));
+    }
+    if (Json.Has(doc,"view")) {
+        let v=j.text(doc,"view");
+        if (command=="verify" || !choice(v,"iso front back left right top bottom quad")) { return Json.Null(); }
+        Json.Set(out,"view",Json.FromString(v));
+    }
+    let keys=["width","height","until_stage"];
+    for i in 0..keys.Len() {
+        let key=keys.Get(i);
+        if (!Json.Has(doc,key)) { continue; }
+        var low=1; if (key=="until_stage") { low=0; }
+        if (command=="verify" || !j.integer(Json.Get(doc,key),low,8192)) { return Json.Null(); }
+        Json.Set(out,key,j.idx(j.get_int(doc,key,0)));
+    }
+    return out;
+}
+
+fn diagnostic(raw:string) -> json {
+    if (!j.object(raw)) { return Json.Null(); }
+    let doc=Json.Parse(raw); let out=Json.Object(); let schema=j.text(doc,"schema");
+    if (!choice(schema,"vbuilder.verify/1 vbuilder.report/1") || Json.Type(Json.Get(doc,"ok"))!="bool") { return Json.Null(); }
+    Json.Set(out,"schema",Json.FromString(schema)); Json.Set(out,"ok",Json.FromBool(j.flag(doc,"ok")));
+    if (Json.Type(Json.Get(doc,"error"))=="object") {
+        let error=Json.Object(); var code=j.text(doc,"error.code");
+        if (!choice(code,"E_ARGS E_CHECK E_INPUT E_IO E_MESH_EMPTY E_NOT_WATERTIGHT E_RENDER_EXT E_SCRIPT E_SET E_SYNTAX E_UNIT E_UNKNOWN_VAR E_USAGE E_VALUE E_WRITE")) { code="E_OTHER"; }
+        Json.Set(error,"code",Json.FromString(code));
+        let keys=["line","column"];
+        for i in 0..keys.Len() {
+            let k=keys.Get(i); let field="error."+k;
+            if (j.integer(Json.Get(doc,field),0,65535)) { Json.Set(error,k,j.idx(j.get_int(doc,field,0))); }
+        }
+        Json.Set(out,"error",error);
+    }
+    let warnings=Json.Get(doc,"warnings"); let codes=Json.Array();
+    if (Json.Type(warnings)=="array") {
+        for i in 0..Json.Len(warnings) {
+            if (i>=32) { break; }
+            var code=j.text(j.row(warnings,i),"code");
+            if (!choice(code,"W_SCRIPT W_CUT_MISS W_OPEN_MESH W_ALMOST_TOUCH W_BLEND_STATIC")) { code="W_OTHER"; }
+            Json.Push(codes,Json.FromString(code));
+        }
+    }
+    Json.Set(out,"warning_codes",codes);
+    return out;
+}
+
+// Only a bounded, self-contained pipe subset is shareable. Reject rather
+// than silently drop operators, meshes or strings we cannot reconstruct.
+fn scene(raw:string) -> string {
+    let lines=raw.Split("\n");
+    if (lines.Len()>128) { return ""; }
+    let words="let part units check watertight min_volume max_volume min_tris max_tris bbox_max box rounded_box cylinder cone sphere torus pipe gear union intersect cut translate rotate scale mirror place_z0 center material weld recalc flip smooth true false width depth height radius segments rings inner_radius outer_radius top_radius bottom_radius major_radius minor_radius major_segments minor_segments thickness teeth module bore dx dy dz rx ry rz x y z sx sy sz factor metallic roughness iterations";
+    let allowed=words.Split(" "); let presets=pipe.material_presets();
+    let vars:List<string> = List.New(); let parts:List<string> = List.New();
+    let quote=r#"a"b"#.Substr(1,1);
+    var text=""; var depth=0; var count=0;
+    for l in 0..lines.Len() {
+        let line=lines.Get(l); var i=0; var previous=""; var clean="";
+        if (line.AsBytes().Len()>1024) { return ""; }
+        while (i<line.Len()) {
+            let c=line.Substr(i,1); let start=i; i+=1;
+            if (c==" " || c=="\t" || c=="\r") { continue; }
+            if (c=="#" || (c=="/" && i<line.Len() && line.Substr(i,1)=="/")) { break; }
+            count+=1; if (count>512) { return ""; }
+            var token="";
+            if (c==quote) {
+                while (i<line.Len() && line.Substr(i,1)!=quote) {
+                    if (line.Substr(i,1)==r#"\"#) { return ""; }
+                    i+=1;
+                }
+                if (i>=line.Len()) { return ""; }
+                let value=line.Substr(start+1,i-start-1); i+=1;
+                if (previous=="part") {
+                    if (!j.label(value) || parts.Contains(value) || parts.Len()>=8) { return ""; }
+                    parts.Push(value); token=quote+"part"+ToString(parts.Len())+quote;
+                } else if (pipe.is_unit(value) || presets.Contains(value)) { token=quote+value+quote; }
+                else { return ""; }
+            } else if (letter(c)) {
+                while (i<line.Len() && (digit(line.Substr(i,1)) || letter(line.Substr(i,1)))) { i+=1; }
+                let word=line.Substr(start,i-start);
+                if (previous=="let") {
+                    if (vars.Contains(word) || vars.Len()>=32 || choice(word,"part let check units true false")) { return ""; }
+                    vars.Push(word); token="v"+ToString(vars.Len());
+                } else {
+                    var next=i;
+                    while (next<line.Len() && (line.Substr(next,1)==" " || line.Substr(next,1)=="\t")) { next+=1; }
+                    if (next>=line.Len() || (line.Substr(next,1)!="=" && line.Substr(next,1)!="(")) {
+                        for k in 0..vars.Len() { if (vars.Get(k)==word) { token="v"+ToString(k+1); } }
+                    }
+                    if (token=="" && allowed.Contains(word)) { token=word; }
+                    if (token=="") { return ""; }
+                }
+            } else if (digit(c)) {
+                while (i<line.Len() && digit(line.Substr(i,1))) { i+=1; }
+                if (i-start>7) { return ""; }
+                if (i<line.Len() && line.Substr(i,1)==".") {
+                    i+=1; let point=i;
+                    while (i<line.Len() && digit(line.Substr(i,1))) { i+=1; }
+                    if (i==point || i-point>6) { return ""; }
+                }
+                token=line.Substr(start,i-start);
+            } else if (c=="|" && i<line.Len() && line.Substr(i,1)==">") { token="|>"; i+=1; }
+            else if ("(),=+-*/".Contains(c)) {
+                if (c=="(") { depth+=1; } else if (c==")") { depth-=1; }
+                if (depth<0 || depth>12) { return ""; }
+                token=c;
+            } else { return ""; }
+            if (clean!="") { clean+=" "; }
+            clean+=token; previous=token;
+        }
+        if (l>0) { text+="\n"; }
+        text+=clean;
+    }
+    if (parts.Len()==0 || depth!=0) { return ""; }
+    // Parse the reconstructed text only. Never evaluate or expand references.
+    let syntax=pipe.inspect_syntax_json(text);
+    if (!j.object(syntax) || !j.flag(Json.Parse(syntax),"ok")) { return ""; }
+    return text;
+}
+
+pub fn evaluate(args:List<string>) -> json {
+    let usage="studio repro [--scene FILE.vbuilder] [--include-version] [--params JSON] [--log FILE.json] [--dry-run | --expect-source SHA256 -o NEW.repro.json]";
+    if (args.Len()<1 || args.Get(0)!="repro") { return fail("E_USAGE",usage); }
+    var src=""; var log=""; var opts=""; var dest=""; var expected=""; var version=false; var dry=false;
+    var i=1;
+    while (i<args.Len()) {
+        let arg=args.Get(i); i+=1;
+        if (arg=="--json") { continue; }
+        if (arg=="--include-version" && !version) { version=true; continue; }
+        if (arg=="--dry-run" && !dry) { dry=true; continue; }
+        if (i>=args.Len() || args.Get(i).Trim()=="" || args.Get(i).StartsWith("-")) { return fail("E_USAGE",usage); }
+        let value=args.Get(i); i+=1;
+        if (arg=="--scene" && src=="") { src=value; }
+        else if (arg=="--log" && log=="") { log=value; }
+        else if (arg=="--params" && opts=="") { opts=value; }
+        else if (arg=="--expect-source" && expected=="") { expected=value; }
+        else if (arg=="-o" && dest=="") { dest=value; }
+        else { return fail("E_USAGE",usage); }
+    }
+    if ((dest!="" && (dry || expected.Len()!=64 || !local_name(dest,".repro.json"))) || (expected!="" && dest=="")) { return fail("E_USAGE",usage); }
+    let bundle=Json.Parse(r#"{"schema":"vbuilder.repro/1"}"#);
+    if (version) {
+        Json.Set(bundle,"version",Json.Parse(r#"{"vbuilder":"0.6.0","language":"vbuilder-pipe","language_version":"0.1"}"#));
+    }
+    if (opts!="") {
+        let cleaned=parameters(opts);
+        if (Json.Type(cleaned)!="object") { return fail("E_PARAMS","Expected allowlisted command parameters"); }
+        Json.Set(bundle,"parameters",cleaned);
+    }
+    if (src!="") {
+        let cleaned=scene(selected(src,".vbuilder",8192));
+        if (cleaned=="") { return fail("E_SCENE","Select a small self-contained .vbuilder scene using the supported subset"); }
+        Json.Set(bundle,"scene",Json.FromString(cleaned));
+    }
+    if (log!="") {
+        let cleaned=diagnostic(selected(log,".json",262144));
+        if (Json.Type(cleaned)!="object") { return fail("E_LOG","Expected a local vbuilder.report/1 or vbuilder.verify/1 JSON report"); }
+        Json.Set(bundle,"diagnostic",cleaned);
+    }
+    let token=Crypto.Sha256(Json.Stringify(bundle));
+    if (dest!="") {
+        if (expected!=token) { return fail("E_CONFLICT","Preview the redacted package again"); }
+        if (Json.Keys(bundle).Len()<2) { return fail("E_EMPTY","Select at least one field before saving"); }
+        if (!files.exists(writer.parent(dest)) || !writer.write_new(dest,Json.Pretty(bundle)+"\n")) {
+            return fail("E_WRITE","Choose a new file under an existing directory");
+        }
+    }
+    let out=Json.Parse(r#"{"schema":"vbuilder.repro.preview/1","ok":true}"#);
+    Json.Set(out,"dry_run",Json.FromBool(dest==""));
+    Json.Set(out,"source_sha256",Json.FromString(token));
+    Json.Set(out,"package",bundle); return out;
+}

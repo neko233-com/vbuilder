@@ -1,0 +1,427 @@
+// Compare encoded DCC / engine frames in byte space. No resampling, gamma conversion,
+// alignment, alpha substitution or tolerance-dependent changes to MAE / RMSE.
+import binary;
+import checksum;
+import png;
+import zlib;
+
+// Digest the original bytes (including embedded zeroes), not the decoded colours.
+pub fn signature(data:bytes) -> string {
+    let digits="0123456789abcdef".AsBytes();
+    let hex=Bytes.New(data.Len()*2);
+    for i in 0..data.Len() {
+        let oct=data[i] as int32;
+        hex[2*i]=digits[oct/16]; hex[2*i+1]=digits[oct%16];
+    }
+    return Crypto.Sha256Hex(hex.AsString());
+}
+
+pub class Diff {
+    errors: List<string>;
+    width: int32; height: int32;
+    mae: float64; rmse: float64; max_delta: int32;
+    changed: int32; fraction: float64;
+    left: int32; top: int32; right: int32; bottom: int32;
+    heatmap: bytes;
+}
+
+fn reject(reason: string) -> png.Decoded {
+    return new png.Decoded { ok: false, code: reason, width: 0, height: 0, data: Bytes.New(0) };
+}
+
+fn predict(filter: int32, a: int32, b: int32, c: int32) -> int32 {
+    if (filter == 1) { return a; }
+    if (filter == 2) { return b; }
+    if (filter == 3) { return (a + b) / 2; }
+    let p = a + b - c;
+    var da = p - a; var db = p - b; var dc = p - c;
+    if (da < 0) { da = -da; }
+    if (db < 0) { db = -db; }
+    if (dc < 0) { dc = -dc; }
+    if (da <= db && da <= dc) { return a; }
+    if (db <= dc) { return b; }
+    return c;
+}
+
+// The built-in RGBA reader only accepts IHDR/IDAT/IEND. Engine captures also use
+// RGB8 and ancillary chunks (gAMA, sRGB, pHYs, text). Verify each CRC and join IDATs
+// before the Wang stdlib's bounded zlib decode. Reject tRNS, palettes and APNG.
+pub fn decode(b: bytes) -> png.Decoded {
+    let length = b.Len();
+    if (length < 65 || length > 67108864 || binary.read_be(b,0,4) != 0x89504e47
+        || binary.read_be(b,4,4) != 0x0d0a1a0a || binary.read_be(b,8,4) != 13
+        || binary.read_be(b,12,4) != 0x49484452) { return reject("invalid PNG header or file size"); }
+    let w = binary.read_be(b,16,4);
+    let h = binary.read_be(b,20,4);
+    if (h < 1 || w < 1 || w > 12582912 / h) { return reject("invalid dimensions or over 12 MiPixels"); }
+    var depth: int32 = 4;
+    if (b[25] == 2) { depth = 3; }
+    if (b[24] != 8 || (b[25] != 2 && b[25] != 6) || b[26] != 0 || b[27] != 0 || b[28] != 0) {
+        return reject("expected non-interlaced 8-bit RGB or RGBA PNG");
+    }
+    let crc = checksum.new_crc32();
+    var offset: int32 = 8;
+    let joined = Bytes.New(length);
+    var used: int32 = 0;
+    var ended = false; var after_data = false;
+    while (offset <= length - 12) {
+        let size = binary.read_be(b,offset,4);
+        if (size > (length - offset - 12) as int64) { return reject("truncated PNG chunk"); }
+        let n = size as int32;
+        let tag = binary.read_be(b,offset+4,4);
+        crc.reset();
+        crc.write_window(b,offset+4,n+4);
+        if (crc.sum() != binary.read_be(b,offset+8+n,4)) { return reject("PNG checksum mismatch"); }
+        if (tag == 0x49444154) {
+            if (after_data) { return reject("non-consecutive IDAT"); }
+            binary.copy(joined,used,b,offset+8,n);
+            used += n;
+        } else if (tag == 0x49454e44) {
+            ended = n == 0 && offset + 12 == length;
+            break;
+        } else if (offset != 8) {
+            if (b[offset+4] < 97 || b[offset+4] > 122 || tag == 0x74524e53 || tag == 0x6163544c) {
+                return reject("unsupported PNG chunk");
+            }
+            if (used > 0) { after_data = true; }
+        }
+        offset += n + 12;
+    }
+    if (!ended || used == 0) { return reject("invalid PNG data or end"); }
+    let width = w as int32; let height = h as int32;
+    let expected = (width * depth + 1) * height;
+    let stream = zlib.decode_window(joined,0,used,used,expected,2000000000);
+    if (!stream.ok || stream.data.Len() != expected) { return reject("invalid PNG scanlines: " + stream.code); }
+    let out = Bytes.New(width * height * 4);
+    var src: int32 = 0; var dst: int32 = 0;
+    let row = width * 4;
+    for y in 0..height {
+        let filter = stream.data[src] as int32; src += 1;
+        if (filter > 4) { return reject("invalid PNG filter"); }
+        if (depth == 4 && filter == 0) {
+            binary.copy(out,dst,stream.data,src,row);
+            dst += row; src += row;
+            continue;
+        }
+        for x in 0..width {
+            for k in 0..depth {
+                var sample = stream.data[src] as int32;
+                if (filter > 0) {
+                    var a: int32 = 0; var above: int32 = 0; var c: int32 = 0;
+                    if (x > 0) { a = out[dst-4] as int32; }
+                    if (y > 0) {
+                        above = out[dst-row] as int32;
+                        if (x > 0) { c = out[dst-row-4] as int32; }
+                    }
+                    sample = (sample + predict(filter,a,above,c)) % 256;
+                }
+                out[dst] = sample;
+                src += 1; dst += 1;
+            }
+            if (depth == 3) { out[dst] = 255; dst += 1; }
+        }
+    }
+    return new png.Decoded { ok: true, code: "", width: width, height: height, data: out };
+}
+
+pub fn compare(reference: bytes, actual: bytes, tolerance: int32, make_heatmap: bool) -> Diff {
+    let d = new Diff { errors: List.New(), width: 0, height: 0, mae: 0.0, rmse: 0.0, max_delta: 0,
+        changed: 0, fraction: 0.0, left: -1, top: -1, right: -1, bottom: -1, heatmap: Bytes.New(0) };
+    if (tolerance < 0 || tolerance > 255) { d.errors.Push("tolerance outside 0..255"); return d; }
+    let a = decode(reference);
+    if (!a.ok) { d.errors.Push("reference: " + a.code); return d; }
+    let b = decode(actual);
+    if (!b.ok) { d.errors.Push("actual: " + b.code); return d; }
+    if (a.width != b.width || a.height != b.height) {
+        d.errors.Push("size mismatch: " + ToString(a.width) + "x" + ToString(a.height)
+            + " vs " + ToString(b.width) + "x" + ToString(b.height));
+        return d;
+    }
+    d.width = a.width; d.height = a.height;
+    let count = a.width * a.height;
+    var sum: int64 = 0; var squared: int64 = 0;
+    var size: int32 = 0;
+    if (make_heatmap) { size = count * 4; }
+    let heat = Bytes.New(size);
+    for i in 0..count {
+        let pos = i * 4;
+        var delta: int32 = 0;
+        for j in 0..4 {
+            var absdiff = (a.data[pos+j] as int32) - (b.data[pos+j] as int32);
+            if (absdiff < 0) { absdiff = -absdiff; }
+            sum += absdiff as int64; squared += (absdiff as int64) * (absdiff as int64);
+            if (absdiff > delta) { delta = absdiff; }
+        }
+        if (delta > d.max_delta) { d.max_delta = delta; }
+        if (delta > tolerance) {
+            d.changed += 1;
+            let x = i % a.width; let y = i / a.width;
+            if (d.left < 0 || x < d.left) { d.left = x; }
+            if (x > d.right) { d.right = x; }
+            if (d.top < 0) { d.top = y; }
+            d.bottom = y;
+        }
+        if (make_heatmap) {
+            // Black for identical samples, then a red -> orange -> white ramp.
+            if (delta > 0) {
+                heat[pos] = 255; heat[pos+1] = delta;
+                if (delta > 127) { heat[pos+2] = 2 * delta - 255; }
+            }
+            heat[pos+3] = 255;
+        }
+    }
+    d.mae = (sum as float64) / (4.0 * (count as float64));
+    d.rmse = Math.Sqrt((squared as float64) / (4.0 * (count as float64)));
+    d.fraction = (d.changed as float64) / (count as float64);
+    if (make_heatmap) {
+        let image = png.encode_rgba8(heat,0,a.width,a.height,a.width*4,67108864);
+        if (image.ok) { d.heatmap = image.data; }
+        else { d.errors.Push("could not encode heatmap"); }
+    }
+    return d;
+}
+
+// ---------------- frame difference decomposition ----------------
+// Classify changed pixels into geometry, material, display-transform and sampling
+// contributors. The classification is deterministic and documented as a
+// heuristic: a global affine gain fit (exposure/white-balance style) becomes
+// display_transform, isolated changes become sampling, high-gradient edges become
+// geometry, and coherent interior changes become material.
+class Bucket {
+    key:string; pixels:int32; sum:float64; squared:float64; max_delta:int32;
+    pub fn add(pix_abs:int64, pix_sq:int64, delta:int32) {
+        self.pixels += 1;
+        self.sum += pix_abs as float64;
+        self.squared += pix_sq as float64;
+        if (delta > self.max_delta) { self.max_delta = delta; }
+    }
+    pub fn describe(total_changed:int32, total_error:float64) -> json {
+        let out = Json.Object();
+        Json.Set(out,"key",Json.FromString(self.key));
+        Json.Set(out,"pixels",Json.FromI64(self.pixels as int64));
+        var fraction = 0.0;
+        if (total_changed > 0) { fraction = self.pixels as float64 / total_changed as float64; }
+        var share = 0.0;
+        if (total_error > 0.0) { share = self.sum / total_error; }
+        var mae = 0.0; var rmse = 0.0;
+        if (self.pixels > 0) {
+            mae = self.sum / (4.0 * self.pixels as float64);
+            rmse = Math.Sqrt(self.squared / (4.0 * self.pixels as float64));
+        }
+        Json.Set(out,"fraction_of_changed",Json.FromF64(fraction));
+        Json.Set(out,"error_share",Json.FromF64(share));
+        Json.Set(out,"mae",Json.FromF64(mae));
+        Json.Set(out,"rmse",Json.FromF64(rmse));
+        Json.Set(out,"max_delta",Json.FromI64(self.max_delta as int64));
+        return out;
+    }
+}
+
+fn decompose_fail(message:string) -> json {
+    let out = Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.frame-decomposition/1"));
+    Json.Set(out,"ok",Json.FromBool(false));
+    let errors = Json.Array();
+    Json.Push(errors,Json.FromString(message));
+    Json.Set(out,"errors",errors);
+    return out;
+}
+
+fn pixel_delta(a:bytes,b:bytes,i:int32) -> int32 {
+    let pos = i * 4;
+    var delta = 0;
+    for k in 0..4 {
+        var d = (a[pos+k] as int32) - (b[pos+k] as int32);
+        if (d < 0) { d = -d; }
+        if (d > delta) { delta = d; }
+    }
+    return delta;
+}
+
+fn pixel_lum(data:bytes,i:int32) -> float64 {
+    let pos = i * 4;
+    return ((data[pos] as float64) + (data[pos+1] as float64) + (data[pos+2] as float64)) / 3.0;
+}
+
+fn has_changed_neighbor(a:bytes,b:bytes,w:int32,h:int32,x:int32,y:int32,tolerance:int32) -> int32 {
+    var count = 0;
+    for dy in -1..2 {
+        for dx in -1..2 {
+            if (dx == 0 && dy == 0) { continue; }
+            let nx = x + dx; let ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= w || ny >= h) { continue; }
+            if (pixel_delta(a,b,ny*w+nx) > tolerance) { count += 1; }
+        }
+    }
+    return count;
+}
+
+fn near_edge(ref:bytes,actual:bytes,w:int32,h:int32,x:int32,y:int32,threshold:float64) -> bool {
+    let idx = y * w + x;
+    let lr = pixel_lum(ref,idx); let la = pixel_lum(actual,idx);
+    if (x > 0) {
+        if (Math.Abs(lr-pixel_lum(ref,idx-1)) > threshold || Math.Abs(la-pixel_lum(actual,idx-1)) > threshold) { return true; }
+    }
+    if (x + 1 < w) {
+        if (Math.Abs(lr-pixel_lum(ref,idx+1)) > threshold || Math.Abs(la-pixel_lum(actual,idx+1)) > threshold) { return true; }
+    }
+    if (y > 0) {
+        if (Math.Abs(lr-pixel_lum(ref,idx-w)) > threshold || Math.Abs(la-pixel_lum(actual,idx-w)) > threshold) { return true; }
+    }
+    if (y + 1 < h) {
+        if (Math.Abs(lr-pixel_lum(ref,idx+w)) > threshold || Math.Abs(la-pixel_lum(actual,idx+w)) > threshold) { return true; }
+    }
+    return false;
+}
+
+pub fn decompose(reference: bytes, actual: bytes, tolerance: int32) -> json {
+    return decompose_with(reference,actual,tolerance,Json.Object());
+}
+
+pub fn decompose_with(reference: bytes, actual: bytes, tolerance: int32, options: json) -> json {
+    if (tolerance < 0 || tolerance > 255) { return decompose_fail("tolerance outside 0..255"); }
+    if (Json.Type(options) != "object") { return decompose_fail("options must be an object"); }
+    var edge_threshold = 24.0;
+    var residual_limit = 6.0;
+    var transform_fit = 0.85;
+    var global_fraction = 0.5;
+    if (Json.Has(options,"edge_threshold")) { edge_threshold = Json.AsF64(Json.Get(options,"edge_threshold")); }
+    if (Json.Has(options,"transform_residual")) { residual_limit = Json.AsF64(Json.Get(options,"transform_residual")); }
+    if (Json.Has(options,"transform_fit")) { transform_fit = Json.AsF64(Json.Get(options,"transform_fit")); }
+    if (Json.Has(options,"global_fraction")) { global_fraction = Json.AsF64(Json.Get(options,"global_fraction")); }
+    let ref = decode(reference);
+    if (!ref.ok) { return decompose_fail("reference: " + ref.code); }
+    let act = decode(actual);
+    if (!act.ok) { return decompose_fail("actual: " + act.code); }
+    if (ref.width != act.width || ref.height != act.height) {
+        return decompose_fail("size mismatch: " + ToString(ref.width) + "x" + ToString(ref.height)
+            + " vs " + ToString(act.width) + "x" + ToString(act.height));
+    }
+    let w = ref.width; let h = ref.height; let count = w * h;
+    var total_sum: int64 = 0; var total_sq: int64 = 0;
+    var total_changed = 0; var max_delta = 0;
+    var gsr = 0.0; var gnr = 0;
+    var gsg = 0.0; var gng = 0;
+    var gsb = 0.0; var gnb = 0;
+    for i in 0..count {
+        let pos = i * 4;
+        var pix_abs: int64 = 0; var pix_sq: int64 = 0; var delta = 0;
+        for k in 0..4 {
+            var d = (ref.data[pos+k] as int32) - (act.data[pos+k] as int32);
+            if (d < 0) { d = -d; }
+            pix_abs += d as int64; pix_sq += (d as int64) * (d as int64);
+            if (d > delta) { delta = d; }
+            if (k < 3 && ref.data[pos+k] > 8 && act.data[pos+k] > 8) {
+                let ratio = (act.data[pos+k] as float64) / (ref.data[pos+k] as float64);
+                if (k == 0) { gsr += ratio; gnr += 1; }
+                if (k == 1) { gsg += ratio; gng += 1; }
+                if (k == 2) { gsb += ratio; gnb += 1; }
+            }
+        }
+        total_sum += pix_abs; total_sq += pix_sq;
+        if (delta > max_delta) { max_delta = delta; }
+        if (delta > tolerance) { total_changed += 1; }
+    }
+    var gr = 1.0; if (gnr > 0) { gr = gsr / (gnr as float64); }
+    var gg = 1.0; if (gng > 0) { gg = gsg / (gng as float64); }
+    var gb = 1.0; if (gnb > 0) { gb = gsb / (gnb as float64); }
+    if (gr < 0.05) { gr = 0.05; } if (gr > 20.0) { gr = 20.0; }
+    if (gg < 0.05) { gg = 0.05; } if (gg > 20.0) { gg = 20.0; }
+    if (gb < 0.05) { gb = 0.05; } if (gb > 20.0) { gb = 20.0; }
+    let gains: List<float64> = List.New();
+    gains.Push(gr); gains.Push(gg); gains.Push(gb);
+    var fits = 0;
+    for i in 0..count {
+        let pos = i * 4; var ok = true;
+        for k in 0..3 {
+            let pred = (ref.data[pos+k] as float64) * gains.Get(k);
+            if (Math.Abs(pred - (act.data[pos+k] as float64)) > residual_limit) { ok = false; }
+        }
+        if (ok) { fits += 1; }
+    }
+    let fit_fraction = fits as float64 / count as float64;
+    let changed_fraction = total_changed as float64 / count as float64;
+    let display_applies = total_changed > 0 && fit_fraction >= transform_fit && changed_fraction >= global_fraction;
+    let geo = new Bucket {key:"geometry",pixels:0,sum:0,squared:0,max_delta:0};
+    let mat = new Bucket {key:"material",pixels:0,sum:0,squared:0,max_delta:0};
+    let display = new Bucket {key:"display_transform",pixels:0,sum:0,squared:0,max_delta:0};
+    let sample = new Bucket {key:"sampling",pixels:0,sum:0,squared:0,max_delta:0};
+    for i in 0..count {
+        let pos = i * 4;
+        var delta = 0; var pix_abs: int64 = 0; var pix_sq: int64 = 0;
+        for k in 0..4 {
+            var d = (ref.data[pos+k] as int32) - (act.data[pos+k] as int32);
+            if (d < 0) { d = -d; }
+            pix_abs += d as int64; pix_sq += (d as int64) * (d as int64);
+            if (d > delta) { delta = d; }
+        }
+        if (delta <= tolerance) { continue; }
+        var category = "material";
+        if (display_applies) { category = "display_transform"; }
+        else {
+            let x = i % w; let y = i / w;
+            let neighbors = has_changed_neighbor(ref.data,act.data,w,h,x,y,tolerance);
+            if (neighbors == 0) { category = "sampling"; }
+            else if (near_edge(ref.data,act.data,w,h,x,y,edge_threshold)) { category = "geometry"; }
+        }
+        if (category == "geometry") { geo.add(pix_abs,pix_sq,delta); }
+        else if (category == "display_transform") { display.add(pix_abs,pix_sq,delta); }
+        else if (category == "sampling") { sample.add(pix_abs,pix_sq,delta); }
+        else { mat.add(pix_abs,pix_sq,delta); }
+    }
+    let total_error = total_sum as float64;
+    let contributors = Json.Object();
+    Json.Set(contributors,"geometry",geo.describe(total_changed,total_error));
+    Json.Set(contributors,"material",mat.describe(total_changed,total_error));
+    Json.Set(contributors,"display_transform",display.describe(total_changed,total_error));
+    Json.Set(contributors,"sampling",sample.describe(total_changed,total_error));
+    var dominant = "none";
+    if (total_changed > 0) {
+        if (display_applies) { dominant = "display_transform"; }
+        else {
+            var best = -1.0;
+            if (geo.sum > best) { best = geo.sum; dominant = "geometry"; }
+            if (mat.sum >= best && mat.sum > 0.0) { best = mat.sum; dominant = "material"; }
+            if (display.sum >= best && display.sum > 0.0) { best = display.sum; dominant = "display_transform"; }
+            if (sample.sum >= best && sample.sum > 0.0) { best = sample.sum; dominant = "sampling"; }
+            if (best <= 0.0) {
+                if (geo.pixels >= mat.pixels && geo.pixels >= sample.pixels) { dominant = "geometry"; }
+                else if (mat.pixels >= sample.pixels) { dominant = "material"; }
+                else { dominant = "sampling"; }
+            }
+        }
+    }
+    let transform = Json.Object();
+    Json.Set(transform,"applied",Json.FromBool(display_applies));
+    let gain_json = Json.Array();
+    Json.Push(gain_json,Json.FromF64(gr)); Json.Push(gain_json,Json.FromF64(gg)); Json.Push(gain_json,Json.FromF64(gb));
+    Json.Set(transform,"gain",gain_json);
+    Json.Set(transform,"fit_fraction",Json.FromF64(fit_fraction));
+    Json.Set(transform,"residual_limit",Json.FromF64(residual_limit));
+    let notes = Json.Array();
+    Json.Push(notes,Json.FromString("classifier is heuristic; display_transform requires a global affine gain fit >= threshold"));
+    Json.Push(notes,Json.FromString("isolated changed pixels are sampling; high-gradient changed pixels are geometry; remaining coherent regions are material"));
+    let out = Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.frame-decomposition/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"errors",Json.Array());
+    Json.Set(out,"width",Json.FromI64(w as int64)); Json.Set(out,"height",Json.FromI64(h as int64));
+    Json.Set(out,"tolerance",Json.FromI64(tolerance as int64));
+    let mae = total_sum as float64 / (4.0 * count as float64);
+    let rmse = Math.Sqrt(total_sq as float64 / (4.0 * count as float64));
+    Json.Set(out,"mae",Json.FromF64(mae)); Json.Set(out,"rmse",Json.FromF64(rmse));
+    Json.Set(out,"max_delta",Json.FromI64(max_delta as int64));
+    Json.Set(out,"changed",Json.FromI64(total_changed as int64));
+    Json.Set(out,"fraction",Json.FromF64(changed_fraction));
+    Json.Set(out,"dominant",Json.FromString(dominant));
+    Json.Set(out,"contributors",contributors);
+    Json.Set(out,"transform",transform);
+    let params = Json.Object();
+    Json.Set(params,"edge_threshold",Json.FromF64(edge_threshold));
+    Json.Set(params,"transform_residual",Json.FromF64(residual_limit));
+    Json.Set(params,"transform_fit",Json.FromF64(transform_fit));
+    Json.Set(params,"global_fraction",Json.FromF64(global_fraction));
+    Json.Set(out,"options",params);
+    Json.Set(out,"notes",notes);
+    return out;
+}

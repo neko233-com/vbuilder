@@ -5,7 +5,7 @@ Practical part recipes in vbuilder-pipe. Every snippet is self-contained: `units
 
 Conventions:
 
-- Single-part scripts: `vbuilder verify <file>.vbuilder --json`.
+- Single-part scripts: `vbuilder-cli verify <file>.vbuilder --json`.
 - Multi-part assemblies: add `--scene` so every `part` is selected.
 - Cutters extend beyond both faces of the body so holes break cleanly.
 - Placement kwargs `rot` / `z0` / `at` belong to primitives; on pipe stages use
@@ -34,8 +34,8 @@ check max_tris=3000
 ```
 
 ```powershell
-vbuilder verify examples/bracket.vbuilder --json
-vbuilder eval examples/bracket.vbuilder --render build/bracket.png --view iso
+vbuilder-cli verify examples/bracket.vbuilder --json
+vbuilder-cli eval examples/bracket.vbuilder --render build/bracket.png --view iso
 ```
 
 **Fail → fix:** `W_CUT_MISS` means a hole cylinder does not overlap the plate; move it with
@@ -60,8 +60,8 @@ check max_tris=6000
 ```
 
 ```powershell
-vbuilder verify examples/flange.vbuilder --json
-vbuilder eval examples/flange.vbuilder --render build/flange.png --view quad
+vbuilder-cli verify examples/flange.vbuilder --json
+vbuilder-cli eval examples/flange.vbuilder --render build/flange.png --view quad
 ```
 
 **Fail → fix:** If the bore wall is split, check the pipe `inner_radius` < `outer_radius` and
@@ -82,8 +82,8 @@ check max_tris=2000
 ```
 
 ```powershell
-vbuilder verify examples/hex_nut.vbuilder --json
-vbuilder eval examples/hex_nut.vbuilder --render build/nut.png --view iso
+vbuilder-cli verify examples/hex_nut.vbuilder --json
+vbuilder-cli eval examples/hex_nut.vbuilder --render build/nut.png --view iso
 ```
 
 **Fail → fix:** Open threads? vbuilder has no thread feature; model the bore as a plain
@@ -109,8 +109,8 @@ check min_volume=8000
 ```
 
 ```powershell
-vbuilder verify examples/connector.vbuilder --json
-vbuilder eval examples/connector.vbuilder --render build/connector.png --view iso
+vbuilder-cli verify examples/connector.vbuilder --json
+vbuilder-cli eval examples/connector.vbuilder --render build/connector.png --view iso
 ```
 
 **Fail → fix:** Bosses that only touch the tube coplanarly can leave sliver edges. Overlap the
@@ -134,8 +134,8 @@ check min_volume=30000
 ```
 
 ```powershell
-vbuilder verify examples/radial_plate.vbuilder --json
-vbuilder eval examples/radial_plate.vbuilder --render build/radial.png --view top
+vbuilder-cli verify examples/radial_plate.vbuilder --json
+vbuilder-cli eval examples/radial_plate.vbuilder --render build/radial.png --view top
 ```
 
 **Fail → fix:** `radial` places copies around Z at `+radius` along local X then rotates by
@@ -160,8 +160,8 @@ check max_tris=4000
 ```
 
 ```powershell
-vbuilder verify examples/rail.vbuilder --json
-vbuilder eval examples/rail.vbuilder --render build/rail.png --view front
+vbuilder-cli verify examples/rail.vbuilder --json
+vbuilder-cli eval examples/rail.vbuilder --render build/rail.png --view front
 ```
 
 **Fail → fix:** `array(count, dx, dy, dz)` places `count` copies from k=0; spacing is `dx`.
@@ -187,8 +187,8 @@ check watertight
 ```
 
 ```powershell
-vbuilder verify examples/stand.vbuilder --scene --json
-vbuilder eval examples/stand.vbuilder --scene --render build/stand.png --view iso
+vbuilder-cli verify examples/stand.vbuilder --scene --json
+vbuilder-cli eval examples/stand.vbuilder --scene --render build/stand.png --view iso
 ```
 
 **Fail → fix:** Parts are separate shells; export with `--scene`. If a part floats, re-check
@@ -219,8 +219,8 @@ check watertight
 ```
 
 ```powershell
-vbuilder verify examples/shelf.vbuilder --scene --json
-vbuilder eval examples/shelf.vbuilder --scene --render build/shelf.png --view quad
+vbuilder-cli verify examples/shelf.vbuilder --scene --json
+vbuilder-cli eval examples/shelf.vbuilder --scene --render build/shelf.png --view quad
 ```
 
 **Fail → fix:** Shelves should meet the upright; overlap by ~1 mm to avoid touching-only
@@ -245,8 +245,8 @@ check min_volume=1500
 ```
 
 ```powershell
-vbuilder verify examples/mirrored_pair.vbuilder --json
-vbuilder eval examples/mirrored_pair.vbuilder --render build/pair.png --view top
+vbuilder-cli verify examples/mirrored_pair.vbuilder --json
+vbuilder-cli eval examples/mirrored_pair.vbuilder --render build/pair.png --view top
 ```
 
 **Fail → fix:** `mirror(axis="x")` returns only the mirrored copy; use `join` to keep original
@@ -270,8 +270,8 @@ check bbox_max=(40, 40, 12)
 ```
 
 ```powershell
-vbuilder verify examples/extruded_profile.vbuilder --json
-vbuilder eval examples/extruded_profile.vbuilder --render build/profile.png --view front
+vbuilder-cli verify examples/extruded_profile.vbuilder --json
+vbuilder-cli eval examples/extruded_profile.vbuilder --render build/profile.png --view front
 ```
 
 **Fail → fix:** `extrude` spans local Z 0..height; the 2D polygon may be CCW or CW.
@@ -294,8 +294,8 @@ check watertight
 ```
 
 ```powershell
-vbuilder verify examples/gear_mount.vbuilder --scene --json
-vbuilder eval examples/gear_mount.vbuilder --scene --render build/gear.png --view iso
+vbuilder-cli verify examples/gear_mount.vbuilder --scene --json
+vbuilder-cli eval examples/gear_mount.vbuilder --scene --render build/gear.png --view iso
 ```
 
 **Caveat:** `gear` is a basic trapezoidal-tooth profile gear, not an involute-precision
@@ -323,8 +323,8 @@ check max_tris=3000
 ```
 
 ```powershell
-vbuilder verify examples/mug.vbuilder --json
-vbuilder eval examples/mug.vbuilder --render build/mug.png --view iso
+vbuilder-cli verify examples/mug.vbuilder --json
+vbuilder-cli eval examples/mug.vbuilder --render build/mug.png --view iso
 ```
 
 **Fail → fix:** The inner cutter starts at `z=wall` (bottom thickness) and extends above the

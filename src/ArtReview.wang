@@ -1,0 +1,171 @@
+// First-frame art direction review. Measures annotated projected landmarks;
+// does not infer artistic quality or use renderer parity as a sign-off.
+import "FsUtil.wang" as files;
+import "ProjectFile.wang" as project;
+import "JsonGuard.wang" as guard;
+import "DeliveryFrames.wang" as images;
+import os;
+
+fn failed(reason:string) -> json {
+    let r=Json.Parse(r#"{"schema":"vbuilder.review-report/1","ok":false,"approved":false,"state":"invalid"}"#);
+    Json.Set(r,"error",Json.FromString(reason));
+    return r;
+}
+fn text(row:json,key:string) -> string {
+    if (!Json.Has(row,key) || Json.Type(Json.Get(row,key))!="string") { return ""; }
+    return Json.AsString(Json.Get(row,key)).Trim();
+}
+fn numeric(row:json,key:string) -> float64 {
+    let n=Json.Get(row,key);
+    if (Json.Type(n)!="int" && Json.Type(n)!="float") { return -1; }
+    return Json.AsF64(n);
+}
+fn field(i:int32) -> string { return "["+ToString(i)+"]"; }
+fn valid_asset(name:string, ext:string) -> bool {
+    let p=files.normalize_sep(name);
+    return files.ext_lower(p)==ext && !p.StartsWith("/") && !p.Contains(":") && !p.Split("/").Contains("..");
+}
+// Separate geometry from IO so tests and agents can reason about the policy
+// without generating models, screenshots or an engine scene.
+pub fn measure(doc:json,rw:int32,rh:int32,cw:int32,ch:int32,digests:string) -> json {
+    let points=Json.Get(doc,"points"); let view=text(doc,"view");
+    if (text(doc,"schema")!="vbuilder.review/1" || view=="" || Json.Type(points)!="array"
+        || Json.Len(points)<4 || Json.Len(points)>128) { return failed("Expected vbuilder.review/1, view and 4..128 paired landmarks"); }
+    let limit=numeric(doc,"limit");
+    if (!(limit>0 && limit<=0.2)) { return failed("limit must be a fraction of visible height in (0,0.2]"); }
+    let names:List<string> = List.New();
+    let rx:List<float64> = List.New(); let ry:List<float64> = List.New();
+    let cx:List<float64> = List.New(); let cy:List<float64> = List.New();
+    for i in 0..Json.Len(points) {
+        let row=Json.Get(points,field(i)); let name=text(row,"name");
+        let a=Json.Get(row,"reference"); let b=Json.Get(row,"candidate");
+        if (name=="" || names.Contains(name) || Json.Type(a)!="array" || Json.Type(b)!="array"
+            || Json.Len(a)!=2 || Json.Len(b)!=2) { return failed("Need a unique name and two XY pairs at point "+ToString(i)); }
+        let x=numeric(a,"[0]"); let y=numeric(a,"[1]"); let u=numeric(b,"[0]"); let v=numeric(b,"[1]");
+        if (x<0 || y<0 || u<0 || v<0 || x>=rw as float64 || y>=rh as float64 || u>=cw as float64 || v>=ch as float64) {
+            return failed("Landmark outside image: "+name);
+        }
+        for j in 0..names.Len() {
+            if ((x==rx.Get(j) && y==ry.Get(j)) || (u==cx.Get(j) && v==cy.Get(j))) { return failed("Duplicate landmark: "+name); }
+        }
+        names.Push(name); rx.Push(x); ry.Push(y); cx.Push(u); cy.Push(v);
+    }
+    let a=ry.Get(1)-ry.Get(0); let b=cy.Get(1)-cy.Get(0);
+    if (a<8 || b<8) { return failed("First two points must be top and base, separated vertically by at least 8 px"); }
+    var largest = -1.0; var worst=""; var square=0.0; var violations=0;
+    let errors=Json.Array();
+    for i in 0..names.Len() {
+        // Remove translation and one uniform scale only. Do not rotate,
+        // stretch width, mirror, crop or auto-fit away proportion errors.
+        let dx=(cx.Get(i)-cx.Get(1))/b-(rx.Get(i)-rx.Get(1))/a;
+        let dy=(cy.Get(i)-cy.Get(0))/b-(ry.Get(i)-ry.Get(0))/a;
+        let distance=Math.Sqrt(dx*dx+dy*dy); square+=distance*distance;
+        if (distance>largest) { largest=distance; worst=names.Get(i); }
+        if (distance>limit) { violations+=1; }
+        let item=Json.Object();
+        Json.Set(item,"name",Json.FromString(names.Get(i))); Json.Set(item,"distance",Json.FromF64(distance));
+        Json.Set(item,"adjust_x_px",Json.FromF64(0.0-dx*b)); Json.Set(item,"adjust_y_px",Json.FromF64(0.0-dy*b));
+        Json.Set(item,"within_limit",Json.FromBool(distance<=limit)); Json.Push(errors,item);
+    }
+    let fingerprint=Crypto.Sha256(digests+"\n"+Json.Stringify(Json.Get(doc,"view"))+"\n"+ToString(limit)+"\n"+Json.Stringify(points));
+    let sign=Json.Get(doc,"decision"); let decision=text(sign,"verdict");
+    var state="needs_review";
+    if (violations>0) { state="mismatch"; }
+    else if (decision!="") {
+        if (text(sign,"fingerprint")!=fingerprint) { state="stale"; }
+        else if (decision=="reject") { state="rejected"; }
+        else if (decision=="approve" && text(sign,"reviewer")!="" && text(sign,"notes")!="") { state="approved"; }
+        else { return failed("Decision needs approve/reject, fingerprint, reviewer and notes"); }
+    }
+    let r=Json.Parse(r#"{"schema":"vbuilder.review-report/1","ok":true}"#);
+    Json.Set(r,"approved",Json.FromBool(state=="approved")); Json.Set(r,"state",Json.FromString(state));
+    Json.Set(r,"fingerprint",Json.FromString(fingerprint)); Json.Set(r,"view",Json.FromString(view));
+    Json.Set(r,"limit",Json.FromF64(limit)); Json.Set(r,"max_error",Json.FromF64(largest));
+    Json.Set(r,"rms",Json.FromF64(Math.Sqrt(square/(names.Len() as float64))));
+    Json.Set(r,"worst",Json.FromString(worst)); Json.Set(r,"violations",Json.FromI64(violations as int64));
+    Json.Set(r,"points",errors);
+    let suggestions=Json.Array();
+    if (violations>0) {
+        Json.Push(suggestions,Json.FromString("Worst proportion mismatch: "+worst+". Fix the first frame before another view, retopo or motion bake."));
+    }
+    if (state=="stale") {
+        Json.Push(suggestions,Json.FromString("Decision fingerprint expired; re-measure and obtain a new human decision."));
+    } else if (state=="rejected") {
+        Json.Push(suggestions,Json.FromString("Review was rejected; correct the model before continuing."));
+    } else if (state=="needs_review") {
+        Json.Push(suggestions,Json.FromString("Measurements only; stop and wait for an explicit human approve or reject decision."));
+    }
+    if (state!="approved") {
+        Json.Push(suggestions,Json.FromString("Return differences and suggestions only; do not auto-generate another frame, edit the model or bake a full animation."));
+    }
+    Json.Set(r,"stop",Json.FromBool(state!="approved"));
+    Json.Set(r,"auto_actions",Json.Array());
+    Json.Set(r,"suggestions",suggestions);
+    return r;
+}
+
+pub fn inspect(path:string, expected_source:string) -> json {
+    let raw=files.read_text_record(path);
+    if (!raw.ok || raw.data.Len()>262144 || !guard.valid(raw.data)) { return failed("Missing or invalid first-frame review: "+path); }
+    let doc=Json.Parse(raw.data);
+    let ref=text(doc,"reference"); let shot=text(doc,"candidate"); let src=text(doc,"source");
+    if (!valid_asset(ref,".png") || !valid_asset(shot,".png") || !valid_asset(src,".vbuilder")) {
+        return failed("Use relative reference and candidate PNGs and one .vbuilder source");
+    }
+    var dir=files.parent_of(files.normalize_sep(path)); if (dir=="") { dir="."; }
+    let rec=files.read_text_record(dir+"/"+src);
+    if (!rec.ok || rec.data.Trim()=="" || (expected_source!="" && rec.data!=expected_source)) {
+        return failed("Source is unavailable or not the active document");
+    }
+    if (!files.exists(dir+"/"+ref) || !files.exists(dir+"/"+shot)) { return failed("Need an independent reference and a first-frame PNG"); }
+    let a=files.read_bytes(dir+"/"+ref); let b=files.read_bytes(dir+"/"+shot);
+    let first=images.decode(a); let second=images.decode(b);
+    if (!first.ok || !second.ok) { return failed("Invalid RGB/RGBA PNG reference or candidate"); }
+    if (first.width==second.width && first.height==second.height) {
+        var same=true;
+        for k in 0..first.data.Len() {
+            if (first.data[k]!=second.data[k]) { same=false; break; }
+        }
+        if (same) { return failed("A copy of the reference is not an independent first frame"); }
+    }
+    let ah=images.signature(a); let bh=images.signature(b);
+    let source=Crypto.Sha256(rec.data);
+    let result=measure(doc,first.width,first.height,second.width,second.height,source+ah+bh);
+    Json.Set(result,"source_sha256",Json.FromString(source));
+    return result;
+}
+
+pub fn gate(path:string, source:string) -> string {
+    if (path=="") { return ""; }
+    if (source.Trim()=="") { return "Cannot review an empty scene"; }
+    let result=inspect(path,source);
+    if (!Json.AsBool(Json.Get(result,"approved"))) { return "First-frame review: "+text(result,"state")+" "+text(result,"error"); }
+    return "";
+}
+
+pub fn run(args:List<string>, as_json:bool) {
+    let params:List<string> = List.New();
+    for i in 0..args.Len() { if (args.Get(i)!="--json") { params.Push(args.Get(i)); } }
+    var report=failed("review measure|check <file.review.json|file.vproject>");
+    var code:int64=2;
+    if (params.Len()==2 && (params.Get(0)=="measure" || params.Get(0)=="check")) {
+        let path=params.Get(1);
+        if (project.is_manifest(path)) {
+            let m=project.read(path);
+            if (m.code!="") { report=failed(m.error); }
+            else if (m.review=="") { report=failed("No artReview entry"); }
+            else {
+                let scene=files.read_text_record(m.entry);
+                if (!scene.ok || scene.data.Trim()=="") { report=failed("Project entry is missing"); }
+                else { report=inspect(m.review,scene.data); }
+            }
+        } else { report=inspect(path,""); }
+        code=0;
+        if (!Json.AsBool(Json.Get(report,"ok")) || (params.Get(0)=="check" && !Json.AsBool(Json.Get(report,"approved")))) {
+            Json.Set(report,"ok",Json.FromBool(false)); code=1;
+        }
+    }
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(report)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(report)+"\n"); }
+    os.exit(code);
+}

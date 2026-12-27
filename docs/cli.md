@@ -1,6 +1,130 @@
 # vbuilder CLI Reference
 
-CLI binary: `build/bin/vbuilder` (**pure AOT by default** — no `.whm` plugin or dynamic host runtime needed; `-Plugins` opts into host-only Hybrid AOT for hot plugins; also runs via `wang run src/main.wang -- ...`). Headless workflows (`spec`, `eval`, `trace`, `verify`, `inspect`, `convert`, `fmt`, `symbols`, `lsp`, `mcp`) never open a window. Optional native 3D editor GUI (§7): macOS Metal / Windows DX12, packaged pure AOT via `wang-gui`. Cross-compilation needs no preinstalled MSVC/Xcode/Linux sysroot on the host (Go `CGO_ENABLED=0`-style self-contained toolchain).
+**[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|audit|frame|reel|render|assemble|verify`.
+Use `film check` for `revision_sha256`, `sample` for actor transforms and projections, `audit` for landmark checks, then `frame --frame 0 -o first.png`. After review, `film render CUT --expect-source SHA --preview first.png -o NEW.mp4`; `timeline render PROJECT.vproject` with MP4 output uses the same contract. `film verify FILE.mp4 [--against CUT] [--expect-sha256 HEX]` inspects the AVC index, access units and file hash without decoding. Read-only MCP tool: `film`.
+
+**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture`.
+Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
+`--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
+`timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.
+
+[Shape edits](morph.md) use the Agent plan, not a new script dialect. Probe `--part NAME --shape NAME`;
+sample evaluated weights at `--frame N`. `delivery audit FILE.glb --max-morph-targets N --max-morph-bytes N`
+bounds per-primitive width and total decoded position/normal delta bytes.
+
+[Surface queries](surface.md): `agent map FILE --source SRC --part DEST --surface JSON
+(--vertices IDs | --range A,B | --region JSON | --all) [--axis x --origin N --frame F --offset N --limit N]`.
+Use `unchanged_surface`, `strain` and `clearance` in plans or `validate --checks`.
+
+[Editable skin import](skin-import.md): `agent import` or `project import` reads
+a single-skin GLB or glTF. Start with `--dry-run`. Inspect the clip, reconstructed
+vertices and sampled error. Only then write with `--expect-source SHA -o NEW.vproject`.
+`agent bake FILE.vproject -o NEW.gltf` publishes a verified JSON + BIN pair;
+`--allow-open` allows clean sheets in `agent bake` and `timeline bake`.
+
+The default **desktop** executable is `build/bin/vbuilder`. All headless commands below
+use `build/bin/vbuilder-cli` (also `wang run src/main.wang -- ...`). They do not initialize
+a window. The explicit `gui` launcher is the exception. Both binaries are pure AOT by default.
+
+## Planning, history and direct editing
+
+```text
+project import MODEL.obj|MODEL.glb|MODEL.gltf --static [--buffers JSON] [--images JSON] [--object NAME] [--expect-source SHA] (--dry-run | -o NEW.vproject)
+project status|check|build P [--only REL] [--out DIR] [--no-render] [--size WxH] [--view VIEW] [--gltf] [--textures] [--events]
+project build P --job ID [--continue-from CANCELED_ID]
+project progress|cancel OUT_DIR ID
+project locate P
+project link P [--add-source REL|--add-scene REL] [--replace-source OLD NEW] [--entry REL] [--views REL --binding REL --timeline REL --review REL --preset NAME]
+project migrate P
+project snapshot|history|undo|redo P
+project restore P [--revision HASH | --only REL --draft FILE.vbuilder]
+project merge BASE --local LOCAL --remote REMOTE
+project recover P [--apply]
+project sync status|open|heartbeat|check|rebase|claim|release|close P [--window ID] [--ttl-ms N] [--token TOKEN] [--dirty]
+agent context FILE [--material NAME --bounds JSON | --bone NAME --range A,B] [--offset N --limit N]
+agent measure FILE --points JSON
+agent probe FILE --rig JSON
+agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
+agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
+agent texture FILE --part NAME --texture JSON [-o NEW.png]
+agent export-uv|export-static FILE -o NEW.glb
+assets index|find PROJECT [--type TYPE --name TEXT --source TEXT --tag TAG --state used|unused|missing|invalid --id ID --uses ID --used-by ID --offset N --limit N --thumbnail NEW.png]
+views panels INPUT.png | register PLAN.json
+views mask PLAN.json (--dry-run | --expect HASH -o NEW.png)
+views fuse FILE [--grid 16..96] (--dry-run | --expect HASH -o NEW.vbuilder)
+viewport render|inspect MODEL --view FILE.json [--expect-source SHA] [-o NEW.png]
+geometry remesh FILE --part NAME [--part NAME --grid N --frame N] (--dry-run | --expect-source REV -o NEW.vbuilder)
+geometry clearance FILE --part NAME --against OTHER [--min-gap N --first N --last N --step N]
+geometry thickness FILE --part NAME [--min-thickness N --first N --last N --step N]
+geometry self FILE --part NAME [--first N --last N --step N --substeps 0..64 --limit N]
+delivery optimize FILE --settings JSON (--dry-run | --expect-source SHA -o NEW_DIR)
+delivery pack FILE.delivery.json (--dry-run | --expect-source SHA -o NEW_DIR)
+delivery verify-pack DIR/package.json
+delivery losses FORMAT   (fbx adds skeletal FBX loss report fields)
+delivery runtime lod FILE --distance D --coverage F [--current N]
+delivery runtime material FILE --target unity|ue5|godot|blackengine
+delivery runtime assemble FILE | delivery runtime losses FILE
+delivery audit FILE --kind character|static|scene|animation|material
+delivery budget MODEL [--proxy box|sphere|capsule] [--max-vertices N --max-triangles N --max-draw-batches N --max-vertex-bytes N --max-joint-samples N]
+studio operations
+studio ops [query | --id ID | --parity] [--context JSON]
+studio layout reset|select|hide|show|dock|merge|show-defaults [--panel P --target T --side left|right|top|bottom --ratio F --layout L]
+studio extensions FILE...
+studio repro [--scene FILE.vbuilder --include-version --params JSON --log FILE.json] [--dry-run | --expect-source SHA -o NEW.repro.json]
+studio audit locale|keymap|labels FILE
+studio workspace
+studio restore FILE
+```
+
+For a static JSON glTF, pass `--buffers '["models/asset.bin"]'` in external buffer order and optional `--images '["art/albedo.png"]'` in external image order. URI strings alone never authorize reads; each explicit image path must be a local PNG/JPEG whose basename matches the URI leaf and whose signature matches its extension. `--expect-source` binds the JSON, supplied BINs and supplied image hashes. Resolved images are copied into a new project-relative `<name>.textures/` folder and recorded in `meshImport.textures`; source paths are not stored in the manifest. The report `gltf_scene` preserves nodes, parent links, local/world matrices, material slots, shared mesh instance groups, unresolved images and loss counts; editable geometry remains world-space snapshots (not live instances). Without `--static`, GLB/glTF uses the skin importer. See [glTF scene analysis](gltf-scene.md).
+
+Use `project recover` for interrupted history/materialization markers, job residues and temporary files (read-only by default; `--apply` cleans only validated committed intent markers). `project sync` manages cross-window leases, stale-base detection and single-writer claims; see [recovery and sync](recovery.md). `studio ops` queries the unified CLI/MCP/keymap/Agent operation registry; see [operations](operations.md).
+
+[Geometry diagnostics](geometry.md), [surface binding](surface-bind.md) and [corner attributes](face-attributes.md) operate on independent revisions. `studio audit labels FILE.wang` reports literal translation gaps. [Asset index](assets.md) and [viewport diagnostics](viewport.md) are separate from [reference processing](view-tools.md). `--thumbnail` needs one mesh; `viewport inspect` returns the same view diagnostics without writing PNG. Use [extension preview](extensions.md) before installation and [sanitized reproduction](repro.md) for opt-in reports. Neither executes plugins.
+
+Use `project build --dry-run` for the write plan. `--only` is a declared relative path: use its own output directory for a separate publication. `--textures` copies declared PNG files; it does not bind materials. See [project flow](project-flow.md) for collisions and incremental publishing. For link, migrate and changing history commands, preview with `--dry-run`, then pass `--expect-source SHA` from that preview. Link and migrate need `-o NEW.vproject` beside the original. Restore and merge need `-o NEW_DIR/NEW.vproject`. Undo/redo move the history cursor, not the live files.
+
+See [Agent editing](agent.md) for selectors and pinned retries, [budget estimates](delivery.md) for assumptions, and [Studio](studio.md) for editing a copy, locale coverage and portable controls.
+
+## Reference images and reconstruction
+
+```text
+views inspect INPUT [--sections] [--json]
+views sheet INPUT -o NEW.png
+views build INPUT [--dry-run | -o NEW.vbuilder]
+views compare INPUT --model SCENE.vbuilder|FILE.vproject [--focus PART] [-o NEW.png]
+views texture INPUT --model SCENE.vbuilder|FILE.vproject [--atlas-size 512|1024|2048] [--dry-run | -o NEW.glb]
+```
+
+All accept `--json`, `--expect FINGERPRINT` and either a `.views.json` job or a front PNG with optional `--height-mm N` and `--side FILE.png` / `--back FILE.png`. For three equal columns use one PNG and `--triptych` instead. Compare/texture accept `--expect-model SHA256`. Build and texture require exactly one of dry-run and a new output. [Calibration, profile_loft, view provenance, local facial pins, reporting and limitations](views.md). No network model or automatic project changes. A static texture draft is **not** a rigged character.
+
+## First-frame review and editor automation
+
+The window-free editor regression is `pwsh -NoProfile -File scripts/test-editor-core.ps1`. It does not construct characters or output pictures. Use the executable `vbuilder-cli` with these commands, each accepting `--json`:
+
+```text
+review measure|check <file.review.json|project.vproject>
+region probe SCENE --recipe BRUSH.json [--vertices] [--max-vertices N]
+region apply SCENE --recipe BRUSH.json [--expect HASH] [--expect-source SHA256]
+   [--max-vertices N] [--vertices] (--dry-run | -o NEW.vbuilder)
+timeline check TAKE [--model SCENE]
+timeline sample TAKE [--model SCENE] [--time T | --frame F] [--since T] [--bone JOINT]
+timeline key TAKE [--model SCENE] --frame F --bone JOINT (--axis x|y|z --degrees D | --erase)
+   [--radius-frames R] [--expect-source SHA256] (--dry-run | -o NEW.timeline.json)
+timeline render TAKE [--model SCENE] [--frame F] [--view studio|blackengine] [--size WxH] -o first.png
+timeline render TAKE [--model SCENE] --sequence [--start F] [--end F] [--step N] -o DIR|NAME.gif
+timeline bake TAKE [--model SCENE] -o FILE.glb|FILE.gltf|FILE.bvh|FILE.fbx [--events FILE.json]
+delivery losses fbx [--json]
+delivery audit FILE.glb [--max-triangles N] [--max-vertices N] [--max-primitives N] [--max-materials N]
+   [--max-textures N] [--max-joints N] [--max-influences N] [--max-degenerate-uv N] [--max-bytes N] [--min-clips N]
+delivery compare REFERENCE.png ACTUAL.png [--tolerance N] [--max-fraction F] [--max-mae F] [--max-delta N] [--heatmap FILE.png]
+anim preview FILE.glb --anim CLIP --time T --view blackengine --size WxH --render FILE.png
+```
+
+- [First frame](art-review.md): one independent target and one candidate. `measure` tests input validity and reports discrepancies; `check` returns nonzero unless the visual decision is approved and current. `artReview` in a project is optional. Direct, unbound raw files do not inherit it.
+- [Region](region.md): the recipe is a `sculpt_region` brush. Alternative inline flags: `--part`, `--center`, `--radius`, `--core`, `--mirror`, `--connected`, `--delta`, `--rotate`, `--scale`, `--inflate`, `--smooth`. Region rejections, including invalid input, use exit 1.
+- [Timeline](timeline.md): TAKE is a timeline JSON or a project with `timeline`. With a project, the first scene is used unless overridden. A standalone take requires `--model` for bake/render. All operations accept `--rig humanoid|animal_humanoid`. Strip masks, event crossings and [IK](ik.md) are compiled in author space. Store key edits in a new document. Default render writes **one PNG**. Multi-frame output requires `--sequence` after review. GIF is a review animation, not an engine export.
+- [Delivery](delivery.md): GLB budgets and PNG comparison check technical fidelity, not art direction. Threshold failure is an error. The BlackEngine profile uses a fixed orthographic camera, lighting and deformation normals; do not extrapolate its results to arbitrary games.
 
 ## Exit codes
 
@@ -28,18 +152,18 @@ CLI binary: `build/bin/vbuilder` (**pure AOT by default** — no `.whm` plugin o
 | `--json` | Emit machine-readable JSON instead of human text. Still prints JSON for `-q`/`--quiet`. |
 | `-q`, `--quiet` | Suppress human text lines; `--json` still prints JSON. |
 
-## 1. `vbuilder spec [topic] [--json]`
+## 1. `vbuilder-cli spec [topic] [--json]`
 
-Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder spec`),
+Print the vbuilder-pipe specification. Topics: `core` (default, bare `vbuilder-cli spec`),
 `materials`, `scene`, `cli`, `all`. Always headless, fast, exit 0, never opens a window. Bare
-`vbuilder spec` is the BlackEngine smoke test.
+`vbuilder-cli spec` is the BlackEngine smoke test.
 
 The topic may also be passed as `--topic T` or `--topic=T`.
 
 `--json` emits schema `vbuilder.spec/1` with `language: "vbuilder-pipe"`,
 `language_version: "0.1"`, `extension: ".vbuilder"`, `version: "0.2.4"`.
 
-## 2. `vbuilder eval [options] [script.vbuilder|-]`
+## 2. `vbuilder-cli eval [options] [script.vbuilder|-]`
 
 Evaluate a `.vbuilder` script. Source: file positional, `--script TEXT` inline, or `-` / omitted
 positional for stdin. Stdin reads lines via `Io.ReadLine()` until a blank line or EOF; input
@@ -55,21 +179,21 @@ must not contain blank lines — prefer a file or `--script` for multi-line scri
 | `--script TEXT` | string | Inline script source (alternative to the file positional). |
 | `--scene` | bool | Select all `part` parts. |
 | `--strict` / `--no-strict` | default strict | Strict gate fails with `E_WATERTIGHT` exit 1 BEFORE writing any output files if any selected part has open/non-manifold edges. |
-| `--out PATH`, `-o PATH` | repeatable | Mesh output: `.glb`, `.obj`, `.stl`, `.ply`. `.png` via `--out` is rejected with a hint to use `--render`. |
+| `--out PATH`, `-o PATH` | repeatable | Mesh output: `.glb`, `.gltf`, `.fbx`, `.dae`, `.usda`, `.obj`, `.stl`, `.ply`. `.png` via `--out` is rejected with a hint to use `--render`. |
 | `--render PATH.png` | path | Render a PNG preview. PNG is the only encoder: any other extension (`.jpg`, `.webp`, …) fails with exit 1 `E_RENDER_EXT` and writes nothing. |
 | `--size WxH` | `1200x900` | Preview resolution. |
 | `--width N`, `--height N` | int | Preview resolution; used alongside or instead of `--size WxH`. |
 | `--view` | `iso` | One of `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad`. Invalid value exits 2; never silently falls back. |
 | `--preview` | bool | Sets size `400x300`; requires `--render PATH.png` else exit 2. |
 | `--ascii` | bool | ASCII output for STL/PLY. |
-| `--format glb\|obj\|stl\|ply` | — | Override output format from extension inference; unsupported formats like `3mf` exit 2. |
+| `--format glb\|gltf\|fbx\|dae\|usda\|obj\|stl\|ply` | — | Override output format from extension inference; unsupported formats like `3mf` exit 2. |
 | `--set name=value` | repeatable | Override the first matching `let name = ...` binding RHS in source, preserving line numbers. Exits 1 `E_SET_UNKNOWN` if `name` has no matching `let` binding; malformed `name=value` exits 1 `E_SET_FORMAT`. Values are literal RHS expressions (numbers like `--set width=20`; tuples like `--set pos="(1,2,3)"`). |
 | `--export-scale F` | number | Override export position multiplier `unit_scale`; default script `unit_scale`. |
 | `--trace` | bool | Include `"stages"` trace array in JSON and stage lines in text; enables trace records. |
 | `--until-stage N`, `--stage N` | int | Run pipe chains only through stage N. Stage 0 is the base primitive; stage k is after the k-th `|>`. |
 | `--dump-dir DIR` | dir | Write intermediate stage `.obj` meshes and final quad PNG into `DIR`; implies `--trace`. |
 
-## 3. `vbuilder trace <file.vbuilder>|- [options]`
+## 3. `vbuilder-cli trace <file.vbuilder>|- [options]`
 
 Run the script with stage trace enabled. Output includes an ordered `stages` array.
 
@@ -114,7 +238,7 @@ Stage element fields:
 `watertight` turns false, or volume/bbox jumps unexpectedly → re-run `trace --until-stage k-1`
 or export that stage with `-o` / `--dump-dir` and render the quad PNG.
 
-## 4. `vbuilder verify [--script TEXT] <file.vbuilder>|- [--json] [--scene] [--strict|--no-strict] [--set k=v]`
+## 4. `vbuilder-cli verify [--script TEXT] <file.vbuilder>|- [--json] [--scene] [--strict|--no-strict] [--set k=v]`
 
 Run the script AND built-in geometry validation AND every script `check` assertion. Exits `0`
 only if ALL pass; exits `1` on any failure with per-failure details and hints.
@@ -145,11 +269,13 @@ JSON schema `vbuilder.verify/1`:
 `vbuilder.verify/1` is distinct from `vbuilder.report/1` used by `eval`/`trace`/`inspect`/
 `convert`.
 
-## 5. `vbuilder inspect [options] <file>`
+## 5. `vbuilder-cli inspect [options] <file>`
 
-Read `.glb`, `.obj`, `.stl`, `.ply` via `Formats.read_model` and output per-part diagnostics
+Read uncompressed `.blend`/`.blend1` or `.glb`, `.obj`, `.stl`, `.ply` via `Formats.read_model` and output per-part diagnostics
 (text lines or `--json` `vbuilder.report/1` with `inspected`, `all_watertight`,
 `total_faces`, `total_verts`, `parts`).
+
+For [Blender projects](blend.md), `vbuilder-cli inspect scene.blend --json` returns base mesh diagnostics, `blend` inventory and `W_BLEND_STATIC`; MCP `inspect` uses the same reader. No Blender installation, script execution or scene evaluation.
 
 | Flag | Meaning |
 |---|---|
@@ -160,10 +286,10 @@ Bad/unreadable file → exit 1 (with `--json`, `ok:false` error object). Note: i
 from external sources may be triangle soup / non-indexed; `diagnose` welds vertices at a
 `1e-5` tolerance before counting edges for watertightness.
 
-## 6. `vbuilder convert <input> -o <out> [options]`
+## 6. `vbuilder-cli convert <input> -o <out> [options]`
 
-Input is a `.vbuilder` script OR `.glb`/`.obj`/`.stl`/`.ply` model. Repeatable `-o`/`--out`
-outputs `.glb`, `.obj`, `.stl`, `.ply`, or `.png` (`.png` renders a preview instead of a mesh).
+Input is a `.vbuilder` script, an uncompressed `.blend`/`.blend1` project (static meshes only), or `.glb`/`.obj`/`.stl`/`.ply` model. Repeatable `-o`/`--out`
+outputs `.glb`, `.gltf`, `.fbx`, `.dae`, `.usda`, `.obj`, `.stl`, `.ply`, or `.png` (`.png` renders a preview instead of a mesh).
 `convert` does NOT accept `--script`; script input is passed as the input file path. At least
 one `-o` is required (exit 2 otherwise).
 
@@ -175,38 +301,138 @@ one `-o` is required (exit 2 otherwise).
 | `--json` | Emit report JSON. |
 | `--size WxH` | Preview resolution for `.png`. |
 | `--view V` | Preview view. |
-| `--format glb\|obj\|stl\|ply` | Format override. |
+| `--format glb\|gltf\|fbx\|dae\|usda\|obj\|stl\|ply` | Format override. |
 | `--set k=v` | Binding override. |
 | `--export-scale F` | Export scale override. |
 
 Exits 2 if no `-o` given.
 
-## 7. `vbuilder gui [file.vbuilder] [--gui-exe PATH] [--capture OUT.bmp] [--json]`
+## 7. Desktop editor
 
-Launches the separate native 3D editor GUI binary (`vbuilder-gui[.exe]`, built from `src/gui.wang`).
-Never called implicitly by headless commands.
+```text
+vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|weapon|level|bracket|flange|parts]
+         [--lang ID] [--keymap ID] [--preferences] [--tool select|move|rotate|scale]
+         [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
+         [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
+         [--shading studio|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
+         [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation] [--ui-scale N]
+         [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
+         [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache]
+         [--capture OUT.bmp] [--capture-delay N] [--json]
+vbuilder-cli gui [file] [--gui-exe PATH] [--capture OUT.bmp] [--json]
+vbuilder-cli run TRUSTED.wang [eval options]
+```
 
-- Subcommand flags: optional positional file (`.vbuilder` / `.vb` script or `.glb`/`.obj`/`.stl`/`.ply` model),
-  `--gui-exe PATH`, `--capture OUT.bmp` (forwarded to GUI for smoke capture), `--json`.
-- Lookup order: `--gui-exe PATH` → `VB_GUI_EXE` env → `build/bin/vbuilder-gui[.exe]` →
-  `build/gui/vbuilder[.exe]` → `vbuilder-gui` / `vbuilder-gui.exe` in cwd. Missing → exit 1 `E_GUI_NOT_FOUND`.
-- Build: `pwsh -NoProfile -File ./scripts/build.ps1 -WithGui` (GUI is always built with `--no-plugins`
-  pure AOT regardless of CLI `-Plugins` mode).
+### Settings and data packs
 
-### Standalone GUI binary (`vbuilder-gui`)
+First interactive launch opens the keymap chooser in Simplified Chinese. Tab cycles languages,
+1–7 pick a preset and Enter saves. Open Settings (Ctrl+,) later to switch. A command-line
+`--keymap` or a capture skips onboarding; `--preferences` explicitly opens it. The common-action
+subsets are `vbuilder`, `blender`, `maya`, `max`, `cinema`, `unity` and `unreal`. The Blender preset
+uses G/R/S, Shift+D, Num., F3 and middle-drag orbit / Shift+middle-drag pan. They are not
+complete emulations. The navigation hints below describe the vbuilder preset.
 
-Flags: `[file.vbuilder|model] [--preset bracket|flange|parts] [--scene] [--capture out.bmp] [--capture-delay N] [--json] [--yaw D] [--pitch D] [--zoom Z]`.
+```powershell
+$vb = './build/bin/vbuilder-cli'
+& $vb studio list --lang en --json
+& $vb studio resolve --lang en --keymap blender --key G --label Layout --json
+& $vb studio template locale --lang en | Set-Content -Encoding utf8 build/english.json
+& $vb studio template keymap --lang en --keymap maya | Set-Content -Encoding utf8 build/layout.json
+& $vb studio template motion --lang en | Set-Content -Encoding utf8 build/nod.json
+& $vb studio install locale en-studio examples/studio/en-studio.json
+& $vb studio install keymap artist examples/studio/artist.json
+& $vb studio install motion greet examples/studio/greet.json
+& $vb studio use --lang en-studio --keymap artist
+& $vb studio check --json
+& $vb studio remove motion greet
+```
 
-UI panels:
-- Left: 3 presets, material palette (click inserts `|> material("...")` at cursor), clickable outline (jumps cursor to symbol line).
-- Center: orbit 3D viewport (CPU Z-buffer Gouraud + specular shaded into BGRA texture uploaded to GPU). Left-drag rotates, wheel zooms, right-drag pans.
-- Right: live script editor with line numbers, cursor line highlight, insert/backspace/enter indent/tab/arrow keys. Click code area to focus.
-- Bottom bar: `Re-eval`, `Strict` toggle, `Scene` toggle, `Format` (pure Wang formatter + re-eval), `Save` (`Ctrl/Cmd+S`), `Export GLB`, `Reload File`. `F5` or `Ctrl/Cmd+Enter` re-evaluates; `Esc` quits when viewport focused.
+`list`, `resolve` and `check` do not persist overrides; `use` atomically saves preferences.
+`template` prints a pack, not a status wrapper. Other operations return `vbuilder.studio/1`.
+`check` exits 1 for invalid packs. The CLI reads a fresh snapshot each invocation.
+`VBUILDER_HOME` overrides the user folder (%LOCALAPPDATA%/vbuilder or ~/.vbuilder).
+The desktop watches locales/, keymaps/ and motions/ about every 900 ms, except for
+captures and `--no-reload`. Either use Settings → Install JSON or install by CLI. IDs are
+1–48 characters from A–Z, a–z, 0–9, _ and -. Existing files are never replaced by install.
+Editing a file reloads it; a broken revision retains the last good one in memory. Removing
+a file unloads it (active selections fall back to English, vbuilder or the first clip).
+Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
+[examples](../examples/studio/) and [中文操作手册](studio.md).
 
-`--capture` writes BMP via the native backend (`Metal` on macOS, `D3D12` on Windows) and emits
-`{"schema":"vbuilder.gui.capture/1","ok":true,...}` with `--json`. Capture is a smoke aid; Metal and DX12 have both been verified with real on-screen renders.
+### Game interchange
 
-## 8. `vbuilder mcp`
+```powershell
+& $vb export examples/bracket.vbuilder --target godot --out build/bracket.gltf --json
+& $vb convert examples/bracket.vbuilder -o build/prop.fbx -o build/prop.usda -o build/prop.dae
+& $vb anim bake examples/characters/human_180.vbuilder --anim sprint_left -o build/sprint.bvh --json
+& $vb anim bake examples/characters/human_180.vbuilder --anim walk,run -o build/hero.gltf --json
+```
+
+- Game targets: blackengine, unity, ue5, godot, gltf, blender and stl (STL output).
+  `export` applies the pivot and returns `format`, `output_space`, `written` and a manifest by default.
+  Target-native OBJ/STL/PLY differ from eval/convert's author axes. Other exports use RH Y-up meters.
+- GLB and split glTF share positions, normals, optional UV and PBR data. Distribute the .bin in
+  `written` beside the .gltf. The BIN basename uses ~HH for unsafe UTF-8 bytes, including ~.
+- Static ASCII FBX 7.4, COLLADA 1.4.1 DAE and USDA are **static mesh subsets** with color and
+  optional UV. No textures, material node graphs, cameras/lights, constraints, DCC round-trip
+  or universal importer compatibility is implied.
+- Skeletal FBX 7.4 ASCII is written by `anim bake ... --anim <one-clip> -o out.fbx` and
+  `timeline bake ... -o out.fbx`: hierarchy, bind pose, normalized skin weights, UV/base
+  material factors and one linear baked take (fps/loop) are retained; textures, morph/shape
+  keys, cameras, lights, constraints/IK rigs, material nodes and exact easing are not
+  exported. See [fbx-skel](fbx-skel.md). `delivery losses fbx [--json]` returns the detailed
+  `vbuilder.fbx.loss/1` report (`fields`, `retained`, `lost`, `unsupported`, nested
+  `skeletal_fbx`) alongside legacy delivery `features`/`conditional`; MCP `fbx_losses`
+  returns the same capability report.
+- `anim bake`: GLB or split glTF for skinned animation (`.fbx` accepts exactly one clip).
+  BVH is motion-only (one clip, Y-up, centimeters, near 30 fps). A game-export .rig.json is
+  only accepted for GLB/glTF.
+  Mesh input: GLB/OBJ/STL/PLY plus read-only uncompressed Blender base meshes.
+
+### Controls
+
+- No arguments: open the full-size [Lune](lune.md) starter (`--preset character`).
+  The optional miniature uses `--preset chibi`; the camera is available with `--preset camera`.
+  Use `vbuilder-cli verify examples/characters/lune.vbuilder --scene --json` for every layer and
+  `vbuilder-cli anim bake examples/characters/lune.vbuilder --anim all -o build/lune.glb` for a skinned asset.
+  The built-in `atelier(layer)` patterns use mm and the original names identify the fitted rig.
+  This rig takes precedence over generic `--height` for Lune. Static export does not bake the motions.
+- **New** creates a project in a fresh directory;
+  **Open** accepts a manifest, scene or mesh. Tab indices: Object, Modify, Log, .wang, View, Game.
+- **Layout**: click to pick visible surfaces, left-drag orbit, right/middle-drag pan, wheel zoom.
+  F fits; G toggles grid; Z cycles shading; / isolates; 1/3/7 snap front/right/top; 5 toggles projection.
+  Esc returns from Focus, Motion or Script. Imported meshes are read-only.
+  Click the metallic or roughness track to set that value. **Modify → Transform** moves
+  along an axis or rotates/scales around the selection's bounding-box center.
+  W/E/R activate the transform handles; drag an axis to preview. Ctrl snaps, Shift fine-tunes,
+  Esc or right click cancels. Release commits one undoable stage. X/Y/Z then left/right
+  also step the selection. Q returns to picking. Ctrl+D duplicates a named part; Ctrl+F searches.
+- **Script**: F5 evaluates, Ctrl+Z/Y undo/redo, Ctrl+S saves. Ctrl+Shift+S saves to a new `.vbuilder` file without overwriting an existing file. Default Auto Save checks the last
+  disk contents, evaluates after 1.2 s without edits and flushes on switch/exit. A valid edit
+  atomically replaces its scene, not the manifest. Unsaved starters use `build/editor-*.vbuilder`.
+  Invalid drafts or conflicts are kept in `build/recovery/draft-*.vbuilder`; reopen them with Open.
+  Saved scripts follow external edits unless `--no-reload` is set. Dirty edits never auto-reload. View changes, animation and capture do not autosave a file.
+- **Motion**: load the starter character or explicitly bind a standing Z-up humanoid. This is
+  a procedural humanoid rig, not an importer for custom skeletons. Space plays/pauses; scrub or
+  step by 1/30 s. B toggles the skeleton; the joint selector changes the highlighted track and key markers. The speed selector affects preview only.
+  Choose a category, type a substring in Filter clips, scroll through pages and click to preview.
+  Bake clip writes the selected format (click the format to cycle GLB/glTF/BVH).
+  Bake all GLB writes the 128 built-ins plus installed clips to
+  `<source>.animated.glb` (starter: `build/game/character.animated.glb`) with a joint, weight,
+  quaternion and clip check. `--anim walk --time 0.28` opens a sampled pose, not playback.
+- **Game**: choose target/profile/pivot and one of eight mesh formats; export the model plus `.asset.json`. A matching
+  `.rig.json` next to a saved scene supplies the game exporter with authored rig/clip data.
+- **Explicit Wang execution**: `--run`, the **.wang → Run trusted generator** action or
+  `vbuilder-cli run` starts the selected Wang compiler with a script path as an argument.
+  The program must print only a `.vbuilder` scene on stdout. The CLI evaluates in scene mode;
+  desktop edits a generated copy. This runs real code: do not run untrusted files.
+  See [studio_camera.wang](../examples/studio_camera.wang). Failures use `E_WANG`.
+- **Capture**: save a native BMP then exit. `--json` reports `vbuilder.gui.capture/1`,
+  including `ok, path, backend, parts, tris, workspace, shading, grid, perspective, language, keymap, preferences, tool` and, for a
+  sampled pose, `clip, time, bones`. The CLI launcher checks `--gui-exe`, `VB_GUI_EXE`, then
+  `build/bin/vbuilder` and the current directory. For full options use the desktop directly.
+
+## 8. `vbuilder-cli mcp`
 
 Start the pure Wang MCP stdio server. JSON-RPC 2.0 newline-delimited JSON (NDJSON), NOT
 `Content-Length` framing. Exits 0 cleanly when the client closes stdin (EOF) or sends a blank
@@ -216,52 +442,52 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ## 9. `version` and `help`
 
-- `vbuilder version` prints `vbuilder 0.4.0`, exit 0.
-- `vbuilder help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder spec` prints the language specification (`spec --help` is not needed).
-- `vbuilder spec` prints the full vbuilder-pipe specification (see §1).
+- `vbuilder-cli version` prints `vbuilder 0.6.0`, exit 0.
+- `vbuilder-cli help` prints the built-in CLI usage text (commands and flags), exit 0; `vbuilder-cli spec` prints the language specification (`spec --help` is not needed).
+- `vbuilder-cli spec` prints the full vbuilder-pipe specification (see §1).
 
 ## 10. Concrete examples
 
 ```powershell
 # Bare spec smoke test (headless, exit 0)
-./build/bin/vbuilder spec
+./build/bin/vbuilder-cli spec
 
 # 1. Verify a script with JSON report
-./build/bin/vbuilder verify examples/bracket.vbuilder --json
+./build/bin/vbuilder-cli verify examples/bracket.vbuilder --json
 
 # 2. Evaluate last mesh, export GLB and render an iso preview
-./build/bin/vbuilder eval examples/bracket.vbuilder --out build/bracket.glb --render build/bracket.png --view iso
+./build/bin/vbuilder-cli eval examples/bracket.vbuilder --out build/bracket.glb --render build/bracket.png --view iso
 
 # 3. Multi-part scene: export every part together
-./build/bin/vbuilder eval examples/sphere_cone_stack.vbuilder --scene --out build/stack.glb --render build/stack.png --view quad
+./build/bin/vbuilder-cli eval examples/sphere_cone_stack.vbuilder --scene --out build/stack.glb --render build/stack.png --view quad
 
 # 4. Batch variants via --set
-./build/bin/vbuilder eval examples/variants.vbuilder --set width=80 --set height=12 --out build/plate-80.glb
-./build/bin/vbuilder eval examples/variants.vbuilder --set width=100 --set height=16 --out build/plate-100.glb
+./build/bin/vbuilder-cli eval examples/variants.vbuilder --set width=80 --set height=12 --out build/plate-80.glb
+./build/bin/vbuilder-cli eval examples/variants.vbuilder --set width=100 --set height=16 --out build/plate-100.glb
 
 # 5. Trace with stage dump directory
-./build/bin/vbuilder trace examples/flange.vbuilder --dump-dir build/trace-flange
+./build/bin/vbuilder-cli trace examples/flange.vbuilder --dump-dir build/trace-flange
 
 # 6. Bisect a broken part at an earlier stage
-./build/bin/vbuilder trace examples/flange.vbuilder --until-stage 2 --out build/stage-2.stl
+./build/bin/vbuilder-cli trace examples/flange.vbuilder --until-stage 2 --out build/stage-2.stl
 
 # 7. Inspect an exported model
-./build/bin/vbuilder inspect build/bracket.glb --full
+./build/bin/vbuilder-cli inspect build/bracket.glb --full
 
 # 8. Convert between mesh formats
-./build/bin/vbuilder convert build/bracket.glb -o build/bracket.stl -o build/bracket.obj
+./build/bin/vbuilder-cli convert build/bracket.glb -o build/bracket.stl -o build/bracket.obj
 
 # 9. Render a quick ASCII-sized preview
-./build/bin/vbuilder eval examples/quad_plate.vbuilder --preview --render build/quad.png
+./build/bin/vbuilder-cli eval examples/quad_plate.vbuilder --preview --render build/quad.png
 
 # 10. Launch the native Metal/DX12 GUI (CLI forwards file + --capture + --gui-exe)
-./build/bin/vbuilder gui examples/flange.vbuilder
+./build/bin/vbuilder-cli gui examples/flange.vbuilder
 
 # Standalone GUI binary (--preset / --scene / --capture-delay / --yaw / --pitch / --zoom also supported)
-./build/bin/vbuilder-gui examples/flange.vbuilder --capture build/flange.bmp
+./build/bin/vbuilder examples/flange.vbuilder --capture build/flange.bmp
 
 # 11. MCP server over stdio (NDJSON)
-./build/bin/vbuilder mcp
+./build/bin/vbuilder-cli mcp
 ```
 
 ## stdout / stderr behavior
@@ -274,7 +500,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 - Unknown flags and unsupported formats fail explicitly with exit 2; they are not silently
   ignored.
 
-## 9. `vbuilder fmt <file.vbuilder|-> [--check] [--write|-w] [--json]`
+## 9. `vbuilder-cli fmt <file.vbuilder|-> [--check] [--write|-w] [--json]`
 
 Pure Wang source formatter: CRLF→LF, strips trailing spaces, collapses blank runs, preserves
 full-line and inline `#` comments, normalizes **4-space** indentation (`|>` continuation = +1 level,
@@ -285,7 +511,7 @@ Idempotent; all 11 repo `examples/*.vbuilder` pass `fmt --check` unchanged.
 - `--write` / `-w`: overwrites the target file (not applicable to `-` stdin).
 - `--check`: exits `0` when already formatted, `1` when changes are needed (for CI/editor pre-commit).
 
-## 10. `vbuilder symbols <file.vbuilder|-> [--json]`
+## 10. `vbuilder-cli symbols <file.vbuilder|-> [--json]`
 
 Pure syntax-only symbol extraction (does not evaluate geometry or trigger `E_MESH_EMPTY`).
 Error-tolerant per statement: on documents with a syntax error in one statement, earlier valid
@@ -294,7 +520,7 @@ Error-tolerant per statement: on documents with a syntax error in one statement,
 - Default output: `line:col kind name` per line.
 - `--json`: `{"schema":"vbuilder.symbols/1","ok":bool,"symbols":[{"name","kind","line","col","text"}...]}` (1-based line/col).
 
-## 11. `vbuilder lsp [--stdio]`
+## 11. `vbuilder-cli lsp [--stdio]`
 
 Pure Wang LSP server over stdin/stdout using standard `Content-Length: N\r\n\r\n` framing
 (incremental `Io.ReadChunk` byte reader, handles arbitrary chunk splits and UTF-8 multibyte boundaries).
@@ -307,7 +533,7 @@ Capabilities: `textDocumentSync` (Full=1, openClose), `completionProvider`, `hov
 ### VS Code extension
 
 Source in `editors/vscode/` (language id `vbuilder-pipe`, extension `.vbuilder` only so `.vb` is not hijacked from VB.NET).
-Zero npm dependencies: talks to `vbuilder lsp --stdio` and adds a "vbuilder: Open Current File in Native 3D Editor" command.
+Zero npm dependencies: talks to `vbuilder-cli lsp --stdio` and adds a "vbuilder: Open Current File in Native 3D Editor" command.
 
 Build package (pure PowerShell 7, no `vsce`/npm/Python):
 ```powershell
@@ -317,27 +543,42 @@ code --install-extension ./build/vsix/vbuilder-0.2.4.vsix
 ```
 Set `vbuilder.executablePath` in VS Code settings if `vbuilder` is not on `PATH` (point it at the pure AOT binary).
 
-## 12. `vbuilder project <init|check|build>` (and `vbuilder init` alias)
+## 12. `vbuilder-cli project <init|import|compose|status|check|build>` (and `vbuilder-cli init` alias)
 
-Pure Wang project workflow for maintainable model repositories (schema `vbuilder.project/1`).
+Pass a directory or a named file such as `props/hero.vproject` to init/status/check/build. [Project workflow and agent state](project-flow.md):
+
+```text
+project import skin.glb|skin.gltf [--buffers JSON] [--clip NAME | --clip-index I | --bind-only] [--fps N --unit mm --drop-appearance --tolerance-m F] (--dry-run | --expect-source SHA -o NEW.vproject) [--json]
+project import FILE.blend|FILE.blend1 [-o NEW.vproject] [--scene NAME] [--collection NAME] [--object NAME ...] [--expect-source SHA256] [--dry-run] [--json]
+project compose NEW.vproject --entry FILE.vbuilder [--name NAME] [--views FILE.views.json] [--timeline FILE.timeline.json] [--review FILE.review.json] [--dry-run] [--json]
+project status [dir|FILE.vproject] [--check [--allow-open]] [--json]
+```
+
+[Blender import](blend.md) creates a new manifest and self-contained, editable sibling scene. Start with `--dry-run --json` to inventory exact selectors, topology issues and source SHA-256; no destination is required until committing. Use `--expect-source` to reject stale input. Repeated `--object` names form a union within the chosen scene and recursive collection. No overwrites. `project check`, `project status --check` and `project build` accept `--allow-open` for intentional manifold boundaries; strict by default. Other defects and explicit script checks still fail.
+
+Compose creates just a fresh manifest with relative links; files can still be planned. Status inventories inputs without scene evaluation. Add --check for actual project verification. MCP project_status, views_inspect and views_compare are read-only. All views operations also accept a linked .vproject as INPUT; the project supplies its own model to compare/texture, so omit --model.
+
+A directory initializes `project.vproject` (schema `vbuilder.project/1`). Directory lookup
+prefers that file and falls back to legacy `vbuilder.project.json`. Source paths are
+relative to the manifest directory. The desktop opens `activeScene` when set, otherwise the first scene or first model.
 Test models fetched from external Releases are cached under `.cache/assets/` and never committed.
 
 ```powershell
 # Scaffold a new project (8 files: manifest, model, scene, external.json, .gitignore, README, fetch script, screenshots/README)
-vbuilder project init my-asset --name MyAsset --json
+vbuilder-cli project init my-asset --name MyAsset --json
 # Short alias:
-vbuilder init my-asset
+vbuilder-cli init my-asset
 
 # Batch verify sources + sceneSources; --include-external also audits cached external models
 # against min_faces / require_watertight from assets/external.json
-vbuilder project check my-asset --json
-vbuilder project check my-asset --include-external --json
+vbuilder-cli project check my-asset --json
+vbuilder-cli project check my-asset --include-external --json
 # Audit against an arbitrary cache directory (also enables --include-external):
-vbuilder project check my-asset --external-dir .cache/assets --json
+vbuilder-cli project check my-asset --external-dir .cache/assets --json
 
 # Batch build to GLB + PNG preview (default outDir from manifest or <dir>/dist), re-inspects GLB round-trip
-vbuilder project build my-asset --out my-asset/dist --size 800x600 --json
-vbuilder project build my-asset --no-render --json
+vbuilder-cli project build my-asset --out my-asset/dist --size 800x600 --json
+vbuilder-cli project build my-asset --no-render --json
 ```
 
 Exit codes & JSON errors:
@@ -370,16 +611,16 @@ Every item downloads to a `.<pid>.part` file, verifies SHA-256 (and `bytes` when
 
 Input scripts, project directories, and `-o` output paths accept both paths relative to the caller's current working directory and absolute paths outside it (including non-existent nested output directories). Path access temporarily pins the nearest existing parent directory as the sandbox root and restores the original cwd root afterwards.
 
-## 12. `vbuilder anim` and `vbuilder rig`
+## 12. `vbuilder-cli anim` and `vbuilder-cli rig`
 
 Character animation without a DCC tool. Full naming spec and pipeline details:
 [docs/ANIMATION.md](ANIMATION.md).
 
 | Command | What it does |
 |---|---|
-| `anim names` / `anim list` | print the 20 built-in clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
+| `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
 | `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
-| `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip |
+| `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip (or `.fbx` with exactly one clip; see [fbx-skel](fbx-skel.md)) |
 | `anim pose <file.vbuilder> --anim walk --time 0.4 --render out.png --view iso [--size WxH]` | CPU-skin one frame and render it with the built-in rasterizer (`--render` only accepts `.png`) |
 | `anim retarget --anim walk,attack --from humanoid --to animal_humanoid [--height] --json` | report per-clip track mapping (`sourceTracks`, `targetTracks`, `mappedTracks`, `derivedTracks`) |
 | `anim check <char.glb> [--require-core] [--json]` | validate a skinned GLB: joint mapping coverage, channel/sampler bounds, weight sums, quaternion norms, required clip coverage (`schema vbuilder.check/1`); exit 3 when required clips are missing |
@@ -389,16 +630,16 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | `rig info [--rig humanoid\|animal_humanoid] [--height 1800] [--json]` | bone names, parent indices and head/tail positions (`schema vbuilder.rig/1`) |
 
 ```powershell
-./build/bin/vbuilder anim spec
-./build/bin/vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
-./build/bin/vbuilder anim pose examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim run --time 0.3 --render build/beast_run.png --view iso
-./build/bin/vbuilder anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
-./build/bin/vbuilder anim check demo/models/hero-champion.glb --require-core --json
-./build/bin/vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
-./build/bin/vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
+./build/bin/vbuilder-cli anim spec
+./build/bin/vbuilder-cli anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
+./build/bin/vbuilder-cli anim pose examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim run --time 0.3 --render build/beast_run.png --view iso
+./build/bin/vbuilder-cli anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
+./build/bin/vbuilder-cli anim check demo/models/hero-champion.glb --require-core --json
+./build/bin/vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
+./build/bin/vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
 
-## 14. `vbuilder addon <list|info|run|enable|disable|catalog>` (Blender-style add-ons)
+## 14. `vbuilder-cli addon <list|info|run|enable|disable|catalog>` (Blender-style add-ons)
 
 Add-ons are `plugin.json` manifests with a `blenderAddon` block (category, panel, hotkey, templates)
 discovered under `examples/addons/`, `examples/plugins/`, `plugins/` and `.vbuilder/plugins/`.
@@ -412,7 +653,7 @@ discovered under `examples/addons/`, `examples/plugins/`, `plugins/` and `.vbuil
 | `addon catalog [--json]` | Returns `vbuilder.addon.catalog/1`: honest Blender-to-vbuilder operator/panel mapping. |
 
 Capabilities (`script:eval`, `log`) are never auto-granted; run
-`vbuilder plugin grant <id> script:eval,log` once before `addon run`. MCP exposes
+`vbuilder-cli plugin grant <id> script:eval,log` once before `addon run`. MCP exposes
 `addon_list`, `addon_catalog`, `addon_info`, `addon_run` plus each add-on's contributed
 `mcpTools`. See [docs/addons.md](addons.md) and [docs/blender-comparison.md](blender-comparison.md).
 
@@ -421,3 +662,31 @@ Capabilities (`script:eval`, `log`) are never auto-granted; run
 `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`, `smooth`,
 `decimate`, `weld`, `flip`, `recalc`/`recalc_normals`, `hollow`/`solidify`, `uv`.
 Every operator is strict-gate verified; see `docs/spec.md` §5–6 and `docs/addons.md`.
+
+
+## 15. Advanced tool subcommands (PLAN audit batch)
+
+The following file/JSON driven subcommands expose the pure-Wang modules added in the audit batch through the existing command families. Each accepts `--json` where applicable, returns `{schema,ok,code,errors}` on failure, and exits 1 (input/validation) or 2 (usage).
+
+| Command | Function |
+|---|---|
+| `delivery model FILE.json [--path static\|projected_texture\|skinned\|animated] [--format FORMAT]` | Validate unified `vbuilder.delivery.model/1`, print canonical digest, project one export path, or print per-format loss report. |
+| `delivery losses fbx [--json]` | Report skeletal FBX writer capabilities/losses: top-level `fields`/`retained`/`lost`/`unsupported` plus full `skeletal_fbx` (`vbuilder.fbx.loss/1`); preserves legacy `features`/`conditional`. MCP `fbx_losses` returns the same `vbuilder.fbx.loss/1` report. |
+| `assets capabilities` | Print the ExchangeImport capability matrix for FBX/DAE/USDA/OBJ/STL/PLY/GLB/glTF. |
+| `assets import FILE [--format FMT] [-o NEW.glb]` | Import static ASCII DAE/USDA/FBX (or delegated OBJ/STL/PLY/GLB/glTF), report tier/units/parts/normals/losses; optionally write static GLB. |
+| `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |
+| `geometry holes FILE.json [--fix]` | Validate planar multi-loop face with holes, report outer/hole/net areas and triangulate deterministically. |
+| `geometry retopo DRAFT.json [--reference FILE.vbuilder [--part NAME]] [-o NEW.vbuilder]` | Reopen a surface-snapped retopology draft, build its mesh against a reference scene and optionally write a new `.vbuilder` snapshot. |
+| `geometry branch SPEC.json` | Parse compact JSON branch seam spec, stitch shells/layers into continuous topology and report manifold/watertight counts. |
+| `geometry rebuild PRIOR.json CANDIDATE.json REQUEST.json` | Transactional selective part rebuild with locked boundaries and neighbor approval rules. |
+| `anim face-presets` | List character-independent face controller presets/channels. |
+| `anim face-eval BINDING.json VALUES.json` | Evaluate abstract expression channels into local bone rotations and shape weights. |
+| `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE]` | Record only changed object/bone/shape/material/controller/custom channels and merge into timeline-style tracks. |
+| `anim remap CLIP.json CURVE.json [--apply]` | Sample nonlinear local time remap curve, or apply it to a timeline JSON while preserving unaffected ranges/endpoints. |
+| `views repair FILE.json [-o NEW.png]` | Run manual multi-view projection repair using `vbuilder.views-repair/1` request (atlas PNG + views + source/lock/seam/fallback rules), optionally write repaired PNG. |
+| `viewport quad FILE.json [--apply]` | Resolve linked four-pane camera/selection/center workspace bookmarks and axis locks. |
+| `viewport cache FILE.json [--disable-cache]` | Compute incremental viewport upload/reuse/transform-only plan from previous/new snapshots. |
+| `studio props probe STATE.json SELECTION.json PROPERTIES.json [UNITS.json]` | Multi-selection property probe with mixed values and unit conversion. |
+| `studio props apply STATE.json REQUEST.json` | All-or-nothing multi-selection absolute/relative/reset/copy property transaction. |
+
+Run `studio ops --json` or `studio ops query <term>` to discover these operations through the unified registry; they are also exposed as `cli` and `menu` channels in `vbuilder.operations/1`.

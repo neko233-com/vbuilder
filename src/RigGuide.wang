@@ -1,0 +1,383 @@
+// Read-only binding preflight. The same candidate and exclusion logic is
+// used when the user explicitly accepts an edited skeleton in rig.create.
+import "AgentDoc.wang" as doc;
+import "Binding.wang" as binding;
+import "Rig.wang" as rig;
+import "Core.wang" as v;
+import "SkinWeights.wang" as weights;
+import "RigJoints.wang" as joints;
+import "EditJson.wang" as j;
+
+fn side(name:string) -> string {
+    let n=name.ToLower();
+    if (n.StartsWith("left_") || n.EndsWith(".l") || n.EndsWith("_l")) { return "left"; }
+    if (n.StartsWith("right_") || n.EndsWith(".r") || n.EndsWith("_r")) { return "right"; }
+    return "";
+}
+
+fn compatible(a:string,b:string) -> bool { return a=="" || b=="" || a==b; }
+
+pub class Guide {
+    data:json; error:string; r:rig.Rig;
+    excluded:List<bool>; fixed:List<int32>;
+
+    pub fn prepare(d:doc.Document,q:json,existing:bool) -> string {
+        if (existing) {
+            if (Json.Has(q,"overrides") || Json.Has(q,"exclude") || Json.Has(q,"rigid_parts")) { return "binding hints are for new rigs only"; }
+            self.r=rig.from_bones(d.r.kind,d.r.height,d.r.bones);
+        } else if (Json.Has(q,"bones")) {
+            if (Json.Has(q,"kind")) { return "choose bones or kind"; }
+            let result=binding.empty(); let why=result.skeleton(Json.Get(q,"bones"),"custom"); if (why!="") { return why; }
+            self.r=result.r;
+        } else {
+            let kind=j.text(q,"kind");
+            if (!rig.known_kind(kind)) { return "expected humanoid, animal_humanoid or explicit bones"; }
+            self.r=d.fitted(kind);
+        }
+        let keys=["overrides","exclude","rigid_parts"];
+        for k in 0..keys.Len() {
+            let key=keys.Get(k);
+            if (Json.Has(q,key) && Json.Type(Json.Get(q,key))!="array") { return key+" must be an array"; }
+        }
+        let changes=Json.Get(q,"overrides"); let edited:List<int32> = List.New();
+        for i in 0..Json.Len(changes) {
+            let row=j.row(changes,i); let id=self.r.index_of(j.text(row,"bone"));
+            if (j.fields(row,"bone head tail")!="" || id<0 || edited.Contains(id) || (!Json.Has(row,"head") && !Json.Has(row,"tail"))) { return "invalid joint override "+j.at(i); }
+            edited.Push(id); let b=self.r.bones.Get(id);
+            if (Json.Has(row,"head")) {
+                if (!j.vector(Json.Get(row,"head"),3)) { return "expected head XYZ"; }
+                b.head=j.point(Json.Get(row,"head"));
+            }
+            if (Json.Has(row,"tail")) {
+                if (!j.vector(Json.Get(row,"tail"),3)) { return "expected tail XYZ"; }
+                b.tail=j.point(Json.Get(row,"tail"));
+            }
+        }
+        let err=binding.rest_error(self.r); if (err!="") { return err; }
+        if (edited.Len()>0) { self.r.height=binding.extent(self.r); }
+        let excluded=Json.Get(q,"exclude");
+        for i in 0..self.r.count() { self.excluded.Push(false); }
+        for i in 0..Json.Len(excluded) {
+            let id=self.r.index_of(j.text(excluded,j.at(i)));
+            if (id<=0 || self.excluded.Get(id)) { return "exclude expects unique non-root chain names"; }
+            self.excluded.Set(id,true);
+        }
+        for i in 1..self.r.count() {
+            if (self.excluded.Get(self.r.bones.Get(i).parent)) { self.excluded.Set(i,true); }
+        }
+        let rigid=Json.Get(q,"rigid_parts");
+        for i in 0..d.parts.Len() { self.fixed.Push(-1); }
+        for i in 0..Json.Len(rigid) {
+            let row=j.row(rigid,i); let p=j.part_index(d.parts,j.text(row,"part")); let bone=self.r.index_of(j.text(row,"bone"));
+            if (j.fields(row,"part bone")!="" || p<0 || bone<0 || self.fixed.Get(p)>=0 || self.excluded.Get(bone)) {
+                return "invalid, duplicate or excluded rigid assignment at "+j.at(i);
+            }
+            self.fixed.Set(p,bone);
+        }
+        return "";
+    }
+
+    pub fn bind_nearest(d:doc.Document,slots:int32) -> string {
+        if (slots<1 || slots>4) { return "slots must be 1..4"; }
+        let radius=Math.Max(1e-7,self.r.height*0.002);
+        for i in 0..d.parts.Len() {
+            let m=d.parts.Get(i); let s=rig.skin(m.name); let fixed=self.fixed.Get(i);
+            for k in 0..m.vcount() {
+                if (fixed>=0) { s.append(rig.one(fixed),false); continue; }
+                let p=m.pt(k); let mix=weights.mix();
+                for b in 0..self.r.count() {
+                    if (self.excluded.Get(b)) { continue; }
+                    let bone=self.r.bones.Get(b); let dist=rig.dist_to_segment(p,bone.head,bone.tail);
+                    let q=dist*dist+radius*radius;
+                    mix.joints.Push(b); mix.values.Push(1.0/(q*q));
+                }
+                s.append(mix.normalized(slots),false);
+            }
+            self.r.skins.Push(s);
+        }
+        return "";
+    }
+
+    fn candidates(q:json,c:joints.Catalog) -> string {
+        let rows=Json.Get(q,"matches"); let output=Json.Array();
+        if (Json.Type(rows)!="array" || Json.Len(rows)>1024) { return "expected up to 1024 source joints"; }
+        let count:List<int32> = List.New();
+        for i in 0..self.r.count() { count.Push(0); }
+        for i in 1..self.r.count() { let p=self.r.bones.Get(i).parent; count.Set(p,count.Get(p)+1); }
+        let seen:List<string> = List.New();
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i); let bad=j.fields(row,"name parent direction children side min_dot"); if (bad!="") { return bad; }
+            let src=j.text(row,"name"); if (!j.label(src) || seen.Contains(src)) { return "expected unique source labels"; }
+            seen.Push(src); let exact=c.resolve(src);
+            var target_side=side(src);
+            if (Json.Has(row,"side")) {
+                let s=j.text(row,"side");
+                if ((s!="left" && s!="right" && s!="center") || !compatible(s,target_side)) { return "contradictory or invalid side"; }
+                target_side=s;
+            }
+            var parent = -2;
+            if (Json.Has(row,"parent")) {
+                if (Json.Type(Json.Get(row,"parent"))!="string") { return "expected a parent name or empty root"; }
+                let name=j.text(row,"parent"); parent=self.r.index_of(c.resolve(name));
+                if (name!="" && parent<0) { return "unresolved parent; add an explicit alias first"; }
+            }
+            var children = -1;
+            if (Json.Has(row,"children")) {
+                children=j.get_int(row,"children",-1); if (children<0 || children>1023) { return "expected valid child count"; }
+            }
+            let direction=Json.Has(row,"direction"); var axis=v.v3(0,0,0); var min_dot=0.9;
+            if (direction) {
+                if (!j.vector(Json.Get(row,"direction"),3)) { return "expected direction XYZ"; }
+                axis=v.vNorm(j.point(Json.Get(row,"direction"))); if (v.vLen(axis)<0.5) { return "zero direction"; }
+            }
+            if (Json.Has(row,"min_dot")) {
+                if (!direction || !j.number(Json.Get(row,"min_dot"))) { return "min_dot requires direction"; }
+                min_dot=Json.AsF64(Json.Get(row,"min_dot")); if (min_dot< -1 || min_dot>1) { return "invalid cosine threshold"; }
+            }
+            let out=Json.Object(); let choices=Json.Array();
+            Json.Set(out,"name",Json.FromString(src));
+            for k in 0..self.r.count() {
+                let b=self.r.bones.Get(k);
+                if (exact!="" && exact!=b.name) { continue; }
+                if (exact=="" && !direction && children<0 && parent== -2) { continue; }
+                if (!compatible(side(b.name),target_side)) { continue; }
+                if ((children>=0 && count.Get(k)!=children) || (parent!= -2 && parent!=b.parent)) { continue; }
+                if (direction && v.vDot(axis,v.vNorm(v.vSub(b.tail,b.head)))<min_dot) { continue; }
+                let choice=Json.Object(); Json.Set(choice,"bone",Json.FromString(b.name));
+                Json.Set(choice,"id",Json.Get(j.row(c.rows,c.find(b.name)),"id")); Json.Push(choices,choice);
+            }
+            var state="unresolved"; if (Json.Len(choices)>1) { state="ambiguous"; }
+            if (Json.Len(choices)==1) { state="candidate"; if (exact!="") { state="named"; } }
+            Json.Set(out,"state",Json.FromString(state)); Json.Set(out,"choices",choices); Json.Push(output,out);
+        }
+        Json.Set(self.data,"matches",output); return "";
+    }
+
+    pub fn probe(d:doc.Document,q:json) -> string {
+        let bad=j.fields(q,"kind bones overrides exclude rigid_parts matches"); if (bad!="") { return bad; }
+        let existing=d.bound() && !Json.Has(q,"bones") && !Json.Has(q,"kind");
+        let error=self.prepare(d,q,existing); if (error!="") { return error; }
+        let landmarks=Json.Object(); let names=["hips","left_shoulder","right_shoulder","left_foot","right_foot"];
+        for i in 0..names.Len() {
+            let k=self.r.index_of(names.Get(i));
+            if (k>=0) { Json.Set(landmarks,names.Get(i),j.xyz(self.r.bones.Get(k).head)); }
+        }
+        let hints=Json.Array(); let excluded=Json.Array(); let suggested=Json.Array();
+        var floor=1e300;
+        for i in 0..self.r.count() { if (self.excluded.Get(i)) { Json.Push(excluded,Json.FromString(self.r.bones.Get(i).name)); } }
+        for i in 0..d.parts.Len() {
+            let m=d.parts.Get(i); let p=rig.centroid(m); let row=Json.Object();
+            for k in 0..m.vcount() { floor=Math.Min(floor,m.z.Get(k)); }
+            Json.Set(row,"part",Json.FromString(m.name)); Json.Set(row,"centroid",j.xyz(p));
+            var nearest = -1;
+            if (self.fixed.Get(i)>=0) { Json.Set(row,"rigid",Json.FromString(self.r.bones.Get(self.fixed.Get(i)).name)); }
+            else {
+                var best=1e300; var id = -1;
+                for k in 0..self.r.count() {
+                    if (self.excluded.Get(k)) { continue; }
+                    let b=self.r.bones.Get(k); let dist=rig.dist_to_segment(p,b.head,b.tail);
+                    if (Math.Abs(dist-best)<1e-9) { id = -1; }
+                    else if (dist<best) { id=k; best=dist; }
+                }
+                nearest=id;
+                if (id>=0) { Json.Set(row,"nearest_joint",Json.FromString(self.r.bones.Get(id).name)); }
+                Json.Set(row,"rigid_candidate",Json.FromBool(rig.is_rigid_part(m.name) && id>=0));
+            }
+            var sg = -1; var how="";
+            if (self.fixed.Get(i)>=0) { sg=self.fixed.Get(i); how="explicit"; }
+            else if (rig.is_rigid_part(m.name)) {
+                let nb=rig.part_bone(self.r,m.name,m);
+                if (nb>=0 && !self.excluded.Get(nb) && nb<self.r.count()) { sg=nb; how="name"; }
+                else if (nearest>=0) { sg=nearest; how="nearest"; }
+            }
+            if (sg>=0) {
+                let bone=self.r.bones.Get(sg).name;
+                Json.Set(row,"rigid_suggestion",Json.FromString(bone));
+                Json.Set(row,"rigid_suggestion_source",Json.FromString(how));
+                if (self.fixed.Get(i)<0) {
+                    let item=Json.Object(); Json.Set(item,"part",Json.FromString(m.name));
+                    Json.Set(item,"bone",Json.FromString(bone)); Json.Set(item,"source",Json.FromString(how));
+                    Json.Push(suggested,item);
+                }
+            }
+            Json.Push(hints,row);
+        }
+        Json.Set(self.data,"excluded",excluded); Json.Set(self.data,"landmarks",landmarks);
+        Json.Set(self.data,"bones",binding.bones(self.r)); Json.Set(self.data,"parts",hints);
+        Json.Set(self.data,"suggested_rigid_parts",suggested);
+        if (floor<1e300) { Json.Set(self.data,"ground_z",Json.FromF64(floor)); }
+        let wiz=Json.Object();
+        Json.Set(wiz,"schema",Json.FromString("vbuilder.bind-preflight/1"));
+        Json.Set(wiz,"landmarks",landmarks); Json.Set(wiz,"parts",hints);
+        Json.Set(wiz,"excluded",excluded); Json.Set(wiz,"suggested_rigid_parts",suggested);
+        if (floor<1e300) { Json.Set(wiz,"ground_z",Json.FromF64(floor)); }
+        Json.Set(self.data,"wizard",wiz);
+        if (Json.Has(q,"matches")) {
+            if (!existing) { return "matching requires an authored binding"; }
+            let catalog=joints.load(d); if (catalog.error!="") { return catalog.error; }
+            return self.candidates(q,catalog);
+        }
+        return "";
+    }
+}
+
+pub fn wizard(d:doc.Document,q:json) -> json {
+    let g=empty();
+    let err=g.probe(d,q);
+    var out=Json.Object();
+    if (err!="") {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(err));
+        Json.Set(out,"wizard",Json.Object()); return out;
+    }
+    out=Json.Parse(Json.Stringify(g.data));
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+pub fn side_label(name:string) -> string { return side(name); }
+
+fn mapping_rows(table:json) -> json {
+    if (Json.Type(table)=="array") { return Json.Parse(Json.Stringify(table)); }
+    if (Json.Type(table)=="object" && Json.Has(table,"rows")) { return Json.Parse(Json.Stringify(Json.Get(table,"rows"))); }
+    return Json.Array();
+}
+
+pub fn mapping_validate(r:rig.Rig,table:json) -> string {
+    var rows=Json.Array();
+    if (Json.Type(table)=="array") { rows=table; }
+    else if (Json.Type(table)=="object") {
+        let bad=j.fields(table,"schema rows");
+        if (bad!="") { return "mapping: "+bad; }
+        if (Json.Has(table,"schema") && j.text(table,"schema")!="vbuilder.bone-mapping/1") { return "expected vbuilder.bone-mapping/1"; }
+        if (!Json.Has(table,"rows") || Json.Type(Json.Get(table,"rows"))!="array") { return "mapping rows must be an array"; }
+        rows=Json.Get(table,"rows");
+    } else { return "mapping table must be an array or object"; }
+    if (Json.Len(rows)<1 || Json.Len(rows)>1024) { return "expected 1..1024 mapping rows"; }
+    let sources:List<string> = List.New(); let targets:List<string> = List.New(); let base_targets:List<string> = List.New();
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        let bad=j.fields(row,"source target twist side");
+        if (bad!="") { return "mapping row"+j.at(i)+": "+bad; }
+        let source=j.text(row,"source"); let target=j.text(row,"target");
+        if (!j.label(source) || !j.label(target)) { return "mapping row"+j.at(i)+" requires source and target labels"; }
+        if (sources.Contains(source)) { return "duplicate mapping source: "+source; }
+        if (r.index_of(target)<0) { return "unknown mapping target bone: "+target; }
+        var twist=false;
+        if (Json.Has(row,"twist")) {
+            if (Json.Type(Json.Get(row,"twist"))!="bool") { return "mapping twist must be boolean"; }
+            twist=Json.AsBool(Json.Get(row,"twist"));
+        }
+        let target_side=side(target);
+        var source_side=side(source);
+        var explicit="";
+        if (Json.Has(row,"side")) {
+            explicit=j.text(row,"side");
+            if (explicit!="left" && explicit!="right" && explicit!="center") { return "mapping side must be left, right or center"; }
+            if (source_side!="" && explicit!="center" && source_side!=explicit) { return "explicit side contradicts source name: "+source; }
+            if (source_side=="" && explicit!="center") { source_side=explicit; }
+        }
+        if (source_side!="" && target_side!="" && source_side!=target_side) { return "left/right mismatch: "+source+" -> "+target; }
+        if (source_side!="" && target_side=="") { return "sided source must map to a sided bone: "+source; }
+        if (source_side=="" && target_side!="") { return "unlabelled source needs explicit side for "+target; }
+        if (explicit!="" && target_side!="" && explicit!=target_side) { return "left/right mismatch: "+source+" -> "+target; }
+        if (!twist) {
+            if (base_targets.Contains(target)) { return "duplicate non-twist mapping target: "+target; }
+            base_targets.Push(target);
+        }
+        sources.Push(source); targets.Push(target);
+    }
+    return "";
+}
+
+pub fn mapping_normalize(table:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.bone-mapping/1"));
+    let rows=Json.Array();
+    let input=mapping_rows(table);
+    if (Json.Type(input)=="array") {
+        for i in 0..Json.Len(input) {
+            let row=j.row(input,i); let item=Json.Object();
+            Json.Set(item,"source",Json.FromString(j.text(row,"source")));
+            Json.Set(item,"target",Json.FromString(j.text(row,"target")));
+            if (Json.Has(row,"twist") && Json.Type(Json.Get(row,"twist"))=="bool") { Json.Set(item,"twist",Json.Get(row,"twist")); }
+            else { Json.Set(item,"twist",Json.FromBool(false)); }
+            if (Json.Has(row,"side")) { Json.Set(item,"side",Json.FromString(j.text(row,"side"))); }
+            Json.Push(rows,item);
+        }
+    }
+    Json.Set(out,"rows",rows);
+    return out;
+}
+
+pub fn mapping_save(d:doc.Document,table:json) -> string {
+    let why=mapping_validate(d.r,table); if (why!="") { return why; }
+    let c=joints.load(d); if (c.error!="") { return c.error; }
+    c.mapping=mapping_normalize(table);
+    return c.save(d);
+}
+
+pub fn mapping_load(d:doc.Document) -> json {
+    let c=joints.load(d);
+    let out=Json.Object();
+    if (c.error!="") { Json.Set(out,"error",Json.FromString(c.error)); Json.Set(out,"rows",Json.Array()); return out; }
+    if (Json.Type(c.mapping)=="object") { return Json.Parse(Json.Stringify(c.mapping)); }
+    Json.Set(out,"schema",Json.FromString("vbuilder.bone-mapping/1")); Json.Set(out,"rows",Json.Array());
+    return out;
+}
+
+pub fn mapping_resolve(table:json,source:string) -> string {
+    let rows=mapping_rows(table);
+    if (Json.Type(rows)!="array") { return ""; }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,"source")==source) { return j.text(row,"target"); }
+    }
+    return "";
+}
+
+pub fn mapping_joint_map(table:json,joint_map:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.bone-mapping-apply/1"));
+    let mapped=Json.Array(); var matched=0; var unmatched=0; var twists=0;
+    let rows=mapping_rows(table);
+    if (Json.Type(joint_map)=="array" && Json.Type(rows)=="array") {
+        for i in 0..Json.Len(joint_map) {
+            let src=j.row(joint_map,i);
+            var source=j.text(src,"original"); if (source=="") { source=j.text(src,"name"); }
+            let current=j.text(src,"bone");
+            var target=""; var twist=false;
+            for k in 0..Json.Len(rows) {
+                let row=j.row(rows,k);
+                if (j.text(row,"source")==source) {
+                    target=j.text(row,"target"); twist=j.flag(row,"twist"); break;
+                }
+            }
+            if (target=="") { unmatched+=1; } else { matched+=1; if (twist) { twists+=1; } }
+            let item=Json.Object();
+            Json.Set(item,"source",Json.FromString(source));
+            Json.Set(item,"current",Json.FromString(current));
+            Json.Set(item,"target",Json.FromString(target));
+            Json.Set(item,"mapped",Json.FromBool(target!=""));
+            Json.Set(item,"twist",Json.FromBool(twist));
+            Json.Push(mapped,item);
+        }
+    }
+    Json.Set(out,"rows",mapped); Json.Set(out,"matched",j.idx(matched));
+    Json.Set(out,"unmatched",j.idx(unmatched)); Json.Set(out,"twists",j.idx(twists));
+    return out;
+}
+
+pub fn axis_report(pose:binding.RestPose) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.bone-axes/1"));
+    Json.Set(out,"bones",pose.axes_table());
+    return out;
+}
+
+pub fn fix_mirrored_rolls(pose:binding.RestPose,pairs:json,axis:string,origin:float64) -> binding.RestPose {
+    return binding.rest_apply_mirror(pose,pairs,axis,origin);
+}
+
+pub fn empty() -> Guide {
+    return new Guide {data:Json.Object(),error:"",r:binding.empty().r,excluded:List.New(),fixed:List.New()};
+}

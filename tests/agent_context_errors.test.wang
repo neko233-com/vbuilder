@@ -1,0 +1,318 @@
+// Focused acceptance tests for structured errors, context modes, dry-run
+// dependencies/budget summaries and agent catalog metadata.
+import "../src/AgentDoc.wang" as doc;
+import "../src/AgentCli.wang" as cli;
+import "../src/AgentEdit.wang" as edit;
+import "../src/ErrorCatalog.wang" as errors;
+import "../src/EditJson.wang" as j;
+import "../src/FsUtil.wang" as files;
+import "../src/Mcp.wang" as mcp;
+
+fn main() {}
+
+fn root(id:string) -> string {
+    return "build/test-out/agent-context/"+id+"/"+ToString(Time.NowMs())+"/";
+}
+
+fn context_scene(dir:string) -> string {
+    let file=dir+"scene.vbuilder";
+    files.write_text(file,r#"units("mm")
+part "plate" = box(4,4,2)
+part "cap" = box(2,2,2) |> translate(dx=20)
+part "bar" = box(2,2,2) |> translate(dx=40) |> material("steel")
+"#);
+    return file;
+}
+
+fn rig_scene(dir:string) -> string {
+    let file=dir+"rig.vbuilder";
+    files.write_text(file,r#"units("mm")
+part "bar" = box(26,6,10) |> material("steel")
+part "base" = box(10,12,4,z0=-4)
+"#);
+    return file;
+}
+
+fn plan(d:doc.Document,rows:string) -> json {
+    let p=Json.Parse(r#"{"schema":"vbuilder.agent-edit/1"}"#);
+    Json.Set(p,"base_sha256",Json.FromString(d.revision));
+    Json.Set(p,"ops",Json.Parse(rows));
+    return p;
+}
+
+fn first(d:doc.Document) -> json {
+    return plan(d,r#"[
+        {"op":"rig.create","method":"rigid","bone":"base","bones":[
+            {"name":"base","head":[0,0,-4],"tail":[0,0,0]},
+            {"name":"hinge","parent":"base","head":[0,0,0],"tail":[10,0,0]},
+            {"name":"link","parent":"hinge","head":[10,0,0],"tail":[20,0,0]},
+            {"name":"tip","parent":"link","head":[20,0,0],"tail":[22,0,0]}]},
+        {"op":"skin.set","part":"bar","all":true,"weights":["hinge",0.9,"link",0.1]},
+        {"op":"anim.create","fps":24,"frames":24,"name":"swing"},
+        {"op":"anim.key","bone":"hinge","id":"turn","frame":0,"rotation":[0,0,0]},
+        {"op":"anim.key","bone":"hinge","id":"turn","frame":24,"rotation":[0,-60,0]}
+    ]"#);
+}
+
+fn bound(prefix:string) -> doc.Document {
+    let dir=root(prefix); let input=rig_scene(dir); let d=doc.read(input);
+    Assert(d.error=="");
+    let out=dir+"bound.vproject";
+    let t=edit.apply(d,first(d),false,out,false);
+    if (t.error!="") { Io.Println(t.code+" "+t.error); }
+    Assert(t.error=="");
+    let b=doc.read(out); Assert(b.error=="" && b.bound() && b.animated()); return b;
+}
+
+fn rpc(q:json) -> json {
+    let req=Json.Parse(r#"{"jsonrpc":"2.0","id":33,"method":"tools/call"}"#);
+    let params=Json.Parse(r#"{"name":"agent"}"#);
+    Json.Set(params,"arguments",q); Json.Set(req,"params",params);
+    let reply=Json.Parse(mcp.handle_rpc_line(Json.Stringify(req)));
+    return Json.Parse(j.text(reply,"result.content[0].text"));
+}
+
+fn has_kind(rows:json,kind:string) -> bool {
+    for i in 0..Json.Len(rows) {
+        if (j.text(j.row(rows,i),"kind")==kind) { return true; }
+    }
+    return false;
+}
+
+@Test fn error_catalog_classifies_and_enriches_without_changing_codes() {
+    let stale=errors.make("E_STALE","base changed");
+    Assert(j.text(stale,"schema")=="vbuilder.error/1" && !j.flag(stale,"ok"));
+    Assert(j.text(stale,"code")=="E_STALE" && j.text(stale,"message")=="base changed");
+    Assert(j.text(stale,"category")=="conflict" && !j.flag(stale,"retryable"));
+    Assert(j.text(stale,"requires")=="user_choice" && j.text(stale,"hint")!="");
+    Assert(Json.Has(stale,"resource") && Json.Has(stale,"location"));
+    Assert(Json.Has(stale,"expected") && Json.Has(stale,"actual"));
+    let located=errors.with_location(stale,"plan.json",4,9,"fresh base_sha256","old base_sha256");
+    Assert(j.text(located,"resource")=="plan.json");
+    Assert(j.get_int(located,"location.line",-1)==4 && j.get_int(located,"location.column",-1)==9);
+    Assert(j.text(located,"expected")=="fresh base_sha256" && j.text(located,"actual")=="old base_sha256");
+    let busy=errors.classify("E_BUSY");
+    Assert(j.text(busy,"category")=="busy" && j.flag(busy,"retryable") && j.text(busy,"requires")=="retry");
+    let read=errors.classify("E_READ");
+    Assert(j.text(read,"category")=="missing_data" && !j.flag(read,"retryable") && j.text(read,"requires")=="data");
+    let readOnly=errors.classify("E_READ_ONLY");
+    Assert(j.text(readOnly,"category")=="permission" && j.text(readOnly,"requires")=="user_choice");
+}
+
+@Test fn cli_and_mcp_errors_include_structured_envelope_and_repair_hint() {
+    let dir=root("errors"); let file=context_scene(dir);
+    // Malformed request rejected by preflight before opening the model.
+    let bad=Json.Parse(r#"{"action":"context"}"#);
+    Json.Set(bad,"path",Json.FromString(file)); Json.Set(bad,"limit",j.idx(513));
+    let malformed=cli.dispatch(bad,false);
+    Assert(j.text(malformed,"code")=="E_USAGE" && j.text(malformed,"field")=="limit");
+    Assert(j.get_int(malformed,"expected.maximum",0)==512 && j.text(malformed,"actual_type")=="int");
+    Assert(j.text(malformed,"actual")=="int" && j.text(malformed,"category")=="validation");
+    Assert(!j.flag(malformed,"retryable") && j.text(malformed,"requires")=="fix_request");
+    Assert(j.text(malformed,"resource")==file && j.text(malformed,"hint")!="");
+    Assert(Json.Has(malformed,"location") && j.get_int(malformed,"location.line",-1)==0);
+    Assert(Json.Stringify(rpc(bad))==Json.Stringify(malformed));
+    // Runtime pagination error keeps the existing E_SELECTION code and detail.
+    let beyond=Json.Parse(r#"{"action":"context","offset":99,"limit":1}"#);
+    Json.Set(beyond,"path",Json.FromString(file));
+    let page=cli.dispatch(beyond,true);
+    Assert(j.text(page,"code")=="E_SELECTION" && j.text(page,"field")=="offset");
+    Assert(j.text(page,"category")=="validation" && j.text(page,"requires")=="fix_request");
+    Assert(j.text(page,"resource")==file && j.text(page,"expected")!="" && j.text(page,"actual")!="");
+    Assert(j.text(page,"hint")!="" && Json.Has(page,"location"));
+    Assert(Json.Stringify(rpc(beyond))==Json.Stringify(page));
+    // Missing input is a needs-data failure.
+    let missingPath=dir+"missing.vbuilder";
+    let missing=Json.Parse(r#"{"action":"inspect"}"#);
+    Json.Set(missing,"path",Json.FromString(missingPath));
+    let absent=cli.dispatch(missing,false);
+    Assert(j.text(absent,"code")=="E_READ" && j.text(absent,"category")=="missing_data");
+    Assert(j.text(absent,"requires")=="data" && !j.flag(absent,"retryable"));
+    Assert(j.text(absent,"resource")==missingPath && j.text(absent,"actual")=="missing");
+    Assert(j.text(absent,"expected")!="" && j.text(absent,"hint")!="" && Json.Has(absent,"location"));
+    Assert(Json.Stringify(rpc(missing))==Json.Stringify(absent));
+    // Stale apply is a conflict needing user choice and preserves revisions.
+    let d=doc.read(file); Assert(d.error=="");
+    let p=plan(d,r#"[{"op":"mesh.move","part":"bar","vertices":[0],"delta":[0,0,0.1]}]"#);
+    Json.Set(p,"base_sha256",Json.FromString("stale-revision"));
+    let apply=Json.Parse(r#"{"action":"apply","dry_run":true}"#);
+    Json.Set(apply,"path",Json.FromString(file)); Json.Set(apply,"plan",p);
+    let conflict=cli.dispatch(apply,true);
+    Assert(j.text(conflict,"code")=="E_STALE" && j.text(conflict,"category")=="conflict");
+    Assert(j.text(conflict,"requires")=="user_choice" && !j.flag(conflict,"retryable"));
+    Assert(j.text(conflict,"resource")==file && j.text(conflict,"expected")==d.revision);
+    Assert(j.text(conflict,"actual")=="stale-revision" && j.text(conflict,"hint")!="");
+    Assert(Json.Has(conflict,"location"));
+    // MCP read-only publication attempt.
+    let publish=Json.Parse(r#"{"action":"apply","dry_run":false}"#);
+    Json.Set(publish,"path",Json.FromString(file)); Json.Set(publish,"plan",first(d));
+    Json.Set(publish,"out",Json.FromString(dir+"forbidden.vproject"));
+    let denied=cli.dispatch(publish,false);
+    Assert(j.text(denied,"code")=="E_READ_ONLY" && j.text(denied,"category")=="permission");
+    Assert(j.text(denied,"requires")=="user_choice" && !j.flag(denied,"retryable"));
+    Assert(j.text(denied,"resource")==dir+"forbidden.vproject");
+    Assert(j.text(denied,"expected")!="" && j.text(denied,"actual")!="" && j.text(denied,"hint")!="");
+    Assert(Json.Stringify(rpc(publish))==Json.Stringify(denied));
+}
+
+@Test fn context_bone_chain_range_and_pagination() {
+    let b=bound("bonectx");
+    let q=Json.Parse(r#"{"action":"context","offset":1,"limit":3}"#);
+    Json.Set(q,"path",Json.FromString(b.path));
+    Json.Set(q,"bone",Json.FromString("link"));
+    Json.Set(q,"range",Json.Parse("[4,10]"));
+    let r=cli.dispatch(q,true); Assert(j.flag(r,"ok"));
+    let data=Json.Get(r,"result");
+    Assert(j.text(data,"mode")=="bone" && j.text(data,"filters.bone")=="link");
+    let chain=Json.Get(data,"chain_to_root");
+    Assert(Json.Len(chain)==3);
+    Assert(j.text(chain,j.at(0))=="link" && j.text(chain,j.at(1))=="hinge" && j.text(chain,j.at(2))=="base");
+    Assert(j.get_int(data,"total",0)==7 && j.get_int(data,"offset",0)==1 && j.get_int(data,"limit",0)==3);
+    Assert(j.get_int(data,"count",0)==3 && j.flag(data,"has_more") && j.get_int(data,"next_offset",0)==4);
+    Assert(j.get_int(data,"fps",0)==24 && j.get_int(data,"rows[0].frame",0)==5 && j.get_int(data,"rows[2].frame",0)==7);
+    Assert(Json.Has(j.row(Json.Get(data,"rows"),0),"speed"));
+    let filters=Json.Get(data,"filters");
+    Assert(j.get_int(Json.Get(filters,"range"),"[0]",-1)==4 && j.get_int(Json.Get(filters,"range"),"[1]",-1)==10);
+    let args:List<string> = ["context",b.path,"--bone","link","--range","4,10","--offset","1","--limit","3"];
+    Assert(Json.Stringify(cli.execute(args))==Json.Stringify(r));
+    // Last partial page omits next_offset and reports has_more:false.
+    Json.Set(q,"offset",j.idx(4));
+    let tail=cli.dispatch(q,true); Assert(j.flag(tail,"ok"));
+    let last=Json.Get(tail,"result");
+    Assert(j.get_int(last,"total",0)==7 && j.get_int(last,"count",0)==3 && !j.flag(last,"has_more"));
+    Assert(!Json.Has(last,"next_offset"));
+    Assert(j.get_int(last,"rows[0].frame",0)==8 && j.get_int(last,"rows[2].frame",0)==10);
+    // Invalid range/bone filters stay actionable.
+    Json.Set(q,"range",Json.Parse("[9,3]"));
+    let invalid=cli.dispatch(q,true);
+    Assert(j.text(invalid,"code")=="E_SELECTION" && j.text(invalid,"field")=="range");
+    Assert(j.text(invalid,"expected")!="" && j.text(invalid,"actual")!="");
+    Json.Set(q,"range",Json.Parse("[0,24]")); Json.Set(q,"material",Json.FromString("steel"));
+    let mixed=cli.dispatch(q,true);
+    Assert(j.text(mixed,"code")=="E_SELECTION" && j.text(mixed,"field")=="bone");
+}
+
+@Test fn context_material_part_and_bounds_modes_keep_paging_metadata() {
+    let dir=root("matctx"); let file=context_scene(dir);
+    let q=Json.Parse(r#"{"action":"context","material":"steel","offset":0,"limit":1}"#);
+    Json.Set(q,"path",Json.FromString(file));
+    let steel=cli.dispatch(q,true); Assert(j.flag(steel,"ok"));
+    let one=Json.Get(steel,"result");
+    Assert(j.text(one,"mode")=="material" && j.text(one,"filters.material")=="steel");
+    Assert(j.get_int(one,"total",0)==1 && j.get_int(one,"count",0)==1 && j.get_int(one,"limit",0)==1);
+    Assert(!j.flag(one,"has_more") && !Json.Has(one,"next_offset"));
+    Assert(j.text(one,"rows[0].part")=="bar" && j.text(one,"rows[0].material")=="steel");
+    Json.Set(q,"material",Json.FromString("default")); Json.Set(q,"offset",j.idx(0));
+    let firstPage=cli.dispatch(q,true); Assert(j.flag(firstPage,"ok"));
+    let fp=Json.Get(firstPage,"result");
+    Assert(j.get_int(fp,"total",0)==2 && j.get_int(fp,"count",0)==1 && j.flag(fp,"has_more"));
+    Assert(j.get_int(fp,"next_offset",0)==1 && j.text(fp,"rows[0].part")=="plate");
+    Json.Set(q,"offset",j.idx(1));
+    let secondPage=cli.dispatch(q,true); Assert(j.flag(secondPage,"ok"));
+    let sp=Json.Get(secondPage,"result");
+    Assert(j.get_int(sp,"total",0)==2 && j.get_int(sp,"count",0)==1 && !j.flag(sp,"has_more"));
+    Assert(j.text(sp,"rows[0].part")=="cap");
+    // Existing part and bounding-box behavior remains intact and composable.
+    let area=Json.Parse(r#"{"action":"context","bounds":[[18,-3,-3],[22,3,3]]}"#);
+    Json.Set(area,"path",Json.FromString(file));
+    let boxed=cli.dispatch(area,true); Assert(j.flag(boxed,"ok"));
+    Assert(j.text(boxed,"result.mode")=="bounds" && j.get_int(boxed,"result.total",0)==1);
+    Assert(j.text(boxed,"result.rows[0].part")=="cap");
+    let part=Json.Parse(r#"{"action":"context","part":"bar","limit":8}"#);
+    Json.Set(part,"path",Json.FromString(file));
+    let onePart=cli.dispatch(part,true); Assert(j.flag(onePart,"ok"));
+    Assert(j.text(onePart,"result.mode")=="part" && j.get_int(onePart,"result.total",0)==1);
+    Assert(j.text(onePart,"result.rows[0].material")=="steel");
+    let missing=Json.Parse(r#"{"action":"context","material":"absent"}"#);
+    Json.Set(missing,"path",Json.FromString(file));
+    let none=cli.dispatch(missing,true); Assert(j.flag(none,"ok"));
+    Assert(j.get_int(none,"result.total",0)==0 && j.get_int(none,"result.count",0)==0);
+    // Range requires a bone at evaluation time with structured detail.
+    let badRange=Json.Parse(r#"{"action":"context","range":[0,24]}"#);
+    Json.Set(badRange,"path",Json.FromString(file));
+    let rangeError=cli.dispatch(badRange,true);
+    Assert(j.text(rangeError,"code")=="E_SELECTION" && j.text(rangeError,"field")=="range");
+}
+
+@Test fn multi_step_dry_run_reports_dependencies_impact_budget_and_never_writes() {
+    let b=bound("budget");
+    let p=plan(b,r#"[
+        {"op":"mesh.move","part":"bar","vertices":[1],"delta":[0,0,0.25]},
+        {"op":"anim.correct","bone":"link","id":"preview_fix","frame":12,"rotation":[5,0,0]}
+    ]"#);
+    Json.Set(p,"limits",Json.Parse(r#"{"max_parts":2,"max_vertices":4,"max_faces":100,"max_frames":30}"#));
+    let dir=files.parent_of(files.abs_path(b.path));
+    let target=dir+"/preview.vproject";
+    let preview=edit.apply(b,p,true,target,false);
+    if (preview.error!="") { Io.Println(preview.code+" "+preview.error); }
+    Assert(preview.error=="" && j.flag(preview.report,"dry_run") && Json.Len(Json.Get(preview.report,"steps"))==2);
+    Assert(!files.exists(target) && !files.exists(target.Replace(".vproject",".vbuilder")));
+    Assert(!files.exists(target.Replace(".vproject",".binding.json")));
+    let deps=Json.Get(preview.report,"dependencies");
+    Assert(Json.Len(deps)>=5);
+    Assert(has_kind(deps,"revision") && has_kind(deps,"source") && has_kind(deps,"manifest"));
+    Assert(has_kind(deps,"binding") && has_kind(deps,"timeline") && has_kind(deps,"plan"));
+    for i in 0..Json.Len(deps) {
+        let dep=j.row(deps,i);
+        Assert(j.text(dep,"resource")!="" && j.text(dep,"sha256").Len()==64 && j.flag(dep,"required"));
+    }
+    let impact=Json.Get(preview.report,"impact");
+    Assert(j.get_int(impact,"parts",0)>=1 && j.get_int(impact,"vertices",0)>=1);
+    Assert(j.get_int(impact,"keys",0)>0 && j.get_int(impact,"steps",0)==2);
+    Assert(j.get_int(impact,"vertices",-1)==j.get_int(Json.Get(preview.report,"changes"),"vertices",-2));
+    let budget=Json.Get(preview.report,"budget");
+    Assert(j.flag(budget,"within") && Json.Len(Json.Get(budget,"exceeded"))==0);
+    Assert(j.get_int(budget,"limits.max_vertices",0)==4 && j.get_int(budget,"limits.max_parts",0)==2);
+    let used=j.get_int(budget,"used.vertices",0);
+    Assert(used==j.get_int(impact,"vertices",0));
+    Assert(j.get_int(budget,"remaining.max_vertices",-9)==4-used);
+    Assert(j.get_int(budget,"used.keys",0)==j.get_int(impact,"keys",0));
+    Assert(j.get_int(budget,"remaining.max_parts",-9)==2-j.get_int(impact,"parts",0));
+    // Same multi-step plan through the CLI with -o and --dry-run still refuses writes.
+    let planPath=dir+"/preview-plan.json";
+    files.write_text(planPath,Json.Stringify(p));
+    let args:List<string> = ["apply",b.path,"--plan",planPath,"-o",target,"--dry-run"];
+    let viaCli=cli.execute(args);
+    Assert(j.flag(viaCli,"ok") && j.flag(viaCli,"result.dry_run"));
+    Assert(Json.Len(Json.Get(viaCli,"result.dependencies"))>=5);
+    Assert(j.get_int(Json.Get(viaCli,"result"),"budget.used.vertices",-1)>=0);
+    Assert(!files.exists(target) && !files.exists(target.Replace(".vproject",".binding.json")));
+    // Exceeding a budget fails closed and still explains the exceeded cap.
+    let tight=plan(b,r#"[{"op":"mesh.move","part":"bar","vertices":[1],"delta":[0,0,0.25]}]"#);
+    Json.Set(tight,"limits",Json.Parse(r#"{"max_vertices":0}"#));
+    let exceeded=edit.apply(b,tight,true,"",false);
+    Assert(exceeded.code=="E_SCOPE");
+    Assert(!j.flag(Json.Get(exceeded.report,"budget"),"within"));
+    Assert(Json.Len(Json.Get(Json.Get(exceeded.report,"budget"),"exceeded"))>0);
+}
+
+@Test fn catalog_exposes_context_constraints_examples_and_error_contract() {
+    let spec=cli.spec();
+    Assert(j.text(spec,"error_schema")=="vbuilder.error/1");
+    let fields=Json.Get(spec,"errors.fields");
+    Assert(Json.Len(fields)>=12);
+    let actions=Json.Get(spec,"actions");
+    for i in 0..Json.Len(actions) {
+        let action=j.text(actions,j.at(i));
+        let entry=Json.Get(spec,"requests."+action);
+        Assert(Json.Len(Json.Get(entry,"examples"))>0);
+    }
+    let ctx=Json.Get(spec,"requests.context");
+    let props=Json.Get(ctx,"properties");
+    Assert(j.text(props,"material.description")!="" && j.text(props,"bone.description")!="");
+    Assert(j.text(props,"range.description")!="" && j.get_int(props,"range.minItems",0)==2);
+    Assert(j.text(props,"range.items.type")=="integer" && j.text(props,"limit.description")!="");
+    let bounds=Json.Get(props,"bounds");
+    Assert(j.text(bounds,"description")!="" && j.get_int(bounds,"items.minItems",0)==3);
+    Assert(j.text(bounds,"items.items.type")=="number");
+    let ex=Json.Get(ctx,"examples");
+    Assert(Json.Len(ex)>=2 && j.text(Json.Get(ex,"[0]"),"material")=="steel");
+    let boneEx=Json.Get(ex,"[1]");
+    Assert(j.text(boneEx,"bone")=="hinge" && j.get_int(Json.Get(boneEx,"range"),"[1]",-1)==24);
+    // Examples satisfy the advertised preflight schema (they fail later on missing paths, not E_USAGE).
+    for i in 0..Json.Len(ex) {
+        let sample=Json.Get(ex,j.at(i));
+        let result=cli.dispatch(sample,true);
+        Assert(j.text(result,"code")!="E_USAGE");
+    }
+}

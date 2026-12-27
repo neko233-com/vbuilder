@@ -1,0 +1,696 @@
+// M10 local nonlinear time remapping for clips and takes.
+// Schema: vbuilder.time-remap/1
+//
+// A time curve maps an output frame to a source time (seconds):
+//   {
+//     "schema": "vbuilder.time-remap/1",
+//     "fps": 30 | [30000,1001] | {"num":30000,"den":1001},
+//     "frames": 120,                    // or duration (seconds) spanning whole frames
+//     "duration": 4.0,                  // optional if frames is present; must agree
+//     "points": [
+//       {"frame":0, "source":0.0, "interp":"linear"},
+//       {"frame":30,"source":1.0, "interp":"smooth"},
+//       {"frame":120,"source":4.0,"interp":"linear"}
+//     ]
+//   }
+//
+// Control point frames are unique and strictly increasing in 0..frames.
+// Source times are monotonic non-decreasing in 0..duration. The curve must
+// start at (0,0) and end at (frames,duration) so endpoints stay exact.
+// interp on a point controls the segment leaving that point (linear by
+// default, smooth = smoothstep, step = hold until the next point).
+//
+// All operations are pure data transforms over JSON and never mutate inputs.
+import "EditJson.wang" as j;
+
+let MAX_POINTS: int32 = 10000;
+let MAX_FRAMES: int32 = 100000;
+let MAX_CHANNELS: int32 = 4096;
+let MAX_KEYS: int32 = 200000;
+let MAX_MARKERS: int32 = 100000;
+
+fn at(i:int32) -> string { return "["+ToString(i)+"]"; }
+
+fn clone_json(v:json) -> json { return Json.Parse(Json.Stringify(v)); }
+
+fn fail_json(msg:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(msg));
+    return out;
+}
+
+fn num_of(v:json) -> float64 {
+    if (Json.Type(v)=="int") { return Json.AsI64(v) as float64; }
+    return Json.AsF64(v);
+}
+
+// ---------- integer / rational fps helper ----------
+
+class Fps {
+    num: int32; den: int32; value: float64; error: string;
+}
+
+fn fps_fail(msg:string) -> Fps {
+    return new Fps { num:1, den:1, value:1.0, error:msg };
+}
+
+fn fps_make(num:int32, den:int32) -> Fps {
+    let value=(num as float64)/(den as float64);
+    return new Fps { num:num, den:den, value:value, error:"" };
+}
+
+fn parse_fps_value(v:json, label:string) -> Fps {
+    let t=Json.Type(v);
+    if (t=="int") {
+        let n=Json.AsI64(v);
+        if (n<1 || n>1000000000) { return fps_fail(label+" must be a positive integer or [num,den]"); }
+        let ni=n as int32;
+        return fps_make(ni,1);
+    }
+    if (t=="float") {
+        let f=Json.AsF64(v);
+        if (!(f>=1.0 && f<=1000000000.0)) { return fps_fail(label+" must be positive"); }
+        let r=Math.Round(f);
+        if (Math.Abs(f-r)>1e-9) { return fps_fail(label+" must be an integer or [num,den]"); }
+        let ni=r as int32;
+        return fps_make(ni,1);
+    }
+    if (t=="array") {
+        if (Json.Len(v)!=2) { return fps_fail(label+" rational must be [num,den]"); }
+        let a=Json.Get(v,at(0));
+        let b=Json.Get(v,at(1));
+        if (Json.Type(a)!="int" || Json.Type(b)!="int") { return fps_fail(label+" rational must use integer [num,den]"); }
+        let n=Json.AsI64(a);
+        let d=Json.AsI64(b);
+        if (n<1 || n>1000000000 || d<1 || d>1000000000) { return fps_fail(label+" rational must be positive"); }
+        let ni=n as int32;
+        let di=d as int32;
+        return fps_make(ni,di);
+    }
+    if (t=="object") {
+        let bad=j.fields(v,"num den");
+        if (bad!="") { return fps_fail(label+" rational "+bad); }
+        if (!Json.Has(v,"num") || !Json.Has(v,"den")) { return fps_fail(label+" rational requires num and den"); }
+        let a=Json.Get(v,"num");
+        let b=Json.Get(v,"den");
+        if (Json.Type(a)!="int" || Json.Type(b)!="int") { return fps_fail(label+" num and den must be integers"); }
+        let n=Json.AsI64(a);
+        let d=Json.AsI64(b);
+        if (n<1 || n>1000000000 || d<1 || d>1000000000) { return fps_fail(label+" rational num and den must be positive"); }
+        let ni=n as int32;
+        let di=d as int32;
+        return fps_make(ni,di);
+    }
+    return fps_fail(label+" must be a positive integer, [num,den] or num/den object");
+}
+
+pub fn fps_info(v:json) -> json {
+    let r=parse_fps_value(v,"fps");
+    if (r.error!="") { return fail_json(r.error); }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"num",Json.FromI64(r.num as int64));
+    Json.Set(out,"den",Json.FromI64(r.den as int64));
+    Json.Set(out,"fps",Json.FromF64(r.value));
+    return out;
+}
+
+pub fn curve_fps(doc:json) -> json {
+    if (Json.Type(doc)!="object" || !Json.Has(doc,"fps")) { return fail_json("curve requires fps"); }
+    return fps_info(Json.Get(doc,"fps"));
+}
+
+pub fn frame_to_time(frame:float64, fps_num:int32, fps_den:int32) -> float64 {
+    if (fps_num<=0 || fps_den<=0) { return 0.0; }
+    return frame*(fps_den as float64)/(fps_num as float64);
+}
+
+pub fn time_to_frame(t:float64, fps_num:int32, fps_den:int32) -> float64 {
+    if (fps_num<=0 || fps_den<=0) { return 0.0; }
+    return t*(fps_num as float64)/(fps_den as float64);
+}
+
+// ---------- curve parsing and validation ----------
+
+class Point {
+    frame: float64;
+    source: float64;
+    interp: string;
+}
+
+class CurveSpec {
+    ok: bool;
+    error: string;
+    fps_num: int32;
+    fps_den: int32;
+    fps: float64;
+    duration: float64;
+    frames: int32;
+    points: List<Point>;
+}
+
+fn curve_fail(msg:string) -> CurveSpec {
+    return new CurveSpec {
+        ok:false, error:msg, fps_num:1, fps_den:1, fps:1.0,
+        duration:0.0, frames:0, points:List.New()
+    };
+}
+
+fn parse_curve(doc:json) -> CurveSpec {
+    if (Json.Type(doc)!="object") { return curve_fail("curve must be an object"); }
+    let bad=j.fields(doc,"schema fps frames duration points");
+    if (bad!="") { return curve_fail("curve: "+bad); }
+    if (!Json.Has(doc,"schema") || Json.Type(Json.Get(doc,"schema"))!="string" ||
+        Json.AsString(Json.Get(doc,"schema"))!="vbuilder.time-remap/1") {
+        return curve_fail("curve requires schema vbuilder.time-remap/1");
+    }
+    if (!Json.Has(doc,"fps")) { return curve_fail("curve requires fps"); }
+    let fps=parse_fps_value(Json.Get(doc,"fps"),"fps");
+    if (fps.error!="") { return curve_fail(fps.error); }
+    let has_frames=Json.Has(doc,"frames");
+    let has_duration=Json.Has(doc,"duration");
+    if (!has_frames && !has_duration) { return curve_fail("curve requires frames or duration"); }
+    var frames:int32=0;
+    var duration:float64=0.0;
+    if (has_frames) {
+        let fv=Json.Get(doc,"frames");
+        if (!j.integer(fv,1,MAX_FRAMES)) { return curve_fail("frames must be an integer from 1 to "+ToString(MAX_FRAMES)); }
+        let fi64=Json.AsI64(fv);
+        frames=fi64 as int32;
+        duration=frame_to_time(frames as float64,fps.num,fps.den);
+    }
+    if (has_duration) {
+        let dv=Json.Get(doc,"duration");
+        if (!j.number(dv)) { return curve_fail("duration must be a finite number"); }
+        let d=num_of(dv);
+        if (d<=0.0) { return curve_fail("duration must be positive"); }
+        let raw=time_to_frame(d,fps.num,fps.den);
+        let rounded=Math.Round(raw);
+        if (Math.Abs(raw-rounded)>1e-6) { return curve_fail("duration must span a whole number of frames"); }
+        let fi=rounded as int32;
+        if (fi<1 || fi>MAX_FRAMES) { return curve_fail("duration must span 1.."+ToString(MAX_FRAMES)+" frames"); }
+        if (!has_frames) {
+            frames=fi;
+            duration=frame_to_time(frames as float64,fps.num,fps.den);
+        } else {
+            if (fi!=frames) { return curve_fail("duration does not match frames at this fps"); }
+            let expected=frame_to_time(frames as float64,fps.num,fps.den);
+            if (Math.Abs(d-expected)>1e-6) { return curve_fail("duration does not match frames at this fps"); }
+        }
+    }
+    if (!Json.Has(doc,"points")) { return curve_fail("curve requires points"); }
+    let rows=Json.Get(doc,"points");
+    if (Json.Type(rows)!="array" || Json.Len(rows)<2 || Json.Len(rows)>MAX_POINTS) {
+        return curve_fail("points must contain 2.."+ToString(MAX_POINTS)+" control points");
+    }
+    let points:List<Point> = List.New();
+    var prev_frame:float64=-1.0;
+    var prev_source:float64=-1.0;
+    for i in 0..Json.Len(rows) {
+        let row=Json.Get(rows,at(i));
+        let loc="points"+at(i);
+        if (Json.Type(row)!="object") { return curve_fail(loc+": expected an object"); }
+        let err=j.fields(row,"frame source interp");
+        if (err!="") { return curve_fail(loc+": "+err); }
+        if (!Json.Has(row,"frame")) { return curve_fail(loc+": frame is required"); }
+        let fv=Json.Get(row,"frame");
+        if (!j.integer(fv,0,frames)) { return curve_fail(loc+": frame must be a whole frame within 0.."+ToString(frames)); }
+        let fi64=Json.AsI64(fv);
+        let fr=fi64 as float64;
+        if (i>0 && fr<=prev_frame) {
+            return curve_fail(loc+": output frames must be unique and strictly increasing");
+        }
+        if (!Json.Has(row,"source")) { return curve_fail(loc+": source is required"); }
+        let sv=Json.Get(row,"source");
+        if (!j.number(sv)) { return curve_fail(loc+": source must be a finite number"); }
+        var s=num_of(sv);
+        if (s<0.0 || s>duration+1e-9) {
+            return curve_fail(loc+": source time must be within 0.."+ToString(duration));
+        }
+        if (s>duration) { s=duration; }
+        if (i>0 && s+1e-12<prev_source) {
+            return curve_fail(loc+": source times must be monotonic non-decreasing");
+        }
+        var interp="linear";
+        if (Json.Has(row,"interp")) {
+            let iv=Json.Get(row,"interp");
+            if (Json.Type(iv)!="string") { return curve_fail(loc+": interp must be a string"); }
+            interp=Json.AsString(iv);
+            if (interp!="linear" && interp!="smooth" && interp!="step") {
+                return curve_fail(loc+": interp must be linear, smooth or step");
+            }
+        }
+        prev_frame=fr;
+        prev_source=s;
+        points.Push(new Point { frame:fr, source:s, interp:interp });
+    }
+    let first=points.Get(0);
+    if (first.frame!=0.0 || first.source>1e-9) {
+        return curve_fail("curve must start at frame 0 with source time 0");
+    }
+    first.source=0.0;
+    let last=points.Get(points.Len()-1);
+    let last_frame=last.frame;
+    let last_diff=Math.Abs(last.source-duration);
+    if (last_frame!=frames as float64 || last_diff>1e-6) {
+        return curve_fail("curve must end at frame "+ToString(frames)+" with source time "+ToString(duration));
+    }
+    last.source=duration;
+    let spec=new CurveSpec {
+        ok:true, error:"",
+        fps_num:fps.num, fps_den:fps.den, fps:fps.value,
+        duration:duration, frames:frames, points:points
+    };
+    return spec;
+}
+
+pub fn validate_curve(doc:json) -> string {
+    let c=parse_curve(doc);
+    return c.error;
+}
+
+pub fn validate(doc:json) -> string { return validate_curve(doc); }
+
+// ---------- sampling ----------
+
+fn sample_spec(c:CurveSpec, frame:float64) -> float64 {
+    if (!c.ok || c.points.Len()==0) { return 0.0; }
+    let last_index=c.points.Len()-1;
+    let first=c.points.Get(0);
+    if (frame<=first.frame) { return first.source; }
+    let last=c.points.Get(last_index);
+    if (frame>=last.frame) { return last.source; }
+    for i in 0..last_index {
+        let a=c.points.Get(i);
+        let b=c.points.Get(i+1);
+        if (frame==a.frame) { return a.source; }
+        if (frame>a.frame && frame<b.frame) {
+            let span=b.frame-a.frame;
+            var w=(frame-a.frame)/span;
+            if (a.interp=="step") { return a.source; }
+            if (a.interp=="smooth") { w=w*w*(3.0-2.0*w); }
+            return a.source+(b.source-a.source)*w;
+        }
+    }
+    return last.source;
+}
+
+pub fn sample_source_time(curve:json, frame:float64) -> float64 {
+    let c=parse_curve(curve);
+    if (!c.ok) { return 0.0; }
+    return sample_spec(c,frame);
+}
+
+pub fn sample_source_frame(curve:json, frame:float64) -> float64 {
+    let c=parse_curve(curve);
+    if (!c.ok) { return 0.0; }
+    return time_to_frame(sample_spec(c,frame),c.fps_num,c.fps_den);
+}
+
+pub fn sample(curve:json, frame:float64) -> float64 {
+    return sample_source_time(curve,frame);
+}
+
+fn curve_max_error(c:CurveSpec) -> float64 {
+    var worst=0.0;
+    for i in 0..c.points.Len() {
+        let p=c.points.Get(i);
+        let sampled=sample_spec(c,p.frame);
+        let err=Math.Abs(sampled-p.source);
+        if (err>worst) { worst=err; }
+    }
+    return worst;
+}
+
+pub fn sample_all(curve:json) -> json {
+    let c=parse_curve(curve);
+    if (!c.ok) { return fail_json(c.error); }
+    let rows=Json.Array();
+    for f in 0..(c.frames+1) {
+        let fr=f as float64;
+        let source=sample_spec(c,fr);
+        let source_frame=time_to_frame(source,c.fps_num,c.fps_den);
+        let row=Json.Object();
+        Json.Set(row,"frame",Json.FromI64(f as int64));
+        Json.Set(row,"source",Json.FromF64(source));
+        Json.Set(row,"source_frame",Json.FromF64(source_frame));
+        Json.Push(rows,row);
+    }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"fps",Json.FromF64(c.fps));
+    Json.Set(out,"fps_num",Json.FromI64(c.fps_num as int64));
+    Json.Set(out,"fps_den",Json.FromI64(c.fps_den as int64));
+    Json.Set(out,"frames",Json.FromI64(c.frames as int64));
+    Json.Set(out,"duration",Json.FromF64(c.duration));
+    Json.Set(out,"max_error",Json.FromF64(curve_max_error(c)));
+    Json.Set(out,"samples",rows);
+    return out;
+}
+
+fn output_frame_for_spec(c:CurveSpec, source_time:float64) -> int32 {
+    if (source_time<-1e-9 || source_time>c.duration+1e-6) { return -1; }
+    var target=source_time;
+    if (target<0.0) { target=0.0; }
+    if (target>c.duration) { target=c.duration; }
+    if (target<=1e-9) { return 0; }
+    if (target>=c.duration-1e-9) { return c.frames; }
+    var lo=0;
+    var hi=c.frames;
+    while (lo<hi) {
+        let mid=(lo+hi)/2;
+        let sampled=sample_spec(c,mid as float64);
+        if (sampled+1e-9>=target) { hi=mid; } else { lo=mid+1; }
+    }
+    return lo;
+}
+
+pub fn output_frame_for_source(curve:json, source_time:float64) -> int32 {
+    let c=parse_curve(curve);
+    if (!c.ok) { return -1; }
+    return output_frame_for_spec(c,source_time);
+}
+
+pub fn identity_curve(fps_value:json, frames:int32) -> json {
+    let fps=parse_fps_value(fps_value,"fps");
+    if (fps.error!="" || frames<1 || frames>MAX_FRAMES) {
+        return fail_json("identity curve requires valid fps and 1.."+ToString(MAX_FRAMES)+" frames");
+    }
+    let duration=frame_to_time(frames as float64,fps.num,fps.den);
+    let points=Json.Array();
+    let p0=Json.Object();
+    Json.Set(p0,"frame",Json.FromI64(0));
+    Json.Set(p0,"source",Json.FromF64(0.0));
+    Json.Set(p0,"interp",Json.FromString("linear"));
+    Json.Push(points,p0);
+    let p1=Json.Object();
+    Json.Set(p1,"frame",Json.FromI64(frames as int64));
+    Json.Set(p1,"source",Json.FromF64(duration));
+    Json.Set(p1,"interp",Json.FromString("linear"));
+    Json.Push(points,p1);
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.time-remap/1"));
+    Json.Set(out,"fps",clone_json(fps_value));
+    Json.Set(out,"frames",Json.FromI64(frames as int64));
+    Json.Set(out,"duration",Json.FromF64(duration));
+    Json.Set(out,"points",points);
+    return out;
+}
+
+// ---------- keyed channel sampling and remap ----------
+
+class KeyRow {
+    time: float64;
+    values: List<float64>;
+}
+
+class ChannelData {
+    ok: bool;
+    error: string;
+    curve: string;
+    raw_array: bool;
+    keys: List<KeyRow>;
+}
+
+fn channel_fail(msg:string) -> ChannelData {
+    return new ChannelData { ok:false, error:msg, curve:"linear", raw_array:false, keys:List.New() };
+}
+
+fn parse_channel(ch:json, label:string, duration:float64) -> ChannelData {
+    var raw=false;
+    var keys=Json.Object();
+    var curve="linear";
+    if (Json.Type(ch)=="array") {
+        raw=true;
+        keys=ch;
+    } else if (Json.Type(ch)=="object") {
+        if (!Json.Has(ch,"keys")) { return channel_fail(label+": keys is required"); }
+        keys=Json.Get(ch,"keys");
+        if (Json.Has(ch,"curve")) {
+            let cv=Json.Get(ch,"curve");
+            if (Json.Type(cv)!="string") { return channel_fail(label+": curve must be a string"); }
+            curve=Json.AsString(cv);
+            if (curve!="linear" && curve!="smooth" && curve!="step" && curve!="cubic") {
+                return channel_fail(label+": curve must be linear, smooth, step or cubic");
+            }
+        }
+    } else {
+        return channel_fail(label+": expected a keyed channel object or keys array");
+    }
+    if (Json.Type(keys)!="array" || Json.Len(keys)<1 || Json.Len(keys)>MAX_KEYS) {
+        return channel_fail(label+": keys must contain 1.."+ToString(MAX_KEYS)+" rows");
+    }
+    let rows:List<KeyRow> = List.New();
+    var width=0;
+    var prev=-1.0;
+    for i in 0..Json.Len(keys) {
+        let row=Json.Get(keys,at(i));
+        let loc=label+": keys"+at(i);
+        if (Json.Type(row)!="array") { return channel_fail(loc+": expected an array"); }
+        let w=Json.Len(row);
+        if (w<2) { return channel_fail(loc+": expected a time column and at least one value"); }
+        if (i==0) { width=w; }
+        else if (w!=width) { return channel_fail(loc+": key width must stay consistent"); }
+        for c in 0..w {
+            if (!j.number(Json.Get(row,at(c)))) { return channel_fail(loc+": expected finite numbers"); }
+        }
+        var t=num_of(Json.Get(row,at(0)));
+        if (t<-1e-9 || t>duration+1e-6) {
+            return channel_fail(loc+": key time must be within 0.."+ToString(duration));
+        }
+        if (t<0.0) { t=0.0; }
+        if (t>duration) { t=duration; }
+        if (i>0 && t<=prev) { return channel_fail(loc+": key times must be strictly increasing"); }
+        prev=t;
+        let values:List<float64> = List.New();
+        for c in 1..w { values.Push(num_of(Json.Get(row,at(c)))); }
+        rows.Push(new KeyRow { time:t, values:values });
+    }
+    let data=new ChannelData { ok:true, error:"", curve:curve, raw_array:raw, keys:rows };
+    return data;
+}
+
+fn copy_values(src:List<float64>) -> List<float64> {
+    let out:List<float64> = List.New();
+    for i in 0..src.Len() { out.Push(src.Get(i)); }
+    return out;
+}
+
+fn sample_channel(cd:ChannelData, t:float64) -> List<float64> {
+    let n=cd.keys.Len();
+    if (n==0) {
+        let empty:List<float64> = List.New();
+        return empty;
+    }
+    let first=cd.keys.Get(0);
+    if (n==1 || t<=first.time) { return copy_values(first.values); }
+    let last=cd.keys.Get(n-1);
+    if (t>=last.time) { return copy_values(last.values); }
+    var i=0;
+    while (i+1<n && cd.keys.Get(i+1).time<=t) { i+=1; }
+    let a=cd.keys.Get(i);
+    if (Math.Abs(t-a.time)<=1e-9) { return copy_values(a.values); }
+    let b=cd.keys.Get(i+1);
+    let span=b.time-a.time;
+    var w=0.0;
+    if (span>0.0) { w=(t-a.time)/span; }
+    if (cd.curve=="step") { return copy_values(a.values); }
+    if (cd.curve=="smooth") { w=w*w*(3.0-2.0*w); }
+    let out:List<float64> = List.New();
+    let width=a.values.Len();
+    if (cd.curve=="cubic") {
+        var pidx=i;
+        if (i>0) { pidx=i-1; }
+        var qidx=i+1;
+        if (i+2<n) { qidx=i+2; }
+        let p=cd.keys.Get(pidx);
+        let q=cd.keys.Get(qidx);
+        let left=(b.time-a.time)/(b.time-p.time);
+        let right=(b.time-a.time)/(q.time-a.time);
+        let u=1.0-w;
+        for c in 0..width {
+            let pv=p.values.Get(c);
+            let av=a.values.Get(c);
+            let bv=b.values.Get(c);
+            let qv=q.values.Get(c);
+            let value=av*(1.0+2.0*w)*u*u+bv*(1.0+2.0*u)*w*w+w*u*(u*left*(bv-pv)-w*right*(qv-av));
+            out.Push(value);
+        }
+        return out;
+    }
+    for c in 0..width {
+        out.Push(a.values.Get(c)+(b.values.Get(c)-a.values.Get(c))*w);
+    }
+    return out;
+}
+
+class ChannelResult {
+    ok: bool;
+    error: string;
+    channel: json;
+    max_error: float64;
+}
+
+fn remap_one_channel(c:CurveSpec, ch:json, label:string) -> ChannelResult {
+    let cd=parse_channel(ch,label,c.duration);
+    if (cd.error!="") {
+        return new ChannelResult { ok:false, error:cd.error, channel:Json.Object(), max_error:0.0 };
+    }
+    let keys=Json.Array();
+    for f in 0..(c.frames+1) {
+        let source_time=sample_spec(c,f as float64);
+        let values=sample_channel(cd,source_time);
+        let row=Json.Array();
+        let out_time=frame_to_time(f as float64,c.fps_num,c.fps_den);
+        Json.Push(row,Json.FromF64(out_time));
+        for k in 0..values.Len() { Json.Push(row,Json.FromF64(values.Get(k))); }
+        Json.Push(keys,row);
+    }
+    var out_channel=Json.Object();
+    if (cd.raw_array) {
+        out_channel=keys;
+    } else {
+        out_channel=clone_json(ch);
+        Json.Set(out_channel,"keys",keys);
+    }
+    return new ChannelResult { ok:true, error:"", channel:out_channel, max_error:0.0 };
+}
+
+pub fn apply_channels(channels:json, curve:json) -> json {
+    let c=parse_curve(curve);
+    if (!c.ok) { return fail_json(c.error); }
+    if (Json.Type(channels)!="array" || Json.Len(channels)<1 || Json.Len(channels)>MAX_CHANNELS) {
+        return fail_json("channels must contain 1.."+ToString(MAX_CHANNELS)+" keyed channel rows");
+    }
+    let out_channels=Json.Array();
+    var worst=0.0;
+    for i in 0..Json.Len(channels) {
+        let loc="channels"+at(i);
+        let res=remap_one_channel(c,Json.Get(channels,at(i)),loc);
+        if (res.error!="") { return fail_json(res.error); }
+        if (res.max_error>worst) { worst=res.max_error; }
+        Json.Push(out_channels,res.channel);
+    }
+    var max_error=curve_max_error(c);
+    if (worst>max_error) { max_error=worst; }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"channels",out_channels);
+    Json.Set(out,"channel_count",Json.FromI64(Json.Len(channels) as int64));
+    Json.Set(out,"frames",Json.FromI64(c.frames as int64));
+    Json.Set(out,"duration",Json.FromF64(c.duration));
+    Json.Set(out,"max_error",Json.FromF64(max_error));
+    return out;
+}
+
+// ---------- timeline / take JSON remap ----------
+
+fn same_rate(a:Fps, b:Fps) -> bool {
+    let left=(a.num as int64)*(b.den as int64);
+    let right=(b.num as int64)*(a.den as int64);
+    return left==right;
+}
+
+pub fn apply_timeline(doc:json, curve:json) -> json {
+    let c=parse_curve(curve);
+    if (!c.ok) { return fail_json(c.error); }
+    if (Json.Type(doc)!="object") { return fail_json("timeline must be an object"); }
+    if (!Json.Has(doc,"schema") || Json.Type(Json.Get(doc,"schema"))!="string" ||
+        Json.AsString(Json.Get(doc,"schema"))!="vbuilder.timeline/1") {
+        return fail_json("timeline requires schema vbuilder.timeline/1");
+    }
+    if (!Json.Has(doc,"fps")) { return fail_json("timeline requires fps"); }
+    let tf=parse_fps_value(Json.Get(doc,"fps"),"timeline fps");
+    if (tf.error!="") { return fail_json(tf.error); }
+    if (!same_rate(tf,new Fps { num:c.fps_num, den:c.fps_den, value:c.fps, error:"" })) {
+        return fail_json("timeline fps does not match curve fps");
+    }
+    if (!Json.Has(doc,"duration")) { return fail_json("timeline requires duration"); }
+    let dv=Json.Get(doc,"duration");
+    if (!j.number(dv)) { return fail_json("timeline duration must be a finite number"); }
+    let td=num_of(dv);
+    if (Math.Abs(td-c.duration)>1e-6) {
+        return fail_json("timeline duration does not match curve duration");
+    }
+    let out_doc=clone_json(doc);
+    var track_count=0;
+    if (Json.Has(doc,"tracks")) {
+        let tracks=Json.Get(doc,"tracks");
+        if (Json.Type(tracks)!="array" || Json.Len(tracks)>MAX_CHANNELS) {
+            return fail_json("tracks must be an array of up to "+ToString(MAX_CHANNELS)+" rows");
+        }
+        let out_tracks=Json.Array();
+        for i in 0..Json.Len(tracks) {
+            let loc="tracks"+at(i);
+            let res=remap_one_channel(c,Json.Get(tracks,at(i)),loc);
+            if (res.error!="") { return fail_json(res.error); }
+            Json.Push(out_tracks,res.channel);
+            track_count+=1;
+        }
+        Json.Set(out_doc,"tracks",out_tracks);
+    }
+    let marker_rows=Json.Array();
+    let marker_frames=Json.Array();
+    var marker_max_error=0.0;
+    if (Json.Has(doc,"markers")) {
+        let markers=Json.Get(doc,"markers");
+        if (Json.Type(markers)!="array" || Json.Len(markers)>MAX_MARKERS) {
+            return fail_json("markers must be an array of up to "+ToString(MAX_MARKERS)+" rows");
+        }
+        let out_markers=Json.Array();
+        for i in 0..Json.Len(markers) {
+            let marker=Json.Get(markers,at(i));
+            let loc="markers"+at(i);
+            if (Json.Type(marker)!="object") { return fail_json(loc+": expected an object"); }
+            let err=j.fields(marker,"name time");
+            if (err!="") { return fail_json(loc+": "+err); }
+            if (!Json.Has(marker,"name") || Json.Type(Json.Get(marker,"name"))!="string") {
+                return fail_json(loc+": name must be a string");
+            }
+            if (!Json.Has(marker,"time")) { return fail_json(loc+": time is required"); }
+            let mtv=Json.Get(marker,"time");
+            if (!j.number(mtv)) { return fail_json(loc+": time must be a finite number"); }
+            var mt=num_of(mtv);
+            if (mt<-1e-9 || mt>c.duration+1e-6) {
+                return fail_json(loc+": time must be within clip duration");
+            }
+            if (mt<0.0) { mt=0.0; }
+            if (mt>c.duration) { mt=c.duration; }
+            let frame=output_frame_for_spec(c,mt);
+            if (frame<0) { return fail_json(loc+": source time cannot be mapped"); }
+            let new_time=frame_to_time(frame as float64,c.fps_num,c.fps_den);
+            let out_marker=clone_json(marker);
+            Json.Set(out_marker,"time",Json.FromF64(new_time));
+            Json.Push(out_markers,out_marker);
+            let source_frame=time_to_frame(mt,c.fps_num,c.fps_den);
+            let row=Json.Object();
+            Json.Set(row,"index",Json.FromI64(i as int64));
+            Json.Set(row,"name",Json.Get(marker,"name"));
+            Json.Set(row,"source_time",Json.FromF64(mt));
+            Json.Set(row,"source_frame",Json.FromF64(source_frame));
+            Json.Set(row,"frame",Json.FromI64(frame as int64));
+            Json.Set(row,"time",Json.FromF64(new_time));
+            Json.Push(marker_rows,row);
+            Json.Push(marker_frames,Json.FromI64(frame as int64));
+            let residual=Math.Abs(sample_spec(c,frame as float64)-mt);
+            if (residual>marker_max_error) { marker_max_error=residual; }
+        }
+        Json.Set(out_doc,"markers",out_markers);
+    }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"timeline",out_doc);
+    Json.Set(out,"max_error",Json.FromF64(curve_max_error(c)));
+    Json.Set(out,"frames",Json.FromI64(c.frames as int64));
+    Json.Set(out,"duration",Json.FromF64(c.duration));
+    Json.Set(out,"tracks",Json.FromI64(track_count as int64));
+    Json.Set(out,"markers",marker_rows);
+    Json.Set(out,"marker_frames",marker_frames);
+    Json.Set(out,"marker_max_error",Json.FromF64(marker_max_error));
+    return out;
+}

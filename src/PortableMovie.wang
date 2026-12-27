@@ -1,0 +1,113 @@
+// Wang-only AVC fallback. I_PCM blocks preserve every quantized 4:2:0 sample;
+// unchanged blocks use P_Skip against the previous frame. This is intentionally
+// low-complexity and much larger than a platform motion-compensated encode.
+import "AvcBits.wang" as avc;
+import binary;
+import "Mp4Index.wang" as mp4;
+import "Mp4Mux.wang" as mux;
+import "MovieFile.wang" as io;
+
+fn y(rgb:int64) -> int32 {
+    return ((66*(rgb/65536)+129*(rgb/256%256)+25*(rgb%256)+128)/256+16) as int32;
+}
+
+pub class Writer {
+    file:io.Stream; info:mp4.Index;
+    num:int32; den:int32; gop:int32; columns:int32; rows:int32;
+    nal:avc.Nal; pcm:bytes; previous:bytes; error:string;
+
+    pub fn open(path:string,width:int32,height:int32,num:int32,den:int32) -> bool {
+        if (width<16 || height<16 || width>4096 || height>4096 || width%2!=0 || height%2!=0 ||
+            num<1 || num>120000 || den<1 || den>1001 || num<den || num>120*den) {
+            self.error="expected even dimensions and 1..120 fps"; return false;
+        }
+        if (!Ptr.IsNull(self.file.handle)) { self.error="writer already active"; return false; }
+        self.file=io.stream(); self.info=mp4.empty(); self.error="";
+        if (!self.file.open(path,true)) { self.error=self.file.error; return false; }
+        self.info.width=width; self.info.height=height;
+        self.num=num; self.den=den; self.gop=(num*2+den-1)/den;
+        self.columns=(width+15)/16; self.rows=(height+15)/16;
+        let blocks=self.columns*self.rows;
+        if (self.pcm.Len()<384*blocks) {
+            self.pcm=Bytes.New(384*blocks); self.previous=Bytes.New(384*blocks);
+            self.nal=avc.nal(512+blocks*400);
+        }
+        self.info.description=avc.description(width,height,num,den);
+        if (!self.file.write(mux.ftyp()) || !self.file.write(mux.media_header(0))) {
+            self.error="cannot write reel header"; return false;
+        }
+        return true;
+    }
+
+    // Co-sited 16x16 luma and 8x8 chroma planes for one macroblock.
+    // RGB32 pixels are top-down. Replicate the edge outside the crop.
+    fn block(pixels:ptr,bx:int32,by:int32,p:int32) {
+        let w=self.info.width; let h=self.info.height;
+        for v in 0..8 {
+            var py=16*by+2*v; if (py>=h) { py=h-2; }
+            for u in 0..8 {
+                var px=16*bx+2*u; if (px>=w) { px=w-2; }
+                let ptr0=Ptr.Add(pixels,4*(py*w+px)); let ptr1=Ptr.Add(ptr0,4*w);
+                let a=Ptr.LoadI32(ptr0)+16777216; let b=Ptr.LoadI32(Ptr.Add(ptr0,4))+16777216;
+                let c=Ptr.LoadI32(ptr1)+16777216; let d=Ptr.LoadI32(Ptr.Add(ptr1,4))+16777216;
+                let q=p+32*v+2*u;
+                self.pcm[q]=y(a); self.pcm[q+1]=y(b); self.pcm[q+16]=y(c); self.pcm[q+17]=y(d);
+                let r=a/65536+b/65536+c/65536+d/65536;
+                let g=a/256%256+b/256%256+c/256%256+d/256%256;
+                let blue=a%256+b%256+c%256+d%256;
+                self.pcm[p+256+v*8+u]=((131584+112*blue-38*r-74*g)/1024) as int32;
+                self.pcm[p+320+v*8+u]=((131584+112*r-94*g-18*blue)/1024) as int32;
+            }
+        }
+    }
+
+    fn repeat_block(p:int32) -> bool {
+        for i in p..p+384 { if (self.pcm[i]!=self.previous[i]) { return false; } }
+        return true;
+    }
+
+    pub fn push(pixels:ptr) -> bool {
+        if (self.error!="" || Ptr.IsNull(pixels) || self.gop<1) { return false; }
+        let n=self.info.frames(); let key=n%self.gop==0;
+        self.nal.slice(key,n%self.gop%16,n/self.gop%2);
+        var p=0; var skip=0;
+        for v in 0..self.rows {
+            for u in 0..self.columns {
+                self.block(pixels,u,v,p);
+                if (!key && self.repeat_block(p)) { skip+=1; }
+                else {
+                    self.nal.raw_block(self.pcm,p,key,skip);
+                    binary.copy(self.previous,p,self.pcm,p,384); skip=0;
+                }
+                p+=384;
+            }
+        }
+        if (skip>0) { self.nal.ue(skip); }
+        self.nal.trailing();
+        if (!self.file.write_n(self.nal.data,self.nal.pos)) { self.error="cannot write AVC sample"; return false; }
+        if (key) { self.info.sync.Push(n+1); }
+        self.info.sizes.Push(self.nal.pos);
+        return true;
+    }
+
+    pub fn close(finish:bool) {
+        if (finish && self.error=="") {
+            let length=self.file.size-48;
+            if (length<=0 || self.info.frames()==0) { self.error="empty reel"; }
+            else {
+                self.info.chunks.Push(new mp4.Chunk {start:48,size:length,samples:self.info.frames()});
+                let index=mux.movie_at(self.info,self.num,self.den,false);
+                if (index.Len()==0 || !self.file.write(index) || !self.file.seek(32) || !self.file.write(mux.media_header(length))) {
+                    self.error="cannot finalize AVC movie";
+                }
+            }
+        }
+        self.file.close();
+        if (self.file.error!="") { self.error=self.file.error; }
+    }
+}
+
+pub fn writer() -> Writer {
+    return new Writer {file:io.stream(),info:mp4.empty(),num:0,den:1,gop:0,columns:0,rows:0,
+        nal:avc.nal(16),pcm:Bytes.New(0),previous:Bytes.New(0),error:""};
+}

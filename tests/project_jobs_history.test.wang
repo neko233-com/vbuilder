@@ -1,0 +1,455 @@
+import "../src/ProjectFile.wang" as project;
+import "../src/ProjectPlan.wang" as plan;
+import "../src/Project.wang" as cli;
+import "../src/ProjectBatch.wang" as batch;
+import "../src/ProjectHistory.wang" as history;
+import "../src/ProjectRevision.wang" as rev;
+import "../src/ProjectRecovery.wang" as recovery;
+import "../src/BuildJobs.wang" as jobs;
+import "../src/FsUtil.wang" as files;
+import "../src/EditJson.wang" as j;
+import "../src/Script.wang" as script;
+import "../src/Binding.wang" as binding;
+import "../src/Mcp.wang" as mcp;
+import "../src/EditorState.wang" as editor;
+
+fn main() {}
+
+fn root(label:string) -> string {
+    return "build/test-out/jobs_history/"+label+"/"+ToString(Time.NowMs())+"/";
+}
+
+fn write_two_sources(label:string) -> string {
+    let dir=root(label);
+    files.write_text(dir+"a.vbuilder",r#"part "alpha" = box(width=2, depth=3, height=4)"#+"\n");
+    files.write_text(dir+"b.vbuilder",r#"part "beta" = sphere(radius=2)"#+"\n");
+    files.write_text(dir+"project.vproject",r#"{"schema":"vbuilder.project/1","name":"Jobs","sources":[],"sceneSources":["a.vbuilder","b.vbuilder"],"outDir":"dist"}"#);
+    return dir+"project.vproject";
+}
+
+fn artifact_row(rows:json,source:string,kind:string) -> json {
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (j.text(r,"source")==source && j.text(r,"type")==kind) { return Json.Parse(Json.Stringify(r)); }
+    }
+    return Json.Null();
+}
+
+fn output_action(plan_doc:json,source:string,kind:string) -> string {
+    let outs=Json.Get(plan_doc,"outputs");
+    for i in 0..Json.Len(outs) {
+        let r=j.row(outs,i);
+        if (j.text(r,"source")==source && j.text(r,"type")==kind) { return j.text(r,"action"); }
+    }
+    return "";
+}
+
+fn result_file_text(rows:json,target:string) -> string {
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (project.key(j.text(r,"path"))==project.key(target)) { return j.text(r,"sha256"); }
+    }
+    return "";
+}
+
+fn has_scope(analysis:json,name:string) -> bool {
+    let scopes=Json.Get(analysis,"scopes");
+    for i in 0..Json.Len(scopes) { if (Json.AsString(j.row(scopes,i))==name) { return true; } }
+    return false;
+}
+
+fn has_category(analysis:json,name:string) -> bool {
+    let cats=Json.Get(analysis,"categories");
+    for i in 0..Json.Len(cats) { if (Json.AsString(j.row(cats,i))==name) { return true; } }
+    return false;
+}
+
+fn category_has_scope(analysis:json,category:string,scope:string) -> bool {
+    let rows=Json.Get(analysis,"changes");
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (j.text(r,"category")!=category) { continue; }
+        let scopes=Json.Get(r,"scopes");
+        for k in 0..Json.Len(scopes) {
+            if (Json.AsString(j.row(scopes,k))==scope) { return true; }
+        }
+    }
+    return false;
+}
+
+@Test fn cancel_during_partial_staging_cleans_unverified_and_resumes_objects() {
+    let file=write_two_sources("cancel");
+    let m=project.read(file);
+    let o=plan.options("build",[file,"--job","stage1","--json"],true);
+    let p=plan.make(m,o);
+    Assert(p.code=="");
+    let run=batch.run_with(m,o,p,Json.Array(),2,0);
+    Assert(run.code=="E_CANCELED" && run.error!="" && !files.exists(p.receipt));
+    let status=jobs.control("progress",[p.dir,"stage1"]);
+    let job=Json.Get(status,"status");
+    Assert(j.text(job,"phase")=="canceled" && !j.flag(job,"cancelable") && j.get_int(job,"completed",-1)==0);
+    let arts=Json.Get(job,"artifacts");
+    Assert(Json.Len(arts)==1 && j.text(j.row(arts,0),"leaf")=="a.glb");
+    let old_version=j.text(j.row(arts,0),"version");
+    let kept=j.text(j.row(arts,0),"published");
+    Assert(files.exists(kept));
+    let discarded=plan.published(p.dir,old_version,"a.png");
+    Assert(!files.exists(discarded));
+    let resumed=cli.run_project("build",[file,"--job","stage2","--continue-from","stage1","--json"],true);
+    Assert(resumed.ok);
+    let doc=Json.Parse(resumed.json_text);
+    Assert(j.flag(doc,"ok") && Json.Len(Json.Get(doc,"artifacts"))==4);
+    Assert(j.flag(Json.Get(doc,"delivery_audit"),"ok"));
+    let st2=jobs.control("progress",[p.dir,"stage2"]);
+    let job2=Json.Get(st2,"status");
+    Assert(j.text(job2,"phase")=="done" && j.get_int(job2,"completed",-1)==2 && j.get_int(job2,"continued",-1)==1);
+    let arts2=Json.Get(job2,"artifacts");
+    Assert(j.text(j.row(arts2,0),"version")==old_version);
+    Assert(j.text(j.row(arts2,1),"version")!=old_version);
+}
+
+@Test fn timeout_retry_is_idempotent_and_skips_completed_sources() {
+    let file=write_two_sources("timeout");
+    let m=project.read(file);
+    let o=plan.options("build",[file,"--job","tm1","--no-render","--json"],true);
+    let p=plan.make(m,o);
+    Assert(p.code=="");
+    let run=batch.run_with(m,o,p,Json.Array(),0,2);
+    Assert(run.code=="E_TIMEOUT" && !files.exists(p.receipt));
+    let first=Json.Get(jobs.control("progress",[p.dir,"tm1"]),"status");
+    Assert(j.text(first,"phase")=="timed_out" && j.get_int(first,"completed",-1)==1);
+    let arts=Json.Get(first,"artifacts");
+    Assert(Json.Len(arts)==1 && j.text(j.row(arts,0),"source")=="a.vbuilder");
+    let kept_version=j.text(j.row(arts,0),"version");
+    Assert(files.exists(j.text(j.row(arts,0),"published")));
+    Assert(!files.exists(plan.published(p.dir,kept_version,"b.glb")));
+    let retry=cli.run_project("build",[file,"--job","tm2","--continue-from","tm1","--no-render","--json"],true);
+    Assert(retry.ok);
+    let doc=Json.Parse(retry.json_text);
+    Assert(j.flag(doc,"ok") && j.get_int(doc,"exported",-1)==1 && Json.Len(Json.Get(doc,"artifacts"))==2);
+    let results=Json.Get(doc,"results");
+    Assert(Json.Len(results)==2 && j.flag(j.row(results,0),"reused") && !j.flag(j.row(results,1),"reused"));
+    let second=Json.Get(jobs.control("progress",[p.dir,"tm2"]),"status");
+    Assert(j.text(second,"phase")=="done" && j.get_int(second,"completed",-1)==2 && j.get_int(second,"continued",-1)==1);
+    let second_arts=Json.Get(second,"artifacts");
+    Assert(j.text(j.row(second_arts,0),"version")==kept_version);
+    Assert(j.text(j.row(second_arts,1),"version")!=kept_version);
+    let again=cli.run_project("build",[file,"--no-render","--json"],true);
+    Assert(again.ok);
+    let again_doc=Json.Parse(again.json_text);
+    Assert(j.flag(again_doc,"ok") && j.get_int(again_doc,"exported",-1)==0);
+    let clean=cli.run_project("build",[file,"--no-render","--out",p.dir+"-fresh","--json"],true);
+    Assert(clean.ok);
+    let clean_doc=Json.Parse(clean.json_text);
+    let hashes_a=Json.Get(doc,"artifacts"); let hashes_b=Json.Get(clean_doc,"artifacts");
+    Assert(Json.Len(hashes_a)==Json.Len(hashes_b));
+    for i in 0..Json.Len(hashes_a) {
+        Assert(j.text(j.row(hashes_a,i),"sha256")==j.text(j.row(hashes_b,i),"sha256"));
+    }
+}
+
+@Test fn material_only_incremental_build_skips_unaffected_outputs() {
+    let dir=root("material");
+    files.write_text(dir+"a.vbuilder",r##"part "box" = box(width=2, depth=3, height=4) |> material("plastic", color="#ff0000")
+"##);
+    files.write_text(dir+"b.vbuilder",r##"part "ball" = sphere(radius=2) |> material("plastic", color="#00ff00")
+"##);
+    files.write_text(dir+"take.timeline.json",r#"{"schema":"vbuilder.timeline/1","name":"take","fps":30,"duration":2,"strips":[{"clip":"idle","start":0,"duration":2}],"markers":[{"name":"cue","time":1}]}"#);
+    files.write_bytes(dir+"paper-a.png",files.read_bytes("demo/screenshots/game.png"));
+    files.write_bytes(dir+"paper-b.png",files.read_bytes("demo/screenshots/game.png"));
+    files.write_text(dir+"project.vproject",r#"{"schema":"vbuilder.project/1","name":"MaterialCache","sources":["a.vbuilder","b.vbuilder"],"assetLinks":[{"source":"a.vbuilder","timeline":"take.timeline.json","textureFiles":["paper-a.png"]},{"source":"b.vbuilder","timeline":"take.timeline.json","textureFiles":["paper-b.png"]}],"outDir":"dist"}"#);
+    let file=dir+"project.vproject";
+    let out1=dir+"out-one";
+    let first=cli.run_project("build",[file,"--out",out1,"--gltf","--events","--textures","--size","64x64","--json"],true);
+    Assert(first.ok);
+    let first_doc=Json.Parse(first.json_text);
+    Assert(j.flag(first_doc,"ok") && j.get_int(first_doc,"exported",-1)==2);
+    let first_plan=Json.Get(first_doc,"plan");
+    Assert(output_action(first_plan,"a.vbuilder","glb")=="create");
+    files.write_text(dir+"a.vbuilder",r##"part "box" = box(width=2, depth=3, height=4) |> material("plastic", color="#0000ff")
+"##);
+    let second=cli.run_project("build",[file,"--out",out1,"--gltf","--events","--textures","--size","64x64","--json"],true);
+    Assert(second.ok);
+    let second_doc=Json.Parse(second.json_text);
+    Assert(j.flag(second_doc,"ok") && j.get_int(second_doc,"exported",-1)==1);
+    let p2=Json.Get(second_doc,"plan");
+    Assert(output_action(p2,"a.vbuilder","glb")=="replace");
+    Assert(output_action(p2,"a.vbuilder","png")=="replace");
+    Assert(output_action(p2,"a.vbuilder","gltf")=="replace");
+    Assert(output_action(p2,"a.vbuilder","bin")=="replace");
+    Assert(output_action(p2,"a.vbuilder","events")=="skip");
+    Assert(output_action(p2,"a.vbuilder","texture")=="skip");
+    Assert(output_action(p2,"b.vbuilder","glb")=="skip");
+    Assert(output_action(p2,"b.vbuilder","png")=="skip");
+    Assert(output_action(p2,"b.vbuilder","events")=="skip");
+    Assert(output_action(p2,"b.vbuilder","texture")=="skip");
+    let clean=cli.run_project("build",[file,"--out",dir+"out-clean","--gltf","--events","--textures","--size","64x64","--json"],true);
+    Assert(clean.ok);
+    let clean_doc=Json.Parse(clean.json_text);
+    let ua=Json.Get(second_doc,"artifacts"); let cb=Json.Get(clean_doc,"artifacts");
+    Assert(Json.Len(ua)==Json.Len(cb));
+    for i in 0..Json.Len(ua) {
+        Assert(j.text(j.row(ua,i),"sha256")==j.text(j.row(cb,i),"sha256"));
+    }
+    let ev_a=artifact_row(ua,"a.vbuilder","events");
+    let ev_c=artifact_row(cb,"a.vbuilder","events");
+    Assert(j.text(ev_a,"sha256")==j.text(ev_c,"sha256"));
+    let tex_a=artifact_row(ua,"a.vbuilder","texture");
+    let tex_c=artifact_row(cb,"a.vbuilder","texture");
+    Assert(j.text(tex_a,"sha256")==j.text(tex_c,"sha256"));
+}
+
+@Test fn dependency_scope_analysis_distinguishes_material_rig_reference_review_export() {
+    let dir=root("scopes");
+    let source=r##"part "bar" = box(width=2, depth=1, height=1) |> material(color="#ff0000")
+"##;
+    files.write_text(dir+"scene.vbuilder",source);
+    files.write_text(dir+"scene.binding.json",r#"{"schema":"vbuilder.binding/1","unit":"cm","kind":"custom","bones":[{"name":"root","head":[0,0,0],"tail":[0,0,1]}],"skins":[{"part":"bar","geometry_sha256":"x","rigid":"root"}]}"#);
+    files.write_text(dir+"scene.timeline.json",r#"{"schema":"vbuilder.timeline/1","name":"take","fps":30,"duration":1,"tracks":[]}"#);
+    files.write_text(dir+"art/scene.views.json",r#"{"schema":"vbuilder.views/1","frame":"ref-1"}"#);
+    files.write_text(dir+"review/scene.review.json",r#"{"schema":"vbuilder.review/1","note":"review-1"}"#);
+    let manifest=r#"{"schema":"vbuilder.project/1","name":"Scopes","sources":["scene.vbuilder"],"binding":"scene.binding.json","timeline":"scene.timeline.json","referenceViews":"art/scene.views.json","artReview":"review/scene.review.json","exportPreset":"unity","outDir":"dist"}"#;
+    files.write_text(dir+"project.vproject",manifest);
+    let file=dir+"project.vproject";
+    let base=rev.read(file);
+    Assert(base.error=="");
+
+    files.write_text(dir+"scene.vbuilder",r##"part "bar" = box(width=2, depth=1, height=1) |> material(color="#0000ff")
+"##);
+    let material=rev.analyze(base,rev.read(file));
+    Assert(j.flag(material,"ok") && j.flag(material,"changed"));
+    Assert(category_has_scope(material,"material","material") && category_has_scope(material,"material","render") && category_has_scope(material,"material","static_export"));
+    Assert(!has_category(material,"geometry") && !has_scope(material,"rig") && !has_scope(material,"reference") && !has_scope(material,"review") && !has_scope(material,"export_settings"));
+
+    files.write_text(dir+"scene.vbuilder",r#"part "bar" = box(width=3, depth=1, height=1)"#+"\n");
+    let moved=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(moved,"geometry","geometry") && category_has_scope(moved,"geometry","binding") && !category_has_scope(moved,"geometry","material"));
+    files.write_text(dir+"scene.vbuilder",source);
+
+    files.write_text(dir+"scene.binding.json",r#"{"schema":"vbuilder.binding/1","unit":"cm","kind":"custom","bones":[{"name":"root","head":[0,0,0],"tail":[0,0,2]}],"skins":[{"part":"bar","geometry_sha256":"x","rigid":"root"}]}"#);
+    let rig_only=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(rig_only,"rig","rig") && category_has_scope(rig_only,"rig","pose") && !category_has_scope(rig_only,"rig","weights"));
+    files.write_text(dir+"scene.binding.json",r#"{"schema":"vbuilder.binding/1","unit":"cm","kind":"custom","bones":[{"name":"root","head":[0,0,0],"tail":[0,0,1]}],"skins":[{"part":"bar","geometry_sha256":"x","rows":[["root",1]]}]}"#);
+    let weights_only=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(weights_only,"rig","weights") && category_has_scope(weights_only,"rig","skin") && !category_has_scope(weights_only,"rig","rig"));
+    files.write_text(dir+"scene.binding.json",r#"{"schema":"vbuilder.binding/1","unit":"cm","kind":"custom","bones":[{"name":"root","head":[0,0,0],"tail":[0,0,1]}],"skins":[{"part":"bar","geometry_sha256":"x","rigid":"root"}]}"#);
+
+    files.write_text(dir+"art/scene.views.json",r#"{"schema":"vbuilder.views/1","frame":"ref-2"}"#);
+    let reference=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(reference,"reference","reference") && !has_scope(reference,"material") && !has_scope(reference,"rig") && !has_scope(reference,"review"));
+    files.write_text(dir+"art/scene.views.json",r#"{"schema":"vbuilder.views/1","frame":"ref-1"}"#);
+
+    files.write_text(dir+"review/scene.review.json",r#"{"schema":"vbuilder.review/1","note":"review-2"}"#);
+    let review=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(review,"review","review") && category_has_scope(review,"review","approval") && !has_scope(review,"geometry"));
+    files.write_text(dir+"review/scene.review.json",r#"{"schema":"vbuilder.review/1","note":"review-1"}"#);
+
+    files.write_text(dir+"project.vproject",r#"{"schema":"vbuilder.project/1","name":"Scopes","sources":["scene.vbuilder"],"binding":"scene.binding.json","timeline":"scene.timeline.json","referenceViews":"art/scene.views.json","artReview":"review/scene.review.json","exportPreset":"unreal","outDir":"dist"}"#);
+    let exp=rev.analyze(base,rev.read(file));
+    Assert(category_has_scope(exp,"export-setting","export_settings") && category_has_scope(exp,"export-setting","delivery"));
+    Assert(!has_scope(exp,"material") && !has_scope(exp,"geometry"));
+}
+
+@Test fn history_segmented_log_checkpoint_replay_and_dependency_scopes() {
+    let dir=root("history_log");
+    let file=dir+"project.vproject";
+    files.write_text(file,r#"{"schema":"vbuilder.project/1","name":"Log","sceneSources":["scene.vbuilder"],"outDir":"dist"}"#);
+    let revs:List<string> = List.New();
+    var n=10;
+    while (n<=14) {
+        files.write_text(dir+"scene.vbuilder",r#"part "plate" = box(width="#+ToString(n as int64)+r#", depth=8, height=6)"#+"\n");
+        let dry=history.execute("snapshot",[file,"--dry-run","--json"]);
+        Assert(j.flag(dry,"ok"));
+        if (revs.Len()>0) {
+            Assert(Json.Has(dry,"dependency_scopes"));
+            Assert(has_scope(Json.Get(dry,"dependency_scopes"),"geometry"));
+        }
+        let snap=history.execute("snapshot",[file,"--expect-source",j.text(dry,"source_sha256"),"--json"]);
+        Assert(j.flag(snap,"ok"));
+        revs.Push(j.text(snap,"revision"));
+        n+=1;
+    }
+    let hroot=history.root_for(file);
+    Assert(files.exists(hroot+"/log/segment-000000.json") && files.exists(hroot+"/log/segment-000001.json"));
+    Assert(files.exists(hroot+"/checkpoints/checkpoint-"+revs.Get(3)+".json"));
+    Assert(!files.exists(hroot+"/checkpoints/checkpoint-"+revs.Get(4)+".json"));
+    let v2=history.replay(hroot,revs.Get(1));
+    Assert(j.flag(v2,"ok") && j.text(v2,"source")=="log" && j.text(v2,"checkpoint_revision")=="");
+    Assert(Json.Len(Json.Get(v2,"files"))==2);
+    let row=Json.Get(v2,"files");
+    var found=false;
+    let expected2=Crypto.Sha256(r#"part "plate" = box(width=11, depth=8, height=6)"#+"\n");
+    for i in 0..Json.Len(row) {
+        if (j.text(j.row(row,i),"path")=="scene.vbuilder" && j.text(j.row(row,i),"sha256")==expected2) { found=true; }
+    }
+    Assert(found);
+    let v4=history.replay(hroot,revs.Get(3));
+    Assert(j.flag(v4,"ok") && j.text(v4,"source")=="checkpoint" && j.text(v4,"checkpoint_revision")==revs.Get(3));
+    let v5=history.replay(hroot,revs.Get(4));
+    Assert(j.flag(v5,"ok") && j.text(v5,"source")=="checkpoint+log" && j.text(v5,"checkpoint_revision")==revs.Get(3));
+    let expected5=Crypto.Sha256(r#"part "plate" = box(width=14, depth=8, height=6)"#+"\n");
+    let rows5=Json.Get(v5,"files");
+    var found5=false;
+    for i in 0..Json.Len(rows5) {
+        if (j.text(j.row(rows5,i),"path")=="scene.vbuilder" && j.text(j.row(rows5,i),"sha256")==expected5) { found5=true; }
+    }
+    Assert(found5);
+    let bad=history.replay(hroot,"0000000000000000000000000000000000000000000000000000000000000000");
+    Assert(!j.flag(bad,"ok") && j.text(bad,"code")=="E_HISTORY");
+    let listed=history.execute("history",[file,"--limit","10","--json"]);
+    Assert(j.flag(listed,"ok") && Json.Len(Json.Get(listed,"history"))==5);
+}
+
+fn rig_source() -> string { return r#"units("cm")"#+"\n"+r#"part "bar" = box(width=26, depth=6, height=10)"#+"\n"; }
+
+fn rig_binding(source:string,bones_json:string,weight_mode:string) -> string {
+    let sc=script.eval_script(source,false);
+    let parts=sc.selected_parts(false);
+    let b=binding.empty();
+    Assert(b.skeleton(Json.Parse(bones_json),"custom")=="");
+    if (weight_mode=="rigid") { Assert(b.start(parts,"rigid","link",1)==""); }
+    else { Assert(b.start(parts,"nearest","",2)==""); }
+    return Json.Stringify(binding.document(b.r,parts,sc.unit));
+}
+
+fn pose_take(angle:int64) -> string {
+    return r#"{"schema":"vbuilder.timeline/1","name":"pose","fps":10,"duration":1,"tracks":[{"id":"swing","bone":"hinge","keys":[[0,0,0,0],[1,0,0,"#+ToString(angle)+r#"]]}]}"#;
+}
+
+@Test fn rig_and_weight_edit_is_one_undo_step_restoring_pose_and_references() {
+    let dir=root("rig_history");
+    let file=dir+"project.vproject";
+    let source=rig_source();
+    let joints1=r#"[{"name":"base","head":[0,0,0],"tail":[0,0,10]},{"name":"hinge","parent":"base","head":[0,0,10],"tail":[10,0,10]},{"name":"link","parent":"hinge","head":[10,0,10],"tail":[20,0,10]},{"name":"tip","parent":"link","head":[20,0,10],"tail":[22,0,10]}]"#;
+    let joints2=r#"[{"name":"base","head":[0,0,0],"tail":[0,0,12]},{"name":"hinge","parent":"base","head":[0,0,12],"tail":[10,0,10]},{"name":"link","parent":"hinge","head":[10,0,10],"tail":[20,0,10]},{"name":"tip","parent":"link","head":[20,0,10],"tail":[24,0,10]}]"#;
+    let bind1=rig_binding(source,joints1,"nearest");
+    let bind2=rig_binding(source,joints2,"rigid");
+    let take1=pose_take(10);
+    let take2=pose_take(45);
+    let views1=r#"{"schema":"vbuilder.views/1","label":"ref-v1"}"#;
+    let views2=r#"{"schema":"vbuilder.views/1","label":"ref-v2"}"#;
+    files.write_text(dir+"scene.vbuilder",source);
+    files.write_text(dir+"scene.binding.json",bind1);
+    files.write_text(dir+"pose.timeline.json",take1);
+    files.write_text(dir+"scene.views.json",views1);
+    files.write_text(file,r#"{"schema":"vbuilder.project/1","name":"Rig","sceneSources":["scene.vbuilder"],"binding":"scene.binding.json","timeline":"pose.timeline.json","referenceViews":"scene.views.json","outDir":"dist"}"#);
+    let d1=history.execute("snapshot",[file,"--dry-run","--json"]);
+    Assert(j.flag(d1,"ok"));
+    let s1=history.execute("snapshot",[file,"--expect-source",j.text(d1,"source_sha256"),"--json"]);
+    Assert(j.flag(s1,"ok"));
+    let v1=j.text(s1,"revision");
+    files.write_text(dir+"scene.binding.json",bind2);
+    files.write_text(dir+"pose.timeline.json",take2);
+    files.write_text(dir+"scene.views.json",views2);
+    let d2=history.execute("snapshot",[file,"--dry-run","--json"]);
+    Assert(j.flag(d2,"ok"));
+    let scopes=Json.Get(d2,"dependency_scopes");
+    Assert(category_has_scope(scopes,"rig","rig") && category_has_scope(scopes,"rig","weights") && has_category(scopes,"animation") && has_category(scopes,"reference"));
+    let s2=history.execute("snapshot",[file,"--expect-source",j.text(d2,"source_sha256"),"--json"]);
+    Assert(j.flag(s2,"ok"));
+    let v2=j.text(s2,"revision");
+    let undo=history.execute("undo",[file,"--dry-run","--json"]);
+    Assert(j.flag(undo,"ok") && j.text(undo,"revision")==v1);
+    let undo_files=Json.Get(undo,"result_files");
+    Assert(result_file_text(undo_files,"scene.binding.json")==Crypto.Sha256(bind1));
+    Assert(result_file_text(undo_files,"pose.timeline.json")==Crypto.Sha256(take1));
+    Assert(result_file_text(undo_files,"scene.views.json")==Crypto.Sha256(views1));
+    let u=history.execute("undo",[file,"--expect-source",j.text(undo,"source_sha256"),"--json"]);
+    Assert(j.flag(u,"ok"));
+    Assert(files.read_text(dir+"pose.timeline.json")==take2);
+    let restore=history.execute("restore",[file,"--dry-run","--json"]);
+    Assert(j.flag(restore,"ok") && j.text(restore,"revision")==v1);
+    let restored=history.execute("restore",[file,"--expect-source",j.text(restore,"source_sha256"),"-o",dir+"restored/rig.vproject","--json"]);
+    Assert(j.flag(restored,"ok"));
+    Assert(files.read_text(dir+"restored/scene.binding.json")==bind1);
+    Assert(files.read_text(dir+"restored/pose.timeline.json")==take1);
+    Assert(files.read_text(dir+"restored/scene.views.json")==views1);
+    let redo=history.execute("redo",[file,"--dry-run","--json"]);
+    Assert(j.flag(redo,"ok") && j.text(redo,"revision")==v2);
+    let r=history.execute("redo",[file,"--expect-source",j.text(redo,"source_sha256"),"--json"]);
+    Assert(j.flag(r,"ok"));
+    let restore2=history.execute("restore",[file,"--dry-run","--json"]);
+    let restored2=history.execute("restore",[file,"--expect-source",j.text(restore2,"source_sha256"),"-o",dir+"redone/rig.vproject","--json"]);
+    Assert(j.flag(restored2,"ok"));
+    Assert(files.read_text(dir+"redone/scene.binding.json")==bind2);
+    Assert(files.read_text(dir+"redone/pose.timeline.json")==take2);
+    Assert(files.read_text(dir+"redone/scene.views.json")==views2);
+    let listed=history.execute("history",[file,"--limit","10","--json"]);
+    Assert(Json.Len(Json.Get(listed,"history"))==2 && j.text(listed,"current")==v2);
+}
+
+@Test fn recovery_crash_drills_detect_residuals_and_preserve_user_files() {
+    let points:List<string> = List.New();
+    points.Push("temp-write"); points.Push("manifest-switch"); points.Push("log-append");
+    var last_file="";
+    for i in 0..points.Len() {
+        let point=points.Get(i);
+        let dir=root("drill_"+point);
+        files.write_text(dir+"scene.vbuilder",r#"part "plate" = box(width=4, depth=4, height=2)"#+"\n");
+        files.write_text(dir+"project.vproject",r#"{"schema":"vbuilder.project/1","name":"Recovery","sceneSources":["scene.vbuilder"],"outDir":"dist"}"#);
+        files.write_text(dir+"notes.txt","user notes must survive");
+        let file=dir+"project.vproject";
+        last_file=file;
+        let before=files.read_text(file);
+        let d=recovery.drill(file,point);
+        Assert(j.text(d,"schema")=="vbuilder.project.recovery-drill/1" && j.flag(d,"detected"));
+        Assert(j.flag(d,"ok") && j.flag(d,"cleanup_ok") && j.flag(d,"user_files_preserved"));
+        Assert(files.read_text(dir+"notes.txt")=="user notes must survive");
+        Assert(files.read_text(file)==before);
+        let residual=j.text(d,"residual");
+        if (point=="manifest-switch") {
+            Assert(j.flag(d,"cleaned") && !files.exists(residual));
+        } else {
+            Assert(!j.flag(d,"cleaned") && files.exists(residual));
+        }
+        if (point=="log-append") {
+            Assert(j.flag(d,"replay_ok"));
+            let scan=recovery.scan(file);
+            var saw=false;
+            let rows=Json.Get(scan,"residuals");
+            for k in 0..Json.Len(rows) {
+                let row=j.row(rows,k);
+                if (j.text(row,"path")==residual && j.text(row,"kind")=="history_log_temp") { saw=true; }
+            }
+            Assert(saw);
+        }
+        let via=recovery.execute([file,"--drill",point,"--json"]);
+        Assert(j.flag(via,"ok") && j.text(via,"point")==point);
+    }
+    let invalid=recovery.execute([last_file,"--drill","bogus","--json"]);
+    Assert(!j.flag(invalid,"ok") && j.text(invalid,"code")=="E_USAGE");
+}
+
+@Test fn mcp_project_status_and_editor_state_resolve_same_active_entry() {
+    let dir=root("active");
+    files.write_text(dir+"a.vbuilder",r#"part "a" = box(width=2, depth=2, height=2)"#+"\n");
+    files.write_text(dir+"b.vbuilder",r#"part "b" = sphere(radius=2)"#+"\n");
+    let manifest=r#"{"schema":"vbuilder.project/1","name":"Active","sceneSources":["a.vbuilder","b.vbuilder"],"activeScene":"b.vbuilder","outDir":"dist"}"#;
+    let file=dir+"project.vproject";
+    files.write_text(file,manifest);
+    let m=project.read(file);
+    Assert(m.code=="" && m.active=="b.vbuilder");
+    let req=Json.Parse(r#"{"jsonrpc":"2.0","id":11,"method":"tools/call"}"#);
+    let params=Json.Parse(r#"{"name":"project_status"}"#);
+    let args=Json.Object(); Json.Set(args,"project",Json.FromString(file));
+    Json.Set(params,"arguments",args); Json.Set(req,"params",params);
+    let reply=Json.Parse(mcp.handle_rpc_line(Json.Stringify(req)));
+    let status=Json.Parse(j.text(reply,"result.content[0].text"));
+    Assert(j.flag(status,"ok") && j.text(status,"activeScene")=="b.vbuilder");
+    Assert(j.text(status,"entry")==m.entry);
+    let st=editor.create();
+    st.load_path(file);
+    Assert(st.ok && st.source_path==j.text(status,"entry") && st.manifest_path==file);
+    Assert(st.scene_mode==m.scene);
+    files.write_text(file,r#"{"schema":"vbuilder.project/1","name":"Active","sceneSources":["b.vbuilder","a.vbuilder"],"activeScene":"b.vbuilder","outDir":"dist"}"#);
+    let m2=project.read(file);
+    let req2=Json.Parse(r#"{"jsonrpc":"2.0","id":12,"method":"tools/call"}"#);
+    let params2=Json.Parse(r#"{"name":"project_status"}"#);
+    let args2=Json.Object(); Json.Set(args2,"project",Json.FromString(file));
+    Json.Set(params2,"arguments",args2); Json.Set(req2,"params",params2);
+    let reply2=Json.Parse(mcp.handle_rpc_line(Json.Stringify(req2)));
+    let status2=Json.Parse(j.text(reply2,"result.content[0].text"));
+    let st2=editor.create(); st2.load_path(file);
+    Assert(j.flag(status2,"ok") && j.text(status2,"entry")==m2.entry && st2.ok && st2.source_path==m2.entry);
+    Assert(m2.active=="b.vbuilder");
+}

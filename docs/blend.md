@@ -1,0 +1,104 @@
+# 打开 Blender 工程，导入可编辑的静态模型
+
+桌面用 **Open** 输入 `.blend` 或 `.blend1` 路径，或直接把文件作为启动参数。不需要安装 Blender、Python、`bpy` 或转换插件。原工程只读，能检查、导出，或**另存为可编辑的 VBuilder 静态工程**。支持 scoped 修改器/形态键/骨架蒙皮求值与动作候选导出，但不等于完整迁移 Blender 工作区、约束/IK 绑定或动画播放。
+
+```powershell
+# 桌面：打开并在视口查看
+vbuilder "D:/Assets/scene.blend"
+
+# Agent：先查内容，再决定是否导出
+vbuilder-cli inspect "D:/Assets/scene.blend" --full --json
+vbuilder-cli convert "D:/Assets/scene.blend" -o build/scene.glb --json
+vbuilder-cli inspect build/scene.glb --json
+```
+
+- 原件不作为脚本及自动保存目标，不能用 Save / Save As 写回。桌面可以 Export GLB；命令行用新的输出路径。即便指定 `--format glb`，`convert` 也会拒绝 `.blend`、`.blend1` 输出。
+- 默认转换会检查封闭性。确认是服饰、单面平面等有意开放的表面后，才给 `convert` 加 `--no-strict`。不应把关闭检查当作修复拓扑。
+- 命令行可输出 GLB、glTF + BIN、静态 FBX、DAE、USDA、OBJ、STL、PLY 或 PNG。不同输出格式不保证保留同样的材质和 UV。不要把静态 FBX 当成带动作的 FBX。
+- MCP 使用同一 `inspect` 工具。检查 `blend.imported`、`skipped_meshes`、`non_mesh_objects`、`modifier_stacks`、`modifier_count`、`with_uv`、`with_material`、`compression`、`degraded` 和 `warnings`。成功时仍有 `W_BLEND_STATIC`，有降级元数据时另有 `W_BLEND_DEGRADED`，表示只导入了静态子集。[报告字段](spec.md#read-only-blender-projects)
+
+## 导入可编辑的原生工程
+
+桌面打开后，左侧 **Import all** 导入全部静态部件，**Import one** 只导入选中的部件。也可以用 **Save As** 快捷键导入全部。填写**新的** `.vproject` 路径后，编辑器切换到本地副本。原工程若在预览期间发生变化，导入会报 `E_CONFLICT`；先 **Reload**，确认新内容再试。
+
+```powershell
+# Agent：先预检，查看真实的场景、集合、对象及拓扑问题；本步不写文件。
+$src = 'D:/Assets/scene.blend'
+$plan = vbuilder-cli project import $src --dry-run --json | ConvertFrom-Json
+$plan.blend.scene_names
+$plan.blend.collection_names
+$plan.blend.hierarchy
+$plan.blend.instance_groups
+$plan.blend.modifiers
+$plan.mapping
+$plan.open_surfaces
+$plan.repair_required
+
+# 名称来自上一步，非必填。可以重复 --object，多个过滤条件取交集。
+vbuilder-cli project import $src --scene Scene --collection Collection --object Cube --expect-source $plan.source_sha256 -o build/Props.vproject --json
+vbuilder-cli project status build/Props.vproject --check --json
+vbuilder-cli project build build/Props.vproject --no-render --json
+vbuilder build/Props.vproject
+```
+
+- **两份文件一起移动**：`Props.vproject` 是清单，`Props.vbuilder` 是含几何数据的脚本。两者都要是新路径。先回放验证，再分别原子写入场景和清单，清单最后提交。不是跨文件事务；若第二步失败，报告 `written` 里的场景会保留。原 `.blend` 不是运行依赖。
+- **可编辑范围**：部件变换、材质、常规管线算子、局部笔刷、撤销/重做、保存、重新打开、构建。用 `mapping[].part` 定位脚本中的具名部件，追加 `|>` 操作；也可用 [region probe/apply](region.md) 按顶点选择预算修改。不要编辑 `#@vmesh1` 后的二进制十六进制记录。换模型请导入为另一个工程，不自动覆盖修改。
+- **对象与材质**：若同一对象的面使用多个材质槽，分成 `对象名__mat_槽号` 部件。指定原对象名可全取，指定分组名可只取一个槽。每个部件保留自己的角点 UV。脚本难以安全表达的对象名转换成稳定代号，原名称和部件名见清单 `blenderImport.parts`。
+- **选择范围**：场景从主集合开始，集合包含嵌套子集合，同一个对象不会重复加入。过滤按文件中的名称精确匹配，并非视图层可见性。只读打开和直接 `convert` 默认遍历所有本地对象；按范围创建副本使用 `project import`。导入先建立对象目录再读取选中网格，因此未选对象的坏几何不阻断局部提取。文件头、块目录、SDNA 或共享依赖损坏仍可能阻断读取。
+- **单位**：选择场景时读取该场景的长度比例，否则采用首个场景；顶点统一换算为米。对象的变换已烘焙到网格；父子层级、共享网格实例映射和对象元数据保留在报告、预检报告、`source_scene` 与清单中，但不重建可编辑的父子层级。
+- **非封闭曲面**：服装薄片等确实需要保留开口时，给 `project check`、`project status --check` 或 `project build` 显式加 `--allow-open`。只放宽有边界曲面的封闭和体积要求，不放行非流形边、退化面或绕序冲突。报告的 `repair_required` 需先修复。多材质拆分也可能产生开口。
+
+## 压缩支持
+
+| 输入 | 行为 |
+|---|---|
+| 未压缩 | 直接解析小端块目录和 SDNA。`source_sha256` 覆盖磁盘原字节。 |
+| gzip（`1f 8b`） | 纯 Wang 有界解压（RFC 1952 头/CRC32/ISIZE + RFC 1951 stored/fixed/dynamic DEFLATE），解码上限 256 MiB；解析解压后的字节，`source_sha256` 仍是**原始压缩文件**的 SHA-256。支持 FEXTRA/FNAME/FCOMMENT/FHCRC 与尾部校验；损坏、截断、保留标志或校验失败返回 `E_BLEND_GZIP`。 |
+| Zstandard（`28 b5 2f fd`） | 纯 Wang 有界标准帧解码（RFC 8878）：raw（0）/RLE（1）/压缩块（2），支持 raw/RLE/Huffman 压缩字面量（含 FSE 压缩权重与 treeless）、FSE 序列表（predefined/RLE/FSE/Repeat）与序列执行（偏移、重复偏移、窗口历史）、单段/窗口头、内容大小校验、可选 XXH64 内容校验和验证、跳过 skippable 帧、最多 1024 个串联帧；输出上限 256 MiB 并带运算工作预算。支持**原始内容字典（raw content dictionary）**：用 `BlendFile.read_with_dictionary(path, dict)` 传入原始字典字节（上限 64 MiB），帧内匹配可回溯到字典尾部；帧头字典 ID 非零时会校验：无字典或与原始字典（隐式 ID 0）不匹配返回 `E_BLEND_ZSTD_DICTIONARY`，与格式字典头 ID 不匹配同样返回 `E_BLEND_ZSTD_DICTIONARY`；`BlendFile.read(path)` 等价于空字典。识别格式字典魔数（`37 a4 30 ec`）并解析/校验 4 字节 Dictionary_ID，但**不实现格式字典的熵表复用/内容区解码**，匹配时返回结构化错误 `E_BLEND_ZSTD_DICTIONARY_FORMAT`（文档如实标明）。超出 256 MiB/窗口或工作预算返回 `E_BLEND_ZSTD_LIMIT`，校验和缺失/不匹配返回 `E_BLEND_ZSTD_CHECKSUM`；损坏或截断的压缩块负载返回 `E_BLEND_ZSTD_COMPRESSED`，其他畸形帧返回 `E_BLEND_ZSTD_MALFORMED`。`source_sha256` 仍是原始压缩文件字节。 |
+| 其他/错误 | Git LFS 指针、无效 `BLENDER` 头、截断块目录和损坏 SDNA 明确报错，不用占位模型冒充。 |
+
+## 读了什么与迁移边界
+
+| 数据 | 当前行为 |
+|---|---|
+| 文件 | 支持未压缩、gzip 与上述有界 Zstandard 标准帧（含压缩块、字面量与序列解码），小端、可识别的块头和 SDNA。用文件内的结构描述计算偏移，指针仅作为查表键，不按固定版本硬编码结构地址；空占位 SDNA 结构（Blender 5.x 退休结构）会被跳过。 |
+| 场景与层级 | 遍历文件中的本地网格对象，每个对象成为一个或多个有名字的部件。包含可能被隐藏或属于其他场景的对象，不按当前视图层筛选。取首个场景的长度缩放。报告与清单保留本地对象层级节点（对象名、类型、父/子索引、深度、局部平移/旋转/缩放、世界矩阵、部件映射）；循环或损坏父级在导入网格时仍报错。可编辑部件是世界空间网格，不重建实时层级。 |
+| 共享网格/实例 | 多个对象引用同一 Mesh 数据库时按各自变换展开为部件，同时输出 `instance_groups`（网格块、对象、部件、数量、是否共享）与 `instances` 映射；重复引用计数见 `duplicate_instance_references` 和 `shared_mesh_groups`。 |
+| 变换 | 优先用可用的已存世界矩阵，否则合成平移、旋转、缩放与普通对象父级变换。镜像时翻转绕序。忽略约束、增量动画、骨骼父级求值。内部 Z 向上，输出沿用已有格式的坐标换算。 |
+| 几何 | 读取旧式 MVert / MLoop / MPoly、4.x 的 CustomData 已知层（position、.corner_vert、UV、material_index）以及 Blender 5.x 的 `Mesh.attribute_storage`（嵌入式 AttributeStorage → Attribute 数组 → AttributeArray/AttributeSingle → raw_data）和面偏移布局；支持 position、.corner_vert、首层 UV 与 material_index，并**读取全部 AttributeStorage 属性的元数据**（name/domain/data_type/storage_type/count，含内置与自定义）写入 `custom_attributes`，对支持的数值/字节/向量/颜色/四元数数组有界解码前 32 个数值（每行带 `sample`、`decoded_elements`、`truncated`、`supported`、`status`、`note`；count 上限 10,000,000 元素），首个 ColorByte/ColorFloat 颜色属性另见 `color_layers`；String、未知类型与 AttributeSingle 选择属性不再一律丢弃，能解码的（如 Bool single）会解码，未知类型显式跳过并记录 note。按角点三角化。取首层可读 UV，V 转为 1−V；按面材质索引拆分，读取可解析的材质名称、视口颜色、金属度、粗糙度（被解析的 Principled BSDF 节点默认值可覆盖这些因子）。 |
+| 修改器 | 解析 `Object.modifiers` 链的 `ModifierData` 名称、类型码/结构名、顺序、`mode` 启用位和参数；结构名优先于版本相关枚举码（兼容旧合成夹具代码与 Blender 4.x/5.x 枚举）。启用的 Mirror（`axis` 位掩码 1=X/2=Y/4=Z；`flag` 位 0 控制合并与 `merge_threshold`）、Array（`count`≤512、常量/相对偏移，丢失对象偏移与单位缩放）、Bevel（`Modeling.bevel_mesh`，`width`/`value` 与 `segments`/`res` 1..16）、Subsurf/Subdivision（`Subdiv.subdivide` Catmull-Clark `levels` 0..4，识别 `SubsurfModifierData` 及 Subdivision 别名）、Solidify（`BlenderOps.hollow`，`thickness` 或 Blender RNA 映射的 `offset` 字段，仅 extrude mode 0）、Smooth（`BlenderOps.smooth`，`iterations`/`repeat` 1..32 与 `factor`/`fac` 0..1）、Decimate（`BlenderOps.decimate`，`ratio` 或 0..100 归一化的 `percent`，0.05..1.0 且仅 collapse mode 0）及 Armature（见骨架/权重）在抽取时按顺序实际作用于本地基础网格（形态键混合之后），再烘焙对象世界变换；报告/清单写入 `evaluated=true`、`metadata_only=false`、每步 `evaluated_vertices`、`evaluated_triangles` 与可选 `receipt`，`modifiers_evaluated` 计数递增。仅当对象所有启用修改器都属于受支持可求值子集时整栈求值；禁用修改器、启用不支持类型（如 Displace/GeometryNodes）、带 `mirror_ob`/`offset_object`、Array 非单位 `scale`、数量/级别/段数/厚度等超限、Solidify 非流形模式、Subsurf Simple 类型或非单位选项时保留基础网格并写明确降级原因。其余修改器标记 `supported=false`/`unsupported`；整栈求值失败时不会伪造部分几何。 |
+| 材质与贴图 | 读取 Material 的视口颜色与标量 PBR 因子；DNA 白名单包含 `bNodeTree`/`bNode`/`bNodeSocket`/`bNodeLink`/`bNodeSocketValueFloat|Int|Boolean|Vector|RGBA`，解析 `Material.nodetree`（字段名容忍，节点/链接上限 4096、每节点 socket 上限 256）并报告 `node_graph`：节点名/idname/位置、输入输出 socket（identifier/name、默认值、linked 状态）、links（from/to 节点与 socket）、image_textures（ShaderNodeTexImage 的 Image 引用，读取 IM 名称/路径/打包标志）。提取 Principled BSDF 的 Base Color/Metallic/Roughness/Alpha socket 默认值及 linked 标记，把可解析的默认值折叠进 `factors`（`source=principled_bsdf`；`alpha` 保留在材质报告/清单中，Core.Mesh 没有 alpha 字段）并用于导入部件材质；只有节点布局不可读/不支持时才把 `material_nodes` 写入 `degraded`（可读但超过上限只标 `truncated`）。MTex 链（ListBase/指针数组/内嵌数组）仍解析到 Tex、Image 引用，报告材质链接、图片名称/路径/文件名以及 `external`、`embedded`、`missing` 标志。外部图片字节**不读取、不复制、不嵌入**；无节点的标量材质仍进入可编辑部件。 |
+| 骨架 | 报告骨架对象与 `bArmature` 数据块；DNA 暴露时解析 Bone 的 `name`、`parent`、`head`/`tail`（缺失时回退 `arm_head`/`arm_tail`）、`roll`、深度，输出 `bone_details` 与清单 `blenderImport.rig`；缺少布局的旧数据仍保留名称并降级。启用且整栈受支持的 Armature 修改器会求值：有 `bPose`/`bPoseChannel` 时沿骨骼父级链用 bone rest（head/tail/roll）+ PoseChannel 的 loc/euler/quat/size 计算线性混合蒙皮（考虑对象/骨架世界变换）；rest/identity pose（包括无通道、无权重）直接标记 `evaluated=true` 并附 `receipt`（mode=rest/pose、pose_channels、non_identity_channels、bone_count、weighted_vertices、mapped_bones、deformed_vertices、max_displacement、reason）；非 identity pose 缺少完整权重、骨骼 rest 无效、含约束/IK、未知 rotmode 或缺失通道字段时明确失败并降级，不用近似冒充。骨架/权重报告仍保留于清单 `rig`/`skin`/`armature_receipts`。 |
+| 权重 | 解析对象顶点组与 `Mesh.dvert`/`MDeformVert`/`MDeformWeight`（`dw` 指针与 `def_nr`/`weight`），输出每顶点权重行、组到已抽取骨骼的映射校验、`unmapped_groups` 与 `invalid_weights`，并写入清单 `blenderImport.skin`；仅有 `totweight` 计数而指针不足时保持降级。Armature 修改器求值时读取完整权重并执行线性混合蒙皮（仅计入映射到骨架骨的组并按权重和归一化；未映射/无权重顶点保持不变），receipt 同时写入对应修改器行和顶层 `armature_receipts`；未挂 Armature 修改器的网格仍只保留权重元数据。 |
+| 形态键 | 解析 `Key`/`KeyBlock` 名称及 DNA 暴露的 `totelem`/`totelems` 与坐标指针（`data`/`co`），以 Basis 为基准计算稀疏顶点增量，输出 `key_block_details`、`targets` 与 `deltas`（同时读取 `pos`、`relative`、`curval`/`value`），并在清单生成 `blenderImport.morphs`/`morph_definitions`。当前权重非零且坐标数与网格顶点匹配时，按 `basis + Σ weight*(target-basis)`（relative 与非 relative 均以 DNA 暴露的 curval/value 作为权重，优先非零 value，否则 curval；记录 mode=relative/absolute 与 pos，不实现 Blender Key.eval_time 曲线求值）把当前混合在修改器之前烘焙进本地基础顶点坐标，并写 `shape_key_receipts`、`applied`、`applied_targets`、`applied_delta_count`、`applied_max_delta`；零权重或坐标布局不足时保持基础坐标不变并明确降级/说明，morph 定义元数据始终保留。 |
+| 动作 | 通过补充 DNA 读取旧式 `bAction.curves` 链表、`FCurve`（`rna_path`、`array_index`、`totvert`、ListBase/指针 `modifiers`）与 `BezTriple`（`vec[1]` 关键帧 + `vec[0]/vec[2]` 左右手柄），并解析 Blender 4.4+/5.x 分层 Action（`bAction.layer_array/slot_array/strip_keyframe_data_array` → `ActionLayer`/`ActionSlot`/`ActionStrip`/`ActionStripKeyframeData`/`ActionChannelBag`/`FCurve` 数组，兼容 ListBase 字段）以及对象 `AnimData`/`NlaTrack`/`NlaStrip` 元数据。F-Curve 支持 constant/linear/Bezier：Bezier 用三次 Bezier 手柄（无效/缺失手柄回退自动手柄）求解并在整帧采样；`rotation_euler`、4 分量 `rotation_quaternion`（归一化后转 XYZ Euler 角度）与 `location` 在骨骼存在于已抽取骨架时转换为带 fps、帧范围、秒制关键帧的 `vbuilder.timeline/1` 候选（Bezier/混合插值/四元数按整帧线性采样，`conversion_notes` 记录 `bezier_sampled`/`quaternion_to_euler`/`sampled_whole_frames`）。`scale` 无法放入 Timeline 7 列骨架 key，改为输出结构化伴随文档 `vbuilder.blend.scale_tracks/1`（`scale_document`/`scale_tracks`，仅 scale 可转换时状态为 `scale-only`，记录 `scale_document`）。分层 Action 仅把 static keyframe strip（`strip_type=0` 且 `frame_offset=0`）的曲线并入候选并记录 strip `converted`；非 static strip 报 `unsupported_action_strip`。NLA 解析轨道/片段参数并报告 `animation_nla`；static 片段（repeat/scale=1、blendin/out=0、influence=1、type=0）引用已有转换候选的 Action 时生成按 strip start/actstart 平移的候选文档并标 `converted=true`，非 static/未解析动作明确 `converted=false` 与原因。非骨骼路径、F-Curve 修饰器、未知骨骼、不完整通道、非 static strip 等写入 `unsupported_features` 并降级为 `partial`/`unsupported`；未做 Blender 动画播放/烘焙。 |
+| 降级报告 | 每个未求值/部分求值的修改器、图片/未解析节点材质、骨架、权重、形态键、动作/NLA 以及元数据化的层级/实例都进入 `degraded[]`，每项包含 `kind`、`name`、`status`（`metadata-only`/`partial`/`unsupported`）与 `reason`；已求值的修改器/形态混合不再列为对应降级（已应用的形态键仍以 metadata-only 保留 morph 定义说明）。能力表 `capabilities` 按实际迁移程度报告：`modifiers`=`scoped-modifier-stack-evaluated`（否则 `metadata-only`）、`materials`=`viewport-and-principled-node-factors`（否则 `viewport-color-and-scalar-factors`）、`armatures`=`rest-and-pose-skinning-evaluated`/`structured-bones-not-evaluated`/`metadata-only`、`weights`=`linear-blend-skinning-evaluated`/`structured-weights-not-skinned`/`metadata-only`、`shape_keys`=`current-mix-applied-targets-retained`/`targets-and-deltas-not-blended`/`metadata-only`、`actions`=`curves-bezier-quaternion-scale-layered-timeline-candidates`/`metadata-only`、`attributes`=`attribute-storage-metadata-and-bounded-samples`（或有 legacy 已知层时的 `legacy-customdata-known-layers`）。报告/清单还带 `custom_attributes`、`color_layers`、`shape_key_receipts`、`armature_receipts`、`animation_nla`/`nla`、`material_nodes_parsed`、`action_details.layers/slots` 等字段。 |
+| 只统计或忽略 | 相机、灯光、链接库只报告数量/名称；不执行脚本、驱动器，不访问外部库，不跟随外部链接或外部贴图文件。集合层级不还原为可编辑集合。 |
+| 限制 | 解压后最多 256 MiB；Zstandard 字典最多 64 MiB 且仅支持原始内容字典（格式字典熵表复用返回 `E_BLEND_ZSTD_DICTIONARY_FORMAT`）；展开后最多 10,000 个部件、400 万个顶点、1,200 万个角点、每面 1,024 个角点；文件读入内存。原生工程导入另限所选网格快照合计 128 MiB（编码前）。修改器求值边界：Array count≤512、Mirror/Array 不跨对象、Subsurf levels 0..4（仅 Catmull-Clark）、Bevel width>0 且 segments 1..16、Solidify thickness>0 且 mode 0、Smooth iterations 1..32/factor 0..1、Decimate ratio 0.05..1.0 且 mode 0、每步几何上限 400 万顶点/三角。材质节点图最多 4096 节点/链接与每节点 256 socket；AttributeStorage 属性数上限 4096、单属性解码最多 10,000,000 元素、样本最多 32 个数值。动作：帧范围 1..3600 整帧、整数 fps 1..120、每动作最多 4096 曲线/关键帧上限 1,000,000；NLA/分层 strip 仅 static 线性片段转换；蒙皮不含约束/IK/B-Bone 完整求值。遇到坏块、越界索引、循环父级或不识别的必要布局会报错，不用占位模型冒充。 |
+
+**常见失败**：gzip 与标准 Zstandard 文件（含压缩块、可选校验和与 skippable 帧）可直接打开；Zstandard 原始内容字典可通过 `BlendFile.read_with_dictionary` 传入，格式字典（熵表复用）与超出 256 MiB/解码窗口的帧仍需在源端另存取消 **Compress** 的副本或改用 raw content dictionary，并会得到明确错误码。Git LFS 指针需取得真实工程；只有相机、曲线、骨架、外链或没有面的工程无法提取网格；Blender 5.x 的 AttributeStorage 网格属性已读取全部属性元数据并对支持类型有界采样（position/.corner_vert/首层 UV/material_index 仍直接用于网格导入）。不要为了解析文件运行包内代码。其余迁移计划见 [P11](../PLAN.md#tool-p)。
+
+## 验证与格式依据
+
+- `wang test tests/blend.test.wang --native` 用 Wang 在 `build/test-out/` 生成最小文件。覆盖两种块头、旧式和属性网格、共享网格、父级、负缩放、UV、只读、严格检查与损坏输入；不把二进制工程提交到 Git。
+- `wang test tests/blend_migration.test.wang --native` 用合成大块头（版本 503，5.x 风格）生成含层级、共享实例、Mirror/Array/Bevel 修改器（fixture 中 mode/segments 未启用使整栈保留基础网格并降级）、外部/打包/缺失图片链接、未解析节点材质、骨架/骨骼、顶点组与权重、形态键和 Action 的工程；覆盖 gzip stored 与 fixed-Huffman 压缩、原始文件哈希保留、畸形 gzip 校验拒绝、Zstandard raw/RLE 块与错误码，以及项目预检/清单中 `source_scene` 元数据迁移。
+- `wang test tests/blend_zstd.test.wang --native` 用自包含合成夹具与内嵌十六进制压缩帧覆盖 Zstandard raw/RLE/压缩块、多块与多帧、窗口描述符、raw/RLE/Huffman 字面量、predefined/RLE/FSE 序列表与重复偏移/跨块窗口历史、skippable 帧、XXH64 校验和、上限/畸形/截断拒绝，以及**原始内容字典帧解码**（`read_with_dictionary` 历史匹配、源哈希保留）、缺失/ID 不匹配/短字典回退失败、格式字典头 ID 校验/格式字典熵表复用明确错误、截断字典头，以及 gzip/未压缩回归和原始文件哈希保留。
+- `wang test tests/blend_rich_migration.test.wang --native` 用合成富迁移工程验证：启用的 Mirror（合并）+ Array 栈实际把 4 顶点/2 三角扩为 18 顶点/12 三角并写入每步求值计数；被启用 Displace 阻塞的对象保留基础网格并降级；禁用修改器保留基础几何；Bone 的 parent/head/tail/roll 层级、MDeformVert/MDeformWeight 每顶点权重与未映射组、KeyBlock Basis/Smile 的顶点增量及当前 curval=0.25 混合应用到顶点坐标与 shape 回执、Walk 动作的 FCurve 通道/关键帧与 `vbuilder.timeline/1` 转换，以及 Extra 动作对 F-Curve 修饰器、不完整通道与非骨骼路径的未支持特征报告；同时核对预检报告与可编辑清单里的 `rig`/`skin`/`morph_definitions`/`shape_key_receipts`/`timelines` 与 `capabilities`。该测试本身不依赖真实 Blender 工程。
+- `wang test tests/blend_modifiers.test.wang --native` 用闭合立方体网格验证新修改器实际几何求值：Bevel（48 顶点/92 三角）、Subsurf levels=2（98/192）、Solidify（16/24）、Smooth（顶点坐标移动）、Bevel→Decimate 链每步计数 48/92 → 8/12（`percent` 50 归一化为 0.5）；Mirror+Displace 因 unsupported 类型整栈跳过、Solidify non-manifold mode 与 Subsurf Simple 类型显式降级并保留基础网格，同时检查 `modifiers_evaluated` 计数与 degraded 行。
+- `wang test tests/blend_nodes_attrs.test.wang --native` 用合成 5.x AttributeStorage + 节点材质工程验证：bNodeTree/bNode/bNodeSocket/bNodeLink 解析（2 节点/1 链接/Image Texture 节点引用），Principled BSDF Base Color/Metallic/Roughness/Alpha 默认值折叠进部件与 factors，节点/socket/link 细节，无 material_nodes 降级；9 个属性的 name/domain/data_type/storage_type/count 元数据（7 个有界解码、2 个 String/未知类型显式跳过记录 note）、ColorByte/ColorFloat 样本与首个颜色层、AttributeSingle Bool，以及预检/清单 `custom_attributes`/`color_layers`/节点细节。
+- `wang test tests/blend_skin_shape.test.wang --native` 用单骨/双骨骨架与 PoseChannel 验证：启用 Armature 修改器对 4 顶点网格做线性混合蒙皮（2 顶点 +0.5 Z，receipt mode=pose、max_displacement=0.5、deformed_vertices=2），rest/无权重网格以 receipt mode=rest 求值（deformed_vertices=0、weights_available=false），IK pose 显式失败并降级；KeyBlock Basis/Smile(relative, curval=0.25)/Grin(absolute, curval=0.5) 把位移 0.5/0.4 混合为顶点 0.125/0.2 Z，并核对清单 `rig`/`skin`/`morphs`/`armature_receipts`/`shape_key_receipts`/`morph_definitions`。
+- `wang test tests/blend_actions_nla.test.wang --native` 用合成 Action/NLA 工程验证：Bezier 手柄曲线按 0..12 整帧采样（13 键，帧 6 为 42.9718°）、quaternion W/X/Y/Z 转 XYZ Euler 整帧采样（帧 6=45°、帧 12=90°）并携带 location/scale 伴随文档、ScaleOnly 输出 `scale-only` + `vbuilder.blend.scale_tracks/1`；分层 Action（layer_array/slot_array/strip_keyframe_data_array/channelbag_array/fcurve_array）静态 strip 曲线转换与 metadata；AnimData/NlaTrack/NlaStrip 静态片段按 start−actstart 平移（键时间 0.25/0.75s），非 static repeat=2 片段报告 `non_static_nla_strip` 不转换；以及预检/清单 NLA/layers/scale 文档。
+- 真实工程抽测：[Blender 2.93 启动文件](https://github.com/blender/blender/blob/v2.93.0/release/datafiles/startup.blend)、[Blender 3.6 启动文件](https://github.com/blender/blender/blob/v3.6.0/release/datafiles/startup.blend) 和 [Khronos glTF-Blender-IO 测试工程](https://github.com/KhronosGroup/glTF-Blender-IO/tree/main/tests/scenes) 中的 `gn_nested_instances`、`33_unused_image`、`33_udim_merged`、`35_broadcast_slots`、`36_viewport_material_export`。实际文件头分别为 293、306、400、401、402、404、405。检查打开 → 导出 GLB → 再检查的部件数和三角数及原件哈希。不是几何节点求值或外观一致性测试。真实 Blender 5.4 `40_visibility.blend` 实测保持 5 部件/2,404 三角，节点材质（2 节点/1 链接）解析为 Principled BSDF 因子（Base Color 0.8/0.8/0.8、Metallic 0、Roughness 0.5、Alpha 1），57 个 AttributeStorage 属性全部读取并解码样本，Armature 修改器以 rest identity receipt 求值（deformed_vertices=0），无崩溃。
+- Windows x64 另测以上 7 份工程的 `project import --dry-run`、场景与集合筛选、来源哈希、转为原生工程和重新检查。全部导入，6 份可构建（有意开口的平面显式用 `--allow-open`）。`35_broadcast_slots` 中的 Suzanne 报 42 条边界边和 1 条非流形边，放宽开口检查仍然拦截。只选 Cone、Cube、Cylinder 可正常构建；再用 region 修改 Cube 一个顶点，导出 198 个三角形，另两个部件的网格哈希不变。多材质槽、选择隔离、坏索引、篡改记录、撤销、自动保存及原工程缺失后重开另有合成回归测试。
+- `wang test tests/project_blend_digest.test.wang --native` 验证 `component_digests` 对含 256 KiB `#@vmesh1` 注释的导入脚本保留一致的 geometry/material 摘要并快速完成，同时保持 `|> material(...)` 管线分区。
+- `wang test tests/blend_attribute_storage.test.wang --native` 用自包含合成版本 504 长块头工程覆盖 Blender 5.x `AttributeStorage` 布局：4 顶点/1 四边面经 position、.corner_vert、UVMap AttributeArray 导入为 4 顶点/2 三角并保留 UV，该夹具中无数据指针的 AttributeSingle 选择属性被跳过（有数据指针的受支持单值属性可通过 `custom_attributes` 解码）；截断 position 数组会被明确拒绝（2 tests）。
+- 5.x 风格长块头使用合成文件（版本 500/503/504）验证块目录、SDNA、压缩、AttributeStorage 网格与全部属性元数据/有界样本；真实 Blender 5.4 工程 `40_visibility.blend`（zstd，v504）也已实测导入 5 个部件/2,404 三角（Cube/Icosphere/Quadsphere/Suzanne/Torus）并解析节点材质/Principled 因子/57 个属性/骨架 rest receipt，但仓库不提交该二进制样本，不宣称所有 5.x 工程或全部属性类型均兼容。
+- 材质分组参考 Blender 的旧面字段与整型面属性间的转换。[Blender mesh_legacy_convert.cc](https://github.com/blender/blender/blob/v4.5.0/source/blender/blenkernel/intern/mesh_legacy_convert.cc)
+- 结构读取依据：[Blender DNA](https://developer.blender.org/docs/features/core/dna/)、[文件写入和头部布局](https://github.com/blender/blender/blob/main/source/blender/blenloader/intern/writefile.cc)、[块头定义](https://github.com/blender/blender/blob/main/source/blender/blenloader_core/BLO_core_bhead.hh)。
+
+## Zstandard 压缩块解码补充（2026-12）
+
+- 解码器在 `src/BlendFile.wang` 内纯 Wang 实现：标准 Zstandard 帧头（单段/窗口描述符、1/2/4/8 字节内容大小、字典 ID 检查、内容校验和标志）、raw/RLE/压缩块（2）、raw/RLE/Huffman 字面量（单流与四流、直接权重与 FSE 压缩权重、treeless 复用）、FSE 序列表（predefined/RLE/FSE 压缩/Repeat）、序列执行（偏移、重复偏移初始 `1/4/8` 与更新规则、跨块帧内窗口历史及**原始内容字典历史前缀**）、skippable 帧跳过，以及可选的内容 XXH64 低 32 位校验。工作预算与 256 MiB 输出上限同时约束解码，损坏输入在越界前返回结构化错误。字典通过 `BlendFile.read_with_dictionary(path, dictBytes)` 传入（`BlendFile.read(path)` 等价空字典），字典上限 64 MiB；帧内匹配可回溯到字典尾部，缺失/长度不足会返回 `E_BLEND_ZSTD_COMPRESSED`（历史不足）。
+- 字典 ID 与错误码：帧头 `Dictionary_ID` 非零时必须有匹配字典，否则 `E_BLEND_ZSTD_DICTIONARY`（缺字典/原始字典隐式 ID 0 与帧 ID 不匹配/格式字典头 ID 不匹配）；格式字典（魔数 `37 a4 30 ec` + 4 字节 Dictionary_ID）仅做头部 ID 解析/校验，**不实现熵表复用与格式字典内容区解码**，匹配时返回 `E_BLEND_ZSTD_DICTIONARY_FORMAT`（截断格式头返回 `E_BLEND_ZSTD_DICTIONARY`）。兼容的既有错误码：`E_BLEND_ZSTD_COMPRESSED` 表示压缩块负载损坏/截断或解码边界失败，`E_BLEND_ZSTD_CHECKSUM` 表示内容校验和缺失或不匹配，`E_BLEND_ZSTD_LIMIT` 表示超过 256 MiB 输出/窗口或工作预算，`E_BLEND_ZSTD_MALFORMED` 表示其他帧/块/头畸形。
+- 真实夹具验证（Windows x64，`build/blend-probe/`，不作为提交测试依赖）：`40_visibility.blend`（106,933 字节，3 个标准 zstd 帧 + 尾部 skippable 帧，解码后 676,414 字节，版本 504）经 `BlendFile.read` 成功打开，`compression=zstd`、`source_hash` 保持原压缩文件 SHA-256；解码结果与 zstd 1.5.7 参考实现逐字节一致。`BlendFile.read` 对 5.x 空占位 SDNA 结构作跳过处理后，块目录与 SDNA 均可读；`BlendMesh` 读取 `Mesh.attribute_storage`（AttributeStorage/Attribute/AttributeArray/AttributeSingle）后 `Engine.run_inspect` 与 `project import --dry-run` 成功，导入 5 个部件/2,404 三角（Cube 12、Icosphere 80、Quadsphere 192、Suzanne 968、Torus 1152），各部件保留 UV；节点材质解析为 2 节点/1 链接 Principled BSDF 因子，57 个属性元数据全部读取并有界采样，Suzanne 的 Armature 修改器以 rest identity receipt 求值（deformed_vertices=0）。生成原生工程后 `project check`/`project build` 扫描大型 `#@vmesh1` 注释脚本已改为字节索引（约 50ms）；全量 5 部件因 Suzanne 含 42 条边界边和 1 条非流形边被严格检查拦截，选择 Cube/Icosphere/Quadsphere/Torus（1,436 三角）导入后 `project check ok=true` 且 `project build --no-render` 成功生成 GLB。
+- 仍然存在的限制：Zstandard 仅支持原始内容字典（≤64 MiB）；格式字典熵表复用/内容区解码与外部字典读取不实现（返回明确结构化错误）；压缩块负载任一内部校验失败都归入 `E_BLEND_ZSTD_COMPRESSED`；最多 1024 个数据帧；Huffman 树最大深度 11 位（按 RFC 8878）；窗口/帧内容大小/输出总上限 256 MiB。Blender 5.x AttributeStorage 读取 position/.corner_vert/首层 UV/material_index 用于网格导入，并在 `custom_attributes` 报告全部属性元数据、解码支持类型的前 32 个数值样本（String/未知类型与超限部分显式跳过/截断），首个颜色属性写入 `color_layers`；legacy CustomData 仍只读取已知网格层。骨架/动作/修改器的 5.x 字段回退与补丁覆盖了常见布局（Bone arm_head/arm_tail、KeyBlock totelem、ActionLayer/ActionSlot/ActionStrip/ActionStripKeyframeData/ActionChannelBag 数组、Modifier 字段别名与 Subdivision 别名），但不保证所有 5.x 工程或全部扩展结构均可导入。`33_udim_merged.blend` 与 `gn_nested_instances.blend`（未压缩 v402/v400）的 `BlendFile.read`、`Engine.run_inspect` 与 `project import --dry-run` 均成功。

@@ -53,9 +53,10 @@ fn wkey(x: float64, y: float64, z: float64) -> string {
     return ToString(qx) + "," + ToString(qy) + "," + ToString(qz);
 }
 
-fn ekey(u: int32, v: int32) -> string {
-    if (u < v) { return ToString(u) + "_" + ToString(v); }
-    return ToString(v) + "_" + ToString(u);
+// Exact integer edge key. With int32 vertex indices even nv*nv fits i64.
+pub fn edge_id(u:int32,v:int32,nv:int32) -> int64 {
+    if (u<v) { return (u as int64)*(nv as int64)+v as int64; }
+    return (v as int64)*(nv as int64)+u as int64;
 }
 
 pub class Uf {
@@ -78,6 +79,162 @@ pub class Uf {
             if (ra < rb) { self.p.Set(rb, ra); } else { self.p.Set(ra, rb); }
         }
     }
+}
+
+// Open surfaces (cloth, cards) may omit closure and volume only. Preserve
+// finite, nondegenerate, winding and manifold-edge checks in the opt-in profile.
+pub fn open_surface(d: MeshDiag) -> bool {
+    return d.boundary_edges>0 && d.non_manifold_edges==0 && d.inconsistent_edges==0
+        && d.finite && d.degenerate==0 && d.faces>0;
+}
+
+// ---------------------------------------------------------------- game asset profiles
+// Profiles make the intent of a mesh explicit: a closed solid, an open sheet,
+// single-sided cloth, or a closed outward collision proxy. They keep the same
+// strict numerical checks for finite, nondegenerate, consistently wound data.
+pub class FaceAudit {
+    duplicates: int32;
+    opposite_duplicates: int32;
+    thin_triangles: int32;
+}
+
+pub class ProfileResult {
+    name: string; ok: bool; reasons: List<string>;
+    vertices: int32; triangles: int32; components: int32;
+    boundary_edges: int32; non_manifold_edges: int32; inconsistent_edges: int32; degenerate: int32;
+    watertight: bool; signed_volume: float64; closed_components: int32;
+    duplicates: int32; opposite_duplicates: int32; thin_triangles: int32;
+}
+
+fn tri_key(m: core.Mesh, f: int32) -> string {
+    var a = m.tris.Get(3*f); var b = m.tris.Get(3*f+1); var c = m.tris.Get(3*f+2);
+    if (a > b) { let k = a; a = b; b = k; }
+    if (a > c) { let k = a; a = c; c = k; }
+    if (b > c) { let k = b; b = c; c = k; }
+    return ToString(a) + ":" + ToString(b) + ":" + ToString(c);
+}
+
+fn same_winding(m: core.Mesh, f: int32, g: int32) -> bool {
+    let a = m.tris.Get(3*f); let b = m.tris.Get(3*f+1); let c = m.tris.Get(3*f+2);
+    let p = m.tris.Get(3*g); let q = m.tris.Get(3*g+1); let r = m.tris.Get(3*g+2);
+    return (a==p && b==q && c==r) || (a==q && b==r && c==p) || (a==r && b==p && c==q);
+}
+
+pub fn audit_faces(m: core.Mesh, thin_ratio: float64) -> FaceAudit {
+    let out = new FaceAudit { duplicates: 0, opposite_duplicates: 0, thin_triangles: 0 };
+    let seen: Map<string, int32> = Map.New();
+    for f in 0..m.tcount() {
+        let key = tri_key(m, f);
+        if (seen.Has(key)) {
+            out.duplicates += 1;
+            if (!same_winding(m, seen.Get(key), f)) { out.opposite_duplicates += 1; }
+        } else { seen.Set(key, f); }
+        let a = m.tris.Get(3*f); let b = m.tris.Get(3*f+1); let c = m.tris.Get(3*f+2);
+        let p = m.pt(a); let q = m.pt(b); let r = m.pt(c);
+        let u = core.vSub(q, p); let v = core.vSub(r, p); let w = core.vSub(r, q);
+        let cross = core.vLen(core.vCross(u, v));
+        let longest = Math.Max(core.vDot(u, u), Math.Max(core.vDot(v, v), core.vDot(w, w)));
+        if (longest > 1e-30 && cross <= thin_ratio * longest) { out.thin_triangles += 1; }
+    }
+    return out;
+}
+
+// Count triangle components that have no boundary edge. A cloth sheet mixed
+// with an accidentally closed solid fails the single-sided profile.
+pub fn closed_components(m: core.Mesh) -> int32 {
+    let nt = m.tcount();
+    if (nt == 0) { return 0; }
+    let nv = m.vcount();
+    let uf = new Uf { p: List.New() };
+    for t in 0..nt { uf.p.Push(t); }
+    let counts: Map<int64, int32> = Map.New();
+    let owner: Map<int64, int32> = Map.New();
+    for t in 0..nt {
+        let i0 = m.tris.Get(3*t); let i1 = m.tris.Get(3*t+1); let i2 = m.tris.Get(3*t+2);
+        let a = [i0, i1, i2];
+        for k in 0..3 {
+            let u = a[k]; let v = a[(k+1)%3];
+            let key = edge_id(u, v, nv);
+            if (counts.Has(key)) {
+                counts.Set(key, counts.Get(key)+1);
+                uf.join(t, owner.Get(key));
+            } else {
+                counts.Set(key, 1); owner.Set(key, t);
+            }
+        }
+    }
+    let keys = counts.Keys();
+    let open: List<bool> = List.New();
+    for t in 0..nt { open.Push(false); }
+    for i in 0..keys.Len() {
+        let key = keys.Get(i);
+        if (counts.Get(key) == 1) {
+            let root = uf.find(owner.Get(key));
+            open.Set(root, true);
+        }
+    }
+    var closed = 0;
+    for t in 0..nt {
+        if (uf.find(t) == t && !open.Get(t)) { closed += 1; }
+    }
+    return closed;
+}
+
+pub fn profiles() -> List<string> {
+    return ["closed", "sheet", "cloth-single-sided", "collision-proxy"];
+}
+
+pub fn profile_known(name: string) -> bool {
+    return profiles().Contains(name);
+}
+
+// Evaluate one named profile. Invalid input/name returns ok=false with a
+// reason; every count and the audit numbers are always populated.
+pub fn check_profile(m: core.Mesh, name: string) -> ProfileResult {
+    let d = diagnose(m);
+    let audit = audit_faces(m, 0.1);
+    let closed = closed_components(m);
+    let out = new ProfileResult {
+        name: name, ok: true, reasons: List.New(),
+        vertices: m.vcount(), triangles: m.tcount(), components: d.components,
+        boundary_edges: d.boundary_edges, non_manifold_edges: d.non_manifold_edges,
+        inconsistent_edges: d.inconsistent_edges, degenerate: d.degenerate,
+        watertight: d.watertight, signed_volume: d.signed_volume, closed_components: closed,
+        duplicates: audit.duplicates, opposite_duplicates: audit.opposite_duplicates,
+        thin_triangles: audit.thin_triangles
+    };
+    if (!profile_known(name)) {
+        out.ok = false; out.reasons.Push("unknown profile: " + name); return out;
+    }
+    if (!d.finite) { out.reasons.Push("non-finite coordinates"); }
+    if (d.faces < 1) { out.reasons.Push("no faces"); }
+    if (d.degenerate > 0) { out.reasons.Push("degenerate triangles: " + ToString(d.degenerate)); }
+    if (name == "closed" || name == "collision-proxy") {
+        if (d.boundary_edges > 0) { out.reasons.Push("boundary edges: " + ToString(d.boundary_edges)); }
+        if (d.non_manifold_edges > 0) { out.reasons.Push("non-manifold edges: " + ToString(d.non_manifold_edges)); }
+        if (d.inconsistent_edges > 0) { out.reasons.Push("inconsistent winding edges: " + ToString(d.inconsistent_edges)); }
+        if (name == "closed") {
+            if (audit.duplicates > 0) { out.reasons.Push("duplicate faces: " + ToString(audit.duplicates)); }
+            if (!(Math.Abs(d.signed_volume) > 1e-12)) { out.reasons.Push("zero enclosed volume"); }
+        }
+        if (name == "collision-proxy") {
+            if (!(d.signed_volume > 0)) { out.reasons.Push("expected positive signed volume"); }
+            if (audit.duplicates > 0) { out.reasons.Push("duplicate faces: " + ToString(audit.duplicates)); }
+            if (audit.opposite_duplicates > 0) { out.reasons.Push("opposite-winding duplicate faces: " + ToString(audit.opposite_duplicates)); }
+        }
+    }
+    if (name == "sheet" || name == "cloth-single-sided") {
+        if (d.boundary_edges == 0) { out.reasons.Push("expected an open boundary"); }
+        if (d.non_manifold_edges > 0) { out.reasons.Push("non-manifold edges: " + ToString(d.non_manifold_edges)); }
+        if (d.inconsistent_edges > 0) { out.reasons.Push("inconsistent winding edges: " + ToString(d.inconsistent_edges)); }
+        if (name == "cloth-single-sided") {
+            if (closed > 0) { out.reasons.Push("closed shell components: " + ToString(closed)); }
+            if (audit.duplicates > 0) { out.reasons.Push("duplicate faces: " + ToString(audit.duplicates)); }
+            if (audit.opposite_duplicates > 0) { out.reasons.Push("opposite-winding duplicate faces: " + ToString(audit.opposite_duplicates)); }
+        }
+    }
+    out.ok = out.reasons.Len() == 0;
+    return out;
 }
 
 pub fn diagnose(m: core.Mesh) -> MeshDiag {
@@ -117,9 +274,11 @@ pub fn diagnose(m: core.Mesh) -> MeshDiag {
             remap.Push(vmap.Get(k) as int32);
         }
     }
-    let ecnt: Map<string, int64> = Map.New();
-    let edir: Map<string, int64> = Map.New();
-    let efirst: Map<string, int32> = Map.New();
+    let index:Map<int64,int32> = Map.New();
+    let keys:List<int64> = List.New();
+    let counts:List<int32> = List.New();
+    let directions:List<int32> = List.New();
+    let first:List<int32> = List.New();
     let ufl = new Uf { p: List.New() };
     for t in 0..nt { ufl.p.Push(t); }
 
@@ -127,88 +286,60 @@ pub fn diagnose(m: core.Mesh) -> MeshDiag {
     cs.Push(0); cs.Push(0); cs.Push(0);
     for t in 0..nt {
         let i0 = m.tris.Get(3 * t); let i1 = m.tris.Get(3 * t + 1); let i2 = m.tris.Get(3 * t + 2);
-        let a = m.pt(i0); let b = m.pt(i1); let c = m.pt(i2);
-        let ab = core.vSub(b, a); let ac = core.vSub(c, a);
-        let cr = core.vCross(ab, ac);
-        d.area += 0.5 * core.vLen(cr);
-        if (core.vLen(cr) < 1e-18) { d.degenerate += 1; }
-        d.signed_volume += core.vDot(a, core.vCross(b, c)) / 6.0;
+        let ax=m.x.Get(i0); let ay=m.y.Get(i0); let az=m.z.Get(i0);
+        let bx=m.x.Get(i1); let by=m.y.Get(i1); let bz=m.z.Get(i1);
+        let cx=m.x.Get(i2); let cy=m.y.Get(i2); let cz=m.z.Get(i2);
+        let x=(by-ay)*(cz-az)-(bz-az)*(cy-ay);
+        let y=(bz-az)*(cx-ax)-(bx-ax)*(cz-az);
+        let z=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+        let length=Math.Sqrt(x*x+y*y+z*z);
+        d.area+=0.5*length;
+        if (length<1e-18) { d.degenerate+=1; }
+        d.signed_volume+=(ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6.0;
         let r0 = remap.Get(i0); let r1 = remap.Get(i1); let r2 = remap.Get(i2);
         cs.Set(0, r0); cs.Set(1, r1); cs.Set(2, r2);
         for e in 0..3 {
             let u = cs.Get(e); let v = cs.Get((e + 1) % 3);
-            let k = ekey(u, v);
-            var dir: int64 = 1;
-            if (u > v) { dir = -1; }
-            if (ecnt.Has(k)) {
-                ecnt.Set(k, ecnt.Get(k) + 1);
-                edir.Set(k, edir.Get(k) + dir);
-                ufl.join(t, efirst.Get(k));
+            let key=edge_id(u,v,nv);
+            var dir=1; if (u>v) { dir = -1; }
+            if (index.Has(key)) {
+                let i=index.Get(key);
+                counts.Set(i,counts.Get(i)+1);
+                directions.Set(i,directions.Get(i)+dir);
+                ufl.join(t,first.Get(i));
             } else {
-                ecnt.Set(k, 1);
-                edir.Set(k, dir);
-                efirst.Set(k, t);
+                index.Set(key,keys.Len()); keys.Push(key); counts.Push(1);
+                directions.Push(dir); first.Push(t);
             }
         }
     }
-    d.volume = Math.Abs(d.signed_volume);
+    d.volume=Math.Abs(d.signed_volume);
+    for t in 0..nt { if (ufl.find(t)==t) { d.components+=1; } }
 
-    let roots: Map<string, int64> = Map.New();
-    for t in 0..nt {
-        let r = ufl.find(t);
-        roots.Set(ToString(r), 1);
-    }
-    d.components = roots.Len();
-    if (nt == 0) { d.components = 0; }
-
-    let bu: List<int32> = List.New();
-    let bv: List<int32> = List.New();
-    let keys = ecnt.Keys();
-    d.edges = keys.Len();
+    // Count the independent cycles of the undirected boundary graph, not
+    // both orientations of each rim. Linear work even for 2k+ open edges.
+    d.edges=keys.Len();
+    let rims=new Uf {p:List.New()};
     for i in 0..keys.Len() {
-        let k = keys.Get(i);
-        let c = ecnt.Get(k);
-        let ds = edir.Get(k);
-        if (c == 1) {
-            d.boundary_edges += 1;
-            // Recover endpoints from key "u_v".
-            let sep = k.IndexOf("_");
-            let us = k.Substr(0, sep);
-            let vs = k.Substr(sep + 1, k.Len() - sep - 1);
-            let u = us.ToInt() as int32;
-            let v = vs.ToInt() as int32;
-            bu.Push(u); bv.Push(v);
-            if (!d.has_open) {
-                d.has_open = true;
-                d.open_x = 0.5 * (wx.Get(u) + wx.Get(v));
-                d.open_y = 0.5 * (wy.Get(u) + wy.Get(v));
-                d.open_z = 0.5 * (wz.Get(u) + wz.Get(v));
-            }
-        } else if (c > 2) {
-            d.non_manifold_edges += 1;
-            if (!d.has_open) {
-                let sep = k.IndexOf("_");
-                let u = k.Substr(0, sep).ToInt() as int32;
-                let v = k.Substr(sep + 1, k.Len() - sep - 1).ToInt() as int32;
-                d.has_open = true;
-                d.open_x = 0.5 * (wx.Get(u) + wx.Get(v));
-                d.open_y = 0.5 * (wy.Get(u) + wy.Get(v));
-                d.open_z = 0.5 * (wz.Get(u) + wz.Get(v));
-            }
+        let n=counts.Get(i);
+        if (n==2) {
+            if (directions.Get(i)!=0) { d.inconsistent_edges+=1; }
+            continue;
         }
-        if (c == 2 && ds != 0) { d.inconsistent_edges += 1; }
-    }
-
-    let nb = bu.Len();
-    if (nb > 0) {
-        let from_h: List<int32> = List.New();
-        let to_h: List<int32> = List.New();
-        for k in 0..nb {
-            from_h.Push(bu.Get(k)); to_h.Push(bv.Get(k));
-            from_h.Push(bv.Get(k)); to_h.Push(bu.Get(k));
-        }
-        if (nb <= 2000) {
-            d.boundary_loops = count_boundary_loops(from_h, to_h);
+        let key=keys.Get(i);
+        let lo=key/(nv as int64); let hi=key%(nv as int64);
+        let u=lo as int32; let v=hi as int32;
+        if (n==1) {
+            d.boundary_edges+=1;
+            if (rims.p.Len()==0) { for k in 0..d.wverts { rims.p.Push(k); } }
+            if (rims.find(u)==rims.find(v)) { d.boundary_loops+=1; }
+            else { rims.join(u,v); }
+        } else { d.non_manifold_edges+=1; }
+        if (!d.has_open) {
+            d.has_open=true;
+            d.open_x=0.5*(wx.Get(u)+wx.Get(v));
+            d.open_y=0.5*(wy.Get(u)+wy.Get(v));
+            d.open_z=0.5*(wz.Get(u)+wz.Get(v));
         }
     }
 
@@ -221,39 +352,6 @@ pub fn diagnose(m: core.Mesh) -> MeshDiag {
     }
     d.watertight = (nt > 0 && d.degenerate == 0 && d.finite && d.boundary_edges == 0 && d.non_manifold_edges == 0 && d.inconsistent_edges == 0);
     return d;
-}
-
-fn count_boundary_loops(from_h: List<int32>, to_h: List<int32>) -> int32 {
-    let nhe = from_h.Len();
-    let hvis: List<int32> = List.New();
-    for h in 0..nhe { hvis.Push(0); }
-    var loops = 0;
-    // Next outgoing unvisited half-edge from each source vertex via small linear probe list (bounded).
-    for h0 in 0..nhe {
-        if (hvis.Get(h0) == 0) {
-            var h = h0;
-            var steps = 0;
-            var closed = false;
-            while (hvis.Get(h) == 0 && steps <= nhe) {
-                hvis.Set(h, 1);
-                let curv = to_h.Get(h);
-                steps += 1;
-                if (curv == from_h.Get(h0) && steps > 1) { closed = true; break; }
-                var nh = -1;
-                for g in 0..nhe {
-                    if (hvis.Get(g) == 0 && from_h.Get(g) == curv) {
-                        var twin = h + 1;
-                        if (h % 2 != 0) { twin = h - 1; }
-                        if (g != twin) { nh = g; break; }
-                    }
-                }
-                if (nh < 0) { break; }
-                h = nh;
-            }
-            if (closed) { loops += 1; }
-        }
-    }
-    return loops;
 }
 
 pub fn collect_warnings(parts: List<core.Mesh>, diags: List<MeshDiag>, script_obs: List<string>) -> List<WarningItem> {

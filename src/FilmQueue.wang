@@ -1,0 +1,232 @@
+// Independently renderable, content-addressed reels. Cache keys use shot-local
+// offsets instead of absolute film time; inserting an earlier cut need not
+// invalidate later reels. A dissolve depends on both participating revisions.
+import os;
+import "Film.wang" as film;
+import "FilmFrame.wang" as frame;
+import "MovieFile.wang" as io;
+import "WinMovie.wang" as system;
+import "PortableMovie.wang" as portable;
+import "Mp4Index.wang" as mp4;
+import "Mp4Mux.wang" as mux;
+import "FsUtil.wang" as files;
+import "AgentPublish.wang" as publish;
+import "EditJson.wang" as j;
+
+pub fn encoder(name:string) -> string {
+    if (name=="" || name=="auto") {
+        if (os.platform()=="windows") { return "system"; }
+        return "portable";
+    }
+    if (name=="system" || name=="portable") { return name; }
+    return "";
+}
+pub fn directory(f:film.Film,path:string) -> string {
+    if (path=="") { return publish.parent(f.path)+"/.vbuilder/films"; }
+    return files.abs_path(path);
+}
+
+pub class Job {
+    ix:int32; first:int32; frames:int32; key:string;
+    pub fn end() -> int32 { return self.first+self.frames; }
+    pub fn prefix(root:string) -> string { return root+"/"+self.key; }
+    pub fn describe(f:film.Film,number:int32) -> json {
+        let row=Json.Object(); Json.Set(row,"index",j.idx(number)); Json.Set(row,"key",Json.FromString(self.key));
+        let s=f.shots.Get(self.ix);
+        Json.Set(row,"shot",Json.FromString(s.id)); Json.Set(row,"first",j.idx(self.first));
+        Json.Set(row,"last",j.idx(self.end()-1)); Json.Set(row,"frames",j.idx(self.frames));
+        if (self.first<s.start+s.dissolve) { Json.Set(row,"from_shot",Json.FromString(f.shots.Get(self.ix-1).id)); }
+        return row;
+    }
+}
+
+pub fn schedule(f:film.Film,codec:string) -> List<Job> {
+    let out:List<Job> = List.New();
+    let cfg=f.settings()+":"+codec+":";
+    for i in 0..f.shots.Len() {
+        let s=f.shots.Get(i);
+        var end=s.end(); if (i+1<f.shots.Len()) { end=f.shots.Get(i+1).start; }
+        var first=s.start;
+        while (first<end) {
+            var n=f.reel_frames; if (n>end-first) { n=end-first; }
+            var input=cfg+s.revision+":"+ToString(first-s.start)+":"+ToString(n);
+            if (first-s.start<s.dissolve) { input+=":"+f.shots.Get(i-1).revision; }
+            out.Push(new Job {ix:i,first:first,frames:n,key:Crypto.Sha256(input)});
+            first+=n;
+        }
+    }
+    return out;
+}
+
+fn digest_ok(value:string) -> bool {
+    let b=value.AsBytes(); if (b.Len()!=64) { return false; }
+    for i in 0..64 { if ((b[i]<48 || b[i]>57) && (b[i]<97 || b[i]>102)) { return false; } }
+    return true;
+}
+
+class Workspace {
+    canvas:frame.Canvas; ready:bool; sw:portable.Writer;
+    fn start(f:film.Film) {
+        if (self.ready) { return; }
+        self.canvas.close(); self.canvas=frame.canvas(f); self.ready=true;
+    }
+}
+fn workspace() -> Workspace {
+    return new Workspace {canvas:frame.canvas(film.empty("")),ready:false,sw:portable.writer()};
+}
+
+fn encode(f:film.Film,job:Job,codec:string,path:string,work:Workspace) -> string {
+    let sw=work.sw; let hw=system.writer();
+    let use_system=codec=="system";
+    if (use_system) {
+        if (!hw.open(path,f.width,f.height,f.num,f.den,f.bitrate*1000)) {
+            hw.close(false); return hw.error+"; try --encoder portable (much larger files)";
+        }
+    } else if (!sw.open(path,f.width,f.height,f.num,f.den)) { sw.close(false); return sw.error; }
+    work.start(f); let canvas=work.canvas;
+    var error="";
+    for i in job.first..job.end() {
+        error=canvas.draw(f,i);
+        if (error=="") {
+            if (use_system) {
+                if (!hw.push(canvas.pixels())) { error="system encoder: "+hw.error; }
+            } else if (!sw.push(canvas.pixels())) { error="portable encoder: "+sw.error; }
+        }
+        if (error!="") { error="frame "+ToString(i)+": "+error; break; }
+    }
+    if (use_system) {
+        hw.close(error==""); if (error=="") { error=hw.error; }
+    } else { sw.close(error==""); if (error=="") { error=sw.error; } }
+    return error;
+}
+
+fn check_reel(index:mp4.Index,f:film.Film,job:Job) -> string {
+    if (index.error!="") { return index.error; }
+    if (index.width!=f.width || index.height!=f.height || index.frames()!=job.frames ||
+        index.timescale<=0 || index.sync.Len()==0 || index.sync.Get(0)!=1) { return "reel dimensions, sync or sample count changed"; }
+    let seconds=index.ticks as float64/index.timescale as float64;
+    let expected=job.frames as float64*f.den as float64/f.num as float64;
+    // Media Foundation uses a milliframe timescale for fractional rates.
+    // Allow its clock quantisation; final mux always uses the exact rational.
+    if (Math.Abs(seconds-expected)>0.00001+(1.0+expected)/index.timescale as float64) { return "reel clock disagrees with film"; }
+    return "";
+}
+
+pub class Reel {
+    error:string; path:string; hash:string; reused:bool; info:mp4.Index;
+
+    fn load(f:film.Film,job:Job,codec:string,base:string,verify:bool) -> string {
+        let record=files.read_text_record(base+".json");
+        if (!record.ok || record.data.Len()>8192 || !j.object(record.data)) { return "unreadable cache receipt"; }
+        let q=Json.Parse(record.data);
+        self.hash=j.text(q,"sha256");
+        if (j.text(q,"schema")!="vbuilder.film.reel/1" || j.text(q,"key")!=job.key || j.text(q,"encoder")!=codec ||
+            !digest_ok(self.hash) || j.get_int(q,"frames",-1)!=job.frames) { return "invalid cache receipt"; }
+        self.path=base+"-"+self.hash.Substr(0,16)+".mp4";
+        if (verify) { self.info=mp4.verify(self.path); }
+        else { self.info=mp4.read(self.path); }
+        let err=check_reel(self.info,f,job); if (err!="") { return err; }
+        if (verify && io.sha256(self.path)!=self.hash) { return "cached reel checksum mismatch"; }
+        self.reused=true; return "";
+    }
+
+    fn produce(f:film.Film,job:Job,codec:string,root:string,allow_render:bool,standalone:bool,work:Workspace) -> string {
+        let base=job.prefix(root);
+        if (files.exists(base+".json")) { return self.load(f,job,codec,base,standalone); }
+        if (!allow_render) { return "missing reel "+job.key; }
+        let temp=base+".partial-"+ToString(Time.NowMs())+".mp4";
+        if (files.exists(temp)) { return "reel staging file exists"; }
+        var err=encode(f,job,codec,temp,work);
+        if (err!="") { if (files.exists(temp)) { frame.discard(temp); } return err; }
+        self.info=mp4.verify(temp);
+        err=check_reel(self.info,f,job);
+        if (err!="") { frame.discard(temp); return err; }
+        self.hash=io.sha256(temp);
+        if (!digest_ok(self.hash)) { frame.discard(temp); return "cannot fingerprint reel"; }
+        self.path=base+"-"+self.hash.Substr(0,16)+".mp4";
+        if (!io.promote(temp,self.path)) {
+            frame.discard(temp);
+            if (io.sha256(self.path)!=self.hash) { return "cannot publish reel"; }
+        }
+        self.info.path=self.path;
+        let q=Json.Object(); Json.Set(q,"schema",Json.FromString("vbuilder.film.reel/1"));
+        Json.Set(q,"key",Json.FromString(job.key)); Json.Set(q,"frames",j.idx(job.frames));
+        Json.Set(q,"sha256",Json.FromString(self.hash)); Json.Set(q,"encoder",Json.FromString(codec));
+        if (!publish.write_new(base+".json",Json.Stringify(q)+"\n")) { return "cannot publish cache receipt"; }
+        return "";
+    }
+}
+fn get(f:film.Film,job:Job,codec:string,root:string,render:bool,standalone:bool,work:Workspace) -> Reel {
+    let r=new Reel {error:"",path:"",hash:"",reused:false,info:mp4.empty()};
+    var token:int64 = -1;
+    if (render) {
+        token=publish.lock(job.prefix(root)+".lock");
+        if (token<0) { r.error="reel locked by another worker or cache not writable"; return r; }
+    }
+    r.error=r.produce(f,job,codec,root,render,standalone,work); publish.release(token);
+    return r;
+}
+
+pub class Batch {
+    report:json; code:string; error:string; rendered:int32; reused:int32;
+    fn run(f:film.Film,action:string,codec:string,root:string,preview:string,index:int32,output:string,work:Workspace) -> string {
+        self.code="E_PREVIEW";
+        let why=frame.preview_ok(f,preview); if (why!="") { return why; }
+        self.code="E_REVIEW";
+        let review=f.gate(); if (review!="") { return review; }
+        let jobs=schedule(f,codec);
+        let one=action=="reel"; let allow_render=action!="assemble";
+        self.code="E_USAGE";
+        if (one && (index<0 || index>=jobs.Len())) { return "expected a valid --index"; }
+        if (!one && (files.ext_lower(output)!=".mp4" || files.exists(output))) { return "expected a new .mp4 output"; }
+        if (codec=="system" && os.platform()!="windows" && allow_render) { return "use --encoder portable on this platform"; }
+        let assembly=mux.assembly(f.width,f.height,f.num,f.den);
+        var first=0; var last=jobs.Len();
+        if (one) { first=index; last=first+1; }
+        Json.Set(self.report,"cache",Json.FromString(root)); Json.Set(self.report,"encoder",Json.FromString(codec));
+        Json.Set(self.report,"reels",j.idx(jobs.Len()));
+        for i in first..last {
+            let job=jobs.Get(i);
+            self.code="E_REEL";
+            let reel=get(f,job,codec,root,allow_render,one,work);
+            if (reel.error!="") {
+                Json.Set(self.report,"failed",job.describe(f,i));
+                return "reel "+ToString(i)+": "+reel.error;
+            }
+            if (reel.reused) { self.reused+=1; } else { self.rendered+=1; }
+            if (one) {
+                Json.Set(self.report,"job",job.describe(f,i)); Json.Set(self.report,"video",reel.info.report());
+                Json.Set(self.report,"sha256",Json.FromString(reel.hash));
+            } else {
+                let err=assembly.add_checked(reel.info,reel.hash);
+                if (err!="") { Json.Set(self.report,"failed",job.describe(f,i)); return err; }
+            }
+        }
+        self.code="E_REVISION";
+        let fresh=film.read(f.path);
+        if (fresh.error!="" || fresh.revision!=f.revision || fresh.gate()!="" || frame.preview_ok(fresh,preview)!="") {
+            return "inputs or first-frame review changed while working; cached reels retained";
+        }
+        if (!one) {
+            self.code="E_ASSEMBLE";
+            if (assembly.info.frames()!=f.frames) { return "assembly frame coverage mismatch"; }
+            let err=assembly.save(output);
+            if (err!="") { return err; }
+            let saved=mp4.read(output); let digest=io.sha256(output);
+            if (saved.error!="" || digest=="") { return "cannot read published movie: "+saved.error; }
+            Json.Set(self.report,"video",saved.report()); Json.Set(self.report,"sha256",Json.FromString(digest));
+        }
+        self.code=""; return "";
+    }
+}
+
+pub fn execute(f:film.Film,action:string,codec:string,root:string,preview:string,index:int32,output:string) -> Batch {
+    let b=new Batch {report:Json.Object(),code:"",error:"",rendered:0,reused:0};
+    let start=Time.NowMs();
+    let work=workspace();
+    b.error=b.run(f,action,codec,root,preview,index,output,work);
+    work.canvas.close();
+    Json.Set(b.report,"rendered",j.idx(b.rendered)); Json.Set(b.report,"reused",j.idx(b.reused));
+    Json.Set(b.report,"elapsed_ms",Json.FromI64(Time.NowMs()-start));
+    return b;
+}

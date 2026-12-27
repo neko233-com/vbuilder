@@ -1,0 +1,221 @@
+// Deterministic, endpoint-only edge collapses. Neither UV charts nor material
+// groups are interpolated across an authored discontinuity.
+import "Core.wang" as core;
+import "Diagnostics.wang" as diag;
+import "EditJson.wang" as j;
+
+fn key(p:core.V3) -> string { return ToString(p.x)+","+ToString(p.y)+","+ToString(p.z); }
+
+fn indexed(src:core.Mesh) -> core.Mesh {
+    let dst=core.new_mesh(src.name); dst.copy_material_from(src);
+    let index:Map<string,int32> = Map.New();
+    for c in 0..src.tris.Len() {
+        let p=src.pt(src.tris.Get(c)); let k=key(p);
+        if (!index.Has(k)) { index.Set(k,dst.add_vert(p.x,p.y,p.z)); }
+        let v=index.Get(k);
+        // A formatted-number collision must not silently move a vertex.
+        if (p.x!=dst.x.Get(v) || p.y!=dst.y.Get(v) || p.z!=dst.z.Get(v)) { return src.clone(); }
+        dst.tris.Push(v);
+    }
+    dst.copy_uv_from(src); return dst;
+}
+
+fn after(c:int32) -> int32 { if (c%3==2) { return c-2; } return c+1; }
+
+fn uv_area(m:core.Mesh,a:int32,b:int32,c:int32) -> float64 {
+    return (m.uvu.Get(b)-m.uvu.Get(a))*(m.uvv.Get(c)-m.uvv.Get(a))-
+           (m.uvu.Get(c)-m.uvu.Get(a))*(m.uvv.Get(b)-m.uvv.Get(a));
+}
+
+fn in_region(m:core.Mesh,regions:json,name:string,v:int32) -> bool {
+    if (Json.Type(regions)!="array") { return false; }
+    let p=m.pt(v);
+    for r in 0..Json.Len(regions) {
+        let row=j.row(regions,r);
+        if (Json.Type(row)!="object") { continue; }
+        if (Json.Has(row,"part") && j.text(row,"part")!=name) { continue; }
+        if (Json.Has(row,"parts")) {
+            let parts=Json.Get(row,"parts");
+            if (Json.Type(parts)!="array" || Json.Len(parts)==0) { continue; }
+            var listed=false;
+            for k in 0..Json.Len(parts) { if (j.text(parts,j.at(k))==name) { listed=true; break; } }
+            if (!listed) { continue; }
+        }
+        if (Json.Has(row,"center") && Json.Has(row,"radius") &&
+            j.vector(Json.Get(row,"center"),3) && j.number(Json.Get(row,"radius"))) {
+            let c=j.point(Json.Get(row,"center"));
+            let rad=Json.AsF64(Json.Get(row,"radius"));
+            let dx=p.x-c.x; let dy=p.y-c.y; let dz=p.z-c.z;
+            if (dx*dx+dy*dy+dz*dz<=rad*rad+1e-12) { return true; }
+        }
+        if (Json.Has(row,"min") && Json.Has(row,"max") &&
+            j.vector(Json.Get(row,"min"),3) && j.vector(Json.Get(row,"max"),3)) {
+            let lo=j.point(Json.Get(row,"min")); let hi=j.point(Json.Get(row,"max"));
+            if (p.x>=lo.x-1e-12 && p.x<=hi.x+1e-12 && p.y>=lo.y-1e-12 && p.y<=hi.y+1e-12 &&
+                p.z>=lo.z-1e-12 && p.z<=hi.z+1e-12) { return true; }
+        }
+    }
+    return false;
+}
+
+class Ring {
+    head:List<int32>; next:List<int32>; fixed:List<bool>; blocked:List<bool>;
+    edges:Map<int64,int32>; remap:List<int32>;
+    seams:int32; region_locked:int32;
+
+    fn lock(c:int32,m:core.Mesh) {
+        self.fixed.Set(m.tris.Get(c),true); self.fixed.Set(m.tris.Get(after(c)),true);
+    }
+
+    fn build(m:core.Mesh,regions:json) {
+        let n=m.vcount(); let degree:List<int32> = List.New();
+        self.seams=0; self.region_locked=0;
+        for v in 0..n {
+            self.head.Push(-1); self.fixed.Push(false); self.blocked.Push(false); self.remap.Push(v); degree.Push(0);
+        }
+        for c in 0..m.tris.Len() {
+            let a=m.tris.Get(c); let b=m.tris.Get(after(c)); let first=self.head.Get(a);
+            if (first>=0 && m.has_uv && (m.uvu.Get(first)!=m.uvu.Get(c) || m.uvv.Get(first)!=m.uvv.Get(c))) {
+                if (!self.fixed.Get(a)) { self.seams+=1; }
+                self.fixed.Set(a,true);
+            }
+            degree.Set(a,degree.Get(a)+1);
+            if (degree.Get(a)>64) { self.fixed.Set(a,true); }
+            self.next.Push(first); self.head.Set(a,c);
+            let id=diag.edge_id(a,b,n);
+            if (!self.edges.Has(id)) { self.edges.Set(id,c); }
+            else {
+                let other=self.edges.Get(id);
+                if (other<0 || m.tris.Get(other)==a || core.vDot(m.fnormal(c/3),m.fnormal(other/3))<0.75) { self.lock(c,m); }
+                self.edges.Set(id,-1);
+            }
+        }
+        for c in 0..m.tris.Len() {
+            if (self.edges.Get(diag.edge_id(m.tris.Get(c),m.tris.Get(after(c)),n))>=0) { self.lock(c,m); }
+        }
+        // Preserve support points along the principal, diagonal and corner axes.
+        for i in 0..27 {
+            if (i==13) { continue; }
+            let x=(i%3)-1; let y=((i/3)%3)-1; let z=(i/9)-1;
+            let axis=core.v3(x as float64,y as float64,z as float64);
+            var top=-1; var score=-1e30;
+            for v in 0..n {
+                let dot=core.vDot(axis,m.pt(v));
+                if (dot>score) { score=dot; top=v; }
+            }
+            if (top>=0) { self.fixed.Set(top,true); }
+        }
+        if (Json.Type(regions)=="array") {
+            for v in 0..n {
+                if (self.fixed.Get(v)) { continue; }
+                if (in_region(m,regions,m.name,v)) { self.fixed.Set(v,true); self.region_locked+=1; }
+            }
+        }
+    }
+
+    fn legal(m:core.Mesh,a:int32,b:int32) -> bool {
+        if (self.fixed.Get(b) || self.blocked.Get(b) || a==b) { return false; }
+        // For an oriented manifold, each neighbour appears exactly once
+        // after a in its incident corners. Only the two link vertices can
+        // have edges to both endpoints without creating a pinch.
+        var shared=0; var removed=0; var c=self.head.Get(a);
+        while (c>=0) {
+            let q=after(c); let r=after(q); let u=m.tris.Get(q); let v=m.tris.Get(r);
+            if (self.blocked.Get(u) || self.blocked.Get(v)) { return false; }
+            if (u!=b && self.edges.Has(diag.edge_id(u,b,m.vcount()))) { shared+=1; }
+            if (u==b || v==b) { removed+=1; }
+            else {
+                let p=m.pt(b); let normal=core.vNorm(core.vCross(core.vSub(m.pt(u),p),core.vSub(m.pt(v),p)));
+                if (core.vDot(m.fnormal(c/3),normal)<0.8) { return false; }
+                if (m.has_uv && uv_area(m,c,q,r)*uv_area(m,self.head.Get(b),q,r)<=0) { return false; }
+            }
+            c=self.next.Get(c);
+        }
+        return shared==2 && removed==2;
+    }
+
+    pub fn choose(m:core.Mesh,a:int32) -> int32 {
+        if (self.fixed.Get(a) || self.blocked.Get(a)) { return -1; }
+        var best=-1; var score=1e30; var c=self.head.Get(a);
+        while (c>=0) {
+            let b=m.tris.Get(after(c)); let cost=core.vLen(core.vSub(m.pt(a),m.pt(b)));
+            if (cost<score && self.legal(m,a,b)) { score=cost; best=b; }
+            c=self.next.Get(c);
+        }
+        if (best<0) { return -1; }
+        self.remap.Set(a,best); self.blocked.Set(a,true);
+        c=self.head.Get(a);
+        while (c>=0) {
+            self.blocked.Set(m.tris.Get(after(c)),true);
+            self.blocked.Set(m.tris.Get(after(after(c))),true);
+            c=self.next.Get(c);
+        }
+        return best;
+    }
+
+    pub fn rebuild(m:core.Mesh) -> core.Mesh {
+        let out=core.new_mesh(m.name); out.copy_material_from(m);
+        let ids:List<int32> = List.New();
+        for v in 0..m.vcount() { ids.Push(-1); }
+        for t in 0..m.tcount() {
+            let a=self.remap.Get(m.tris.Get(3*t)); let b=self.remap.Get(m.tris.Get(3*t+1)); let d=self.remap.Get(m.tris.Get(3*t+2));
+            if (a==b || a==d || b==d) { continue; }
+            for k in 0..3 {
+                let c=3*t+k; let old=m.tris.Get(c); let v=self.remap.Get(old);
+                if (ids.Get(v)<0) { ids.Set(v,out.add_vert(m.x.Get(v),m.y.Get(v),m.z.Get(v))); }
+                out.tris.Push(ids.Get(v));
+                if (m.has_uv) {
+                    var uv=c; if (v!=old) { uv=self.head.Get(v); }
+                    out.add_corner_uv(m.uvu.Get(uv),m.uvv.Get(uv));
+                }
+            }
+        }
+        return out;
+    }
+}
+
+// Endpoint-only simplification. target>0 enforces a face ceiling; target<=0
+// leaves the face count unbounded. max_error>0 stops before the conservative
+// displacement bound would exceed the supplied geometric error (model units).
+// regions may lock spheres {center,radius} or boxes {min,max}, optionally
+// filtered by part/parts; UV seams, boundaries, sharp edges and support points
+// are always locked by Ring.build.
+pub fn reduce_budget(src:core.Mesh,target:int32,max_error:float64,regions:json,info:json) -> core.Mesh {
+    let before=diag.diagnose(src); var current=indexed(src);
+    var error=0.0; var changed=0; var locked=0; var seam_locks=0; var region_locks=0;
+    for pass in 0..24 {
+        if ((target>0 && current.tcount()<=target) || current.tcount()<=4 || before.degenerate>0 ||
+            before.non_manifold_edges>0 || before.inconsistent_edges>0) { break; }
+        let ring=new Ring {head:List.New(),next:List.New(),fixed:List.New(),blocked:List.New(),edges:Map.New(),remap:List.New(),seams:0,region_locked:0};
+        ring.build(current,regions);
+        if (pass==0) { seam_locks=ring.seams; region_locks=ring.region_locked; }
+        var taken=0; var longest=0.0;
+        for v in 0..current.vcount() {
+            if (pass==0 && ring.fixed.Get(v)) { locked+=1; }
+            if (target>0 && current.tcount()-2*taken<=target) { continue; }
+            let b=ring.choose(current,v);
+            if (b>=0) { taken+=1; longest=Math.Max(longest,core.vLen(core.vSub(current.pt(v),current.pt(b)))); }
+        }
+        if (taken==0) { break; }
+        if (max_error>0 && error+longest>max_error+1e-12) { break; }
+        let next=ring.rebuild(current); let d=diag.diagnose(next);
+        if (!d.finite || d.degenerate!=0 || d.boundary_edges!=before.boundary_edges || d.non_manifold_edges!=0 ||
+            d.inconsistent_edges!=0 || d.components!=before.components || d.euler!=before.euler ||
+            d.watertight!=before.watertight || (before.watertight && d.signed_volume*before.signed_volume<=0)) { break; }
+        current=next; error+=longest; changed+=taken;
+    }
+    Json.Set(info,"locked_vertices",j.idx(locked)); Json.Set(info,"collapses",j.idx(changed));
+    Json.Set(info,"displacement_bound",Json.FromF64(error)); Json.Set(info,"triangles",j.idx(current.tcount()));
+    Json.Set(info,"area_before",Json.FromF64(before.area)); Json.Set(info,"area_after",Json.FromF64(diag.diagnose(current).area));
+    Json.Set(info,"seam_locked_vertices",j.idx(seam_locks));
+    Json.Set(info,"region_locked_vertices",j.idx(region_locks));
+    return current;
+}
+
+pub fn reduce(src:core.Mesh,target:int32,info:json) -> core.Mesh {
+    return reduce_budget(src,target,0.0,Json.Null(),info);
+}
+
+pub fn reduce_error(src:core.Mesh,max_error:float64,regions:json,info:json) -> core.Mesh {
+    return reduce_budget(src,0,max_error,regions,info);
+}

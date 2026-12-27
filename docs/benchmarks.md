@@ -8,10 +8,10 @@ Reproduce on Windows PowerShell 7 (`pwsh`) or macOS (`pwsh` via Homebrew):
 
 ```powershell
 # Head-to-head against a Bob binary (pass -BobExe <path>); omit -BobExe for vbuilder-only
-pwsh -NoProfile -File scripts/bench.ps1 -Binary ./build/bin/vbuilder -BobExe /path/to/bob -Iterations 15 -Warmup 3 -OutJson build/results/head2head.json
+pwsh -NoProfile -File scripts/bench.ps1 -Binary ./build/bin/vbuilder-cli -BobExe /path/to/bob -Iterations 15 -Warmup 3 -OutJson build/results/head2head.json
 
 # Skip the separate render comparison block
-pwsh -NoProfile -File scripts/bench.ps1 -Binary ./build/bin/vbuilder -SkipRender
+pwsh -NoProfile -File scripts/bench.ps1 -Binary ./build/bin/vbuilder-cli -SkipRender
 ```
 
 ## 1. Methodology and fairness notes
@@ -27,7 +27,7 @@ pwsh -NoProfile -File scripts/bench.ps1 -Binary ./build/bin/vbuilder -SkipRender
   primitives at `z = 0` and interpret `z0` as bottom Z; placement order (`rot` -> `z0` -> `at`)
   and cuts were verified so geometry matches.
 - **Accuracy check (`strict_match`)**: after timing, the harness exports GLB with each tool,
-  reads triangle count with `vbuilder inspect`, and requires: vbuilder `verify` passes script
+  reads triangle count with `vbuilder-cli inspect`, and requires: vbuilder `verify` passes script
   `check` invariants **and** topology is watertight **and** volume differs from Bob by `< 2.0%`.
   vbuilder refuses to export non-watertight results by default (strict topology gate); when
   refused, `vb_tris` is reported as `0` and `vol_diff_pct` cannot be computed (shown as 100% /

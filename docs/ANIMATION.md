@@ -1,5 +1,9 @@
 # Character rigs, animation library and retargeting
 
+Desktop: `vbuilder --anim run --time 0.33 --bones`. Space plays; B toggles the skeleton.
+Select a joint track with the arrows to see its rotation and scrub the time ruler.
+**Bake GLB** validates every skinned primitive. [BlackEngine integration check](game-assets.md#native-blackengine-handoff-check).
+
 vbuilder can take any `.vbuilder` scene and turn it into a **skinned, animated glTF 2.0 character**
 without leaving the CLI: rigs are generated procedurally, the animation library ships built in,
 clips are retargeted between rigs, and the exporter writes real `JOINTS_0` / `WEIGHTS_0` /
@@ -7,9 +11,9 @@ clips are retargeted between rigs, and the exporter writes real `JOINTS_0` / `WE
 DCC tool, no Python.
 
 ```powershell
-$vb = "./build/bin/vbuilder"
+$vb = "./build/bin/vbuilder-cli"
 
-& $vb anim names                                  # 20 built-in clips, one line each
+& $vb anim names                                  # 128 built-in clips plus installed motion packs
 & $vb anim spec                                   # naming spec + per-clip description (see below)
 & $vb rig info --rig humanoid --json              # 21 bones, parents and head positions
 & $vb anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
@@ -17,9 +21,27 @@ $vb = "./build/bin/vbuilder"
 & $vb anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
 ```
 
+## Catalog and preview
+
+The first 20 entries are the core set below. Another 108 procedural clips cover Travel
+(8 gait families × forward/backward/left/right), Combat (16 right/left pairs), Social
+(24 gestures) and Action (20 interactions). These include parameterized and mirrored
+variants, not 128 distinct mocap sessions. Additional tracks come from
+[JSON motion packs](spec.md#studio-data-contracts). In Motion, use Filter clips, click
+a name to play and scrub the timeline. Under the vbuilder preset, PageUp/PageDown
+change clips, B toggles bones, Space controls playback and left/right step poses.
+
+```powershell
+& $vb anim bake examples/characters/human_180.vbuilder --anim sprint_left -o build/sprint.bvh --json
+& $vb anim bake examples/characters/human_180.vbuilder --anim walk,run -o build/cycles.gltf --json
+```
+
+BVH is single-clip, Y-up, centimeters, depth-first, near 30 fps. Split glTF and GLB include
+skinned geometry. Keep the accompanying .bin listed in written next to the .gltf.
+
 ## 1. Animation naming spec (the default template)
 
-Rules, enforced by the library and reported by `vbuilder anim spec`:
+Rules, enforced by the library and reported by `vbuilder-cli anim spec`:
 
 1. **lowercase ASCII** — `attack`, never `Attack` or `ATTACK`.
 2. **full words, underscore-separated** — `attack_heavy`, `turn_left`, `idle_combat`.
@@ -54,7 +76,7 @@ Rules, enforced by the library and reported by `vbuilder anim spec`:
 | `talk` | stance | 2.60 s | loop | | dialogue loop with left hand gestures |
 
 Body-bone naming follows the same rule: `left_upper_arm`, `right_lower_leg`, `left_toe` — never
-`L_upArm`. `vbuilder rig info --json` is the machine-readable source of truth.
+`L_upArm`. `vbuilder-cli rig info --json` is the machine-readable source of truth.
 
 ## 2. Rigs
 
@@ -69,8 +91,8 @@ correctly on a 1.2 m dwarf and a 2.4 m giant, because root translation is rescal
 `dst.height / 1800` during retargeting.
 
 ```
-vbuilder rig list
-vbuilder rig info --rig animal_humanoid --height 1700 --json
+vbuilder-cli rig list
+vbuilder-cli rig info --rig animal_humanoid --height 1700 --json
 ```
 
 ## 3. Binding (how parts become skin)
@@ -120,16 +142,19 @@ Beyond the fixed library, `src/Anim.wang` exposes the primitives an animation to
 
 ## 6. Export
 
-`vbuilder anim bake` writes a single `.glb` with:
+`vbuilder-cli anim bake` writes a single `.glb` with:
 
 - one node per `part`, each carrying `mesh` + `skin: 0`;
 - a bone node hierarchy with local `translation`/`rotation` and `children`;
 - `JOINTS_0` (u16×4) and `WEIGHTS_0` (f32×4) per vertex, normalised to 1.0;
 - `skins[0]` with all joints, `skeleton`, and `inverseBindMatrices`;
-- one `animation` per clip, sampled uniformly (17 steps for loops, 13 for one-shots), rotation
+- one `animation` per clip, sampled uniformly for built-ins (17 steps for loops, 13 for one-shots); custom bake tracks retain their knot times, rotation
   channels always, translation channels only when the track actually moves.
 
-Units are handled once from the scene: `units("mm")` → 0.001, `cm` → 0.01, `m` → 1.0, `in` → 25.4.
+Units are handled once from the scene: `units("mm")` → 0.001, `cm` → 0.01, `m` → 1.0.
+CLI height is in millimeters, converted to scene units before binding.
+
+Archived 20-clip demo result (not the current full-library count):
 
 ```text
 baked 20 clip(s) onto humanoid rig (21 bones), 14204 tris -> build/hero.glb
@@ -143,21 +168,175 @@ buffer bounds, `POSITION NORMAL JOINTS_0 WEIGHTS_0` present. Frame-level correct
 
 ## 7. Imported characters
 
-The library is not bound to meshes built in vbuilder. `anim inject` retargets all 20 clips onto any
+The library is not bound to meshes built in vbuilder. `anim inject` retargets all 128 built-in clips onto any
 skinned glTF/GLB skeleton (`mixamorig:Hips`, `forearm.L`, `thigh.R`, … are mapped to the canonical
 names above), `anim check` validates the result and `anim preview` skins one frame through the
 built-in rasterizer. Details, mapping table and limits: **[IMPORT.md](IMPORT.md)**.
 
 ```text
-vbuilder anim check hero.glb --require-core --json
-vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
-vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+vbuilder-cli anim check hero.glb --require-core --json
+vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
+vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
 ```
 
-## 8. What this is not
+Editable GLB/glTF intake ([skin-import.md](skin-import.md)) also supports split
+imports: `mesh_only` keeps only geometry, `skeleton_only`/`rig_only` keeps only
+the skeleton binding, and `take_only` keeps the sampled take plus its reference
+skeleton binding without mesh parts. Duplicate source animation names no longer
+fail selection; they are exposed as distinct versioned clips (`walk`,
+`walk_v2`, …) in `clip_versions`, and each version keeps the same binding.
 
-- No IK, no constraints, no curve editor — clips are hand-authored keyframes plus the utilities above.
-- No morph targets, no blend trees, no root-motion extraction; engine-side state machines are expected
-  to pick clips by name.
+External BVH motion can be imported into an editable `vbuilder.timeline/1`:
+
+```powershell
+& $vb anim import-bvh assets/hero_walk.bvh -o shots/hero_walk.timeline.json --fps 30 --scale 10 --json
+```
+
+The reader parses `HIERARCHY`/`ROOT`/`JOINT`/`End Site`/`OFFSET`/`CHANNELS` and
+`MOTION` rows, maps joint names to canonical bones (`mixamorig:Hips` → `hips`,
+`forearm.L` → `left_lower_arm`), and reports `mapping`/`unmapped` explicitly.
+Frame count and fps are preserved from `Frames`/`Frame Time`; `--fps N` resamples
+over the same duration when needed. `--scale F` converts BVH position units
+into author units (default 1; use 0.01 for cm→m or 10 for cm→mm); rotations use
+the BVH Y-up to author Z-up axis mapping `rx=X, ry=-Z, rz=Y`. Output is written
+as a new file only (`E_EXISTS` on collision, read back for verification), and
+malformed hierarchies, channels or motion rows fail with `E_INPUT`.
+
+## 8. What this is not (and current capability corrections)
+
+- The 128 built-in clips are procedural keyframes sampled by the exporters; the clip library itself does
+  not bake IK or foot locking. IK is available on editable timelines and Agent edits instead: two-bone
+  `ik` constraints in `vbuilder.timeline/1` plus baked chain IK, pose constraints, single-plane ground
+  contact and spring secondary motion ([ik.md](ik.md), [pose-constraints.md](pose-constraints.md)).
+  There is no interactive desktop IK controller or full graph editor UI, but `CurveEdit` provides the
+  animation curve/Bezier-handle, dope-sheet summary and onion-frame data kernel ([curve-edit.md](curve-edit.md)).
+- No blend trees or root-motion extraction; engine-side state machines are expected to pick clips by
+  name. Corrective morph targets are supported on editable projects through the Morph module
+  ([morph.md](morph.md)), not generated by the built-in clip library.
+- Skeletal FBX 7.4 ASCII export is supported by `anim bake -o out.fbx` ([fbx-skel.md](fbx-skel.md));
+  editable skinned `.glb`/`.gltf` intake is documented in [skin-import.md](skin-import.md).
 - The exporter samples animations uniformly, so a 20-clip bake of a 14 k-triangle character is ~1.8 MB;
   use the open library or engine-side compression for shipping assets.
+
+## 9. Animation tools CLI: face, auto-key and time-remap
+
+The standalone animation data modules are also available under `vbuilder-cli anim`:
+
+| Command | Input | Output |
+|---|---|---|
+| `anim face-presets [--json]` | none | `FaceControllers` preset list and channel definitions (`vbuilder.face-presets/1`) |
+| `anim face-eval BINDING.json VALUES.json [--json]` | `vbuilder.face-binding/1` + channel values | evaluated channels/bones/shapes (`vbuilder.face-eval/1`) |
+| `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]` | two state snapshots, optional forced selectors and base `vbuilder.autokey.tracks/1` | changed/forced keys plus merged tracks (`vbuilder.autokey/1`) |
+| `anim remap CLIP.json CURVE.json [--apply] [--json]` | `vbuilder.timeline/1` + `vbuilder.time-remap/1` | default curve sample report; `--apply` remapped timeline on stdout (`vbuilder.remap/1`) |
+| `anim import-bvh FILE.bvh -o NEW.timeline.json [--fps N] [--scale F] [--name NAME] [--json]` | BVH hierarchy + motion rows | new `vbuilder.timeline/1` file and `vbuilder.bvh-import/1` mapping report |
+
+Successful `--json` reports carry `schema`, `ok:true`, `code:""` and `errors:[]`. Malformed input or invalid curves return `ok:false` with `E_INPUT`/`E_READ` and exit code 1; usage errors return `E_USAGE` and exit code 2, matching the rest of `anim`. Result fields follow the module APIs; details are in [face-controllers.md](face-controllers.md), [auto-key.md](auto-key.md) and [time-remap.md](time-remap.md).
+
+```powershell
+& $vb anim face-presets --json
+& $vb anim face-eval build/binding.json build/values.json --json
+& $vb anim autokey build/prev.json build/next.json --frame 12 --tracks build/tracks.json --json
+& $vb anim remap build/clip.timeline.json build/curve.json --apply --json
+```
+
+## 10. Textured skinned + morph GLB delivery (VB-120 / P07)
+
+`AgentBake` can embed a visible base-colour PNG from the project's whole-part `materialSlots` `images[base]` together with skin weights, morph targets and animation in the same readback GLB/glTF. The report lists `textures`, `texture_bytes`, `texture_decoded_bytes` and any `losses`; unsupported channels (normal/roughness/emission/mask/projection), partial or multiple slots, procedural paint/nodes and missing/invalid base PNGs are reported as losses instead of silently dropped. The exporter verifies the embedded PNG checksum against the source and still runs the packed player's weight/morph/pose checks. Honest limit: only one whole-part base-colour PNG per part is embedded; other material maps, procedural graphs and per-face material slots are not baked into the GLB. See [delivery.md](delivery.md) for details.
+
+
+## 11. Curve editing, dope sheet, cleanup and world-space trajectories
+
+`CurveEdit` and `TakeEdit` are now wired into the animation tool surface without changing the
+canonical clip/timeline runtime:
+
+- **Curve/dope sheet CLI** (`vbuilder-cli anim ...`, JSON in/out):
+  `curve-sample`, `curve-edit` (returns `curve` and `undo` snapshot), `curve-reduce`,
+  `curve-resample`, `curve-clean`, and `dope-sheet` (`vbuilder.dope-sheet/1` with
+  `summary` + `panel`). `CurveEdit.graph_panel(curve, view)` is the reusable
+  `vbuilder.graph-panel/1` contract with groups, channels, keys, tangent handles, box
+  selection, collapse state and optional sampled curves; the interactive Studio graph widget
+  itself is still pending (data/API and CLI are available).
+- **Box selection and group editing**: `box_select` picks keys across channels; a following
+  `move`/`scale`/`copy`/`paste`/`set_interp`/`remove`/`snap`/`jitter` without a channel
+  (or with `"*"`) operates on the whole selection; `group_collapse`/`group_expand` and
+  `collapse_groups(curve, ids)` track collapsed groups. Every `edit_curve` call carries one
+  unified `undo` snapshot.
+- **Cleanup and pose error**: `jitter` (strength/threshold/iterations), `reduce` and
+  `resample` protect `markers`, `events`, `contacts`, `protected/protect` lists and
+  `protected/locked/contact/event` key flags; resampling preserves protected key rows.
+  `curve_pose_deviation(a, b)` reports group Euclidean `max_pose_error`, and any operation
+  can reject when `max_pose_error` would be exceeded.
+- **World-space trajectory + onion data**: `anim curve-trajectory TIMELINE.json --bone hips,head
+  --socket grip@left_hand:0,10,0 --frames "[0,5,10]" --onion-before 1 --onion-after 1
+  --rig humanoid --height 1800 --json` samples selected bones/sockets in world space with
+  `positions`, `velocities`, `speeds`, `key_positions` (track keys, mapped built-in clip keys
+  and strip boundaries) and `onion` before/after/current frame positions. Curve inputs use
+  the same command in `mode:"curve"` and include per-group velocity/speed/key positions.
+  Output is data only: no image sequence is exported and onion overlays are consumed by a
+  viewport (Studio overlay drawing remains separate).
+- **Take/NLA strip editing**: `TakeEdit.strip_edit` adds `split`, `slice`, `crop`,
+  `crossfade` (fadeIn/fadeOut frames) and `mute`/`solo`/`lock` while preserving strip flags,
+  masks, weights and fades; `Take.panel_json()` exposes `vbuilder.take-panel/1` controls and
+  state restores on reopen. See [timeline.md](timeline.md) for details.
+- **Three-way acceptance**: `tests/curve_timeline_ui.test.wang` compares the desktop-like
+  `StudioMotion.Transport` state, the CLI `anim curve-trajectory` frame sample, and GLB bake
+  readback (`GlbPose`) at start, end, midpoint and loop seam, alongside curve/dope-sheet,
+  cleanup and TakeEdit tests.
+
+## 12. Cross-scale retargeting (VB-176 / N02)
+
+`anim.retarget_scale(clip, source_rig, target_rig, options) -> RetargetResult` extends the
+name-matching `retarget` pass for adult/chibi proportion changes. Options (all optional):
+`align`, `compensate`, `lock_feet`, `lock_hands`, `fps` (bake rate, default 30), `contacts`
+(rules `{limb:left_foot|right_foot|left_hand|right_hand, all|frames|range, target?:[x,y,z], weight?}`)
+and `overrides` (`[{bone,rx,ry,rz,tx,ty,tz}]` local Euler/translation offsets applied after solving).
+
+- **Reference pose alignment** (`align:true`): computes the shortest world swing from each shared
+  bone's source bind direction (`tail-head`) to the target bind direction and applies it to that
+  bone's local rotation keys, so rotated rest skeletons do not inherit the source rest orientation.
+- **Chain-length compensation** (`compensate:true`): for each arm/leg chain, maps the source limb
+  vector `(end-root)` onto the target chain length (`target_length/source_length`) and solves the
+  analytic two-bone chain to that target on every baked frame. This is what adapts adult motion to
+  a chibi skeleton whose limb proportions differ from the global height ratio; the report lists
+  `source_length`, `target_length`, `scaled_source_length` and `ratio` per limb.
+- **Hand/foot contact locking**: `contacts` rules pin selected frames/limbs to an explicit world
+  `target` or to the proportion-scaled source endpoint (`weight` 0..1); `lock_feet`/`lock_hands`
+  auto-lock frames where the source endpoint is within 1% of character height of its minimum
+  height. Unreachable targets clamp to the chain's reachable distance and show up in the error
+  report instead of silently stretching segments.
+- **Error report** (`vbuilder.retarget-scale/1`): `hand_error`/`hand_rms`, `foot_error`/`foot_rms`
+  over all baked frames, plus per-limb `contact_frames`, `contact_max_error`,
+  `contact_rms_error`, global `max_contact_error`/`contact_rms`, `chains`, `overrides` state and
+  embedded `metadata`. Overrides are applied last, so contact errors are measured on the final
+  clip (an override that moves a locked limb is reported honestly, not hidden).
+- CLI: `vbuilder-cli anim retarget-scale --anim walk --from-height 1800 --to-height 1000 [--from humanoid --to humanoid --options JSON_OR_FILE --json]`.
+- Limit: the solver changes local FK rotations for two-bone limb chains; it does not move the root
+  to make physically impossible contacts reachable, and it is not a constraint stack for fingers,
+  twist bones or arbitrary prop sockets.
+
+## 13. Motion asset metadata, dedup and single-clip metadata (VB-177)
+
+`anim.Clip` now carries authoring metadata: `source`, `version`, `tags`, `target` (target
+skeleton label such as `humanoid` or `chibi:1000`), `loop_point` (seconds), `root_motion`
+(`none|in_place|horizontal|full`), `procedural` and optional exact `fps_num/fps_den`. Built-in
+clips are decorated as `source:"vbuilder:builtin"`, `version:"1"`, `procedural:true` with
+category tags and `loop_point=duration` for loops; installed pack clips use `pack:motion`.
+
+- `anim.metadata(clip)` returns `vbuilder.motion-meta/1` (source/version/tags/target_skeleton/
+  duration/loop/loop_point/root_motion/procedural/fps/tracks/fingerprint/dedup_key).
+- `clip.set_metadata(row)` validates and mutates source, version, tags, target skeleton
+  (`target`/`skeleton`/`target_skeleton`), `loop_point`, `root_motion` and `procedural`; unknown
+  fields, duplicate/invalid tags and out-of-clip loop points fail without partial writes.
+- `anim.fingerprint(clip)` hashes canonical track/shape content independent of clip name and
+  metadata; `anim.dedup_key(clip)` prefixes `procedural:` or `action:` plus target skeleton.
+  `anim.dedup(clips)` returns `vbuilder.motion-dedup/1` with unique/duplicate counts and
+  separate `procedural_groups` / `independent_actions` so generated variants are not silently
+  collapsed into hand-authored actions.
+- `anim.preview_meta(clip, start, end)` returns `vbuilder.motion-preview/1` for a single trimmed
+  preview range; `anim.bake_meta(clip, num, den)` returns `vbuilder.motion-bake/1` with exact
+  rational frame/sample counts, loop frame and metadata for a single selected clip bake.
+- CLI: `vbuilder-cli anim motion-meta [--clip NAME[,NAME] | --all] [--dedup] [--preview START,END]
+  [--bake-fps N|N/D] [--json]`; `anim names` clip rows include source/version/tags/target_skeleton/
+  loop_point/root_motion/procedural.
+- Verified by `tests/timeline_multiobject_retarget.test.wang` (metadata validation, dedup separation,
+  preview/bake metadata and CLI JSON).

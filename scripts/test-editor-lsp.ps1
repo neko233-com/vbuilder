@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ($Binary -eq "" -and $InterpEntry -eq "") { $Binary = Join-Path $repoRoot ("build/bin/vbuilder" + $(if ($IsWindows) { '.exe' } else { '' })) }
+if ($Binary -eq "" -and $InterpEntry -eq "") { $Binary = Join-Path $repoRoot ("build/bin/vbuilder-cli" + $(if ($IsWindows) { '.exe' } else { '' })) }
 
 $script:passCount = 0
 $script:failures = [System.Collections.Generic.List[string]]::new()

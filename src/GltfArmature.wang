@@ -1,0 +1,262 @@
+// Editable skin import. Only called after the GLB import-profile preflight.
+// Retain two spaces: the original glTF scene graph in Y-up metres, and
+// parent-first author joints in Z-up. Helper nodes are sampled, not discarded.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "PackedTake.wang" as packed;
+import "GltfSignal.wang" as signal;
+import "GlbPose.wang" as glb;
+import "PoseMath.wang" as pm;
+import "EditJson.wang" as j;
+
+fn component(row:json,key:string,k:int32,fallback:float64) -> float64 {
+    if (!Json.Has(row,key)) { return fallback; }
+    return Json.AsF64(Json.Get(row,key+j.at(k)));
+}
+
+pub class Node {
+    original:string; parent:int32; mesh:int32; slot:int32; bone:int32;
+    pose:packed.Joint; scale:signal.Signal; weights:signal.Signal;
+    head:core.V3; tail:core.V3; world:rig.Matrix;
+
+    fn setup(row:json) {
+        self.original=j.text(row,"name"); self.mesh=j.get_int(row,"mesh",-1);
+        var norm=0.0;
+        for k in 0..3 {
+            self.pose.location.current.Push(component(row,"translation",k,0));
+            self.scale.current.Push(component(row,"scale",k,1));
+        }
+        for k in 0..4 {
+            var d=0.0; if (k==3) { d=1; }
+            let v=component(row,"rotation",k,d); self.pose.rotation.current.Push(v); norm+=v*v;
+        }
+        for k in 0..4 {
+            self.pose.rotation.current.Set(k,self.pose.rotation.current.Get(k)/Math.Sqrt(norm));
+        }
+    }
+
+    fn curve(data:json,bin:bytes,sp:string,path:string) -> float64 {
+        var width=3;
+        if (path=="rotation") { width=4; }
+        if (path=="weights") {
+            if (self.mesh<0) { return -1; }
+            width=Json.Len(Json.Get(data,"meshes"+j.at(self.mesh)+".primitives[0].targets"));
+        }
+        let s=glb.read_signal(data,bin,sp,path,width);
+        if (s.size!=width || s.times.Len()==0) { return -1; }
+        let end=s.times.Get(s.times.Len()-1);
+        if (path=="rotation") { self.pose.rotation=s; }
+        else if (path=="translation") { self.pose.location=s; }
+        else if (path=="scale") { self.scale=s; }
+        else if (path=="weights") { self.weights=s; }
+        else { return -1; }
+        return end;
+    }
+
+    fn tick(t:float64,nodes:List<Node>,local:rig.Matrix,unit:float64) -> bool {
+        let p=self.pose;
+        if (!p.rotation.tick(t) || !p.location.tick(t) || !self.scale.tick(t) || !self.weights.tick(t)) { return false; }
+        p.local(local);
+        local.scale_axes(self.scale.current.Get(0),self.scale.current.Get(1),self.scale.current.Get(2));
+        if (self.parent<0) { self.pose.world.copy(local.m); }
+        else { self.pose.world.product(nodes.Get(self.parent).pose.world.m,local.m); }
+        for k in 0..15 { if (Math.Abs(p.world.m.Get(k))>1e15) { return false; } }
+        if (self.slot<0) { return true; }
+        // Skin matrix S=J*IBM. VBuilder inverse binds are translations
+        // T(-head), hence the desired animated author world is S*T(head).
+        // Do not assume the rest orientation is identity in a foreign DCC.
+        self.pose.skin.product(p.world.m,p.inverse.m);
+        let m=p.skin.m;
+        if (!pm.rigid(m,0.00001)) { return false; }
+        let h=self.head;
+        self.world.set_rigid(m.Get(0),-m.Get(2),m.Get(1),-m.Get(8),m.Get(10),-m.Get(9),
+            m.Get(4),-m.Get(6),m.Get(5),
+            m.Get(0)*h.x-m.Get(8)*h.y+m.Get(4)*h.z+m.Get(12)/unit,
+            -m.Get(2)*h.x+m.Get(10)*h.y-m.Get(6)*h.z-m.Get(14)/unit,
+            m.Get(1)*h.x-m.Get(9)*h.y+m.Get(5)*h.z+m.Get(13)/unit);
+        return true;
+    }
+
+    fn bind(inv:List<float64>,id:int32,unit:float64,info:json,source_scale:float64) -> string {
+        self.slot=id;
+        if (inv.Len()!=0) { for k in 0..16 { self.pose.inverse.m.Set(k,inv.Get(16*id+k)); } }
+        let h=core.v3(0,0,0);
+        if (!pm.origin(self.pose.inverse.m,h)) { return "cannot recover bind origin for joint "+ToString(id); }
+        self.head.set(h.x/unit,-h.z/unit,h.y/unit);
+        if (source_scale>0) {
+            let a=Json.Get(info,"heads"+j.at(id)); let b=Json.Get(info,"tails"+j.at(id));
+            if (!j.vector(a,3) || !j.vector(b,3)) { return "invalid skin-map bone endpoints"; }
+            let expected=core.vMul(j.point(a),source_scale/unit);
+            let error=core.vLen(core.vSub(expected,self.head))*unit;
+            if (error>0.000001+core.vLen(h)*0.0000002) { return "skin-map head disagrees with inverse bind"; }
+            self.head=expected; self.tail=core.vMul(j.point(b),source_scale/unit);
+        }
+        return "";
+    }
+}
+
+fn node() -> Node {
+    let p=new packed.Joint {name:"",parent:-1,rotation:signal.empty(),location:signal.empty(),
+        inverse:rig.matrix(),world:rig.matrix(),skin:rig.matrix()};
+    return new Node {original:"",parent:-1,mesh:-1,slot:-1,bone:-1,pose:p,
+        scale:signal.empty(),weights:signal.empty(),head:core.v3(0,0,0),tail:core.v3(0,0,0),world:rig.matrix()};
+}
+
+pub class Graph {
+    nodes:List<Node>; order:List<int32>; palette:List<int32>; bones:List<int32>;
+    r:rig.Rig; tmp:rig.Matrix; duration:float64; unit:float64;
+    source_scale:float64; synthetic:bool; joint_map:json;
+
+    fn traverse(data:json) -> string {
+        let n=Json.Len(Json.Get(data,"nodes"));
+        if (n<1 || n>16384) { return "expected 1..16384 nodes"; }
+        for k in 0..n { self.nodes.Push(node()); }
+        let scene=j.get_int(data,"scene",0);
+        let roots=Json.Get(data,"scenes"+j.at(scene)+".nodes");
+        for k in 0..Json.Len(roots) { self.order.Push(j.get_int(roots,j.at(k),-1)); }
+        var i=0;
+        while (i<self.order.Len()) {
+            let id=self.order.Get(i); i+=1;
+            if (id<0 || id>=n || i>n) { return "invalid scene traversal"; }
+            let q=Json.Get(data,"nodes"+j.at(id));
+            self.nodes.Get(id).setup(q);
+            let kids=Json.Get(q,"children");
+            for k in 0..Json.Len(kids) {
+                let child=j.get_int(kids,j.at(k),-1);
+                if (child<0 || child>=n) { return "child outside scene graph"; }
+                self.nodes.Get(child).parent=id; self.order.Push(child);
+            }
+        }
+        return "";
+    }
+
+    fn parent_joint(id:int32) -> int32 {
+        var parent=self.nodes.Get(id).parent;
+        while (parent>=0 && self.nodes.Get(parent).slot<0) { parent=self.nodes.Get(parent).parent; }
+        return parent;
+    }
+
+    fn collect(data:json,bin:bytes) -> string {
+        let ids=Json.Get(data,"skins[0].joints"); let n=Json.Len(ids);
+        if (n<1 || n>1024 || Json.Len(Json.Get(data,"skins"))!=1) { return "import requires one skin with 1..1024 joints"; }
+        let info=Json.Get(data,"asset.extras.vbuilder");
+        if (Json.Has(data,"asset.extras.vbuilder")) {
+            let scale=Json.Get(data,"asset.extras.unit_scale");
+            if (j.text(info,"schema")!="vbuilder.skin-map/1" || !j.number(scale) || Json.AsF64(scale)<=0 ||
+                Json.Len(Json.Get(info,"heads"))!=n || Json.Len(Json.Get(info,"tails"))!=n ||
+                Json.Len(Json.Get(info,"vertices"))!=Json.Len(Json.Get(data,"meshes"))) {
+                return "invalid vbuilder.skin-map/1 metadata";
+            }
+            self.source_scale=Json.AsF64(scale);
+            let kind=j.text(data,"skins[0].name");
+            if (rig.known_kind(kind)) { self.r.kind=kind; }
+        }
+        var inv:List<float64> = List.New();
+        if (Json.Has(data,"skins[0].inverseBindMatrices")) {
+            inv=glb.read_f(data,bin,j.get_int(data,"skins[0].inverseBindMatrices",-1));
+            if (inv.Len()!=16*n) { return "invalid inverse bind stream"; }
+        }
+        for i in 0..n {
+            let id=j.get_int(ids,j.at(i),-1);
+            if (id<0 || id>=self.nodes.Len()) { return "joint outside scene"; }
+            let bad=self.nodes.Get(id).bind(inv,i,self.unit,info,self.source_scale); if (bad!="") { return bad; }
+            self.palette.Push(id);
+        }
+        var roots=0;
+        let parents:List<int32> = List.New();
+        for i in 0..n {
+            let parent=self.parent_joint(self.palette.Get(i)); parents.Push(parent);
+            if (parent<0) { roots+=1; }
+        }
+        if (roots==0) { return "missing joint root"; }
+        if (roots>1) {
+            if (n==1024) { return "no room for a common joint root"; }
+            self.synthetic=true; self.bones.Push(-1);
+            self.r.bones.Push(rig.make_bone("import_root",-1,0,0,0,0,0,0.1/self.unit));
+        }
+        // Preserve palette order if it is already topological.
+        var left=n;
+        while (left>0) {
+            let old=left;
+            for i in 0..n {
+                let id=self.palette.Get(i); let joint=self.nodes.Get(id);
+                if (joint.bone>=0) { continue; }
+                var parent = -1;
+                let p=parents.Get(i);
+                if (p>=0) {
+                    parent=self.nodes.Get(p).bone;
+                    if (parent<0) { continue; }
+                } else if (self.synthetic) { parent=0; }
+                var name=joint.original;
+                if (!j.label(name) || self.r.index_of(name)>=0) {
+                    name="joint_"+ToString(id);
+                    while (self.r.index_of(name)>=0) { name+="_"; }
+                }
+                let h=joint.head; let e=joint.tail;
+                joint.bone=self.r.count(); self.bones.Push(id);
+                self.r.bones.Push(rig.make_bone(name,parent,h.x,h.y,h.z,e.x,e.y,e.z));
+                let row=Json.Object(); Json.Set(row,"node",j.idx(id)); Json.Set(row,"joint",j.idx(i));
+                Json.Set(row,"bone",Json.FromString(name)); Json.Set(row,"original",Json.FromString(joint.original));
+                Json.Push(self.joint_map,row); left-=1;
+            }
+            if (old==left) { return "cyclic palette"; }
+        }
+        if (self.source_scale==0) { self.tails(); }
+        self.r.height=binding.extent(self.r);
+        return binding.rest_error(self.r);
+    }
+
+    // glTF has no endpoint. Select a real child where possible; extrapolate
+    // along the incoming segment for leaves. Never use tails to derive skin.
+    fn tails() {
+        for i in 0..self.r.count() {
+            let b=self.r.bones.Get(i); let h=b.head;
+            var best=1e30;
+            for k in i+1..self.r.count() {
+                let c=self.r.bones.Get(k); if (c.parent!=i) { continue; }
+                let d=core.vLen(core.vSub(c.head,h));
+                if (d>1e-7 && d<best) { best=d; b.tail.set(c.head.x,c.head.y,c.head.z); }
+            }
+            if (best<1e30) { continue; }
+            var v=core.v3(0,0,0.1/self.unit);
+            if (b.parent>=0) {
+                let d=core.vSub(h,self.r.bones.Get(b.parent).head);
+                if (core.vLen(d)>1e-7) { v=core.vMul(d,0.5); }
+            }
+            b.tail.set(h.x+v.x,h.y+v.y,h.z+v.z);
+        }
+    }
+
+    pub fn setup(data:json,bin:bytes,clip:int32,unit:float64) -> string {
+        self.unit=unit;
+        let bad=self.traverse(data); if (bad!="") { return bad; }
+        let reason=self.collect(data,bin); if (reason!="") { return reason; }
+        if (clip<0) { return ""; }
+        let ap="animations"+j.at(clip);
+        let channels=Json.Get(data,ap+".channels");
+        if (Json.Len(channels)>8192) { return "too many animated channels"; }
+        for i in 0..Json.Len(channels) {
+            let q=j.row(channels,i); let id=j.get_int(q,"target.node",-1);
+            let key=j.text(q,"target.path"); let sp=ap+".samplers"+j.at(j.get_int(q,"sampler",-1));
+            if (id<0 || id>=self.nodes.Len()) { return "channel node outside scene"; }
+            let time=self.nodes.Get(id).curve(data,bin,sp,key);
+            if (time<0) { return "invalid signal at channel "+ToString(i); }
+            self.duration=Math.Max(self.duration,time);
+        }
+        return "";
+    }
+
+    pub fn tick(seconds:float64) -> bool {
+        for k in 0..self.order.Len() {
+            let n=self.nodes.Get(self.order.Get(k));
+            if (!n.tick(seconds,self.nodes,self.tmp,self.unit)) { return false; }
+        }
+        return true;
+    }
+}
+
+pub fn create() -> Graph {
+    return new Graph {nodes:List.New(),order:List.New(),palette:List.New(),bones:List.New(),r:binding.empty().r,
+        tmp:rig.matrix(),duration:0,unit:1,source_scale:0,synthetic:false,joint_map:Json.Array()};
+}

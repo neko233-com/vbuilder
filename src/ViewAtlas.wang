@@ -1,0 +1,152 @@
+// Reproject only visible foreground onto the candidate's own UV charts.
+// An uncovered surface gets a neutral texel, never a mirrored face.
+// The resulting atlas is a painted draft, not recovered lighting-free albedo.
+import "Core.wang" as c;
+import "ViewSource.wang" as src;
+import "ViewProjection.wang" as proj;
+import "Formats.wang" as formats;
+import png;
+
+fn sample(v:src.View,cam:proj.Plane,u:float64,z:float64,depth:float64) -> int32 {
+    if (v.source=="inferred" || !cam.visible(u,z,depth)) { return -1; }
+    let x=Math.Floor(v.column(u)) as int32; let y=Math.Floor(v.row(z)) as int32;
+    if (!v.at(x,y)) { return -1; }
+    return ((y-v.crop.t)*(v.crop.r-v.crop.l)+x-v.crop.l)*3;
+}
+fn at(u:float64,v:float64,w:float64,a:float64,b:float64) -> float64 {
+    return u+a*(v-u)+b*(w-u);
+}
+class Atlas {
+    size:int32; scale:float64; pixels:bytes; used:bytes;
+    f:proj.Plane; s:proj.Plane; b:proj.Plane;
+    front:int32; side:int32; back:int32; missing:int32; overlap:int32; generated:int32; work:int64;
+
+    fn put(v:src.View,src_index:int32,p:int32) {
+        self.pixels[p]=v.color[src_index]; self.pixels[p+1]=v.color[src_index+1]; self.pixels[p+2]=v.color[src_index+2];
+        if (v.source=="generated") { self.generated+=1; }
+    }
+    fn paint(d:src.Sources,n:c.V3,x:float64,y:float64,z:float64,index:int32) {
+        let k=4*index;
+        var front:int32=-1; var side:int32=-1; var back:int32=-1;
+        if (n.y< -0.08) { front=sample(d.front,self.f,x,z,-y); }
+        if (n.y>0.08) { back=sample(d.back,self.b,x,z,y); }
+        if (n.x>0.08) { side=sample(d.side,self.s,y,z,x); }
+        if (side>=0 && ((front<0 && back<0) || n.x>Math.Abs(n.y))) {
+            self.put(d.side,side,k); self.side+=1;
+        } else if (front>=0) {
+            self.put(d.front,front,k); self.front+=1;
+        } else if (back>=0) {
+            self.put(d.back,back,k); self.back+=1;
+        } else {
+            self.pixels[k]=152; self.pixels[k+1]=157; self.pixels[k+2]=169; self.missing+=1;
+        }
+        self.pixels[k+3]=255; self.used[index]=1;
+    }
+
+    fn raster(d:src.Sources,m:c.Mesh,t:int32) -> bool {
+        let k=3*t; let size=self.size as float64;
+        let x0=m.uvu.Get(k)*size; let y0=m.uvv.Get(k)*size;
+        let x1=m.uvu.Get(k+1)*size; let y1=m.uvv.Get(k+1)*size;
+        let x2=m.uvu.Get(k+2)*size; let y2=m.uvv.Get(k+2)*size;
+        let dx=x1-x0; let dy=y1-y0; let ex=x2-x0; let ey=y2-y0;
+        let det=dx*ey-dy*ex;
+        if (Math.Abs(det)<1e-10) { return true; }
+        let left=Math.Floor(Math.Min(x0,Math.Min(x1,x2))) as int32;
+        let top=Math.Floor(Math.Min(y0,Math.Min(y1,y2))) as int32;
+        let right=Math.Ceil(Math.Max(x0,Math.Max(x1,x2))) as int32;
+        let bottom=Math.Ceil(Math.Max(y0,Math.Max(y1,y2))) as int32;
+        if (left<0 || right>self.size || top<0 || bottom>self.size) { return false; }
+        self.work+=((right-left)*(bottom-top)) as int64;
+        if (self.work>64000000) { return false; }
+        let a=m.pt(m.tris.Get(k)); let b=m.pt(m.tris.Get(k+1)); let e=m.pt(m.tris.Get(k+2));
+        let n=m.fnormal(t);
+        for y in top..bottom {
+            let v=y as float64+0.5-y0;
+            for x in left..right {
+                let u=x as float64+0.5-x0;
+                let h=(u*ey-v*ex)/det; let q=(v*dx-u*dy)/det;
+                if (h< -1e-9 || q< -1e-9 || h+q>1.000000001) { continue; }
+                let i=y*self.size+x;
+                if (self.used[i]!=0) {
+                    if (h>1e-7 && q>1e-7 && h+q<0.9999999) { self.overlap+=1; }
+                    continue;
+                }
+                self.paint(d,n,at(a.x,b.x,e.x,h,q)*self.scale,at(a.y,b.y,e.y,h,q)*self.scale,at(a.z,b.z,e.z,h,q)*self.scale,i);
+            }
+        }
+        return true;
+    }
+    // A two-texel gutter prevents black bilinear fringes without inventing
+    // evidence in uncovered UV islands.
+    fn pad() {
+        let width=self.size;
+        for pass in 1..3 {
+            for y in 1..width-1 {
+                for x in 1..width-1 {
+                    let i=y*width+x;
+                    if (self.used[i]!=0) { continue; }
+                    var from:int32=-1;
+                    if (self.used[i-1] as int32==pass) { from=i-1; }
+                    else if (self.used[i+1] as int32==pass) { from=i+1; }
+                    else if (self.used[i-width] as int32==pass) { from=i-width; }
+                    else if (self.used[i+width] as int32==pass) { from=i+width; }
+                    if (from>=0) {
+                        self.used[i]=pass+1;
+                        for k in 0..4 { self.pixels[i*4+k]=self.pixels[from*4+k]; }
+                    }
+                }
+            }
+        }
+    }
+    fn report() -> json {
+        let r=Json.Object();
+        Json.Set(r,"size",Json.FromI64(self.size as int64));
+        Json.Set(r,"front_texels",Json.FromI64(self.front as int64)); Json.Set(r,"side_texels",Json.FromI64(self.side as int64));
+        Json.Set(r,"back_texels",Json.FromI64(self.back as int64)); Json.Set(r,"generated_texels",Json.FromI64(self.generated as int64));
+        Json.Set(r,"uncovered_texels",Json.FromI64(self.missing as int64)); Json.Set(r,"overlap_samples",Json.FromI64(self.overlap as int64));
+        let total=self.front+self.back+self.side+self.missing;
+        if (total>0) { Json.Set(r,"observed_fraction",Json.FromF64((total-self.missing-self.generated) as float64/total as float64)); }
+        return r;
+    }
+}
+
+pub fn bake(d:src.Sources,scene:c.Scene,size:int32,path:string,report:json) -> string {
+    let count=scene.parts.Len(); let scale=c.unit_scale(scene.unit);
+    if (count==0 || count>128) { return "expected 1..128 UV mapped parts"; }
+    let step=proj.spacing(d);
+    let atlas=new Atlas{size:size,scale:scale*1000,pixels:Bytes.New(size*size*4),used:Bytes.New(size*size),
+        f:proj.plane(d.front,step),s:proj.plane(d.side,step),b:proj.plane(d.back,step),
+        front:0,side:0,back:0,missing:0,overlap:0,generated:0,work:0};
+    atlas.f.enable_depth();
+    if (d.side.source!="inferred") { atlas.s.enable_depth(); }
+    if (d.back.source!="inferred") { atlas.b.enable_depth(); }
+    if (!atlas.f.project(scene.parts,atlas.scale) || (d.side.source!="inferred" && !atlas.s.project(scene.parts,atlas.scale))
+        || (d.back.source!="inferred" && !atlas.b.project(scene.parts,atlas.scale))) { return "projection budget exceeded"; }
+    let grid=Math.Ceil(Math.Sqrt(count as float64)) as int32;
+    let parts:List<c.Mesh> = List.New();
+    let margin=3.0/(size as float64);
+    let span=1.0/(grid as float64)-2*margin;
+    for i in 0..count {
+        let m=scene.parts.Get(i).clone();
+        if (m.tcount()==0 || !m.has_uv || m.uvu.Len()!=m.tris.Len() || m.uvv.Len()!=m.tris.Len()) { return "a complete UV chart is required on "+m.name; }
+        let left=(i%grid) as float64/(grid as float64)+margin;
+        let top=(i/grid) as float64/(grid as float64)+margin;
+        for j in 0..m.uvu.Len() {
+            let u=m.uvu.Get(j); let v=m.uvv.Get(j);
+            if (!(u>=0 && u<=1 && v>=0 && v<=1)) { return "UVs outside 0..1: "+m.name; }
+            m.uvu.Set(j,left+u*span); m.uvv.Set(j,top+v*span);
+        }
+        for t in 0..m.tcount() {
+            if (!atlas.raster(d,m,t)) { return "atlas budget exceeded; check UVs or use smaller --atlas-size"; }
+        }
+        parts.Push(m);
+    }
+    if (atlas.front+atlas.side+atlas.back==0) { return "no visible foreground sampled; check frame, pose and UVs"; }
+    Json.Set(report,"atlas",atlas.report());
+    if (path!="") {
+        atlas.pad();
+        let encoded=png.encode_rgba8(atlas.pixels,0,size,size,size*4,33554432);
+        if (!encoded.ok || !formats.write_atlas(parts,path,scale,encoded.data)) { return "could not write a new textured GLB"; }
+    }
+    return "";
+}

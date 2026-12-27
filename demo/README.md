@@ -1,6 +1,32 @@
-# Showcase models and renders
+# Lune · Star Atlas
 
-Selected models built from the example scripts in [`../examples/`](https://github.com/neko233-com/vbuilder/tree/v0.2.4/examples). These are
+**Art direction on hold.** These are historical regression fixtures, not an approved likeness or release candidate. [First-frame review policy](../docs/art-review.md).
+
+[Animated glTF 2.0 GLB](models/lune.glb) · [Source layers](../examples/characters/lune.vbuilder) · [Project](../examples/game.vproject) · [Rebuild and inspect](../docs/lune.md)
+
+![Lune — generated from the exported GLB](screenshots/lune.png)
+
+The permanent official character is full-size Lune. The GLB contains 56,420 triangles,
+32 material batches, a 25-joint skin and 128 animations. Source and output are original
+Wang geometry. The studio cel preview shader is not embedded in the PBR file.
+
+Native Windows desktop captures (PNG, no external renderer):
+[Layout](screenshots/studio.png), [Axis handles](screenshots/handles.png),
+[First run](screenshots/preferences.png), [Game export](screenshots/game.png)
+and [Motion](screenshots/motion.png). Reproduce in English:
+
+```powershell
+$vb = './build/bin/vbuilder'
+& $vb --lang en --keymap blender --capture build/studio.bmp
+& $vb --lang en --keymap blender --preset camera --tool rotate --select 'Focus ring' --capture build/handles.bmp
+& $vb --lang en --keymap blender --preferences --capture build/preferences.bmp
+& $vb --lang en --keymap blender --preset weapon --tab 5 --capture build/game.bmp
+& $vb --lang en --keymap blender examples/game.vproject --anim idle --time 0.60 --yaw 14 --pitch 4 --no-grid --capture build/motion.bmp
+```
+
+## Historical geometry and regression fixtures
+
+These are not the official character. Selected models built from the example scripts in [`../examples/`](https://github.com/neko233-com/vbuilder/tree/v0.2.4/examples). These are
 intentionally committed so anyone browsing the repository can preview vbuilder's output
 without building or downloading large external test packs.
 

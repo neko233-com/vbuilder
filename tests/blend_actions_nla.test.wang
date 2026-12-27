@@ -1,0 +1,497 @@
+// Synthetic action/NLA fixture: Bezier whole-frame sampling, quaternion to
+// Euler conversion, separate scale companion document, layered action arrays
+// and AnimData NLA static/non-static strip metadata/conversion.
+import "../src/Formats.wang" as fmt;
+import "../src/BlendProject.wang" as jobs;
+import "../src/ProjectFile.wang" as project;
+import "../src/FsUtil.wang" as files;
+import "../src/EditJson.wang" as j;
+import binary;
+import binary_float;
+
+fn find_row(rows:json, key:string, value:string) -> json {
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,key)==value) { return row; }
+    }
+    return Json.Null();
+}
+fn has_feature(rows:json, feature:string) -> bool {
+    for i in 0..Json.Len(rows) {
+        if (j.text(j.row(rows,i),"feature")==feature) { return true; }
+    }
+    return false;
+}
+fn has_note(arr:json, note:string) -> bool {
+    for i in 0..Json.Len(arr) { if (Json.AsString(j.row(arr,i))==note) { return true; } }
+    return false;
+}
+fn near(a:float64,b:float64,tol:float64) -> bool { return Math.Abs(a-b)<=tol; }
+fn dq() -> string { return Json.Stringify(Json.FromString("")).Substr(1,1); }
+
+class Fx {
+    data: bytes;
+    p: int32;
+    sizes: Map<string,int32>;
+    structs: List<string>;
+    specs: Map<string,string>;
+    names: List<string>;
+    types: List<string>;
+    fn field_size(typ:string, raw:string) -> int32 {
+        var unit:int32=8;
+        if (!raw.StartsWith("*") && !raw.StartsWith("(*")) { unit=self.sizes.Get(typ); }
+        var mult:int32=1; var k:int32=0;
+        while (k<raw.Len()) {
+            if (raw.Substr(k,1)=="[") {
+                k+=1; var n:int32=0;
+                while (k<raw.Len() && raw.Substr(k,1)!="]") { let c=raw.AsBytes()[k] as int32; n=n*10+(c-48); k+=1; }
+                if (n>0) { mult*=n; }
+            }
+            k+=1;
+        }
+        return unit*mult;
+    }
+    fn define(name:string, spec:string) {
+        let tokens=spec.Split("|");
+        var total:int32=0;
+        for i in 0..tokens.Len() { let parts=tokens.Get(i).Split(" "); total+=self.field_size(parts.Get(0),parts.Get(1)); }
+        self.sizes.Set(name,total); self.structs.Push(name); self.specs.Set(name,spec);
+    }
+    fn raw_name(raw:string) -> string {
+        var out=""; var k:int32=0;
+        while (k<raw.Len()) {
+            let ch=raw.Substr(k,1);
+            if (ch=="[") { break; }
+            if (ch!="*") { out=out+ch; }
+            k+=1;
+        }
+        return out;
+    }
+    fn field_offset(struct_name:string, field:string) -> int32 {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        var off:int32=0;
+        for i in 0..tokens.Len() {
+            let parts=tokens.Get(i).Split(" ");
+            if (self.raw_name(parts.Get(1))==field) { return off; }
+            off+=self.field_size(parts.Get(0),parts.Get(1));
+        }
+        return -1;
+    }
+    fn field_token(struct_name:string, field:string) -> string {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        for i in 0..tokens.Len() {
+            let tok=tokens.Get(i); let parts=tok.Split(" ");
+            if (self.raw_name(parts.Get(1))==field) { return tok; }
+        }
+        Assert(false); return "";
+    }
+    fn struct_index(name:string) -> int32 {
+        for i in 0..self.structs.Len() { if (self.structs.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn type_index(name:string) -> int32 {
+        for i in 0..self.types.Len() { if (self.types.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn name_index(raw:string) -> int32 {
+        for i in 0..self.names.Len() { if (self.names.Get(i)==raw) { return i; } }
+        Assert(false); return -1;
+    }
+    fn add_name(s:string) { if (!self.names.Contains(s)) { self.names.Push(s); } }
+    fn put_text(text:string) {
+        let b=text.AsBytes(); binary.copy(self.data,self.p,b,0,b.Len()); self.p+=b.Len();
+    }
+    fn align(start:int32) { self.p+=(4-(self.p-start)%4)%4; }
+    fn num(x:int32) { binary.write_le(self.data,self.p,4,x as int64); self.p+=4; }
+    fn small(x:int32) { binary.write_le(self.data,self.p,2,x as int64); self.p+=2; }
+    fn ptr(id:int32) {
+        binary.write_le(self.data,self.p,4,id as int64);
+        if (id>0) { binary.write_le(self.data,self.p+4,4,0x1234); } else { binary.write_le(self.data,self.p+4,4,0); }
+        self.p+=8;
+    }
+    fn block(code:string, id:int32, dna:int32, size:int32, count:int32) {
+        self.put_text(code); self.p += 4-code.Len();
+        self.num(dna); self.ptr(id); self.num(size); self.num(0); self.num(count); self.num(0);
+    }
+    fn emit(code:string, id:int32, struct_name:string, size:int32, count:int32) -> int32 {
+        self.block(code,id,self.struct_index(struct_name),size,count);
+        let base=self.p; self.p+=size; return base;
+    }
+    fn set_int(base:int32, struct_name:string, field:string, value:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        let parts=self.field_token(struct_name,field).Split(" ");
+        let width=self.field_size(parts.Get(0),parts.Get(1));
+        binary.write_le(self.data,base+off,width,value as int64);
+    }
+    fn set_float(base:int32, struct_name:string, field:string, value:float64) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,value as float32);
+    }
+    fn set_float_at(pos:int32, value:float64) { binary_float.write_float32_le(self.data,pos,value as float32); }
+    fn set_pointer(base:int32, struct_name:string, field:string, id:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary.write_le(self.data,base+off,4,id as int64);
+        if (id>0) { binary.write_le(self.data,base+off+4,4,0x1234); } else { binary.write_le(self.data,base+off+4,4,0); }
+    }
+    fn set_text(base:int32, struct_name:string, field:string, text:string) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        let b=text.AsBytes(); binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_id(base:int32, text:string) {
+        let off=self.field_offset("ID","name"); Assert(off>=0);
+        let b=text.AsBytes(); binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_vec3(base:int32, struct_name:string, field:string, x:float64, y:float64, z:float64) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,x as float32);
+        binary_float.write_float32_le(self.data,base+off+4,y as float32);
+        binary_float.write_float32_le(self.data,base+off+8,z as float32);
+    }
+    fn set_list(base:int32, struct_name:string, field:string, first_id:int32, last_id:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary.write_le(self.data,base+off,4,first_id as int64);
+        binary.write_le(self.data,base+off+4,4,0);
+        if (first_id>0) { binary.write_le(self.data,base+off+4,4,0x1234); }
+        binary.write_le(self.data,base+off+8,4,last_id as int64);
+        binary.write_le(self.data,base+off+12,4,0);
+        if (last_id>0) { binary.write_le(self.data,base+off+12,4,0x1234); }
+    }
+    fn setup() {
+        self.define("ID","char name[16]");
+        self.define("ListBase","void *first|void *last");
+        self.define("RenderData","int fps|int fps_base");
+        self.define("Scene","ID id|RenderData r");
+        self.define("MVert","int pad|float co[3]");
+        self.define("MLoop","int e|int v");
+        self.define("MPoly","int totloop|int loopstart|short mat_nr|short pad2");
+        self.define("Mesh","ID id|int totvert|int totpoly|int totloop|int pad|MVert *mvert|MLoop *mloop|MPoly *mpoly|short totcol|short pad2");
+        self.define("Bone","Bone *next|Bone *prev|Bone *parent|char name[64]|float head[3]|float tail[3]|float roll");
+        self.define("bArmature","ID id|ListBase bonebase");
+        self.define("bAction","ID id|ListBase curves|void *layer_array|int layer_array_num|void *slot_array|int slot_array_num|void *strip_keyframe_data_array|int strip_keyframe_data_array_num");
+        self.define("FCurve","FCurve *next|FCurve *prev|char rna_path[128]|int array_index|int totvert|BezTriple *bezt|int flag|void *modifiers");
+        self.define("BezTriple","float vec[3][3]|char ipo|char pad[3]");
+        self.define("ActionLayer","char name[64]|float influence|char layer_flags|char layer_mix_mode|char pad0[2]|void *strip_array|int strip_array_num|char pad1[4]");
+        self.define("ActionSlot","char name[66]|short idtype|int handle|char slot_flags|char pad1[7]");
+        self.define("ActionStrip","char strip_type|char pad0[3]|int data_index|float frame_start|float frame_end|float frame_offset|char pad1[4]");
+        self.define("ActionStripKeyframeData","void *channelbag_array|int channelbag_array_num|int pad");
+        self.define("ActionChannelBag","int slot_handle|int fcurve_array_num|void *fcurve_array");
+        self.define("Ptr8","void *p[8]");
+        self.define("AnimData","bAction *action|int slot_handle|char slot_name[66]|char pad0[2]|ListBase nla_tracks|ListBase drivers");
+        self.define("NlaTrack","NlaTrack *next|NlaTrack *prev|ListBase strips|int flag|int index|char name[64]");
+        self.define("NlaStrip","NlaStrip *next|NlaStrip *prev|bAction *act|char name[64]|float start|float end|float actstart|float actend|float repeat|float scale|float blendin|float blendout|float influence|short blendmode|short extendmode|short type|short pad|int flag|int action_slot_handle");
+        self.define("Object","ID id|short type|short rotmode|float loc[3]|void *data|float size[3]|int pad|Object *parent|AnimData *adt");
+    }
+    fn prepare_tables() {
+        let bases:List<string> = ["char","short","int","float","void"];
+        for i in 0..bases.Len() { self.types.Push(bases.Get(i)); }
+        for i in 0..self.structs.Len() { self.types.Push(self.structs.Get(i)); }
+        for s in 0..self.structs.Len() {
+            let tokens=self.specs.Get(self.structs.Get(s)).Split("|");
+            for i in 0..tokens.Len() { let parts=tokens.Get(i).Split(" "); self.add_name(parts.Get(1)); }
+        }
+    }
+    fn schema() {
+        self.prepare_tables();
+        let header=self.p;
+        self.block("DNA1",999,0,0,1);
+        let start=self.p;
+        self.put_text("SDNANAME"); self.num(self.names.Len());
+        for i in 0..self.names.Len() { self.put_text(self.names.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TYPE"); self.num(self.types.Len());
+        for i in 0..self.types.Len() { self.put_text(self.types.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TLEN");
+        for i in 0..self.types.Len() { self.small(self.sizes.Get(self.types.Get(i))); }
+        self.align(start);
+        self.put_text("STRC"); self.num(self.structs.Len());
+        for s in 0..self.structs.Len() {
+            let sname=self.structs.Get(s);
+            let tokens=self.specs.Get(sname).Split("|");
+            self.small(self.type_index(sname)); self.small(tokens.Len());
+            for i in 0..tokens.Len() {
+                let parts=tokens.Get(i).Split(" ");
+                self.small(self.type_index(parts.Get(0))); self.small(self.name_index(parts.Get(1)));
+            }
+        }
+        let size=self.p-start;
+        binary.write_le(self.data,header+16,4,size as int64);
+        self.block("ENDB",0,0,0,0);
+    }
+    fn fcurve(id:int32, next_id:int32, path:string, idx:int32, count:int32, bezt_id:int32) {
+        let base=self.emit("DATA",id,"FCurve",self.sizes.Get("FCurve"),1);
+        if (next_id>0) { self.set_pointer(base,"FCurve","next",next_id); }
+        self.set_text(base,"FCurve","rna_path",path);
+        self.set_int(base,"FCurve","array_index",idx);
+        self.set_int(base,"FCurve","totvert",count);
+        self.set_pointer(base,"FCurve","bezt",bezt_id);
+    }
+    fn bez2(id:int32, f0:float64, v0:float64, f1:float64, v1:float64, ipo:int32) -> int32 {
+        let stride=self.sizes.Get("BezTriple");
+        let base=self.emit("DATA",id,"BezTriple",2*stride,2);
+        self.set_float_at(base+12,f0); self.set_float_at(base+16,v0);
+        self.set_int(base,"BezTriple","ipo",ipo);
+        self.set_float_at(base+stride+12,f1); self.set_float_at(base+stride+16,v1);
+        self.set_int(base+stride,"BezTriple","ipo",ipo);
+        return base;
+    }
+    fn ptr_arr(id:int32, ids:List<int32>) {
+        self.block("DATA",id,self.struct_index("Ptr8"),ids.Len()*8,ids.Len());
+        let base=self.p;
+        for i in 0..ids.Len() {
+            binary.write_le(self.data,base+i*8,4,ids.Get(i) as int64);
+            binary.write_le(self.data,base+i*8+4,4,0x1234);
+        }
+        self.p+=ids.Len()*8;
+    }
+    fn action_block(id:int32, name:string, first_curve:int32, last_curve:int32) -> int32 {
+        let base=self.emit("AC",id,"bAction",self.sizes.Get("bAction"),1);
+        self.set_id(base,"AC"+name);
+        if (first_curve>0) { self.set_list(base,"bAction","curves",first_curve,last_curve); }
+        return base;
+    }
+    fn obj_block(id:int32, name:string, kind:int32, data_id:int32, adt_id:int32) -> int32 {
+        let base=self.emit("OB",id,"Object",self.sizes.Get("Object"),1);
+        self.set_id(base,"OB"+name);
+        self.set_int(base,"Object","type",kind);
+        self.set_int(base,"Object","rotmode",1);
+        self.set_vec3(base,"Object","size",1.0,1.0,1.0);
+        self.set_pointer(base,"Object","data",data_id);
+        if (adt_id>0) { self.set_pointer(base,"Object","adt",adt_id); }
+        return base;
+    }
+    pub fn build() -> bytes {
+        self.sizes.Set("char",1); self.sizes.Set("short",2); self.sizes.Set("int",4); self.sizes.Set("float",4); self.sizes.Set("void",8);
+        self.setup();
+        self.put_text("BLENDER17-01v0503");
+        let sc=self.emit("SC",1,"Scene",self.sizes.Get("Scene"),1);
+        self.set_id(sc,"SCPlay");
+        self.set_int(sc,"RenderData","fps",24);
+        self.set_int(sc,"RenderData","fps_base",1);
+        // Armature data 2 + bone 3
+        let ar=self.emit("AR",2,"bArmature",self.sizes.Get("bArmature"),1);
+        self.set_id(ar,"ARRigData");
+        self.set_list(ar,"bArmature","bonebase",3,3);
+        let bone=self.emit("DATA",3,"Bone",self.sizes.Get("Bone"),1);
+        self.set_text(bone,"Bone","name","spine");
+        self.set_vec3(bone,"Bone","head",0,0,0);
+        self.set_vec3(bone,"Bone","tail",0,0,1);
+        // Base mesh 10 + arrays
+        let me=self.emit("ME",10,"Mesh",self.sizes.Get("Mesh"),1);
+        self.set_id(me,"MEQuad");
+        self.set_int(me,"Mesh","totvert",4); self.set_int(me,"Mesh","totpoly",1); self.set_int(me,"Mesh","totloop",4);
+        self.set_pointer(me,"Mesh","mvert",11); self.set_pointer(me,"Mesh","mloop",12); self.set_pointer(me,"Mesh","mpoly",13);
+        let mv=self.emit("DATA",11,"MVert",4*self.sizes.Get("MVert"),4);
+        let moff=self.field_offset("MVert","co");
+        let coords:List<float64> = [0,0,0, 1,0,0, 1,1,0, 0,1,0];
+        for i in 0..4 { let p=mv+i*self.sizes.Get("MVert")+moff; self.set_float_at(p,coords.Get(i*3)); self.set_float_at(p+4,coords.Get(i*3+1)); self.set_float_at(p+8,coords.Get(i*3+2)); }
+        let ml=self.emit("DATA",12,"MLoop",4*self.sizes.Get("MLoop"),4);
+        for i in 0..4 { self.set_int(ml+i*self.sizes.Get("MLoop"),"MLoop","v",i); }
+        let mp=self.emit("DATA",13,"MPoly",self.sizes.Get("MPoly"),1);
+        self.set_int(mp,"MPoly","totloop",4); self.set_int(mp,"MPoly","loopstart",0);
+        let q=dq();
+        let p_rot="pose.bones["+q+"spine"+q+"].rotation_euler";
+        let p_quat="pose.bones["+q+"spine"+q+"].rotation_quaternion";
+        let p_loc="pose.bones["+q+"spine"+q+"].location";
+        let p_scale="pose.bones["+q+"spine"+q+"].scale";
+        // Rig object 100 with AnimData 110, NLA Track 111, strips 112 (static) and 113 (non-static)
+        self.obj_block(100,"Rig",25,2,110);
+        let ad=self.emit("DATA",110,"AnimData",self.sizes.Get("AnimData"),1);
+        self.set_list(ad,"AnimData","nla_tracks",111,111);
+        let tr=self.emit("DATA",111,"NlaTrack",self.sizes.Get("NlaTrack"),1);
+        self.set_text(tr,"NlaTrack","name","TrackA");
+        self.set_list(tr,"NlaTrack","strips",112,113);
+        let n1=self.emit("DATA",112,"NlaStrip",self.sizes.Get("NlaStrip"),1);
+        self.set_text(n1,"NlaStrip","name","StaticStrip");
+        self.set_pointer(n1,"NlaStrip","next",113);
+        self.set_pointer(n1,"NlaStrip","act",200);
+        self.set_float(n1,"NlaStrip","start",6.0); self.set_float(n1,"NlaStrip","end",18.0);
+        self.set_float(n1,"NlaStrip","actstart",0.0); self.set_float(n1,"NlaStrip","actend",12.0);
+        self.set_float(n1,"NlaStrip","repeat",1.0); self.set_float(n1,"NlaStrip","scale",1.0);
+        self.set_float(n1,"NlaStrip","blendin",0.0); self.set_float(n1,"NlaStrip","blendout",0.0);
+        self.set_float(n1,"NlaStrip","influence",1.0);
+        self.set_int(n1,"NlaStrip","type",0);
+        let n2=self.emit("DATA",113,"NlaStrip",self.sizes.Get("NlaStrip"),1);
+        self.set_text(n2,"NlaStrip","name","RepeatStrip");
+        self.set_pointer(n2,"NlaStrip","act",200);
+        self.set_float(n2,"NlaStrip","start",0.0); self.set_float(n2,"NlaStrip","end",12.0);
+        self.set_float(n2,"NlaStrip","actstart",0.0); self.set_float(n2,"NlaStrip","actend",12.0);
+        self.set_float(n2,"NlaStrip","repeat",2.0); self.set_float(n2,"NlaStrip","scale",1.0);
+        self.set_float(n2,"NlaStrip","blendin",0.0); self.set_float(n2,"NlaStrip","blendout",0.0);
+        self.set_float(n2,"NlaStrip","influence",1.0);
+        self.set_int(n2,"NlaStrip","type",0);
+        // Base mesh object 101
+        self.obj_block(101,"Base",1,10,0);
+        // NlaSrc action 200: 3 linear Euler curves frames 0,12
+        self.action_block(200,"NlaSrc",201,203);
+        self.bez2(204,0,0,12,0,1); self.bez2(205,0,0,12,0.1,1); self.bez2(206,0,0,12,0.2,1);
+        self.fcurve(201,202,p_rot,0,2,204); self.fcurve(202,203,p_rot,1,2,205); self.fcurve(203,0,p_rot,2,2,206);
+        // Bez action 210: cubic Bezier handles on X (mid value 0.75 at frame 6)
+        self.action_block(210,"Bez",211,213);
+        let bz=self.bez2(214,0,0,12,0,2);
+        let stride=self.sizes.Get("BezTriple");
+        // right handle key0 = (4, 1.0); left handle key1 = (8, 1.0)
+        self.set_float_at(bz+24,4.0); self.set_float_at(bz+28,1.0);
+        self.set_float_at(bz+stride+0,8.0); self.set_float_at(bz+stride+4,1.0);
+        self.bez2(215,0,0,12,0,2); self.bez2(216,0,0,12,0,2);
+        self.fcurve(211,212,p_rot,0,2,214); self.fcurve(212,213,p_rot,1,2,215); self.fcurve(213,0,p_rot,2,2,216);
+        // Quat action 220: quaternion 90deg Z over 0..12 + constant scale
+        self.action_block(220,"Quat",221,227);
+        self.bez2(230,0,1.0,12,0.70710678,1);
+        self.bez2(231,0,0.0,12,0.0,1);
+        self.bez2(232,0,0.0,12,0.0,1);
+        self.bez2(233,0,0.0,12,0.70710678,1);
+        self.bez2(234,0,1.0,12,1.0,1);
+        self.bez2(235,0,1.0,12,1.0,1);
+        self.bez2(236,0,1.0,12,1.0,1);
+        self.fcurve(221,222,p_quat,0,2,230); self.fcurve(222,223,p_quat,1,2,231);
+        self.fcurve(223,224,p_quat,2,2,232); self.fcurve(224,225,p_quat,3,2,233);
+        self.fcurve(225,226,p_scale,0,2,234); self.fcurve(226,227,p_scale,1,2,235); self.fcurve(227,0,p_scale,2,2,236);
+        // ScaleOnly action 240
+        self.action_block(240,"ScaleOnly",241,243);
+        self.bez2(244,0,1.0,12,2.0,1); self.bez2(245,0,1.0,12,1.0,1); self.bez2(246,0,1.0,12,1.0,1);
+        self.fcurve(241,242,p_scale,0,2,244); self.fcurve(242,243,p_scale,1,2,245); self.fcurve(243,0,p_scale,2,2,246);
+        // Layered action 250 (4.4+/5.x array layout)
+        let la=self.action_block(250,"Layered",0,0);
+        self.set_pointer(la,"bAction","layer_array",251); self.set_int(la,"bAction","layer_array_num",1);
+        self.set_pointer(la,"bAction","slot_array",253); self.set_int(la,"bAction","slot_array_num",1);
+        self.set_pointer(la,"bAction","strip_keyframe_data_array",255); self.set_int(la,"bAction","strip_keyframe_data_array_num",1);
+        self.ptr_arr(251,[252]);
+        let lay=self.emit("DATA",252,"ActionLayer",self.sizes.Get("ActionLayer"),1);
+        self.set_text(lay,"ActionLayer","name","BaseLayer");
+        self.set_float(lay,"ActionLayer","influence",1.0);
+        self.set_pointer(lay,"ActionLayer","strip_array",257); self.set_int(lay,"ActionLayer","strip_array_num",1);
+        self.ptr_arr(253,[254]);
+        let sl=self.emit("DATA",254,"ActionSlot",self.sizes.Get("ActionSlot"),1);
+        self.set_text(sl,"ActionSlot","name","SlotA"); self.set_int(sl,"ActionSlot","idtype",163); self.set_int(sl,"ActionSlot","handle",1);
+        self.ptr_arr(255,[256]);
+        let kd=self.emit("DATA",256,"ActionStripKeyframeData",self.sizes.Get("ActionStripKeyframeData"),1);
+        self.set_pointer(kd,"ActionStripKeyframeData","channelbag_array",259); self.set_int(kd,"ActionStripKeyframeData","channelbag_array_num",1);
+        self.ptr_arr(257,[258]);
+        let st=self.emit("DATA",258,"ActionStrip",self.sizes.Get("ActionStrip"),1);
+        self.set_int(st,"ActionStrip","strip_type",0); self.set_int(st,"ActionStrip","data_index",0);
+        self.set_float(st,"ActionStrip","frame_start",0.0); self.set_float(st,"ActionStrip","frame_end",12.0);
+        self.set_float(st,"ActionStrip","frame_offset",0.0);
+        self.ptr_arr(259,[260]);
+        let cb=self.emit("DATA",260,"ActionChannelBag",self.sizes.Get("ActionChannelBag"),1);
+        self.set_int(cb,"ActionChannelBag","slot_handle",1);
+        self.set_int(cb,"ActionChannelBag","fcurve_array_num",3); self.set_pointer(cb,"ActionChannelBag","fcurve_array",261);
+        self.ptr_arr(261,[262,263,264]);
+        self.bez2(265,0,0,12,0,1); self.bez2(266,0,0,12,0.1,1); self.bez2(267,0,0,12,0.2,1);
+        self.fcurve(262,263,p_rot,0,2,265); self.fcurve(263,264,p_rot,1,2,266); self.fcurve(264,0,p_rot,2,2,267);
+        self.schema();
+        return self.data.Slice(0,self.p);
+    }
+}
+
+fn fixture_bytes() -> bytes {
+    let f=new Fx { data:Bytes.New(131072), p:0, sizes:Map.New(), structs:List.New(), specs:Map.New(), names:List.New(), types:List.New() };
+    return f.build();
+}
+
+@Test fn rich_actions_layers_nla_bezier_quaternion_scale() {
+    let base="build/test-out/blend-actions-"+ToString(Time.NowMs());
+    let path=base+".blend";
+    files.write_bytes(path,fixture_bytes());
+    let r=fmt.read_model(path);
+    Assert(r.ok);
+    let info=Json.Parse(r.blend_json);
+    let acts=Json.Get(info,"action_details");
+    AssertEq(Json.Len(acts),5);
+    // Bezier sampled at whole frames 0..12
+    let bez=find_row(acts,"name","Bez");
+    Assert(Json.Type(bez)=="object");
+    Assert(j.text(bez,"timeline.status")=="converted");
+    Assert(j.text(bez,"timeline.document.tracks[0].curve")=="linear");
+    AssertEq(Json.Len(Json.Get(bez,"timeline.document.tracks[0].keys")),13);
+    Assert(near(Json.AsF64(Json.Get(bez,"timeline.document.tracks[0].keys[6][0]")),0.25,1e-6));
+    Assert(near(Json.AsF64(Json.Get(bez,"timeline.document.tracks[0].keys[6][1]")),42.9718346,1e-3));
+    Assert(has_note(Json.Get(bez,"timeline.conversion_notes"),"bezier_sampled"));
+    // Quaternion -> Euler sampled + scale companion
+    let quat=find_row(acts,"name","Quat");
+    Assert(j.text(quat,"timeline.status")=="converted");
+    Assert(j.text(quat,"timeline.document.tracks[0].curve")=="linear");
+    AssertEq(Json.Len(Json.Get(quat,"timeline.document.tracks[0].keys")),13);
+    Assert(near(Json.AsF64(Json.Get(quat,"timeline.document.tracks[0].keys[6][3]")),45.0,1e-4));
+    Assert(near(Json.AsF64(Json.Get(quat,"timeline.document.tracks[0].keys[12][3]")),90.0,1e-4));
+    Assert(near(Json.AsF64(Json.Get(quat,"timeline.document.tracks[0].keys[12][1]")),0.0,1e-5));
+    Assert(has_note(Json.Get(quat,"timeline.conversion_notes"),"quaternion_to_euler"));
+    Assert(has_note(Json.Get(quat,"timeline.conversion_notes"),"scale_document"));
+    AssertEq(j.get_int(quat,"timeline.scale_tracks",-1),1);
+    Assert(j.text(quat,"timeline.scale_document.schema")=="vbuilder.blend.scale_tracks/1");
+    Assert(j.text(quat,"timeline.scale_document.tracks[0].bone")=="spine");
+    AssertEq(Json.Len(Json.Get(quat,"timeline.scale_document.tracks[0].keys")),2);
+    Assert(near(Json.AsF64(Json.Get(quat,"timeline.scale_document.tracks[0].keys[0][1]")),1.0,1e-6));
+    // Scale only emits companion document without a timeline document
+    let so=find_row(acts,"name","ScaleOnly");
+    Assert(j.text(so,"timeline.status")=="scale-only");
+    Assert(Json.Type(Json.Get(so,"timeline.document"))=="null");
+    Assert(j.text(so,"timeline.scale_document.schema")=="vbuilder.blend.scale_tracks/1");
+    AssertEq(j.get_int(so,"timeline.scale_tracks",-1),1);
+    Assert(near(Json.AsF64(Json.Get(so,"timeline.scale_document.tracks[0].keys[1][1]")),2.0,1e-5));
+    Assert(near(Json.AsF64(Json.Get(so,"timeline.scale_document.tracks[0].keys[1][0]")),0.5,1e-6));
+    // Layered action metadata + static strip conversion
+    let lay=find_row(acts,"name","Layered");
+    Assert(j.flag(lay,"layered"));
+    AssertEq(j.get_int(lay,"legacy_curve_count",-1),0);
+    AssertEq(j.get_int(lay,"layered_curve_count",-1),3);
+    AssertEq(j.get_int(lay,"curve_count",-1),3);
+    AssertEq(j.get_int(lay,"layer_count",-1),1);
+    AssertEq(j.get_int(lay,"slot_count",-1),1);
+    AssertEq(j.get_int(lay,"strip_count",-1),1);
+    Assert(j.text(lay,"layers[0].name")=="BaseLayer");
+    Assert(j.flag(lay,"layers[0].strips[0].static"));
+    Assert(j.flag(lay,"layers[0].strips[0].converted"));
+    Assert(j.text(lay,"slots[0].name")=="SlotA");
+    Assert(j.text(lay,"timeline.status")=="converted");
+    AssertEq(Json.Len(Json.Get(lay,"timeline.document.tracks[0].keys")),2);
+    Assert(near(Json.AsF64(Json.Get(lay,"timeline.document.tracks[0].keys[1][2]")),5.72957795,1e-3));
+    Assert(near(Json.AsF64(Json.Get(lay,"timeline.document.tracks[0].keys[1][3]")),11.4591559,1e-3));
+    // NLA metadata + static strip conversion shifted to strip start
+    let nla=Json.Get(info,"animation_nla");
+    AssertEq(Json.Len(nla),1);
+    let rig=nla;
+    Assert(j.text(rig,"[0].object")=="Rig");
+    AssertEq(j.get_int(rig,"[0].animation_data.nla_track_count",-1),1);
+    Assert(j.text(rig,"[0].animation_data.nla_tracks[0].name")=="TrackA");
+    AssertEq(Json.Len(Json.Get(rig,"[0].animation_data.nla_tracks[0].strips")),2);
+    Assert(j.flag(rig,"[0].animation_data.nla_tracks[0].strips[0].static"));
+    Assert(j.flag(rig,"[0].animation_data.nla_tracks[0].strips[0].converted"));
+    Assert(j.text(rig,"[0].animation_data.nla_tracks[0].strips[0].timeline.status")=="converted");
+    Assert(j.text(rig,"[0].animation_data.nla_tracks[0].strips[0].timeline.document.schema")=="vbuilder.timeline/1");
+    AssertEq(Json.Len(Json.Get(rig,"[0].animation_data.nla_tracks[0].strips[0].timeline.document.tracks[0].keys")),2);
+    Assert(near(Json.AsF64(Json.Get(rig,"[0].animation_data.nla_tracks[0].strips[0].timeline.document.tracks[0].keys[0][0]")),0.25,1e-6));
+    Assert(near(Json.AsF64(Json.Get(rig,"[0].animation_data.nla_tracks[0].strips[0].timeline.document.tracks[0].keys[1][0]")),0.75,1e-6));
+    Assert(!j.flag(rig,"[0].animation_data.nla_tracks[0].strips[1].static"));
+    Assert(!j.flag(rig,"[0].animation_data.nla_tracks[0].strips[1].converted"));
+    Assert(j.text(rig,"[0].animation_data.nla_tracks[0].strips[1].reason").Contains("non-static"));
+    Assert(has_feature(Json.Get(rig,"[0].animation_data.unsupported_features"),"non_static_nla_strip"));
+    // Preflight + manifest carry action/layer/NLA/scale metadata.
+    let dry=jobs.execute([path,"--dry-run"]);
+    Assert(Json.AsBool(Json.Get(dry,"ok")));
+    let pre=Json.Get(dry,"preimport");
+    AssertEq(Json.Len(Json.Get(pre,"animation_nla")),1);
+    Assert(j.flag(pre,"animation.nla[0].animation_data.nla_tracks[0].strips[0].converted"));
+    AssertEq(Json.Len(Json.Get(pre,"animation.nla")),1);
+    let dest=base+".vproject";
+    let entry=base+".vbuilder";
+    if (files.exists(dest)) { files.remove_path(dest); }
+    if (files.exists(entry)) { files.remove_path(entry); }
+    let saved=jobs.execute([path,"-o",dest]);
+    Assert(Json.AsBool(Json.Get(saved,"ok")));
+    let manifest=project.read(dest);
+    Assert(manifest.error=="");
+    let bi=Json.Get(manifest.doc,"blenderImport");
+    AssertEq(Json.Len(Json.Get(bi,"nla")),1);
+    Assert(j.flag(bi,"nla[0].animation_data.nla_tracks[0].strips[0].converted"));
+    Assert(j.flag(bi,"action_details[4].layers[0].strips[0].converted"));
+    let tls=Json.Get(bi,"timelines");
+    var found_scale=false;
+    for i in 0..Json.Len(tls) {
+        let row=j.row(tls,i);
+        if (Json.Type(Json.Get(row,"scale_document"))=="object") {
+            if (j.text(row,"scale_document.schema")=="vbuilder.blend.scale_tracks/1") { found_scale=true; }
+        }
+    }
+    Assert(found_scale);
+}

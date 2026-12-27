@@ -1,12 +1,23 @@
 // vbuilder-pipe (v0.1): self-contained language lexer, parser, evaluator, trace and checks.
 // Language name: vbuilder-pipe, script extension .vbuilder. Not Bob-Pipe / Sculta-Pipe compatible.
+// Film shot sheets and binding/take sidecars are inert host data. The pipe
+// evaluator sees only the referenced scene and its guarded mesh patches.
+// Static OBJ/GLB copies, component edits and appended parts use the same
+// mesh_snapshot / mesh_patch records. Project selection sets, UV layers,
+// material slots and motion tracks are host metadata, not pipe operators.
+// Binary projects (.blend/.blend1) are data for Formats.read_model, never script input or includes.
 import os;
 import "Core.wang" as core;
+import "MeshSnapshot.wang" as snapshots;
+import "MeshDelta.wang" as deltas;
+import "Lune.wang" as lune;
 import "Primitives.wang" as prim;
 import "Ops.wang" as ops;
 import "Subdiv.wang" as subdiv;
 import "Modeling.wang" as modl;
 import "BlenderOps.wang" as bops;
+import "ProfileLoft.wang" as profile;
+import "LocalEdit.wang" as localedit;
 import "Unwrap.wang" as unwrap;
 import "Csg.wang" as csg;
 import "Diagnostics.wang" as diag;
@@ -828,6 +839,9 @@ fn kw_index(kn: List<string>, kw: string) -> int32 {
 // ---------------------------------------------------------------------------
 
 class Evaluator {
+    snapshots: snapshots.Library;
+    atelier_full: List<core.Mesh>;
+    atelier_mini: List<core.Mesh>;
     scene: core.Scene;
     strict: bool;
     max_stage: int32;
@@ -1103,10 +1117,50 @@ class Evaluator {
             return self.eval_query(name, args, call.line, call.col);
         }
 
+        // Character patterns stay local to this evaluation. Return independent
+        // meshes so editing or recolouring one instance never mutates another.
+        if (name == "atelier") {
+            let id = self.arg_str(self,args,"layer",0,"");
+            if (args.self_mesh.kind != "mesh" && args.kn.Len()+args.pos.Len()==1 && id != "") {
+                let mini = id.StartsWith("mini_lune_");
+                if (mini && self.atelier_mini.Len()==0) { self.atelier_mini = lune.build(true); }
+                if (!mini && id.StartsWith("lune_") && self.atelier_full.Len()==0) { self.atelier_full = lune.build(false); }
+                if (mini) {
+                    for i in 0..self.atelier_mini.Len() {
+                        let part = self.atelier_mini.Get(i);
+                        if (part.name==id) { return v_mesh(part.clone()); }
+                    }
+                } else {
+                    for i in 0..self.atelier_full.Len() {
+                        let part = self.atelier_full.Get(i);
+                        if (part.name==id) { return v_mesh(part.clone()); }
+                    }
+                }
+            }
+            self.fail("E_ARGS","atelier expects one known layer name","see examples/characters/lune.vbuilder",call.line,call.col);
+            return v_mesh(core.new_mesh(""));
+        }
+
+        // Embedded mesh records are values, not file paths or executable expressions.
+        if (name == "mesh_snapshot") {
+            let id=self.arg_str(self,args,"sha256",0,"");
+            if (args.self_mesh.kind=="mesh" || args.kn.Len()+args.pos.Len()!=1 || id.Len()!=64) {
+                self.fail("E_ARGS","mesh_snapshot expects one SHA-256","use project import to generate the record",call.line,call.col);
+                return v_none();
+            }
+            let loaded=self.snapshots.read(id);
+            if (loaded.error!="") {
+                self.fail("E_SNAPSHOT",loaded.error,"restore the original #@vmesh1 record",call.line,call.col);
+                return v_none();
+            }
+            return v_mesh(loaded.mesh);
+        }
+
         // primitives
         if (name == "box") { return self.eval_box(args); }
         if (name == "cylinder" || name == "cyl") { return self.eval_cylinder(args); }
         if (name == "cone") { return self.eval_cone(args); }
+        if (name == "profile_loft") { return self.eval_profile(args); }
         if (name == "sphere") { return self.eval_sphere(args); }
         if (name == "torus") { return self.eval_torus(args); }
         if (name == "pipe") { return self.eval_pipe(args); }
@@ -1135,6 +1189,23 @@ class Evaluator {
         if (name == "uv") { return self.eval_uv(args); }
         if (name == "inset") { return self.eval_inset(args); }
         if (name == "bevel") { return self.eval_bevel(args); }
+        if (name=="mesh_patch") {
+            let m=self.need_mesh(args,"mesh_patch");
+            if (self.failed) { return m; }
+            let off=self.mesh_offset(args);
+            let id=self.arg_str(self,args,"sha256",off,"");
+            if (args.kn.Len()+args.pos.Len()!=off+1 || id.Len()!=64) {
+                self.fail("E_ARGS","mesh_patch expects one SHA-256","use agent apply to generate the record",call.line,call.col);
+                return v_none();
+            }
+            let change=deltas.apply(self.snapshots,id,m.m);
+            if (change.error!="") {
+                self.fail("E_PATCH",change.error,"restore the #@vpatch1 record or rebase the edit",call.line,call.col);
+                return v_none();
+            }
+            return v_mesh(change.mesh);
+        }
+        if (name == "sculpt_region") { return self.eval_sculpt_region(args); }
         if (name == "smooth") { return self.eval_smooth(args); }
         if (name == "decimate") { return self.eval_decimate(args); }
         if (name == "weld") { return self.eval_weld(args); }
@@ -1745,12 +1816,55 @@ class Evaluator {
         for i in 0..v.items.Len() {
             let p = v.items.Get(i);
             if (!is_num_point(p, dim, dim)) {
-                self.fail("E_VALUE", label + " points must be " + ToString(dim) + "D numbers", "use [(x,y)] or [(x,y,z)]", self.cur_line, self.cur_col);
+                var hint="use [(x,y)] or [(x,y,z)]";
+                if (dim==5) { hint="use [(z,xmin,xmax,ymin,ymax), ...]"; }
+                self.fail("E_VALUE", label + " points must be " + ToString(dim) + "D numbers", hint, self.cur_line, self.cur_col);
                 return out;
             }
             for k in 0..dim { out.Push(p.items.Get(k).num); }
         }
         return out;
+    }
+
+    fn eval_profile(args: Args) -> Val {
+        let allowed: List<string> = List.New();
+        allowed.Push("sections"); allowed.Push("segments"); allowed.Push("pins");
+        let bad = self.check_extra_kws(args.kn, allowed);
+        if (bad!="" || args.self_mesh.kind=="mesh" || args.pos.Len()>2 || (args.pos.Len()>0 && args.kn.Contains("sections"))
+            || (args.pos.Len()>1 && args.kn.Contains("segments"))) {
+            self.fail("E_ARGS","invalid profile_loft arguments: "+bad,"use sections, segments and optional pins=",self.cur_line,self.cur_col);
+            return v_mesh(core.new_mesh(""));
+        }
+        let rows = self.flat_pairs(self.arg_list(self,args,"sections",0),5,"profile_loft sections");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        let count=self.arg_num(self,args,"segments",1,48,"profile_loft");
+        if (self.failed) { return v_mesh(core.new_mesh("")); }
+        if (!(count>=8 && count<=256 && Math.Floor(count)==count)) {
+            self.fail("E_VALUE","invalid profile_loft segments","use 8..256, multiple of four",self.cur_line,self.cur_col);
+            return v_mesh(core.new_mesh(""));
+        }
+        let pins:List<float64> = List.New();
+        if (has_arg_at(args,"pins",-1)) {
+            let pv=self.arg_list(self,args,"pins",-1);
+            if (pv.kind!="list" || pv.items.Len()>64) {
+                self.fail("E_VALUE","invalid pins","use up to 64 (x,z,target_y,radius) tuples",self.cur_line,self.cur_col);
+                return v_mesh(core.new_mesh(""));
+            }
+            for i in 0..pv.items.Len() {
+                let p=pv.items.Get(i);
+                if (!is_num_point(p,4,4)) {
+                    self.fail("E_VALUE","invalid pin","use (x,z,target_y,radius)",self.cur_line,self.cur_col);
+                    return v_mesh(core.new_mesh(""));
+                }
+                for j in 0..4 { pins.Push(p.items.Get(j).num); }
+            }
+        }
+        let reason=profile.validate(rows,count as int32,pins);
+        if (reason!="") {
+            self.fail("E_VALUE",reason,"use (z,xmin,xmax,ymin,ymax) sections from bottom to top",self.cur_line,self.cur_col);
+            return v_mesh(core.new_mesh(""));
+        }
+        return v_mesh(profile.build(rows,count as int32,pins));
     }
 
     fn eval_revolve(args: Args) -> Val {
@@ -1798,6 +1912,58 @@ class Evaluator {
         let bad = self.check_extra_kws(args.kn, allowed);
         if (bad != "") { self.fail("E_ARGS", "unknown keyword argument '" + bad + "' for rounded_box", "use width, depth, height, radius, segments", self.cur_line, self.cur_col); return v_mesh(core.new_mesh("")); }
         return v_mesh(bops.rounded_box(w, d, h, r, segs));
+    }
+
+    fn region_vector(v: Val, name: string) -> core.V3 {
+        if (!is_num_point(v,3,3)) {
+            self.fail("E_ARGS", name + " for sculpt_region must be a 3D vector", "pass (x,y,z)", self.cur_line, self.cur_col);
+            return core.v3(0,0,0);
+        }
+        return core.v3(v.items.Get(0).num,v.items.Get(1).num,v.items.Get(2).num);
+    }
+
+    fn eval_sculpt_region(args: Args) -> Val {
+        let m=self.need_mesh(args,"sculpt_region");
+        if (self.failed) { return m; }
+        let off=self.mesh_offset(args);
+        let fields: List<string> = List.New();
+        fields.Push("center"); fields.Push("radius"); fields.Push("delta"); fields.Push("core");
+        fields.Push("connected"); fields.Push("mirror"); fields.Push("scale"); fields.Push("rotate");
+        fields.Push("inflate"); fields.Push("smooth");
+        let hint="use sculpt_region(center=(x,y,z),radius=r,delta=(dx,dy,dz))";
+        let bad=self.check_extra_kws(args.kn,fields);
+        if (bad!="" || args.pos.Len()>off+fields.Len()) {
+            self.fail("E_ARGS","unknown or extra argument '"+bad+"' for sculpt_region",hint,self.cur_line,self.cur_col);
+            return m;
+        }
+        for i in 0..args.pos.Len()-off {
+            if (!ki_missing(args,fields.Get(i))) {
+                self.fail("E_ARGS","duplicate argument '"+fields.Get(i)+"' for sculpt_region",hint,self.cur_line,self.cur_col);
+                return m;
+            }
+        }
+        let b=localedit.brush();
+        b.center=self.region_vector(self.arg_val(self,args,"center",off),"center");
+        b.radius=self.arg_num(self,args,"radius",off+1,0,"sculpt_region");
+        if (has_arg_at(args,"delta",off+2)) { b.delta=self.region_vector(self.arg_val(self,args,"delta",off+2),"delta"); }
+        b.hardness=self.arg_num(self,args,"core",off+3,0,"sculpt_region");
+        if (has_arg_at(args,"connected",off+4)) {
+            let v=self.arg_val(self,args,"connected",off+4);
+            if (v.kind!="bool") { self.fail("E_ARGS","connected must be true or false",hint,self.cur_line,self.cur_col); }
+            b.connected=v.flag;
+        }
+        if (has_arg_at(args,"mirror",off+5)) { b.mirror=self.arg_str(self,args,"mirror",off+5,""); }
+        if (has_arg_at(args,"scale",off+6)) { b.scale=self.region_vector(self.arg_val(self,args,"scale",off+6),"scale"); }
+        if (has_arg_at(args,"rotate",off+7)) { b.rotate=self.region_vector(self.arg_val(self,args,"rotate",off+7),"rotate"); }
+        b.inflate=self.arg_num(self,args,"inflate",off+8,0,"sculpt_region");
+        b.smooth=self.arg_num(self,args,"smooth",off+9,0,"sculpt_region");
+        if (self.failed) { return m; }
+        let edit=localedit.apply(m.m,b,false);
+        if (edit.error!="") {
+            self.fail("E_VALUE","sculpt_region: "+edit.error,hint,self.cur_line,self.cur_col);
+            return m;
+        }
+        return v_mesh(edit.mesh);
     }
 
     fn eval_smooth(args: Args) -> Val {
@@ -2030,7 +2196,7 @@ class Evaluator {
             } else {
                 self.scene.obs.Push("check:fail:" + rule + "|" + exp_str + "|" + act_str);
                 self.fail("E_CHECK", "check " + rule + " failed (expected " + exp_str + ", actual " + act_str + ")",
-                    "inspect stages with vbuilder trace <file> or vbuilder verify <file> --json", line, col);
+                    "inspect stages with vbuilder-cli trace <file> or vbuilder-cli verify <file> --json", line, col);
                 return;
             }
             i = i + 1;
@@ -2040,7 +2206,7 @@ class Evaluator {
     fn eval_stmt(ast: StmtAst) {
         if (ast.kind == "units") {
             let u = ast.str_arg;
-            if (u == "m" || u == "cm" || u == "mm") {
+            if (is_unit(u)) {
                 self.scene.unit = u;
             } else {
                 self.fail("E_UNIT", "unsupported unit '" + u + "'", "use units(\"m\"), units(\"cm\") or units(\"mm\")", ast.expr.line, ast.expr.col);
@@ -2226,6 +2392,8 @@ fn expr_brief(e: Expr) -> string {
 
 fn run_script(src: string, strict: bool, max_stage: int32, trace_on: bool) -> core.Scene {
     let ev = new Evaluator {
+        snapshots:snapshots.index(src),
+        atelier_full: List.New(), atelier_mini: List.New(),
         scene: core.new_scene(), strict: strict, max_stage: max_stage, trace_on: trace_on,
         seq: 0 as int32, names: List.New(), vals: List.New(), failed: false,
         cur_line: 1 as int32, cur_col: 1 as int32
@@ -2245,6 +2413,22 @@ fn run_script(src: string, strict: bool, max_stage: int32, trace_on: bool) -> co
         ev.scene.set_err("line 1 col 1 [E_MESH_EMPTY]: script produced no mesh\nhint: add a part \"name\" = ... statement");
     }
     return ev.scene;
+}
+
+// One-based end of a unique named part's logical statement. Appending a
+// continuation here leaves inline comments, formatting and other stages intact.
+pub fn part_end_line(src: string, name: string) -> int32 {
+    let stmts=build_statements(src);
+    var line: int32 = -1;
+    for i in 0..stmts.Len() {
+        let st=stmts.Get(i);
+        let ast=lex_and_parse_line(st);
+        if (ast.kind=="part" && ast.name==name) {
+            if (line>=0) { return -1; }
+            line=st.lines.Get(st.lines.Len()-1);
+        }
+    }
+    return line;
 }
 
 // Parse-only syntax and symbol inspection for editors/LSP: never builds meshes,
@@ -2294,6 +2478,9 @@ fn json_quote_text(s: string) -> string {
     }
     return out + q;
 }
+
+// Both the evaluator and game-export overrides accept this exact set.
+pub fn is_unit(u: string) -> bool { return u == "m" || u == "cm" || u == "mm"; }
 
 pub fn eval_script(src: string, strict: bool) -> core.Scene {
     return eval_script_trace(src, strict, -1 as int32, false);

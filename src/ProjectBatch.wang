@@ -1,0 +1,497 @@
+// Publish immutable, inspectable version files before switching one delivery
+// manifest. Flat paths are compatibility mirrors, not the transaction boundary.
+import "ProjectFile.wang" as project;
+import "BuildJobs.wang" as jobs;
+import "ProjectPlan.wang" as plan;
+import "AgentPublish.wang" as writer;
+import "Engine.wang" as eng;
+import "FsUtil.wang" as files;
+import "MovieFile.wang" as disk;
+import "EditJson.wang" as j;
+import "DeliveryFrames.wang" as images;
+import "ArtReview.wang" as art;
+import "GltfFile.wang" as gltf;
+import "GltfContainer.wang" as container;
+import "ProjectLease.wang" as lease;
+
+fn is_output_of(row:json,src:project.Input) -> bool {
+    return j.text(row,"source")==src.rel && j.text(row,"alias")==src.alias && j.text(row,"role")==src.role;
+}
+
+fn is_check_of(data:json,src:project.Input) -> bool {
+    return j.text(data,"source")==src.rel && j.text(data,"alias")==src.alias && j.text(data,"role")==src.role;
+}
+
+pub fn review(m:project.Manifest,p:plan.Plan) -> string {
+    for i in 0..p.selected.Len() {
+        let src=m.inputs.Get(p.selected.Get(i));
+        let review=project.full(m.dir,j.text(src.links,"artReview"));
+        if (review=="") { continue; }
+        let rec=files.read_text_record(project.full(m.dir,src.rel));
+        if (!rec.ok) { return "Missing reviewed entry: "+src.rel; }
+        let reason=art.gate(review,rec.data); if (reason!="") { return src.rel+": "+reason; }
+    }
+    return "";
+}
+
+fn unchanged(m:project.Manifest,o:plan.Options,p:plan.Plan) -> bool {
+    if (plan.digest(project.location(o.path))!=m.fingerprint) { return false; }
+    let inputs=Json.Get(p.doc,"inputs");
+    for i in 0..p.selected.Len() {
+        let src=m.inputs.Get(p.selected.Get(i));
+        if (plan.digest(project.full(m.dir,src.rel))!=p.hashes.Get(i)) { return false; }
+        let links=Json.Get(j.row(inputs,i),"link_sha256"); let keys=Json.Keys(links);
+        for k in 0..keys.Len() {
+            let field=keys.Get(k);
+            if (plan.digest(project.full(m.dir,j.text(src.links,field)))!=j.text(links,field)) { return false; }
+        }
+    }
+    for i in 0..Json.Len(p.outputs) {
+        let row=j.row(p.outputs,i);
+        if (j.text(row,"type")=="texture" && disk.sha256(project.full(m.dir,j.text(row,"texture")))!=j.text(row,"texture_sha256")) { return false; }
+    }
+    if (p.previous=="") { return !files.exists(p.receipt); }
+    return plan.digest(p.receipt)==p.previous;
+}
+
+fn matches(path:string,prior:string) -> bool {
+    if (prior=="") { return !files.exists(path); }
+    let meta=plan.stat(path);
+    return j.flag(meta,"is_file") && !j.flag(meta,"is_symlink") && disk.sha256(path)==prior;
+}
+
+fn mirror(row:json,artifact:json) -> bool {
+    let path=j.text(row,"path"); let hash=j.text(artifact,"sha256"); let prior=j.text(row,"previous_sha256");
+    if (!matches(path,prior)) { return false; }
+    if (hash==prior) { return true; }
+    let data=files.read_bytes(j.text(artifact,"published"));
+    if (data.Len()==0 || data.Len() as int64!=Json.AsI64(Json.Get(artifact,"bytes"))) { return false; }
+    if (prior=="") {
+        if (!writer.write_new_bytes(path,data)) { return false; }
+    } else {
+        let saved=Sys.FsWriteByteBufAtomic(files.to_fs_path(path),data); files.restore_cwd_root();
+        if (!j.flag(saved,"ok")) { return false; }
+    }
+    return disk.sha256(path)==hash;
+}
+
+fn canonical_path(path:string) -> string {
+    return files.normalize_sep(files.abs_path(path)).ToLower();
+}
+
+fn unique_artifacts(rows:json) -> int32 {
+    let seen:Map<string,bool> = Map.New(); var count:int32=0;
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        let key=canonical_path(j.text(row,"published"));
+        if (key!="" && !seen.Has(key)) { seen.Set(key,true); count+=1; }
+    }
+    return count;
+}
+
+fn audit_mismatch(rows:json,kind:string,path:string,detail:string) {
+    let item=Json.Object();
+    Json.Set(item,"kind",Json.FromString(kind));
+    Json.Set(item,"path",Json.FromString(path));
+    Json.Set(item,"detail",Json.FromString(detail));
+    Json.Push(rows,item);
+}
+
+fn resolve_receipt(path:string) -> string {
+    let p=files.normalize_sep(path);
+    if (files.ext_lower(p)==".json") { return p; }
+    let m=project.read(p);
+    if (m.code=="") {
+        var rel="dist"; if (Json.Has(m.doc,"outDir")) { rel=j.text(m.doc,"outDir"); }
+        return project.full(m.dir,rel+"/vbuilder.build.json");
+    }
+    return project.full(p,"vbuilder.build.json");
+}
+
+fn row_i64(doc:json,key:string,fallback:int64) -> int64 {
+    if (!Json.Has(doc,key)) { return fallback; }
+    let n=Json.Get(doc,key);
+    if (Json.Type(n)!="int") { return fallback; }
+    return Json.AsI64(n);
+}
+
+// Read-only delivery audit: every manifest entry must resolve to one unique,
+// readable published artifact and its compatibility mirror with matching
+// byte length and sha256. success_count must equal unique readable artifacts.
+pub fn audit(path:string) -> json {
+    let out=Json.Parse(r#"{"schema":"vbuilder.project.delivery-audit/1","ok":false,"declared":0,"unique_declared":0,"readable":0,"unique_readable":0,"success_count":-1,"mismatches":[]}"#);
+    let receipt=resolve_receipt(path);
+    Json.Set(out,"receipt",Json.FromString(receipt));
+    let rec=files.read_text_record(receipt);
+    if (!rec.ok || !j.object(rec.data)) {
+        Json.Set(out,"code",Json.FromString("E_READ"));
+        Json.Set(out,"message",Json.FromString("Cannot read delivery manifest: "+receipt));
+        return out;
+    }
+    let doc=Json.Parse(rec.data);
+    if (j.text(doc,"schema")!="vbuilder.project.delivery/1" || Json.Type(Json.Get(doc,"artifacts"))!="array") {
+        Json.Set(out,"code",Json.FromString("E_SCHEMA"));
+        Json.Set(out,"message",Json.FromString("Not a valid vbuilder.project.delivery/1 manifest: "+receipt));
+        return out;
+    }
+    let rows=Json.Array();
+    let arts=Json.Get(doc,"artifacts");
+    let declared=Json.Len(arts);
+    let seen:Map<string,bool> = Map.New();
+    let readable:Map<string,bool> = Map.New();
+    var unique_declared:int32=0; var readable_entries:int32=0; var unique_readable:int32=0;
+    for i in 0..declared {
+        let a=j.row(arts,i);
+        let pub_path=j.text(a,"published"); let mir=j.text(a,"path");
+        let want=j.text(a,"sha256"); let bytes=row_i64(a,"bytes",-1);
+        var valid=true;
+        if (pub_path=="" || mir=="" || want=="" || bytes<0) {
+            audit_mismatch(rows,"invalid_artifact","","artifact "+ToString(i)+" is missing path, sha256 or bytes");
+            valid=false;
+        } else {
+            let key=canonical_path(pub_path);
+            if (seen.Has(key)) {
+                audit_mismatch(rows,"duplicate_artifact",pub_path,"manifest lists the same published path more than once");
+                valid=false;
+            } else { seen.Set(key,true); unique_declared+=1; }
+            let meta=plan.stat(pub_path);
+            if (!j.flag(meta,"is_file") || j.flag(meta,"is_symlink")) {
+                audit_mismatch(rows,"missing_published",pub_path,"published artifact is missing or not a regular file");
+                valid=false;
+            } else {
+                let size=Json.AsI64(Json.Get(meta,"size"));
+                if (size<=0 || size!=bytes) {
+                    audit_mismatch(rows,"size_mismatch",pub_path,"published byte length differs from manifest");
+                    valid=false;
+                } else if (disk.sha256(pub_path)!=want) {
+                    audit_mismatch(rows,"hash_mismatch",pub_path,"published sha256 differs from manifest");
+                    valid=false;
+                }
+            }
+            let mmeta=plan.stat(mir);
+            if (!j.flag(mmeta,"is_file") || j.flag(mmeta,"is_symlink")) {
+                audit_mismatch(rows,"missing_mirror",mir,"compatibility copy is missing or not a regular file");
+                valid=false;
+            } else {
+                let msize=Json.AsI64(Json.Get(mmeta,"size"));
+                if (msize<=0 || msize!=bytes) {
+                    audit_mismatch(rows,"mirror_size_mismatch",mir,"compatibility copy byte length differs from manifest");
+                    valid=false;
+                } else if (disk.sha256(mir)!=want) {
+                    audit_mismatch(rows,"mirror_hash_mismatch",mir,"compatibility copy sha256 differs from manifest");
+                    valid=false;
+                }
+            }
+            if (valid) {
+                readable_entries+=1;
+                if (!readable.Has(key)) { readable.Set(key,true); unique_readable+=1; }
+            }
+        }
+    }
+    var success:int64=-1;
+    if (Json.Has(doc,"success_count") && Json.Type(Json.Get(doc,"success_count"))=="int") {
+        success=Json.AsI64(Json.Get(doc,"success_count"));
+    } else {
+        audit_mismatch(rows,"success_count_missing","","manifest has no integer success_count");
+    }
+    if (success>=0 && success!=unique_readable as int64) {
+        audit_mismatch(rows,"success_count_mismatch","","manifest success_count "+ToString(success)+" != unique readable artifacts "+ToString(unique_readable as int64));
+    }
+    if (declared!=unique_declared) {
+        audit_mismatch(rows,"duplicate_declared_count","","manifest contains duplicate artifact entries");
+    }
+    if (readable_entries!=declared) {
+        audit_mismatch(rows,"readable_count_mismatch","","manifest declares "+ToString(declared as int64)+" artifacts but "+ToString(readable_entries as int64)+" entries verified");
+    }
+    Json.Set(out,"declared",j.idx(declared));
+    Json.Set(out,"unique_declared",j.idx(unique_declared));
+    Json.Set(out,"readable",j.idx(readable_entries));
+    Json.Set(out,"unique_readable",j.idx(unique_readable));
+    Json.Set(out,"success_count",Json.FromI64(success));
+    Json.Set(out,"mismatches",rows);
+    let ok=(Json.Len(rows)==0 && success==unique_readable as int64 && declared==unique_readable &&
+        unique_declared==declared && readable_entries==declared);
+    Json.Set(out,"match",Json.FromBool(ok));
+    if (!ok) {
+        Json.Set(out,"code",Json.FromString("E_DELIVERY_AUDIT"));
+        Json.Set(out,"message",Json.FromString("Delivery manifest reports "+ToString(success)+" success(es) but "+ToString(unique_readable as int64)+" unique readable artifact(s) exist on disk"));
+        return out;
+    }
+    Json.Set(out,"ok",Json.FromBool(true));
+    return out;
+}
+
+pub fn audit_dir(dir:string) -> json {
+    return audit(project.full(dir,"vbuilder.build.json"));
+}
+
+pub class Batch {
+    task:jobs.Progress;
+    code:string; error:string; results:json; artifacts:json; version:string; exported:int32;
+
+    fn record(p:plan.Plan,row:json,result:json,o:plan.Options) -> string {
+        let leaf=j.text(row,"leaf"); let fmt=j.text(row,"type");
+        var id=self.version; let skip=j.text(row,"action")=="skip";
+        if (skip) { id=j.text(row,"version"); }
+        if (Json.Has(row,"resume_version")) { id=j.text(row,"resume_version"); }
+        let path=plan.published(p.dir,id,leaf);
+        let meta=plan.stat(path); let size=Json.AsI64(Json.Get(meta,"size"));
+        if (size<=0 || !j.flag(meta,"is_file") || j.flag(meta,"is_symlink")) { return "Missing artifact: "+path; }
+        let hash=disk.sha256(path);
+        if (Json.Has(row,"resume_hash") && hash!=j.text(row,"resume_hash")) { return "Checkpoint artifact changed: "+path; }
+        if (hash=="" || (skip && hash!=j.text(row,"previous_sha256"))) { return "Changed artifact: "+path; }
+        if (fmt=="glb") {
+            let model=eng.run_inspect(path,true,false);
+            if (!model.ok) { return "GLB failed inspect: "+path; }
+            let report=Json.Parse(model.json_text);
+            Json.Set(result,"faces",Json.Get(report,"total_faces"));
+            Json.Set(result,"watertight",Json.Get(report,"all_watertight"));
+        } else if (fmt=="gltf") {
+            let buffers=Json.Array(); Json.Push(buffers,Json.FromString(gltf.sidecar(path)));
+            let request=Json.Object(); Json.Set(request,"buffers",buffers);
+            let pkg=container.empty(); let why=pkg.load(path,request);
+            if (why!="") { return "glTF readback: "+why; }
+        } else if (fmt=="events") {
+            let rec=files.read_text_record(path);
+            if (!rec.ok || !j.object(rec.data) || j.text(Json.Parse(rec.data),"schema")!="vbuilder.events/1") { return "Event readback: "+path; }
+        } else if (fmt=="texture") {
+            if (hash!=j.text(row,"texture_sha256")) { return "Texture hash mismatch: "+path; }
+        } else if (fmt=="png") {
+            let image=images.decode(files.read_bytes(path));
+            if (!image.ok || image.width!=o.width || image.height!=o.height) { return "PNG failed readback: "+path; }
+        }
+        if (fmt!="texture") { Json.Set(result,fmt,Json.Get(row,"path")); }
+        let entry=Json.Object(); let fields=["source","alias","role","path","leaf","type","key"];
+        if (fmt=="texture") { Json.Set(entry,"texture",Json.Get(row,"texture")); }
+        for k in 0..fields.Len() { Json.Set(entry,fields.Get(k),Json.Get(row,fields.Get(k))); }
+        Json.Set(entry,"version",Json.FromString(id)); Json.Set(entry,"published",Json.FromString(path));
+        Json.Set(entry,"bytes",Json.FromI64(size)); Json.Set(entry,"sha256",Json.FromString(hash));
+        Json.Push(self.artifacts,entry); return "";
+    }
+
+    fn discard(paths:List<string>) {
+        for i in 0..paths.Len() {
+            let p=paths.Get(i);
+            if (files.exists(p)) { let ignored=files.remove_path(p); }
+        }
+    }
+
+    fn with_resume(row:json,index:int32) -> json {
+        let copy=Json.Parse(Json.Stringify(row));
+        if (index<Json.Len(self.task.resume_rows)) {
+            let prior=j.row(self.task.resume_rows,index);
+            Json.Set(copy,"resume_version",Json.Get(prior,"version"));
+            Json.Set(copy,"resume_hash",Json.Get(prior,"sha256"));
+        }
+        return copy;
+    }
+
+    fn checkpoint(phase:string) -> string {
+        if (!self.task.save(phase,self.artifacts,Json.Len(self.results))) { self.code="E_JOB"; return "progress file changed or not writable"; }
+        if (self.task.timed_out()) { self.code="E_TIMEOUT"; return "Build timed out before publication; resume with --continue-from and a fresh --job"; }
+        if (self.task.stopping()) { self.code="E_CANCELED"; return "Canceled before publication; resume with --continue-from and a fresh --job"; }
+        return "";
+    }
+
+    fn save_stage() -> string {
+        if (!self.task.save("staging",self.artifacts,Json.Len(self.results))) { self.code="E_JOB"; return "progress file changed or not writable"; }
+        return "";
+    }
+
+    fn eval_row(m:project.Manifest,src:project.Input,src_hash:string,o:plan.Options,row:json,target:string) -> string {
+        let opts=eng.new_eval_options(); opts.scene_mode=src.scene; opts.allow_open=o.allow_open;
+        opts.json=true; opts.view=o.view; opts.width=o.width; opts.height=o.height;
+        let fmt=j.text(row,"type");
+        if (fmt=="glb" || fmt=="gltf") { opts.outs.Push(target); }
+        else if (fmt=="png") { opts.render_path=target; }
+        let rec=files.read_text_record(project.full(m.dir,src.rel));
+        if (!rec.ok || Crypto.Sha256(rec.data)!=src_hash) { return "Changed source: "+src.rel; }
+        let made=eng.run_eval(opts,rec.data);
+        if (!made.ok) { return "Cannot stage "+src.rel+": "+made.err_text; }
+        return "";
+    }
+
+    fn stage(m:project.Manifest,o:plan.Options,p:plan.Plan,checks:json) -> string {
+        var cursor=0;
+        for i in 0..p.selected.Len() {
+            let src=m.inputs.Get(p.selected.Get(i));
+            let start=cursor;
+            while (cursor<Json.Len(p.outputs) && is_output_of(j.row(p.outputs,cursor),src)) { cursor+=1; }
+            let result=Json.Parse(r#"{"ok":true,"png":""}"#); Json.Set(result,"path",Json.FromString(src.rel));
+            Json.Set(result,"alias",Json.FromString(src.alias)); Json.Set(result,"role",Json.FromString(src.role));
+            var changed=false;
+            var r=start;
+            while (r<cursor) {
+                if (self.task.timed_out()) {
+                    self.code="E_TIMEOUT";
+                    return "Build timed out before publication; resume with --continue-from and a fresh --job";
+                }
+                if (self.task.stopping()) {
+                    self.code="E_CANCELED";
+                    return "Canceled before publication; resume with --continue-from and a fresh --job";
+                }
+                let row=j.row(p.outputs,r); let fmt=j.text(row,"type");
+                let resumed=r<self.task.copied;
+                if (j.text(row,"action")=="skip" || resumed) {
+                    let chosen=self.with_resume(row,r);
+                    let reason=self.record(p,chosen,result,o); if (reason!="") { return reason; }
+                    var paired=false;
+                    if (fmt=="gltf" && r+1<cursor) {
+                        let next=j.row(p.outputs,r+1);
+                        let next_resumed=(r+1)<self.task.copied;
+                        if (j.text(next,"type")=="bin" && is_output_of(next,src) &&
+                            (j.text(next,"action")=="skip" || next_resumed)) {
+                            let next_row=self.with_resume(next,r+1);
+                            let why=self.record(p,next_row,result,o); if (why!="") { return why; }
+                            paired=true;
+                        }
+                    }
+                    let saved=self.save_stage(); if (saved!="") { return saved; }
+                    if (paired) { r+=2; } else { r+=1; }
+                    continue;
+                }
+                let target=plan.published(p.dir,self.version,j.text(row,"leaf"));
+                let created:List<string> = List.New();
+                if (fmt=="bin") {
+                    if (!files.exists(target)) { return "Missing staged glTF buffer: "+target; }
+                } else {
+                    if (files.exists(target)) { return "Staging path occupied: "+target; }
+                    if (fmt=="glb" || fmt=="gltf" || fmt=="png") {
+                        let why=self.eval_row(m,src,p.hashes.Get(i),o,row,target);
+                        if (why!="") { self.discard(created); return why; }
+                    } else if (fmt=="texture") {
+                        let data=files.read_bytes(project.full(m.dir,j.text(row,"texture")));
+                        if (!writer.write_new_bytes(target,data)) { return "Cannot stage texture: "+target; }
+                    } else if (fmt=="events") {
+                        var body="";
+                        for k in 0..Json.Len(checks) {
+                            let data=j.row(checks,k);
+                            if (is_check_of(data,src) && Json.Has(data,"events")) { body=Json.Stringify(Json.Get(data,"events"))+"\n"; }
+                        }
+                        if (body=="" || !writer.write_new(target,body)) { return "Cannot stage events: "+target; }
+                    } else { return "Unknown output type: "+fmt; }
+                    created.Push(target);
+                    if (fmt=="gltf") { created.Push(gltf.sidecar(target)); }
+                }
+                self.task.tick();
+                let stop=self.task.stopping(); let timeout=self.task.timed_out();
+                if (stop || timeout) {
+                    self.discard(created);
+                    if (timeout) {
+                        self.code="E_TIMEOUT";
+                        return "Build timed out before publication; resume with --continue-from and a fresh --job";
+                    }
+                    self.code="E_CANCELED";
+                    return "Canceled before publication; resume with --continue-from and a fresh --job";
+                }
+                let reason=self.record(p,row,result,o);
+                if (reason!="") { self.discard(created); return reason; }
+                changed=true;
+                var paired=false;
+                if (fmt=="gltf" && r+1<cursor) {
+                    let next=j.row(p.outputs,r+1);
+                    if (j.text(next,"type")=="bin" && is_output_of(next,src) && j.text(next,"action")!="skip" && (r+1)>=self.task.copied) {
+                        let why=self.record(p,next,result,o);
+                        if (why!="") { return why; }
+                        paired=true;
+                    }
+                }
+                let saved=self.save_stage(); if (saved!="") { return saved; }
+                if (paired) { r+=2; } else { r+=1; }
+            }
+            if (changed) { self.exported+=1; }
+            Json.Set(result,"reused",Json.FromBool(!changed));
+            Json.Push(self.results,result);
+            let final_cp=self.checkpoint("staging"); if (final_cp!="") { return final_cp; }
+        }
+        return "";
+    }
+
+    // Perform mirror refresh, receipt publication and audit while holding the
+    // source project's lease registry lock so an active editor claim cannot slip
+    // in between preflight and the final manifest write.
+    fn commit(m:project.Manifest,o:plan.Options,p:plan.Plan) -> string {
+        self.code="E_BUSY";
+        let held=lease.active_claim_dir(m.dir);
+        if (j.text(held,"schema")=="vbuilder.project.write-claim/1") { return "another window holds the project write claim"; }
+        self.code="E_WRITE";
+        for i in 0..Json.Len(p.outputs) {
+            let row=j.row(p.outputs,i);
+            if (!mirror(row,j.row(self.artifacts,i))) { return "Cannot refresh compatibility path: "+j.text(row,"path"); }
+        }
+        let receipt=Json.Parse(r#"{"schema":"vbuilder.project.delivery/1"}"#);
+        Json.Set(receipt,"plan_sha256",Json.Get(p.doc,"sha256"));
+        Json.Set(receipt,"success_count",j.idx(unique_artifacts(self.artifacts)));
+        Json.Set(receipt,"artifacts",self.artifacts);
+        let body=Json.Pretty(receipt)+"\n";
+        if (body.Len()>33554432) { return "Delivery manifest exceeds 32 MiB"; }
+        self.code="E_CONFLICT";
+        if (!unchanged(m,o,p)) { return "Project changed during publication"; }
+        self.code="E_BUSY";
+        let late=lease.active_claim_dir(m.dir);
+        if (j.text(late,"schema")=="vbuilder.project.write-claim/1") { return "another window holds the project write claim"; }
+        self.code="E_WRITE";
+        if (p.previous=="") {
+            if (!writer.write_new(p.receipt,body)) { return "Cannot create delivery manifest"; }
+        } else if (Crypto.Sha256(body)!=p.previous) {
+            let saved=Sys.FsWriteTextAtomic(files.to_fs_path(p.receipt),body); files.restore_cwd_root();
+            if (!j.flag(saved,"ok") || plan.digest(p.receipt)!=Crypto.Sha256(body)) { return "Cannot publish delivery manifest"; }
+        }
+        let audited=audit(p.receipt);
+        if (!j.flag(audited,"ok")) { self.code="E_AUDIT"; return j.text(audited,"message"); }
+        self.code=""; return "";
+    }
+
+    fn publish(m:project.Manifest,o:plan.Options,p:plan.Plan,checks:json) -> string {
+        self.code="E_BUSY";
+        let pre_held=lease.active_claim_dir(m.dir);
+        if (j.text(pre_held,"schema")=="vbuilder.project.write-claim/1") { return "another window holds the project write claim"; }
+        self.code="E_CONFLICT";
+        if (!unchanged(m,o,p)) { return "Project or publication changed during preflight"; }
+        self.version=Crypto.Sha256(j.text(p.doc,"sha256")+":"+ToString(Time.NowMs())).Substr(0,32);
+        if (files.exists(project.full(p.dir,".vbuilder/"+self.version))) { return "Staging version already exists"; }
+        self.code="E_JOB";
+        let resume_error=self.task.resume(p,o.resume_id); if (resume_error!="") { return resume_error; }
+        let job_error=self.task.start(p,o,self.version); if (job_error!="") { return job_error; }
+        self.code="E_BUILD";
+        let error=self.stage(m,o,p,checks); if (error!="") { return error; }
+        if (Json.Len(self.artifacts)!=Json.Len(p.outputs)) { return "Incomplete staged delivery"; }
+        if (unique_artifacts(self.artifacts)!=Json.Len(self.artifacts)) { return "Duplicate staged delivery artifact"; }
+        self.code="E_ART_REVIEW";
+        let reason=review(m,p); if (reason!="") { return reason; }
+        self.code="E_CONFLICT";
+        if (!unchanged(m,o,p)) { return "Project changed before publication"; }
+        for i in 0..Json.Len(p.outputs) {
+            let row=j.row(p.outputs,i);
+            if (!matches(j.text(row,"path"),j.text(row,"previous_sha256"))) { return "Output changed: "+j.text(row,"path"); }
+        }
+        let cancel=self.checkpoint("publishing"); if (cancel!="") { return cancel; }
+        files.ensure_parent(m.dir+"/.vbuilder/leases/registry.lock");
+        let registry=writer.lock(m.dir+"/.vbuilder/leases/registry.lock");
+        if (registry<0) { self.code="E_BUSY"; return "cannot acquire project lease registry lock"; }
+        let why=self.commit(m,o,p);
+        writer.release(registry);
+        return why;
+    }
+}
+
+pub fn run(m:project.Manifest,o:plan.Options,p:plan.Plan,checks:json) -> Batch {
+    return run_with(m,o,p,checks,0,0);
+}
+
+// Same build path with injected cooperative step limits for timeout/cancel drills.
+pub fn run_with(m:project.Manifest,o:plan.Options,p:plan.Plan,checks:json,cancel_step:int32,timeout_step:int32) -> Batch {
+    let task=jobs.progress(); task.cancel_at_step=cancel_step; task.timeout_at_step=timeout_step;
+    let batch=new Batch {task:task,code:"E_BUSY",error:"Cannot acquire delivery lock",results:Json.Array(),artifacts:Json.Array(),version:"",exported:0};
+    let lock=writer.lock(project.full(p.dir,".vbuilder/build.lock"));
+    if (lock>=0) {
+        let why=batch.publish(m,o,p,checks);
+        var phase="failed"; if (why=="") { phase="done"; }
+        if (batch.code=="E_CANCELED") { phase="canceled"; }
+        else if (batch.code=="E_TIMEOUT") { phase="timed_out"; }
+        let tracked=batch.task.save(phase,batch.artifacts,Json.Len(batch.results));
+        if (!tracked) { Json.Set(batch.task.data,"status_write_failed",Json.FromBool(true)); }
+        writer.release(lock); batch.error=why;
+    }
+    return batch;
+}

@@ -1,0 +1,362 @@
+// Read-only diagnosis and narrowly scoped cleanup for interrupted project
+// history/materialization transactions and build-job leftovers. User files
+// and unknown staging directories are reported, never deleted.
+import fs;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "ProjectFile.wang" as project;
+import "ProjectObject.wang" as objectdb;
+import "ProjectHistory.wang" as history;
+import "AgentPublish.wang" as writer;
+import "MovieFile.wang" as disk;
+
+fn leaf(path:string) -> string {
+    return files.normalize_sep(path).Split("/").Last();
+}
+
+fn dirname(path:string) -> string {
+    return files.parent_of(files.normalize_sep(path));
+}
+
+fn history_root(dir:string,manifest:string) -> string {
+    let name=leaf(manifest).ToLower();
+    return project.full(dir,".vbuilder/history/"+Crypto.Sha256(name).Substr(0,24));
+}
+
+fn walk_under(root:string) -> List<string> {
+    let out:List<string> = List.New();
+    if (!files.exists(root)) { return out; }
+    let p=files.to_fs_path(root);
+    let entries=fs.walk(p);
+    files.restore_cwd_root();
+    for i in 0..entries.Len() { out.Push(files.normalize_sep(entries.Get(i))); }
+    return out;
+}
+
+fn row(kind:string,path:string,classification:string,action:string,safe:bool,detail:string) -> json {
+    let o=Json.Object();
+    Json.Set(o,"kind",Json.FromString(kind)); Json.Set(o,"path",Json.FromString(path));
+    Json.Set(o,"classification",Json.FromString(classification)); Json.Set(o,"action",Json.FromString(action));
+    Json.Set(o,"safe_to_clean",Json.FromBool(safe)); Json.Set(o,"detail",Json.FromString(detail));
+    return o;
+}
+
+fn last_index(s:string,needle:string) -> int32 {
+    if (needle=="" || s.Len()<needle.Len()) { return -1; }
+    var found:int32=-1; var i:int32=0;
+    while (i<=s.Len()-needle.Len()) {
+        if (s.Substr(i,needle.Len())==needle) { found=i; }
+        i+=1;
+    }
+    return found;
+}
+
+fn tail_number(raw:string) -> bool {
+    if (raw.Len()<1) { return false; }
+    for i in 0..raw.Len() {
+        let c=raw.Substr(i,1);
+        if (c<"0" || c>"9") { return false; }
+    }
+    return true;
+}
+
+fn cursor_current(text:string) -> string {
+    if (!text.Trim().StartsWith(r#"{"#) || !j.object(text)) { return "!"; }
+    let d=Json.Parse(text);
+    if (j.text(d,"schema")!="vbuilder.project.cursor/1") { return "!"; }
+    return j.text(d,"current");
+}
+
+fn valid_revision(hroot:string,id:string) -> bool {
+    if (!objectdb.valid_hash(id)) { return false; }
+    let rec=files.read_text_record(hroot+"/revisions/"+id+".json");
+    return rec.ok && Crypto.Sha256(rec.data)==id;
+}
+
+fn history_residuals(dir:string,manifest:string,rows:json) {
+    let root=history_root(dir,manifest);
+    let head=files.read_text_record(root+"/head.json");
+    var real="";
+    if (head.ok) { real=cursor_current(head.data); }
+    let entries=walk_under(root);
+    for i in 0..entries.Len() {
+        let rel=entries.Get(i); let base=leaf(rel); let full=project.full(root,rel);
+        if (base.StartsWith("transaction-") && base.EndsWith(".pending.json")) {
+            let rec=files.read_text_record(full);
+            let wanted=cursor_current(rec.data);
+            if (rec.ok && wanted!="!" && valid_revision(root,wanted)) {
+                if (real==wanted) {
+                    Json.Push(rows,row("history_intent",full,"committed_transaction","cleanup marker under history lock",true,"revision index and cursor already match"));
+                } else {
+                    Json.Push(rows,row("history_intent",full,"incomplete_transaction","inspect history; re-run snapshot/undo/redo/restore with the same inputs",false,"revision index exists but cursor does not point to it"));
+                }
+            } else {
+                Json.Push(rows,row("history_intent",full,"corrupt_transaction","leave in place; inspect history before editing",false,"intent or revision index failed validation"));
+            }
+        } else if (base.StartsWith("materialize-") && base.EndsWith(".pending.json")) {
+            let rec=files.read_text_record(full);
+            var stage=""; var dest="";
+            if (rec.ok && j.object(rec.data)) {
+                let d=Json.Parse(rec.data); stage=j.text(d,"stage"); dest=j.text(d,"destination");
+            }
+            let has_stage=stage!="" && files.exists(stage);
+            let has_dest=dest!="" && files.exists(dest);
+            var kind="orphan_materialization";
+            var action="inspect referenced paths manually";
+            var safe=false;
+            var detail="intent does not reference a readable stage or destination";
+            if (has_dest && !has_stage) {
+                kind="committed_materialization"; action="cleanup marker under history lock"; safe=true; detail="published directory exists and staging directory is already gone";
+            } else if (has_stage && !has_dest) {
+                kind="pending_materialization"; action="verify staged files before publishing to a fresh directory"; detail="complete staging directory still exists";
+            } else if (has_stage && has_dest) {
+                kind="duplicate_materialization"; action="compare stage and published directory; keep only after manual review"; detail="both staging and destination directories exist";
+            }
+            Json.Push(rows,row("materialize_intent",full,kind,action,safe,detail));
+        } else if ((rel.StartsWith("log/") || rel.StartsWith("checkpoints/")) &&
+            (base.Contains(".partial-") || base.EndsWith(".pending") || base.EndsWith(".pending.json"))) {
+            Json.Push(rows,row("history_log_temp",full,"unreferenced_temporary","inspect before removing; no automatic deletion",false,"interrupted history log or checkpoint write"));
+        }
+    }
+}
+
+fn job_residuals(out_dir:string,rows:json) {
+    let jobs=out_dir+"/.vbuilder/jobs";
+    let entries=walk_under(jobs);
+    for i in 0..entries.Len() {
+        let rel=entries.Get(i); let base=leaf(rel); let full=project.full(jobs,rel);
+        if (base.StartsWith("job-") && base.EndsWith(".json")) {
+            let rec=files.read_text_record(full); var phase="";
+            if (rec.ok && j.object(rec.data)) { phase=j.text(Json.Parse(rec.data),"phase"); }
+            if (phase=="canceled") {
+                Json.Push(rows,row("build_job",full,"resumable_job","re-run project build with --job NEW --continue-from THIS_ID",false,"canceled at a verified artifact checkpoint"));
+            } else if (phase=="timed_out") {
+                Json.Push(rows,row("build_job",full,"resumable_job","re-run project build with --job NEW --continue-from THIS_ID",false,"timed out at a verified artifact checkpoint"));
+            } else if (phase=="staging" || phase=="publishing") {
+                Json.Push(rows,row("build_job",full,"interrupted_job","inspect delivery manifest; continue only from a fresh plan/job",false,"process did not record completion"));
+            } else if (phase=="failed") {
+                Json.Push(rows,row("build_job",full,"failed_job","read the recorded error and start a fresh job",false,"failed job record"));
+            } else if (phase=="done") {
+                Json.Push(rows,row("build_job",full,"completed_job","retain as build receipt",false,"completed job"));
+            } else {
+                Json.Push(rows,row("build_job",full,"unknown_job","inspect job JSON",false,"missing or unknown phase"));
+            }
+        } else if (base.EndsWith(".cancel")) {
+            Json.Push(rows,row("job_cancel_marker",full,"cancel_marker","retain until the matching job is reviewed",false,"cancellation request sidecar"));
+        }
+    }
+}
+
+fn temp_residuals(scan_dir:string,skip:string,rows:json) {
+    let entries=walk_under(scan_dir);
+    var kept=0;
+    for i in 0..entries.Len() {
+        let rel=entries.Get(i); let base=leaf(rel); let full=project.full(scan_dir,rel);
+        if (full.StartsWith(skip+"/.vbuilder/history/")) { continue; }
+        let partial=base.Contains(".partial-");
+        let pidx=last_index(base,".partial-");
+        var safe=false;
+        if (partial && pidx>=0) {
+            let suffix=base.Substr(pidx+9,base.Len()-pidx-9);
+            safe=tail_number(suffix);
+        }
+        let staged=base.StartsWith(".pending-") || base.EndsWith(".pending");
+        if (!partial && !staged) { continue; }
+        if (kept>=256) { break; }
+        var kind="partial_file";
+        if (staged) { kind="staging_entry"; }
+        var action="inspect before removing; no automatic deletion";
+        var detail="possible interrupted write";
+        if (safe) { action="unreferenced numbered partial file; inspect and remove manually"; detail="temporary partial-write artifact"; }
+        Json.Push(rows,row(kind,full,"unreferenced_temporary" ,action,false,detail));
+        kept+=1;
+    }
+}
+
+pub fn scan(path:string) -> json {
+    let report=Json.Parse(r#"{"schema":"vbuilder.project.recovery/1","ok":false,"residuals":[],"removed":[],"kept":[]}"#);
+    let manifest=project.location(path); let m=project.read(path);
+    if (m.code!="") {
+        Json.Set(report,"code",Json.FromString(m.code));
+        Json.Set(report,"message",Json.FromString(m.error));
+        return report;
+    }
+    let dir=m.dir; let rows=Json.Array();
+    Json.Set(report,"project",Json.FromString(manifest));
+    Json.Set(report,"project_dir",Json.FromString(dir));
+    let hroot=history_root(dir,manifest);
+    Json.Set(report,"history_root",Json.FromString(hroot));
+    history_residuals(dir,manifest,rows);
+    var out_rel="dist";
+    if (Json.Has(m.doc,"outDir")) { out_rel=j.text(m.doc,"outDir"); }
+    let out_dir=project.full(dir,out_rel);
+    Json.Set(report,"out_dir",Json.FromString(out_dir));
+    job_residuals(out_dir,rows);
+    temp_residuals(dir,dir,rows);
+    if (out_dir!=dir) { temp_residuals(out_dir,dir,rows); }
+    Json.Set(report,"residuals",rows);
+    var committed=0; var review=0;
+    for i in 0..Json.Len(rows) {
+        if (j.flag(j.row(rows,i),"safe_to_clean")) { committed+=1; } else { review+=1; }
+    }
+    Json.Set(report,"committed_transactions",j.idx(committed));
+    Json.Set(report,"needs_review",j.idx(review));
+    Json.Set(report,"clean",Json.FromBool(Json.Len(rows)==0));
+    Json.Set(report,"ok",Json.FromBool(true));
+    return report;
+}
+
+// Cleanup is intentionally narrow: only intent markers whose committed
+// transaction can still be validated are removed, under the same directory
+// lock used by history writers. Staging directories, partial files and job
+// records are always preserved for operator review.
+pub fn cleanup(path:string) -> json {
+    let report=scan(path);
+    if (!j.flag(report,"ok")) { return report; }
+    let dir=j.text(report,"project_dir"); let manifest=j.text(report,"project"); let root=history_root(dir,manifest);
+    let rows=Json.Get(report,"residuals"); let removed=Json.Array(); let kept=Json.Array();
+    files.ensure_parent(root+"/recovery.lock");
+    let lock=writer.lock(root+"/recovery.lock");
+    if (lock<0) {
+        Json.Set(report,"ok",Json.FromBool(false)); Json.Set(report,"code",Json.FromString("E_BUSY"));
+        Json.Set(report,"message",Json.FromString("cannot acquire recovery cleanup lock")); return report;
+    }
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i); let file=j.text(r,"path"); let kind=j.text(r,"kind");
+        var remove=false;
+        if (j.flag(r,"safe_to_clean") && (kind=="history_intent" || kind=="materialize_intent")) {
+            // Re-validate immediately before deleting the marker.
+            let rec=files.read_text_record(file);
+            if (rec.ok) {
+                if (kind=="history_intent") {
+                    let want=cursor_current(rec.data); let head=files.read_text_record(root+"/head.json");
+                    remove=head.ok && want!="!" && cursor_current(head.data)==want && valid_revision(root,want);
+                } else {
+                    let d=Json.Parse(rec.data); let stage=j.text(d,"stage"); let dest=j.text(d,"destination");
+                    remove=dest!="" && files.exists(dest) && (stage=="" || !files.exists(stage));
+                }
+            }
+        }
+        if (remove) {
+            if (files.remove_path(file)) { Json.Push(removed,Json.FromString(file)); }
+            else { Json.Push(kept,Json.FromString(file)); }
+        } else { Json.Push(kept,Json.FromString(file)); }
+    }
+    writer.release(lock);
+    Json.Set(report,"applied",Json.FromBool(true));
+    Json.Set(report,"removed",removed); Json.Set(report,"kept",kept);
+    return report;
+}
+
+fn ensure_drill_history(path:string) -> string {
+    let root=history.root_for(path);
+    if (files.exists(root+"/head.json")) { return ""; }
+    let dry=history.execute("snapshot",[path,"--dry-run","--json"]);
+    if (!j.flag(dry,"ok")) { return "Cannot prepare history for drill: "+j.text(dry,"message"); }
+    let snap=history.execute("snapshot",[path,"--expect-source",j.text(dry,"source_sha256"),"--json"]);
+    if (!j.flag(snap,"ok")) { return "Cannot prepare history for drill: "+j.text(snap,"message"); }
+    return "";
+}
+
+// Deterministic crash-injection drill. It leaves a realistic interrupted
+// artifact for temp-write and log-append, and a committed transaction marker
+// for manifest-switch; cleanup must remove only the committed marker and keep
+// every user file byte-identical.
+pub fn drill(path:string,point:string) -> json {
+    let out=Json.Parse(r#"{"schema":"vbuilder.project.recovery-drill/1","ok":false,"point":"","residual":"","detected":false,"cleanup_ok":false,"cleaned":false,"user_files_preserved":false,"replay_ok":true}"#);
+    if (point!="temp-write" && point!="manifest-switch" && point!="log-append") {
+        Json.Set(out,"code",Json.FromString("E_USAGE"));
+        Json.Set(out,"message",Json.FromString("expected drill point temp-write, manifest-switch or log-append"));
+        return out;
+    }
+    let m=project.read(path);
+    if (m.code!="") {
+        Json.Set(out,"code",Json.FromString(m.code));
+        Json.Set(out,"message",Json.FromString(m.error));
+        return out;
+    }
+    let manifest=project.location(path); let dir=m.dir;
+    let before=files.read_text_record(manifest);
+    var residual="";
+    if (point=="temp-write") {
+        let target=project.full(dir,"vbuilder.build.json");
+        residual=target+".partial-"+ToString(Time.NowMs());
+        files.write_text(residual,r#"{"schema":"vbuilder.project.delivery/1","interrupted":"#);
+    } else if (point=="manifest-switch") {
+        let prep=ensure_drill_history(path);
+        if (prep!="") {
+            Json.Set(out,"code",Json.FromString("E_HISTORY"));
+            Json.Set(out,"message",Json.FromString(prep)); return out;
+        }
+        let root=history.root_for(path);
+        let head=files.read_text(root+"/head.json");
+        residual=root+"/transaction-"+ToString(Time.NowMs())+"-drill.pending.json";
+        files.write_text(residual,head);
+    } else {
+        let prep=ensure_drill_history(path);
+        if (prep!="") {
+            Json.Set(out,"code",Json.FromString("E_HISTORY"));
+            Json.Set(out,"message",Json.FromString(prep)); return out;
+        }
+        let root=history.root_for(path);
+        residual=root+"/log/segment-000999.json.partial-"+ToString(Time.NowMs());
+        files.write_text(residual,r#"{"schema":"vbuilder.project.history-segment/1","entries":["#);
+    }
+    let scanned=scan(path);
+    var detected=false;
+    let rows=Json.Get(scanned,"residuals");
+    for i in 0..Json.Len(rows) {
+        if (j.text(j.row(rows,i),"path")==residual) { detected=true; }
+    }
+    let after_clean=cleanup(path);
+    let cleaned=!files.exists(residual);
+    let after_rec=files.read_text_record(manifest);
+    let preserved=after_rec.ok && before.ok && after_rec.data==before.data;
+    var replay_ok=true;
+    if (point=="log-append") {
+        let root=history.root_for(path);
+        let head=files.read_text_record(root+"/head.json");
+        if (head.ok && j.object(head.data)) {
+            let rp=history.replay(root,j.text(Json.Parse(head.data),"current"));
+            replay_ok=j.flag(rp,"ok");
+        }
+    }
+    Json.Set(out,"point",Json.FromString(point));
+    Json.Set(out,"residual",Json.FromString(residual));
+    Json.Set(out,"detected",Json.FromBool(detected));
+    Json.Set(out,"cleanup_ok",Json.FromBool(j.flag(after_clean,"ok")));
+    Json.Set(out,"cleaned",Json.FromBool(cleaned));
+    Json.Set(out,"user_files_preserved",Json.FromBool(preserved));
+    Json.Set(out,"replay_ok",Json.FromBool(replay_ok));
+    var ok=detected && j.flag(after_clean,"ok") && preserved && replay_ok;
+    if (point=="manifest-switch" && !cleaned) { ok=false; }
+    Json.Set(out,"ok",Json.FromBool(ok));
+    return out;
+}
+
+pub fn execute(args:List<string>) -> json {
+    var target=""; var apply=false; var bad=false; var drill_point="";
+    var i=0;
+    while (i<args.Len()) {
+        let a=args.Get(i); i+=1;
+        if (a=="--json") { continue; }
+        else if (a=="--apply") { apply=true; }
+        else if (a=="--dry-run") { apply=false; }
+        else if (a=="--drill") {
+            if (i>=args.Len()) { bad=true; } else { drill_point=args.Get(i); i+=1; }
+        }
+        else if (a.StartsWith("-")) { bad=true; }
+        else if (target=="") { target=a; }
+        else { bad=true; }
+    }
+    if (bad || target=="" || (drill_point!="" && apply)) {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.project.recovery/1"));
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString("E_USAGE"));
+        Json.Set(out,"message",Json.FromString("project recover P [--apply] [--drill temp-write|manifest-switch|log-append] [--json]"));
+        return out;
+    }
+    if (drill_point!="") { return drill(target,drill_point); }
+    if (apply) { return cleanup(target); }
+    return scan(target);
+}

@@ -1,0 +1,1321 @@
+// Scoped Blender action/F-curve extraction and vbuilder.timeline/1 candidate
+// conversion. Looks only at DNA-exposed legacy bAction.curves lists; layered
+// actions, drivers, constraints and NLA are reported as unsupported instead of
+// being guessed. No Blender evaluation or code execution.
+import "BlendFile.wang" as file;
+import "BlendCatalog.wang" as catalog;
+import "EditJson.wang" as j;
+
+pub class ActionRow {
+    row:json;
+    timeline:json;
+    channel_count:int32;
+    keyframe_count:int32;
+    has_curves:bool;
+}
+
+pub class ActionResult {
+    rows:json;
+    timelines:json;
+    action_count:int32;
+    actions_with_curves:int32;
+    channel_count:int32;
+    keyframe_count:int32;
+    converted_tracks:int32;
+}
+
+class Channel {
+    path:string;
+    array_index:int32;
+    bone:string;
+    prop:string;
+    comp:int32;
+    supported:bool;
+    reason:string;
+    frames:List<float64>;
+    values:List<float64>;
+    ipos:List<int32>;
+    hlx:List<float64>;
+    hly:List<float64>;
+    hrx:List<float64>;
+    hry:List<float64>;
+    ipo:int32;
+    keys:json;
+}
+
+fn clone_json(v:json) -> json {
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn finite(v:float64) -> bool {
+    return v>=-1.0e12 && v<=1.0e12;
+}
+
+fn ex_has(ex:catalog.DnaExtra,id:string) -> bool {
+    return ex.offsets.Has(id);
+}
+
+fn ex_text(a:file.Archive,ex:catalog.DnaExtra,base:int32,id:string) -> string {
+    if (base<0 || !ex.offsets.Has(id)) { return ""; }
+    let o=ex.offsets.Get(id); let w=ex.widths.Get(id);
+    if (w<=0 || base+o<0 || base+o+w>a.data.Len()) { return ""; }
+    return a.name(base+o,w);
+}
+
+fn ex_int(a:file.Archive,ex:catalog.DnaExtra,base:int32,id:string,def:int32) -> int32 {
+    if (base<0 || !ex.offsets.Has(id)) { return def; }
+    let o=ex.offsets.Get(id); let w=ex.widths.Get(id);
+    let p=base+o;
+    if (p<0 || p>a.data.Len()-1) { return def; }
+    if (w>=4) { return a.num(p); }
+    if (w>=2) { return a.short(p); }
+    if (w==1) { return a.data[p] as int32; }
+    return def;
+}
+
+fn ex_float(a:file.Archive,ex:catalog.DnaExtra,base:int32,id:string,def:float64) -> float64 {
+    if (base<0 || !ex.offsets.Has(id)) { return def; }
+    let o=ex.offsets.Get(id); let w=ex.widths.Get(id);
+    if (w<4) { return def; }
+    let p=base+o;
+    if (p<0 || p>a.data.Len()-4) { return def; }
+    let v=a.real(p);
+    if (!finite(v)) { return def; }
+    return v;
+}
+
+fn ex_ptr_loc(a:file.Archive,ex:catalog.DnaExtra,base:int32,id:string) -> int32 {
+    if (base<0 || !ex.offsets.Has(id)) { return -1; }
+    if (ex.widths.Get(id)!=a.ptr) { return -1; }
+    let p=base+ex.offsets.Get(id);
+    if (p<0 || p>a.data.Len()-a.ptr) { return -1; }
+    return p;
+}
+
+fn ex_resolve(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,id:string) -> int32 {
+    let loc=ex_ptr_loc(a,ex,base,id);
+    if (loc<0 || a.empty_ptr(loc)) { return -1; }
+    let bi=a.resolve(owner,loc);
+    if (bi>=0) { return bi; }
+    return a.resolve(-1,loc);
+}
+
+fn ex_ptr_nonempty(a:file.Archive,ex:catalog.DnaExtra,base:int32,id:string) -> bool {
+    if (!ex.offsets.Has(id) || base<0) { return false; }
+    let w=ex.widths.Get(id);
+    let loc=base+ex.offsets.Get(id);
+    if (loc<0 || loc+w>a.data.Len()) { return false; }
+    if (w==a.ptr) { return !a.empty_ptr(loc); }
+    let ls=a.stride("ListBase");
+    if (ls>0 && w==ls) {
+        // ListBase.first is the first pointer of the two-pointer list head.
+        return !a.empty_ptr(loc);
+    }
+    // Other inline data (e.g. flags) is considered present only if nonzero.
+    for i in 0..w { if (a.data[loc+i]!=0) { return true; } }
+    return false;
+}
+
+fn ipo_name(code:int32) -> string {
+    if (code==0) { return "constant"; }
+    if (code==1) { return "linear"; }
+    if (code==2) { return "bezier"; }
+    return "unknown";
+}
+
+fn add_feature(features:json,feature:string,path:string,reason:string) {
+    for i in 0..Json.Len(features) {
+        let r=j.row(features,i);
+        if (j.text(r,"feature")==feature && j.text(r,"path")==path) { return; }
+    }
+    if (Json.Len(features)>=256) { return; }
+    let row=Json.Object();
+    Json.Set(row,"feature",Json.FromString(feature));
+    Json.Set(row,"path",Json.FromString(path));
+    Json.Set(row,"reason",Json.FromString(reason));
+    Json.Push(features,row);
+}
+
+fn parse_channel(path:string,array_index:int32) -> Channel {
+    let ch=new Channel {path:path,array_index:array_index,bone:"",prop:"",comp:-1,
+        supported:false,reason:"",frames:List.New(),values:List.New(),ipos:List.New(),
+        hlx:List.New(),hly:List.New(),hrx:List.New(),hry:List.New(),ipo:1,keys:Json.Array()};
+    let prefix="pose.bones[";
+    if (!path.StartsWith(prefix)) { ch.reason="not a pose bone F-Curve path"; return ch; }
+    let bytes=path.AsBytes();
+    if (bytes.Len()<16 || bytes[11]!=34) { ch.reason="unsupported bone path syntax"; return ch; }
+    var q=-1;
+    var k:int32=12;
+    while (k<bytes.Len()) {
+        if (bytes[k]==34) { q=k; break; }
+        k+=1;
+    }
+    if (q<=12 || q+3>=path.Len()) { ch.reason="malformed pose bone path"; return ch; }
+    if (bytes[q+1]!=93 || bytes[q+2]!=46) { ch.reason="malformed pose bone path suffix"; return ch; }
+    ch.bone=path.Substr(12,q-12);
+    ch.prop=path.Substr(q+3,path.Len()-q-3);
+    ch.comp=array_index;
+    if (ch.bone=="" || ch.bone.Contains(".")) { ch.reason="unsupported bone name in path"; return ch; }
+    if (ch.prop=="rotation_quaternion") {
+        if (array_index<0 || array_index>3) { ch.reason="quaternion array_index outside 0..3"; return ch; }
+        ch.supported=true; return ch;
+    }
+    if (ch.prop=="scale") {
+        if (array_index<0 || array_index>2) { ch.reason="scale array_index outside 0..2"; return ch; }
+        ch.supported=true; return ch;
+    }
+    if (ch.prop!="rotation_euler" && ch.prop!="location") { ch.reason="unsupported property "+ch.prop; return ch; }
+    if (array_index<0 || array_index>2) { ch.reason="array_index outside 0..2"; return ch; }
+    ch.supported=true;
+    return ch;
+}
+
+fn channel_from_fcurve(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int32,features:json) -> Channel {
+    let path=ex_text(a,ex,fbase,"FCurve.rna_path");
+    let array_index=ex_int(a,ex,fbase,"FCurve.array_index",-1);
+    let ch=parse_channel(path,array_index);
+    if (ex_ptr_nonempty(a,ex,fbase,"FCurve.modifiers")) {
+        add_feature(features,"fcurve_modifiers",path,"F-Curve modifiers are not evaluated or converted.");
+        ch.supported=false; ch.reason="F-Curve modifiers are not supported";
+    }
+    let totvert=ex_int(a,ex,fbase,"FCurve.totvert",0);
+    if (totvert<=0) {
+        if (ch.supported) { ch.reason="curve has no keyframes"; }
+        ch.supported=false;
+        if (ch.reason=="") { ch.reason="curve has no keyframes"; }
+    } else if (totvert>1000000) {
+        add_feature(features,"keyframe_limit",path,"Curve has more than 1,000,000 keyframes.");
+        if (ch.supported) { ch.reason="curve exceeds keyframe limit"; }
+        ch.supported=false;
+    } else {
+        let bezt=ex_resolve(a,ex,owner,fbase,"FCurve.bezt");
+        var stride=0;
+        if (ex.sizes.Has("BezTriple")) { stride=ex.sizes.Get("BezTriple"); }
+        var vec_off=-1;
+        if (ex.offsets.Has("BezTriple.vec") && ex.widths.Get("BezTriple.vec")>=36) { vec_off=ex.offsets.Get("BezTriple.vec"); }
+        if (bezt<0 || stride<=0 || vec_off<0 || a.blocks.Get(bezt).size<totvert*stride) {
+            if (ch.supported) { ch.reason="missing BezTriple keyframe layout or data"; }
+            ch.supported=false;
+            add_feature(features,"missing_bezier_layout",path,"BezTriple keyframe coordinates are not exposed by DNA.");
+        } else {
+            let start=a.blocks.Get(bezt).start;
+            let keys=Json.Array();
+            var prev_frame=-1.0e30;
+            var all_linear=true;
+            var all_step=true;
+            var any_bad=false;
+            for ki in 0..totvert {
+                let bstart=start+ki*stride;
+                let frame=a.real(bstart+vec_off+12);
+                let value=a.real(bstart+vec_off+16);
+                let hl_x=a.real(bstart+vec_off);
+                let hl_y=a.real(bstart+vec_off+4);
+                let hr_x=a.real(bstart+vec_off+24);
+                let hr_y=a.real(bstart+vec_off+28);
+                let ipo=ex_int(a,ex,bstart,"BezTriple.ipo",1);
+                if (!finite(frame) || !finite(value)) { any_bad=true; continue; }
+                if (frame<=prev_frame) { any_bad=true; add_feature(features,"non_monotonic_keys",path,"Blender keyframes must be strictly increasing in frame."); }
+                prev_frame=frame;
+                if (ipo!=0 && ipo!=1 && ipo!=2) {
+                    add_feature(features,"unknown_interpolation",path,"Unknown F-Curve interpolation code "+ToString(ipo)+" is reported only.");
+                    if (ch.supported) { ch.reason="unsupported F-Curve interpolation "+ToString(ipo); }
+                    ch.supported=false;
+                }
+                if (ipo!=1) { all_linear=false; }
+                if (ipo!=0) { all_step=false; }
+                ch.frames.Push(frame); ch.values.Push(value); ch.ipos.Push(ipo); ch.ipo=ipo;
+                ch.hlx.Push(hl_x); ch.hly.Push(hl_y); ch.hrx.Push(hr_x); ch.hry.Push(hr_y);
+                let krow=Json.Object();
+                Json.Set(krow,"frame",Json.FromF64(frame));
+                Json.Set(krow,"value",Json.FromF64(value));
+                Json.Set(krow,"interpolation",Json.FromString(ipo_name(ipo)));
+                if (ipo==2) {
+                    let hrow=Json.Object();
+                    Json.Set(hrow,"left_frame",Json.FromF64(hl_x)); Json.Set(hrow,"left_value",Json.FromF64(hl_y));
+                    Json.Set(hrow,"right_frame",Json.FromF64(hr_x)); Json.Set(hrow,"right_value",Json.FromF64(hr_y));
+                    Json.Set(krow,"handles",hrow);
+                }
+                Json.Push(keys,krow);
+            }
+            ch.keys=keys;
+            if (any_bad && ch.supported) { ch.reason="invalid or non-monotonic keyframes"; ch.supported=false; }
+            if (ch.frames.Len()!=totvert) { if (ch.supported) { ch.reason="incomplete keyframe array"; } ch.supported=false; }
+        }
+    }
+    return ch;
+}
+
+fn bezier_axis(t:float64,p0:float64,p1:float64,p2:float64,p3:float64) -> float64 {
+    let u=1.0-t;
+    return u*u*u*p0+3.0*u*u*t*p1+3.0*u*t*t*p2+t*t*t*p3;
+}
+
+fn bezier_eval(ch:Channel,i:int32,frame:float64) -> float64 {
+    let f0=ch.frames.Get(i); let f1=ch.frames.Get(i+1);
+    let v0=ch.values.Get(i); let v1=ch.values.Get(i+1);
+    if (!(f1>f0)) { return v0; }
+    var p1x=ch.hrx.Get(i); var p1y=ch.hry.Get(i);
+    var p2x=ch.hlx.Get(i+1); var p2y=ch.hly.Get(i+1);
+    let bad=(!finite(p1x) || !finite(p1y) || !finite(p2x) || !finite(p2y)
+        || (p1x==0.0 && p1y==0.0 && p2x==0.0 && p2y==0.0));
+    if (bad) {
+        p1x=f0+(f1-f0)/3.0; p1y=v0;
+        p2x=f1-(f1-f0)/3.0; p2y=v1;
+    }
+    if (p1x<f0) { p1x=f0; }
+    if (p1x>f1) { p1x=f1; }
+    if (p2x<f0) { p2x=f0; }
+    if (p2x>f1) { p2x=f1; }
+    var lo=0.0; var hi=1.0; var t=0.5;
+    for it in 0..28 {
+        t=(lo+hi)*0.5;
+        let x=bezier_axis(t,f0,p1x,p2x,f1);
+        if (x<frame) { lo=t; } else { hi=t; }
+    }
+    return bezier_axis((lo+hi)*0.5,v0,p1y,p2y,v1);
+}
+
+fn eval_channel(ch:Channel,frame:float64) -> float64 {
+    if (ch.frames.Len()==0) { return 0.0; }
+    if (frame<=ch.frames.Get(0)) { return ch.values.Get(0); }
+    let last=ch.frames.Len()-1;
+    if (frame>=ch.frames.Get(last)) { return ch.values.Get(last); }
+    for i in 0..last {
+        let a=ch.frames.Get(i); let b=ch.frames.Get(i+1);
+        if (frame>=a && frame<=b) {
+            if (ch.ipos.Get(i)==0) { return ch.values.Get(i); }
+            if (b==a) { return ch.values.Get(i); }
+            if (ch.ipos.Get(i)==2) { return bezier_eval(ch,i,frame); }
+            let t=(frame-a)/(b-a);
+            return ch.values.Get(i)+(ch.values.Get(i+1)-ch.values.Get(i))*t;
+        }
+    }
+    return ch.values.Get(last);
+}
+
+class TrackIds {
+    used:List<string>;
+    pub fn take(name:string) -> string {
+        let lower=name.ToLower();
+        var out="";
+        let bytes=lower.AsBytes();
+        for i in 0..bytes.Len() {
+            let c=bytes[i] as int32;
+            let ok=(c>=97 && c<=122) || (c>=48 && c<=57) || c==95;
+            if (ok) { out=out+lower.Substr(i,1); }
+            else if (c==32 || c==45 || c==46) { out=out+"_"; }
+        }
+        if (out=="" || (out.AsBytes()[0] as int32>=48 && out.AsBytes()[0] as int32<=57)) { out="bone_"+out; }
+        if (out.Len()>48) { out=out.Substr(0,48); }
+        var candidate=out;
+        var n:int32=2;
+        while (self.used.Contains(candidate)) {
+            let suffix="_"+ToString(n);
+            var base=out;
+            if (base.Len()+suffix.Len()>48) { base=base.Substr(0,48-suffix.Len()); }
+            candidate=base+suffix; n+=1;
+        }
+        self.used.Push(candidate);
+        return candidate;
+    }
+}
+
+fn safe_doc_name(name:string,index:int32) -> string {
+    let lower=name.ToLower();
+    var out="";
+    let bytes=lower.AsBytes();
+    for i in 0..bytes.Len() {
+        let c=bytes[i] as int32;
+        let ok=(c>=97 && c<=122) || (c>=48 && c<=57) || c==95;
+        if (ok) { out=out+lower.Substr(i,1); }
+        else if (c==32 || c==45 || c==46) { out=out+"_"; }
+    }
+    if (out=="" || (out.AsBytes()[0] as int32>=48 && out.AsBytes()[0] as int32<=57)) { out="action_"+ToString(index+1)+"_"+out; }
+    if (out.Len()>48) { out=out.Substr(0,48); }
+    return out;
+}
+
+fn collect_frames(channels:List<Channel>,indices:List<int32>,features:json,path:string) -> List<float64> {
+    let frames:List<float64> = List.New();
+    for ii in 0..indices.Len() {
+        let ch=channels.Get(indices.Get(ii));
+        for k in 0..ch.frames.Len() {
+            let f=ch.frames.Get(k);
+            let fi=f as int32;
+            if (f<0.0 || Math.Abs(f-(fi as float64))>1e-4) {
+                add_feature(features,"subframe_keys",path,"F-Curve keys must be on nonnegative whole frames for timeline conversion.");
+            }
+            var present=false;
+            for q in 0..frames.Len() { if (Math.Abs(frames.Get(q)-f)<1e-6) { present=true; break; } }
+            if (!present) { frames.Push(f); }
+        }
+    }
+    // insertion sort
+    for i in 1..frames.Len() {
+        let cur=frames.Get(i);
+        var pos=i;
+        while (pos>0 && frames.Get(pos-1)>cur) {
+            frames.Set(pos,frames.Get(pos-1));
+            pos-=1;
+        }
+        frames.Set(pos,cur);
+    }
+    return frames;
+}
+
+fn find_channel(channels:List<Channel>,bone:string,prop:string,comp:int32) -> int32 {
+    for i in 0..channels.Len() {
+        let ch=channels.Get(i);
+        if (ch.supported && ch.bone==bone && ch.prop==prop && ch.comp==comp) { return i; }
+    }
+    return -1;
+}
+
+fn note_add(notes:json,s:string) {
+    for i in 0..Json.Len(notes) {
+        if (Json.AsString(j.row(notes,i))==s) { return; }
+    }
+    if (Json.Len(notes)>=32) { return; }
+    Json.Push(notes,Json.FromString(s));
+}
+
+fn quat_to_euler_xyz(w:float64,x:float64,y:float64,z:float64) -> List<float64> {
+    let out:List<float64> = List.New();
+    let norm=Math.Sqrt(w*w+x*x+y*y+z*z);
+    if (!(norm>1.0e-15)) { out.Push(0.0); out.Push(0.0); out.Push(0.0); return out; }
+    let qw=w/norm; let qx=x/norm; let qy=y/norm; let qz=z/norm;
+    let r00=1.0-2.0*(qy*qy+qz*qz);
+    let r10=2.0*(qx*qy+qw*qz);
+    let r20=2.0*(qx*qz-qw*qy);
+    let r21=2.0*(qy*qz+qw*qx);
+    let r22=1.0-2.0*(qx*qx+qy*qy);
+    let r11=1.0-2.0*(qx*qx+qz*qz);
+    let r12=2.0*(qy*qz-qw*qx);
+    let cy=Math.Sqrt(r00*r00+r10*r10);
+    let rad2deg=180.0/3.14159265358979323846;
+    var rx=0.0; var ry=0.0; var rz=0.0;
+    if (cy>1.0e-7) {
+        rx=Math.Atan2(r21,r22)*rad2deg;
+        ry=Math.Atan2(-r20,cy)*rad2deg;
+        rz=Math.Atan2(r10,r00)*rad2deg;
+    } else {
+        rx=Math.Atan2(-r12,r11)*rad2deg;
+        ry=Math.Atan2(-r20,cy)*rad2deg;
+        rz=0.0;
+    }
+    out.Push(rx); out.Push(ry); out.Push(rz);
+    return out;
+}
+
+fn channel_kind(channels:List<Channel>, idxs:List<int32>) -> int32 {
+    // 0 = all constant/step, 1 = all linear, 2 = mixed/bezier/other (sample whole frames)
+    var all_step=true;
+    var all_linear=true;
+    for z in 0..idxs.Len() {
+        let cc=channels.Get(idxs.Get(z));
+        for k in 0..cc.ipos.Len() {
+            let ip=cc.ipos.Get(k);
+            if (ip!=0) { all_step=false; }
+            if (ip!=1) { all_linear=false; }
+            if (ip==2 || (ip!=0 && ip!=1)) { all_linear=false; all_step=false; }
+        }
+    }
+    if (all_step) { return 0; }
+    if (all_linear) { return 1; }
+    return 2;
+}
+
+fn idx_range(channels:List<Channel>, idxs:List<int32>, in_lo:float64, in_hi:float64) -> List<float64> {
+    var minf=0.0; var maxf=0.0;
+    let out:List<float64> = List.New();
+    var have=false;
+    var lo=0.0; var hi=0.0;
+    for z in 0..idxs.Len() {
+        let cc=channels.Get(idxs.Get(z));
+        for k in 0..cc.frames.Len() {
+            let f=cc.frames.Get(k);
+            if (!have || f<lo) { lo=f; }
+            if (!have || f>hi) { hi=f; }
+            have=true;
+        }
+    }
+    if (!have) { return out; }
+    minf=lo; maxf=hi;
+    var a=Math.Ceil(minf) as int32;
+    var b=Math.Floor(maxf) as int32;
+    if (a<0) { a=0; }
+    if (b>3600) { b=3600; }
+    if (b<a) { return out; }
+    for f in a..(b+1) { out.Push(f as float64); }
+    return out;
+}
+
+fn convert_action(name:string,channels:List<Channel>,bones:List<string>,fps:float64,frame_start:float64,frame_end:float64,features:json,index:int32) -> json {
+    let wrap=Json.Object();
+    Json.Set(wrap,"fps",Json.FromF64(fps));
+    Json.Set(wrap,"frame_start",Json.FromF64(frame_start));
+    Json.Set(wrap,"frame_end",Json.FromF64(frame_end));
+    Json.Set(wrap,"scale_tracks",j.idx(0));
+    Json.Set(wrap,"scale_document",Json.Null());
+    let notes=Json.Array();
+    let fish=Math.Round(fps) as int32;
+    if (fish<1 || fish>120 || Math.Abs(fps-(fish as float64))>1e-6) {
+        add_feature(features,"unsupported_fps","action:"+name,"Timeline conversion requires an integer 1..120 fps.");
+        Json.Set(wrap,"status",Json.FromString("unsupported"));
+        Json.Set(wrap,"tracks",j.idx(0));
+        Json.Set(wrap,"document",Json.Null());
+        Json.Set(wrap,"conversion_notes",notes);
+        Json.Set(wrap,"reason",Json.FromString("unsupported scene fps"));
+        return wrap;
+    }
+    Json.Set(wrap,"fps",j.idx(fish));
+    let end_i=Math.Round(frame_end) as int32;
+    let start_i=Math.Round(frame_start) as int32;
+    if (frame_end<1.0 || Math.Abs(frame_end-(end_i as float64))>1e-4 || end_i>3600) {
+        add_feature(features,"unsupported_duration","action:"+name,"Action frame range must end on a positive whole frame within 3600 frames.");
+        Json.Set(wrap,"status",Json.FromString("unsupported"));
+        Json.Set(wrap,"tracks",j.idx(0));
+        Json.Set(wrap,"document",Json.Null());
+        Json.Set(wrap,"conversion_notes",notes);
+        Json.Set(wrap,"reason",Json.FromString("action duration is outside the 1..3600 whole-frame timeline limit"));
+        return wrap;
+    }
+    let tracks=Json.Array();
+    let scale_tracks=Json.Array();
+    let ids=new TrackIds {used:List.New()};
+    let seen_bones:List<string> = List.New();
+    for ci in 0..channels.Len() {
+        let ch0=channels.Get(ci);
+        if (ch0.bone=="") { continue; }
+        if (seen_bones.Contains(ch0.bone)) { continue; }
+        seen_bones.Push(ch0.bone);
+        let bone=ch0.bone;
+        let path="pose.bones["+bone+"]";
+        if (!bones.Contains(bone)) {
+            add_feature(features,"unknown_bone",path,"Bone is not present in the extracted armature; track is not converted.");
+            continue;
+        }
+        var rot_e:List<int32> = List.New();
+        var rot_q:List<int32> = List.New();
+        var loc:List<int32> = List.New();
+        var scale:List<int32> = List.New();
+        var unsupported_on_bone=false;
+        for q in 0..channels.Len() {
+            let other=channels.Get(q);
+            if (other.bone!=bone) { continue; }
+            if (!other.supported) { unsupported_on_bone=true; continue; }
+            if (other.prop=="rotation_euler") { rot_e.Push(q); }
+            else if (other.prop=="rotation_quaternion") { rot_q.Push(q); }
+            else if (other.prop=="location") { loc.Push(q); }
+            else if (other.prop=="scale") { scale.Push(q); }
+        }
+        if (unsupported_on_bone) {
+            add_feature(features,"partial_bone_channels",path,"One or more curves on this bone were unsupported and omitted from converted tracks.");
+        }
+        // Rotation + location timeline track
+        var rot_kind="";
+        var r0=-1; var r1=-1; var r2=-1; var r3=-1;
+        if (rot_e.Len()==3) {
+            r0=find_channel(channels,bone,"rotation_euler",0);
+            r1=find_channel(channels,bone,"rotation_euler",1);
+            r2=find_channel(channels,bone,"rotation_euler",2);
+            if (r0>=0 && r1>=0 && r2>=0) { rot_kind="euler"; }
+        } else if (rot_e.Len()==0 && rot_q.Len()==4) {
+            r0=find_channel(channels,bone,"rotation_quaternion",0);
+            r1=find_channel(channels,bone,"rotation_quaternion",1);
+            r2=find_channel(channels,bone,"rotation_quaternion",2);
+            r3=find_channel(channels,bone,"rotation_quaternion",3);
+            if (r0>=0 && r1>=0 && r2>=0 && r3>=0) { rot_kind="quaternion"; }
+        } else if (rot_e.Len()>0 && rot_e.Len()!=3) {
+            add_feature(features,"incomplete_channels",path,"Timeline conversion requires all three X/Y/Z Euler components.");
+        } else if (rot_q.Len()>0 && rot_q.Len()!=4) {
+            add_feature(features,"incomplete_channels",path,"Quaternion conversion requires all four W/X/Y/Z components.");
+        }
+        var loc_complete=false;
+        let l0=find_channel(channels,bone,"location",0);
+        let l1=find_channel(channels,bone,"location",1);
+        let l2=find_channel(channels,bone,"location",2);
+        if (loc.Len()==3 && l0>=0 && l1>=0 && l2>=0) { loc_complete=true; }
+        else if (loc.Len()>0 && loc.Len()!=3) {
+            add_feature(features,"incomplete_channels",path,"Location track requires all three X/Y/Z components.");
+        }
+        if (rot_kind=="") {
+            if (loc_complete && rot_e.Len()==0 && rot_q.Len()==0) {
+                add_feature(features,"location_without_rotation",path,"Location-only pose conversion is not attempted because a 7-column timeline key would overwrite rotation.");
+            }
+        } else {
+            let idxs:List<int32> = List.New();
+            if (rot_kind=="euler") { idxs.Push(r0); idxs.Push(r1); idxs.Push(r2); }
+            else { idxs.Push(r0); idxs.Push(r1); idxs.Push(r2); idxs.Push(r3); }
+            if (loc_complete) { idxs.Push(l0); idxs.Push(l1); idxs.Push(l2); }
+            let kind=channel_kind(channels,idxs);
+            var any_bezier=false;
+            for zi in 0..idxs.Len() {
+                let cc=channels.Get(idxs.Get(zi));
+                for ki in 0..cc.ipos.Len() { if (cc.ipos.Get(ki)==2) { any_bezier=true; } }
+            }
+            var sample=(kind==2 || rot_kind=="quaternion");
+            if (any_bezier) { note_add(notes,"bezier_sampled"); }
+            if (kind==2) { note_add(notes,"mixed_or_bezier_sampled"); }
+            if (rot_kind=="quaternion") { note_add(notes,"quaternion_to_euler"); }
+            var frames:List<float64> = List.New();
+            if (sample) {
+                frames=idx_range(channels,idxs,0.0,3600.0);
+                if (frames.Len()==0) { add_feature(features,"unsupported_duration",path,"Sampled curve range has no whole frames within 0..3600."); }
+            } else {
+                frames=collect_frames(channels,idxs,features,path);
+            }
+            var usable=true;
+            for fi in 0..frames.Len() {
+                let f=frames.Get(fi);
+                let fi_i=f as int32;
+                if (f<0.0 || Math.Abs(f-(fi_i as float64))>1e-4) { usable=false; }
+            }
+            if (usable && frames.Len()>0) {
+                var curve="linear";
+                if (!sample && kind==0) { curve="step"; }
+                let keys=Json.Array();
+                let rad2deg=180.0/3.14159265358979323846;
+                for fi in 0..frames.Len() {
+                    let f=frames.Get(fi);
+                    let t=f/fps;
+                    let row=Json.Array();
+                    Json.Push(row,Json.FromF64(t));
+                    if (rot_kind=="euler") {
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(r0),f)*rad2deg));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(r1),f)*rad2deg));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(r2),f)*rad2deg));
+                    } else {
+                        let qw=eval_channel(channels.Get(r0),f);
+                        let qx=eval_channel(channels.Get(r1),f);
+                        let qy=eval_channel(channels.Get(r2),f);
+                        let qz=eval_channel(channels.Get(r3),f);
+                        let eul=quat_to_euler_xyz(qw,qx,qy,qz);
+                        Json.Push(row,Json.FromF64(eul.Get(0)));
+                        Json.Push(row,Json.FromF64(eul.Get(1)));
+                        Json.Push(row,Json.FromF64(eul.Get(2)));
+                    }
+                    if (loc_complete) {
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(l0),f)));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(l1),f)));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(l2),f)));
+                    }
+                    Json.Push(keys,row);
+                }
+                let track=Json.Object();
+                Json.Set(track,"id",Json.FromString(ids.take(bone)));
+                Json.Set(track,"bone",Json.FromString(bone));
+                Json.Set(track,"mode",Json.FromString("replace"));
+                Json.Set(track,"curve",Json.FromString(curve));
+                Json.Set(track,"keys",keys);
+                Json.Push(tracks,track);
+                if (sample) { note_add(notes,"sampled_whole_frames"); }
+            }
+        }
+        // Scale track (timeline cannot represent scale; emit separate structured document)
+        if (scale.Len()==3) {
+            let s0=find_channel(channels,bone,"scale",0);
+            let s1=find_channel(channels,bone,"scale",1);
+            let s2=find_channel(channels,bone,"scale",2);
+            if (s0>=0 && s1>=0 && s2>=0) {
+                let sidxs:List<int32> = List.New();
+                sidxs.Push(s0); sidxs.Push(s1); sidxs.Push(s2);
+                let skind=channel_kind(channels,sidxs);
+                var ssample=(skind==2);
+                var sframes:List<float64> = List.New();
+                if (ssample) {
+                    sframes=idx_range(channels,sidxs,0.0,3600.0);
+                    if (sframes.Len()>0) { note_add(notes,"scale_sampled_whole_frames"); }
+                } else {
+                    sframes=collect_frames(channels,sidxs,features,path+".scale");
+                }
+                var susable=true;
+                for fi in 0..sframes.Len() {
+                    let f=sframes.Get(fi);
+                    let fi_i=f as int32;
+                    if (f<0.0 || Math.Abs(f-(fi_i as float64))>1e-4) { susable=false; }
+                }
+                if (susable && sframes.Len()>0) {
+                    var scurve="linear";
+                    if (!ssample && skind==0) { scurve="step"; }
+                    let skeys=Json.Array();
+                    for fi in 0..sframes.Len() {
+                        let f=sframes.Get(fi);
+                        let t=f/fps;
+                        let row=Json.Array();
+                        Json.Push(row,Json.FromF64(t));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(s0),f)));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(s1),f)));
+                        Json.Push(row,Json.FromF64(eval_channel(channels.Get(s2),f)));
+                        Json.Push(skeys,row);
+                    }
+                    let st=Json.Object();
+                    Json.Set(st,"bone",Json.FromString(bone));
+                    Json.Set(st,"curve",Json.FromString(scurve));
+                    Json.Set(st,"keys",skeys);
+                    Json.Push(scale_tracks,st);
+                    note_add(notes,"scale_document");
+                }
+            }
+        } else if (scale.Len()>0) {
+            add_feature(features,"incomplete_channels",path,"Scale track requires all three X/Y/Z components.");
+        }
+    }
+    let track_count=Json.Len(tracks);
+    let scale_count=Json.Len(scale_tracks);
+    var scale_doc=Json.Null();
+    if (scale_count>0) {
+        let sd=Json.Object();
+        Json.Set(sd,"schema",Json.FromString("vbuilder.blend.scale_tracks/1"));
+        Json.Set(sd,"action",Json.FromString(name));
+        Json.Set(sd,"fps",j.idx(fish));
+        Json.Set(sd,"frame_start",Json.FromF64(frame_start));
+        Json.Set(sd,"frame_end",Json.FromF64(frame_end));
+        Json.Set(sd,"tracks",scale_tracks);
+        Json.Set(sd,"reason",Json.FromString("vbuilder.timeline/1 has no scale column; scale channels are emitted in this structured companion document."));
+        scale_doc=sd;
+    }
+    Json.Set(wrap,"scale_tracks",j.idx(scale_count));
+    Json.Set(wrap,"scale_document",scale_doc);
+    Json.Set(wrap,"conversion_notes",notes);
+    if (track_count==0 && scale_count>0) {
+        Json.Set(wrap,"status",Json.FromString("scale-only"));
+        Json.Set(wrap,"tracks",j.idx(0));
+        Json.Set(wrap,"document",Json.Null());
+        Json.Set(wrap,"reason",Json.FromString("Only scale channels were convertible; emitted as a separate vbuilder.blend.scale_tracks/1 document."));
+        return wrap;
+    }
+    if (track_count==0) {
+        add_feature(features,"no_convertible_tracks","action:"+name,"No canonical pose bone channels could be converted to vbuilder.timeline tracks.");
+        Json.Set(wrap,"status",Json.FromString("unsupported"));
+        Json.Set(wrap,"tracks",j.idx(0));
+        Json.Set(wrap,"document",Json.Null());
+        Json.Set(wrap,"reason",Json.FromString("No supported canonical pose-bone tracks were convertible."));
+        return wrap;
+    }
+    let doc=Json.Object();
+    Json.Set(doc,"schema",Json.FromString("vbuilder.timeline/1"));
+    Json.Set(doc,"name",Json.FromString(safe_doc_name(name,index)));
+    Json.Set(doc,"fps",j.idx(fish));
+    Json.Set(doc,"duration",Json.FromF64((end_i as float64)/(fish as float64)));
+    Json.Set(doc,"loop",Json.FromBool(false));
+    Json.Set(doc,"tracks",tracks);
+    var status="converted";
+    if (Json.Len(features)>0) { status="partial"; }
+    Json.Set(wrap,"status",Json.FromString(status));
+    Json.Set(wrap,"tracks",j.idx(track_count));
+    Json.Set(wrap,"frames",j.idx(end_i));
+    Json.Set(wrap,"duration",Json.FromF64((end_i as float64)/(fish as float64)));
+    Json.Set(wrap,"document",doc);
+    Json.Set(wrap,"reason",Json.FromString("Converted canonical pose-bone channels into vbuilder.timeline/1 candidate; bezier/quaternion curves are sampled at whole frames; playback is not baked."));
+    return wrap;
+}
+
+fn ex_block_ptr(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,id:string) -> int32 {
+    let loc=ex_ptr_loc(a,ex,base,id);
+    if (loc<0 || a.empty_ptr(loc)) { return -1; }
+    let bi=a.resolve(owner,loc);
+    if (bi>=0) { return bi; }
+    return a.resolve(-1,loc);
+}
+
+fn ex_list_first(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,id:string) -> int32 {
+    if (!ex.offsets.Has(id) || base<0) { return -1; }
+    let w=ex.widths.Get(id);
+    let ls=a.stride("ListBase");
+    let loc=base+ex.offsets.Get(id);
+    if (loc<0 || loc+w>a.data.Len()) { return -1; }
+    if (ls>0 && w==ls) {
+        if (a.empty_ptr(loc)) { return -1; }
+        let bi=a.resolve(owner,loc);
+        if (bi>=0) { return bi; }
+        return a.resolve(-1,loc);
+    }
+    return -1;
+}
+
+fn ex_pointer_array(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,ptr_id:string,num_id:string,maxn:int32) -> List<int32> {
+    let out:List<int32> = List.New();
+    if (!ex.offsets.Has(ptr_id) || !ex.offsets.Has(num_id)) { return out; }
+    let n=ex_int(a,ex,base,num_id,0);
+    if (n<=0 || n>maxn) { return out; }
+    let loc=base+ex.offsets.Get(ptr_id);
+    if (loc<0 || loc+a.ptr>a.data.Len() || a.empty_ptr(loc)) { return out; }
+    var abi=a.resolve(owner,loc);
+    if (abi<0) { abi=a.resolve(-1,loc); }
+    if (abi<0) { return out; }
+    let blk=a.blocks.Get(abi);
+    if (blk.size < n*a.ptr) { return out; }
+    for i in 0..n {
+        let p=blk.start+i*a.ptr;
+        if (p+a.ptr>a.data.Len() || a.empty_ptr(p)) { continue; }
+        var bi=a.resolve(owner,p);
+        if (bi<0) { bi=a.resolve(-1,p); }
+        if (bi>=0) { out.Push(bi); }
+    }
+    return out;
+}
+
+fn ex_ptr_block(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,id:string) -> int32 {
+    if (!ex.offsets.Has(id) || ex.widths.Get(id)!=a.ptr) { return -1; }
+    let loc=base+ex.offsets.Get(id);
+    if (loc<0 || loc+a.ptr>a.data.Len() || a.empty_ptr(loc)) { return -1; }
+    var bi=a.resolve(owner,loc);
+    if (bi<0) { bi=a.resolve(-1,loc); }
+    return bi;
+}
+
+fn action_doc_for(action_timelines:json,action_name:string) -> json {
+    if (Json.Type(action_timelines)!="array") { return Json.Null(); }
+    for i in 0..Json.Len(action_timelines) {
+        let row=j.row(action_timelines,i);
+        if (j.text(row,"action")!=action_name) { continue; }
+        let tl=Json.Get(row,"timeline");
+        if (Json.Type(tl)!="object") { continue; }
+        let doc=Json.Get(tl,"document");
+        if (Json.Type(doc)=="object") { return doc; }
+    }
+    return Json.Null();
+}
+
+fn static_key_curve_blocks(a:file.Archive,ex:catalog.DnaExtra,owner:int32,cb_base:int32) -> List<int32> {
+    var out:List<int32> = List.New();
+    if (ex.offsets.Has("ActionChannelBag.fcurve_array") && ex.offsets.Has("ActionChannelBag.fcurve_array_num")) {
+        out=ex_pointer_array(a,ex,owner,cb_base,"ActionChannelBag.fcurve_array","ActionChannelBag.fcurve_array_num",4096);
+    }
+    if (out.Len()==0 && ex.offsets.Has("ActionChannelBag.fcurves")) {
+        var cursor=ex_list_first(a,ex,owner,cb_base,"ActionChannelBag.fcurves");
+        var n=0;
+        while (cursor>=0 && n<4096) {
+            out.Push(cursor);
+            let nxt=ex_ptr_block(a,ex,owner,a.blocks.Get(cursor).start,"FCurve.next");
+            if (nxt<0) { break; }
+            cursor=nxt; n+=1;
+        }
+    }
+    return out;
+}
+
+fn parse_action(a:file.Archive,ex:catalog.DnaExtra,ac_block:int32,name:string,bones:List<string>,fps:float64,index:int32) -> ActionRow {
+    let features=Json.Array();
+    let channels:List<Channel> = List.New();
+    let acbase=a.blocks.Get(ac_block).start;
+    var legacy_count:int32=0;
+    var layered_count:int32=0;
+    if (ex.error!="") {
+        add_feature(features,"supplemental_dna_error","action:"+name,ex.error);
+    } else if (!ex.offsets.Has("bAction.curves")) {
+        add_feature(features,"missing_action_dna","action:"+name,"bAction.curves layout is not exposed by DNA; action metadata only.");
+    } else {
+        let width=ex.widths.Get("bAction.curves");
+        let list_stride=a.stride("ListBase");
+        var first=-1;
+        if (list_stride>0 && width==list_stride) {
+            first=ex_list_first(a,ex,ac_block,acbase,"bAction.curves");
+        } else if (width==a.ptr) {
+            first=ex_ptr_block(a,ex,ac_block,acbase,"bAction.curves");
+        } else {
+            add_feature(features,"unsupported_action_layout","action:"+name,"bAction.curves has an unsupported layout width.");
+        }
+        var cursor=first;
+        let seen:Map<string,bool> = Map.New();
+        while (cursor>=0 && legacy_count<4096) {
+            if (seen.Has(ToString(cursor))) { break; }
+            seen.Set(ToString(cursor),true);
+            let fbase=a.blocks.Get(cursor).start;
+            let ch=channel_from_fcurve(a,ex,ac_block,fbase,features);
+            if (!ch.supported && ch.reason!="") {
+                add_feature(features,"unsupported_channel",ch.path,ch.reason);
+            }
+            channels.Push(ch);
+            legacy_count+=1;
+            let next_loc=ex_ptr_loc(a,ex,fbase,"FCurve.next");
+            if (next_loc<0 || a.empty_ptr(next_loc)) { break; }
+            var nxt=a.resolve(ac_block,next_loc);
+            if (nxt<0) { nxt=a.resolve(-1,next_loc); }
+            cursor=nxt;
+        }
+    }
+    // Layered actions (Blender 4.4+/5.x): layers/slots/channelbags/keyframe strips.
+    let layers_json=Json.Array();
+    let slots_json=Json.Array();
+    var layer_count:int32=0;
+    var slot_count:int32=0;
+    var strip_count:int32=0;
+    if (ex.error=="") {
+        var slot_blocks:List<int32> = List.New();
+        if (ex.offsets.Has("bAction.slot_array") && ex.offsets.Has("bAction.slot_array_num")) {
+            slot_blocks=ex_pointer_array(a,ex,ac_block,acbase,"bAction.slot_array","bAction.slot_array_num",1024);
+        } else if (ex.offsets.Has("bAction.slots")) {
+            var sc=ex_list_first(a,ex,ac_block,acbase,"bAction.slots");
+            var sn=0;
+            while (sc>=0 && sn<1024) {
+                slot_blocks.Push(sc);
+                let nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(sc).start,"ActionSlot.next");
+                if (nxt<0) { break; }
+                sc=nxt; sn+=1;
+            }
+        }
+        for si in 0..slot_blocks.Len() {
+            let sb=a.blocks.Get(slot_blocks.Get(si)).start;
+            let sr=Json.Object();
+            Json.Set(sr,"name",Json.FromString(ex_text(a,ex,sb,"ActionSlot.name")));
+            Json.Set(sr,"idtype",j.idx(ex_int(a,ex,sb,"ActionSlot.idtype",0)));
+            Json.Set(sr,"handle",j.idx(ex_int(a,ex,sb,"ActionSlot.handle",0)));
+            Json.Set(sr,"flags",j.idx(ex_int(a,ex,sb,"ActionSlot.slot_flags",0)));
+            Json.Push(slots_json,sr);
+            slot_count+=1;
+        }
+        var keydata_blocks:List<int32> = List.New();
+        if (ex.offsets.Has("bAction.strip_keyframe_data_array") && ex.offsets.Has("bAction.strip_keyframe_data_array_num")) {
+            keydata_blocks=ex_pointer_array(a,ex,ac_block,acbase,"bAction.strip_keyframe_data_array","bAction.strip_keyframe_data_array_num",4096);
+        }
+        var layer_blocks:List<int32> = List.New();
+        if (ex.offsets.Has("bAction.layer_array") && ex.offsets.Has("bAction.layer_array_num")) {
+            layer_blocks=ex_pointer_array(a,ex,ac_block,acbase,"bAction.layer_array","bAction.layer_array_num",1024);
+        } else if (ex.offsets.Has("bAction.layers")) {
+            var lc=ex_list_first(a,ex,ac_block,acbase,"bAction.layers");
+            var ln=0;
+            while (lc>=0 && ln<1024) {
+                layer_blocks.Push(lc);
+                var nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(lc).start,"ActionLayer.next");
+                if (nxt<0) { nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(lc).start,"bActionLayer.next"); }
+                if (nxt<0) { break; }
+                lc=nxt; ln+=1;
+            }
+        }
+        for li in 0..layer_blocks.Len() {
+            let lb=a.blocks.Get(layer_blocks.Get(li)).start;
+            let lrow=Json.Object();
+            Json.Set(lrow,"name",Json.FromString(ex_text(a,ex,lb,"ActionLayer.name")));
+            Json.Set(lrow,"influence",Json.FromF64(ex_float(a,ex,lb,"ActionLayer.influence",1.0)));
+            Json.Set(lrow,"flags",j.idx(ex_int(a,ex,lb,"ActionLayer.layer_flags",0)));
+            Json.Set(lrow,"mix_mode",j.idx(ex_int(a,ex,lb,"ActionLayer.layer_mix_mode",0)));
+            var strip_blocks:List<int32> = List.New();
+            if (ex.offsets.Has("ActionLayer.strip_array") && ex.offsets.Has("ActionLayer.strip_array_num")) {
+                strip_blocks=ex_pointer_array(a,ex,ac_block,lb,"ActionLayer.strip_array","ActionLayer.strip_array_num",4096);
+            } else if (ex.offsets.Has("ActionLayer.strips")) {
+                var sc=ex_list_first(a,ex,ac_block,lb,"ActionLayer.strips");
+                var sn=0;
+                while (sc>=0 && sn<4096) {
+                    strip_blocks.Push(sc);
+                    var nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(sc).start,"ActionStrip.next");
+                    if (nxt<0) { nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(sc).start,"ActionLayerStrip.next"); }
+                    if (nxt<0) { break; }
+                    sc=nxt; sn+=1;
+                }
+            }
+            let strips_json=Json.Array();
+            for sti in 0..strip_blocks.Len() {
+                let strip_bi=strip_blocks.Get(sti);
+                let sb=a.blocks.Get(strip_bi).start;
+                var strip_name=ex_text(a,ex,sb,"ActionStrip.name");
+                if (strip_name=="") { strip_name="strip_"+ToString(sti); }
+                let strip_type=ex_int(a,ex,sb,"ActionStrip.strip_type",0);
+                let data_index=ex_int(a,ex,sb,"ActionStrip.data_index",-1);
+                let fstart=ex_float(a,ex,sb,"ActionStrip.frame_start",0.0);
+                let fend=ex_float(a,ex,sb,"ActionStrip.frame_end",0.0);
+                let foffset=ex_float(a,ex,sb,"ActionStrip.frame_offset",0.0);
+                let static_strip=(strip_type==0 && Math.Abs(foffset)<1e-6);
+                var cb_blocks:List<int32> = List.New();
+                if (data_index>=0 && data_index<keydata_blocks.Len()) {
+                    let kd=a.blocks.Get(keydata_blocks.Get(data_index)).start;
+                    if (ex.offsets.Has("ActionStripKeyframeData.channelbag_array") && ex.offsets.Has("ActionStripKeyframeData.channelbag_array_num")) {
+                        cb_blocks=ex_pointer_array(a,ex,ac_block,kd,"ActionStripKeyframeData.channelbag_array","ActionStripKeyframeData.channelbag_array_num",4096);
+                    }
+                    if (cb_blocks.Len()==0 && ex.offsets.Has("ActionStripKeyframeData.channelbags")) {
+                        var cc=ex_list_first(a,ex,ac_block,kd,"ActionStripKeyframeData.channelbags");
+                        var cn=0;
+                        while (cc>=0 && cn<4096) {
+                            cb_blocks.Push(cc);
+                            let nxt=ex_ptr_block(a,ex,ac_block,a.blocks.Get(cc).start,"ActionChannelBag.next");
+                            if (nxt<0) { break; }
+                            cc=nxt; cn+=1;
+                        }
+                    }
+                }
+                if (cb_blocks.Len()==0) {
+                    let direct=ex_ptr_block(a,ex,ac_block,sb,"ActionStrip.channelbag");
+                    if (direct>=0) { cb_blocks.Push(direct); }
+                }
+                let cb_json=Json.Array();
+                var parsed_curves=0; var supported_curves=0; var unsupported_curves=0;
+                for cbi in 0..cb_blocks.Len() {
+                    let cb_base=a.blocks.Get(cb_blocks.Get(cbi)).start;
+                    let cbr=Json.Object();
+                    Json.Set(cbr,"slot_handle",j.idx(ex_int(a,ex,cb_base,"ActionChannelBag.slot_handle",-1)));
+                    let fcs=static_key_curve_blocks(a,ex,ac_block,cb_base);
+                    let fcr=Json.Array();
+                    for fi in 0..fcs.Len() {
+                        if (parsed_curves>=4096) { add_feature(features,"curve_limit","action:"+name,"Action has more than 4096 curves."); break; }
+                        let fbase=a.blocks.Get(fcs.Get(fi)).start;
+                        let ch=channel_from_fcurve(a,ex,ac_block,fbase,features);
+                        parsed_curves+=1;
+                        if (ch.supported) { supported_curves+=1; }
+                        else {
+                            unsupported_curves+=1;
+                            if (ch.reason!="") { add_feature(features,"unsupported_channel",ch.path,ch.reason); }
+                        }
+                        let pr=Json.Object();
+                        Json.Set(pr,"path",Json.FromString(ch.path));
+                        Json.Set(pr,"array_index",j.idx(ch.array_index));
+                        Json.Set(pr,"supported",Json.FromBool(ch.supported));
+                        Json.Set(pr,"keyframe_count",j.idx(ch.frames.Len()));
+                        Json.Push(fcr,pr);
+                        if (static_strip) { channels.Push(ch); layered_count+=1; }
+                    }
+                    Json.Set(cbr,"fcurve_count",j.idx(fcs.Len()));
+                    Json.Set(cbr,"fcurves",fcr);
+                    Json.Push(cb_json,cbr);
+                }
+                let srow=Json.Object();
+                Json.Set(srow,"name",Json.FromString(strip_name));
+                Json.Set(srow,"strip_type",j.idx(strip_type));
+                Json.Set(srow,"data_index",j.idx(data_index));
+                Json.Set(srow,"frame_start",Json.FromF64(fstart));
+                Json.Set(srow,"frame_end",Json.FromF64(fend));
+                Json.Set(srow,"frame_offset",Json.FromF64(foffset));
+                Json.Set(srow,"static",Json.FromBool(static_strip));
+                Json.Set(srow,"channelbag_count",j.idx(cb_blocks.Len()));
+                Json.Set(srow,"curve_count",j.idx(parsed_curves));
+                Json.Set(srow,"supported_curves",j.idx(supported_curves));
+                Json.Set(srow,"unsupported_curves",j.idx(unsupported_curves));
+                Json.Set(srow,"channelbags",cb_json);
+                var converted=false; var sreason="";
+                if (!static_strip) {
+                    sreason="Strip is not a static keyframe strip (type/offset); curves are reported but not converted.";
+                    add_feature(features,"unsupported_action_strip","action:"+name+":"+strip_name,sreason);
+                } else if (parsed_curves==0) {
+                    sreason="Static strip has no readable channelbag F-Curve data.";
+                    add_feature(features,"unsupported_action_strip","action:"+name+":"+strip_name,sreason);
+                } else if (unsupported_curves>0) {
+                    converted=(supported_curves>0);
+                    sreason="Static strip contains unsupported curve features; supported curves are included in the action timeline candidate.";
+                } else {
+                    converted=true;
+                    sreason="Static layered keyframe strip converted into the action timeline candidate.";
+                }
+                Json.Set(srow,"converted",Json.FromBool(converted));
+                Json.Set(srow,"reason",Json.FromString(sreason));
+                Json.Push(strips_json,srow);
+                strip_count+=1;
+            }
+            Json.Set(lrow,"strip_count",j.idx(strip_blocks.Len()));
+            Json.Set(lrow,"strips",strips_json);
+            Json.Push(layers_json,lrow);
+            layer_count+=1;
+        }
+    }
+    let curve_count=legacy_count+layered_count;
+    let channel_rows=Json.Array();
+    var key_total:int32=0;
+    var frame_min:float64=0.0;
+    var frame_max:float64=0.0;
+    var have_frame=false;
+    for ci in 0..channels.Len() {
+        let ch=channels.Get(ci);
+        key_total+=ch.frames.Len();
+        for k in 0..ch.frames.Len() {
+            let f=ch.frames.Get(k);
+            if (!have_frame || f<frame_min) { frame_min=f; }
+            if (!have_frame || f>frame_max) { frame_max=f; }
+            have_frame=true;
+        }
+        let row=Json.Object();
+        Json.Set(row,"path",Json.FromString(ch.path));
+        Json.Set(row,"array_index",j.idx(ch.array_index));
+        Json.Set(row,"bone",Json.FromString(ch.bone));
+        Json.Set(row,"property",Json.FromString(ch.prop));
+        Json.Set(row,"component",j.idx(ch.comp));
+        Json.Set(row,"keyframe_count",j.idx(ch.frames.Len()));
+        Json.Set(row,"interpolation",Json.FromString(ipo_name(ch.ipo)));
+        Json.Set(row,"keys",ch.keys);
+        Json.Set(row,"supported",Json.FromBool(ch.supported));
+        if (!ch.supported && ch.reason!="") { Json.Set(row,"reason",Json.FromString(ch.reason)); }
+        Json.Push(channel_rows,row);
+    }
+    if (!have_frame) { frame_min=0.0; frame_max=0.0; }
+    var timeline=Json.Object();
+    if (curve_count==0) {
+        add_feature(features,"no_action_curves","action:"+name,"No F-Curve data was found for this action.");
+        Json.Set(timeline,"status",Json.FromString("unsupported"));
+        Json.Set(timeline,"fps",Json.FromF64(fps));
+        Json.Set(timeline,"frame_start",Json.FromF64(frame_min));
+        Json.Set(timeline,"frame_end",Json.FromF64(frame_max));
+        Json.Set(timeline,"tracks",j.idx(0));
+        Json.Set(timeline,"document",Json.Null());
+        Json.Set(timeline,"scale_tracks",j.idx(0));
+        Json.Set(timeline,"scale_document",Json.Null());
+        Json.Set(timeline,"conversion_notes",Json.Array());
+        Json.Set(timeline,"reason",Json.FromString("No action curves were extracted; only the action name is reported."));
+    } else {
+        timeline=convert_action(name,channels,bones,fps,frame_min,frame_max,features,index);
+    }
+    let row=Json.Object();
+    Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"block",j.idx(ac_block));
+    Json.Set(row,"evaluated",Json.FromBool(false));
+    Json.Set(row,"retained",Json.FromBool(curve_count>0));
+    Json.Set(row,"curve_count",j.idx(curve_count));
+    Json.Set(row,"legacy_curve_count",j.idx(legacy_count));
+    Json.Set(row,"layered_curve_count",j.idx(layered_count));
+    Json.Set(row,"channel_count",j.idx(channels.Len()));
+    Json.Set(row,"keyframe_count",j.idx(key_total));
+    Json.Set(row,"layer_count",j.idx(layer_count));
+    Json.Set(row,"slot_count",j.idx(slot_count));
+    Json.Set(row,"strip_count",j.idx(strip_count));
+    Json.Set(row,"layered",Json.FromBool(layer_count>0 || slot_count>0));
+    Json.Set(row,"layers",layers_json);
+    Json.Set(row,"slots",slots_json);
+    Json.Set(row,"channels",channel_rows);
+    Json.Set(row,"unsupported_features",features);
+    Json.Set(row,"timeline",timeline);
+    if (curve_count==0) {
+        Json.Set(row,"reason",Json.FromString("Action animation curves are metadata only; no playback or curves are migrated."));
+    } else {
+        Json.Set(row,"reason",Json.FromString("Action curves extracted with channel/keyframe rows and a timeline conversion attempt; playback is not baked into the editable scene."));
+    }
+    let tr=Json.Object();
+    Json.Set(tr,"action",Json.FromString(name));
+    Json.Set(tr,"block",j.idx(ac_block));
+    Json.Set(tr,"channel_count",j.idx(channels.Len()));
+    Json.Set(tr,"keyframe_count",j.idx(key_total));
+    Json.Set(tr,"timeline",clone_json(timeline));
+    let out=new ActionRow {row:row,timeline:tr,channel_count:channels.Len(),keyframe_count:key_total,has_curves:curve_count>0};
+    return out;
+}
+
+pub fn scene_fps(a:file.Archive,ex:catalog.DnaExtra,scene_block:int32) -> float64 {
+    var fps=24.0;
+    if (scene_block>=0 && scene_block<a.blocks.Len()) {
+        let base=a.blocks.Get(scene_block).start;
+        if (a.offsets.Has("Scene.fps")) {
+            let fps_value=a.int_field(base,"Scene.fps",4,-1);
+            if (fps_value>=1 && fps_value<=120) { return fps_value as float64; }
+        }
+        if (a.offsets.Has("Scene.r") && ex.offsets.Has("RenderData.fps")) {
+            let rbase=base+a.offsets.Get("Scene.r");
+            let fo=ex.offsets.Get("RenderData.fps");
+            let fw=ex.widths.Get("RenderData.fps");
+            let p=rbase+fo;
+            if (fw>=2 && p>=0 && p<=a.data.Len()-fw) {
+                var raw=0;
+                if (fw>=4) { raw=a.num(p); } else { raw=a.short(p); }
+                if (raw>=1 && raw<=120) {
+                    var base_num=1;
+                    if (ex.offsets.Has("RenderData.fps_base")) {
+                        let bo=ex.offsets.Get("RenderData.fps_base");
+                        let bw=ex.widths.Get("RenderData.fps_base");
+                        let bp=rbase+bo;
+                        if (bw>=2 && bp>=0 && bp<=a.data.Len()-bw) {
+                            if (bw>=4) { base_num=a.num(bp); } else { base_num=a.short(bp); }
+                        }
+                    }
+                    if (base_num>=1) { fps=(raw as float64)/(base_num as float64); }
+                    else { fps=raw as float64; }
+                }
+            }
+        }
+    }
+    return fps;
+}
+
+pub fn extract_actions(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<string>) -> ActionResult {
+    let rows=Json.Array();
+    let timelines=Json.Array();
+    var actions=0; var with_curves=0; var chans=0; var keys=0; var tracks=0;
+    for i in 0..a.blocks.Len() {
+        if (a.blocks.Get(i).code!="AC") { continue; }
+        let name=catalog.raw_label(a,i,"AC");
+        let parsed=parse_action(a,ex,i,name,bones,fps,actions);
+        Json.Push(rows,parsed.row);
+        Json.Push(timelines,parsed.timeline);
+        actions+=1;
+        if (parsed.has_curves) { with_curves+=1; }
+        chans+=parsed.channel_count;
+        keys+=parsed.keyframe_count;
+        tracks+=j.get_int(parsed.timeline,"timeline.tracks",0);
+    }
+    return new ActionResult {rows:rows,timelines:timelines,action_count:actions,actions_with_curves:with_curves,
+        channel_count:chans,keyframe_count:keys,converted_tracks:tracks};
+}
+
+fn shift_timeline_doc(doc:json,offset_sec:float64,new_name:string,duration:float64) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",clone_json(Json.Get(doc,"schema")));
+    Json.Set(out,"name",Json.FromString(new_name));
+    Json.Set(out,"fps",clone_json(Json.Get(doc,"fps")));
+    Json.Set(out,"duration",Json.FromF64(duration));
+    Json.Set(out,"loop",Json.FromBool(false));
+    let tracks=Json.Array();
+    let src=Json.Get(doc,"tracks");
+    if (Json.Type(src)=="array") {
+        for ti in 0..Json.Len(src) {
+            let tr=Json.Parse(Json.Stringify(j.row(src,ti)));
+            let keys=Json.Get(tr,"keys");
+            let nkeys=Json.Array();
+            if (Json.Type(keys)=="array") {
+                for ki in 0..Json.Len(keys) {
+                    let kr=j.row(keys,ki);
+                    let row=Json.Array();
+                    let n=Json.Len(kr);
+                    for ci in 0..n {
+                        let v=j.row(kr,ci);
+                        if (ci==0 && j.number(v)) {
+                            Json.Push(row,Json.FromF64(Json.AsF64(v)+offset_sec));
+                        } else {
+                            Json.Push(row,Json.Parse(Json.Stringify(v)));
+                        }
+                    }
+                    Json.Push(nkeys,row);
+                }
+            }
+            Json.Set(tr,"keys",nkeys);
+            Json.Push(tracks,tr);
+        }
+    }
+    Json.Set(out,"tracks",tracks);
+    return out;
+}
+
+pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<string>,action_timelines:json) -> json {
+    let rows=Json.Array();
+    if (ex.error!="" || !ex.offsets.Has("Object.adt")) { return rows; }
+    for bi in 0..a.blocks.Len() {
+        if (a.blocks.Get(bi).code!="OB") { continue; }
+        let ob=a.blocks.Get(bi).start;
+        let adt=ex_ptr_block(a,ex,bi,ob,"Object.adt");
+        if (adt<0) { continue; }
+        let abase=a.blocks.Get(adt).start;
+        let owner=bi;
+        var obj_name=catalog.raw_label(a,bi,"OB");
+        if (obj_name=="") { obj_name="Object."+ToString(bi); }
+        let ad=Json.Object();
+        let active_bi=ex_ptr_block(a,ex,owner,abase,"AnimData.action");
+        var active_name="";
+        if (active_bi>=0) { active_name=catalog.raw_label(a,active_bi,"AC"); }
+        let active=Json.Object();
+        Json.Set(active,"name",Json.FromString(active_name));
+        if (active_bi>=0) { Json.Set(active,"block",j.idx(active_bi)); }
+        Json.Set(ad,"action",active);
+        Json.Set(ad,"slot_handle",j.idx(ex_int(a,ex,abase,"AnimData.slot_handle",-1)));
+        Json.Set(ad,"slot_name",Json.FromString(ex_text(a,ex,abase,"AnimData.slot_name")));
+        let drivers=ex_ptr_nonempty(a,ex,abase,"AnimData.drivers");
+        Json.Set(ad,"drivers_present",Json.FromBool(drivers));
+        let tracks_json=Json.Array();
+        var cursor=ex_list_first(a,ex,owner,abase,"AnimData.nla_tracks");
+        var tcount=0;
+        let nla_features=Json.Array();
+        if (drivers) {
+            add_feature(nla_features,"animdata_drivers","object:"+obj_name,"AnimData drivers are not evaluated or converted.");
+        }
+        while (cursor>=0 && tcount<256) {
+            let tbase=a.blocks.Get(cursor).start;
+            let tr=Json.Object();
+            Json.Set(tr,"name",Json.FromString(ex_text(a,ex,tbase,"NlaTrack.name")));
+            Json.Set(tr,"index",j.idx(ex_int(a,ex,tbase,"NlaTrack.index",-1)));
+            Json.Set(tr,"flag",j.idx(ex_int(a,ex,tbase,"NlaTrack.flag",0)));
+            let strips_json=Json.Array();
+            var scur=ex_list_first(a,ex,owner,tbase,"NlaTrack.strips");
+            var scount=0;
+            while (scur>=0 && scount<256) {
+                let sb=a.blocks.Get(scur).start;
+                var sname=ex_text(a,ex,sb,"NlaStrip.name");
+                if (sname=="") { sname="strip_"+ToString(scount); }
+                let srepeat=ex_float(a,ex,sb,"NlaStrip.repeat",1.0);
+                let sscale=ex_float(a,ex,sb,"NlaStrip.scale",1.0);
+                let sblendin=ex_float(a,ex,sb,"NlaStrip.blendin",0.0);
+                let sblendout=ex_float(a,ex,sb,"NlaStrip.blendout",0.0);
+                let sinfluence=ex_float(a,ex,sb,"NlaStrip.influence",1.0);
+                let sstart=ex_float(a,ex,sb,"NlaStrip.start",0.0);
+                let send=ex_float(a,ex,sb,"NlaStrip.end",0.0);
+                let sactstart=ex_float(a,ex,sb,"NlaStrip.actstart",0.0);
+                let sactend=ex_float(a,ex,sb,"NlaStrip.actend",0.0);
+                let stype=ex_int(a,ex,sb,"NlaStrip.type",0);
+                let sflag=ex_int(a,ex,sb,"NlaStrip.flag",0);
+                let blendmode=ex_int(a,ex,sb,"NlaStrip.blendmode",0);
+                let extendmode=ex_int(a,ex,sb,"NlaStrip.extendmode",0);
+                let act_bi=ex_ptr_block(a,ex,owner,sb,"NlaStrip.act");
+                var aname="";
+                if (act_bi>=0) { aname=catalog.raw_label(a,act_bi,"AC"); }
+                let srow=Json.Object();
+                Json.Set(srow,"name",Json.FromString(sname));
+                Json.Set(srow,"action",Json.FromString(aname));
+                Json.Set(srow,"action_slot_handle",j.idx(ex_int(a,ex,sb,"NlaStrip.action_slot_handle",-1)));
+                Json.Set(srow,"start",Json.FromF64(sstart));
+                Json.Set(srow,"end",Json.FromF64(send));
+                Json.Set(srow,"actstart",Json.FromF64(sactstart));
+                Json.Set(srow,"actend",Json.FromF64(sactend));
+                Json.Set(srow,"repeat",Json.FromF64(srepeat));
+                Json.Set(srow,"scale",Json.FromF64(sscale));
+                Json.Set(srow,"blendin",Json.FromF64(sblendin));
+                Json.Set(srow,"blendout",Json.FromF64(sblendout));
+                Json.Set(srow,"influence",Json.FromF64(sinfluence));
+                Json.Set(srow,"blendmode",j.idx(blendmode));
+                Json.Set(srow,"extendmode",j.idx(extendmode));
+                Json.Set(srow,"type",j.idx(stype));
+                Json.Set(srow,"flag",j.idx(sflag));
+                let static_strip=(Math.Abs(srepeat-1.0)<1e-6 && Math.Abs(sscale-1.0)<1e-6
+                    && Math.Abs(sblendin)<1e-6 && Math.Abs(sblendout)<1e-6
+                    && Math.Abs(sinfluence-1.0)<1e-6 && stype==0);
+                Json.Set(srow,"static",Json.FromBool(static_strip));
+                var converted=false;
+                var sreason="";
+                var sdoc=Json.Null();
+                if (!static_strip) {
+                    sreason="NLA strip has non-static parameters (repeat/scale/blend/influence/type) and is not converted.";
+                    add_feature(nla_features,"non_static_nla_strip","object:"+obj_name+":strip:"+sname,sreason);
+                } else if (aname=="") {
+                    sreason="NLA strip has no readable action reference.";
+                    add_feature(nla_features,"empty_nla_strip_action","object:"+obj_name+":strip:"+sname,sreason);
+                } else {
+                    let doc=action_doc_for(action_timelines,aname);
+                    if (Json.Type(doc)!="object") {
+                        sreason="Referenced action has no converted vbuilder.timeline/1 document.";
+                        add_feature(nla_features,"unresolved_nla_action_timeline","object:"+obj_name+":strip:"+sname,sreason);
+                    } else {
+                        let offset_sec=(sstart-sactstart)/fps;
+                        var dur=send/fps;
+                        if (dur<0.0) { dur=Json.AsF64(Json.Get(doc,"duration")); }
+                        sdoc=shift_timeline_doc(doc,offset_sec,aname+"_"+sname,dur);
+                        converted=true;
+                        sreason="Static linear NLA strip converted by shifting the referenced action timeline candidate to strip frame_start.";
+                    }
+                }
+                Json.Set(srow,"converted",Json.FromBool(converted));
+                Json.Set(srow,"reason",Json.FromString(sreason));
+                if (converted) {
+                    let tl=Json.Object();
+                    Json.Set(tl,"status",Json.FromString("converted"));
+                    Json.Set(tl,"document",sdoc);
+                    Json.Set(tl,"time_shift_seconds",Json.FromF64((sstart-sactstart)/fps));
+                    Json.Set(srow,"timeline",tl);
+                } else {
+                    Json.Set(srow,"timeline",Json.Null());
+                }
+                Json.Push(strips_json,srow);
+                scur=ex_ptr_block(a,ex,owner,sb,"NlaStrip.next");
+                scount+=1;
+            }
+            Json.Set(tr,"strip_count",j.idx(Json.Len(strips_json)));
+            Json.Set(tr,"strips",strips_json);
+            Json.Push(tracks_json,tr);
+            cursor=ex_ptr_block(a,ex,owner,tbase,"NlaTrack.next");
+            tcount+=1;
+        }
+        Json.Set(ad,"nla_track_count",j.idx(Json.Len(tracks_json)));
+        Json.Set(ad,"nla_tracks",tracks_json);
+        Json.Set(ad,"unsupported_features",nla_features);
+        let row=Json.Object();
+        Json.Set(row,"object",Json.FromString(obj_name));
+        Json.Set(row,"block",j.idx(bi));
+        Json.Set(row,"animation_data",ad);
+        Json.Push(rows,row);
+    }
+    return rows;
+}
+
+pub fn empty() -> ActionResult {
+    return new ActionResult {rows:Json.Array(),timelines:Json.Array(),action_count:0,actions_with_curves:0,
+        channel_count:0,keyframe_count:0,converted_tracks:0};
+}

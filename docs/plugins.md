@@ -103,10 +103,10 @@ required to build or run them.
 ## 4. Capabilities and consent ledger
 
 ```powershell
-vbuilder plugin capabilities --json
-vbuilder plugin grant parametric_box_wang script:eval --json
-vbuilder plugin grant parametric_box_wang log --json
-vbuilder plugin revoke parametric_box_wang script:eval --json
+vbuilder-cli plugin capabilities --json
+vbuilder-cli plugin grant parametric_box_wang script:eval --json
+vbuilder-cli plugin grant parametric_box_wang log --json
+vbuilder-cli plugin revoke parametric_box_wang script:eval --json
 ```
 
 Grants live in `.vbuilder/grants.json` (`vbuilder.grants/1`). A plugin cannot self-grant:
@@ -119,13 +119,13 @@ Every plugin operation is available in both native surfaces:
 
 | CLI | MCP tool |
 |---|---|
-| `vbuilder plugin list --json` | `plugin_list` |
-| `vbuilder plugin info <id> --json` | `plugin_info` |
-| `vbuilder plugin call <id> --args JSON --json` | `plugin_call` / contributed `<mcpTool>` |
-| `vbuilder plugin grant/revoke <id> <cap>` | `plugin_grant` |
-| `vbuilder plugin capabilities --json` | `plugin_capabilities` |
-| `vbuilder plugin enable/disable <id>` | `plugin_enable` |
-| `vbuilder plugin reset <id>` | (state file) |
+| `vbuilder-cli plugin list --json` | `plugin_list` |
+| `vbuilder-cli plugin info <id> --json` | `plugin_info` |
+| `vbuilder-cli plugin call <id> --args JSON --json` | `plugin_call` / contributed `<mcpTool>` |
+| `vbuilder-cli plugin grant/revoke <id> <cap>` | `plugin_grant` |
+| `vbuilder-cli plugin capabilities --json` | `plugin_capabilities` |
+| `vbuilder-cli plugin enable/disable <id>` | `plugin_enable` |
+| `vbuilder-cli plugin reset <id>` | (state file) |
 
 Contributed `mcpTools` from enabled plugins appear dynamically in `tools/list` and route
 to their `commandId`, equivalent to OpenIDEA's `plugin-mcp` world.
@@ -136,14 +136,14 @@ Agents should **read the structured outline, then apply a minimal CAS-checked pa
 
 ```powershell
 # 1. Read structured scene outline (units, let_vars, parts with stages + line numbers, checks)
-vbuilder eval part.vbuilder --json   # geometry
+vbuilder-cli eval part.vbuilder --json   # geometry
 # MCP: scene_state({ path: "part.vbuilder" })  -> vbuilder.scene.state/1
 
 # 2. Check shared revision
-vbuilder session status part.vbuilder --json    # rev, sha256, actor, journal
+vbuilder-cli session status part.vbuilder --json    # rev, sha256, actor, journal
 
 # 3. Apply precise edits with base_rev (or base_sha256)
-vbuilder patch part.vbuilder --apply '{
+vbuilder-cli patch part.vbuilder --apply '{
   "base_rev": 1,
   "actor": "agent",
   "edits": [
@@ -153,7 +153,7 @@ vbuilder patch part.vbuilder --apply '{
 }' --json
 
 # 4. Verify geometry
-vbuilder verify part.vbuilder --json
+vbuilder-cli verify part.vbuilder --json
 ```
 
 Supported `edits` operations (`vbuilder.patch/1`):
@@ -169,24 +169,22 @@ Supported `edits` operations (`vbuilder.patch/1`):
 
 **Coexistence protocol:** `.vbuilder/session.json` (`vbuilder.session/1`) stores per-script
 `rev`, `sha256`, `actor`, and `last_op`; `.vbuilder/journal.ndjson` (`vbuilder.journal/1`)
-is append-only. The GUI live-reloads an open `.vbuilder` script every 500 ms and displays
-the session revision/actor in its status bar. If a human edits the file while an agent holds
-an older `base_rev`, `sync_session` advances the revision with `actor: "external"` and the
-agent patch fails with `E_CONFLICT` (including `current_rev`, `current_actor`, `current_sha256`)
-so the agent can rebase instead of clobbering human work. Vice versa, GUI live reload picks
-up every committed agent patch automatically.
+is append-only. Clean scenes follow external edits unless `--no-reload` is set. The **Log** tab can refresh session history and reload saved scenes.
+An agent with an older `base_rev` receives `E_CONFLICT` after session sync. Desktop Auto Save
+compares the on-disk scene with its last saved contents. Divergent edits are written to a draft
+in `build/recovery/`, not merged or applied over the agent's work.
 
 ## 7. Remote plugin installation (git / HTTP)
 
 ```powershell
 # git repository (https://, ssh://, git@, or file:// for local dev)
-vbuilder plugin install https://github.com/user/vbuilder-plugin.git --as my_plugin --ref v1.0 --json
-vbuilder plugin update my_plugin --json
-vbuilder plugin uninstall my_plugin --json
-vbuilder plugin sources --json
+vbuilder-cli plugin install https://github.com/user/vbuilder-plugin.git --as my_plugin --ref v1.0 --json
+vbuilder-cli plugin update my_plugin --json
+vbuilder-cli plugin uninstall my_plugin --json
+vbuilder-cli plugin sources --json
 
 # HTTP(S) single-file plugin package (manifest JSON or vbuilder.wasmir/1 IR)
-vbuilder plugin install https://example.com/box.wasm.json --as http_box --json
+vbuilder-cli plugin install https://example.com/box.wasm.json --as http_box --json
 ```
 
 Prepare → Consent → Commit → Activate:
@@ -205,28 +203,16 @@ MCP equivalents: `plugin_install`, `plugin_update`, `plugin_uninstall`, `plugin_
 
 ## 8. Human GUI, precise "where to change", and Blender comparison
 
-The GUI (`build/bin/vbuilder-gui`, built with `scripts/build.ps1 -WithGui`)
-is a real human workspace, not just a viewer:
+The default desktop opens with `vbuilder`. Pick a part in Layout and switch to Script
+to locate the declaration. Use Object and Modify for stage edits, Log for session history.
+The **.wang** tab lists discovered add-ons and can run a trusted generator explicitly.
+Opening a project never executes a generator. See [desktop controls](cli.md#7-desktop-editor).
 
-- **Left**: parts list, presets, camera views, live 3D orbit/zoom/pan, export.
-- **Right inspector** (`Tab` cycles tabs; `--tab 0..4` for scripted smoke captures):
-  - `Outline`: exact `UNITS` / `LET name = value @line N` / `PART @line N` / `STAGE k` / `CHECK @line N` rows.
-    Click any row to see **where to change** — file, line, and the exact `vbuilder.patch/1` locator JSON.
-  - `Edit`: type a new value or stage expression and click **Apply precise edit** (or **Dry-run diff**).
-    GUI edits use the same `base_rev` CAS journal as agents (`actor: "gui"`), so conflicts are explicit.
-  - `Session`: shared revision/actor, journal entries, **Sync / check conflicts**.
-  - `Plugins`: list installed plugins with grant state, Call / Grant / Toggle, and a git/https URL install box.
-  - `Blender`: capability status overview inside the GUI.
-- **Blender comparison**: `vbuilder compare blender [--json]`, `vbuilder spec blender`,
-  or [docs/blender-comparison.md](blender-comparison.md) — 33 capability domains honestly
-  classified as `native`, `partial`, or `not-goal`, generated from `src/BlenderCompare.wang`.
-
-## 9. Blender-style add-on pack (`vbuilder addon`)
+## 9. Blender-style add-on pack (`vbuilder-cli addon`)
 
 The plugin host also understands the `blenderAddon` contribution block (`category`, `panel`,
 `hotkey`, `templates`) so Blender-style add-ons are first-class citizens. Four native `.wang`
 add-ons ship in `examples/addons/`: `quick_hardsurface`, `blender_lod_chain`,
-`blender_character_sockets`, `blender_modifier_stack`. They appear in the GUI **Plug** tab
-with hotkeys and can be run directly from the GUI, `vbuilder addon run <id>`, or MCP
+`blender_character_sockets`, `blender_modifier_stack`. They appear in the GUI **.wang** tab and can be run directly from the GUI, `vbuilder-cli addon run <id>`, or MCP
 `addon_run`. Consent rules are identical to all plugins: no capability is auto-granted.
 Full guide: [docs/addons.md](addons.md).

@@ -1,0 +1,1543 @@
+// Manual retopology drafting over a high-resolution reference surface.
+// Points snap to the surface (closest point or ray), edges connect point IDs,
+// and triangles/quads may only be closed from existing boundary edge loops.
+// The draft is a standalone JSON-serializable working set; build_mesh emits
+// an ordinary Core.Mesh with consistent outward winding and optional UVs.
+import "Core.wang" as core;
+import "Bvh.wang" as bvh;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+import "MeshSnapshot.wang" as snap;
+
+fn max_points() -> int32 { return 20000; }
+fn max_edges() -> int32 { return 40000; }
+fn max_faces() -> int32 { return 40000; }
+
+pub class Draft {
+    points: List<core.V3>;
+    edges: List<int32>;       // flat pairs of point IDs
+    faces: List<int32>;       // flat loops, lengths described by face_sizes
+    face_sizes: List<int32>;  // 3 or 4 per face
+    max_deviation: float64;
+    offset: float64;
+    merge_epsilon: float64;
+    symmetry_axis: string;
+    symmetry_origin: float64;
+    symmetry_tolerance: float64;
+    uv_axis: string;
+    uv_scale: float64;
+    ray_limit: float64;
+    inside_tolerance: float64;
+    outside_tolerance: float64;
+    // High-to-low correspondence metadata captured by add_point and persisted
+    // with the draft and with emitted .vbuilder snapshots.
+    reference_recorded: bool;
+    reference_name: string;
+    reference_vertices: int32;
+    reference_triangles: int32;
+    reference_sha256: string;
+    correspondences: List<Correspondence>;
+    // Transient indexes maintained by add_edge/add_face and rebuilt by reopen.
+    edge_set: Map<int64,bool>;
+    edge_use: Map<int64,int32>;
+    edge_balance: Map<int64,int32>;
+    face_set: Map<string,bool>;
+
+    fn option_error() -> string {
+        if (!(self.max_deviation>=0.0) || !finite(core.v3(self.max_deviation,self.max_deviation,self.max_deviation))) {
+            return "max_deviation must be a finite nonnegative number";
+        }
+        if (!finite(core.v3(self.offset,0,0))) { return "offset must be finite"; }
+        if (!(self.merge_epsilon>=0.0) || !finite(core.v3(self.merge_epsilon,self.merge_epsilon,self.merge_epsilon))) {
+            return "merge_epsilon must be a finite nonnegative number";
+        }
+        if (!axis_valid(self.symmetry_axis)) { return "symmetry_axis must be empty, x, y or z"; }
+        if (!finite(core.v3(self.symmetry_origin,0,0))) { return "symmetry_origin must be finite"; }
+        if (!(self.symmetry_tolerance>=0.0) || !finite(core.v3(self.symmetry_tolerance,self.symmetry_tolerance,self.symmetry_tolerance))) {
+            return "symmetry_tolerance must be a finite nonnegative number";
+        }
+        if (!axis_valid(self.uv_axis)) { return "uv_axis must be empty, x, y or z"; }
+        if (!(self.uv_scale>0.0) || !finite(core.v3(self.uv_scale,self.uv_scale,self.uv_scale))) {
+            return "uv_scale must be a finite positive number";
+        }
+        if (!(self.ray_limit>0.0) || !finite(core.v3(self.ray_limit,self.ray_limit,self.ray_limit))) {
+            return "ray_limit must be a finite positive number";
+        }
+        if (!(self.inside_tolerance>=0.0) || !finite(core.v3(self.inside_tolerance,self.inside_tolerance,self.inside_tolerance))) {
+            return "inside_tolerance must be a finite nonnegative number";
+        }
+        if (!(self.outside_tolerance>=0.0) || !finite(core.v3(self.outside_tolerance,self.outside_tolerance,self.outside_tolerance))) {
+            return "outside_tolerance must be a finite nonnegative number";
+        }
+        return "";
+    }
+
+    pub fn configure(op:json) -> string {
+        let bad=j.fields(op,"max_deviation offset merge_epsilon symmetry_axis symmetry_origin symmetry_tolerance uv_axis uv_scale ray_limit inside_tolerance outside_tolerance");
+        if (bad!="") { return bad; }
+        var maxdev=self.max_deviation;
+        var offset=self.offset;
+        var merge=self.merge_epsilon;
+        var symaxis=self.symmetry_axis;
+        var symorigin=self.symmetry_origin;
+        var symtol=self.symmetry_tolerance;
+        var uvaxis=self.uv_axis;
+        var uvscale=self.uv_scale;
+        var raylimit=self.ray_limit;
+        var insidetol=self.inside_tolerance;
+        var outsidetol=self.outside_tolerance;
+        if (Json.Has(op,"max_deviation")) {
+            let v=Json.Get(op,"max_deviation");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return "max_deviation must be a nonnegative number"; }
+            maxdev=Json.AsF64(v);
+        }
+        if (Json.Has(op,"offset")) {
+            let v=Json.Get(op,"offset");
+            if (!j.number(v)) { return "offset must be a number"; }
+            offset=Json.AsF64(v);
+        }
+        if (Json.Has(op,"merge_epsilon")) {
+            let v=Json.Get(op,"merge_epsilon");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return "merge_epsilon must be a nonnegative number"; }
+            merge=Json.AsF64(v);
+        }
+        if (Json.Has(op,"symmetry_axis")) {
+            let v=Json.Get(op,"symmetry_axis");
+            if (Json.Type(v)!="string") { return "symmetry_axis must be a string"; }
+            let s=Json.AsString(v);
+            if (!axis_valid(s)) { return "symmetry_axis must be empty, x, y or z"; }
+            symaxis=s;
+        }
+        if (Json.Has(op,"symmetry_origin")) {
+            let v=Json.Get(op,"symmetry_origin");
+            if (!j.number(v)) { return "symmetry_origin must be a number"; }
+            symorigin=Json.AsF64(v);
+        }
+        if (Json.Has(op,"symmetry_tolerance")) {
+            let v=Json.Get(op,"symmetry_tolerance");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return "symmetry_tolerance must be a nonnegative number"; }
+            symtol=Json.AsF64(v);
+        }
+        if (Json.Has(op,"uv_axis")) {
+            let v=Json.Get(op,"uv_axis");
+            if (Json.Type(v)!="string") { return "uv_axis must be a string"; }
+            let s=Json.AsString(v);
+            if (!axis_valid(s)) { return "uv_axis must be empty, x, y or z"; }
+            uvaxis=s;
+        }
+        if (Json.Has(op,"uv_scale")) {
+            let v=Json.Get(op,"uv_scale");
+            if (!j.number(v) || Json.AsF64(v)<=0.0) { return "uv_scale must be a positive number"; }
+            uvscale=Json.AsF64(v);
+        }
+        if (Json.Has(op,"ray_limit")) {
+            let v=Json.Get(op,"ray_limit");
+            if (!j.number(v) || Json.AsF64(v)<=0.0) { return "ray_limit must be a positive number"; }
+            raylimit=Json.AsF64(v);
+        }
+        if (Json.Has(op,"inside_tolerance")) {
+            let v=Json.Get(op,"inside_tolerance");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return "inside_tolerance must be a nonnegative number"; }
+            insidetol=Json.AsF64(v);
+        }
+        if (Json.Has(op,"outside_tolerance")) {
+            let v=Json.Get(op,"outside_tolerance");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return "outside_tolerance must be a nonnegative number"; }
+            outsidetol=Json.AsF64(v);
+        }
+        self.max_deviation=maxdev;
+        self.offset=offset;
+        self.merge_epsilon=merge;
+        self.symmetry_axis=symaxis;
+        self.symmetry_origin=symorigin;
+        self.symmetry_tolerance=symtol;
+        self.uv_axis=uvaxis;
+        self.uv_scale=uvscale;
+        self.ray_limit=raylimit;
+        self.inside_tolerance=insidetol;
+        self.outside_tolerance=outsidetol;
+        return "";
+    }
+
+    pub fn add_point(ref:core.Mesh,op:json) -> PointResult {
+        let bad=self.option_error();
+        if (bad!="") { return point_error(bad); }
+        if (self.points.Len()>=max_points()) { return point_error("point limit reached"); }
+        let fields_bad=j.fields(op,"mode point origin direction offset limit inside_tolerance outside_tolerance");
+        if (fields_bad!="") { return point_error(fields_bad); }
+        if (ref.tcount()<1) { return point_error("reference surface has no triangles"); }
+        if (self.reference_recorded) {
+            if (ref.name!=self.reference_name || ref.vcount()!=self.reference_vertices || ref.tcount()!=self.reference_triangles) {
+                return point_error("reference mesh changed for this draft");
+            }
+        }
+        if (self.correspondences.Len()>0 && self.correspondences.Len()!=self.points.Len()) {
+            return point_error("draft correspondence is misaligned with points");
+        }
+        if (self.correspondences.Len()==0 && self.points.Len()>0) {
+            return point_error("draft points have no correspondence records");
+        }
+        var new_ref_name=self.reference_name;
+        var new_ref_vertices=self.reference_vertices;
+        var new_ref_triangles=self.reference_triangles;
+        var new_ref_sha=self.reference_sha256;
+        if (!self.reference_recorded) {
+            let encoded=snap.encode(ref,1);
+            if (encoded=="") { return point_error("cannot fingerprint reference surface"); }
+            new_ref_name=ref.name; new_ref_vertices=ref.vcount(); new_ref_triangles=ref.tcount();
+            new_ref_sha=Crypto.Sha256Hex(encoded);
+        }
+        var mode="closest";
+        if (Json.Has(op,"mode")) {
+            let m=Json.Get(op,"mode");
+            if (Json.Type(m)!="string") { return point_error("mode must be a string"); }
+            mode=Json.AsString(m);
+            if (mode!="closest" && mode!="ray") { return point_error("mode must be closest or ray"); }
+        }
+        var offset=self.offset;
+        if (Json.Has(op,"offset")) {
+            let v=Json.Get(op,"offset");
+            if (!j.number(v)) { return point_error("offset must be a number"); }
+            offset=Json.AsF64(v);
+        }
+        var inside=self.inside_tolerance;
+        if (Json.Has(op,"inside_tolerance")) {
+            let v=Json.Get(op,"inside_tolerance");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return point_error("inside_tolerance must be a nonnegative number"); }
+            inside=Json.AsF64(v);
+        }
+        var outside=self.outside_tolerance;
+        if (Json.Has(op,"outside_tolerance")) {
+            let v=Json.Get(op,"outside_tolerance");
+            if (!j.number(v) || Json.AsF64(v)<0.0) { return point_error("outside_tolerance must be a nonnegative number"); }
+            outside=Json.AsF64(v);
+        }
+        let tree=bvh.build(ref);
+        var hit=new QueryHit { found:false, x:0, y:0, z:0, nx:0, ny:0, nz:0, face:-1, distance:0.0, wa:0.0, wb:0.0, wc:0.0 };
+        var deviation=0.0;
+        var raw=core.v3(0,0,0);
+        if (mode=="closest") {
+            if (!Json.Has(op,"point")) { return point_error("closest mode requires point"); }
+            let pv=Json.Get(op,"point");
+            if (!j.vector(pv,3)) { return point_error("point must be an XYZ number array"); }
+            raw=j.point(pv);
+            hit=closest_query(ref,tree,raw,self.max_deviation);
+            if (!hit.found) { return point_error("no reference point within max_deviation"); }
+            deviation=hit.distance;
+        } else {
+            if (!Json.Has(op,"origin") || !Json.Has(op,"direction")) { return point_error("ray mode requires origin and direction"); }
+            let ov=Json.Get(op,"origin"); let dv=Json.Get(op,"direction");
+            if (!j.vector(ov,3) || !j.vector(dv,3)) { return point_error("origin and direction must be XYZ number arrays"); }
+            let origin=j.point(ov);
+            let direction=j.point(dv);
+            if (core.vLen(direction)<1e-12) { return point_error("ray direction must be nonzero"); }
+            let dir=core.vNorm(direction);
+            var limit=self.ray_limit;
+            if (Json.Has(op,"limit")) {
+                let lv=Json.Get(op,"limit");
+                if (!j.number(lv) || Json.AsF64(lv)<=0.0) { return point_error("ray limit must be positive"); }
+                limit=Json.AsF64(lv);
+            }
+            hit=ray_query(ref,tree,origin,dir,limit);
+            if (!hit.found) { return point_error("ray missed the reference surface within limit"); }
+            deviation=0.0;
+        }
+        let normal=core.v3(hit.nx,hit.ny,hit.nz);
+        let snapped=core.v3(hit.x,hit.y,hit.z);
+        // Clamp the requested offset itself first: a large negative offset
+        // must never tunnel through the reference and surface on the far side.
+        var applied=offset;
+        var penetration_clamped=false;
+        var outside_clamped=false;
+        if (applied< -inside) {
+            applied= -inside; penetration_clamped=true;
+        } else if (applied>outside) {
+            applied=outside; outside_clamped=true;
+        }
+        var p=core.vAdd(snapped,core.vMul(normal,applied));
+        if (!finite(p)) { return point_error("snapped point is not finite"); }
+        var symmetry_moved=false;
+        if (self.symmetry_axis!="") {
+            let c=axis_coord(p,self.symmetry_axis);
+            let dist=Math.Abs(c-self.symmetry_origin);
+            if (dist<=self.symmetry_tolerance+1e-12) {
+                if (self.symmetry_axis=="x") { p.x=self.symmetry_origin; }
+                else if (self.symmetry_axis=="y") { p.y=self.symmetry_origin; }
+                else { p.z=self.symmetry_origin; }
+                symmetry_moved=true;
+            }
+        }
+        let budget=Math.Abs(offset)+self.max_deviation+1e-9;
+        var near=closest_query(ref,tree,p,budget);
+        if ((offset!=0.0 || symmetry_moved) && (!near.found || near.distance>budget)) {
+            return point_error("snapped point deviates from the reference surface");
+        }
+        if (!near.found) { return point_error("snapped point deviates from the reference surface"); }
+        var signed=signed_side(p,near);
+        for iter in 0..6 {
+            var moved=false;
+            if (signed < -inside-1e-12) {
+                let delta= -inside-signed;
+                p=core.vAdd(p,core.vMul(core.v3(near.nx,near.ny,near.nz),delta));
+                penetration_clamped=true; moved=true;
+            } else if (signed > outside+1e-12) {
+                let delta=outside-signed;
+                p=core.vAdd(p,core.vMul(core.v3(near.nx,near.ny,near.nz),delta));
+                outside_clamped=true; moved=true;
+            }
+            if (self.symmetry_axis!="" && symmetry_moved) {
+                let c=axis_coord(p,self.symmetry_axis);
+                if (c!=self.symmetry_origin) {
+                    if (self.symmetry_axis=="x") { p.x=self.symmetry_origin; }
+                    else if (self.symmetry_axis=="y") { p.y=self.symmetry_origin; }
+                    else { p.z=self.symmetry_origin; }
+                    if (Math.Abs(c-self.symmetry_origin)>1e-12) { moved=true; }
+                }
+            }
+            if (!moved) { break; }
+            if (!finite(p)) { return point_error("snapped point is not finite"); }
+            var relimit=Math.Abs(offset)+self.max_deviation+inside+self.symmetry_tolerance+1e-6;
+            if (outside_clamped && outside<1e8) { relimit+=outside; }
+            if (relimit>1e12) { relimit=1e12; }
+            near=closest_query(ref,tree,p,relimit);
+            if (!near.found) { return point_error("snapped point deviates from the reference surface"); }
+            signed=signed_side(p,near);
+        }
+        if (signed < -inside-1e-7 || signed > outside+1e-7) {
+            return point_error("snapped point cannot satisfy symmetry and penetration limits");
+        }
+        if (!finite(p)) { return point_error("snapped point is not finite"); }
+        let cleaned=core.v3(clean_float(p.x),clean_float(p.y),clean_float(p.z));
+        if (self.symmetry_axis!="" && symmetry_moved) {
+            if (self.symmetry_axis=="x") { cleaned.x=self.symmetry_origin; }
+            else if (self.symmetry_axis=="y") { cleaned.y=self.symmetry_origin; }
+            else { cleaned.z=self.symmetry_origin; }
+        }
+        p=cleaned;
+        let dup=duplicate_index(self,p);
+        if (dup>=0) { return point_error("duplicate point near point "+ToString(dup)); }
+        let id=self.points.Len();
+        let va=ref.tris.Get(3*near.face); let vb=ref.tris.Get(3*near.face+1); let vc=ref.tris.Get(3*near.face+2);
+        let corr=new Correspondence {
+            face:near.face, va:va, vb:vb, vc:vc,
+            wa:clean_float(near.wa), wb:clean_float(near.wb), wc:clean_float(near.wc),
+            sx:clean_float(near.x), sy:clean_float(near.y), sz:clean_float(near.z),
+            nx:clean_float(near.nx), ny:clean_float(near.ny), nz:clean_float(near.nz),
+            deviation:clean_float(deviation), offset:clean_float(offset), signed_distance:clean_float(signed),
+            inside_tolerance:inside, outside_tolerance:outside,
+            mode:mode, symmetry_projected:symmetry_moved,
+            penetration_clamped:penetration_clamped, outside_clamped:outside_clamped
+        };
+        let result=new PointResult {
+            id:id, point:core.v3(p.x,p.y,p.z), normal:core.v3(near.nx,near.ny,near.nz), deviation:deviation, error:"",
+            face:near.face, signed_distance:signed, symmetry_projected:symmetry_moved,
+            clamped:penetration_clamped || outside_clamped,
+            penetration_clamped:penetration_clamped, outside_clamped:outside_clamped
+        };
+        self.points.Push(p);
+        self.correspondences.Push(corr);
+        if (!self.reference_recorded) {
+            self.reference_recorded=true;
+            self.reference_name=new_ref_name;
+            self.reference_vertices=new_ref_vertices;
+            self.reference_triangles=new_ref_triangles;
+            self.reference_sha256=new_ref_sha;
+        }
+        return result;
+    }
+
+    pub fn add_edge(a:int32,b:int32) -> string {
+        let bad=self.option_error();
+        if (bad!="") { return bad; }
+        if (a<0 || b<0 || a>=self.points.Len() || b>=self.points.Len()) { return "edge point id out of range"; }
+        if (a==b) { return "edge cannot connect a point to itself"; }
+        if (self.edges.Len()/2>=max_edges()) { return "edge limit reached"; }
+        let key=edge_key(a,b);
+        if (self.edge_set.Has(key)) { return "duplicate edge"; }
+        let pa=self.points.Get(a); let pb=self.points.Get(b);
+        if (point_dist2(pa,pb)<=1e-24) { return "zero-length edge"; }
+        let eps=Math.Max(self.merge_epsilon,1e-9);
+        let ec=self.edges.Len()/2;
+        for i in 0..ec {
+            let c=self.edges.Get(2*i); let e=self.edges.Get(2*i+1);
+            if (c==a || c==b || e==a || e==b) { continue; }
+            let pc=self.points.Get(c); let pe=self.points.Get(e);
+            if (seg_seg_dist2(pa,pb,pc,pe)<=eps*eps) { return "edge crosses an existing edge"; }
+        }
+        self.edges.Push(a); self.edges.Push(b);
+        self.edge_set.Set(key,true);
+        return "";
+    }
+
+    pub fn add_face(loop:json) -> string {
+        let bad=self.option_error();
+        if (bad!="") { return bad; }
+        if (Json.Type(loop)!="array") { return "face loop must be an array"; }
+        let n=Json.Len(loop);
+        if (n!=3 && n!=4) { return "face loop must have 3 or 4 vertices"; }
+        if (self.face_sizes.Len()>=max_faces()) { return "face limit reached"; }
+        let ids:List<int32> = List.New();
+        for i in 0..n {
+            let v=j.row(loop,i);
+            if (!j.integer(v,0,2147483647)) { return "face loop vertex must be a nonnegative integer"; }
+            let id=Json.AsI64(v) as int32;
+            if (id<0 || id>=self.points.Len()) { return "face loop point id out of range"; }
+            ids.Push(id);
+        }
+        let seen:Map<int32,bool> = Map.New();
+        for i in 0..n {
+            let id=ids.Get(i);
+            if (seen.Has(id)) { return "face loop repeats a vertex"; }
+            seen.Set(id,true);
+        }
+        let sig=face_signature(ids);
+        if (self.face_set.Has(sig)) { return "duplicate face"; }
+        for i in 0..n {
+            let u=ids.Get(i); let v=ids.Get((i+1)%n);
+            let key=edge_key(u,v);
+            if (!self.edge_set.Has(key)) { return "face boundary edge is missing"; }
+            var uses=0;
+            if (self.edge_use.Has(key)) { uses=self.edge_use.Get(key); }
+            if (uses>=2) { return "face edge is not a boundary edge"; }
+            if (uses==1) {
+                let bal=self.edge_balance.Get(key);
+                if (bal==edge_sign(u,v)) { return "face winding conflicts with an adjacent face"; }
+            }
+        }
+        let why=face_geometry_error(self,ids);
+        if (why!="") { return why; }
+        for i in 0..n { self.faces.Push(ids.Get(i)); }
+        self.face_sizes.Push(n);
+        for i in 0..n {
+            let u=ids.Get(i); let v=ids.Get((i+1)%n);
+            let key=edge_key(u,v);
+            var uses=0;
+            if (self.edge_use.Has(key)) { uses=self.edge_use.Get(key); }
+            self.edge_use.Set(key,uses+1);
+            var bal=0;
+            if (self.edge_balance.Has(key)) { bal=self.edge_balance.Get(key); }
+            self.edge_balance.Set(key,bal+edge_sign(u,v));
+        }
+        self.face_set.Set(sig,true);
+        return "";
+    }
+
+    pub fn validate() -> string {
+        let opt=self.option_error();
+        if (opt!="") { return opt; }
+        if (self.points.Len()>max_points()) { return "point limit reached"; }
+        for i in 0..self.points.Len() {
+            let p=self.points.Get(i);
+            if (!finite(p)) { return "point is not finite"; }
+            for k in 0..i {
+                if (point_dist2(p,self.points.Get(k))<=self.merge_epsilon*self.merge_epsilon) {
+                    return "duplicate point near point "+ToString(k);
+                }
+            }
+        }
+        if (self.edges.Len()%2!=0) { return "malformed edge list"; }
+        let ec=self.edges.Len()/2;
+        if (ec>max_edges()) { return "edge limit reached"; }
+        let eset:Map<int64,bool> = Map.New();
+        for i in 0..ec {
+            let a=self.edges.Get(2*i); let b=self.edges.Get(2*i+1);
+            if (a<0 || b<0 || a>=self.points.Len() || b>=self.points.Len()) { return "edge point id out of range"; }
+            if (a==b) { return "edge cannot connect a point to itself"; }
+            let pa=self.points.Get(a); let pb=self.points.Get(b);
+            if (point_dist2(pa,pb)<=1e-24) { return "zero-length edge"; }
+            let key=edge_key(a,b);
+            if (eset.Has(key)) { return "duplicate edge"; }
+            let eps=Math.Max(self.merge_epsilon,1e-9);
+            for k in 0..i {
+                let c=self.edges.Get(2*k); let e=self.edges.Get(2*k+1);
+                if (c==a || c==b || e==a || e==b) { continue; }
+                let pc=self.points.Get(c); let pe=self.points.Get(e);
+                if (seg_seg_dist2(pa,pb,pc,pe)<=eps*eps) { return "edge crosses an existing edge"; }
+            }
+            eset.Set(key,true);
+        }
+        if (self.face_sizes.Len()>max_faces()) { return "face limit reached"; }
+        var total=0;
+        for i in 0..self.face_sizes.Len() {
+            let sz=self.face_sizes.Get(i);
+            if (sz!=3 && sz!=4) { return "face size must be 3 or 4"; }
+            total+=sz;
+        }
+        if (total!=self.faces.Len()) { return "malformed face list"; }
+        let fset:Map<string,bool> = Map.New();
+        let fuse:Map<int64,int32> = Map.New();
+        let fbal:Map<int64,int32> = Map.New();
+        var off=0;
+        for fi in 0..self.face_sizes.Len() {
+            let n=self.face_sizes.Get(fi);
+            let ids:List<int32> = List.New();
+            let seen:Map<int32,bool> = Map.New();
+            for k in 0..n {
+                let id=self.faces.Get(off+k);
+                if (id<0 || id>=self.points.Len()) { return "face loop point id out of range"; }
+                if (seen.Has(id)) { return "face loop repeats a vertex"; }
+                seen.Set(id,true); ids.Push(id);
+            }
+            off+=n;
+            let sig=face_signature(ids);
+            if (fset.Has(sig)) { return "duplicate face"; }
+            for k in 0..n {
+                let u=ids.Get(k); let v=ids.Get((k+1)%n);
+                let key=edge_key(u,v);
+                if (!eset.Has(key)) { return "face boundary edge is missing"; }
+                var uses=0;
+                if (fuse.Has(key)) { uses=fuse.Get(key); }
+                if (uses>=2) { return "face edge is not a boundary edge"; }
+                if (uses==1) {
+                    let bal=fbal.Get(key);
+                    if (bal==edge_sign(u,v)) { return "face winding conflicts with an adjacent face"; }
+                }
+                fuse.Set(key,uses+1);
+                var bal=0;
+                if (fbal.Has(key)) { bal=fbal.Get(key); }
+                fbal.Set(key,bal+edge_sign(u,v));
+            }
+            let why=face_geometry_error(self,ids);
+            if (why!="") { return why; }
+            fset.Set(sig,true);
+        }
+        if (self.reference_recorded && self.correspondences.Len()!=self.points.Len()) {
+            return "correspondence count does not match points";
+        }
+        if (self.correspondences.Len()>0 && self.correspondences.Len()!=self.points.Len()) {
+            return "correspondence count does not match points";
+        }
+        if (self.correspondences.Len()>0 && !self.reference_recorded) {
+            return "correspondence requires reference metadata";
+        }
+        for i in 0..self.correspondences.Len() {
+            let c=self.correspondences.Get(i);
+            if (c.face<0 || c.va<0 || c.vb<0 || c.vc<0) { return "correspondence has invalid reference indices"; }
+            if (c.mode!="closest" && c.mode!="ray") { return "correspondence has invalid snap mode"; }
+            let bp=core.v3(c.wa,c.wb,c.wc);
+            if (!finite(bp) || c.wa< -1e-9 || c.wb< -1e-9 || c.wc< -1e-9 ||
+                Math.Abs(c.wa+c.wb+c.wc-1.0)>1e-6) { return "correspondence has invalid barycentric weights"; }
+            let pos=core.v3(c.sx,c.sy,c.sz); let nor=core.v3(c.nx,c.ny,c.nz);
+            if (!finite(pos) || !finite(nor) || core.vLen(nor)<0.5) { return "correspondence has invalid surface frame"; }
+            if (!finite(core.v3(c.deviation,c.offset,c.signed_distance)) || c.deviation<0.0 ||
+                !finite(core.v3(c.inside_tolerance,c.outside_tolerance,0.0)) ||
+                c.inside_tolerance<0.0 || c.outside_tolerance<0.0) {
+                return "correspondence has invalid numbers";
+            }
+            if (c.signed_distance < -c.inside_tolerance-1e-7 || c.signed_distance > c.outside_tolerance+1e-7) {
+                return "correspondence signed distance exceeds penetration tolerance";
+            }
+        }
+        return "";
+    }
+
+    pub fn build_mesh(ref:core.Mesh) -> EmitResult {
+        let why=self.validate();
+        if (why!="") { return emit_error(why); }
+        if (self.reference_recorded && ref.tcount()>0) {
+            let encoded=snap.encode(ref,1);
+            if (encoded=="" || ref.vcount()!=self.reference_vertices || ref.tcount()!=self.reference_triangles ||
+                Crypto.Sha256Hex(encoded)!=self.reference_sha256) {
+                return emit_error("reference mesh does not match draft correspondence");
+            }
+        }
+        let nf=self.face_sizes.Len();
+        if (nf==0) { return emit_error("draft has no faces to emit"); }
+        let mesh=core.new_mesh("retopo");
+        if (ref.tcount()>0) { mesh.copy_material_from(ref); }
+        for i in 0..self.points.Len() {
+            let p=self.points.Get(i);
+            mesh.add_vert(p.x,p.y,p.z);
+        }
+        let tri_owner:List<int32> = List.New();
+        let tri_verts:List<int32> = List.New();
+        var off=0;
+        for f in 0..nf {
+            let n=self.face_sizes.Get(f);
+            let ids=face_loop(self,off,n);
+            off+=n;
+            if (n==3) {
+                tri_owner.Push(f);
+                tri_verts.Push(ids.Get(0)); tri_verts.Push(ids.Get(1)); tri_verts.Push(ids.Get(2));
+            } else {
+                let split=quad_split(self,ids);
+                if (split.Len()!=6) { return emit_error("face "+ToString(f)+" cannot be triangulated"); }
+                tri_owner.Push(f);
+                tri_verts.Push(split.Get(0)); tri_verts.Push(split.Get(1)); tri_verts.Push(split.Get(2));
+                tri_owner.Push(f);
+                tri_verts.Push(split.Get(3)); tri_verts.Push(split.Get(4)); tri_verts.Push(split.Get(5));
+            }
+        }
+        // Union faces that share an undirected boundary edge into winding components.
+        let dsu=new Dsu { p:List.New() };
+        for f in 0..nf { dsu.p.Push(f); }
+        let first_face:Map<int64,int32> = Map.New();
+        off=0;
+        for f in 0..nf {
+            let n=self.face_sizes.Get(f);
+            for k in 0..n {
+                let u=self.faces.Get(off+k); let v=self.faces.Get(off+(k+1)%n);
+                let key=edge_key(u,v);
+                if (first_face.Has(key)) { dsu.join(f,first_face.Get(key)); }
+                else { first_face.Set(key,f); }
+            }
+            off+=n;
+        }
+        let fnx:List<float64> = List.New(); let fny:List<float64> = List.New(); let fnz:List<float64> = List.New();
+        let fcx:List<float64> = List.New(); let fcy:List<float64> = List.New(); let fcz:List<float64> = List.New();
+        let fare:List<float64> = List.New();
+        off=0;
+        for f in 0..nf {
+            let n=self.face_sizes.Get(f);
+            let ids=face_loop(self,off,n);
+            off+=n;
+            let nv=newell_normal(self,ids);
+            let nl=core.vLen(nv);
+            let nx=nv.x/nl; let ny=nv.y/nl; let nz=nv.z/nl;
+            fnx.Push(nx); fny.Push(ny); fnz.Push(nz); fare.Push(nl*0.5);
+            var cx=0.0; var cy=0.0; var cz=0.0;
+            for k in 0..n {
+                let p=self.points.Get(ids.Get(k));
+                cx+=p.x; cy+=p.y; cz+=p.z;
+            }
+            fcx.Push(cx/n as float64); fcy.Push(cy/n as float64); fcz.Push(cz/n as float64);
+        }
+        let has_ref=ref.tcount()>0;
+        let tree=bvh.build(ref);
+        let ref_vote:Map<int32,float64> = Map.New();
+        let ref_hits:Map<int32,int32> = Map.New();
+        let sum_area:Map<int32,float64> = Map.New();
+        let sum_cx:Map<int32,float64> = Map.New();
+        let sum_cy:Map<int32,float64> = Map.New();
+        let sum_cz:Map<int32,float64> = Map.New();
+        for f in 0..nf {
+            let root=dsu.find(f);
+            let a=fare.Get(f);
+            var cur=0.0;
+            if (sum_area.Has(root)) { cur=sum_area.Get(root); }
+            sum_area.Set(root,cur+a);
+            var sx=0.0; var sy=0.0; var sz=0.0;
+            if (sum_cx.Has(root)) { sx=sum_cx.Get(root); }
+            if (sum_cy.Has(root)) { sy=sum_cy.Get(root); }
+            if (sum_cz.Has(root)) { sz=sum_cz.Get(root); }
+            sum_cx.Set(root,sx+fcx.Get(f)*a);
+            sum_cy.Set(root,sy+fcy.Get(f)*a);
+            sum_cz.Set(root,sz+fcz.Get(f)*a);
+            if (!ref_vote.Has(root)) { ref_vote.Set(root,0.0); }
+            if (!ref_hits.Has(root)) { ref_hits.Set(root,0); }
+            if (has_ref) {
+                let q=core.v3(fcx.Get(f),fcy.Get(f),fcz.Get(f));
+                let hit=closest_query(ref,tree,q,1e50);
+                if (hit.found) {
+                    let dot=fnx.Get(f)*hit.nx+fny.Get(f)*hit.ny+fnz.Get(f)*hit.nz;
+                    ref_vote.Set(root,ref_vote.Get(root)+dot*a);
+                    ref_hits.Set(root,ref_hits.Get(root)+1);
+                }
+            }
+        }
+        let flips:Map<int32,bool> = Map.New();
+        for f in 0..nf {
+            let root=dsu.find(f);
+            if (flips.Has(root)) { continue; }
+            var flip=false;
+            let hits=ref_hits.Get(root);
+            let vote=ref_vote.Get(root);
+            if (has_ref && hits>0 && Math.Abs(vote)>1e-12) {
+                flip=vote<0.0;
+            } else {
+                let area=sum_area.Get(root);
+                var ccx=fcx.Get(f); var ccy=fcy.Get(f); var ccz=fcz.Get(f);
+                if (area>1e-18) {
+                    ccx=sum_cx.Get(root)/area; ccy=sum_cy.Get(root)/area; ccz=sum_cz.Get(root)/area;
+                }
+                var fb=0.0;
+                for j in 0..nf {
+                    if (dsu.find(j)!=root) { continue; }
+                    let dx=fcx.Get(j)-ccx; let dy=fcy.Get(j)-ccy; let dz=fcz.Get(j)-ccz;
+                    let dot=fnx.Get(j)*dx+fny.Get(j)*dy+fnz.Get(j)*dz;
+                    fb+=dot*fare.Get(j);
+                }
+                flip=fb< -1e-12;
+            }
+            flips.Set(root,flip);
+        }
+        let nt=tri_owner.Len();
+        for t in 0..nt {
+            let f=tri_owner.Get(t);
+            let root=dsu.find(f);
+            var a=tri_verts.Get(3*t); var b=tri_verts.Get(3*t+1); var c=tri_verts.Get(3*t+2);
+            if (flips.Get(root)) { let sw=b; b=c; c=sw; }
+            mesh.add_tri(a,b,c);
+            if (self.uv_axis!="") {
+                let pa=self.points.Get(a); let pb=self.points.Get(b); let pc=self.points.Get(c);
+                mesh.add_corner_uv(planar_u(pa,self.uv_axis,self.uv_scale),planar_v(pa,self.uv_axis,self.uv_scale));
+                mesh.add_corner_uv(planar_u(pb,self.uv_axis,self.uv_scale),planar_v(pb,self.uv_axis,self.uv_scale));
+                mesh.add_corner_uv(planar_u(pc,self.uv_axis,self.uv_scale),planar_v(pc,self.uv_axis,self.uv_scale));
+            }
+        }
+        let corr=self.correspondence_info();
+        let corr_sha=Crypto.Sha256(Json.Stringify(corr));
+        return new EmitResult { mesh:mesh, error:"", correspondence:corr, correspondence_sha256:corr_sha };
+    }
+
+    pub fn options_json() -> json {
+        let opts=Json.Object();
+        Json.Set(opts,"max_deviation",Json.FromF64(self.max_deviation));
+        Json.Set(opts,"offset",Json.FromF64(self.offset));
+        Json.Set(opts,"merge_epsilon",Json.FromF64(self.merge_epsilon));
+        Json.Set(opts,"symmetry_axis",Json.FromString(self.symmetry_axis));
+        Json.Set(opts,"symmetry_origin",Json.FromF64(self.symmetry_origin));
+        Json.Set(opts,"symmetry_tolerance",Json.FromF64(self.symmetry_tolerance));
+        Json.Set(opts,"uv_axis",Json.FromString(self.uv_axis));
+        Json.Set(opts,"uv_scale",Json.FromF64(self.uv_scale));
+        Json.Set(opts,"ray_limit",Json.FromF64(self.ray_limit));
+        Json.Set(opts,"inside_tolerance",Json.FromF64(self.inside_tolerance));
+        Json.Set(opts,"outside_tolerance",Json.FromF64(self.outside_tolerance));
+        return opts;
+    }
+
+    pub fn reference_json() -> json {
+        let out=Json.Object();
+        Json.Set(out,"used",Json.FromBool(self.reference_recorded));
+        Json.Set(out,"name",Json.FromString(self.reference_name));
+        Json.Set(out,"vertices",j.idx(self.reference_vertices));
+        Json.Set(out,"triangles",j.idx(self.reference_triangles));
+        Json.Set(out,"sha256",Json.FromString(self.reference_sha256));
+        return out;
+    }
+
+    pub fn correspondence_rows_json() -> json {
+        let rows=Json.Array();
+        for i in 0..self.correspondences.Len() {
+            let c=self.correspondences.Get(i);
+            let row=Json.Object();
+            Json.Set(row,"id",j.idx(i));
+            Json.Set(row,"mode",Json.FromString(c.mode));
+            Json.Set(row,"face",j.idx(c.face));
+            let vis=Json.Array(); Json.Push(vis,j.idx(c.va)); Json.Push(vis,j.idx(c.vb)); Json.Push(vis,j.idx(c.vc));
+            Json.Set(row,"vertices",vis);
+            let bary=Json.Array(); Json.Push(bary,Json.FromF64(c.wa)); Json.Push(bary,Json.FromF64(c.wb)); Json.Push(bary,Json.FromF64(c.wc));
+            Json.Set(row,"barycentric",bary);
+            Json.Set(row,"position",xyz_json(core.v3(c.sx,c.sy,c.sz)));
+            Json.Set(row,"normal",xyz_json(core.v3(c.nx,c.ny,c.nz)));
+            Json.Set(row,"deviation",Json.FromF64(c.deviation));
+            Json.Set(row,"offset",Json.FromF64(c.offset));
+            Json.Set(row,"signed_distance",Json.FromF64(c.signed_distance));
+            Json.Set(row,"inside_tolerance",Json.FromF64(c.inside_tolerance));
+            Json.Set(row,"outside_tolerance",Json.FromF64(c.outside_tolerance));
+            Json.Set(row,"symmetry_projected",Json.FromBool(c.symmetry_projected));
+            Json.Set(row,"penetration_clamped",Json.FromBool(c.penetration_clamped));
+            Json.Set(row,"outside_clamped",Json.FromBool(c.outside_clamped));
+            Json.Push(rows,row);
+        }
+        return rows;
+    }
+
+    pub fn correspondence_info() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.retopo-correspondence/1"));
+        let sym=Json.Object();
+        Json.Set(sym,"axis",Json.FromString(self.symmetry_axis));
+        Json.Set(sym,"origin",Json.FromF64(self.symmetry_origin));
+        Json.Set(sym,"tolerance",Json.FromF64(self.symmetry_tolerance));
+        var symcount=0; var pencount=0; var outcount=0; var maxpen=0.0; var maxout=0.0;
+        for i in 0..self.correspondences.Len() {
+            let c=self.correspondences.Get(i);
+            if (c.symmetry_projected) { symcount+=1; }
+            if (c.penetration_clamped) { pencount+=1; }
+            if (c.outside_clamped) { outcount+=1; }
+            maxpen=Math.Max(maxpen,-c.signed_distance);
+            maxout=Math.Max(maxout,c.signed_distance);
+        }
+        if (maxpen<0.0) { maxpen=0.0; }
+        if (maxout<0.0) { maxout=0.0; }
+        Json.Set(sym,"projected",j.idx(symcount));
+        Json.Set(out,"symmetry",sym);
+        let lim=Json.Object();
+        Json.Set(lim,"inside_tolerance",Json.FromF64(self.inside_tolerance));
+        Json.Set(lim,"outside_tolerance",Json.FromF64(self.outside_tolerance));
+        Json.Set(lim,"penetration_clamped",j.idx(pencount));
+        Json.Set(lim,"outside_clamped",j.idx(outcount));
+        Json.Set(lim,"clamped",j.idx(pencount+outcount));
+        Json.Set(lim,"max_penetration",Json.FromF64(maxpen));
+        Json.Set(lim,"max_outside",Json.FromF64(maxout));
+        Json.Set(out,"limits",lim);
+        Json.Set(out,"reference",self.reference_json());
+        Json.Set(out,"count",j.idx(self.correspondences.Len()));
+        Json.Set(out,"points",self.correspondence_rows_json());
+        return out;
+    }
+
+    pub fn correspondence_sha256() -> string {
+        return Crypto.Sha256(Json.Stringify(self.correspondence_info()));
+    }
+
+    pub fn save() -> string {
+        if (self.validate()!="") { return ""; }
+        let root=Json.Object();
+        Json.Set(root,"schema",Json.FromString("vbuilder.retopo-draft/1"));
+        let opts=Json.Object();
+        Json.Set(opts,"max_deviation",Json.FromF64(self.max_deviation));
+        Json.Set(opts,"offset",Json.FromF64(self.offset));
+        Json.Set(opts,"merge_epsilon",Json.FromF64(self.merge_epsilon));
+        Json.Set(opts,"symmetry_axis",Json.FromString(self.symmetry_axis));
+        Json.Set(opts,"symmetry_origin",Json.FromF64(self.symmetry_origin));
+        Json.Set(opts,"symmetry_tolerance",Json.FromF64(self.symmetry_tolerance));
+        Json.Set(opts,"uv_axis",Json.FromString(self.uv_axis));
+        Json.Set(opts,"uv_scale",Json.FromF64(self.uv_scale));
+        Json.Set(opts,"ray_limit",Json.FromF64(self.ray_limit));
+        Json.Set(opts,"inside_tolerance",Json.FromF64(self.inside_tolerance));
+        Json.Set(opts,"outside_tolerance",Json.FromF64(self.outside_tolerance));
+        Json.Set(root,"options",opts);
+        Json.Set(root,"reference",self.reference_json());
+        let pts=Json.Array();
+        for i in 0..self.points.Len() { Json.Push(pts,xyz_json(self.points.Get(i))); }
+        Json.Set(root,"points",pts);
+        let edges=Json.Array();
+        for i in 0..(self.edges.Len()/2) {
+            let row=Json.Array();
+            Json.Push(row,Json.FromI64(self.edges.Get(2*i) as int64));
+            Json.Push(row,Json.FromI64(self.edges.Get(2*i+1) as int64));
+            Json.Push(edges,row);
+        }
+        Json.Set(root,"edges",edges);
+        let faces=Json.Array();
+        var off=0;
+        for fi in 0..self.face_sizes.Len() {
+            let n=self.face_sizes.Get(fi);
+            let row=Json.Array();
+            for k in 0..n { Json.Push(row,Json.FromI64(self.faces.Get(off+k) as int64)); }
+            off+=n;
+            Json.Push(faces,row);
+        }
+        Json.Set(root,"faces",faces);
+        Json.Set(root,"correspondence",self.correspondence_rows_json());
+        return Json.Stringify(root);
+    }
+}
+
+pub class PointResult {
+    id: int32;
+    point: core.V3;
+    normal: core.V3;
+    deviation: float64;
+    error: string;
+    face: int32;
+    signed_distance: float64;
+    symmetry_projected: bool;
+    clamped: bool;
+    penetration_clamped: bool;
+    outside_clamped: bool;
+}
+
+pub class Correspondence {
+    face: int32;
+    va: int32; vb: int32; vc: int32;
+    wa: float64; wb: float64; wc: float64;
+    sx: float64; sy: float64; sz: float64;
+    nx: float64; ny: float64; nz: float64;
+    deviation: float64;
+    offset: float64;
+    signed_distance: float64;
+    inside_tolerance: float64;
+    outside_tolerance: float64;
+    mode: string;
+    symmetry_projected: bool;
+    penetration_clamped: bool;
+    outside_clamped: bool;
+}
+
+pub class SnapshotCorrespondence {
+    found: bool;
+    sha256: string;
+    data: json;
+    error: string;
+}
+
+pub class LoadResult {
+    draft: Draft;
+    error: string;
+}
+
+pub class EmitResult {
+    mesh: core.Mesh;
+    error: string;
+    correspondence: json;
+    correspondence_sha256: string;
+}
+
+class QueryHit {
+    found: bool;
+    x: float64; y: float64; z: float64;
+    nx: float64; ny: float64; nz: float64;
+    face: int32;
+    distance: float64;
+    wa: float64; wb: float64; wc: float64;
+}
+
+class Dsu {
+    p: List<int32>;
+    fn find(x:int32) -> int32 {
+        var r=x;
+        while (self.p.Get(r)!=r) { r=self.p.Get(r); }
+        var c=x;
+        while (self.p.Get(c)!=c) {
+            let next=self.p.Get(c);
+            self.p.Set(c,r);
+            c=next;
+        }
+        return r;
+    }
+    fn join(a:int32,b:int32) {
+        let ra=self.find(a); let rb=self.find(b);
+        if (ra!=rb) {
+            if (ra<rb) { self.p.Set(rb,ra); } else { self.p.Set(ra,rb); }
+        }
+    }
+}
+
+pub fn create() -> Draft {
+    return new Draft {
+        points: List.New(), edges: List.New(), faces: List.New(), face_sizes: List.New(),
+        max_deviation: 0.01, offset: 0.0, merge_epsilon: 0.000001,
+        symmetry_axis: "", symmetry_origin: 0.0, symmetry_tolerance: 0.0,
+        uv_axis: "", uv_scale: 1.0, ray_limit: 1000000000.0,
+        inside_tolerance: 0.0, outside_tolerance: 1000000000.0,
+        reference_recorded: false, reference_name: "", reference_vertices: 0,
+        reference_triangles: 0, reference_sha256: "", correspondences: List.New(),
+        edge_set: Map.New(), edge_use: Map.New(), edge_balance: Map.New(), face_set: Map.New()
+    };
+}
+
+fn point_error(msg:string) -> PointResult {
+    return new PointResult { id:-1, point:core.v3(0,0,0), normal:core.v3(0,0,0), deviation:0.0, error:msg,
+        face:-1, signed_distance:0.0, symmetry_projected:false, clamped:false,
+        penetration_clamped:false, outside_clamped:false };
+}
+
+fn emit_error(msg:string) -> EmitResult {
+    return new EmitResult { mesh:core.new_mesh("retopo"), error:msg, correspondence:Json.Object(), correspondence_sha256:"" };
+}
+
+fn load_error(msg:string) -> LoadResult {
+    return new LoadResult { draft:create(), error:msg };
+}
+
+fn finite(p:core.V3) -> bool {
+    if (p.x!=p.x || p.y!=p.y || p.z!=p.z) { return false; }
+    if (Math.Abs(p.x)>1e12 || Math.Abs(p.y)>1e12 || Math.Abs(p.z)>1e12) { return false; }
+    return true;
+}
+
+fn axis_valid(s:string) -> bool {
+    return s=="" || s=="x" || s=="y" || s=="z";
+}
+
+fn axis_coord(p:core.V3,axis:string) -> float64 {
+    if (axis=="x") { return p.x; }
+    if (axis=="y") { return p.y; }
+    return p.z;
+}
+
+fn edge_key(a:int32,b:int32) -> int64 {
+    if (a<b) { return a as int64 * 2147483648 + b as int64; }
+    return b as int64 * 2147483648 + a as int64;
+}
+
+fn edge_sign(u:int32,v:int32) -> int32 {
+    if (u<v) { return 1; }
+    return -1;
+}
+
+fn point_dist2(a:core.V3,b:core.V3) -> float64 {
+    let dx=a.x-b.x; let dy=a.y-b.y; let dz=a.z-b.z;
+    return dx*dx+dy*dy+dz*dz;
+}
+
+fn duplicate_index(d:Draft,p:core.V3) -> int32 {
+    let lim2=d.merge_epsilon*d.merge_epsilon;
+    for i in 0..d.points.Len() {
+        let q=d.points.Get(i);
+        if (point_dist2(p,q)<=lim2) { return i; }
+    }
+    return -1;
+}
+
+fn signed_side(p:core.V3,h:QueryHit) -> float64 {
+    let side=(p.x-h.x)*h.nx+(p.y-h.y)*h.ny+(p.z-h.z)*h.nz;
+    if (side<0.0) { return -h.distance; }
+    return h.distance;
+}
+
+fn clean_float(x:float64) -> float64 {
+    if (!finite(core.v3(x,0,0))) { return x; }
+    let ax=Math.Abs(x);
+    if (ax<1e-12) { return 0.0; }
+    if (ax<1e3) { return Math.Round(x*1e9)/1e9; }
+    if (ax<1e6) { return Math.Round(x*1e6)/1e6; }
+    if (ax<1e9) { return Math.Round(x*1e3)/1e3; }
+    return Math.Round(x);
+}
+
+fn bool_value(doc:json,key:string) -> bool {
+    return Json.Type(Json.Get(doc,key))=="bool" && Json.AsBool(Json.Get(doc,key));
+}
+
+fn hex_digest(s:string) -> bool {
+    if (s.Len()!=64) { return false; }
+    let raw=s.AsBytes();
+    for i in 0..raw.Len() {
+        let c=raw[i];
+        if (!((c>=48 && c<=57) || (c>=97 && c<=102))) { return false; }
+    }
+    return true;
+}
+
+// --- closest point and ray queries over the reference BVH ---
+
+fn closest_query(ref:core.Mesh,tree:bvh.BvhT,q:core.V3,limit:float64) -> QueryHit {
+    var out=new QueryHit { found:false, x:0, y:0, z:0, nx:0, ny:0, nz:0, face:-1, distance:0.0, wa:0.0, wb:0.0, wc:0.0 };
+    if (tree.node_count==0 || limit<0.0) { return out; }
+    let stack:List<int32> = List.New();
+    stack.Push(0);
+    let proj=bvh.closest();
+    var best2=limit*limit;
+    var found=false;
+    var bface=-1;
+    var bx=0.0; var by=0.0; var bz=0.0;
+    var bnx=0.0; var bny=0.0; var bnz=0.0;
+    var bwa=0.0; var bwb=0.0; var bwc=0.0;
+    while (stack.Len()>0) {
+        let node=stack.Pop();
+        if (bvh.box_dist2(tree,6*node,q.x,q.y,q.z)>best2) { continue; }
+        let cnt=tree.count.Get(node);
+        if (cnt==0) {
+            stack.Push(tree.left.Get(node));
+            stack.Push(tree.right.Get(node));
+            continue;
+        }
+        let first=tree.first.Get(node);
+        for k in 0..cnt {
+            let f=tree.order.Get(first+k);
+            if (!proj.face(ref,f,q)) { continue; }
+            let d2=proj.distance2;
+            var take=false;
+            if (d2<=best2) {
+                if (!found) { take=true; }
+                else if (d2<best2) { take=true; }
+                else if (d2==best2 && f<bface) { take=true; }
+            }
+            if (take) {
+                found=true; best2=d2; bface=f;
+                bx=proj.x; by=proj.y; bz=proj.z;
+                bnx=proj.nx; bny=proj.ny; bnz=proj.nz;
+                bwa=proj.wa; bwb=proj.wb; bwc=proj.wc;
+            }
+        }
+    }
+    if (found) {
+        out.found=true; out.x=bx; out.y=by; out.z=bz;
+        out.nx=bnx; out.ny=bny; out.nz=bnz; out.face=bface;
+        out.distance=Math.Sqrt(best2);
+        out.wa=bwa; out.wb=bwb; out.wc=bwc;
+    }
+    return out;
+}
+
+fn ray_box_hit(tree:bvh.BvhT,node:int32,ox:float64,oy:float64,oz:float64,
+               dx:float64,dy:float64,dz:float64,limit:float64) -> bool {
+    var tmin=0.0; var tmax=limit;
+    let b=6*node;
+    let x0=tree.bounds.Get(b); let y0=tree.bounds.Get(b+1); let z0=tree.bounds.Get(b+2);
+    let x1=tree.bounds.Get(b+3); let y1=tree.bounds.Get(b+4); let z1=tree.bounds.Get(b+5);
+    if (Math.Abs(dx)<1e-15) {
+        if (ox<x0 || ox>x1) { return false; }
+    } else {
+        var a=(x0-ox)/dx; var c=(x1-ox)/dx;
+        if (a>c) { let t=a; a=c; c=t; }
+        if (a>tmin) { tmin=a; } if (c<tmax) { tmax=c; }
+        if (tmin>tmax) { return false; }
+    }
+    if (Math.Abs(dy)<1e-15) {
+        if (oy<y0 || oy>y1) { return false; }
+    } else {
+        var a=(y0-oy)/dy; var c=(y1-oy)/dy;
+        if (a>c) { let t=a; a=c; c=t; }
+        if (a>tmin) { tmin=a; } if (c<tmax) { tmax=c; }
+        if (tmin>tmax) { return false; }
+    }
+    if (Math.Abs(dz)<1e-15) {
+        if (oz<z0 || oz>z1) { return false; }
+    } else {
+        var a=(z0-oz)/dz; var c=(z1-oz)/dz;
+        if (a>c) { let t=a; a=c; c=t; }
+        if (a>tmin) { tmin=a; } if (c<tmax) { tmax=c; }
+        if (tmin>tmax) { return false; }
+    }
+    return true;
+}
+
+fn ray_triangle(ref:core.Mesh,f:int32,ox:float64,oy:float64,oz:float64,
+                dx:float64,dy:float64,dz:float64) -> float64 {
+    let ia=ref.tris.Get(3*f); let ib=ref.tris.Get(3*f+1); let ic=ref.tris.Get(3*f+2);
+    let ax=ref.x.Get(ia); let ay=ref.y.Get(ia); let az=ref.z.Get(ia);
+    let e1x=ref.x.Get(ib)-ax; let e1y=ref.y.Get(ib)-ay; let e1z=ref.z.Get(ib)-az;
+    let e2x=ref.x.Get(ic)-ax; let e2y=ref.y.Get(ic)-ay; let e2z=ref.z.Get(ic)-az;
+    let px=dy*e2z-dz*e2y; let py=dz*e2x-dx*e2z; let pz=dx*e2y-dy*e2x;
+    let det=e1x*px+e1y*py+e1z*pz;
+    if (Math.Abs(det)<1e-14) { return -1.0; }
+    let inv=1.0/det;
+    let tx=ox-ax; let ty=oy-ay; let tz=oz-az;
+    let u=(tx*px+ty*py+tz*pz)*inv;
+    if (u< -1e-10 || u>1.0000000001) { return -1.0; }
+    let qx=ty*e1z-tz*e1y; let qy=tz*e1x-tx*e1z; let qz=tx*e1y-ty*e1x;
+    let v=(dx*qx+dy*qy+dz*qz)*inv;
+    if (v< -1e-10 || u+v>1.0000000001) { return -1.0; }
+    let t=(e2x*qx+e2y*qy+e2z*qz)*inv;
+    if (t<=1e-9) { return -1.0; }
+    return t;
+}
+
+fn ray_query(ref:core.Mesh,tree:bvh.BvhT,o:core.V3,dir:core.V3,limit:float64) -> QueryHit {
+    var out=new QueryHit { found:false, x:0, y:0, z:0, nx:0, ny:0, nz:0, face:-1, distance:0.0, wa:0.0, wb:0.0, wc:0.0 };
+    if (tree.node_count==0 || limit<=0.0) { return out; }
+    let stack:List<int32> = List.New();
+    stack.Push(0);
+    var best=limit; var found=false; var bface=-1;
+    while (stack.Len()>0) {
+        let node=stack.Pop();
+        if (!ray_box_hit(tree,node,o.x,o.y,o.z,dir.x,dir.y,dir.z,best)) { continue; }
+        let cnt=tree.count.Get(node);
+        if (cnt==0) {
+            stack.Push(tree.left.Get(node));
+            stack.Push(tree.right.Get(node));
+            continue;
+        }
+        let first=tree.first.Get(node);
+        for k in 0..cnt {
+            let f=tree.order.Get(first+k);
+            let t=ray_triangle(ref,f,o.x,o.y,o.z,dir.x,dir.y,dir.z);
+            if (t<0.0 || t>best) { continue; }
+            if (!found || t<best || (t==best && f<bface)) {
+                found=true; best=t; bface=f;
+            }
+        }
+    }
+    if (!found) { return out; }
+    let ia=ref.tris.Get(3*bface); let ib=ref.tris.Get(3*bface+1); let ic=ref.tris.Get(3*bface+2);
+    let ax=ref.x.Get(ia); let ay=ref.y.Get(ia); let az=ref.z.Get(ia);
+    let ux=ref.x.Get(ib)-ax; let uy=ref.y.Get(ib)-ay; let uz=ref.z.Get(ib)-az;
+    let vx=ref.x.Get(ic)-ax; let vy=ref.y.Get(ic)-ay; let vz=ref.z.Get(ic)-az;
+    let n=core.vNorm(core.v3(uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx));
+    out.found=true; out.face=bface; out.distance=best;
+    out.x=o.x+dir.x*best; out.y=o.y+dir.y*best; out.z=o.z+dir.z*best;
+    out.nx=n.x; out.ny=n.y; out.nz=n.z;
+    return out;
+}
+
+fn face_signature(ids:List<int32>) -> string {
+    let sorted:List<int32> = List.New();
+    for i in 0..ids.Len() { sorted.Push(ids.Get(i)); }
+    for i in 0..sorted.Len() {
+        for k in i+1..sorted.Len() {
+            if (sorted.Get(k)<sorted.Get(i)) {
+                let t=sorted.Get(i); sorted.Set(i,sorted.Get(k)); sorted.Set(k,t);
+            }
+        }
+    }
+    var out="";
+    for i in 0..sorted.Len() {
+        if (i>0) { out=out+","; }
+        out=out+ToString(sorted.Get(i));
+    }
+    return out;
+}
+
+fn newell_normal(d:Draft,ids:List<int32>) -> core.V3 {
+    let n=ids.Len();
+    var nx=0.0; var ny=0.0; var nz=0.0;
+    for i in 0..n {
+        let p=d.points.Get(ids.Get(i)); let q=d.points.Get(ids.Get((i+1)%n));
+        nx+=(p.y-q.y)*(p.z+q.z);
+        ny+=(p.z-q.z)*(p.x+q.x);
+        nz+=(p.x-q.x)*(p.y+q.y);
+    }
+    return core.v3(nx,ny,nz);
+}
+
+fn tri_cross(p:core.V3,q:core.V3,r:core.V3) -> core.V3 {
+    return core.vCross(core.vSub(q,p),core.vSub(r,p));
+}
+
+fn tri_valid(p:core.V3,q:core.V3,r:core.V3,n:core.V3) -> bool {
+    let c=tri_cross(p,q,r);
+    let cl=core.vLen(c);
+    if (cl<=1e-14) { return false; }
+    let nl=core.vLen(n);
+    if (nl<=1e-14) { return false; }
+    return core.vDot(c,n)>1e-12*cl*nl;
+}
+
+fn orient2(ax:float64,ay:float64,bx:float64,by:float64,cx:float64,cy:float64) -> float64 {
+    return (bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+}
+
+fn on_seg2(ax:float64,ay:float64,bx:float64,by:float64,px:float64,py:float64,eps:float64) -> bool {
+    let lo=Math.Min(ax,bx)-eps; let hi=Math.Max(ax,bx)+eps;
+    let lo2=Math.Min(ay,by)-eps; let hi2=Math.Max(ay,by)+eps;
+    return px>=lo && px<=hi && py>=lo2 && py<=hi2;
+}
+
+fn seg2_hit(ax:float64,ay:float64,bx:float64,by:float64,
+            cx:float64,cy:float64,dx:float64,dy:float64,eps:float64) -> bool {
+    let o1=orient2(ax,ay,bx,by,cx,cy);
+    let o2=orient2(ax,ay,bx,by,dx,dy);
+    let o3=orient2(cx,cy,dx,dy,ax,ay);
+    let o4=orient2(cx,cy,dx,dy,bx,by);
+    let flip1=((o1>eps && o2< -eps) || (o1< -eps && o2>eps));
+    let flip2=((o3>eps && o4< -eps) || (o3< -eps && o4>eps));
+    if (flip1 && flip2) { return true; }
+    if (Math.Abs(o1)<=eps && on_seg2(ax,ay,bx,by,cx,cy,eps)) { return true; }
+    if (Math.Abs(o2)<=eps && on_seg2(ax,ay,bx,by,dx,dy,eps)) { return true; }
+    if (Math.Abs(o3)<=eps && on_seg2(cx,cy,dx,dy,ax,ay,eps)) { return true; }
+    if (Math.Abs(o4)<=eps && on_seg2(cx,cy,dx,dy,bx,by,eps)) { return true; }
+    return false;
+}
+
+fn quad_split(d:Draft,ids:List<int32>) -> List<int32> {
+    let out:List<int32> = List.New();
+    let p0=d.points.Get(ids.Get(0)); let p1=d.points.Get(ids.Get(1));
+    let p2=d.points.Get(ids.Get(2)); let p3=d.points.Get(ids.Get(3));
+    let n=newell_normal(d,ids);
+    let ok02=tri_valid(p0,p1,p2,n) && tri_valid(p0,p2,p3,n);
+    let ok13=tri_valid(p0,p1,p3,n) && tri_valid(p1,p2,p3,n);
+    if (!ok02 && !ok13) { return out; }
+    var use02=ok02;
+    if (ok02 && ok13) {
+        if (point_dist2(p1,p3)<point_dist2(p0,p2)) { use02=false; }
+    }
+    let a=ids.Get(0);
+    if (use02) {
+        out.Push(a); out.Push(ids.Get(1)); out.Push(ids.Get(2));
+        out.Push(a); out.Push(ids.Get(2)); out.Push(ids.Get(3));
+    } else {
+        out.Push(a); out.Push(ids.Get(1)); out.Push(ids.Get(3));
+        out.Push(ids.Get(1)); out.Push(ids.Get(2)); out.Push(ids.Get(3));
+    }
+    return out;
+}
+
+fn face_geometry_error(d:Draft,ids:List<int32>) -> string {
+    let n=ids.Len();
+    let p0=d.points.Get(ids.Get(0));
+    for i in 0..n {
+        let p=d.points.Get(ids.Get(i)); let q=d.points.Get(ids.Get((i+1)%n));
+        if (point_dist2(p,q)<=1e-24) { return "degenerate face edge"; }
+    }
+    let nv=newell_normal(d,ids);
+    let nl=core.vLen(nv);
+    if (n==4) {
+        let p1=d.points.Get(ids.Get(1)); let p2=d.points.Get(ids.Get(2)); let p3=d.points.Get(ids.Get(3));
+        if (nl<=1e-12) {
+            // A symmetric bowtie can have zero signed Newell area; detect its crossing edges directly.
+            let scale=Math.Max(1.0,Math.Sqrt(point_dist2(p0,p2)));
+            let eps=1e-12*scale*scale;
+            if (seg_seg_dist2(p0,p1,p2,p3)<=eps || seg_seg_dist2(p1,p2,p3,p0)<=eps) {
+                return "self-crossing face";
+            }
+            return "degenerate collinear face";
+        }
+        let normal=core.vMul(nv,1.0/nl);
+        var tx=0.0; var ty=0.0; var tz=0.0;
+        if (Math.Abs(normal.x)<=Math.Abs(normal.y) && Math.Abs(normal.x)<=Math.Abs(normal.z)) { tx=1.0; }
+        else if (Math.Abs(normal.y)<=Math.Abs(normal.z)) { ty=1.0; } else { tz=1.0; }
+        let e1=core.vNorm(core.vCross(normal,core.v3(tx,ty,tz)));
+        let e2=core.vCross(normal,e1);
+        let xs:List<float64> = List.New(); let ys:List<float64> = List.New();
+        var scale=1.0;
+        for i in 0..4 {
+            let dp=core.vSub(d.points.Get(ids.Get(i)),p0);
+            let x=core.vDot(dp,e1); let y=core.vDot(dp,e2);
+            xs.Push(x); ys.Push(y);
+            scale=Math.Max(scale,Math.Max(Math.Abs(x),Math.Abs(y)));
+        }
+        let eps=1e-12*scale*scale;
+        if (seg2_hit(xs.Get(0),ys.Get(0),xs.Get(1),ys.Get(1),xs.Get(2),ys.Get(2),xs.Get(3),ys.Get(3),eps)) {
+            return "self-crossing face";
+        }
+        if (seg2_hit(xs.Get(1),ys.Get(1),xs.Get(2),ys.Get(2),xs.Get(3),ys.Get(3),xs.Get(0),ys.Get(0),eps)) {
+            return "self-crossing face";
+        }
+        if (quad_split(d,ids).Len()!=6) { return "non-simple or degenerate quad"; }
+        return "";
+    }
+    if (nl<=1e-12) { return "degenerate collinear face"; }
+    let p1=d.points.Get(ids.Get(1)); let p2=d.points.Get(ids.Get(2));
+    let c=tri_cross(p0,p1,p2);
+    if (core.vLen(c)<=1e-14) { return "degenerate triangle"; }
+    return "";
+}
+
+fn seg_seg_dist2(a:core.V3,b:core.V3,c:core.V3,d:core.V3) -> float64 {
+    let ux=b.x-a.x; let uy=b.y-a.y; let uz=b.z-a.z;
+    let vx=d.x-c.x; let vy=d.y-c.y; let vz=d.z-c.z;
+    let wx=a.x-c.x; let wy=a.y-c.y; let wz=a.z-c.z;
+    let aa=ux*ux+uy*uy+uz*uz;
+    let bb=ux*vx+uy*vy+uz*vz;
+    let cc=vx*vx+vy*vy+vz*vz;
+    let dd=ux*wx+uy*wy+uz*wz;
+    let ee=vx*wx+vy*wy+vz*wz;
+    let denom=aa*cc-bb*bb;
+    var sn=0.0; var sd=1.0; var tn=0.0; var td=1.0;
+    if (denom<1e-18) {
+        sn=0.0; sd=1.0; tn=ee; td=cc;
+    } else {
+        sn=bb*ee-cc*dd; sd=denom;
+        tn=aa*ee-bb*dd; td=denom;
+        if (sn<0.0) {
+            sn=0.0; tn=ee; td=cc;
+        } else if (sn>sd) {
+            sn=sd; tn=ee+bb; td=cc;
+        }
+    }
+    if (tn<0.0) {
+        tn=0.0;
+        if (-dd<0.0) { sn=0.0; }
+        else if (-dd>aa) { sn=sd; }
+        else { sn=-dd; sd=aa; }
+    } else if (tn>td) {
+        tn=td;
+        if (-dd+bb<0.0) { sn=0.0; }
+        else if (-dd+bb>aa) { sn=sd; }
+        else { sn=-dd+bb; sd=aa; }
+    }
+    var sc=0.0;
+    if (Math.Abs(sn)>1e-18) { sc=sn/sd; }
+    var tc=0.0;
+    if (Math.Abs(tn)>1e-18) { tc=tn/td; }
+    let px=wx+sc*ux-tc*vx;
+    let py=wy+sc*uy-tc*vy;
+    let pz=wz+sc*uz-tc*vz;
+    return px*px+py*py+pz*pz;
+}
+
+fn planar_u(p:core.V3,axis:string,scale:float64) -> float64 {
+    if (axis=="x") { return p.y*scale; }
+    if (axis=="y") { return p.z*scale; }
+    return p.x*scale;
+}
+
+fn planar_v(p:core.V3,axis:string,scale:float64) -> float64 {
+    if (axis=="x") { return p.z*scale; }
+    if (axis=="y") { return p.x*scale; }
+    return p.y*scale;
+}
+
+fn face_loop(d:Draft,start:int32,n:int32) -> List<int32> {
+    let ids:List<int32> = List.New();
+    for k in 0..n { ids.Push(d.faces.Get(start+k)); }
+    return ids;
+}
+
+fn xyz_json(p:core.V3) -> json {
+    let row=Json.Array();
+    Json.Push(row,Json.FromF64(p.x));
+    Json.Push(row,Json.FromF64(p.y));
+    Json.Push(row,Json.FromF64(p.z));
+    return row;
+}
+
+class CorrLoad {
+    ok: bool;
+    corr: Correspondence;
+    error: string;
+}
+
+fn corr_error(msg:string) -> CorrLoad {
+    return new CorrLoad { ok:false, corr:new Correspondence {
+        face:-1, va:-1, vb:-1, vc:-1, wa:0.0, wb:0.0, wc:0.0,
+        sx:0.0, sy:0.0, sz:0.0, nx:0.0, ny:0.0, nz:0.0,
+        deviation:0.0, offset:0.0, signed_distance:0.0, inside_tolerance:0.0, outside_tolerance:0.0, mode:"",
+        symmetry_projected:false, penetration_clamped:false, outside_clamped:false
+    }, error:msg };
+}
+
+fn load_corr_row(row:json,index:int32) -> CorrLoad {
+    let keys=["id","mode","face","vertices","barycentric","position","normal","deviation","offset",
+        "signed_distance","inside_tolerance","outside_tolerance","symmetry_projected","penetration_clamped","outside_clamped"];
+    for k in 0..keys.Len() {
+        if (!Json.Has(row,keys.Get(k))) { return corr_error("correspondence missing field: "+keys.Get(k)); }
+    }
+    let fields_bad=j.fields(row,"id mode face vertices barycentric position normal deviation offset signed_distance inside_tolerance outside_tolerance symmetry_projected penetration_clamped outside_clamped");
+    if (fields_bad!="") { return corr_error("correspondence "+fields_bad); }
+    if (!j.integer(Json.Get(row,"id"),0,2147483647) || (Json.AsI64(Json.Get(row,"id")) as int32)!=index) {
+        return corr_error("correspondence id must match point order");
+    }
+    if (Json.Type(Json.Get(row,"mode"))!="string") { return corr_error("correspondence mode must be a string"); }
+    let mode=Json.AsString(Json.Get(row,"mode"));
+    if (mode!="closest" && mode!="ray") { return corr_error("correspondence mode must be closest or ray"); }
+    if (!j.integer(Json.Get(row,"face"),0,2147483647)) { return corr_error("correspondence face must be a nonnegative integer"); }
+    let face=Json.AsI64(Json.Get(row,"face")) as int32;
+    let verts=Json.Get(row,"vertices");
+    if (Json.Type(verts)!="array" || Json.Len(verts)!=3) { return corr_error("correspondence vertices must have 3 ids"); }
+    for k in 0..3 {
+        if (!j.integer(j.row(verts,k),0,2147483647)) { return corr_error("correspondence vertex ids must be integers"); }
+    }
+    let va=Json.AsI64(j.row(verts,0)) as int32; let vb=Json.AsI64(j.row(verts,1)) as int32; let vc=Json.AsI64(j.row(verts,2)) as int32;
+    let bary=Json.Get(row,"barycentric");
+    if (!j.vector(bary,3)) { return corr_error("correspondence barycentric must be 3 numbers"); }
+    let ba=Json.AsF64(j.row(bary,0)); let bb=Json.AsF64(j.row(bary,1)); let bc=Json.AsF64(j.row(bary,2));
+    if (ba< -1e-9 || bb< -1e-9 || bc< -1e-9 || Math.Abs(ba+bb+bc-1.0)>1e-6) {
+        return corr_error("correspondence barycentric weights must sum to one");
+    }
+    let posv=Json.Get(row,"position"); let normv=Json.Get(row,"normal");
+    if (!j.vector(posv,3) || !j.vector(normv,3)) { return corr_error("correspondence position and normal must be XYZ arrays"); }
+    let pos=j.point(posv); let nor=j.point(normv);
+    if (!finite(pos) || !finite(nor) || core.vLen(nor)<0.5) { return corr_error("correspondence surface frame is invalid"); }
+    if (!j.number(Json.Get(row,"deviation")) || !j.number(Json.Get(row,"offset")) ||
+        !j.number(Json.Get(row,"signed_distance")) || !j.number(Json.Get(row,"inside_tolerance")) ||
+        !j.number(Json.Get(row,"outside_tolerance"))) { return corr_error("correspondence numeric fields are invalid"); }
+    let dev=Json.AsF64(Json.Get(row,"deviation")); let off=Json.AsF64(Json.Get(row,"offset")); let sd=Json.AsF64(Json.Get(row,"signed_distance"));
+    let in_tol=Json.AsF64(Json.Get(row,"inside_tolerance")); let out_tol=Json.AsF64(Json.Get(row,"outside_tolerance"));
+    if (dev<0.0 || in_tol<0.0 || out_tol<0.0 || !finite(core.v3(dev,off,sd))) { return corr_error("correspondence numeric fields are invalid"); }
+    let bpj=Json.Get(row,"symmetry_projected"); let pcj=Json.Get(row,"penetration_clamped"); let ocj=Json.Get(row,"outside_clamped");
+    if (Json.Type(bpj)!="bool" || Json.Type(pcj)!="bool" || Json.Type(ocj)!="bool") {
+        return corr_error("correspondence flags must be booleans");
+    }
+    let corr=new Correspondence {
+        face:face, va:va, vb:vb, vc:vc, wa:ba, wb:bb, wc:bc,
+        sx:pos.x, sy:pos.y, sz:pos.z, nx:nor.x, ny:nor.y, nz:nor.z,
+        deviation:dev, offset:off, signed_distance:sd, inside_tolerance:in_tol, outside_tolerance:out_tol, mode:mode,
+        symmetry_projected:Json.AsBool(bpj), penetration_clamped:Json.AsBool(pcj),
+        outside_clamped:Json.AsBool(ocj)
+    };
+    return new CorrLoad { ok:true, corr:corr, error:"" };
+}
+
+pub fn reopen(text:string) -> LoadResult {
+    if (text.Len()>64000000) { return load_error("draft JSON is too large"); }
+    if (!guard.valid(text)) { return load_error("invalid draft JSON"); }
+    let root=Json.Parse(text);
+    if (Json.Type(root)!="object") { return load_error("draft JSON must be an object"); }
+    let bad=j.fields(root,"schema options points edges faces reference correspondence");
+    if (bad!="") { return load_error(bad); }
+    if (Json.Type(Json.Get(root,"schema"))!="string" || Json.AsString(Json.Get(root,"schema"))!="vbuilder.retopo-draft/1") {
+        return load_error("unsupported draft schema");
+    }
+    let opts=Json.Get(root,"options");
+    if (Json.Type(opts)!="object") { return load_error("draft options must be an object"); }
+    let d=create();
+    let oerr=d.configure(opts);
+    if (oerr!="") { return load_error(oerr); }
+    var recorded=false; var rname=""; var rverts=0; var rtris=0; var rsha="";
+    if (Json.Has(root,"reference")) {
+        let ro=Json.Get(root,"reference");
+        let rf=j.fields(ro,"used name vertices triangles sha256");
+        if (rf!="") { return load_error("reference: "+rf); }
+        let rkeys=["used","name","vertices","triangles","sha256"];
+        for k in 0..rkeys.Len() {
+            if (!Json.Has(ro,rkeys.Get(k))) { return load_error("reference missing field: "+rkeys.Get(k)); }
+        }
+        if (Json.Type(Json.Get(ro,"used"))!="bool" || Json.Type(Json.Get(ro,"name"))!="string" ||
+            Json.Type(Json.Get(ro,"sha256"))!="string") { return load_error("reference metadata has invalid types"); }
+        if (!j.integer(Json.Get(ro,"vertices"),0,2147483647) ||
+            !j.integer(Json.Get(ro,"triangles"),0,2147483647)) {
+            return load_error("reference counts must be nonnegative integers");
+        }
+        recorded=Json.AsBool(Json.Get(ro,"used"));
+        rname=Json.AsString(Json.Get(ro,"name"));
+        rverts=Json.AsI64(Json.Get(ro,"vertices")) as int32;
+        rtris=Json.AsI64(Json.Get(ro,"triangles")) as int32;
+        rsha=Json.AsString(Json.Get(ro,"sha256"));
+        if (recorded) {
+            if (!hex_digest(rsha) || rtris<1) { return load_error("reference metadata is invalid"); }
+        } else if (rsha!="" || rverts!=0 || rtris!=0) {
+            return load_error("unused reference metadata must be empty");
+        }
+    }
+    let pts=Json.Get(root,"points");
+    if (Json.Type(pts)!="array" || Json.Len(pts)>max_points()) { return load_error("draft points must be a bounded array"); }
+    for i in 0..Json.Len(pts) {
+        let row=j.row(pts,i);
+        if (!j.vector(row,3)) { return load_error("point must be an XYZ number array"); }
+        let p=j.point(row);
+        if (!finite(p)) { return load_error("point is not finite"); }
+        if (duplicate_index(d,p)>=0) { return load_error("duplicate point in draft JSON"); }
+        d.points.Push(p);
+    }
+    let edges=Json.Get(root,"edges");
+    if (Json.Type(edges)!="array" || Json.Len(edges)>max_edges()) { return load_error("draft edges must be a bounded array"); }
+    for i in 0..Json.Len(edges) {
+        let row=j.row(edges,i);
+        if (Json.Type(row)!="array" || Json.Len(row)!=2) { return load_error("edge must be a two-element array"); }
+        let av=j.row(row,0); let bv=j.row(row,1);
+        if (!j.integer(av,0,2147483647) || !j.integer(bv,0,2147483647)) { return load_error("edge ids must be integers"); }
+        let why=d.add_edge(Json.AsI64(av) as int32,Json.AsI64(bv) as int32);
+        if (why!="") { return load_error(why); }
+    }
+    let faces=Json.Get(root,"faces");
+    if (Json.Type(faces)!="array" || Json.Len(faces)>max_faces()) { return load_error("draft faces must be a bounded array"); }
+    for i in 0..Json.Len(faces) {
+        let why=d.add_face(j.row(faces,i));
+        if (why!="") { return load_error(why); }
+    }
+    if (Json.Has(root,"correspondence")) {
+        let rows=Json.Get(root,"correspondence");
+        if (Json.Type(rows)!="array" || Json.Len(rows)>max_points()) {
+            return load_error("draft correspondence must be a bounded array");
+        }
+        if (Json.Len(rows)!=d.points.Len()) { return load_error("correspondence count does not match points"); }
+        if (Json.Len(rows)>0 && !recorded) { return load_error("correspondence requires reference metadata"); }
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i);
+            if (Json.Type(row)!="object") { return load_error("correspondence row must be an object"); }
+            let loaded=load_corr_row(row,i);
+            if (!loaded.ok) { return load_error(loaded.error); }
+            d.correspondences.Push(loaded.corr);
+        }
+    } else if (recorded && d.points.Len()>0) {
+        return load_error("correspondence metadata is missing");
+    }
+    if (recorded) {
+        d.reference_recorded=true; d.reference_name=rname; d.reference_vertices=rverts;
+        d.reference_triangles=rtris; d.reference_sha256=rsha;
+    }
+    let valid=d.validate();
+    if (valid!="") { return load_error(valid); }
+    return new LoadResult { draft:d, error:"" };
+}
+
+pub fn snapshot_correspondence(text:string) -> SnapshotCorrespondence {
+    let miss=new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"no retopo correspondence record" };
+    if (text.Len()>134217728) {
+        return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"snapshot is too large" };
+    }
+    let lines=text.Split("\n");
+    for i in 0..lines.Len() {
+        let line=lines.Get(i).Trim();
+        if (!line.StartsWith("#@retopo1 ")) { continue; }
+        let parts=line.Split(" ");
+        if (parts.Len()!=3) {
+            return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"malformed retopo correspondence record" };
+        }
+        let digest=parts.Get(1); let payload=parts.Get(2);
+        if (!hex_digest(digest) || !snap.valid_payload(payload)) {
+            return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"invalid retopo correspondence record" };
+        }
+        if (Crypto.Sha256Hex(payload)!=digest) {
+            return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"retopo correspondence digest mismatch" };
+        }
+        let raw=Crypto.HexDecodeBytes(payload);
+        let encoded=raw.AsString();
+        if (!guard.valid(encoded)) {
+            return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"invalid retopo correspondence JSON" };
+        }
+        let data=Json.Parse(encoded);
+        if (Json.Type(data)!="object" || Json.Type(Json.Get(data,"schema"))!="string" ||
+            Json.AsString(Json.Get(data,"schema"))!="vbuilder.retopo-correspondence/1") {
+            return new SnapshotCorrespondence { found:false, sha256:"", data:Json.Object(), error:"unsupported retopo correspondence schema" };
+        }
+        return new SnapshotCorrespondence { found:true, sha256:digest, data:data, error:"" };
+    }
+    return miss;
+}

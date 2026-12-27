@@ -11,17 +11,17 @@ sandboxed modules) and contribute CLI commands, MCP tools, and entries in the GU
 
 ```powershell
 # Discover bundled add-ons (and show category / panel / hotkey)
-vbuilder addon list
-vbuilder addon info quick_hardsurface
+vbuilder-cli addon list
+vbuilder-cli addon info quick_hardsurface
 
 # Capabilities are never auto-granted: approve explicitly once
-vbuilder plugin grant quick_hardsurface script:eval,log
+vbuilder-cli plugin grant quick_hardsurface script:eval,log
 
 # Run an add-on; result_json is a verified watertight .vbuilder script
-vbuilder addon run quick_hardsurface --args '{"width":80,"depth":50,"height":24,"bevel":3}' --json
+vbuilder-cli addon run quick_hardsurface --args '{"width":80,"depth":50,"height":24,"bevel":3}' --json
 
 # Honest Blender -> vbuilder operator mapping
-vbuilder addon catalog --json
+vbuilder-cli addon catalog --json
 ```
 
 MCP exposes `addon_list`, `addon_catalog`, `addon_info`, `addon_run`, plus each

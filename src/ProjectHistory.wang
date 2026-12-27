@@ -1,0 +1,610 @@
+// Project history is an append-only object graph plus one atomically replaced
+// cursor. Undo/redo never overwrite the live editor. Materialization is explicit
+// and publishes a whole *new directory* using a no-replace rename.
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "ProjectRevision.wang" as rev;
+import "ProjectObject.wang" as objectdb;
+import "ProjectFile.wang" as project;
+import "ProjectMerge.wang" as merge;
+import "AgentPublish.wang" as writer;
+import "MovieFile.wang" as disk;
+
+pub fn handles(verb:string) -> bool {
+    return verb=="snapshot" || verb=="history" || verb=="undo" || verb=="redo" || verb=="restore" || verb=="merge";
+}
+
+fn parse(verb:string,args:List<string>) -> json {
+    let o=Json.Object(); let material=verb=="merge" || verb=="restore"; var i=0;
+    while (i<args.Len()) {
+        let flag=args.Get(i); i+=1;
+        if (flag=="--json") { continue; }
+        if (!flag.StartsWith("-")) {
+            if (flag.Trim()=="" || Json.Has(o,"file")) { return Json.Null(); }
+            Json.Set(o,"file",Json.FromString(flag)); continue;
+        }
+        if (Json.Has(o,flag)) { return Json.Null(); }
+        if ((flag=="--dry-run" || flag=="--allow-open") && verb!="history") { Json.Set(o,flag,Json.FromBool(true)); continue; }
+        if (i>=args.Len()) { return Json.Null(); }
+        let v=args.Get(i); i+=1; if (v.StartsWith("-") || v.Trim()=="") { return Json.Null(); }
+        if (flag=="--expect-source" && verb!="history") {
+            if (!objectdb.valid_hash(v)) { return Json.Null(); }
+        } else if (flag=="--revision" && (verb=="restore" || verb=="history")) {
+            if (!objectdb.valid_hash(v)) { return Json.Null(); }
+        } else if (flag=="--limit" && verb=="history") {
+            if (v.Len()>3 || v.ToInt()<1 || v.ToInt()>256 || ToString(v.ToInt())!=v) { return Json.Null(); }
+        } else if (!((flag=="-o" && material) || ((flag=="--only" || flag=="--draft") && verb=="restore") ||
+            ((flag=="--local" || flag=="--remote") && verb=="merge"))) { return Json.Null(); }
+        Json.Set(o,flag,Json.FromString(v));
+    }
+    if (!Json.Has(o,"file") || (verb=="merge" && (!Json.Has(o,"--local") || !Json.Has(o,"--remote")))) { return Json.Null(); }
+    if (Json.Has(o,"--draft") && (!Json.Has(o,"--only") || Json.Has(o,"--revision") || files.ext_lower(j.text(o,"--draft"))!=".vbuilder")) { return Json.Null(); }
+    if (verb!="history" && !j.flag(o,"--dry-run") && (!Json.Has(o,"--expect-source") || (material && !Json.Has(o,"-o")))) { return Json.Null(); }
+    return o;
+}
+
+fn reject(report:json,code:string,error:string) -> json {
+    let out=Json.Parse(Json.Stringify(report));
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"code",Json.FromString(code));
+    Json.Set(out,"message",Json.FromString(error)); return out;
+}
+
+fn record(root:string,id:string) -> json {
+    if (!objectdb.valid_hash(id)) { return Json.Null(); }
+    let rec=files.read_text_record(root+"/revisions/"+id+".json");
+    if (!rec.ok || Crypto.Sha256(rec.data)!=id || !j.object(rec.data)) { return Json.Null(); }
+    let doc=Json.Parse(rec.data);
+    if (j.text(doc,"schema")!="vbuilder.project.revision/1") { return Json.Null(); }
+    return doc;
+}
+
+pub fn root_for(path:string) -> string {
+    let file=project.location(path); let dir=project.directory(file);
+    return project.full(dir,".vbuilder/history/"+Crypto.Sha256(files.normalize_sep(file).Split("/").Last().ToLower()).Substr(0,24));
+}
+
+fn pad6(n:int32) -> string {
+    var s=ToString(n);
+    while (s.Len()<6) { s="0"+s; }
+    return s;
+}
+
+fn sorted_strings(items:List<string>) -> List<string> {
+    let out:List<string> = List.New();
+    for i in 0..items.Len() {
+        let key=items.Get(i);
+        out.Push(key);
+        var k=out.Len()-2;
+        while (k>=0 && out.Get(k)>key) { out.Set(k+1,out.Get(k)); k-=1; }
+        out.Set(k+1,key);
+    }
+    return out;
+}
+
+fn history_files(dir:string) -> List<string> {
+    let out:List<string> = List.New();
+    if (!files.exists(dir)) { return out; }
+    let result=Sys.FsWalk(files.to_fs_path(dir)); files.restore_cwd_root();
+    if (!Json.AsBool(Json.Get(result,"ok"))) { return out; }
+    let list=Json.Get(result,"value");
+    for i in 0..Json.Len(list) { out.Push(files.normalize_sep(Json.AsString(j.row(list,i)))); }
+    return out;
+}
+
+fn segment_names(root:string) -> List<string> {
+    let names:List<string> = List.New();
+    let entries=history_files(root+"/log");
+    for i in 0..entries.Len() {
+        let name=files.normalize_sep(entries.Get(i)).Split("/").Last();
+        if (name.StartsWith("segment-") && name.EndsWith(".json")) { names.Push(name); }
+    }
+    return sorted_strings(names);
+}
+
+fn load_segment(path:string) -> json {
+    let rec=files.read_text_record(path);
+    if (!rec.ok || !j.object(rec.data)) { return Json.Null(); }
+    let doc=Json.Parse(rec.data);
+    if (j.text(doc,"schema")!="vbuilder.project.history-segment/1" || Json.Type(Json.Get(doc,"entries"))!="array") { return Json.Null(); }
+    let rows=Json.Get(doc,"entries");
+    if (Json.Len(rows)<1 || Json.Len(rows)>64) { return Json.Null(); }
+    return doc;
+}
+
+fn inventory_digest(rows:json) -> string {
+    let lines:List<string> = List.New();
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        lines.Push(j.text(row,"path")+"\t"+j.text(row,"kind")+"\t"+j.text(row,"sha256")+"\t"+ToString(j.get_int(row,"bytes",-1)));
+    }
+    let ordered=sorted_strings(lines);
+    var body="";
+    for i in 0..ordered.Len() { body+=ordered.Get(i)+"\n"; }
+    return Crypto.Sha256(body);
+}
+
+fn depth_of(root:string,id:string) -> int32 {
+    if (id=="") { return 0; }
+    var extra=0; var cur=id;
+    while (cur!="") {
+        let r=record(root,cur);
+        if (Json.Type(r)!="object") { return -1; }
+        let d=j.get_int(r,"depth",0);
+        if (d>0) { return d+extra; }
+        extra+=1;
+        if (extra>100000) { return -1; }
+        cur=j.text(r,"parent");
+    }
+    return extra;
+}
+
+fn log_entry(root:string,id:string,parent:string,workspace:string,file_rows:json) -> json {
+    var prior=Json.Array();
+    if (parent!="") {
+        let pr=record(root,parent);
+        if (Json.Type(pr)=="object") { prior=Json.Get(pr,"files"); }
+    }
+    let old:Map<string,string> = Map.New();
+    for i in 0..Json.Len(prior) {
+        let r=j.row(prior,i);
+        old.Set(j.text(r,"path"),Json.Stringify(r));
+    }
+    let upsert=Json.Array(); let order=Json.Array(); let seen:Map<string,bool> = Map.New();
+    for i in 0..Json.Len(file_rows) {
+        let r=j.row(file_rows,i); let rel=j.text(r,"path"); let sig=Json.Stringify(r);
+        order.Push(Json.FromString(rel)); seen.Set(rel,true);
+        if (!old.Has(rel) || old.Get(rel)!=sig) { Json.Push(upsert,r); }
+    }
+    let remove=Json.Array();
+    for i in 0..Json.Len(prior) {
+        let rel=j.text(j.row(prior,i),"path");
+        if (!seen.Has(rel)) { Json.Push(remove,Json.FromString(rel)); }
+    }
+    let entry=Json.Object();
+    Json.Set(entry,"revision",Json.FromString(id)); Json.Set(entry,"parent",Json.FromString(parent));
+    Json.Set(entry,"workspace_sha256",Json.FromString(workspace));
+    Json.Set(entry,"files_digest",Json.FromString(inventory_digest(file_rows)));
+    Json.Set(entry,"order",order); Json.Set(entry,"upsert",upsert); Json.Set(entry,"remove",remove);
+    return entry;
+}
+
+fn log_has(root:string,id:string) -> bool {
+    let names=segment_names(root);
+    for i in 0..names.Len() {
+        let doc=load_segment(root+"/log/"+names.Get(i));
+        if (Json.Type(doc)!="object") { return false; }
+        let entries=Json.Get(doc,"entries");
+        for k in 0..Json.Len(entries) {
+            if (j.text(j.row(entries,k),"revision")==id) { return true; }
+        }
+    }
+    return false;
+}
+
+fn append_log(root:string,id:string,parent:string,workspace:string,file_rows:json) -> string {
+    let names=segment_names(root);
+    if (log_has(root,id)) { return ""; }
+    let entry=log_entry(root,id,parent,workspace,file_rows);
+    if (names.Len()>0) {
+        let last_path=root+"/log/"+names.Get(names.Len()-1);
+        let last_raw=files.read_text_record(last_path);
+        let last=load_segment(last_path);
+        if (!last_raw.ok || Json.Type(last)!="object") { return "Invalid history log segment: "+names.Get(names.Len()-1); }
+        let entries=Json.Get(last,"entries");
+        if (Json.Len(entries)<4) {
+            Json.Push(entries,entry);
+            Json.Set(last,"entries",entries); Json.Set(last,"count",j.idx(Json.Len(entries)));
+            let body=Json.Stringify(last)+"\n";
+            files.ensure_parent(last_path);
+            let saved=Sys.FsWriteTextAtomic(files.to_fs_path(last_path),body); files.restore_cwd_root();
+            if (!j.flag(saved,"ok")) { return "Cannot append history log segment"; }
+            let check=load_segment(last_path);
+            if (Json.Type(check)!="object" || Json.Len(Json.Get(check,"entries"))!=Json.Len(entries)) { return "History log readback failed"; }
+            return "";
+        }
+        let seq=names.Len();
+        let seg=Json.Parse(r#"{"schema":"vbuilder.project.history-segment/1"}"#);
+        Json.Set(seg,"sequence",j.idx(seq)); Json.Set(seg,"previous",Json.FromString(Crypto.Sha256(last_raw.data)));
+        let rows=Json.Array(); Json.Push(rows,entry);
+        Json.Set(seg,"entries",rows); Json.Set(seg,"count",j.idx(1));
+        let path=root+"/log/segment-"+pad6(seq)+".json";
+        if (files.exists(path)) { return "History log segment already exists"; }
+        if (!writer.write_new(path,Json.Stringify(seg)+"\n")) { return "Cannot create history log segment"; }
+        let check=load_segment(path);
+        if (Json.Type(check)!="object") { return "History log readback failed"; }
+        return "";
+    }
+    let seg=Json.Parse(r#"{"schema":"vbuilder.project.history-segment/1"}"#);
+    Json.Set(seg,"sequence",j.idx(0)); Json.Set(seg,"previous",Json.FromString(""));
+    let rows=Json.Array(); Json.Push(rows,entry);
+    Json.Set(seg,"entries",rows); Json.Set(seg,"count",j.idx(1));
+    let path=root+"/log/segment-"+pad6(0)+".json";
+    if (!writer.write_new(path,Json.Stringify(seg)+"\n")) { return "Cannot create history log segment"; }
+    let check=load_segment(path);
+    if (Json.Type(check)!="object") { return "History log readback failed"; }
+    return "";
+}
+
+fn checkpoint_name(id:string) -> string { return "checkpoint-"+id+".json"; }
+
+fn write_checkpoint(root:string,id:string,workspace:string,file_rows:json) -> string {
+    let path=root+"/checkpoints/"+checkpoint_name(id);
+    if (files.exists(path)) { return ""; }
+    let doc=Json.Parse(r#"{"schema":"vbuilder.project.history-checkpoint/1"}"#);
+    Json.Set(doc,"revision",Json.FromString(id));
+    Json.Set(doc,"workspace_sha256",Json.FromString(workspace));
+    Json.Set(doc,"files_digest",Json.FromString(inventory_digest(file_rows)));
+    Json.Set(doc,"files",file_rows);
+    if (!writer.write_new(path,Json.Stringify(doc)+"\n")) { return "Cannot write history checkpoint"; }
+    let rec=files.read_text_record(path);
+    if (!rec.ok || !j.object(rec.data) || j.text(Json.Parse(rec.data),"revision")!=id) { return "History checkpoint readback failed"; }
+    return "";
+}
+
+fn read_pointer(path:string) -> string {
+    if (!files.exists(path)) { return ""; }
+    let rec=files.read_text_record(path); if (!rec.ok || !j.object(rec.data)) { return "!"; }
+    let head=Json.Parse(rec.data);
+    if (j.text(head,"schema")!="vbuilder.project.cursor/1" || !objectdb.valid_hash(j.text(head,"current")) ||
+        Json.Type(Json.Get(head,"redo"))!="array" || Json.Len(Json.Get(head,"redo"))>256) { return "!"; }
+    return rec.data;
+}
+
+fn residual(dir:string,drafts:bool) -> json {
+    let rows=Json.Array();
+    if (!files.exists(dir)) { return rows; }
+    let result=Sys.FsWalk(files.to_fs_path(dir)); files.restore_cwd_root();
+    let list=Json.Get(result,"value");
+    for i in 0..Json.Len(list) {
+        let key=Json.AsString(j.row(list,i));
+        if ((drafts && key.StartsWith("draft-") && key.EndsWith(".vbuilder")) ||
+            (!drafts && (key.Contains(".partial-") || key.EndsWith(".pending.json")))) {
+            Json.Push(rows,Json.FromString(project.full(dir,key)));
+            if (Json.Len(rows)>=256) { break; }
+        }
+    }
+    return rows;
+}
+
+fn inventory(root:string,head:json,o:json,report:json) -> json {
+    var id=j.text(head,"current"); if (Json.Has(o,"--revision")) { id=j.text(o,"--revision"); }
+    var limit=32; if (Json.Has(o,"--limit")) { limit=j.text(o,"--limit").ToInt() as int32; }
+    let rows=Json.Array();
+    while (id!="" && Json.Len(rows)<limit) {
+        let r=record(root,id); if (Json.Type(r)!="object") { return reject(report,"E_HISTORY","Invalid revision: "+id); }
+        let row=Json.Object(); Json.Set(row,"revision",Json.FromString(id));
+        Json.Set(row,"files",Json.Get(r,"files")); Json.Set(row,"workspace_sha256",Json.Get(r,"workspace_sha256"));
+        Json.Push(rows,row); id=j.text(r,"parent");
+    }
+    Json.Set(report,"history",rows); Json.Set(report,"next_revision",Json.FromString(id));
+    Json.Set(report,"pending",residual(root,false)); Json.Set(report,"drafts",residual("build/recovery",true));
+    Json.Set(report,"ok",Json.FromBool(true)); return Json.Parse(Json.Stringify(report));
+}
+
+fn finish(intent:string,body:string) {
+    let check=files.read_text_record(intent);
+    if (check.ok && check.data==body) {
+        let removed=files.remove_path(intent);
+    }
+}
+
+fn commit(root:string,dir:string,tree:rev.Tree,expected:string,body:string,id:string,cursor:json) -> string {
+    let pointer=root+"/head.json";
+    if (read_pointer(pointer)!=expected || !tree.current(dir)) { return "Working copy or cursor changed"; }
+    let intent=root+"/transaction-"+ToString(Time.NowMs())+"-"+id.Substr(0,12)+".pending.json";
+    if (!writer.write_new(intent,Json.Stringify(cursor))) { return "Cannot create transaction intent"; }
+    if (body!="") {
+        for k in 0..tree.items.Len() {
+            let item=tree.items.Get(k); if (item.hash=="") { continue; }
+            if (!objectdb.save(root,item.hash,project.full(dir,item.rel))) { return "Cannot archive "+item.rel; }
+        }
+        let path=root+"/revisions/"+id+".json";
+        if (!files.exists(path) && !writer.write_new(path,body)) { return "Cannot create revision index"; }
+        if (Json.Type(record(root,id))!="object") { return "Revision index readback failed"; }
+        let revdoc=Json.Parse(body);
+        let log_error=append_log(root,id,j.text(revdoc,"parent"),j.text(revdoc,"workspace_sha256"),Json.Get(revdoc,"files"));
+        if (log_error!="") { return log_error; }
+        var depth=j.get_int(revdoc,"depth",0);
+        if (depth<=0) { depth=depth_of(root,id); }
+        if (depth>0 && depth%4==0) {
+            let cp_error=write_checkpoint(root,id,j.text(revdoc,"workspace_sha256"),Json.Get(revdoc,"files"));
+            if (cp_error!="") { return cp_error; }
+        }
+    }
+    if (read_pointer(pointer)!=expected || !tree.current(dir)) { return "Working copy or cursor changed before publication"; }
+    let text=Json.Stringify(cursor)+"\n";
+    if (expected=="") {
+        if (!writer.write_new(pointer,text)) { return "Cannot create initial cursor"; }
+    } else {
+        let result=Sys.FsWriteTextAtomic(files.to_fs_path(pointer),text); files.restore_cwd_root();
+        if (!j.flag(result,"ok") || read_pointer(pointer)!=text) { return "Cannot advance history cursor"; }
+    }
+    finish(intent,Json.Stringify(cursor));
+    return "";
+}
+
+fn select_files(disk_tree:rev.Tree,archive:rev.Tree,only:string) -> rev.Tree {
+    let out=rev.empty(); let chosen=archive.find(only);
+    if (chosen<=0 || disk_tree.find(only)<=0) { out.error="--only must be a shared, non-manifest dependency"; return out; }
+    for i in 0..disk_tree.items.Len() {
+        let item=disk_tree.items.Get(i);
+        if (project.key(item.rel)==project.key(only)) {
+            let saved=archive.items.Get(chosen);
+            out.add(new rev.Asset {rel:item.rel,kind:item.kind,hash:saved.hash,data:saved.data});
+        } else { out.add(new rev.Asset {rel:item.rel,kind:item.kind,hash:item.hash,data:item.data}); }
+    }
+    return out;
+}
+
+fn materialize(result:rev.Tree,o:json,original:rev.Tree,left:rev.Tree,right:rev.Tree,root:string,raw:string) -> string {
+    let dest=files.abs_path(j.text(o,"-o"));
+    let leaf=dest.Split("/").Last(); let dir=files.parent_of(dest); let parent=files.parent_of(dir);
+    if (!leaf.ToLower().EndsWith(".vproject") || !rev.safe(leaf) || dir=="" || !files.exists(parent) || files.exists(dir)) {
+        return "Use -o new-directory/project.vproject with an existing parent and a new directory";
+    }
+    let staged=dir+".pending-"+ToString(Time.NowMs());
+    let intent=root+"/materialize-"+ToString(Time.NowMs())+".pending.json";
+    let marker=Json.Object(); Json.Set(marker,"stage",Json.FromString(staged)); Json.Set(marker,"destination",Json.FromString(dir));
+    if (!writer.write_new(intent,Json.Stringify(marker))) { return "Cannot create materialization intent"; }
+    let why=result.stage(staged,leaf); if (why!="") { return why; }
+    let saved=rev.read(project.full(staged,leaf));
+    if (saved.error!="" || saved.items.Len()!=result.items.Len()) { return "Cannot reopen staged project: "+staged; }
+    for k in 0..result.items.Len() {
+        let expected=result.items.Get(k); var index=saved.find(expected.rel);
+        if (k==0) { index=0; }
+        if (index<0 || expected.hash!=saved.items.Get(index).hash) { return "Staged dependency mismatch: "+expected.rel; }
+    }
+    if (!original.current(project.directory(j.text(o,"file"))) || !left.current(project.directory(j.text(o,"--local"))) ||
+        !right.current(project.directory(j.text(o,"--remote"))) || read_pointer(root+"/head.json")!=raw) {
+        return "Input or history changed; uncommitted stage: "+staged;
+    }
+    if (!disk.promote(staged,dir)) { return "Cannot publish new directory; uncommitted stage: "+staged; }
+    finish(intent,Json.Stringify(marker));
+    return "";
+}
+
+fn replay_fail(out:json,message:string) -> json {
+    let copy=Json.Parse(Json.Stringify(out));
+    Json.Set(copy,"ok",Json.FromBool(false));
+    Json.Set(copy,"code",Json.FromString("E_HISTORY"));
+    Json.Set(copy,"message",Json.FromString(message));
+    return copy;
+}
+
+// Replay a target revision from segmented log deltas and the nearest valid
+// checkpoint. Revision records remain readable indexes; log/checkpoints are
+// independently validated so a damaged log cannot silently restore stale data.
+pub fn replay(root:string,target:string) -> json {
+    let out=Json.Parse(r#"{"schema":"vbuilder.project.history-replay/1","ok":false,"revision":"","workspace_sha256":"","files":[],"source":"","segments":0,"checkpoint_revision":"","applied_entries":0}"#);
+    if (!objectdb.valid_hash(target)) { return replay_fail(out,"Invalid revision"); }
+    let names=segment_names(root);
+    if (names.Len()==0) {
+        let r=record(root,target);
+        if (Json.Type(r)!="object") { return replay_fail(out,"No history log or revision index for "+target); }
+        let rows=Json.Get(r,"files");
+        if (Json.Type(rows)!="array") { return replay_fail(out,"Revision index has no file inventory"); }
+        Json.Set(out,"ok",Json.FromBool(true));
+        Json.Set(out,"revision",Json.FromString(target));
+        Json.Set(out,"workspace_sha256",Json.Get(r,"workspace_sha256"));
+        Json.Set(out,"files",rows); Json.Set(out,"source",Json.FromString("revisions"));
+        return out;
+    }
+    let entry_map:Map<string,string> = Map.New();
+    var prev_hash=""; var seg_count=0;
+    for i in 0..names.Len() {
+        let name=names.Get(i); let path=root+"/log/"+name;
+        let rec=files.read_text_record(path);
+        if (!rec.ok || !j.object(rec.data)) { return replay_fail(out,"Invalid history log segment: "+name); }
+        let doc=Json.Parse(rec.data);
+        if (j.text(doc,"schema")!="vbuilder.project.history-segment/1") { return replay_fail(out,"Invalid history log schema: "+name); }
+        if (j.text(doc,"previous")!=prev_hash) { return replay_fail(out,"History log chain broken: "+name); }
+        if (j.get_int(doc,"sequence",-1)!=seg_count) { return replay_fail(out,"History log sequence mismatch: "+name); }
+        let entries=Json.Get(doc,"entries");
+        if (Json.Type(entries)!="array" || Json.Len(entries)<1 || Json.Len(entries)>64) { return replay_fail(out,"Invalid history log entries: "+name); }
+        for k in 0..Json.Len(entries) {
+            let entry=j.row(entries,k); let id=j.text(entry,"revision");
+            if (!objectdb.valid_hash(id)) { return replay_fail(out,"Invalid revision id in history log"); }
+            let sig=Json.Stringify(entry);
+            if (entry_map.Has(id)) {
+                if (entry_map.Get(id)!=sig) { return replay_fail(out,"Conflicting history log entry: "+id); }
+            } else { entry_map.Set(id,sig); }
+        }
+        prev_hash=Crypto.Sha256(rec.data); seg_count+=1;
+    }
+    let backward:List<string> = List.New(); var cur=target;
+    while (cur!="") {
+        if (!entry_map.Has(cur)) { return replay_fail(out,"History log missing revision: "+cur); }
+        backward.Push(cur);
+        let entry=Json.Parse(entry_map.Get(cur));
+        cur=j.text(entry,"parent");
+        if (backward.Len()>100000) { return replay_fail(out,"History chain is too deep"); }
+    }
+    let chain:List<string> = List.New();
+    for i in 0..backward.Len() { chain.Push(backward.Get(backward.Len()-1-i)); }
+    var cp_index=-1; var cp_id="";
+    var ki=chain.Len()-1;
+    while (ki>=0) {
+        let cid=chain.Get(ki);
+        let cpath=root+"/checkpoints/"+checkpoint_name(cid);
+        if (files.exists(cpath)) {
+            let rec=files.read_text_record(cpath);
+            if (rec.ok && j.object(rec.data)) {
+                let cd=Json.Parse(rec.data); let entry=Json.Parse(entry_map.Get(cid));
+                let files=Json.Get(cd,"files");
+                if (j.text(cd,"schema")=="vbuilder.project.history-checkpoint/1" &&
+                    j.text(cd,"revision")==cid && j.text(cd,"workspace_sha256")==j.text(entry,"workspace_sha256") &&
+                    Json.Type(files)=="array" && inventory_digest(files)==j.text(entry,"files_digest")) {
+                    cp_index=ki; cp_id=cid; break;
+                }
+            }
+        }
+        ki-=1;
+    }
+    let state:Map<string,string> = Map.New();
+    var rows=Json.Array();
+    var source="log"; var applied=0; var wi="";
+    var start=0;
+    if (cp_index>=0) {
+        let cpath=root+"/checkpoints/"+checkpoint_name(cp_id);
+        let cp=Json.Parse(files.read_text(cpath));
+        rows=Json.Get(cp,"files");
+        for i in 0..Json.Len(rows) {
+            let r=j.row(rows,i); state.Set(j.text(r,"path"),Json.Stringify(r));
+        }
+        start=cp_index+1; source="checkpoint";
+        if (start<chain.Len()) { source="checkpoint+log"; }
+        wi=j.text(Json.Parse(entry_map.Get(cp_id)),"workspace_sha256");
+    }
+    for ci in start..chain.Len() {
+        let eid=chain.Get(ci); let entry=Json.Parse(entry_map.Get(eid));
+        let removes=Json.Get(entry,"remove");
+        for k in 0..Json.Len(removes) {
+            let rel=Json.AsString(j.row(removes,k)); state.Set(rel,"");
+        }
+        let upserts=Json.Get(entry,"upsert");
+        for k in 0..Json.Len(upserts) {
+            let r=j.row(upserts,k); state.Set(j.text(r,"path"),Json.Stringify(r));
+        }
+        let order=Json.Get(entry,"order");
+        let next_rows=Json.Array();
+        for k in 0..Json.Len(order) {
+            let rel=Json.AsString(j.row(order,k));
+            if (!state.Has(rel)) { return replay_fail(out,"History log missing file: "+rel); }
+            let raw=state.Get(rel);
+            if (raw=="") { return replay_fail(out,"History log references removed file: "+rel); }
+            Json.Push(next_rows,Json.Parse(raw));
+        }
+        if (inventory_digest(next_rows)!=j.text(entry,"files_digest")) {
+            return replay_fail(out,"History log digest mismatch at "+eid);
+        }
+        rows=next_rows; wi=j.text(entry,"workspace_sha256"); applied+=1;
+    }
+    let target_rec=record(root,target);
+    if (Json.Type(target_rec)=="object" && j.text(target_rec,"workspace_sha256")!=wi) {
+        return replay_fail(out,"History replay workspace digest mismatch");
+    }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"revision",Json.FromString(target));
+    Json.Set(out,"workspace_sha256",Json.FromString(wi));
+    Json.Set(out,"files",rows);
+    Json.Set(out,"source",Json.FromString(source));
+    Json.Set(out,"segments",j.idx(seg_count));
+    Json.Set(out,"checkpoint_revision",Json.FromString(cp_id));
+    Json.Set(out,"applied_entries",j.idx(applied));
+    return out;
+}
+
+pub fn execute(verb:string,args:List<string>) -> json {
+    let report=Json.Object(); Json.Set(report,"schema",Json.FromString("vbuilder.project."+verb+"/1"));
+    let o=parse(verb,args);
+    if (Json.Type(o)!="object") { return reject(report,"E_USAGE","project history P | snapshot/undo/redo/restore/merge P (--dry-run | --expect-source SHA256 [-o new-dir/name.vproject])"); }
+    let path=project.location(j.text(o,"file")); let dir=project.directory(path);
+    let root=project.full(dir,".vbuilder/history/"+Crypto.Sha256(files.normalize_sep(path).Split("/").Last().ToLower()).Substr(0,24));
+    let raw=read_pointer(root+"/head.json"); if (raw=="!") { return reject(report,"E_HISTORY","Invalid cursor; no data replaced"); }
+    var head=Json.Parse(r#"{"schema":"vbuilder.project.cursor/1","current":"","redo":[],"generation":0}"#);
+    if (raw!="") { head=Json.Parse(raw); }
+    let tree=rev.read(path); if (tree.error!="") { return reject(report,"E_READ",tree.error); }
+    let current=j.text(head,"current"); let redo=Json.Get(head,"redo");
+    let dry=j.flag(o,"--dry-run"); let allow=j.flag(o,"--allow-open");
+    let digest=tree.digest(); var extra=j.text(o,"--revision")+":"+j.text(o,"--only")+":strict";
+    if (allow) { extra+=":open"; }
+    let draft=j.text(o,"--draft"); let replacement=rev.empty();
+    if (draft!="") {
+        let rel=j.text(o,"--only");
+        if (files.ext_lower(rel)!=".vbuilder" || !files.exists(draft)) { return reject(report,"E_READ","Expected an existing .vbuilder draft and a source --only"); }
+        let item=rev.asset(rel,"source",files.read_bytes(draft));
+        if (item.hash=="") { return reject(report,"E_READ","Empty draft"); }
+        extra+=":draft:"+item.hash; replacement.add(item);
+    }
+    var left=rev.empty(); var right=rev.empty();
+    if (verb=="merge") {
+        left=rev.read(j.text(o,"--local")); right=rev.read(j.text(o,"--remote"));
+        if (left.error!="" || right.error!="") { return reject(report,"E_READ",left.error+" "+right.error); }
+        extra+=left.digest()+right.digest();
+    }
+    let token=Crypto.Sha256(verb+":"+digest+":"+Crypto.Sha256(raw)+":"+extra);
+    Json.Set(report,"source_sha256",Json.FromString(token)); Json.Set(report,"workspace_sha256",Json.FromString(digest));
+    Json.Set(report,"files",tree.records()); Json.Set(report,"current",Json.FromString(current));
+    Json.Set(report,"redo",redo); Json.Set(report,"dry_run",Json.FromBool(dry));
+    if (verb=="history") { return inventory(root,head,o,report); }
+    if (Json.Has(o,"--expect-source") && j.text(o,"--expect-source")!=token) { return reject(report,"E_CONFLICT","Stale history preview"); }
+    var target=current; var body=""; let next=Json.Array();
+    if (verb=="snapshot") {
+        let issue=tree.verify(allow); if (issue!="") { return reject(report,"E_CHECK",issue); }
+        var depth=1;
+        if (current!="") {
+            let prev=record(root,current);
+            if (Json.Type(prev)!="object") { return reject(report,"E_HISTORY","Missing previous revision"); }
+            if (j.text(prev,"workspace_sha256")==digest) { return reject(report,"E_UNCHANGED","Already at this revision"); }
+            let pd=depth_of(root,current);
+            if (pd<0) { return reject(report,"E_HISTORY","Missing previous revision depth"); }
+            depth=pd+1;
+            let old_tree=rev.restore(root,Json.Get(prev,"files"));
+            if (old_tree.error=="") {
+                let analysis=rev.analyze(old_tree,tree);
+                Json.Set(report,"dependency_scopes",analysis);
+                Json.Set(report,"invalidated_scopes",Json.Get(analysis,"scopes"));
+            }
+        }
+        let doc=Json.Parse(r#"{"schema":"vbuilder.project.revision/1"}"#);
+        Json.Set(doc,"parent",Json.FromString(current)); Json.Set(doc,"files",tree.records());
+        Json.Set(doc,"workspace_sha256",Json.FromString(digest)); Json.Set(doc,"depth",j.idx(depth));
+        body=Json.Stringify(doc)+"\n"; target=Crypto.Sha256(body);
+    } else if (verb=="undo") {
+        target=j.text(record(root,current),"parent");
+        Json.Push(next,Json.FromString(current));
+        for i in 0..Json.Len(redo) { if (i<255) { Json.Push(next,j.row(redo,i)); } }
+    } else if (verb=="redo") {
+        if (Json.Len(redo)==0) { return reject(report,"E_HISTORY","No redo step"); }
+        target=Json.AsString(j.row(redo,0));
+        if (j.text(record(root,target),"parent")!=current) { return reject(report,"E_HISTORY","Redo parent mismatch"); }
+        for i in 1..Json.Len(redo) { Json.Push(next,j.row(redo,i)); }
+    } else if (verb=="restore" && Json.Has(o,"--revision")) { target=j.text(o,"--revision"); }
+    Json.Set(report,"revision",Json.FromString(target));
+    var result=rev.empty();
+    if (verb=="merge") {
+        let preview=merge.preview(); result=preview.merge(tree,left,right);
+        Json.Set(report,"changes",preview.changes); Json.Set(report,"conflicts",preview.conflicts);
+        Json.Set(report,"change_count",j.idx(preview.count));
+        if (result.error!="") { return reject(report,"E_CONFLICT",result.error); }
+    } else if (draft!="") {
+        let rel=j.text(o,"--only"); let index=tree.find(rel);
+        if (index<=0 || tree.items.Get(index).kind!="source") { return reject(report,"E_SOURCE","Unknown draft target"); }
+        for i in 0..tree.items.Len() {
+            if (i==index) { result.add(rev.asset(rel,"source",replacement.items.Get(0).data)); }
+            else {
+                let item=tree.items.Get(i);
+                result.add(new rev.Asset {rel:item.rel,kind:item.kind,hash:item.hash,data:item.data});
+            }
+        }
+    } else if (verb!="snapshot") {
+        let r=record(root,target);
+        if (Json.Type(r)!="object") { return reject(report,"E_HISTORY","No valid revision for "+verb); }
+        let saved=rev.restore(root,Json.Get(r,"files"));
+        if (saved.error!="" || saved.digest()!=j.text(r,"workspace_sha256")) { return reject(report,"E_HISTORY","Revision integrity error: "+saved.error); }
+        if (Json.Has(o,"--only")) { result=select_files(tree,saved,j.text(o,"--only")); }
+        else { result=saved; }
+    }
+    if (verb!="snapshot") {
+        let problem=result.verify(allow); if (problem!="") { return reject(report,"E_CHECK",problem); }
+        Json.Set(report,"result_files",result.records());
+    }
+    if (!dry) {
+        let lease=writer.lock(root+"/writer.lock");
+        if (lease<0) { return reject(report,"E_BUSY","Cannot acquire project history lock"); }
+        var why="";
+        if (verb=="restore" || verb=="merge") {
+            if (draft!="" && disk.sha256(draft)!=replacement.items.Get(0).hash) { why="Selected draft changed"; }
+            else { why=materialize(result,o,tree,left,right,root,raw); }
+            if (why=="") { Json.Set(report,"path",Json.Get(o,"-o")); }
+        } else {
+            let cursor=Json.Parse(r#"{"schema":"vbuilder.project.cursor/1"}"#);
+            Json.Set(cursor,"generation",j.idx(j.get_int(head,"generation",0)+1));
+            Json.Set(cursor,"current",Json.FromString(target)); Json.Set(cursor,"redo",next);
+            why=commit(root,dir,tree,raw,body,target,cursor);
+        }
+        writer.release(lease);
+        if (why!="") { return reject(report,"E_PUBLICATION",why); }
+    }
+    Json.Set(report,"ok",Json.FromBool(true)); return report;
+}

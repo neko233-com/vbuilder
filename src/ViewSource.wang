@@ -1,0 +1,257 @@
+// Orthographic view calibration. Pixel positions are continuous coordinates
+// on the original PNG; all intervals are half-open and pixel centres are i+0.5.
+import "FsUtil.wang" as files;
+import "DeliveryFrames.wang" as images;
+import "JsonGuard.wang" as guard;
+import png;
+
+pub fn key(i:int32) -> string { return "["+ToString(i)+"]"; }
+pub fn text(d:json,k:string,def:string) -> string {
+    if (!Json.Has(d,k)) { return def; }
+    let v=Json.Get(d,k);
+    if (Json.Type(v)!="string") { return ""; }
+    return Json.AsString(v);
+}
+pub fn number(d:json,k:string,def:float64) -> float64 {
+    if (!Json.Has(d,k)) { return def; }
+    let v=Json.Get(d,k);
+    if (Json.Type(v)!="int" && Json.Type(v)!="float") { return -1e20; }
+    return Json.AsF64(v);
+}
+pub fn vec(v:json,n:int32) -> bool {
+    if (Json.Type(v)!="array" || Json.Len(v)!=n) { return false; }
+    for i in 0..n {
+        let a=number(v,key(i),-1e20);
+        if (!(a>=-1000000 && a<=1000000)) { return false; }
+    }
+    return true;
+}
+pub fn keys(d:json,options:string) -> string {
+    if (Json.Type(d)!="object") { return "expected an object"; }
+    let names=Json.Keys(d); let allowed=options.Split(" ");
+    for i in 0..names.Len() {
+        if (!allowed.Contains(names.Get(i))) { return "unknown key: "+names.Get(i); }
+    }
+    return "";
+}
+pub fn int_field(d:json,k:string,def:int32,lo:int32,hi:int32) -> int32 {
+    if (!Json.Has(d,k)) { return def; }
+    let n=Json.Get(d,k);
+    if (Json.Type(n)!="int" || Json.AsI64(n)<lo as int64 || Json.AsI64(n)>hi as int64) { return -1; }
+    return Json.AsI64(n) as int32;
+}
+pub fn coord3(x:float64,y:float64,z:float64) -> json {
+    let a=Json.Array(); Json.Push(a,Json.FromF64(x)); Json.Push(a,Json.FromF64(y)); Json.Push(a,Json.FromF64(z)); return a;
+}
+pub class Box {
+    l:int32; t:int32; r:int32; b:int32;
+    pub fn contains(x:float64,y:float64) -> bool {
+        return x>=self.l as float64 && x<self.r as float64 && y>=self.t as float64 && y<self.b as float64;
+    }
+    pub fn report() -> json {
+        let a=Json.Array();
+        Json.Push(a,Json.FromI64(self.l as int64)); Json.Push(a,Json.FromI64(self.t as int64));
+        Json.Push(a,Json.FromI64((self.r-self.l) as int64)); Json.Push(a,Json.FromI64((self.b-self.t) as int64));
+        return a;
+    }
+    pub fn read(v:json) -> bool {
+        if (!vec(v,4)) { return false; }
+        let x=int_field(v,"[0]",-1,self.l,self.r-1); let y=int_field(v,"[1]",-1,self.t,self.b-1);
+        let w=int_field(v,"[2]",-1,1,self.r-x); let h=int_field(v,"[3]",-1,1,self.b-y);
+        if (x<0 || y<0 || w<1 || h<1) { return false; }
+        self.l=x; self.t=y; self.r=x+w; self.b=y+h;
+        return true;
+    }
+}
+pub fn box(l:int32,t:int32,r:int32,b:int32) -> Box { return new Box{l:l,t:t,r:r,b:b}; }
+
+pub class View {
+    label:string; source:string; mode:string; digest:string;
+    crop:Box; bounds:Box; mask:bytes; area:int32; keep_color:bool; color:bytes;
+    height:float64; axis:float64; top:float64; base:float64; px:float64; sign:float64;
+    pub fn horizontal(x:float64) -> float64 { return self.sign*(x-self.axis)*self.px; }
+    pub fn vertical(y:float64) -> float64 { return (self.base-y)*self.px; }
+    pub fn column(u:float64) -> float64 { return self.axis+self.sign*u/self.px; }
+    pub fn row(z:float64) -> float64 { return self.base-z/self.px; }
+    pub fn at(x:int32,y:int32) -> bool {
+        let c=self.crop;
+        if (x<c.l || y<c.t || x>=c.r || y>=c.b) { return false; }
+        return self.mask[(y-c.t)*(c.r-c.l)+x-c.l]!=0;
+    }
+    pub fn report() -> json {
+        let r=Json.Object();
+        Json.Set(r,"source",Json.FromString(self.source));
+        Json.Set(r,"evidence",Json.FromBool(self.source=="observed"));
+        if (self.source!="inferred") {
+            Json.Set(r,"sha256",Json.FromString(self.digest));
+            Json.Set(r,"mask",Json.FromString(self.mode));
+            Json.Set(r,"crop",self.crop.report()); Json.Set(r,"foreground",self.bounds.report());
+            Json.Set(r,"pixels",Json.FromI64(self.area as int64));
+            Json.Set(r,"frame",coord3(self.axis,self.top,self.base));
+            Json.Set(r,"mm_per_pixel",Json.FromF64(self.px));
+            Json.Set(r,"flipped",Json.FromBool(self.sign<0));
+        }
+        return r;
+    }
+
+    pub fn from_png(raw:bytes,desc:json) -> string {
+        let img=images.decode(raw);
+        if (!img.ok) { return img.code; }
+        self.digest=images.signature(raw);
+        return self.load(img,desc,-1);
+    }
+    pub fn load(input:png.Decoded,d:json,third:int32) -> string {
+        let bad=keys(d,"file source crop frame flip mask threshold");
+        if (bad!="") { return bad; }
+        self.source=text(d,"source","observed");
+        if (self.source!="observed" && self.source!="generated") { return "source: observed or generated"; }
+        if (input.width>16384 || input.height>16384) { return "maximum PNG edge is 16384 px"; }
+        let c=box(0,0,input.width,input.height);
+        if (third>=0) {
+            c.l=third*input.width/3; c.r=(third+1)*input.width/3;
+        }
+        if (Json.Has(d,"crop") && !c.read(Json.Get(d,"crop"))) { return "crop must be [x,y,width,height] inside PNG"; }
+        let w=c.r-c.l; let h=c.b-c.t;
+        if (w<4 || h<8) { return "crop too small"; }
+        self.mode=text(d,"mask","auto");
+        if (self.mode=="auto") {
+            self.mode="flat";
+            for y in c.t..c.b {
+                var transparent=false;
+                for x in c.l..c.r {
+                    if (input.data[4*(input.width*y+x)+3]<128) { transparent=true; break; }
+                }
+                if (transparent) { self.mode="alpha"; break; }
+            }
+        }
+        var cut=128;
+        if (self.mode=="flat") { cut=24; }
+        else if (self.mode!="alpha" && self.mode!="white") { return "mask: auto, alpha, flat or white"; }
+        cut=int_field(d,"threshold",cut,1,255);
+        if (cut<1) { return "threshold must be an integer in 1..255"; }
+        let k=4*(input.width*c.t+c.l); let bg0=input.data[k] as int32;
+        let bg1=input.data[k+1] as int32; let bg2=input.data[k+2] as int32;
+        if (self.keep_color) { self.color=Bytes.New(3*w*h); }
+        let mask=Bytes.New(w*h); let bb=box(c.r,c.b,c.l,c.t);
+        let alpha=self.mode=="alpha"; let white=self.mode=="white";
+        var area:int32=0;
+        for y in c.t..c.b {
+            for x in c.l..c.r {
+                let i=4*(input.width*y+x);
+                var on=input.data[i+3] as int32>=cut;
+                if (!alpha) {
+                    let r=input.data[i] as int32; let g=input.data[i+1] as int32; let b=input.data[i+2] as int32;
+                    on=r-bg0>=cut || bg0-r>=cut || g-bg1>=cut || bg1-g>=cut || b-bg2>=cut || bg2-b>=cut;
+                    if (white) { on=r+g+b>=3*cut; }
+                    if (input.data[i+3]<128) { on=false; }
+                }
+                if (on) {
+                    let off=(y-c.t)*w+x-c.l;
+                    mask[off]=1; area+=1;
+                    if (self.keep_color) {
+                        self.color[off*3]=input.data[i]; self.color[off*3+1]=input.data[i+1]; self.color[off*3+2]=input.data[i+2];
+                    }
+                    if (x<bb.l) { bb.l=x; } if (x>=bb.r) { bb.r=x+1; }
+                    if (y<bb.t) { bb.t=y; } if (y>=bb.b) { bb.b=y+1; }
+                }
+            }
+        }
+        if (area<16 || bb.b-bb.t<8 || bb.r-bb.l<2 || area==w*h) { return "empty, solid or tiny silhouette; supply a clean transparent PNG or white-on-black mask"; }
+        self.mask=mask; self.area=area;
+        self.axis=0.5*((bb.l+bb.r) as float64); self.top=bb.t as float64; self.base=bb.b as float64;
+        if (Json.Has(d,"frame")) {
+            let f=Json.Get(d,"frame");
+            if (!vec(f,3)) { return "frame: [axis_x,top_y,base_y]"; }
+            self.axis=number(f,"[0]",0); self.top=number(f,"[1]",0); self.base=number(f,"[2]",0);
+            if (self.axis<c.l as float64 || self.axis>c.r as float64 || self.top<c.t as float64 || self.base>c.b as float64 || self.base-self.top<8) {
+                return "frame must lie inside crop with at least 8 px height";
+            }
+        }
+        if (Json.Has(d,"flip")) {
+            if (Json.Type(Json.Get(d,"flip"))!="bool") { return "flip must be a boolean"; }
+            if (Json.AsBool(Json.Get(d,"flip"))) { self.sign=-self.sign; }
+        }
+        self.px=self.height/(self.base-self.top);
+        self.crop=c; self.bounds=bb;
+        return "";
+    }
+}
+
+pub fn blank(label:string, height:float64) -> View {
+    var sign=1.0; if (label=="back") { sign=-1.0; }
+    return new View {label:label,source:"inferred",mode:"",digest:"",crop:box(0,0,0,0),bounds:box(0,0,0,0),
+        mask:Bytes.New(0),area:0,keep_color:false,color:Bytes.New(0),height:height,axis:0,top:0,base:height,px:1,sign:sign};
+}
+
+pub class Sources {
+    front:View; side:View; back:View; doc:json; version:string; height:float64; rows:int32; segments:int32;
+    pub fn enable_color() {
+        self.front.keep_color=true; self.side.keep_color=true; self.back.keep_color=true;
+    }
+    fn input(v:View,root:string,desc:json) -> string {
+        var path=text(desc,"file","");
+        if (files.ext_lower(path)!=".png") { return "expected file ending in .png"; }
+        if (root!="") {
+            let p=files.normalize_sep(path);
+            if (p.StartsWith("/") || p.Contains(":") || p.Split("/").Contains("..")) { return "manifest requires relative PNGs without .."; }
+            path=root+"/"+p;
+        }
+        if (!files.exists(path)) { return "missing PNG: "+path; }
+        return v.from_png(files.read_bytes(path),desc);
+    }
+    pub fn read(path:string,side:string,back:string,triptych:bool,mm:float64) -> string {
+        var root="";
+        if (files.ext_lower(path)==".json") {
+            if (side!="" || back!="" || triptych || mm!=0) { return "set views and height in the manifest, not on the command line"; }
+            let file=files.read_text_record(path);
+            if (!file.ok || file.data.Len()>262144 || !guard.valid(file.data)) { return "missing or malformed views manifest"; }
+            self.doc=Json.Parse(file.data);
+            let why=keys(self.doc,"schema front side back height_mm rows segments parts landmarks back_weight planes panels calibration");
+            if (why!="") { return why; }
+            if (text(self.doc,"schema","")!="vbuilder.views/1") { return "expected vbuilder.views/1"; }
+            root=files.parent_of(files.abs_path(path));
+            self.version=Crypto.Sha256(file.data);
+        } else {
+            if (files.ext_lower(path)!=".png") { return "expected a PNG or .views.json"; }
+            if (triptych && (side!="" || back!="")) { return "--triptych cannot be combined with --side/--back"; }
+            Json.Set(self.doc,"front",file_view(path));
+            if (side!="") { Json.Set(self.doc,"side",file_view(side)); }
+            if (back!="") { Json.Set(self.doc,"back",file_view(back)); }
+            if (mm!=0) { Json.Set(self.doc,"height_mm",Json.FromF64(mm)); }
+            self.version=Crypto.Sha256(Json.Stringify(self.doc)+ToString(triptych));
+        }
+        self.height=number(self.doc,"height_mm",1700);
+        self.rows=int_field(self.doc,"rows",128,8,512); self.segments=int_field(self.doc,"segments",48,8,128);
+        if (self.height<1 || self.height>10000 || self.rows<8 || self.segments<8 || self.segments%4!=0) {
+            return "height_mm: 1..10000, rows: 8..512, segments: multiple of four in 8..128";
+        }
+        self.front.height=self.height; self.side.height=self.height; self.back.height=self.height;
+        if (triptych) {
+            if (!files.exists(path)) { return "missing triptych PNG"; }
+            let b=files.read_bytes(path); let img=images.decode(b);
+            if (!img.ok) { return img.code; }
+            self.front.digest=images.signature(b); self.side.digest=self.front.digest; self.back.digest=self.front.digest;
+            let f=self.front.load(img,Json.Object(),0); if (f!="") { return "front: "+f; }
+            let s=self.side.load(img,Json.Object(),1); if (s!="") { return "side: "+s; }
+            let a=self.back.load(img,Json.Object(),2); if (a!="") { return "back: "+a; }
+        } else {
+            if (!Json.Has(self.doc,"front")) { return "missing front view"; }
+            let f=self.input(self.front,root,Json.Get(self.doc,"front")); if (f!="") { return "front: "+f; }
+            if (Json.Has(self.doc,"side")) {
+                let s=self.input(self.side,root,Json.Get(self.doc,"side")); if (s!="") { return "side: "+s; }
+            }
+            if (Json.Has(self.doc,"back")) {
+                let a=self.input(self.back,root,Json.Get(self.doc,"back")); if (a!="") { return "back: "+a; }
+            }
+        }
+        self.version=Crypto.Sha256("views/1:"+self.version+":"+self.front.digest+":"+self.side.digest+":"+self.back.digest);
+        return "";
+    }
+}
+fn file_view(path:string) -> json {
+    let v=Json.Object(); Json.Set(v,"file",Json.FromString(path)); return v;
+}
+pub fn sources() -> Sources {
+    return new Sources {front:blank("front",1700),side:blank("side",1700),back:blank("back",1700),
+        doc:Json.Object(),version:"",height:1700,rows:128,segments:48};
+}

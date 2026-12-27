@@ -1,5 +1,5 @@
 'use strict';
-// Minimal dependency-free LSP client for `vbuilder lsp --stdio` plus native editor launcher.
+// Minimal dependency-free LSP client for `vbuilder-cli lsp --stdio` plus native editor launcher.
 const vscode = require('vscode');
 const cp = require('child_process');
 
@@ -7,7 +7,7 @@ let client = null;
 let output = null;
 
 function executablePath() {
-  return vscode.workspace.getConfiguration('vbuilder').get('executablePath') || 'vbuilder';
+  return vscode.workspace.getConfiguration('vbuilder').get('executablePath') || 'vbuilder-cli';
 }
 
 function spawnServer(context) {
@@ -153,10 +153,10 @@ function spawnServer(context) {
       if (ed) { await ed.document.save(); target = ed.document.uri; }
     }
     if (!target) return;
-    const guiExe = executablePath().replace(/vbuilder(\.exe)?$/i, (m, ext) => `vbuilder-gui${ext || ''}`);
-    const fs = require('fs');
-    const actualGui = fs.existsSync(guiExe) ? guiExe : (process.platform === 'win32' ? 'vbuilder-gui.exe' : 'vbuilder-gui');
-    cp.spawn(actualGui, [target.fsPath], { detached: true, stdio: 'ignore' }).unref();
+    const guiExe = executablePath().replace(/vbuilder-cli(\.exe)?$/i, 'vbuilder$1');
+    const child = cp.spawn(guiExe, [target.fsPath], { detached: true, stdio: 'ignore' });
+    child.on('error', err => vscode.window.showErrorMessage(`Cannot open vbuilder: ${err.message}`));
+    child.unref();
   }));
 
   proc.on('exit', (code) => {

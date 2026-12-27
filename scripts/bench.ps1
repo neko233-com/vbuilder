@@ -7,7 +7,7 @@
   Runs geometry timing on all 17 translated tasks in bench/tasks, plus optional preview render timing on 5 tasks.
   Reports strict watertight + volume-parity pass status honestly (failures are kept in the report, never dropped).
 .PARAMETER Binary
-  vbuilder binary path (default build/bin/vbuilder or .exe on Windows).
+  vbuilder binary path (default build/bin/vbuilder-cli or .exe on Windows).
 .PARAMETER BobExe
   Optional path to Bob binary (Bndrwe/bob v1.1.1). Without it, only vbuilder timings are measured.
 .PARAMETER Iterations
@@ -32,7 +32,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Binary)) {
-    $Binary = Join-Path $repoRoot "build/bin/vbuilder"
+    $Binary = Join-Path $repoRoot "build/bin/vbuilder-cli"
     if ($IsWindows) { $Binary += ".exe" }
 }
 $Binary = (Resolve-Path $Binary).Path

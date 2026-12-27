@@ -1,0 +1,2832 @@
+// Static mesh reader only. No dependency graph evaluation, Python, linked files,
+// texture I/O or file-defined code. No Blender project writer.
+import "BlendFile.wang" as file;
+import "BlendPose.wang" as pose;
+import "BlendCatalog.wang" as catalog;
+import "BlendAnimExport.wang" as anim_export;
+import "Core.wang" as core;
+import "PolyMesh.wang" as poly;
+import "Modeling.wang" as modl;
+import "Subdiv.wang" as subdiv;
+import "BlenderOps.wang" as bops;
+import "BlendNodes.wang" as bnodes;
+import "BlendSkin.wang" as bskin;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+
+fn attr_type_name(t:int32) -> string {
+    if (t==0) { return "Bool"; }
+    if (t==1) { return "Int8"; }
+    if (t==2) { return "Int16_2D"; }
+    if (t==3) { return "Int32"; }
+    if (t==4) { return "Int32_2D"; }
+    if (t==5) { return "Float"; }
+    if (t==6) { return "Float2"; }
+    if (t==7) { return "Float3"; }
+    if (t==8) { return "Float4x4"; }
+    if (t==9) { return "ColorByte"; }
+    if (t==10) { return "ColorFloat"; }
+    if (t==11) { return "Quaternion"; }
+    if (t==12) { return "String"; }
+    return "Unknown_"+ToString(t);
+}
+
+fn attr_domain_name(d:int32) -> string {
+    if (d<0) { return "Auto"; }
+    if (d==0) { return "Point"; }
+    if (d==1) { return "Edge"; }
+    if (d==2) { return "Face"; }
+    if (d==3) { return "Corner"; }
+    if (d==4) { return "Curve"; }
+    if (d==5) { return "Instance"; }
+    if (d==6) { return "Layer"; }
+    return "Unknown_"+ToString(d);
+}
+
+fn attr_storage_name(s:int32) -> string {
+    if (s==0) { return "Array"; }
+    if (s==1) { return "Single"; }
+    return "Unknown_"+ToString(s);
+}
+
+fn attr_elem_size(t:int32) -> int32 {
+    if (t==0) { return 1; }
+    if (t==1) { return 1; }
+    if (t==2) { return 4; }
+    if (t==3) { return 4; }
+    if (t==4) { return 8; }
+    if (t==5) { return 4; }
+    if (t==6) { return 8; }
+    if (t==7) { return 12; }
+    if (t==8) { return 64; }
+    if (t==9) { return 4; }
+    if (t==10) { return 16; }
+    if (t==11) { return 16; }
+    return -1;
+}
+
+fn factor(a: file.Archive, base: int32, key: string, def: float64) -> float64 {
+    let p = a.field(base,key,4);
+    if (p >= 0) {
+        let v = a.real(p);
+        if (v >= 0.0 && v <= 1.0) { return v; }
+    }
+    return def;
+}
+
+// Core.Mesh has one material. Partition triangles in source order only when a
+// second slot is actually used; retain the source corner order and UV seams.
+class Surface {
+    part:core.Mesh;
+    slot:int32;
+    remap:Map<string,int32>;
+
+    pub fn triangle(m:core.Mesh,t:int32) {
+        for k in (3*t)..(3*t+3) {
+            let v=m.tris.Get(k);
+            let key=ToString(v);
+            if (!self.remap.Has(key)) {
+                let out=self.part.add_vert(m.x.Get(v),m.y.Get(v),m.z.Get(v));
+                self.remap.Set(key,out);
+            }
+            self.part.tris.Push(self.remap.Get(key));
+            if (m.has_uv) { self.part.add_corner_uv(m.uvu.Get(k),m.uvv.Get(k)); }
+        }
+    }
+
+    pub fn assign(a:file.Archive,owner:int32,me:int32,object_id:int32,ob:int32) -> bool {
+        var slots=a.resolve(owner,a.field(me,"Mesh.mat",a.ptr));
+        let flags=a.array(a.resolve(object_id,a.field(ob,"Object.matbits",a.ptr)),self.slot+1,1);
+        if (flags>=0 && a.data[flags+self.slot]!=0) {
+            slots=a.resolve(object_id,a.field(ob,"Object.mat",a.ptr));
+        }
+        let p=a.array(slots,self.slot+1,a.ptr);
+        if (p<0) { return false; }
+        let mab=a.resolve(-1,p+self.slot*a.ptr);
+        let ma=a.typed(mab,"Material");
+        if (ma<0) { return false; }
+        let label=catalog.label(a,ma,"Material","MA");
+        if (label!="") { self.part.mat_name=label; }
+        self.part.r=factor(a,ma,"Material.r",self.part.r);
+        self.part.g=factor(a,ma,"Material.g",self.part.g);
+        self.part.b=factor(a,ma,"Material.b",self.part.b);
+        self.part.metallic=factor(a,ma,"Material.metallic",self.part.metallic);
+        self.part.roughness=factor(a,ma,"Material.roughness",self.part.roughness);
+        let ng=bnodes.parse(a,mab,ma);
+        if (ng.status=="parsed") {
+            if (ng.has_base_color) { self.part.r=ng.base_r; self.part.g=ng.base_g; self.part.b=ng.base_b; }
+            if (ng.has_metallic) { self.part.metallic=ng.metallic; }
+            if (ng.has_roughness) { self.part.roughness=ng.roughness; }
+        }
+        return true;
+    }
+}
+
+fn surface(name:string,slot:int32) -> Surface {
+    return new Surface {part:core.new_mesh(name),slot:slot,remap:Map.New()};
+}
+
+// Layouts vary even within a release: MVert/MLoop/MPoly arrays in older
+// projects, packed position and corner attributes plus face offsets in newer ones.
+class Layout {
+    nv: int32; nc: int32; nf: int32;
+    pos: int32; vs: int32;
+    corner: int32; cs: int32;
+    uv: int32; us: int32;
+    face: int32; fs: int32; counts: int32;
+    slot_count:int32; slot_offset:int32; slot_step:int32; modern_slot:bool;
+    slots:List<int32>; mixed:bool;
+    attr_rows:json; color_layer:json; attr_count:int32; attr_decoded:int32; attr_skipped:int32;
+
+    fn legacy(a: file.Archive, at: int32, t: string) {
+        let base = a.typed(at,t);
+        let step = a.stride(t);
+        if (base < 0) { return; }
+        if (t == "MVert" && a.array(at,self.nv,step) >= 0) {
+            self.pos = a.field(base,"MVert.co",12); self.vs = step;
+        }
+        if (t == "MLoop" && a.array(at,self.nc,step) >= 0) {
+            self.corner = a.field(base,"MLoop.v",4); self.cs = step;
+        }
+        if (t == "MPoly" && a.array(at,self.nf,step) >= 0) {
+            let counts = a.field(base,"MPoly.totloop",4);
+            if (counts >= 0) {
+                self.face = a.field(base,"MPoly.loopstart",4); self.fs = step; self.counts = counts;
+                if (!self.modern_slot) {
+                    self.slot_offset=a.either(base,"MPoly.mat_nr","MPoly.mat_nr_legacy",2);
+                    self.slot_step=step;
+                }
+            }
+        }
+        if (t == "MLoopUV" && self.uv < 0 && a.array(at,self.nc,step) >= 0) {
+            self.uv = a.field(base,"MLoopUV.uv",8); self.us = step;
+        }
+    }
+
+    fn layers(a: file.Archive, owner: int32, domain: int32, cd: int32) -> string {
+        if (cd < 0) { return ""; }
+        let count = a.num(a.field(cd,"CustomData.totlayer",4));
+        if (count == 0) { return ""; }
+        let bi = a.resolve(owner,a.field(cd,"CustomData.layers",a.ptr));
+        let step = a.stride("CustomDataLayer");
+        let layers = a.array(bi,count,step);
+        if (count < 0 || count > 4096 || layers < 0 || a.typed(bi,"CustomDataLayer") < 0) {
+            return "invalid CustomData layer array";
+        }
+        for i in 0..count {
+            let row = layers + step*i;
+            let kind = a.num(a.field(row,"CustomDataLayer.type",4));
+            let name_at = a.field(row,"CustomDataLayer.name",1);
+            var name = "";
+            if (name_at >= 0) { name = a.name(name_at,a.widths.Get("CustomDataLayer.name")); }
+            let data = a.resolve(owner,a.field(row,"CustomDataLayer.data",a.ptr));
+            if (domain == 0) {
+                if (kind == 0) { self.legacy(a,data,"MVert"); }
+                if (name == "position" && kind == 48) {
+                    self.pos = a.array(data,self.nv,12); self.vs = 12;
+                }
+            } else if (domain == 1) {
+                if (kind == 26) { self.legacy(a,data,"MLoop"); }
+                if (kind == 16) { self.legacy(a,data,"MLoopUV"); }
+                if (name == ".corner_vert" && kind == 11) {
+                    self.corner = a.array(data,self.nc,4); self.cs = 4;
+                }
+                if (kind == 49 && self.uv < 0 && !name.StartsWith(".")) {
+                    self.uv = a.array(data,self.nc,8); self.us = 8;
+                }
+            } else if (kind == 25) { self.legacy(a,data,"MPoly"); }
+            else if (kind==11 && name=="material_index" && self.slot_count>1) {
+                self.slot_offset=a.array(data,self.nf,4);
+                self.slot_step=4; self.modern_slot=true;
+                if (self.slot_offset<0) { return "invalid face material array"; }
+            }
+        }
+        return "";
+    }
+
+    fn attr_components(t:int32) -> int32 {
+        if (t==2) { return 2; }
+        if (t==4) { return 2; }
+        if (t==6) { return 2; }
+        if (t==7) { return 3; }
+        if (t==8) { return 16; }
+        if (t==9) { return 4; }
+        if (t==10) { return 4; }
+        if (t==11) { return 4; }
+        if (t==0 || t==1 || t==3 || t==5) { return 1; }
+        return 0;
+    }
+
+    fn decode_attr(a:file.Archive, owner:int32, row_base:int32, name:string, dtype:int32, dom:int32) {
+        self.attr_count+=1;
+        let row=Json.Object();
+        var storage=0;
+        if (a.offsets.Has("Attribute.storage_type")) {
+            let sp=a.field(row_base,"Attribute.storage_type",1);
+            if (sp>=0 && sp<a.data.Len()) { storage=a.data[sp] as int32; }
+        }
+        Json.Set(row,"name",Json.FromString(name));
+        Json.Set(row,"domain",j.idx(dom));
+        Json.Set(row,"domain_name",Json.FromString(attr_domain_name(dom)));
+        Json.Set(row,"data_type",j.idx(dtype));
+        Json.Set(row,"data_type_name",Json.FromString(attr_type_name(dtype)));
+        Json.Set(row,"storage_type",j.idx(storage));
+        Json.Set(row,"storage_type_name",Json.FromString(attr_storage_name(storage)));
+        Json.Set(row,"count",j.idx(0));
+        Json.Set(row,"element_size",j.idx(attr_elem_size(dtype)));
+        Json.Set(row,"decoded_elements",j.idx(0));
+        Json.Set(row,"sample",Json.Array());
+        Json.Set(row,"truncated",Json.FromBool(false));
+        Json.Set(row,"supported",Json.FromBool(false));
+        Json.Set(row,"internal",Json.FromBool(name.StartsWith(".") || name=="position" || name=="material_index"));
+        Json.Set(row,"status",Json.FromString("skipped"));
+        Json.Set(row,"note",Json.FromString(""));
+        if (dtype==12) {
+            Json.Set(row,"note",Json.FromString("String attribute values are metadata only; arrays are not decoded."));
+            self.attr_skipped+=1;
+            Json.Push(self.attr_rows,row);
+            return;
+        }
+        let elem=attr_elem_size(dtype);
+        let comps=self.attr_components(dtype);
+        if (elem<=0 || comps<=0) {
+            Json.Set(row,"note",Json.FromString("Unsupported attribute data type "+attr_type_name(dtype)+"; metadata only."));
+            self.attr_skipped+=1;
+            Json.Push(self.attr_rows,row);
+            return;
+        }
+        let data_ptr=a.field(row_base,"Attribute.data",a.ptr);
+        if (data_ptr<0 || a.empty_ptr(data_ptr)) {
+            Json.Set(row,"note",Json.FromString("Attribute data pointer is empty."));
+            self.attr_skipped+=1;
+            Json.Push(self.attr_rows,row);
+            return;
+        }
+        let db=resolve_data(a,owner,data_ptr);
+        if (db<0) {
+            Json.Set(row,"note",Json.FromString("Attribute data block is unresolved."));
+            self.attr_skipped+=1;
+            Json.Push(self.attr_rows,row);
+            return;
+        }
+        let dstruct=a.structure(db);
+        let dbase=a.blocks.Get(db).start;
+        var single=storage==1;
+        if (dstruct=="AttributeSingle") { single=true; }
+        var raw_start=-1; var raw_size=0;
+        var count=0;
+        if (dstruct=="AttributeArray") {
+            let rp=a.field(dbase,"AttributeArray.data",a.ptr);
+            if (rp>=0 && !a.empty_ptr(rp)) {
+                let rb=resolve_data(a,owner,rp);
+                if (rb>=0) { raw_start=a.blocks.Get(rb).start; raw_size=a.blocks.Get(rb).size; }
+            }
+            if (a.offsets.Has("AttributeArray.is_single")) {
+                let sp=a.field(dbase,"AttributeArray.is_single",1);
+                if (sp>=0 && sp<a.data.Len() && a.data[sp]!=0) { single=true; }
+            }
+            if (!single) {
+                if (a.offsets.Has("AttributeArray.size") && a.widths.Get("AttributeArray.size")>=8) {
+                    let sp=a.field(dbase,"AttributeArray.size",8);
+                    if (sp>=0) {
+                        let lo=a.num(sp); let hi=a.num(sp+4);
+                        if (hi==0 && lo>=0) { count=lo; }
+                    }
+                } else if (a.offsets.Has("AttributeArray.size_lo")) {
+                    let sp=a.field(dbase,"AttributeArray.size_lo",4);
+                    let hp=a.field(dbase,"AttributeArray.size_hi",4);
+                    if (sp>=0) {
+                        let lo=a.num(sp); var hi=0;
+                        if (hp>=0) { hi=a.num(hp); }
+                        if (hi==0 && lo>=0) { count=lo; }
+                    }
+                }
+            }
+        } else if (dstruct=="AttributeSingle") {
+            let rp=a.field(dbase,"AttributeSingle.data",a.ptr);
+            if (rp>=0 && !a.empty_ptr(rp)) {
+                let rb=resolve_data(a,owner,rp);
+                if (rb>=0) { raw_start=a.blocks.Get(rb).start; raw_size=a.blocks.Get(rb).size; }
+            }
+        } else {
+            raw_start=dbase; raw_size=a.blocks.Get(db).size;
+        }
+        if (single) {
+            storage=1;
+            Json.Set(row,"storage_type",j.idx(1));
+            Json.Set(row,"storage_type_name",Json.FromString("Single"));
+            if (count<=0) { count=1; }
+        }
+        if (raw_start<0 || raw_size<elem) {
+            Json.Set(row,"count",j.idx(count));
+            Json.Set(row,"note",Json.FromString("Attribute raw array is unavailable or smaller than one element."));
+            self.attr_skipped+=1;
+            Json.Push(self.attr_rows,row);
+            return;
+        }
+        if (count<=0) { count=raw_size/elem; }
+        if (count>raw_size/elem) { count=raw_size/elem; }
+        if (count>10000000) {
+            Json.Set(row,"note",Json.FromString("Attribute count exceeds the scoped 10,000,000 element decode bound."));
+            count=10000000;
+        }
+        Json.Set(row,"count",j.idx(count));
+        let sample=Json.Array();
+        var decoded=0;
+        for ei in 0..count {
+            if (sample.Len()+comps>32) { break; }
+            let p=raw_start+ei*elem;
+            if (p+elem>raw_start+raw_size) { break; }
+            if (dtype==0) {
+                Json.Push(sample,Json.FromF64(a.data[p] as float64));
+            } else if (dtype==1) {
+                Json.Push(sample,Json.FromF64(a.data[p] as float64));
+            } else if (dtype==2) {
+                Json.Push(sample,Json.FromF64(a.short(p) as float64));
+                Json.Push(sample,Json.FromF64(a.short(p+2) as float64));
+            } else if (dtype==3) {
+                Json.Push(sample,Json.FromF64(a.num(p) as float64));
+            } else if (dtype==4) {
+                Json.Push(sample,Json.FromF64(a.num(p) as float64));
+                Json.Push(sample,Json.FromF64(a.num(p+4) as float64));
+            } else if (dtype==5) {
+                Json.Push(sample,Json.FromF64(a.real(p)));
+            } else if (dtype==6) {
+                Json.Push(sample,Json.FromF64(a.real(p)));
+                Json.Push(sample,Json.FromF64(a.real(p+4)));
+            } else if (dtype==7) {
+                Json.Push(sample,Json.FromF64(a.real(p)));
+                Json.Push(sample,Json.FromF64(a.real(p+4)));
+                Json.Push(sample,Json.FromF64(a.real(p+8)));
+            } else if (dtype==8) {
+                for c in 0..16 { Json.Push(sample,Json.FromF64(a.real(p+c*4))); }
+            } else if (dtype==9) {
+                for c in 0..4 { Json.Push(sample,Json.FromF64(a.data[p+c] as float64)); }
+            } else if (dtype==10 || dtype==11) {
+                for c in 0..4 { Json.Push(sample,Json.FromF64(a.real(p+c*4))); }
+            }
+            decoded+=1;
+        }
+        Json.Set(row,"sample",sample);
+        Json.Set(row,"decoded_elements",j.idx(decoded));
+        Json.Set(row,"truncated",Json.FromBool(decoded<count));
+        Json.Set(row,"supported",Json.FromBool(true));
+        Json.Set(row,"status",Json.FromString("decoded"));
+        Json.Set(row,"note",Json.FromString("Decoded first "+ToString(decoded)+" of "+ToString(count)+" elements into bounded numeric sample."));
+        self.attr_decoded+=1;
+        if (dtype==9 || dtype==10) {
+            if (Json.Type(self.color_layer)!="object") {
+                self.color_layer=jcopy(row);
+            }
+        }
+        Json.Push(self.attr_rows,row);
+    }
+
+    // Blender 5.x stores mesh data in Mesh.attribute_storage (an embedded
+    // AttributeStorage with an array of Attribute descriptors pointing to
+    // AttributeArray -> raw_data blocks) instead of legacy CustomData layers.
+    fn storage_layers(a: file.Archive, owner: int32, me: int32) -> string {
+        if (!a.offsets.Has("AttributeStorage.dna_attributes_num")) { return ""; }
+        let store = a.field(me,"Mesh.attribute_storage",8);
+        if (store < 0) { return ""; }
+        let count = a.int_field(store,"AttributeStorage.dna_attributes_num",4,0);
+        if (count <= 0) { return ""; }
+        if (count > 4096) { return "invalid AttributeStorage attribute count"; }
+        let array_ptr = a.field(store,"AttributeStorage.dna_attributes",a.ptr);
+        if (array_ptr < 0) { return "invalid AttributeStorage layout"; }
+        let bi = a.resolve(owner,array_ptr);
+        let step = a.stride("Attribute");
+        let rows = a.array(bi,count,step);
+        if (rows < 0 || a.typed(bi,"Attribute") < 0) { return "invalid Attribute array"; }
+        for i in 0..count {
+            let row = rows + step*i;
+            let name_at = a.field(row,"Attribute.name",a.ptr);
+            let name_bi = a.resolve(owner,name_at);
+            var name = "";
+            if (name_bi >= 0) {
+                let nb = a.blocks.Get(name_bi);
+                if (nb.size > 0 && nb.size <= 512) { name = a.name(nb.start,nb.size); }
+            }
+            let dtype_at = a.field(row,"Attribute.data_type",2);
+            let dom_at = a.field(row,"Attribute.domain",1);
+            if (dtype_at < 0 || dom_at < 0) { return "invalid Attribute layout"; }
+            let dtype = a.short(dtype_at);
+            let dom = a.data[dom_at] as int32;
+            self.decode_attr(a,owner,row,name,dtype,dom);
+            // Only position, corner indices, UV and face material need to be
+            // decoded here; other attributes (selection flags, edge data etc.)
+            // may use AttributeSingle storage and never affect static import.
+            if (name == "position" && dtype == 7 && dom == 0) {
+                let aa = a.resolve(owner,a.field(row,"Attribute.data",a.ptr));
+                let aa_start = a.typed(aa,"AttributeArray");
+                if (aa_start < 0) { return "invalid position AttributeArray"; }
+                let raw = a.resolve(owner,a.field(aa_start,"AttributeArray.data",a.ptr));
+                self.pos = a.array(raw,self.nv,12);
+                if (self.pos < 0) { return "invalid position attribute"; }
+                self.vs = 12;
+            } else if (name == ".corner_vert" && dtype == 3 && dom == 3) {
+                let aa = a.resolve(owner,a.field(row,"Attribute.data",a.ptr));
+                let aa_start = a.typed(aa,"AttributeArray");
+                if (aa_start < 0) { return "invalid corner AttributeArray"; }
+                let raw = a.resolve(owner,a.field(aa_start,"AttributeArray.data",a.ptr));
+                self.corner = a.array(raw,self.nc,4);
+                if (self.corner < 0) { return "invalid corner vertex attribute"; }
+                self.cs = 4;
+            } else if (dtype == 6 && dom == 3 && self.uv < 0 && !name.StartsWith(".")) {
+                let aa = a.resolve(owner,a.field(row,"Attribute.data",a.ptr));
+                let aa_start = a.typed(aa,"AttributeArray");
+                if (aa_start < 0) { continue; }
+                let raw = a.resolve(owner,a.field(aa_start,"AttributeArray.data",a.ptr));
+                let uv = a.array(raw,self.nc,8);
+                if (uv >= 0) { self.uv = uv; self.us = 8; }
+            } else if (name == "material_index" && dtype == 3 && dom == 2 && self.slot_count > 1) {
+                let aa = a.resolve(owner,a.field(row,"Attribute.data",a.ptr));
+                let aa_start = a.typed(aa,"AttributeArray");
+                if (aa_start < 0) { return "invalid material_index AttributeArray"; }
+                let raw = a.resolve(owner,a.field(aa_start,"AttributeArray.data",a.ptr));
+                self.slot_offset = a.array(raw,self.nf,4);
+                if (self.slot_offset < 0) { return "invalid face material array"; }
+                self.slot_step = 4;
+                self.modern_slot = true;
+            }
+        }
+        return "";
+    }
+
+    pub fn locate(a: file.Archive, owner: int32, me: int32) -> string {
+        self.legacy(a,a.resolve(owner,a.field(me,"Mesh.mvert",a.ptr)),"MVert");
+        self.legacy(a,a.resolve(owner,a.field(me,"Mesh.mloop",a.ptr)),"MLoop");
+        self.legacy(a,a.resolve(owner,a.field(me,"Mesh.mpoly",a.ptr)),"MPoly");
+        self.legacy(a,a.resolve(owner,a.field(me,"Mesh.mloopuv",a.ptr)),"MLoopUV");
+        let sz = a.stride("CustomData");
+        let v = self.layers(a,owner,0,a.either(me,"Mesh.vdata","Mesh.vert_data",sz));
+        if (v != "") { return v; }
+        let c = self.layers(a,owner,1,a.either(me,"Mesh.ldata","Mesh.corner_data",sz));
+        if (c != "") { return c; }
+        let f = self.layers(a,owner,2,a.either(me,"Mesh.pdata","Mesh.face_data",sz));
+        if (f != "") { return f; }
+        let st = self.storage_layers(a,owner,me);
+        if (st != "") { return st; }
+        let offsets = a.resolve(owner,a.either(me,"Mesh.poly_offset_indices","Mesh.face_offset_indices",a.ptr));
+        if (offsets >= 0) {
+            self.face = a.array(offsets,self.nf+1,4); self.fs = 4; self.counts = -1;
+        }
+        if (self.pos < 0 || self.corner < 0 || self.face < 0) { return "missing or unsupported position, corner or face data"; }
+        return "";
+    }
+
+    fn emit(a: file.Archive, m: core.Mesh, flip: bool, i: int32, j: int32, k: int32) {
+        var b = j; var c = k;
+        if (flip) { b = k; c = j; }
+        m.add_tri(a.num(self.corner+i*self.cs),a.num(self.corner+b*self.cs),a.num(self.corner+c*self.cs));
+        if (self.uv >= 0) {
+            m.add_corner_uv(a.real(self.uv+i*self.us),1.0-a.real(self.uv+i*self.us+4));
+            m.add_corner_uv(a.real(self.uv+b*self.us),1.0-a.real(self.uv+b*self.us+4));
+            m.add_corner_uv(a.real(self.uv+c*self.us),1.0-a.real(self.uv+c*self.us+4));
+        }
+    }
+
+    pub fn build(a: file.Archive, object: int32, m: core.Mesh) -> string {
+        let t = pose.world(a,object);
+        if (t.error != "") { return t.error; }
+        let flip = t.mirrored();
+        for i in 0..self.nv {
+            let v = t.point(pose.vec(a,self.pos+i*self.vs));
+            if (!pose.finite(v.x) || !pose.finite(v.y) || !pose.finite(v.z)) { return "invalid transformed vertex"; }
+            m.add_vert(v.x,v.y,v.z);
+        }
+        var start: int32 = 0;
+        for f in 0..self.nf {
+            if (a.num(self.face+f*self.fs) != start) { return "invalid face offset"; }
+            var count: int32 = 0;
+            if (self.counts >= 0) { count = a.num(self.counts+f*self.fs); }
+            else { count = a.num(self.face+(f+1)*self.fs)-start; }
+            if (count < 3 || count > 1024 || count > self.nc-start) { return "invalid or oversized polygon"; }
+            for k in start..(start+count) {
+                let index = a.num(self.corner+k*self.cs);
+                if (index < 0 || index >= self.nv) { return "corner vertex index out of range"; }
+                if (self.uv >= 0) {
+                    let u = self.uv+k*self.us;
+                    if (!pose.finite(a.real(u)) || !pose.finite(a.real(u+4))) { return "invalid corner UV"; }
+                }
+            }
+            if (count == 3) { self.emit(a,m,flip,start,start+1,start+2); }
+            else {
+                // Triangulate in corner space so UV seams survive the split.
+                let polygon = poly.new_poly();
+                let ids: List<int32> = List.New();
+                for k in 0..count {
+                    let v = a.num(self.corner+(start+k)*self.cs);
+                    ids.Push(polygon.add_vert(m.x.Get(v),m.y.Get(v),m.z.Get(v)));
+                }
+                let tris = poly.ear_clip(polygon,ids);
+                for j in 0..(tris.Len()/3) {
+                    self.emit(a,m,flip,start+tris.Get(j*3),start+tris.Get(j*3+1),start+tris.Get(j*3+2));
+                }
+            }
+            if (self.slot_count>1 && self.slot_offset>=0) {
+                let p=self.slot_offset+f*self.slot_step;
+                var slot=a.short(p);
+                if (self.modern_slot) { slot=a.num(p); }
+                if (slot<0 || slot>=self.slot_count) { return "face material index out of range"; }
+                if (self.slots.Len()>0 && slot!=self.slots.Get(0)) { self.mixed=true; }
+                for k in 0..(count-2) { self.slots.Push(slot); }
+            }
+            start += count;
+        }
+        if (start != self.nc) { return "unassigned mesh corners"; }
+        return "";
+    }
+
+    // Object-local base mesh used when a supported modifier stack is evaluated
+    // before the object world transform is baked in.
+    pub fn build_local(a: file.Archive, m: core.Mesh) -> string {
+        for i in 0..self.nv {
+            let v = pose.vec(a,self.pos+i*self.vs);
+            if (!pose.finite(v.x) || !pose.finite(v.y) || !pose.finite(v.z)) { return "invalid vertex"; }
+            m.add_vert(v.x,v.y,v.z);
+        }
+        var start: int32 = 0;
+        for f in 0..self.nf {
+            if (a.num(self.face+f*self.fs) != start) { return "invalid face offset"; }
+            var count: int32 = 0;
+            if (self.counts >= 0) { count = a.num(self.counts+f*self.fs); }
+            else { count = a.num(self.face+(f+1)*self.fs)-start; }
+            if (count < 3 || count > 1024 || count > self.nc-start) { return "invalid or oversized polygon"; }
+            for k in start..(start+count) {
+                let index = a.num(self.corner+k*self.cs);
+                if (index < 0 || index >= self.nv) { return "corner vertex index out of range"; }
+                if (self.uv >= 0) {
+                    let u = self.uv+k*self.us;
+                    if (!pose.finite(a.real(u)) || !pose.finite(a.real(u+4))) { return "invalid corner UV"; }
+                }
+            }
+            if (count == 3) { self.emit(a,m,false,start,start+1,start+2); }
+            else {
+                let polygon = poly.new_poly();
+                let ids: List<int32> = List.New();
+                for k in 0..count {
+                    let v = a.num(self.corner+(start+k)*self.cs);
+                    ids.Push(polygon.add_vert(m.x.Get(v),m.y.Get(v),m.z.Get(v)));
+                }
+                let tris = poly.ear_clip(polygon,ids);
+                for j in 0..(tris.Len()/3) {
+                    self.emit(a,m,false,start+tris.Get(j*3),start+tris.Get(j*3+1),start+tris.Get(j*3+2));
+                }
+            }
+            if (self.slot_count>1 && self.slot_offset>=0) {
+                let p=self.slot_offset+f*self.slot_step;
+                var slot=a.short(p);
+                if (self.modern_slot) { slot=a.num(p); }
+                if (slot<0 || slot>=self.slot_count) { return "face material index out of range"; }
+                if (self.slots.Len()>0 && slot!=self.slots.Get(0)) { self.mixed=true; }
+                for k in 0..(count-2) { self.slots.Push(slot); }
+            }
+            start += count;
+        }
+        if (start != self.nc) { return "unassigned mesh corners"; }
+        return "";
+    }
+}
+
+fn jbool(v:bool) -> string {
+    if (v) { return "true"; }
+    return "false";
+}
+
+fn jcopy(v:json) -> json {
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn label_of(a:file.Archive, block_index:int32, prefix:string) -> string {
+    return catalog.raw_label(a,block_index,prefix);
+}
+
+fn resolve_data(a:file.Archive, owner:int32, p:int32) -> int32 {
+    let bi=a.resolve(owner,p);
+    if (bi>=0) { return bi; }
+    return a.resolve(-1,p);
+}
+
+fn int_field_any(a:file.Archive, base:int32, id:string, fallback:int32) -> int32 {
+    if (!a.offsets.Has(id)) { return fallback; }
+    let w=a.widths.Get(id);
+    if (w>=4) { return a.int_field(base,id,4,fallback); }
+    if (w>=2) { return a.int_field(base,id,2,fallback); }
+    if (w==1) {
+        let p=a.field(base,id,1);
+        if (p>=0 && p<a.data.Len()) { return a.data[p] as int32; }
+    }
+    return fallback;
+}
+
+fn leaf_name(path:string) -> string {
+    if (path=="") { return ""; }
+    let norm=files.normalize_sep(path);
+    let parts=norm.Split("/");
+    return parts.Get(parts.Len()-1);
+}
+
+fn field_vec3(a:file.Archive, base:int32, id:string) -> json {
+    if (!a.offsets.Has(id) || a.widths.Get(id)<12) { return Json.Null(); }
+    let p=a.field(base,id,12);
+    if (p<0) { return Json.Null(); }
+    let out=Json.Array();
+    Json.Push(out,Json.FromF64(a.real(p)));
+    Json.Push(out,Json.FromF64(a.real(p+4)));
+    Json.Push(out,Json.FromF64(a.real(p+8)));
+    return out;
+}
+
+fn object_kind_name(code:int32) -> string {
+    if (code==1) { return "mesh"; }
+    if (code==25) { return "armature"; }
+    if (code==11) { return "camera"; }
+    if (code==10) { return "light"; }
+    if (code==2) { return "curve"; }
+    if (code==3) { return "surface"; }
+    if (code==4) { return "font"; }
+    if (code==5) { return "metaball"; }
+    if (code==22) { return "lattice"; }
+    if (code==0) { return "empty"; }
+    return "other";
+}
+
+fn modifier_type_name(code:int32) -> string {
+    if (code==1) { return "Subsurf"; }
+    if (code==2) { return "Lattice"; }
+    if (code==3) { return "Curve"; }
+    if (code==4) { return "Build"; }
+    if (code==5) { return "Mirror"; }
+    if (code==6) { return "Decimate"; }
+    if (code==7) { return "Wave"; }
+    if (code==8) { return "Armature"; }
+    if (code==9) { return "Hook"; }
+    if (code==10) { return "Softbody"; }
+    if (code==11) { return "Boolean"; }
+    if (code==12) { return "Array"; }
+    if (code==13) { return "EdgeSplit"; }
+    if (code==14) { return "Displace"; }
+    if (code==15) { return "UVProject"; }
+    if (code==16) { return "Smooth"; }
+    if (code==17) { return "Cast"; }
+    if (code==18) { return "MeshDeform"; }
+    if (code==19) { return "ParticleSystem"; }
+    if (code==20) { return "ParticleInstance"; }
+    if (code==21) { return "Explode"; }
+    if (code==22) { return "Cloth"; }
+    if (code==23) { return "Collision"; }
+    if (code==24) { return "Bevel"; }
+    if (code==25) { return "Shrinkwrap"; }
+    if (code==26) { return "Fluidsim"; }
+    if (code==27) { return "Mask"; }
+    if (code==28) { return "SimpleDeform"; }
+    if (code==29) { return "Multires"; }
+    if (code==30) { return "Surface"; }
+    if (code==31) { return "Smoke"; }
+    if (code==32) { return "ShapeKey"; }
+    if (code==33) { return "Solidify"; }
+    if (code==34) { return "Screw"; }
+    if (code==35) { return "Warp"; }
+    if (code==36) { return "WeightedNormal"; }
+    if (code<0) { return "Unknown"; }
+    return "Unknown_"+ToString(code);
+}
+
+fn modifier_struct_type(stype:string) -> string {
+    if (stype=="SubsurfModifierData" || stype=="SubdivisionModifierData" || stype=="SubdivisionSurfaceModifierData" || stype=="SurfaceSubdivisionModifierData") { return "Subsurf"; }
+    if (stype=="MirrorModifierData") { return "Mirror"; }
+    if (stype=="ArrayModifierData") { return "Array"; }
+    if (stype=="BevelModifierData") { return "Bevel"; }
+    if (stype=="SolidifyModifierData") { return "Solidify"; }
+    if (stype=="SmoothModifierData") { return "Smooth"; }
+    if (stype=="DecimateModifierData") { return "Decimate"; }
+    if (stype=="ArmatureModifierData") { return "Armature"; }
+    if (stype=="DisplaceModifierData") { return "Displace"; }
+    return "";
+}
+
+fn float_field_any(a:file.Archive, base:int32, left:string, right:string, def:float64) -> float64 {
+    var id=left;
+    if (!a.offsets.Has(id) && right!="") { id=right; }
+    if (!a.offsets.Has(id) || a.widths.Get(id)<4) { return def; }
+    return a.float_field(base,id,def);
+}
+
+fn image_row(a:file.Archive, block_index:int32) -> json {
+    let row=Json.Object();
+    let start=a.blocks.Get(block_index).start;
+    let name=label_of(a,block_index,"IM");
+    var path=a.text_field(start,"Image.filepath");
+    if (path=="") { path=a.text_field(start,"Image.filepath_raw"); }
+    let packed=a.list_nonempty_field(start,"Image.packedfiles") || a.nonempty_field_ptr(start,"Image.packedfile");
+    let source=int_field_any(a,start,"Image.source",-1);
+    let external=path!="" && !packed;
+    let no_file=path=="" && !packed && source>=0 && source!=2;
+    let missing=(path=="" && !packed && !no_file) || (name=="" && path=="");
+    Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"block",j.idx(block_index));
+    Json.Set(row,"path",Json.FromString(path));
+    Json.Set(row,"filename",Json.FromString(leaf_name(path)));
+    Json.Set(row,"packed",Json.FromBool(packed));
+    Json.Set(row,"embedded",Json.FromBool(packed));
+    Json.Set(row,"external",Json.FromBool(external));
+    Json.Set(row,"missing",Json.FromBool(missing));
+    Json.Set(row,"no_file",Json.FromBool(no_file));
+    if (source>=0) { Json.Set(row,"source",j.idx(source)); }
+    return row;
+}
+
+fn texture_row(a:file.Archive, block_index:int32) -> json {
+    let row=Json.Object();
+    let name=label_of(a,block_index,"TE");
+    Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"block",j.idx(block_index));
+    var base=a.typed(block_index,"Tex");
+    if (base<0) { base=a.typed(block_index,"Texture"); }
+    var image:json=Json.Null();
+    if (base>=0) {
+        var ip=a.field(base,"Tex.ima",a.ptr);
+        if (ip<0) { ip=a.field(base,"Texture.ima",a.ptr); }
+        if (ip<0) { ip=a.field(base,"Tex.image",a.ptr); }
+        if (ip>=0 && !a.empty_ptr(ip)) {
+            let ibi=a.resolve(-1,ip);
+            if (ibi>=0) { image=image_row(a,ibi); }
+        }
+    }
+    let has_image=Json.Type(image)=="object";
+    Json.Set(row,"image",image);
+    let image_name=j.text(image,"name");
+    let image_path=j.text(image,"path");
+    let embedded=j.flag(image,"embedded");
+    let external=j.flag(image,"external");
+    let missing=!has_image || j.flag(image,"missing");
+    Json.Set(row,"image_name",Json.FromString(image_name));
+    Json.Set(row,"image_path",Json.FromString(image_path));
+    Json.Set(row,"embedded",Json.FromBool(embedded));
+    Json.Set(row,"external",Json.FromBool(external));
+    Json.Set(row,"missing",Json.FromBool(missing));
+    if (missing) { Json.Set(row,"reason",Json.FromString("texture has no readable image reference")); }
+    return row;
+}
+
+fn mtex_link(a:file.Archive, base:int32, slot:int32) -> json {
+    let row=Json.Object();
+    Json.Set(row,"slot",j.idx(slot));
+    let mapto=int_field_any(a,base,"MTex.mapto",-1);
+    if (mapto>=0) { Json.Set(row,"mapto",j.idx(mapto)); }
+    var tp=a.field(base,"MTex.tex",a.ptr);
+    if (tp<0) { tp=a.field(base,"MTex.image",a.ptr); }
+    if (tp<0 || a.empty_ptr(tp)) {
+        Json.Set(row,"texture",Json.FromString(""));
+        Json.Set(row,"image_name",Json.FromString(""));
+        Json.Set(row,"image_path",Json.FromString(""));
+        Json.Set(row,"external",Json.FromBool(false));
+        Json.Set(row,"embedded",Json.FromBool(false));
+        Json.Set(row,"missing",Json.FromBool(true));
+        Json.Set(row,"reason",Json.FromString("texture slot has no texture reference"));
+        return row;
+    }
+    let tbi=a.resolve(-1,tp);
+    if (tbi<0) {
+        Json.Set(row,"texture",Json.FromString(""));
+        Json.Set(row,"image_name",Json.FromString(""));
+        Json.Set(row,"image_path",Json.FromString(""));
+        Json.Set(row,"external",Json.FromBool(false));
+        Json.Set(row,"embedded",Json.FromBool(false));
+        Json.Set(row,"missing",Json.FromBool(true));
+        Json.Set(row,"reason",Json.FromString("unresolved texture reference"));
+        return row;
+    }
+    let trow=texture_row(a,tbi);
+    Json.Set(row,"texture_block",j.idx(tbi));
+    Json.Set(row,"texture",jcopy(Json.Get(trow,"name")));
+    Json.Set(row,"texture_image",jcopy(Json.Get(trow,"image")));
+    Json.Set(row,"image_name",jcopy(Json.Get(trow,"image_name")));
+    Json.Set(row,"image_path",jcopy(Json.Get(trow,"image_path")));
+    Json.Set(row,"external",jcopy(Json.Get(trow,"external")));
+    Json.Set(row,"embedded",jcopy(Json.Get(trow,"embedded")));
+    Json.Set(row,"missing",jcopy(Json.Get(trow,"missing")));
+    if (j.flag(trow,"missing")) { Json.Set(row,"reason",Json.FromString(j.text(trow,"reason"))); }
+    return row;
+}
+
+fn material_links(a:file.Archive, ma_block:int32, ma:int32) -> json {
+    let out=Json.Array();
+    if (!a.offsets.Has("Material.mtex")) { return out; }
+    let width=a.field_width("Material.mtex");
+    if (width<=0) { return out; }
+    let pos=a.field(ma,"Material.mtex",1);
+    if (pos<0) { return out; }
+    let ptr=a.ptr;
+    let list_stride=a.stride("ListBase");
+    var handled=false;
+    if (list_stride>0 && width==list_stride) {
+        let first=a.field(pos,"ListBase.first",ptr);
+        if (first>=0) {
+            var cursor=first;
+            let seen:Map<string,bool> =Map.New();
+            var slot:int32=0;
+            while (!a.empty_ptr(cursor) && slot<128) {
+                let bi=resolve_data(a,ma_block,cursor);
+                if (bi<0 || seen.Has(ToString(bi))) {
+                    let row=Json.Object();
+                    Json.Set(row,"slot",j.idx(slot));
+                    Json.Set(row,"texture",Json.FromString(""));
+                    Json.Set(row,"missing",Json.FromBool(true));
+                    Json.Set(row,"reason",Json.FromString("unresolved or cyclic texture chain"));
+                    Json.Push(out,row);
+                    break;
+                }
+                seen.Set(ToString(bi),true);
+                let base=a.blocks.Get(bi).start;
+                Json.Push(out,mtex_link(a,base,slot));
+                let nextp=a.field(base,"MTex.next",ptr);
+                if (nextp<0) { break; }
+                cursor=nextp;
+                slot+=1;
+            }
+            handled=true;
+        }
+    }
+    if (!handled) {
+        let st=a.stride("MTex");
+        if (st>0 && width==st) {
+            Json.Push(out,mtex_link(a,pos,0));
+            handled=true;
+        } else if (width % ptr == 0 && width / ptr <= 64) {
+            let count=width/ptr;
+            for s in 0..count {
+                let pp=pos+s*ptr;
+                if (a.empty_ptr(pp)) { continue; }
+                let bi=resolve_data(a,ma_block,pp);
+                if (bi<0) {
+                    let row=Json.Object();
+                    Json.Set(row,"slot",j.idx(s));
+                    Json.Set(row,"texture",Json.FromString(""));
+                    Json.Set(row,"missing",Json.FromBool(true));
+                    Json.Set(row,"reason",Json.FromString("unresolved texture array reference"));
+                    Json.Push(out,row);
+                    continue;
+                }
+                Json.Push(out,mtex_link(a,a.blocks.Get(bi).start,s));
+            }
+            handled=true;
+        } else if (st>0 && width % st == 0) {
+            let count=width/st;
+            for s in 0..count {
+                let bpos=pos+s*st;
+                let tp=a.field(bpos,"MTex.tex",ptr);
+                if (tp<0 || a.empty_ptr(tp)) { continue; }
+                Json.Push(out,mtex_link(a,bpos,s));
+            }
+        }
+    }
+    return out;
+}
+
+fn material_row(a:file.Archive, ma_block:int32, ma:int32) -> json {
+    let row=Json.Object();
+    var name=label_of(a,ma_block,"MA");
+    if (name=="") { name=catalog.label(a,ma,"Material","MA"); }
+    Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"block",j.idx(ma_block));
+    let links=material_links(a,ma_block,ma);
+    Json.Set(row,"texture_slots",links);
+    Json.Set(row,"texture_count",j.idx(Json.Len(links)));
+    Json.Set(row,"has_textures",Json.FromBool(Json.Len(links)>0));
+    let has_tree=a.nonempty_field_ptr(ma,"Material.nodetree");
+    Json.Set(row,"node_tree",Json.FromBool(has_tree));
+    let ng=bnodes.parse(a,ma_block,ma);
+    var graph_row=ng.row;
+    var final_status=ng.status;
+    if (ng.status=="unsupported" || ng.status=="unreadable") {
+        graph_row=bnodes.unsupported_row(ng.reason);
+    } else if (has_tree && ng.status=="empty") {
+        final_status="unsupported";
+        graph_row=bnodes.unsupported_row(ng.reason);
+    }
+    Json.Set(row,"node_graph",graph_row);
+    Json.Set(row,"node_status",Json.FromString(final_status));
+    Json.Set(row,"node_count",j.idx(ng.node_count));
+    Json.Set(row,"node_link_count",j.idx(ng.link_count));
+    Json.Set(row,"node_image_texture_count",j.idx(ng.image_count));
+    var fr=factor(a,ma,"Material.r",0.72);
+    var fg=factor(a,ma,"Material.g",0.74);
+    var fb=factor(a,ma,"Material.b",0.78);
+    var fm=factor(a,ma,"Material.metallic",0.15);
+    var fro=factor(a,ma,"Material.roughness",0.5);
+    var alpha=1.0;
+    if (a.offsets.Has("Material.alpha")) { alpha=factor(a,ma,"Material.alpha",1.0); }
+    var source="viewport";
+    if (ng.status=="parsed") {
+        if (ng.has_base_color) { fr=ng.base_r; fg=ng.base_g; fb=ng.base_b; source="principled_bsdf"; }
+        if (ng.has_metallic) { fm=ng.metallic; source="principled_bsdf"; }
+        if (ng.has_roughness) { fro=ng.roughness; source="principled_bsdf"; }
+        if (ng.has_alpha) { alpha=ng.alpha; source="principled_bsdf"; }
+    }
+    let factors=Json.Object();
+    Json.Set(factors,"r",Json.FromF64(fr));
+    Json.Set(factors,"g",Json.FromF64(fg));
+    Json.Set(factors,"b",Json.FromF64(fb));
+    Json.Set(factors,"metallic",Json.FromF64(fm));
+    Json.Set(factors,"roughness",Json.FromF64(fro));
+    Json.Set(factors,"alpha",Json.FromF64(alpha));
+    Json.Set(factors,"source",Json.FromString(source));
+    Json.Set(row,"factors",factors);
+    Json.Set(row,"principled",Json.Parse(Json.Stringify(Json.Get(graph_row,"principled"))));
+    return row;
+}
+
+fn modifier_settings(a:file.Archive, owner:int32, stype:string, base:int32) -> json {
+    let out=Json.Object();
+    if (stype=="MirrorModifierData") {
+        let p=a.field(base,"MirrorModifierData.mirror_ob",a.ptr);
+        if (p>=0 && !a.empty_ptr(p)) {
+            let tgt=resolve_data(a,owner,p);
+            if (tgt>=0) { Json.Set(out,"mirror_object",Json.FromString(label_of(a,tgt,"OB"))); }
+        }
+        if (a.offsets.Has("MirrorModifierData.axis")) {
+            Json.Set(out,"axis",j.idx(int_field_any(a,base,"MirrorModifierData.axis",-1)));
+        }
+        if (a.offsets.Has("MirrorModifierData.flag")) {
+            Json.Set(out,"flag",j.idx(int_field_any(a,base,"MirrorModifierData.flag",0)));
+        }
+        if (a.offsets.Has("MirrorModifierData.merge_threshold")) {
+            Json.Set(out,"merge_threshold",Json.FromF64(a.float_field(base,"MirrorModifierData.merge_threshold",0.0)));
+        }
+    }
+    if (stype=="ArrayModifierData") {
+        var p=a.field(base,"ArrayModifierData.offset_ob",a.ptr);
+        if (p<0) { p=a.field(base,"ArrayModifierData.offset_object",a.ptr); }
+        if (p>=0 && !a.empty_ptr(p)) {
+            let tgt=resolve_data(a,owner,p);
+            if (tgt>=0) { Json.Set(out,"offset_object",Json.FromString(label_of(a,tgt,"OB"))); }
+        }
+        if (a.offsets.Has("ArrayModifierData.count")) {
+            Json.Set(out,"count",j.idx(int_field_any(a,base,"ArrayModifierData.count",0)));
+        }
+        if (a.offsets.Has("ArrayModifierData.use_constant_offset")) {
+            Json.Set(out,"use_constant_offset",j.idx(int_field_any(a,base,"ArrayModifierData.use_constant_offset",0)));
+        }
+        if (a.offsets.Has("ArrayModifierData.use_relative_offset")) {
+            Json.Set(out,"use_relative_offset",j.idx(int_field_any(a,base,"ArrayModifierData.use_relative_offset",0)));
+        }
+        if (a.offsets.Has("ArrayModifierData.use_object_offset")) {
+            Json.Set(out,"use_object_offset",j.idx(int_field_any(a,base,"ArrayModifierData.use_object_offset",0)));
+        }
+        let off=field_vec3(a,base,"ArrayModifierData.offset");
+        if (Json.Type(off)=="array") { Json.Set(out,"offset",off); }
+        let cdisp=field_vec3(a,base,"ArrayModifierData.constant_offset_displace");
+        if (Json.Type(cdisp)=="array") { Json.Set(out,"constant_offset_displace",cdisp); }
+        let rdisp=field_vec3(a,base,"ArrayModifierData.relative_offset_displace");
+        if (Json.Type(rdisp)=="array") { Json.Set(out,"relative_offset_displace",rdisp); }
+        let scale=field_vec3(a,base,"ArrayModifierData.scale");
+        if (Json.Type(scale)=="array") { Json.Set(out,"scale",scale); }
+    }
+    if (stype=="SubsurfModifierData" || stype=="SubdivisionModifierData" || stype=="SubdivisionSurfaceModifierData" || stype=="SurfaceSubdivisionModifierData") {
+        var levels=0;
+        if (a.offsets.Has(stype+".levels")) { levels=int_field_any(a,base,stype+".levels",0); }
+        else if (a.offsets.Has(stype+".level")) { levels=int_field_any(a,base,stype+".level",0); }
+        else if (a.offsets.Has(stype+".render_levels")) { levels=int_field_any(a,base,stype+".render_levels",0); }
+        else if (a.offsets.Has(stype+".renderLevels")) { levels=int_field_any(a,base,stype+".renderLevels",0); }
+        Json.Set(out,"levels",j.idx(levels));
+        if (a.offsets.Has(stype+".renderLevels")) {
+            Json.Set(out,"render_levels",j.idx(int_field_any(a,base,stype+".renderLevels",levels)));
+        } else if (a.offsets.Has(stype+".render_levels")) {
+            Json.Set(out,"render_levels",j.idx(int_field_any(a,base,stype+".render_levels",levels)));
+        }
+        if (a.offsets.Has(stype+".subdivType")) {
+            Json.Set(out,"subdiv_type",j.idx(int_field_any(a,base,stype+".subdivType",0)));
+        } else if (a.offsets.Has(stype+".subdiv_type")) {
+            Json.Set(out,"subdiv_type",j.idx(int_field_any(a,base,stype+".subdiv_type",0)));
+        }
+    }
+    if (stype=="BevelModifierData") {
+        var width=-1.0;
+        var wknown=false;
+        if (a.offsets.Has("BevelModifierData.width") && a.widths.Get("BevelModifierData.width")>=4) {
+            width=a.float_field(base,"BevelModifierData.width",-1.0); wknown=true;
+        } else if (a.offsets.Has("BevelModifierData.value") && a.widths.Get("BevelModifierData.value")>=4) {
+            width=a.float_field(base,"BevelModifierData.value",-1.0); wknown=true;
+        }
+        if (wknown) { Json.Set(out,"width",Json.FromF64(width)); }
+        var segments=1;
+        if (a.offsets.Has("BevelModifierData.segments")) { segments=int_field_any(a,base,"BevelModifierData.segments",1); }
+        else if (a.offsets.Has("BevelModifierData.res")) { segments=int_field_any(a,base,"BevelModifierData.res",1); }
+        Json.Set(out,"segments",j.idx(segments));
+        if (a.offsets.Has("BevelModifierData.limit_method")) {
+            Json.Set(out,"limit_method",j.idx(int_field_any(a,base,"BevelModifierData.limit_method",0)));
+        }
+        if (a.offsets.Has("BevelModifierData.angle_limit")) {
+            Json.Set(out,"angle_limit",Json.FromF64(a.float_field(base,"BevelModifierData.angle_limit",0.0)));
+        }
+        if (a.offsets.Has("BevelModifierData.affect_type")) {
+            Json.Set(out,"affect_type",j.idx(int_field_any(a,base,"BevelModifierData.affect_type",0)));
+        }
+    }
+    if (stype=="SolidifyModifierData") {
+        var thick=-1.0;
+        var found=false;
+        if (a.offsets.Has("SolidifyModifierData.thickness") && a.widths.Get("SolidifyModifierData.thickness")>=4) {
+            thick=a.float_field(base,"SolidifyModifierData.thickness",-1.0); found=true;
+        } else if (a.offsets.Has("SolidifyModifierData.thick") && a.widths.Get("SolidifyModifierData.thick")>=4) {
+            thick=a.float_field(base,"SolidifyModifierData.thick",-1.0); found=true;
+        } else if (a.offsets.Has("SolidifyModifierData.offset") && a.widths.Get("SolidifyModifierData.offset")>=4) {
+            // Blender's RNA exposes SolidifyModifierData.offset as the Thickness property.
+            thick=a.float_field(base,"SolidifyModifierData.offset",-1.0); found=true;
+        }
+        if (found) { Json.Set(out,"thickness",Json.FromF64(thick)); }
+        if (a.offsets.Has("SolidifyModifierData.offset_fac")) {
+            Json.Set(out,"offset_factor",Json.FromF64(a.float_field(base,"SolidifyModifierData.offset_fac",0.0)));
+        }
+        if (a.offsets.Has("SolidifyModifierData.mode")) {
+            Json.Set(out,"mode",j.idx(int_field_any(a,base,"SolidifyModifierData.mode",0)));
+        }
+        if (a.offsets.Has("SolidifyModifierData.flag")) {
+            Json.Set(out,"flag",j.idx(int_field_any(a,base,"SolidifyModifierData.flag",0)));
+        }
+    }
+    if (stype=="SmoothModifierData") {
+        var fac=0.5;
+        if (a.offsets.Has("SmoothModifierData.fac")) { fac=a.float_field(base,"SmoothModifierData.fac",0.5); }
+        else if (a.offsets.Has("SmoothModifierData.factor")) { fac=a.float_field(base,"SmoothModifierData.factor",0.5); }
+        Json.Set(out,"factor",Json.FromF64(fac));
+        Json.Set(out,"fac",Json.FromF64(fac));
+        var repeat=1;
+        if (a.offsets.Has("SmoothModifierData.repeat")) { repeat=int_field_any(a,base,"SmoothModifierData.repeat",1); }
+        else if (a.offsets.Has("SmoothModifierData.iterations")) { repeat=int_field_any(a,base,"SmoothModifierData.iterations",1); }
+        Json.Set(out,"iterations",j.idx(repeat));
+        Json.Set(out,"repeat",j.idx(repeat));
+    }
+    if (stype=="DecimateModifierData") {
+        var ratio=0.5;
+        if (a.offsets.Has("DecimateModifierData.ratio") && a.widths.Get("DecimateModifierData.ratio")>=4) {
+            ratio=a.float_field(base,"DecimateModifierData.ratio",0.5);
+        } else if (a.offsets.Has("DecimateModifierData.percent") && a.widths.Get("DecimateModifierData.percent")>=4) {
+            ratio=a.float_field(base,"DecimateModifierData.percent",50.0);
+            if (ratio>1.0) { ratio=ratio/100.0; }
+        }
+        Json.Set(out,"ratio",Json.FromF64(ratio));
+        if (a.offsets.Has("DecimateModifierData.mode")) {
+            Json.Set(out,"mode",j.idx(int_field_any(a,base,"DecimateModifierData.mode",0)));
+        }
+    }
+    if (stype=="ArmatureModifierData") {
+        let p=a.field(base,"ArmatureModifierData.object",a.ptr);
+        if (p>=0 && !a.empty_ptr(p)) {
+            let tgt=resolve_data(a,owner,p);
+            if (tgt>=0) {
+                Json.Set(out,"armature_object",Json.FromString(label_of(a,tgt,"OB")));
+                Json.Set(out,"armature_object_block",j.idx(tgt));
+            }
+        }
+        if (a.offsets.Has("ArmatureModifierData.deformflag")) {
+            Json.Set(out,"deformflag",j.idx(int_field_any(a,base,"ArmatureModifierData.deformflag",0)));
+        }
+        let dg=a.text_field(base,"ArmatureModifierData.defgrp_name");
+        if (dg!="") { Json.Set(out,"defgrp_name",Json.FromString(dg)); }
+    }
+    return out;
+}
+
+fn modifier_rows(a:file.Archive, owner:int32, ob:int32) -> json {
+    let out=Json.Array();
+    let list=a.field(ob,"Object.modifiers",a.stride("ListBase"));
+    if (list<0) { return out; }
+    let first=a.field(list,"ListBase.first",a.ptr);
+    if (first<0 || a.empty_ptr(first)) { return out; }
+    var cursor=first;
+    let seen:Map<string,bool> =Map.New();
+    var order:int32=0;
+    while (!a.empty_ptr(cursor) && order<256) {
+        let bi=resolve_data(a,owner,cursor);
+        if (bi<0 || seen.Has(ToString(bi))) { break; }
+        seen.Set(ToString(bi),true);
+        let blk=a.blocks.Get(bi);
+        let stype=a.structure(bi);
+        var base=blk.start;
+        if (stype!="ModifierData" && a.offsets.Has(stype+".modifier")) {
+            base=blk.start+a.offsets.Get(stype+".modifier");
+        }
+        let name=a.text_field(base,"ModifierData.name");
+        let type_code=int_field_any(a,base,"ModifierData.type",-1);
+        var type_name=modifier_type_name(type_code);
+        let derived=modifier_struct_type(stype);
+        if (derived!="") { type_name=derived; }
+        else if (type_name.StartsWith("Unknown") && stype.EndsWith("ModifierData") && stype.Len()>12) {
+            type_name=stype.Substr(0,stype.Len()-12);
+            if (type_name=="") { type_name="Unknown"; }
+        }
+        let supported=(type_name=="Mirror" || type_name=="Array" || type_name=="Bevel"
+            || type_name=="Subsurf" || type_name=="Solidify" || type_name=="Smooth"
+            || type_name=="Decimate" || type_name=="Armature");
+        let settings=modifier_settings(a,owner,stype,base);
+        let mode=int_field_any(a,base,"ModifierData.mode",-1);
+        let enabled=(mode<0 || (mode%4)!=0);
+        var evaluable=false;
+        var eval_reason="";
+        if (supported) {
+            evaluable=true;
+            if (type_name=="Mirror") {
+                var axes=j.get_int(settings,"axis",0);
+                if (axes<=0) { axes=j.get_int(settings,"flag",0)%8; }
+                if (axes<=0) { evaluable=false; eval_reason="Mirror axis bitmask enables no X/Y/Z axis."; }
+                if (Json.Has(settings,"mirror_object")) { evaluable=false; eval_reason="Mirror across another object is metadata only; base mesh is preserved."; }
+            } else if (type_name=="Array") {
+                let count=j.get_int(settings,"count",1);
+                if (count<1) { evaluable=false; eval_reason="Array count is below 1; base mesh is preserved."; }
+                else if (count>512) { evaluable=false; eval_reason="Array count exceeds the scoped evaluation limit of 512."; }
+                if (Json.Has(settings,"offset_object") || j.get_int(settings,"use_object_offset",0)!=0) {
+                    evaluable=false; eval_reason="Array object offset is not evaluated; base mesh is preserved.";
+                }
+                if (Json.Has(settings,"scale") && !vec_all_unit(Json.Get(settings,"scale"))) {
+                    evaluable=false; eval_reason="Array scale other than 1 is not evaluated; base mesh is preserved.";
+                }
+            } else if (type_name=="Bevel") {
+                var width=-1.0;
+                if (Json.Has(settings,"width") && j.number(Json.Get(settings,"width"))) { width=Json.AsF64(Json.Get(settings,"width")); }
+                let segs=j.get_int(settings,"segments",1);
+                if (!(width>0.0) || width>1000000.0) { evaluable=false; eval_reason="Bevel width is missing, non-positive or exceeds the scoped limit."; }
+                else if (segs<1 || segs>16) { evaluable=false; eval_reason="Bevel segments must be within the scoped 1..16 range."; }
+            } else if (type_name=="Subsurf") {
+                let levels=j.get_int(settings,"levels",0);
+                if (levels<0 || levels>4) { evaluable=false; eval_reason="Subsurf levels must be within the scoped 0..4 range."; }
+                if (j.get_int(settings,"subdiv_type",0)!=0) { evaluable=false; eval_reason="Only Catmull-Clark subdivision is evaluated; Simple subdivision is metadata only."; }
+            } else if (type_name=="Solidify") {
+                var thick=-1.0;
+                if (Json.Has(settings,"thickness") && j.number(Json.Get(settings,"thickness"))) { thick=Json.AsF64(Json.Get(settings,"thickness")); }
+                if (!(thick>0.0) || thick>1000000.0) { evaluable=false; eval_reason="Solidify thickness is missing or outside the scoped positive range."; }
+                if (j.get_int(settings,"mode",0)!=0) { evaluable=false; eval_reason="Only Solidify extrude mode is mapped to hollow(); non-manifold mode is metadata only."; }
+            } else if (type_name=="Smooth") {
+                var factor=0.0;
+                if (Json.Has(settings,"factor") && j.number(Json.Get(settings,"factor"))) { factor=Json.AsF64(Json.Get(settings,"factor")); }
+                let iters=j.get_int(settings,"iterations",1);
+                if (!(factor>0.0) || factor>1.0) { evaluable=false; eval_reason="Smooth factor must be within the scoped 0..1 range."; }
+                else if (iters<1 || iters>32) { evaluable=false; eval_reason="Smooth iterations must be within the scoped 1..32 range."; }
+            } else if (type_name=="Decimate") {
+                var ratio=0.0;
+                if (Json.Has(settings,"ratio") && j.number(Json.Get(settings,"ratio"))) { ratio=Json.AsF64(Json.Get(settings,"ratio")); }
+                if (!(ratio>=0.05) || ratio>1.0) { evaluable=false; eval_reason="Decimate ratio must be within the scoped 0.05..1.0 range."; }
+                if (j.get_int(settings,"mode",0)!=0) { evaluable=false; eval_reason="Decimate collapse mode is the scoped evaluated subset; other modes are metadata only."; }
+            } else if (type_name=="Armature") {
+                if (j.get_int(settings,"armature_object_block",-1)<0) {
+                    evaluable=false; eval_reason="Armature modifier object reference is missing or unresolved.";
+                }
+            }
+        }
+        let row=Json.Object();
+        Json.Set(row,"index",j.idx(order));
+        Json.Set(row,"order",j.idx(order));
+        Json.Set(row,"block",j.idx(bi));
+        Json.Set(row,"name",Json.FromString(name));
+        Json.Set(row,"type_code",j.idx(type_code));
+        Json.Set(row,"type_name",Json.FromString(type_name));
+        Json.Set(row,"structure",Json.FromString(stype));
+        Json.Set(row,"supported",Json.FromBool(supported));
+        Json.Set(row,"enabled",Json.FromBool(enabled));
+        Json.Set(row,"evaluable",Json.FromBool(evaluable));
+        Json.Set(row,"metadata_only",Json.FromBool(true));
+        Json.Set(row,"evaluated",Json.FromBool(false));
+        Json.Set(row,"settings",settings);
+        if (!supported) {
+            Json.Set(row,"reason",Json.FromString("Unsupported modifier for migration; only name/type/order metadata is retained and no geometry evaluation is performed."));
+        } else if (!enabled) {
+            Json.Set(row,"reason",Json.FromString("Modifier is disabled for viewport and render (ModifierData.mode); base geometry is preserved."));
+        } else if (!evaluable) {
+            Json.Set(row,"reason",Json.FromString(eval_reason));
+        } else {
+            Json.Set(row,"reason",Json.FromString("Supported modifier parsed; scoped geometry evaluation is attempted during extraction."));
+        }
+        Json.Push(out,row);
+        let nextp=a.field(base,"ModifierData.next",a.ptr);
+        if (nextp<0) { break; }
+        cursor=nextp;
+        order+=1;
+    }
+    return out;
+}
+
+fn node_depth(parents:List<int32>, start:int32) -> int32 {
+    var cur=start;
+    var depth:int32=0;
+    let seen:Map<string,bool> =Map.New();
+    while (cur>=0 && cur<parents.Len()) {
+        if (seen.Has(ToString(cur)) || depth>64) { return -1; }
+        seen.Set(ToString(cur),true);
+        let p=parents.Get(cur);
+        if (p<0) { return depth; }
+        depth+=1;
+        cur=p;
+    }
+    if (cur>=0) { return -1; }
+    return depth;
+}
+
+fn pose_matrix_full(t:pose.Pose) -> json {
+    let out=Json.Array();
+    Json.Push(out,Json.FromF64(t.x.x)); Json.Push(out,Json.FromF64(t.x.y)); Json.Push(out,Json.FromF64(t.x.z)); Json.Push(out,Json.FromF64(0.0));
+    Json.Push(out,Json.FromF64(t.y.x)); Json.Push(out,Json.FromF64(t.y.y)); Json.Push(out,Json.FromF64(t.y.z)); Json.Push(out,Json.FromF64(0.0));
+    Json.Push(out,Json.FromF64(t.z.x)); Json.Push(out,Json.FromF64(t.z.y)); Json.Push(out,Json.FromF64(t.z.z)); Json.Push(out,Json.FromF64(0.0));
+    Json.Push(out,Json.FromF64(t.pos.x)); Json.Push(out,Json.FromF64(t.pos.y)); Json.Push(out,Json.FromF64(t.pos.z)); Json.Push(out,Json.FromF64(1.0));
+    return out;
+}
+
+class MeshStep {
+    mesh:core.Mesh;
+    ok:bool;
+    error:string;
+    receipt:json;
+}
+
+fn mesh_shell(src:core.Mesh) -> core.Mesh {
+    let out=core.new_mesh(src.name);
+    out.copy_material_from(src);
+    return out;
+}
+
+fn append_geom(dst:core.Mesh,src:core.Mesh,dx:float64,dy:float64,dz:float64,flip:bool) {
+    let base=dst.vcount();
+    for i in 0..src.vcount() {
+        dst.add_vert(src.x.Get(i)+dx,src.y.Get(i)+dy,src.z.Get(i)+dz);
+    }
+    for t in 0..src.tcount() {
+        let a=src.tris.Get(3*t); let b=src.tris.Get(3*t+1); let c=src.tris.Get(3*t+2);
+        if (flip) { dst.add_tri(a+base,c+base,b+base); }
+        else { dst.add_tri(a+base,b+base,c+base); }
+        if (src.has_uv) {
+            let i0=3*t; let i1=3*t+1; let i2=3*t+2;
+            if (flip) {
+                dst.add_corner_uv(src.uvu.Get(i0),src.uvv.Get(i0));
+                dst.add_corner_uv(src.uvu.Get(i2),src.uvv.Get(i2));
+                dst.add_corner_uv(src.uvu.Get(i1),src.uvv.Get(i1));
+            } else {
+                dst.add_corner_uv(src.uvu.Get(i0),src.uvv.Get(i0));
+                dst.add_corner_uv(src.uvu.Get(i1),src.uvv.Get(i1));
+                dst.add_corner_uv(src.uvu.Get(i2),src.uvv.Get(i2));
+            }
+        }
+    }
+}
+
+fn append_mirrored(dst:core.Mesh,src:core.Mesh,axis_code:int32) {
+    let base=dst.vcount();
+    for i in 0..src.vcount() {
+        var x=src.x.Get(i); var y=src.y.Get(i); var z=src.z.Get(i);
+        if (axis_code==1) { x=-x; }
+        else if (axis_code==2) { y=-y; }
+        else { z=-z; }
+        dst.add_vert(x,y,z);
+    }
+    for t in 0..src.tcount() {
+        let a=src.tris.Get(3*t); let b=src.tris.Get(3*t+1); let c=src.tris.Get(3*t+2);
+        dst.add_tri(a+base,c+base,b+base);
+        if (src.has_uv) {
+            let i0=3*t; let i1=3*t+1; let i2=3*t+2;
+            dst.add_corner_uv(src.uvu.Get(i0),src.uvv.Get(i0));
+            dst.add_corner_uv(src.uvu.Get(i2),src.uvv.Get(i2));
+            dst.add_corner_uv(src.uvu.Get(i1),src.uvv.Get(i1));
+        }
+    }
+}
+
+fn weld_mesh_uv(m:core.Mesh,threshold:float64) -> core.Mesh {
+    if (threshold<=0.0 || !(threshold==threshold)) { return m.clone(); }
+    let out=mesh_shell(m);
+    let inv=1.0/threshold;
+    let cells:Map<string,List<int32>> = Map.New();
+    let remap:List<int32> = List.New();
+    for i in 0..m.vcount() {
+        let x=m.x.Get(i); let y=m.y.Get(i); let z=m.z.Get(i);
+        let ix=Math.Floor(x*inv) as int64; let iy=Math.Floor(y*inv) as int64; let iz=Math.Floor(z*inv) as int64;
+        var found=-1;
+        for dx in -1..2 {
+            for dy in -1..2 {
+                for dz in -1..2 {
+                    if (found>=0) { continue; }
+                    let key=ToString(ix+dx)+","+ToString(iy+dy)+","+ToString(iz+dz);
+                    if (!cells.Has(key)) { continue; }
+                    let bucket=cells.Get(key);
+                    for bi in 0..bucket.Len() {
+                        if (found>=0) { break; }
+                        let j2=bucket.Get(bi);
+                        let ddx=out.x.Get(j2)-x; let ddy=out.y.Get(j2)-y; let ddz=out.z.Get(j2)-z;
+                        if (ddx*ddx+ddy*ddy+ddz*ddz<=threshold*threshold) { found=j2; }
+                    }
+                }
+            }
+        }
+        if (found>=0) {
+            remap.Push(found);
+        } else {
+            let id=out.add_vert(x,y,z);
+            remap.Push(id);
+            let ck=ToString(ix)+","+ToString(iy)+","+ToString(iz);
+            if (!cells.Has(ck)) { cells.Set(ck,List.New()); }
+            cells.Get(ck).Push(id);
+        }
+    }
+    for t in 0..m.tcount() {
+        let ia=remap.Get(m.tris.Get(3*t)); let ib=remap.Get(m.tris.Get(3*t+1)); let ic=remap.Get(m.tris.Get(3*t+2));
+        if (ia==ib || ib==ic || ia==ic) { continue; }
+        out.add_tri(ia,ib,ic);
+        if (m.has_uv) {
+            let i0=3*t; let i1=3*t+1; let i2=3*t+2;
+            out.add_corner_uv(m.uvu.Get(i0),m.uvv.Get(i0));
+            out.add_corner_uv(m.uvu.Get(i1),m.uvv.Get(i1));
+            out.add_corner_uv(m.uvu.Get(i2),m.uvv.Get(i2));
+        }
+    }
+    return out;
+}
+
+fn mirror_mesh(m:core.Mesh,axes:int32,merge:bool,threshold:float64) -> core.Mesh {
+    var cur=mesh_shell(m);
+    append_geom(cur,m,0.0,0.0,0.0,false);
+    for bit in 0..3 {
+        var mask:int32=1;
+        if (bit==1) { mask=2; }
+        if (bit==2) { mask=4; }
+        if (axes% (mask*2) / mask != 1) { continue; }
+        let nxt=mesh_shell(m);
+        append_geom(nxt,cur,0.0,0.0,0.0,false);
+        append_mirrored(nxt,cur,mask);
+        cur=nxt;
+        if (cur.vcount()>4000000 || cur.tcount()>4000000) { return cur; }
+    }
+    if (merge) { return weld_mesh_uv(cur,threshold); }
+    return cur;
+}
+
+fn vec_json(v:json,i:int32) -> float64 {
+    if (Json.Type(v)!="array" || Json.Len(v)<=i) { return 0.0; }
+    let x=j.row(v,i);
+    if (!j.number(x)) { return 0.0; }
+    return Json.AsF64(x);
+}
+
+fn vec_all_unit(v:json) -> bool {
+    if (Json.Type(v)!="array" || Json.Len(v)<3) { return true; }
+    for i in 0..3 {
+        if (Math.Abs(vec_json(v,i)-1.0)>1e-9) { return false; }
+    }
+    return true;
+}
+
+fn geom_ok(out:core.Mesh) -> bool {
+    if (out.vcount()>4000000 || out.tcount()>4000000) { return false; }
+    return true;
+}
+
+fn extract_modifier_step(a:file.Archive,row:json,m:core.Mesh,object_id:int32,ob:int32,mesh_block:int32,me:int32) -> MeshStep {
+    let settings=Json.Get(row,"settings");
+    let type_name=j.text(row,"type_name");
+    if (type_name=="Mirror") {
+        var axes=j.get_int(settings,"axis",0);
+        if (axes<=0) { axes=j.get_int(settings,"flag",0)%8; }
+        let flag=j.get_int(settings,"flag",0);
+        let merge=(flag%2)==1;
+        var threshold=0.0;
+        if (Json.Has(settings,"merge_threshold") && j.number(Json.Get(settings,"merge_threshold"))) {
+            threshold=Json.AsF64(Json.Get(settings,"merge_threshold"));
+        }
+        let out=mirror_mesh(m,axes,merge,threshold);
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Array") {
+        var count=j.get_int(settings,"count",1);
+        if (count<1) { count=1; }
+        if (count>512) { return new MeshStep {mesh:m.clone(),ok:false,error:"array count exceeds 512",receipt:Json.Null()}; }
+        let use_const=j.get_int(settings,"use_constant_offset",0)!=0;
+        let use_rel=j.get_int(settings,"use_relative_offset",0)!=0;
+        let use_obj=j.get_int(settings,"use_object_offset",0)!=0;
+        if (use_obj) { return new MeshStep {mesh:m.clone(),ok:false,error:"array object offset is not evaluated",receipt:Json.Null()}; }
+        var cx=0.0; var cy=0.0; var cz=0.0;
+        if (use_const || (!use_rel && !use_obj)) {
+            var v=Json.Get(settings,"constant_offset_displace");
+            if (Json.Type(v)!="array") { v=Json.Get(settings,"offset"); }
+            if (Json.Type(v)=="array" && Json.Len(v)>=3) {
+                if (vec_json(v,0)==0.0 && vec_json(v,1)==0.0 && vec_json(v,2)==0.0 && Json.Has(settings,"offset")) {
+                    let fallback=Json.Get(settings,"offset");
+                    if (Json.Type(fallback)=="array" && Json.Len(fallback)>=3) { v=fallback; }
+                }
+            }
+            cx+=vec_json(v,0); cy+=vec_json(v,1); cz+=vec_json(v,2);
+        }
+        if (use_rel) {
+            var minx=0.0; var miny=0.0; var minz=0.0; var maxx=0.0; var maxy=0.0; var maxz=0.0;
+            if (m.vcount()>0) {
+                minx=m.x.Get(0); maxx=minx; miny=m.y.Get(0); maxy=miny; minz=m.z.Get(0); maxz=minz;
+                for i in 1..m.vcount() {
+                    let x=m.x.Get(i); let y=m.y.Get(i); let z=m.z.Get(i);
+                    if (x<minx) { minx=x; } if (x>maxx) { maxx=x; }
+                    if (y<miny) { miny=y; } if (y>maxy) { maxy=y; }
+                    if (z<minz) { minz=z; } if (z>maxz) { maxz=z; }
+                }
+            }
+            let rel=Json.Get(settings,"relative_offset_displace");
+            if (Json.Type(rel)=="array" && Json.Len(rel)>=3) {
+                cx+=(maxx-minx)*vec_json(rel,0);
+                cy+=(maxy-miny)*vec_json(rel,1);
+                cz+=(maxz-minz)*vec_json(rel,2);
+            }
+        }
+        let out=mesh_shell(m);
+        for k in 0..count {
+            let mult=k as float64;
+            append_geom(out,m,mult*cx,mult*cy,mult*cz,false);
+            if (out.vcount()>4000000 || out.tcount()>4000000) {
+                return new MeshStep {mesh:m.clone(),ok:false,error:"expanded modifier geometry exceeds limits",receipt:Json.Null()};
+            }
+        }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Bevel") {
+        var width=0.0;
+        if (Json.Has(settings,"width") && j.number(Json.Get(settings,"width"))) { width=Json.AsF64(Json.Get(settings,"width")); }
+        let segs=j.get_int(settings,"segments",1);
+        if (!(width>0.0) || segs<1 || segs>16) {
+            return new MeshStep {mesh:m.clone(),ok:false,error:"bevel settings outside the scoped evaluation range",receipt:Json.Null()};
+        }
+        let out=modl.bevel_mesh(m,width,segs);
+        if (!geom_ok(out)) { return new MeshStep {mesh:m.clone(),ok:false,error:"bevel output exceeds geometry limits",receipt:Json.Null()}; }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Subsurf") {
+        let levels=j.get_int(settings,"levels",0);
+        if (levels<0 || levels>4) { return new MeshStep {mesh:m.clone(),ok:false,error:"subsurf levels outside scoped 0..4",receipt:Json.Null()}; }
+        if (j.get_int(settings,"subdiv_type",0)!=0) {
+            return new MeshStep {mesh:m.clone(),ok:false,error:"simple subdivision is not evaluated",receipt:Json.Null()};
+        }
+        let out=subdiv.subdivide(m,levels);
+        if (!geom_ok(out)) { return new MeshStep {mesh:m.clone(),ok:false,error:"subdivision output exceeds geometry limits",receipt:Json.Null()}; }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Solidify") {
+        var thick=0.0;
+        if (Json.Has(settings,"thickness") && j.number(Json.Get(settings,"thickness"))) { thick=Json.AsF64(Json.Get(settings,"thickness")); }
+        if (j.get_int(settings,"mode",0)!=0) { return new MeshStep {mesh:m.clone(),ok:false,error:"non-manifold solidify mode is not evaluated",receipt:Json.Null()}; }
+        if (!(thick>0.0)) { return new MeshStep {mesh:m.clone(),ok:false,error:"solidify thickness must be positive",receipt:Json.Null()}; }
+        let out=bops.hollow(m,thick);
+        if (!geom_ok(out)) { return new MeshStep {mesh:m.clone(),ok:false,error:"solidify output exceeds geometry limits",receipt:Json.Null()}; }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Smooth") {
+        var factor=0.5;
+        if (Json.Has(settings,"factor") && j.number(Json.Get(settings,"factor"))) { factor=Json.AsF64(Json.Get(settings,"factor")); }
+        let iters=j.get_int(settings,"iterations",1);
+        if (!(factor>0.0) || factor>1.0 || iters<1 || iters>32) {
+            return new MeshStep {mesh:m.clone(),ok:false,error:"smooth settings outside scoped factor/iteration range",receipt:Json.Null()};
+        }
+        let out=bops.smooth(m,iters,factor);
+        if (!geom_ok(out)) { return new MeshStep {mesh:m.clone(),ok:false,error:"smooth output exceeds geometry limits",receipt:Json.Null()}; }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Decimate") {
+        var ratio=0.5;
+        if (Json.Has(settings,"ratio") && j.number(Json.Get(settings,"ratio"))) { ratio=Json.AsF64(Json.Get(settings,"ratio")); }
+        if (!(ratio>=0.05) || ratio>1.0) { return new MeshStep {mesh:m.clone(),ok:false,error:"decimate ratio outside scoped 0.05..1.0",receipt:Json.Null()}; }
+        if (j.get_int(settings,"mode",0)!=0) { return new MeshStep {mesh:m.clone(),ok:false,error:"decimate mode other than collapse is not evaluated",receipt:Json.Null()}; }
+        let out=bops.decimate(m,ratio);
+        if (!geom_ok(out)) { return new MeshStep {mesh:m.clone(),ok:false,error:"decimate output exceeds geometry limits",receipt:Json.Null()}; }
+        return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+    }
+    if (type_name=="Armature") {
+        let arm_block=j.get_int(settings,"armature_object_block",-1);
+        if (arm_block<0) { return new MeshStep {mesh:m.clone(),ok:false,error:"armature object reference is unresolved",receipt:Json.Null()}; }
+        let res=bskin.apply_armature(a,m,object_id,ob,mesh_block,me,arm_block);
+        if (!res.ok) { return new MeshStep {mesh:m.clone(),ok:false,error:res.error,receipt:Json.Null()}; }
+        return new MeshStep {mesh:res.mesh,ok:true,error:"",receipt:res.receipt};
+    }
+    return new MeshStep {mesh:m.clone(),ok:false,error:"unsupported modifier type",receipt:Json.Null()};
+}
+
+fn apply_pose_step(a:file.Archive,ob:int32,m:core.Mesh) -> MeshStep {
+    let t=pose.world(a,ob);
+    if (t.error!="") { return new MeshStep {mesh:m.clone(),ok:false,error:t.error,receipt:Json.Null()}; }
+    let flip=t.mirrored();
+    let out=mesh_shell(m);
+    for i in 0..m.vcount() {
+        let v=t.point(core.v3(m.x.Get(i),m.y.Get(i),m.z.Get(i)));
+        if (!pose.finite(v.x) || !pose.finite(v.y) || !pose.finite(v.z)) {
+            return new MeshStep {mesh:m.clone(),ok:false,error:"invalid transformed vertex",receipt:Json.Null()};
+        }
+        out.add_vert(v.x,v.y,v.z);
+    }
+    for ti in 0..m.tcount() {
+        let ia=m.tris.Get(3*ti); let ib=m.tris.Get(3*ti+1); let ic=m.tris.Get(3*ti+2);
+        let i0=3*ti; let i1=3*ti+1; let i2=3*ti+2;
+        if (flip) {
+            out.add_tri(ia,ic,ib);
+            if (m.has_uv) {
+                out.add_corner_uv(m.uvu.Get(i0),m.uvv.Get(i0));
+                out.add_corner_uv(m.uvu.Get(i2),m.uvv.Get(i2));
+                out.add_corner_uv(m.uvu.Get(i1),m.uvv.Get(i1));
+            }
+        } else {
+            out.add_tri(ia,ib,ic);
+            if (m.has_uv) {
+                out.add_corner_uv(m.uvu.Get(i0),m.uvv.Get(i0));
+                out.add_corner_uv(m.uvu.Get(i1),m.uvv.Get(i1));
+                out.add_corner_uv(m.uvu.Get(i2),m.uvv.Get(i2));
+            }
+        }
+    }
+    return new MeshStep {mesh:out,ok:true,error:"",receipt:Json.Null()};
+}
+
+pub class Import {
+    parts: List<core.Mesh>;
+    error: string;
+    scale: float64;
+    version: int32;
+    scenes: int32; objects: int32; non_mesh: int32; skipped: int32;
+    modified: int32; cameras: int32; lights: int32; rigs: int32; actions: int32;
+    uv: int32; materials: int32; libraries: int32;
+    vertices: int32; corners: int32;
+    names: Map<string,int32>;
+    mesh_names:json; filtered:int32; object_names:List<string>; material_slots:List<int32>; groups:json;
+    scene_names: json; collection_names: json; source_hash:string;
+    compression:string; compressed:bool; uncompressed_bytes:int32;
+    node_blocks:List<int32>; node_names:List<string>; node_kinds:List<int32>;
+    node_mesh_blocks:List<int32>; node_mesh_names:List<string>;
+    node_parent_blocks:List<int32>; node_shape_keys:List<string>;
+    block_nodes:Map<string,int32>; object_nodes:Map<string,int32>;
+    node_parts:List<int32>;
+    hierarchy:json; instance_groups:json; instances:json;
+    modifiers:json; material_metadata:json; image_metadata:json; texture_metadata:json;
+    custom_attributes:json; color_layers:json; shape_receipts:json; armature_receipts:json;
+    armature_metadata:json; weight_metadata:json; shape_key_metadata:json; action_metadata:json;
+    action_timelines:json; action_nla:json;
+    degraded:json;
+    custom_attribute_count:int32; custom_attribute_decoded:int32; custom_attribute_skipped:int32;
+    material_node_parsed:int32; shape_keys_applied:int32; armature_evaluated:int32;
+    modifier_count:int32; modifier_supported:int32; modifier_unsupported:int32; modifier_evaluated:int32;
+    animation_with_curves:int32; animation_channels:int32; animation_keyframes:int32; animation_tracks:int32;
+    rig_structured:int32; weight_structured:int32; shape_key_structured:int32;
+    material_count:int32; image_count:int32; texture_count:int32;
+    external_image_count:int32; embedded_image_count:int32; missing_image_count:int32;
+    shared_mesh_groups:int32; duplicate_instance_references:int32;
+    mesh_object_count:int32; armature_data_count:int32; shape_key_count:int32; weighted_objects:int32;
+    hierarchy_parent_links:int32; hierarchy_cycles:int32;
+
+    fn unique(s: string) -> string {
+        var key = s;
+        if (key == "") { key = "Mesh"; }
+        var name = key;
+        if (self.names.Has(key)) {
+            var index = self.names.Get(key);
+            while (self.names.Has(name)) { index += 1; name = key+"."+ToString(index); }
+            self.names.Set(key,index);
+        }
+        self.names.Set(name,0);
+        return name;
+    }
+    fn degrade(kind:string,name:string,status:string,reason:string) {
+        let row=Json.Object();
+        Json.Set(row,"kind",Json.FromString(kind));
+        Json.Set(row,"name",Json.FromString(name));
+        Json.Set(row,"status",Json.FromString(status));
+        Json.Set(row,"reason",Json.FromString(reason));
+        Json.Push(self.degraded,row);
+    }
+    fn collect_assets(a:file.Archive) {
+        for i in 0..a.blocks.Len() {
+            let b=a.blocks.Get(i);
+            if (b.code=="MA") {
+                let ma=a.typed(i,"Material");
+                if (ma>=0) {
+                    let row=material_row(a,i,ma);
+                    Json.Push(self.material_metadata,row);
+                    self.material_count+=1;
+                    if (j.flag(row,"node_tree")) {
+                        let nstatus=j.text(row,"node_status");
+                        if (nstatus=="parsed") { self.material_node_parsed+=1; }
+                        if (nstatus!="parsed" && nstatus!="empty") {
+                            self.degrade("material_nodes",j.text(row,"name"),"unsupported",j.text(Json.Get(row,"node_graph"),"reason"));
+                        }
+                    }
+                }
+            } else if (b.code=="IM") {
+                let row=image_row(a,i);
+                Json.Push(self.image_metadata,row);
+                self.image_count+=1;
+                let name=j.text(row,"name");
+                if (j.flag(row,"missing")) {
+                    self.missing_image_count+=1;
+                    self.degrade("image",name,"missing","Image reference has no readable path or packed file.");
+                } else if (j.flag(row,"external")) {
+                    self.external_image_count+=1;
+                    self.degrade("image",name,"metadata-only","External image bytes are not read or copied; path and flags are metadata only.");
+                } else if (j.flag(row,"embedded")) {
+                    self.embedded_image_count+=1;
+                    self.degrade("image",name,"metadata-only","Packed image bytes are not extracted; reference is metadata only.");
+                } else {
+                    self.degrade("image",name,"metadata-only","Image has no external path (generated or viewer image); reference is metadata only.");
+                }
+            } else if (b.code=="TE") {
+                let row=texture_row(a,i);
+                Json.Push(self.texture_metadata,row);
+                self.texture_count+=1;
+            }
+        }
+    }
+    fn collect_rig(a:file.Archive) {
+        // Armature data blocks and bones first so actions can validate poses.
+        let all_bones:List<string> = List.New();
+        let bone_set:Map<string,bool> = Map.New();
+        for i in 0..a.blocks.Len() {
+            let b=a.blocks.Get(i);
+            if (b.code!="AR") { continue; }
+            let name=label_of(a,i,"AR");
+            let bones:List<string> = List.New();
+            let bone_rows:List<json> = List.New();
+            let parent_blocks:List<int32> = List.New();
+            var base=a.typed(i,"bArmature");
+            var prefix="bArmature";
+            if (base<0) { base=a.typed(i,"Armature"); prefix="Armature"; }
+            if (base>=0) {
+                let list=a.field(base,prefix+".bonebase",a.stride("ListBase"));
+                if (list>=0) {
+                    let first=a.field(list,"ListBase.first",a.ptr);
+                    if (first>=0 && !a.empty_ptr(first)) {
+                        var cursor=first;
+                        let seen:Map<string,bool> = Map.New();
+                        var count:int32=0;
+                        while (!a.empty_ptr(cursor) && count<4096) {
+                            let bb=resolve_data(a,i,cursor);
+                            if (bb<0 || seen.Has(ToString(bb))) { break; }
+                            seen.Set(ToString(bb),true);
+                            let bbase=a.blocks.Get(bb).start;
+                            let bn=a.text_field(bbase,"Bone.name");
+                            if (bn!="") {
+                                bones.Push(bn);
+                                if (!bone_set.Has(bn)) { bone_set.Set(bn,true); all_bones.Push(bn); }
+                            }
+                            let head=field_vec3(a,bbase,"Bone.head");
+                            let tail=field_vec3(a,bbase,"Bone.tail");
+                            let has_head=Json.Type(head)=="array";
+                            let has_tail=Json.Type(tail)=="array";
+                            let has_roll=a.offsets.Has("Bone.roll") && a.widths.Get("Bone.roll")>=4;
+                            let has_parent_layout=a.offsets.Has("Bone.parent") && a.widths.Get("Bone.parent")==a.ptr;
+                            var roll=0.0;
+                            if (has_roll) { roll=a.float_field(bbase,"Bone.roll",0.0); }
+                            var parent_block=-1;
+                            if (has_parent_layout) {
+                                let pp=a.field(bbase,"Bone.parent",a.ptr);
+                                if (pp>=0 && !a.empty_ptr(pp)) { parent_block=resolve_data(a,i,pp); }
+                            }
+                            let row=Json.Object();
+                            Json.Set(row,"name",Json.FromString(bn));
+                            Json.Set(row,"block",j.idx(bb));
+                            Json.Set(row,"head",head);
+                            Json.Set(row,"tail",tail);
+                            Json.Set(row,"roll",Json.FromF64(roll));
+                            Json.Set(row,"has_location",Json.FromBool(has_head && has_tail));
+                            Json.Set(row,"has_parent_layout",Json.FromBool(has_parent_layout));
+                            Json.Set(row,"structured",Json.FromBool(has_head && has_tail && has_roll && has_parent_layout));
+                            bone_rows.Push(row);
+                            parent_blocks.Push(parent_block);
+                            let nextp=a.field(bbase,"Bone.next",a.ptr);
+                            if (nextp<0) { break; }
+                            cursor=nextp;
+                            count+=1;
+                        }
+                    }
+                }
+            }
+            let block_map:Map<string,int32> = Map.New();
+            for k in 0..bone_rows.Len() {
+                let r=bone_rows.Get(k);
+                block_map.Set(ToString(j.get_int(r,"block",-1)),k);
+            }
+            let parents:List<int32> = List.New();
+            var all_structured=bone_rows.Len()>0;
+            for k in 0..bone_rows.Len() {
+                let r=bone_rows.Get(k);
+                let pb=parent_blocks.Get(k);
+                var pi=-1;
+                if (pb>=0 && block_map.Has(ToString(pb))) { pi=block_map.Get(ToString(pb)); }
+                parents.Push(pi);
+                var pname="";
+                if (pi>=0 && pi<bones.Len()) { pname=bones.Get(pi); }
+                Json.Set(r,"parent_index",j.idx(pi));
+                Json.Set(r,"parent",Json.FromString(pname));
+                Json.Set(r,"depth",j.idx(node_depth(parents,k)));
+                if (!j.flag(r,"structured")) { all_structured=false; }
+            }
+            let bone_json=Json.Array();
+            for k in 0..bones.Len() { Json.Push(bone_json,Json.FromString(bones.Get(k))); }
+            let detail_json=Json.Array();
+            for k in 0..bone_rows.Len() { Json.Push(detail_json,bone_rows.Get(k)); }
+            let row=Json.Object();
+            Json.Set(row,"kind",Json.FromString("data"));
+            Json.Set(row,"name",Json.FromString(name));
+            Json.Set(row,"block",j.idx(i));
+            Json.Set(row,"bones",bone_json);
+            Json.Set(row,"bone_count",j.idx(bones.Len()));
+            Json.Set(row,"bone_details",detail_json);
+            Json.Set(row,"structured",Json.FromBool(all_structured));
+            Json.Set(row,"evaluated",Json.FromBool(false));
+            Json.Set(row,"retained",Json.FromBool(all_structured));
+            if (all_structured) {
+                Json.Set(row,"reason",Json.FromString("Armature bone names, hierarchy, head/tail and roll extracted as structured metadata; armature deformation is not evaluated or baked into geometry."));
+            } else {
+                Json.Set(row,"reason",Json.FromString("Armature and bone deformation are metadata only; bone names are retained, but head/tail/roll/parent DNA fields are unavailable."));
+            }
+            Json.Push(self.armature_metadata,row);
+            self.armature_data_count+=1;
+            if (all_structured) {
+                self.rig_structured+=1;
+                self.degrade("armature",name,"metadata-only","Structured bone list extracted; armature deformation is not evaluated or baked into geometry.");
+            } else {
+                self.degrade("armature",name,"unsupported","Armature and bone deformation are not evaluated; bone names are metadata only (incomplete bone layout).");
+            }
+        }
+        // Armature objects link to their data blocks.
+        for i in 0..a.blocks.Len() {
+            let b=a.blocks.Get(i);
+            if (b.code!="OB") { continue; }
+            let ob=a.typed(i,"Object");
+            if (ob<0) { continue; }
+            if (a.short(a.field(ob,"Object.type",2))!=25) { continue; }
+            var name="";
+            if (self.block_nodes.Has(ToString(i))) { name=self.node_names.Get(self.block_nodes.Get(ToString(i))); }
+            if (name=="") { name=label_of(a,i,"OB"); }
+            let dp=a.field(ob,"Object.data",a.ptr);
+            var db=-1; var dn="";
+            if (dp>=0 && !a.empty_ptr(dp)) {
+                db=a.resolve(-1,dp);
+                if (db>=0) { dn=label_of(a,db,"AR"); }
+            }
+            let row=Json.Object();
+            Json.Set(row,"kind",Json.FromString("object"));
+            Json.Set(row,"name",Json.FromString(name));
+            Json.Set(row,"block",j.idx(i));
+            Json.Set(row,"data_block",j.idx(db));
+            Json.Set(row,"data_name",Json.FromString(dn));
+            Json.Push(self.armature_metadata,row);
+        }
+        // Actions: supplemental DNA extraction of legacy bAction/FCurve/BezTriple.
+        let wanted:List<string> = List.New();
+        wanted.Push("bAction"); wanted.Push("FCurve"); wanted.Push("BezTriple"); wanted.Push("RenderData");
+        wanted.Push("ActionLayer"); wanted.Push("ActionSlot"); wanted.Push("ActionStrip");
+        wanted.Push("ActionStripKeyframeData"); wanted.Push("ActionChannelBag");
+        wanted.Push("AnimData"); wanted.Push("NlaTrack"); wanted.Push("NlaStrip"); wanted.Push("Object");
+        let extra=catalog.extra(a,wanted);
+        var scene_block=-1;
+        for i in 0..a.blocks.Len() {
+            if (a.blocks.Get(i).code=="SC" && scene_block<0) { scene_block=i; }
+        }
+        let fps=anim_export.scene_fps(a,extra,scene_block);
+        let actions=anim_export.extract_actions(a,extra,fps,all_bones);
+        self.action_nla=anim_export.extract_nla(a,extra,fps,all_bones,actions.timelines);
+        self.animation_with_curves=actions.actions_with_curves;
+        self.animation_channels=actions.channel_count;
+        self.animation_keyframes=actions.keyframe_count;
+        self.animation_tracks=actions.converted_tracks;
+        for i in 0..Json.Len(actions.rows) {
+            let row=j.row(actions.rows,i);
+            Json.Push(self.action_metadata,row);
+            Json.Push(self.action_timelines,j.row(actions.timelines,i));
+            let name=j.text(row,"name");
+            let curves=j.get_int(row,"curve_count",0);
+            let features=Json.Get(row,"unsupported_features");
+            if (curves==0) {
+                self.degrade("action",name,"unsupported",j.text(row,"reason"));
+            } else if (Json.Len(features)>0) {
+                self.degrade("action",name,"partial","Action curves extracted with scoped timeline conversion; unsupported curve features are listed and playback is not baked.");
+            } else {
+                self.degrade("action",name,"metadata-only","Action curves extracted and converted to a vbuilder.timeline/1 candidate; playback is not baked into editable parts.");
+            }
+        }
+        // Mesh.key links on nodes, also collecting object ownership for shape keys.
+        let key_objects:Map<string,List<string>> = Map.New();
+        for ni in 0..self.node_blocks.Len() {
+            let mb=self.node_mesh_blocks.Get(ni);
+            if (mb<0) { continue; }
+            let me=a.typed(mb,"Mesh");
+            if (me<0) { continue; }
+            let kp=a.field(me,"Mesh.key",a.ptr);
+            if (kp>=0 && !a.empty_ptr(kp)) {
+                let kb=a.resolve(-1,kp);
+                if (kb>=0) {
+                    let kn=label_of(a,kb,"KE");
+                    if (kn!="") { self.node_shape_keys.Set(ni,kn); }
+                    let key=ToString(kb);
+                    if (!key_objects.Has(key)) { key_objects.Set(key,List.New()); }
+                    key_objects.Get(key).Push(self.node_names.Get(ni));
+                }
+            }
+        }
+        // Shape key blocks (Key / KeyBlock) with coordinate deltas when DNA exposes them.
+        for i in 0..a.blocks.Len() {
+            let b=a.blocks.Get(i);
+            if (b.code!="KE") { continue; }
+            let name=label_of(a,i,"KE");
+            let blocks:List<string> = List.New();
+            let block_names:List<string> = List.New();
+            let block_coords:List<List<float64>> = List.New();
+            let block_has:List<bool> = List.New();
+            let block_weight:List<float64> = List.New();
+            let block_relative:List<float64> = List.New();
+            let block_pos:List<float64> = List.New();
+            let block_source:List<string> = List.New();
+            let detail_json=Json.Array();
+            let base=a.typed(i,"Key");
+            if (base>=0 || a.blocks.Get(i).size>0) {
+                var kbase0=base;
+                if (kbase0<0) { kbase0=a.blocks.Get(i).start; }
+                let list=a.field(kbase0,"Key.block",a.stride("ListBase"));
+                if (list>=0) {
+                    let first=a.field(list,"ListBase.first",a.ptr);
+                    if (first>=0 && !a.empty_ptr(first)) {
+                        var cursor=first;
+                        let seen:Map<string,bool> = Map.New();
+                        var count:int32=0;
+                        while (!a.empty_ptr(cursor) && count<4096) {
+                            let kb=resolve_data(a,i,cursor);
+                            if (kb<0 || seen.Has(ToString(kb))) { break; }
+                            seen.Set(ToString(kb),true);
+                            let kbase=a.blocks.Get(kb).start;
+                            let kn=a.text_field(kbase,"KeyBlock.name");
+                            if (kn!="") { blocks.Push(kn); }
+                            var totelems=int_field_any(a,kbase,"KeyBlock.totelems",-1);
+                            if (totelems<0) { totelems=int_field_any(a,kbase,"KeyBlock.totelem",-1); }
+                            var cop=-1;
+                            if (a.offsets.Has("KeyBlock.data") && a.widths.Get("KeyBlock.data")==a.ptr) {
+                                cop=a.field(kbase,"KeyBlock.data",a.ptr);
+                            } else if (a.offsets.Has("KeyBlock.co") && a.widths.Get("KeyBlock.co")==a.ptr) {
+                                cop=a.field(kbase,"KeyBlock.co",a.ptr);
+                            }
+                            let coords:List<float64> = List.New();
+                            var has_coords=false;
+                            if (cop>=0 && !a.empty_ptr(cop) && totelems>0 && totelems<=1000000) {
+                                let cb=resolve_data(a,i,cop);
+                                if (cb>=0 && a.blocks.Get(cb).size>=totelems*12) {
+                                    let cbase=a.blocks.Get(cb).start;
+                                    for vi in 0..(totelems*3) {
+                                        coords.Push(a.real(cbase+vi*4));
+                                    }
+                                    has_coords=true;
+                                }
+                            }
+                            var pos_val=0.0;
+                            if (a.offsets.Has("KeyBlock.pos") && a.widths.Get("KeyBlock.pos")>=4) { pos_val=a.float_field(kbase,"KeyBlock.pos",0.0); }
+                            var curval=0.0;
+                            if (a.offsets.Has("KeyBlock.curval") && a.widths.Get("KeyBlock.curval")>=4) { curval=a.float_field(kbase,"KeyBlock.curval",0.0); }
+                            var has_value=false;
+                            var value=0.0;
+                            if (a.offsets.Has("KeyBlock.value") && a.widths.Get("KeyBlock.value")>=4) {
+                                value=a.float_field(kbase,"KeyBlock.value",0.0); has_value=true;
+                            }
+                            var has_curval_field=a.offsets.Has("KeyBlock.curval") && a.widths.Get("KeyBlock.curval")>=4;
+                            var weight=0.0;
+                            var source="none";
+                            if (has_curval_field) { weight=curval; source="curval"; }
+                            if (has_value) {
+                                if (value!=0.0 || !has_curval_field) { weight=value; source="value"; }
+                            }
+                            var relative=1.0;
+                            if (a.offsets.Has("KeyBlock.relative")) {
+                                let rw=a.widths.Get("KeyBlock.relative");
+                                if (rw>=4) { relative=a.float_field(kbase,"KeyBlock.relative",1.0); }
+                                else { relative=int_field_any(a,kbase,"KeyBlock.relative",1) as float64; }
+                            }
+                            var mode="relative";
+                            if (relative==0.0) { mode="absolute"; }
+                            let dr=Json.Object();
+                            Json.Set(dr,"name",Json.FromString(kn));
+                            Json.Set(dr,"index",j.idx(block_names.Len()));
+                            Json.Set(dr,"block",j.idx(kb));
+                            Json.Set(dr,"totelems",j.idx(totelems));
+                            Json.Set(dr,"has_coords",Json.FromBool(has_coords));
+                            Json.Set(dr,"pos",Json.FromF64(pos_val));
+                            Json.Set(dr,"curval",Json.FromF64(curval));
+                            Json.Set(dr,"relative",Json.FromF64(relative));
+                            Json.Set(dr,"weight",Json.FromF64(weight));
+                            Json.Set(dr,"weight_source",Json.FromString(source));
+                            Json.Set(dr,"mode",Json.FromString(mode));
+                            if (has_value) { Json.Set(dr,"value",Json.FromF64(value)); }
+                            Json.Push(detail_json,dr);
+                            block_names.Push(kn);
+                            block_coords.Push(coords);
+                            block_has.Push(has_coords);
+                            block_weight.Push(weight);
+                            block_relative.Push(relative);
+                            block_pos.Push(pos_val);
+                            block_source.Push(source);
+                            let nextp=a.field(kbase,"KeyBlock.next",a.ptr);
+                            if (nextp<0) { break; }
+                            cursor=nextp;
+                            count+=1;
+                        }
+                    }
+                }
+            }
+            var basis_idx=-1;
+            var has_coords_any=false;
+            for bi in 0..block_names.Len() {
+                if (block_has.Get(bi)) { has_coords_any=true; }
+                if (basis_idx<0 && block_names.Get(bi)=="Basis" && block_has.Get(bi)) { basis_idx=bi; }
+            }
+            if (basis_idx<0) {
+                for bi in 0..block_names.Len() {
+                    if (basis_idx<0 && block_has.Get(bi)) { basis_idx=bi; }
+                }
+            }
+            let targets=Json.Array();
+            let applied_targets=Json.Array();
+            var delta_total:int32=0;
+            var deltas_available=false;
+            var any_applied=false;
+            var applied_delta_total:int32=0;
+            var applied_max_delta:float64=0.0;
+            if (basis_idx>=0) {
+                let basis_coords=block_coords.Get(basis_idx);
+                let basis_name=block_names.Get(basis_idx);
+                for bi in 0..block_names.Len() {
+                    if (bi==basis_idx || !block_has.Get(bi)) { continue; }
+                    let coords=block_coords.Get(bi);
+                    if (coords.Len()!=basis_coords.Len() || coords.Len()%3!=0) { continue; }
+                    let nv=coords.Len()/3;
+                    let deltas=Json.Array();
+                    var nz=0; var maxd=0.0; var truncated=false;
+                    for k in 0..nv {
+                        let dx=coords.Get(k*3)-basis_coords.Get(k*3);
+                        let dy=coords.Get(k*3+1)-basis_coords.Get(k*3+1);
+                        let dz=coords.Get(k*3+2)-basis_coords.Get(k*3+2);
+                        if (Math.Abs(dx)>1e-9 || Math.Abs(dy)>1e-9 || Math.Abs(dz)>1e-9) {
+                            nz+=1;
+                            let mag=Math.Abs(dx)+Math.Abs(dy)+Math.Abs(dz);
+                            if (mag>maxd) { maxd=mag; }
+                            if (Json.Len(deltas)<4096) {
+                                let dv=Json.Array();
+                                Json.Push(dv,Json.FromF64(dx)); Json.Push(dv,Json.FromF64(dy)); Json.Push(dv,Json.FromF64(dz));
+                                let drow=Json.Object();
+                                Json.Set(drow,"vertex",j.idx(k));
+                                Json.Set(drow,"delta",dv);
+                                Json.Push(deltas,drow);
+                            } else { truncated=true; }
+                        }
+                    }
+                    var wv=block_weight.Get(bi);
+                    if (!(wv==wv)) { wv=0.0; }
+                    let rel=block_relative.Get(bi);
+                    var mode="relative";
+                    if (rel==0.0) { mode="absolute"; }
+                    var mesh_match=false;
+                    if (key_objects.Has(ToString(i))) {
+                        let klist=key_objects.Get(ToString(i));
+                        for oi in 0..klist.Len() {
+                            let onm=klist.Get(oi);
+                            for ni in 0..self.node_names.Len() {
+                                if (self.node_names.Get(ni)==onm) {
+                                    let mb=self.node_mesh_blocks.Get(ni);
+                                    if (mb>=0) {
+                                        let me2=a.typed(mb,"Mesh");
+                                        if (me2>=0) {
+                                            let tv=a.num(a.either(me2,"Mesh.totvert","Mesh.verts_num",4));
+                                            if (tv==nv) { mesh_match=true; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let applied=(nz>0 && Math.Abs(wv)>1e-12 && mesh_match);
+                    let trow=Json.Object();
+                    Json.Set(trow,"name",Json.FromString(block_names.Get(bi)));
+                    Json.Set(trow,"index",j.idx(bi));
+                    Json.Set(trow,"basis",Json.FromString(basis_name));
+                    Json.Set(trow,"delta_count",j.idx(nz));
+                    Json.Set(trow,"max_delta",Json.FromF64(maxd));
+                    Json.Set(trow,"relative",Json.FromF64(rel));
+                    Json.Set(trow,"weight",Json.FromF64(wv));
+                    Json.Set(trow,"weight_source",Json.FromString(block_source.Get(bi)));
+                    Json.Set(trow,"pos",Json.FromF64(block_pos.Get(bi)));
+                    Json.Set(trow,"mode",Json.FromString(mode));
+                    Json.Set(trow,"applied",Json.FromBool(applied));
+                    if (applied) {
+                        Json.Set(trow,"applied_delta_vertices",j.idx(nz));
+                        Json.Set(trow,"applied_max_delta",Json.FromF64(maxd*Math.Abs(wv)));
+                        let at=Json.Object();
+                        Json.Set(at,"name",Json.FromString(block_names.Get(bi)));
+                        Json.Set(at,"mode",Json.FromString(mode));
+                        Json.Set(at,"weight",Json.FromF64(wv));
+                        Json.Set(at,"weight_source",Json.FromString(block_source.Get(bi)));
+                        Json.Set(at,"pos",Json.FromF64(block_pos.Get(bi)));
+                        Json.Set(at,"delta_vertices",j.idx(nz));
+                        Json.Set(at,"max_delta",Json.FromF64(maxd*Math.Abs(wv)));
+                        Json.Push(applied_targets,at);
+                        any_applied=true;
+                        applied_delta_total+=nz;
+                        let adm=maxd*Math.Abs(wv);
+                        if (adm>applied_max_delta) { applied_max_delta=adm; }
+                    }
+                    Json.Set(trow,"truncated",Json.FromBool(truncated));
+                    Json.Set(trow,"deltas",deltas);
+                    Json.Push(targets,trow);
+                    delta_total+=nz;
+                    deltas_available=true;
+                }
+            }
+            let names=Json.Array();
+            for k in 0..blocks.Len() { Json.Push(names,Json.FromString(blocks.Get(k))); }
+            let objs=Json.Array();
+            if (key_objects.Has(ToString(i))) {
+                let list=key_objects.Get(ToString(i));
+                for k in 0..list.Len() { Json.Push(objs,Json.FromString(list.Get(k))); }
+            }
+            let row=Json.Object();
+            Json.Set(row,"name",Json.FromString(name));
+            Json.Set(row,"block",j.idx(i));
+            Json.Set(row,"objects",objs);
+            Json.Set(row,"key_blocks",names);
+            Json.Set(row,"count",j.idx(blocks.Len()));
+            Json.Set(row,"key_block_details",detail_json);
+            Json.Set(row,"targets",targets);
+            Json.Set(row,"delta_count",j.idx(delta_total));
+            Json.Set(row,"coords_available",Json.FromBool(has_coords_any));
+            Json.Set(row,"deltas_available",Json.FromBool(deltas_available));
+            Json.Set(row,"applied",Json.FromBool(any_applied));
+            Json.Set(row,"evaluated",Json.FromBool(any_applied));
+            Json.Set(row,"retained",Json.FromBool(deltas_available));
+            Json.Set(row,"applied_targets",applied_targets);
+            Json.Set(row,"applied_delta_count",j.idx(applied_delta_total));
+            Json.Set(row,"applied_max_delta",Json.FromF64(applied_max_delta));
+            if (any_applied) {
+                Json.Set(row,"reason",Json.FromString("Current shape key mix was blended into base vertex coordinates using KeyBlock curval/value weights; morph targets/deltas remain available as metadata."));
+                self.shape_key_structured+=1;
+                self.degrade("shape_keys",name,"metadata-only","Current shape key mix baked into base coordinates; morph target deltas retained as metadata.");
+            } else if (deltas_available) {
+                Json.Set(row,"reason",Json.FromString("Shape key targets extracted as sparse vertex deltas; zero current weights left base coordinates unchanged; morph definitions retained."));
+                self.shape_key_structured+=1;
+                self.degrade("shape_keys",name,"metadata-only","Shape key target deltas extracted; zero current weights left base geometry unchanged.");
+            } else if (has_coords_any) {
+                Json.Set(row,"reason",Json.FromString("Shape key coordinates were partial or Basis data is missing; no morph deltas were emitted."));
+                self.degrade("shape_keys",name,"unsupported","Shape key coordinates were partial or Basis data is missing; only names are metadata.");
+            } else {
+                Json.Set(row,"reason",Json.FromString("Shape key deformation is metadata only; key names are not evaluated (coordinate layout unavailable)."));
+                self.degrade("shape_keys",name,"unsupported","Shape key coordinates are unavailable or insufficient; only key block names are metadata.");
+            }
+            Json.Push(self.shape_key_metadata,row);
+            self.shape_key_count+=1;
+        }
+        // Vertex groups and mesh weight arrays per mesh object.
+        for i in 0..a.blocks.Len() {
+            let b=a.blocks.Get(i);
+            if (b.code!="OB") { continue; }
+            let ob=a.typed(i,"Object");
+            if (ob<0) { continue; }
+            if (a.short(a.field(ob,"Object.type",2))!=1) { continue; }
+            var name="";
+            if (self.block_nodes.Has(ToString(i))) { name=self.node_names.Get(self.block_nodes.Get(ToString(i))); }
+            if (name=="") { name=label_of(a,i,"OB"); }
+            let vgroups:List<string> = List.New();
+            let list=a.field(ob,"Object.defbase",a.stride("ListBase"));
+            if (list>=0) {
+                let first=a.field(list,"ListBase.first",a.ptr);
+                if (first>=0 && !a.empty_ptr(first)) {
+                    var cursor=first;
+                    let seen:Map<string,bool> = Map.New();
+                    var count:int32=0;
+                    while (!a.empty_ptr(cursor) && count<4096) {
+                        let gb=resolve_data(a,i,cursor);
+                        if (gb<0 || seen.Has(ToString(gb))) { break; }
+                        seen.Set(ToString(gb),true);
+                        let gbase=a.blocks.Get(gb).start;
+                        let gn=a.text_field(gbase,"bDeformGroup.name");
+                        if (gn!="") { vgroups.Push(gn); }
+                        let nextp=a.field(gbase,"bDeformGroup.next",a.ptr);
+                        if (nextp<0) { break; }
+                        cursor=nextp;
+                        count+=1;
+                    }
+                }
+            }
+            let group_mapping=Json.Array();
+            let unmapped=Json.Array();
+            var mapped_groups=0;
+            for gi in 0..vgroups.Len() {
+                let gn=vgroups.Get(gi);
+                let mapped=bone_set.Has(gn);
+                if (mapped) { mapped_groups+=1; } else { Json.Push(unmapped,Json.FromString(gn)); }
+                let mr=Json.Object();
+                Json.Set(mr,"group",j.idx(gi));
+                Json.Set(mr,"name",Json.FromString(gn));
+                Json.Set(mr,"bone",Json.FromString(gn));
+                Json.Set(mr,"mapped",Json.FromBool(mapped));
+                if (!mapped) { Json.Set(mr,"reason",Json.FromString("vertex group name does not match any extracted bone")); }
+                Json.Push(group_mapping,mr);
+            }
+            var me_block=-1;
+            let dp=a.field(ob,"Object.data",a.ptr);
+            if (dp>=0 && !a.empty_ptr(dp)) {
+                let owner=a.resolve(-1,dp);
+                if (owner>=0 && a.blocks.Get(owner).code=="ME") { me_block=owner; }
+            }
+            var has_data=false; var weighted=0; var total_w=0;
+            var parsed_vertices=0; var parsed_weight_rows=0; var invalid_weights=0;
+            var complete=false; var truncated=false;
+            let vertex_rows=Json.Array();
+            if (me_block>=0) {
+                let me=a.typed(me_block,"Mesh");
+                if (me>=0) {
+                    let dvp=a.field(me,"Mesh.dvert",a.ptr);
+                    if (dvp>=0 && !a.empty_ptr(dvp)) {
+                        let dvb=resolve_data(a,me_block,dvp);
+                        let step=a.stride("MDeformVert");
+                        if (dvb>=0 && step>0) {
+                            let db=a.blocks.Get(dvb);
+                            let avail=db.size/step;
+                            var nv=a.num(a.either(me,"Mesh.totvert","Mesh.verts_num",4));
+                            if (nv<0) { nv=0; }
+                            if (nv>avail) { nv=avail; }
+                            if (nv>4000000) { nv=4000000; }
+                            has_data=true;
+                            complete=true;
+                            let wstep=a.stride("MDeformWeight");
+                            var k:int32=0;
+                            while (k<nv) {
+                                let rp=db.start+k*step;
+                                let tot=a.int_field(rp,"MDeformVert.totweight",4,0);
+                                if (tot>0) {
+                                    weighted+=1; total_w+=tot;
+                                    let dwp=a.field(rp,"MDeformVert.dw",a.ptr);
+                                    if (dwp<0 || a.empty_ptr(dwp)) {
+                                        complete=false;
+                                    } else {
+                                        let wb=resolve_data(a,me_block,dwp);
+                                        if (wb<0 || wstep<=0 || tot>64 || a.blocks.Get(wb).size<tot*wstep) {
+                                            complete=false;
+                                        } else {
+                                            parsed_vertices+=1;
+                                            let weights=Json.Array();
+                                            for wi in 0..tot {
+                                                let wp=a.blocks.Get(wb).start+wi*wstep;
+                                                let def_nr=a.int_field(wp,"MDeformWeight.def_nr",4,-1);
+                                                var wv=a.float_field(wp,"MDeformWeight.weight",0.0);
+                                                if (!(wv==wv)) { wv=0.0; }
+                                                var gname=""; var bname=""; var mapped=false;
+                                                if (def_nr>=0 && def_nr<vgroups.Len()) {
+                                                    gname=vgroups.Get(def_nr);
+                                                    if (bone_set.Has(gname)) { mapped=true; bname=gname; }
+                                                } else {
+                                                    invalid_weights+=1;
+                                                }
+                                                parsed_weight_rows+=1;
+                                                let wr=Json.Object();
+                                                Json.Set(wr,"group",j.idx(def_nr));
+                                                Json.Set(wr,"name",Json.FromString(gname));
+                                                Json.Set(wr,"bone",Json.FromString(bname));
+                                                Json.Set(wr,"mapped",Json.FromBool(mapped));
+                                                Json.Set(wr,"weight",Json.FromF64(wv));
+                                                Json.Push(weights,wr);
+                                            }
+                                            if (Json.Len(vertex_rows)<2048) {
+                                                let vr=Json.Object();
+                                                Json.Set(vr,"vertex",j.idx(k));
+                                                Json.Set(vr,"weights",weights);
+                                                Json.Push(vertex_rows,vr);
+                                            } else { truncated=true; }
+                                        }
+                                    }
+                                }
+                                k+=1;
+                            }
+                        }
+                    }
+                }
+            }
+            let structured=has_data && complete && parsed_vertices>0 && weighted>0;
+            if (vgroups.Len()>0 || has_data) {
+                let names=Json.Array();
+                for k in 0..vgroups.Len() { Json.Push(names,Json.FromString(vgroups.Get(k))); }
+                let row=Json.Object();
+                Json.Set(row,"object",Json.FromString(name));
+                Json.Set(row,"block",j.idx(i));
+                Json.Set(row,"mesh_block",j.idx(me_block));
+                Json.Set(row,"vertex_groups",names);
+                Json.Set(row,"vertex_group_count",j.idx(vgroups.Len()));
+                Json.Set(row,"mapped_groups",j.idx(mapped_groups));
+                Json.Set(row,"unmapped_groups",unmapped);
+                Json.Set(row,"group_mapping",group_mapping);
+                Json.Set(row,"weight_data",Json.FromBool(has_data));
+                Json.Set(row,"weighted_vertices",j.idx(weighted));
+                Json.Set(row,"total_weights",j.idx(total_w));
+                Json.Set(row,"parsed_weight_rows",j.idx(parsed_weight_rows));
+                Json.Set(row,"invalid_weights",j.idx(invalid_weights));
+                Json.Set(row,"detail_truncated",Json.FromBool(truncated));
+                Json.Set(row,"vertices",vertex_rows);
+                Json.Set(row,"weights_complete",Json.FromBool(structured));
+                Json.Set(row,"evaluated",Json.FromBool(false));
+                Json.Set(row,"retained",Json.FromBool(structured));
+                if (structured) {
+                    Json.Set(row,"reason",Json.FromString("Structured vertex groups, group-to-bone mapping and per-vertex weights extracted; skin deformation is not evaluated or baked."));
+                    self.weight_structured+=1;
+                } else {
+                    Json.Set(row,"reason",Json.FromString("MDeformVert weight pointers or MDeformWeight layout are unavailable; only per-vertex weight counts are metadata."));
+                }
+                Json.Push(self.weight_metadata,row);
+                self.weighted_objects+=1;
+                if (structured) {
+                    self.degrade("weights",name,"metadata-only","Structured weights extracted; skinning is not evaluated or baked into editable geometry.");
+                } else {
+                    self.degrade("weights",name,"unsupported","Skin weights and armature deformation are metadata only; per-vertex MDeformWeight data is incomplete.");
+                }
+            }
+        }
+    }
+
+
+    fn finalize_metadata(a:file.Archive) {
+        let n=self.node_blocks.Len();
+        let parent:List<int32> =List.New();
+        let group:List<int32> =List.New();
+        let group_counts:List<int32> =List.New();
+        for ni in 0..n {
+            var pi=-1;
+            let pb=self.node_parent_blocks.Get(ni);
+            if (pb>=0 && self.block_nodes.Has(ToString(pb))) { pi=self.block_nodes.Get(ToString(pb)); }
+            parent.Push(pi);
+            group.Push(-1);
+        }
+        let group_map:Map<string,int32> =Map.New();
+        let group_blocks:List<int32> =List.New();
+        let group_names:List<string> =List.New();
+        for ni in 0..n {
+            let mb=self.node_mesh_blocks.Get(ni);
+            if (mb<0) { continue; }
+            let key=ToString(mb);
+            if (!group_map.Has(key)) {
+                let gi=group_blocks.Len();
+                group_map.Set(key,gi);
+                group_blocks.Push(mb);
+                group_names.Push(self.node_mesh_names.Get(ni));
+                group_counts.Push(0);
+            }
+            let gi=group_map.Get(key);
+            group.Set(ni,gi);
+            group_counts.Set(gi,group_counts.Get(gi)+1);
+        }
+        let ordinals:List<int32> =List.New();
+        let seen_counts:Map<string,int32> =Map.New();
+        for ni in 0..n { ordinals.Push(-1); }
+        for ni in 0..n {
+            let gi=group.Get(ni);
+            if (gi<0) { continue; }
+            let key=ToString(gi);
+            var ord=0;
+            if (seen_counts.Has(key)) { ord=seen_counts.Get(key); }
+            ordinals.Set(ni,ord);
+            seen_counts.Set(key,ord+1);
+        }
+        let parts_for_node:List<json> =List.New();
+        for ni in 0..n { parts_for_node.Push(Json.Array()); }
+        // Build node parts directly from parallel part_nodes/parts lists.
+        let parts_rows:json=Json.Array();
+        for ni in 0..n {
+            let arr=Json.Array();
+            for k in 0..self.node_parts.Len() {
+                if (self.node_parts.Get(k)==ni && k<self.parts.Len()) {
+                    Json.Push(arr,Json.FromString(self.parts.Get(k).name));
+                }
+            }
+            Json.Push(parts_rows,arr);
+        }
+        let nodes=Json.Array();
+        var roots:List<int32> =List.New();
+        var parent_links=0;
+        var cycles=0;
+        var roots_json=Json.Array();
+        for ni in 0..n {
+            let block_idx=self.node_blocks.Get(ni);
+            let pi=parent.Get(ni);
+            if (pi>=0) { parent_links+=1; }
+            let depth=node_depth(parent,ni);
+            if (depth<0) { cycles+=1; }
+            if (pi<0) { Json.Push(roots_json,j.idx(ni)); }
+            let kids=Json.Array();
+            for ci in 0..n { if (parent.Get(ci)==ni) { Json.Push(kids,j.idx(ci)); } }
+            let row=Json.Object();
+            Json.Set(row,"index",j.idx(ni));
+            Json.Set(row,"block",j.idx(block_idx));
+            Json.Set(row,"name",Json.FromString(self.node_names.Get(ni)));
+            let kind_code=self.node_kinds.Get(ni);
+            Json.Set(row,"type_code",j.idx(kind_code));
+            Json.Set(row,"kind",Json.FromString(object_kind_name(kind_code)));
+            Json.Set(row,"mesh_block",j.idx(self.node_mesh_blocks.Get(ni)));
+            Json.Set(row,"mesh_name",Json.FromString(self.node_mesh_names.Get(ni)));
+            Json.Set(row,"parent_block",j.idx(self.node_parent_blocks.Get(ni)));
+            Json.Set(row,"parent",j.idx(pi));
+            if (pi>=0) { Json.Set(row,"parent_name",Json.FromString(self.node_names.Get(pi))); }
+            else { Json.Set(row,"parent_name",Json.FromString("")); }
+            Json.Set(row,"children",kids);
+            Json.Set(row,"depth",j.idx(depth));
+            Json.Set(row,"cycle",Json.FromBool(depth<0));
+            let pnodes=j.row(parts_rows,ni);
+            Json.Set(row,"parts",jcopy(pnodes));
+            Json.Set(row,"imported",Json.FromBool(Json.Len(pnodes)>0));
+            let gi=group.Get(ni);
+            if (gi>=0) {
+                Json.Set(row,"instance_group",j.idx(gi));
+                Json.Set(row,"instance_ordinal",j.idx(ordinals.Get(ni)));
+                Json.Set(row,"shared_instance",Json.FromBool(group_counts.Get(gi)>1));
+                Json.Set(row,"duplicate_instance_reference",Json.FromBool(ordinals.Get(ni)>0));
+            } else {
+                Json.Set(row,"instance_group",j.idx(-1));
+                Json.Set(row,"instance_ordinal",j.idx(-1));
+                Json.Set(row,"shared_instance",Json.FromBool(false));
+                Json.Set(row,"duplicate_instance_reference",Json.FromBool(false));
+            }
+            let sk=self.node_shape_keys.Get(ni);
+            if (sk!="") { Json.Set(row,"shape_key",Json.FromString(sk)); }
+            let ob=a.typed(block_idx,"Object");
+            if (ob>=0) {
+                let loc=field_vec3(a,ob,"Object.loc");
+                if (Json.Type(loc)=="array") { Json.Set(row,"location",loc); }
+                let rot=field_vec3(a,ob,"Object.rot");
+                if (Json.Type(rot)=="array") { Json.Set(row,"rotation_euler",rot); }
+                var sc=field_vec3(a,ob,"Object.size");
+                if (Json.Type(sc)!="array") { sc=field_vec3(a,ob,"Object.scale"); }
+                if (Json.Type(sc)=="array") { Json.Set(row,"scale",sc); }
+                let t=pose.world(a,ob);
+                if (t.error=="") { Json.Set(row,"world_matrix",pose_matrix_full(t)); }
+                else { Json.Set(row,"world_error",Json.FromString(t.error)); }
+            }
+            Json.Push(nodes,row);
+        }
+        let group_rows=Json.Array();
+        var shared_groups=0;
+        var duplicates=0;
+        for gi in 0..group_blocks.Len() {
+            let objs=Json.Array();
+            let parts=Json.Array();
+            let node_ids=Json.Array();
+            for ni in 0..n {
+                if (group.Get(ni)!=gi) { continue; }
+                Json.Push(objs,Json.FromString(self.node_names.Get(ni)));
+                Json.Push(node_ids,j.idx(ni));
+                let pn=j.row(parts_rows,ni);
+                for k in 0..Json.Len(pn) { Json.Push(parts,jcopy(j.row(pn,k))); }
+                if (ordinals.Get(ni)>0) { duplicates+=1; }
+            }
+            let count=group_counts.Get(gi);
+            let shared=count>1;
+            if (shared) { shared_groups+=1; }
+            let grow=Json.Object();
+            Json.Set(grow,"mesh_block",j.idx(group_blocks.Get(gi)));
+            Json.Set(grow,"mesh_name",Json.FromString(group_names.Get(gi)));
+            Json.Set(grow,"count",j.idx(count));
+            Json.Set(grow,"shared",Json.FromBool(shared));
+            Json.Set(grow,"objects",objs);
+            Json.Set(grow,"node_indices",node_ids);
+            Json.Set(grow,"parts",parts);
+            Json.Set(grow,"duplicate_references",j.idx(count-1));
+            Json.Push(group_rows,grow);
+        }
+        let instance_rows=Json.Array();
+        for ni in 0..n {
+            let gi=group.Get(ni);
+            if (gi<0) { continue; }
+            let row=Json.Object();
+            Json.Set(row,"object",Json.FromString(self.node_names.Get(ni)));
+            Json.Set(row,"node",j.idx(ni));
+            Json.Set(row,"block",j.idx(self.node_blocks.Get(ni)));
+            Json.Set(row,"mesh_block",j.idx(self.node_mesh_blocks.Get(ni)));
+            Json.Set(row,"mesh_name",Json.FromString(self.node_mesh_names.Get(ni)));
+            Json.Set(row,"instance_group",j.idx(gi));
+            Json.Set(row,"instance_ordinal",j.idx(ordinals.Get(ni)));
+            Json.Set(row,"shared",Json.FromBool(group_counts.Get(gi)>1));
+            Json.Set(row,"duplicate",Json.FromBool(ordinals.Get(ni)>0));
+            Json.Push(instance_rows,row);
+        }
+        var mesh_objs=0;
+        for ni in 0..n { if (self.node_kinds.Get(ni)==1) { mesh_objs+=1; } }
+        let hierarchy=Json.Object();
+        Json.Set(hierarchy,"schema",Json.FromString("vbuilder.blend.hierarchy/1"));
+        Json.Set(hierarchy,"object_count",j.idx(n));
+        Json.Set(hierarchy,"mesh_object_count",j.idx(mesh_objs));
+        Json.Set(hierarchy,"root_count",j.idx(Json.Len(roots_json)));
+        Json.Set(hierarchy,"parent_link_count",j.idx(parent_links));
+        Json.Set(hierarchy,"cycle_count",j.idx(cycles));
+        Json.Set(hierarchy,"roots",roots_json);
+        Json.Set(hierarchy,"nodes",nodes);
+        self.hierarchy=hierarchy;
+        self.instance_groups=group_rows;
+        self.instances=instance_rows;
+        self.mesh_object_count=mesh_objs;
+        self.shared_mesh_groups=shared_groups;
+        self.duplicate_instance_references=duplicates;
+        self.hierarchy_parent_links=parent_links;
+        self.hierarchy_cycles=cycles;
+        if (parent_links>0) {
+            self.degrade("hierarchy","objects","metadata-only","Parent-child object hierarchy is preserved in source metadata; imported parts are world-space meshes and are not re-linked as an editable hierarchy.");
+        }
+        if (duplicates>0) {
+            self.degrade("instances","shared_meshes","metadata-only","Shared mesh instances are expanded to world-space parts; instance groups and duplicate references are retained as source metadata.");
+        }
+    }
+    fn mesh(a: file.Archive, object_id:int32, ob: int32, name:string) -> string {
+        let owner = a.resolve(-1,a.field(ob,"Object.data",a.ptr));
+        if (owner < 0) { return "unresolved Mesh block"; }
+        if (a.blocks.Get(owner).code == "ID") { self.skipped += 1; return ""; }
+        let me = a.typed(owner,"Mesh");
+        if (me < 0 || a.blocks.Get(owner).code != "ME") { return "invalid Object.data mesh reference"; }
+        let nv = a.num(a.either(me,"Mesh.totvert","Mesh.verts_num",4));
+        let nc = a.num(a.either(me,"Mesh.totloop","Mesh.corners_num",4));
+        let nf = a.num(a.either(me,"Mesh.totpoly","Mesh.faces_num",4));
+        if (nf == 0 && nc == 0) { self.skipped += 1; return ""; }
+        if (nv < 3 || nc < 3 || nf < 1 || nf > nc/3) { return "invalid mesh counts or unsupported topology"; }
+        if (nv > 4000000-self.vertices || nc > 12000000-self.corners || self.parts.Len() >= 10000) {
+            return "expanded geometry exceeds static import limits";
+        }
+        self.vertices += nv; self.corners += nc;
+        let layout = new Layout {nv:nv,nc:nc,nf:nf,pos:-1,vs:0,corner:-1,cs:0,face:-1,fs:0,counts:-1,uv:-1,us:0,
+            slot_count:a.short(a.field(me,"Mesh.totcol",2)),slot_offset:-1,slot_step:0,modern_slot:false,
+            slots:List.New(),mixed:false,attr_rows:Json.Array(),color_layer:Json.Null(),
+            attr_count:0,attr_decoded:0,attr_skipped:0};
+        let err = layout.locate(a,owner,me);
+        if (err != "") { return err; }
+        self.custom_attribute_count+=layout.attr_count;
+        self.custom_attribute_decoded+=layout.attr_decoded;
+        self.custom_attribute_skipped+=layout.attr_skipped;
+        for ai in 0..Json.Len(layout.attr_rows) {
+            let arow=Json.Parse(Json.Stringify(j.row(layout.attr_rows,ai)));
+            Json.Set(arow,"object",Json.FromString(name));
+            Json.Set(arow,"mesh_block",j.idx(owner));
+            Json.Push(self.custom_attributes,arow);
+        }
+        if (Json.Type(layout.color_layer)=="object") {
+            let crow=Json.Parse(Json.Stringify(layout.color_layer));
+            Json.Set(crow,"object",Json.FromString(name));
+            Json.Set(crow,"mesh_block",j.idx(owner));
+            Json.Push(self.color_layers,crow);
+        }
+        let mods=modifier_rows(a,object_id,ob);
+        let whole=surface(name,0);
+        var evaluated_ok=false;
+        var eval_error="";
+        var enabled_count=0;
+        var feasible=true;
+        var block_reason="";
+        let mod_eval:List<bool> = List.New();
+        let mod_v:List<int32> = List.New();
+        let mod_t:List<int32> = List.New();
+        let mod_receipt:List<json> = List.New();
+        var modi:int32=0;
+        while (modi<Json.Len(mods)) {
+            let mr=j.row(mods,modi);
+            mod_eval.Push(false); mod_v.Push(0); mod_t.Push(0); mod_receipt.Push(Json.Null());
+            if (j.flag(mr,"enabled")) {
+                enabled_count+=1;
+                if (!j.flag(mr,"supported")) {
+                    feasible=false;
+                    if (block_reason=="") { block_reason="Enabled stack contains unsupported modifier "+j.text(mr,"name"); }
+                } else if (!j.flag(mr,"evaluable")) {
+                    feasible=false;
+                    if (block_reason=="") { block_reason=j.text(mr,"reason"); }
+                }
+            }
+            modi+=1;
+        }
+        let key_block=bskin.mesh_key_block(a,owner,me);
+        var local_built=false;
+        var shape_applied=false;
+        if ((enabled_count>0 && feasible) || key_block>=0) {
+            let local=core.new_mesh(name);
+            local.copy_material_from(whole.part);
+            let lerr=layout.build_local(a,local);
+            if (lerr!="") { return lerr; }
+            local_built=true;
+            var cur=local;
+            if (key_block>=0) {
+                let sa=bskin.apply_shape_keys(a,key_block,cur);
+                if (sa.ok && sa.applied) {
+                    shape_applied=true;
+                    cur=sa.mesh;
+                    self.shape_keys_applied+=1;
+                    let sr=Json.Object();
+                    Json.Set(sr,"object",Json.FromString(name));
+                    Json.Set(sr,"mesh_block",j.idx(owner));
+                    Json.Set(sr,"shape_key",Json.FromString(sa.key_name));
+                    Json.Set(sr,"key_block",j.idx(key_block));
+                    Json.Set(sr,"delta_count",j.idx(sa.delta_count));
+                    Json.Set(sr,"max_delta",Json.FromF64(sa.max_delta));
+                    Json.Set(sr,"vertex_count",j.idx(sa.vertex_count));
+                    Json.Set(sr,"targets",Json.Parse(Json.Stringify(sa.applied_targets)));
+                    Json.Set(sr,"mode",Json.FromString("baked-into-base-coordinates"));
+                    Json.Set(sr,"reason",Json.FromString(sa.reason));
+                    Json.Push(self.shape_receipts,sr);
+                }
+            }
+            if (enabled_count>0 && feasible) {
+                var step_err="";
+                var mi2:int32=0;
+                while (mi2<Json.Len(mods)) {
+                    let mr=j.row(mods,mi2);
+                    if (j.flag(mr,"enabled") && step_err=="") {
+                        let step=extract_modifier_step(a,mr,cur,object_id,ob,owner,me);
+                        if (!step.ok) {
+                            step_err=step.error;
+                        } else {
+                            cur=step.mesh;
+                            mod_eval.Set(mi2,true);
+                            mod_v.Set(mi2,cur.vcount());
+                            mod_t.Set(mi2,cur.tcount());
+                            if (Json.Type(step.receipt)=="object") {
+                                mod_receipt.Set(mi2,Json.Parse(Json.Stringify(step.receipt)));
+                            }
+                        }
+                    }
+                    mi2+=1;
+                }
+                if (step_err=="") {
+                    let applied=apply_pose_step(a,ob,cur);
+                    if (applied.ok) {
+                        whole.part=applied.mesh;
+                        evaluated_ok=true;
+                    } else {
+                        step_err=applied.error;
+                    }
+                }
+                if (step_err!="") {
+                    eval_error=step_err;
+                    for mi in 0..mod_eval.Len() { mod_eval.Set(mi,false); }
+                    evaluated_ok=false;
+                }
+            } else if (shape_applied) {
+                let applied=apply_pose_step(a,ob,cur);
+                if (!applied.ok) { return applied.error; }
+                whole.part=applied.mesh;
+            }
+        }
+        if (Json.Len(mods)>0) {
+            self.modified+=1;
+            for mi in 0..Json.Len(mods) {
+                let mr=j.row(mods,mi);
+                if (evaluated_ok && mod_eval.Get(mi)) {
+                    Json.Set(mr,"evaluated",Json.FromBool(true));
+                    Json.Set(mr,"metadata_only",Json.FromBool(false));
+                    Json.Set(mr,"evaluated_vertices",j.idx(mod_v.Get(mi)));
+                    Json.Set(mr,"evaluated_triangles",j.idx(mod_t.Get(mi)));
+                    Json.Set(mr,"reason",Json.FromString("Evaluated "+j.text(mr,"type_name")+" modifier during extraction."));
+                    if (Json.Type(mod_receipt.Get(mi))=="object") {
+                        let rc=Json.Parse(Json.Stringify(mod_receipt.Get(mi)));
+                        Json.Set(mr,"receipt",rc);
+                        Json.Set(mr,"evaluation_mode",Json.FromString("armature-skinning"));
+                        let top=Json.Object();
+                        Json.Set(top,"object",Json.FromString(name));
+                        Json.Set(top,"modifier",Json.FromString(j.text(mr,"name")));
+                        Json.Set(top,"receipt",Json.Parse(Json.Stringify(rc)));
+                        Json.Push(self.armature_receipts,top);
+                        self.armature_evaluated+=1;
+                    }
+                } else if (j.flag(mr,"enabled") && j.flag(mr,"supported") && j.flag(mr,"evaluable")) {
+                    if (eval_error!="") {
+                        Json.Set(mr,"reason",Json.FromString("Scoped modifier evaluation failed ("+eval_error+"); base mesh is preserved."));
+                    } else if (!feasible) {
+                        Json.Set(mr,"reason",Json.FromString("Evaluation skipped because the enabled stack is not fully supported ("+block_reason+"); base mesh is preserved."));
+                    }
+                }
+                Json.Set(mr,"object",Json.FromString(name));
+                Json.Push(self.modifiers,mr);
+                self.modifier_count+=1;
+                let mname=name+":"+j.text(mr,"name");
+                if (j.flag(mr,"supported")) { self.modifier_supported+=1; }
+                else { self.modifier_unsupported+=1; }
+                if (j.flag(mr,"evaluated")) {
+                    self.modifier_evaluated+=1;
+                } else if (j.flag(mr,"supported")) {
+                    self.degrade("modifier",mname,"metadata-only",j.text(mr,"reason"));
+                } else {
+                    self.degrade("modifier",mname,"unsupported",j.text(mr,"reason"));
+                }
+            }
+        } else if (!a.empty_ptr(a.field(ob,"Object.modifiers",a.ptr))) { self.modified+=1; }
+        if (!evaluated_ok && !shape_applied) {
+            let result=layout.build(a,ob,whole.part);
+            if (result!="") { return result; }
+        }
+        let groups:List<Surface> = List.New();
+        if (!layout.mixed) {
+            if (layout.slots.Len()>0) { whole.slot=layout.slots.Get(0); }
+            groups.Push(whole);
+        } else {
+            let lookup:Map<string,int32> = Map.New();
+            for t in 0..layout.slots.Len() {
+                let slot=layout.slots.Get(t);
+                let key=ToString(slot);
+                if (!lookup.Has(key)) {
+                    if (self.parts.Len()+groups.Len()>=10000) { return "material group limit exceeded"; }
+                    lookup.Set(key,groups.Len());
+                    groups.Push(surface(self.unique(name+"__mat_"+key),slot));
+                }
+                groups.Get(lookup.Get(key)).triangle(whole.part,t);
+            }
+        }
+        var node_idx=-1;
+        if (self.object_nodes.Has(ToString(object_id))) { node_idx=self.object_nodes.Get(ToString(object_id)); }
+        for j2 in 0..groups.Len() {
+            let group=groups.Get(j2);
+            if (group.part.has_uv) { self.uv+=1; }
+            if (layout.slot_count>0 && group.assign(a,owner,me,object_id,ob)) { self.materials+=1; }
+            if (layout.mixed) {
+                let row=Json.Object();
+                Json.Set(row,"object",Json.FromString(name));
+                Json.Set(row,"part",Json.FromString(group.part.name));
+                Json.Set(row,"slot",Json.FromI64(group.slot as int64));
+                Json.Push(self.groups,row);
+            }
+            self.object_names.Push(name);
+            self.material_slots.Push(group.slot);
+            self.parts.Push(group.part);
+            self.node_parts.Push(node_idx);
+        }
+        return "";
+    }
+    pub fn collect(a:file.Archive, by_scene:catalog.Membership, by_group:catalog.Membership, request:List<string>) -> string {
+        self.version = a.version; self.source_hash=a.source_hash;
+        self.compression=a.compression; self.compressed=a.compression!="none";
+        self.uncompressed_bytes=a.uncompressed_size;
+        if (a.error != "") { return a.error; }
+        let objects:List<int32> = List.New();
+        let names:List<string> = List.New();
+        for i in 0..a.blocks.Len() {
+            let b = a.blocks.Get(i);
+            if (b.code == "SC") {
+                self.scenes += 1;
+                let sc=a.typed(i,"Scene");
+                Json.Push(self.scene_names,Json.FromString(catalog.label(a,sc,"Scene","SC")));
+                if (self.scenes == 1) { self.scale=catalog.scale(a,sc); }
+            }
+            if (b.code=="GR") {
+                Json.Push(self.collection_names,Json.FromString(catalog.label(a,a.typed(i,"Collection"),"Collection","GR")));
+            }
+            if (b.code == "AC") { self.actions += 1; }
+            if (b.code == "LI") { self.libraries += 1; }
+            if (b.code != "OB") { continue; }
+            self.objects += 1;
+            let ob = a.typed(i,"Object");
+            if (ob < 0) { return "invalid Object block"; }
+            let kind = a.short(a.field(ob,"Object.type",2));
+            if (kind == 11) { self.cameras += 1; }
+            if (kind == 10) { self.lights += 1; }
+            if (kind == 25) { self.rigs += 1; }
+            let raw = catalog.label(a,ob,"Object","OB");
+            var display = raw;
+            if (display == "") { display = "Object."+ToString(i); }
+            if (kind == 1) {
+                let label = self.unique(raw);
+                Json.Push(self.mesh_names,Json.FromString(label));
+                names.Push(label); objects.Push(i);
+                display = label;
+            } else {
+                self.non_mesh += 1;
+            }
+            let node_idx = self.node_blocks.Len();
+            self.node_blocks.Push(i);
+            self.node_names.Push(display);
+            self.node_kinds.Push(kind);
+            self.node_mesh_blocks.Push(-1);
+            self.node_mesh_names.Push("");
+            let pp = a.field(ob,"Object.parent",a.ptr);
+            var pb:int32 = -1;
+            if (pp >= 0 && !a.empty_ptr(pp)) { pb = a.resolve(-1,pp); }
+            self.node_parent_blocks.Push(pb);
+            self.node_shape_keys.Push("");
+            self.block_nodes.Set(ToString(i),node_idx);
+            if (kind == 1) {
+                self.object_nodes.Set(ToString(i),node_idx);
+                let dp = a.field(ob,"Object.data",a.ptr);
+                if (dp >= 0 && !a.empty_ptr(dp)) {
+                    let owner = a.resolve(-1,dp);
+                    if (owner >= 0 && a.blocks.Get(owner).code == "ME") {
+                        self.node_mesh_blocks.Set(node_idx,owner);
+                        self.node_mesh_names.Set(node_idx,catalog.raw_label(a,owner,"ME"));
+                    }
+                }
+            }
+        }
+        self.collect_assets(a);
+        self.collect_rig(a);
+        if (by_scene.units>0.0) { self.scale=by_scene.units; }
+        for j2 in 0..objects.Len() {
+            let i=objects.Get(j2);
+            let name=names.Get(j2);
+            var wanted=request.Len()==0;
+            for k in 0..request.Len() {
+                let selected=request.Get(k);
+                if (selected==name || selected.StartsWith(name+"__mat_")) { wanted=true; break; }
+            }
+            if (!wanted || !by_scene.includes(i) || !by_group.includes(i)) { self.filtered+=1; continue; }
+            let err=self.mesh(a,i,a.typed(i,"Object"),name);
+            if (err!="") { return "mesh object "+name+": "+err; }
+        }
+        self.finalize_metadata(a);
+        if (self.parts.Len()==0 && !by_scene.filtered && !by_group.filtered && request.Len()==0) {
+            return "no supported local mesh objects with faces (static mesh import only)";
+        }
+        return "";
+    }
+    pub fn note() -> string {
+        var s = "Blender "+ToString(self.version/100)+"."+ToString(self.version%100)+" | Read-only static meshes: "+ToString(self.parts.Len())
+            +" | Skipped: "+ToString(self.skipped+self.non_mesh)+" | Unevaluated modifier stacks: "+ToString(self.modified);
+        if (self.compressed) { s+=" | "+self.compression+" compressed source"; }
+        return s;
+    }
+    pub fn report() -> string {
+        var s = r#"{"mode":"static-mesh","read_only":true,"version_code":"#+ToString(self.version);
+        s += r#","source_sha256":""#+self.source_hash+r#"","scene_names":"#+Json.Stringify(self.scene_names);
+        s += r#","mesh_names":"#+Json.Stringify(self.mesh_names)+r#","filtered_objects":"#+ToString(self.filtered);
+        s += r#","material_groups":"#+Json.Stringify(self.groups);
+        s += r#","collection_names":"#+Json.Stringify(self.collection_names);
+        s += r#","scenes":"#+ToString(self.scenes)+r#","objects":"#+ToString(self.objects);
+        s += r#","imported":"#+ToString(self.parts.Len())+r#","skipped_meshes":"#+ToString(self.skipped);
+        s += r#","non_mesh_objects":"#+ToString(self.non_mesh)+r#","modifier_stacks":"#+ToString(self.modified);
+        s += r#","cameras":"#+ToString(self.cameras)+r#","lights":"#+ToString(self.lights);
+        s += r#","armatures":"#+ToString(self.rigs)+r#","actions":"#+ToString(self.actions);
+        s += r#","libraries":"#+ToString(self.libraries)+r#","with_uv":"#+ToString(self.uv);
+        s += r#","with_material":"#+ToString(self.materials)+r#","unit_scale":"#+ToString(self.scale);
+        s += r#","compression":"#+files.json_quote(self.compression)+r#","compressed":"#+jbool(self.compressed);
+        s += r#","uncompressed_bytes":"#+ToString(self.uncompressed_bytes);
+        s += r#","modifier_count":"#+ToString(self.modifier_count);
+        s += r#","modifiers_supported":"#+ToString(self.modifier_supported);
+        s += r#","modifiers_unsupported":"#+ToString(self.modifier_unsupported);
+        s += r#","modifiers_evaluated":"#+ToString(self.modifier_evaluated)+r#","modifiers":"#+Json.Stringify(self.modifiers);
+        s += r#","hierarchy":"#+Json.Stringify(self.hierarchy);
+        s += r#","instance_groups":"#+Json.Stringify(self.instance_groups);
+        s += r#","instances":"#+Json.Stringify(self.instances);
+        s += r#","shared_mesh_groups":"#+ToString(self.shared_mesh_groups);
+        s += r#","duplicate_instance_references":"#+ToString(self.duplicate_instance_references);
+        s += r#","material_details":"#+Json.Stringify(self.material_metadata);
+        s += r#","material_nodes_parsed":"#+ToString(self.material_node_parsed);
+        s += r#","image_details":"#+Json.Stringify(self.image_metadata);
+        s += r#","texture_details":"#+Json.Stringify(self.texture_metadata);
+        s += r#","custom_attributes":"#+Json.Stringify(self.custom_attributes);
+        s += r#","custom_attribute_count":"#+ToString(self.custom_attribute_count);
+        s += r#","custom_attributes_decoded":"#+ToString(self.custom_attribute_decoded);
+        s += r#","custom_attributes_skipped":"#+ToString(self.custom_attribute_skipped);
+        s += r#","color_layers":"#+Json.Stringify(self.color_layers);
+        s += r#","shape_key_receipts":"#+Json.Stringify(self.shape_receipts);
+        s += r#","shape_keys_applied":"#+ToString(self.shape_keys_applied);
+        s += r#","armature_receipts":"#+Json.Stringify(self.armature_receipts);
+        s += r#","armature_evaluated":"#+ToString(self.armature_evaluated);
+        s += r#","material_count":"#+ToString(self.material_count);
+        s += r#","image_count":"#+ToString(self.image_count);
+        s += r#","texture_count":"#+ToString(self.texture_count);
+        s += r#","external_images":"#+ToString(self.external_image_count);
+        s += r#","embedded_images":"#+ToString(self.embedded_image_count);
+        s += r#","missing_images":"#+ToString(self.missing_image_count);
+        s += r#","armature_details":"#+Json.Stringify(self.armature_metadata);
+        s += r#","armature_data_blocks":"#+ToString(self.armature_data_count);
+        s += r#","rig_structured":"#+ToString(self.rig_structured);
+        s += r#","weight_details":"#+Json.Stringify(self.weight_metadata);
+        s += r#","weighted_objects":"#+ToString(self.weighted_objects);
+        s += r#","weight_structured":"#+ToString(self.weight_structured);
+        s += r#","shape_key_details":"#+Json.Stringify(self.shape_key_metadata);
+        s += r#","shape_key_blocks":"#+ToString(self.shape_key_count);
+        s += r#","shape_key_structured":"#+ToString(self.shape_key_structured);
+        s += r#","action_details":"#+Json.Stringify(self.action_metadata);
+        s += r#","action_timelines":"#+Json.Stringify(self.action_timelines);
+        s += r#","animation_nla":"#+Json.Stringify(self.action_nla);
+        s += r#","animation_actions_with_curves":"#+ToString(self.animation_with_curves);
+        s += r#","animation_channels":"#+ToString(self.animation_channels);
+        s += r#","animation_keyframes":"#+ToString(self.animation_keyframes);
+        s += r#","animation_timeline_tracks":"#+ToString(self.animation_tracks);
+        s += r#","degraded":"#+Json.Stringify(self.degraded)+"}";
+        return s;
+    }
+}
+
+pub fn read(path: string) -> Import {
+    let a=file.read(path);
+    let all:List<string> = List.New();
+    return extract(a,catalog.members(a,"",""),catalog.members(a,"",""),all);
+}
+
+pub fn extract(a:file.Archive, by_scene:catalog.Membership, by_group:catalog.Membership, request:List<string>) -> Import {
+    let out = new Import {parts:List.New(),error:"",scale:1.0,version:0,scenes:0,objects:0,non_mesh:0,skipped:0,
+        modified:0,cameras:0,lights:0,rigs:0,actions:0,uv:0,materials:0,libraries:0,vertices:0,corners:0,names:Map.New(),
+        mesh_names:Json.Array(),filtered:0,object_names:List.New(),material_slots:List.New(),groups:Json.Array(),
+        scene_names:Json.Array(),collection_names:Json.Array(),source_hash:"",
+        compression:"none",compressed:false,uncompressed_bytes:0,
+        node_blocks:List.New(),node_names:List.New(),node_kinds:List.New(),node_mesh_blocks:List.New(),node_mesh_names:List.New(),
+        node_parent_blocks:List.New(),node_shape_keys:List.New(),block_nodes:Map.New(),object_nodes:Map.New(),node_parts:List.New(),
+        hierarchy:Json.Object(),instance_groups:Json.Array(),instances:Json.Array(),
+        modifiers:Json.Array(),material_metadata:Json.Array(),image_metadata:Json.Array(),texture_metadata:Json.Array(),
+        custom_attributes:Json.Array(),color_layers:Json.Array(),shape_receipts:Json.Array(),armature_receipts:Json.Array(),
+        armature_metadata:Json.Array(),weight_metadata:Json.Array(),shape_key_metadata:Json.Array(),action_metadata:Json.Array(),
+        action_timelines:Json.Array(),action_nla:Json.Array(),
+        degraded:Json.Array(),custom_attribute_count:0,custom_attribute_decoded:0,custom_attribute_skipped:0,
+        material_node_parsed:0,shape_keys_applied:0,armature_evaluated:0,
+        modifier_count:0,modifier_supported:0,modifier_unsupported:0,modifier_evaluated:0,
+        animation_with_curves:0,animation_channels:0,animation_keyframes:0,animation_tracks:0,
+        rig_structured:0,weight_structured:0,shape_key_structured:0,
+        material_count:0,image_count:0,texture_count:0,external_image_count:0,embedded_image_count:0,missing_image_count:0,
+        shared_mesh_groups:0,duplicate_instance_references:0,mesh_object_count:0,armature_data_count:0,shape_key_count:0,
+        weighted_objects:0,hierarchy_parent_links:0,hierarchy_cycles:0};
+    out.error = out.collect(a,by_scene,by_group,request);
+    return out;
+}

@@ -1,0 +1,225 @@
+import "../src/SpecInfo.wang" as specinfo;
+import "../src/AgentCli.wang" as cli;
+import "../src/AgentDoc.wang" as document;
+import "../src/DeliveryCli.wang" as delivery;
+import "../src/EditJson.wang" as j;
+import "../src/StudioUi.wang" as ui;
+import "../src/StudioAudit.wang" as audit;
+import "../src/StudioPacks.wang" as packs;
+import "../src/FsUtil.wang" as files;
+import "../src/Mcp.wang" as mcp;
+
+fn main() {}
+
+fn root(id:string) -> string { return "build/test-out/planned/"+id+ToString(Time.NowMs())+"/"; }
+fn scene(dir:string) -> string {
+    let file=dir+"scene.vbuilder";
+    files.write_text(file,"units(\"mm\")\npart \"plate\" = box(4,4,2)\npart \"cap\" = box(2,2,2) |> translate(dx=20)\n");
+    return file;
+}
+
+@Test fn plan_receipt_only_reuses_a_complete_unchanged_revision() {
+    let dir=root("receipt"); let input=scene(dir);
+    let request=Json.Parse(r#"{"action":"apply","dry_run":true,"plan":{"schema":"vbuilder.agent-edit/1","ops":[
+        {"op":"mesh.move","part":"plate","all":true,"delta":[1,0,0]}
+    ]}}"#);
+    Json.Set(request,"path",Json.FromString(input));
+    let plan=Json.Get(request,"plan");
+    Json.Set(plan,"base_sha256",Json.FromString(document.read(input).revision));
+    Json.Set(request,"plan",plan);
+    let preview=cli.dispatch(request,false);
+    Assert(j.flag(preview,"ok") && !files.exists(dir+"out.vproject"));
+    Json.Set(request,"dry_run",Json.FromBool(false)); Json.Set(request,"out",Json.FromString(dir+"out.vproject"));
+    Json.Set(request,"expect_plan",Json.FromString(Crypto.Sha256("not this plan")));
+    Assert(j.text(cli.dispatch(request,true),"code")=="E_STALE");
+    Json.Set(request,"expect_plan",Json.Get(preview,"result.plan_sha256"));
+    Assert(j.text(cli.dispatch(request,false),"code")=="E_READ_ONLY");
+    let first=cli.dispatch(request,true); Assert(j.flag(first,"ok"));
+    let again=cli.dispatch(request,true);
+    Assert(j.flag(again,"ok") && j.flag(again,"result.output.reused"));
+    Assert(j.text(again,"result.output.revision_sha256")==j.text(first,"result.output.revision_sha256"));
+    files.write_text(dir+"out.vbuilder",files.read_text(dir+"out.vbuilder")+"# external\n");
+    Assert(j.text(cli.dispatch(request,true),"code")=="E_EXISTS");
+    Assert(files.read_text(dir+"out.vbuilder").Contains("# external"));
+}
+
+@Test fn context_paging_and_spatial_filter() {
+    let input=scene(root("context"));
+    let q=Json.Parse(r#"{"action":"context","limit":1}"#); Json.Set(q,"path",Json.FromString(input));
+    let page=cli.dispatch(q,false);
+    Assert(j.get_int(page,"result.total",0)==2 && j.get_int(page,"result.next_offset",0)==1);
+    Json.Set(q,"bounds",Json.Parse("[[18,-3,-3],[22,3,3]]"));
+    let local=cli.dispatch(q,false);
+    Assert(j.text(local,"result.rows[0].part")=="cap" && j.get_int(local,"result.total",0)==1);
+    let args:List<string> = ["context",input,"--bounds","[[18,-3,-3],[22,3,3]]","--limit","1"];
+    Assert(Json.Stringify(cli.execute(args))==Json.Stringify(local));
+    Json.Set(q,"bounds",Json.Parse("[[1,1,1],[0,0,0]]"));
+    Assert(j.text(cli.dispatch(q,false),"code")=="E_SELECTION");
+}
+
+@Test fn static_export_costs_and_proxy_are_separate_from_skin_requirements() {
+    let input=scene(root("budget"));
+    let args:List<string> = ["budget",input,"--proxy","capsule","--max-vertices","72"];
+    let report=delivery.evaluate(args);
+    Assert(j.flag(report,"ok") && j.get_int(report,"triangles",0)==24 && j.get_int(report,"draw_batches",0)==2);
+    Assert(j.get_int(report,"vertices",0)==72 && j.text(report,"parts[0].proxy.kind")=="capsule");
+    let cap:List<string> = ["budget",input,"--max-triangles","23"];
+    Assert(j.text(delivery.evaluate(cap),"code")=="E_BUDGET");
+    let bad:List<string> = ["budget",input,"--proxy","unsupported"];
+    Assert(j.text(delivery.evaluate(bad),"code")=="E_USAGE");
+}
+
+@Test fn portable_controls_and_delta_do_not_leak_local_paths() {
+    let dir=root("locale"); let p=packs.read(dir);
+    let portable=audit.portable(p);
+    Assert(!Json.Stringify(portable).Contains(dir));
+    Assert(audit.restore(p,portable)=="");
+    let original=files.read_text(dir+"preferences.json");
+    Json.Set(portable,"unknown",Json.FromString("x"));
+    Assert(audit.restore(p,portable)!="" && files.read_text(dir+"preferences.json")==original);
+    let locale=Json.Parse(r#"{"schema":"vbuilder.locale/1","name":"Partial","strings":{"Open":"Ouvrir"}}"#);
+    let delta=audit.locale(locale);
+    Assert(j.flag(delta,"ok") && !j.flag(delta,"complete") && Json.Has(delta,"missing.Save"));
+    let keys=Json.Parse(r#"{"schema":"vbuilder.keymap/1","name":"Override","base":"vbuilder","bindings":{"move":"Ctrl+O"}}"#);
+    let info=audit.keymap(keys);
+    Assert(j.flag(info,"ok") && Json.Len(Json.Get(info,"conflicts"))>0);
+}
+
+fn rpc(q:json) -> json {
+    let req=Json.Parse(r#"{"jsonrpc":"2.0","id":16,"method":"tools/call"}"#);
+    let params=Json.Parse(r#"{"name":"agent"}"#); Json.Set(params,"arguments",q); Json.Set(req,"params",params);
+    let reply=Json.Parse(mcp.handle_rpc_line(Json.Stringify(req)));
+    return Json.Parse(j.text(reply,"result.content[0].text"));
+}
+
+fn proposal(path:string,ops:string) -> json {
+    let q=Json.Parse(r#"{"action":"apply","dry_run":true}"#);
+    let p=Json.Parse(r#"{"schema":"vbuilder.agent-edit/1"}"#);
+    Json.Set(p,"base_sha256",Json.FromString(document.read(path).revision)); Json.Set(p,"ops",Json.Parse(ops));
+    Json.Set(q,"path",Json.FromString(path)); Json.Set(q,"plan",p); return q;
+}
+
+@Test fn registry_rejects_malformed_requests_before_opening_a_model() {
+    let spec=cli.spec();
+    Assert(j.text(spec,"requests.apply.mcp")=="dry_run" && j.text(spec,"requests.bake.mcp")=="unavailable");
+    let q=Json.Parse(r#"{"action":"context","path":"build/does-not-exist.vbuilder","limit":513}"#);
+    let bad=cli.dispatch(q,true);
+    Assert(j.text(bad,"code")=="E_USAGE" && j.text(bad,"field")=="limit" && j.get_int(bad,"expected.maximum",0)==512);
+    Assert(Json.Stringify(bad)==Json.Stringify(rpc(q)));
+    let both=Json.Parse(r#"{"action":"probe","path":"build/does-not-exist.vbuilder","vertices":[1],"faces":[0]}"#);
+    Assert(Json.Len(Json.Get(rpc(both),"exclusive"))>=2);
+    let missing=Json.Parse(r#"{"action":"measure","path":"build/does-not-exist.vbuilder"}"#);
+    Assert(j.text(rpc(missing),"field")=="points");
+    let out=Json.Parse(r#"{"action":"export-uv","path":"build/does-not-exist.vbuilder"}"#);
+    Assert(j.text(rpc(out),"code")=="E_READ_ONLY");
+}
+
+@Test fn measure_in_model_and_si_units_matches_stdio() {
+    let file=scene(root("measure"));
+    let points=r#"[{"part":"plate","anchor":"center"},{"part":"cap","anchor":"center"},[20,10,0]]"#;
+    let args:List<string> = ["measure",file,"--points",points];
+    let q=Json.Parse(r#"{"action":"measure"}"#); Json.Set(q,"path",Json.FromString(file)); Json.Set(q,"points",Json.Parse(points));
+    let r=cli.execute(args); Assert(j.flag(r,"ok") && Json.Stringify(r)==Json.Stringify(rpc(q)));
+    Assert(Math.Abs(Json.AsF64(Json.Get(r,"result.meters"))-0.02)<1e-8);
+    Assert(Math.Abs(Json.AsF64(Json.Get(r,"result.angle_deg"))-90)<1e-6);
+    Json.Set(q,"points",Json.Parse("[[0,0,0],[0,0,0],[1,0,0]]"));
+    Assert(j.text(rpc(q),"code")=="E_SELECTION");
+    Json.Set(q,"points",Json.Parse(r#"[{"part":"cap","face":12},[0,1,2]]"#));
+    Assert(j.text(rpc(q),"code")=="E_SELECTION");
+}
+
+@Test fn scene_parent_snap_and_reopen() {
+    let dir=root("parent"); let input=scene(dir); let output=dir+"child.vproject";
+    let q=proposal(input,r#"[
+        {"op":"scene.object","part":"cap","parent":"plate"},
+        {"op":"scene.object","part":"plate","collection":"Pair","pivot":[0,0,0]},
+        {"op":"scene.transform","collection":"Pair","delta":[1,0,0]},
+        {"op":"scene.snap","parts":["cap"],"from":{"part":"cap","anchor":"center"},"to":[10,0,0]}
+    ]"#);
+    let a=cli.dispatch(q,true); Assert(j.flag(a,"ok") && Json.Len(Json.Get(a,"result.steps[2].objects"))==2);
+    Assert(Json.Stringify(a)==Json.Stringify(rpc(q)));
+    Json.Set(q,"dry_run",Json.FromBool(false)); Json.Set(q,"out",Json.FromString(output));
+    Json.Set(q,"expect_plan",Json.Get(a,"result.plan_sha256"));
+    Assert(j.flag(cli.dispatch(q,true),"ok"));
+    let args:List<string> = ["inspect",output]; let info=cli.execute(args);
+    Assert(Json.Len(Json.Get(info,"result.objects"))==2);
+    let measure:List<string> = ["measure",output,"--points",r#"[{"part":"plate","anchor":"center"},{"part":"cap","anchor":"center"}]"#];
+    Assert(Math.Abs(Json.AsF64(Json.Get(cli.execute(measure),"result.distance"))-9)<1e-6);
+    let cycle=proposal(output,r#"[{"op":"scene.object","part":"plate","parent":"cap"}]"#);
+    Assert(j.text(rpc(cycle),"code")=="E_OPERATION");
+    let frozen=proposal(output,r#"[{"op":"scene.object","part":"cap","frozen":true},{"op":"scene.transform","parts":["plate"],"delta":[2,3,4]}]"#);
+    Assert(j.text(rpc(frozen),"message").Contains("frozen"));
+    Assert(j.text(cli.execute(args),"revision_sha256")==j.text(info,"revision_sha256"));
+}
+
+@Test fn scene_metadata_cannot_bypass_protected_parts() {
+    let q=proposal(scene(root("metadata")),r#"[{"op":"scene.object","part":"plate","collection":"A"}]"#);
+    let plan=Json.Get(q,"plan"); Json.Set(plan,"protect",Json.Parse(r#"{"parts":["plate"]}"#)); Json.Set(q,"plan",plan);
+    Assert(j.text(rpc(q),"code")=="E_SCOPE");
+    Json.Set(plan,"protect",Json.Parse(r#"{"parts":["cap"]}"#)); Json.Set(q,"plan",plan);
+    Assert(j.flag(rpc(q),"ok"));
+}
+
+@Test fn command_search_rebind_switch_and_portable_override() {
+    let dir=root("commands"); let app=ui.create(); app.prefs=packs.read(dir); app.dialog="";
+    app.shortcut(80,true,true,""); Assert(app.dialog=="Commands");
+    app.shortcut(0,false,false,"ctrl+o"); Assert(app.matches().Contains("open"));
+    app.path="docs/timeline"; Assert(app.matches().Contains("play") && !app.matches().Contains("script"));
+    app.path="grid"; let prior=app.st.view.grid;
+    app.shortcut(13,false,false,""); Assert(app.dialog=="" && app.st.view.grid!=prior);
+    app.commands(); Assert(app.matches().Get(0)=="grid");
+    let p=app.prefs; Assert(p.rebind("grid","Ctrl+O")!="" && p.key("open")=="Ctrl+O");
+    Assert(p.rebind("grid","Ctrl+Shift+K")=="" && p.action("Ctrl+Shift+K")=="grid");
+    Assert(p.choose("en","blender") && p.key("grid")=="Shift+G");
+    Assert(p.choose("en","vbuilder") && p.key("grid")=="Ctrl+Shift+K");
+    let clone=packs.read(root("clone")); let portable=audit.portable(p);
+    Assert(audit.restore(clone,portable)=="" && clone.key("grid")=="Ctrl+Shift+K");
+    Assert(packs.read(dir).key("grid")=="Ctrl+Shift+K");
+    Assert(p.rebind("grid","")=="" && p.key("grid")=="G");
+}
+
+@Test fn attached_pivot_and_normals_survive_a_revision() {
+    let dir=root("socket"); let path=scene(dir); let target=dir+"assembly.vproject";
+    let q=proposal(path,r#"[
+        {"op":"scene.locator","part":"plate","name":"socket","position":[0,0,3]},
+        {"op":"scene.transform","parts":["plate"],"delta":[1,0,0]},
+        {"op":"face.normals","part":"plate","weight":"area_angle","angle":45}
+    ]"#);
+    let dry=rpc(q); Assert(j.flag(dry,"ok"));
+    Json.Set(q,"dry_run",Json.FromBool(false)); Json.Set(q,"out",Json.FromString(target));
+    Json.Set(q,"expect_plan",Json.Get(dry,"result.plan_sha256"));
+    Assert(j.flag(cli.dispatch(q,true),"ok"));
+    let points:List<string> = ["measure",target,"--points",r#"[{"part":"plate","locator":"socket"},[1,0,3]]"#];
+    let r=cli.execute(points); Assert(j.flag(r,"ok") && Math.Abs(Json.AsF64(Json.Get(r,"result.distance")))<1e-7);
+    let probe:List<string> = ["probe",target,"--part","plate","--attributes",r#"{"limit":2}"#];
+    Assert(j.flag(cli.execute(probe),"ok"));
+    let export_args:List<string> = ["export-static",target,"-o",dir+"asset.glb"];
+    Assert(j.flag(cli.execute(export_args),"ok") && files.exists(dir+"asset.glb"));
+    Assert(!j.flag(cli.execute(export_args),"ok"));
+    let remove=proposal(target,r#"[{"op":"scene.locator","part":"plate","name":"missing","remove":true}]"#);
+    Assert(j.text(rpc(remove),"code")=="E_OPERATION");
+}
+
+@Test fn advertised_commands_and_mcp_effects_stay_in_sync() {
+    let spec=Json.Parse(specinfo.spec_json("cli"));
+    let summary=Json.Stringify(Json.Get(spec,"cli.commands")); let guide=files.read_text("docs/cli.md");
+    let names:List<string> = ["viewport","geometry","assets","delivery","studio","agent","views"];
+    for i in 0..names.Len() {
+        let name=names.Get(i); Assert(summary.Contains(name) && guide.Contains(name));
+    }
+    let msg=mcp.handle_rpc_line(r#"{"jsonrpc":"2.0","id":21,"method":"tools/list","params":{}}"#);
+    let list=Json.Get(Json.Parse(msg),"result.tools"); var properties=Json.Object();
+    for i in 0..Json.Len(list) {
+        let tool=j.row(list,i);
+        if (j.text(tool,"name")=="agent") { properties=Json.Get(tool,"inputSchema.properties"); }
+    }
+    Assert(!Json.Has(properties,"out") && Json.Has(properties,"attributes") && j.flag(properties,"dry_run.const"));
+    let info=cli.spec(); let actions=Json.Get(info,"actions"); let allowed=Json.Get(properties,"action.enum");
+    for i in 0..Json.Len(actions) {
+        let action=j.text(actions,j.at(i)); let rule=Json.Get(info,"requests."+action);
+        Assert(Json.Type(rule)=="object" && guide.Contains(action));
+        var present=false;
+        for k in 0..Json.Len(allowed) { if (j.text(allowed,j.at(k))==action) { present=true; } }
+        Assert(present==(j.text(rule,"mcp")!="unavailable"));
+    }
+}
