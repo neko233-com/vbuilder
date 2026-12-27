@@ -23,7 +23,7 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Compositor / color management | Compositor nodes, OCIO/AgX | not-goal | - | Not planned |
 | Rigging / armatures / skinning | Armature, bones, weight paint | native | rig.json joints/sockets + rig build/check/import + GLB skin/pose/retarget | No interactive weight paint brush |
 | Keyframe animation / NLA | Timeline, fcurves, constraints | partial | Motion strips, masks, crossfades, bone keys, events, 128 procedural clips plus JSON packs, GLB/glTF, BVH, PNG sequences, GIF; timeline IK/pose constraints/spring bake; CurveEdit kernel; .blend layered Action/NLA metadata | Chain IK, pose constraints and spring baking; Blender layered Action/NLA import metadata/static strips; no full graph editor |
-| Physics / cloth / fluid / particles | Rigid body, Mantaflow, Geometry Nodes sims | partial | Pattern sewing, draped meshes, secondary motion and runtime collider tags | No general self-collision or fluid simulation |
+| Physics / cloth / fluid / particles | Rigid body, Mantaflow, Geometry Nodes sims | partial | Pattern sewing, draped meshes, secondary motion, runtime collider tags and deterministic Film particles (CPU) | No general self-collision or fluid simulation |
 | Grease Pencil / 2D animation | Grease Pencil | not-goal | - | Out of scope |
 | Video Sequence Editor | VSE editing and rendering | not-goal | - | Out of scope |
 | Audio / Video editing | Sequencer strips, audio | not-goal | - | Out of scope |

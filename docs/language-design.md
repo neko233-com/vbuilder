@@ -10,6 +10,8 @@ base-mesh change. GLB delivers sampled weights, not the authoring expressions.
 
 ## Separate clocks and output identity
 
+[Particles](film.md#particle-fx) are shot-local host data; stable spawn ordinals on the rational film clock make random seeks independent of render order. No particle operator, mutable RNG or I/O is added to the pipe.
+
 A [film sheet](film.md) sequences projects rather than adding state or file I/O to the pipe
 evaluator. A source take has sample endpoints; a movie has picture counts. Every time mapping
 derives from the integer output frame, not incremental floating-point playback. Output projections,

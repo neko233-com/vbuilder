@@ -14,6 +14,8 @@ Recover a single skin, motion and shape keys, compare every sampled vertex, then
 [Shape correctives](docs/morph.md): repair a posed vertex without changing the base mesh.
 Split, mirror, transfer, key or drive sparse targets from local joint channels; inspect the sampled result.
 
+[Particle FX](docs/film.md#particle-fx): deterministic bursts, streams and bone attachments. Probe with `film particles`, audit budgets, review frame 0, then export a separate JSONL cache or composite into MP4.
+
 [Film and MP4](docs/film.md): `vbuilder-cli film check|sample|audit` measures shots, cameras, attached
 props and projected landmarks. Inspect a single `film frame` before `film render`. Resumable reels,
 exact fractional frame rates, and silent AVC MP4 without Blender or an external encoder.
