@@ -21,7 +21,7 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.
 
-**[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` (optional `"collapse_ratio":0.35` to contract short edges without symmetry) with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.
+**[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` (optional `"collapse_ratio":0.35` to contract short edges; add `paired_collapse:true` for symmetry) or `model.remesh` for a voxel / quad copy with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.
 
 **[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check the resolved and excluded channels before writing a new project.
 

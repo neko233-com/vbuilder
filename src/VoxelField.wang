@@ -1,0 +1,178 @@
+// Shared, padded occupancy grid for geometry remesh and sculpt copies.
+import "ViewVolume.wang" as volume;
+import "Bvh.wang" as bvh;
+import "Core.wang" as c;
+import "Diagnostics.wang" as diag;
+import "EditJson.wang" as j;
+import "TopologyIndex.wang" as ix;
+
+pub class Field {
+    hull:volume.Hull; sources:json;
+    pub fn sample(parts:List<c.Mesh>,ids:List<int32>,grid:int32) -> string {
+        if (grid<16 || grid>96 || ids.Len()<1 || ids.Len()>64) { return "expected grid 16..96 and 1..64 solids"; }
+        let hull=self.hull; let n=grid+2;
+        let models:List<c.Mesh> = List.New(); let trees:List<bvh.BvhT> = List.New();
+        let low=c.v3(1e300,1e300,1e300); let high=c.v3(-1e300,-1e300,-1e300);
+        let sources=self.sources;
+        var count=0;
+        for i in 0..ids.Len() {
+            let m=parts.Get(ids.Get(i)); count+=m.tcount();
+            if (count>1000000) { return "remesh input exceeds one million triangles"; }
+            let info=diag.diagnose(m);
+            if (!info.watertight || info.degenerate!=0 || !info.finite || info.signed_volume<=0 || info.components!=1) {
+                return "expected one closed outward solid per part: "+m.name;
+            }
+            low.x=Math.Min(low.x,info.minx); low.y=Math.Min(low.y,info.miny); low.z=Math.Min(low.z,info.minz);
+            high.x=Math.Max(high.x,info.maxx); high.y=Math.Max(high.y,info.maxy); high.z=Math.Max(high.z,info.maxz);
+            models.Push(m.clone()); trees.Push(bvh.build(m));
+        }
+        let extent=c.vSub(high,low);
+        hull.step=Math.Max(extent.x,Math.Max(extent.y,extent.z))/grid as float64;
+        hull.n=n; hull.inside=Bytes.New(n*n*n);
+        let pad=hull.step*0.5; hull.start=c.vSub(low,c.v3(pad,pad,pad));
+        let end=n-1; var work=0;
+        for i in 0..models.Len() {
+            let m=models.Get(i); let tree=trees.Get(i); var covered=0;
+            for z in 1..end {
+                let pz=low.z+(z as float64-0.5)*hull.step;
+                if (pz<tree.bounds.Get(2) || pz>tree.bounds.Get(5)) { continue; }
+                for y in 1..end {
+                    let py=low.y+(y as float64-0.5)*hull.step;
+                    if (py<tree.bounds.Get(1) || py>tree.bounds.Get(4)) { continue; }
+                    for x in 1..end {
+                        let px=low.x+(x as float64-0.5)*hull.step;
+                        if (px<tree.bounds.Get(0) || px>tree.bounds.Get(3)) { continue; }
+                        work+=1; if (work>8000000) { return "voxel budget exceeded"; }
+                        if (!bvh.inside(m,tree,c.v3(px,py,pz))) { continue; }
+                        covered+=1; let id=(z*n+y)*n+x;
+                        if (hull.inside[id]==0) { hull.inside[id]=1; hull.occupied+=1; }
+                    }
+                }
+            }
+            if (covered==0) { return "part below sampling resolution: "+m.name; }
+            let sample=Json.Object(); Json.Set(sample,"part",Json.FromString(m.name)); Json.Set(sample,"samples",j.idx(covered));
+            Json.Push(sources,sample);
+        }
+        return "";
+    }
+}
+pub fn field() -> Field { return new Field {hull:volume.hull(),sources:Json.Array()}; }
+
+// Dual surface nets. A sign-changing primal edge owns one quad. Each of
+// its four cells contributes a single vertex shared by all adjacent quads.
+// Accumulate crossing midpoints before relaxing over the quad perimeter
+// (the arbitrary diagonal of the storage triangles must not bias the flow).
+class Net {
+    m:c.Mesh; n:int32; start:c.V3; spacing:float64;
+    cells:Map<int32,int32>; centers:List<c.V3>; degree:List<int32>;
+    fn point(cell:int32) -> c.V3 {
+        let x=cell%self.n; let y=(cell/self.n)%self.n; let z=cell/(self.n*self.n);
+        return c.v3(x as float64,y as float64,z as float64);
+    }
+    fn contribute(cell:int32,p:c.V3) -> int32 {
+        var id=0;
+        if (self.cells.Has(cell)) { id=self.cells.Get(cell); }
+        else {
+            id=self.m.add_vert(0,0,0); self.cells.Set(cell,id);
+            self.centers.Push(c.vAdd(self.point(cell),c.v3(0.5,0.5,0.5))); self.degree.Push(0);
+        }
+        self.m.set_pt(id,c.vAdd(self.m.pt(id),p));
+        self.degree.Set(id,self.degree.Get(id)+1); return id;
+    }
+    fn face(cell:int32,axis:int32,u:int32,v:int32) {
+        let p=c.vLerp(self.point(cell),self.point(cell+axis),0.5);
+        let a=self.contribute(cell-u-v,p); let b=self.contribute(cell-v,p);
+        let d=self.contribute(cell,p); let e=self.contribute(cell-u,p);
+        self.m.add_tri(a,b,d); self.m.add_tri(a,d,e);
+    }
+    fn relax() {
+        let sums:List<c.V3> = List.New();
+        for i in 0..self.m.vcount() { sums.Push(c.v3(0,0,0)); }
+        let corners=[0,1,2,5];
+        for f in 0..self.m.tris.Len()/6 {
+            for k in 0..4 {
+                let a=self.m.tris.Get(6*f+corners.Get(k));
+                let b=self.m.tris.Get(6*f+corners.Get((k+1)%4));
+                sums.Set(a,c.vAdd(sums.Get(a),self.m.pt(b)));
+            }
+        }
+        for i in 0..self.m.vcount() {
+            let avg=c.vMul(sums.Get(i),1.0/self.degree.Get(i) as float64);
+            let q=c.vLerp(self.m.pt(i),avg,0.42); let center=self.centers.Get(i);
+            let delta=c.vSub(q,center); let length=c.vLen(delta);
+            if (length>0.35) { self.m.set_pt(i,c.vAdd(center,c.vMul(delta,0.35/length))); }
+            else { self.m.set_pt(i,q); }
+        }
+    }
+    // Edge counts alone miss two components touching at a single dual
+    // vertex. Walk the entire fan using the actual incident quad count.
+    fn manifold() -> bool {
+        let edges=ix.index(self.m); let corners:List<int32> = List.New();
+        for i in 0..self.m.vcount() { corners.Push(-1); }
+        for k in 0..self.m.tris.Len() { corners.Set(self.m.tris.Get(k),k); }
+        let degree:List<int32> = List.New();
+        for i in 0..self.m.vcount() { degree.Push(0); }
+        for k in 0..self.m.tris.Len() {
+            let v=self.m.tris.Get(k); degree.Set(v,degree.Get(v)+1);
+        }
+        for i in 0..self.m.vcount() {
+            let first=corners.Get(i); var k=first;
+            for j2 in 0..degree.Get(i) {
+                if (k<0 || (j2>0 && k==first)) { return false; }
+                k=edges.corner(i,self.m.tris.Get(ix.prev_corner(k)));
+            }
+            if (k!=first) { return false; }
+        }
+        return true;
+    }
+    fn build(h:volume.Hull,iterations:int32) -> string {
+        let steps=[1,self.n,self.n*self.n]; let end=self.n-1;
+        for z in 0..end {
+            for y in 0..end {
+                for x in 0..end {
+                    let id=(z*self.n+y)*self.n+x;
+                    for k in 0..3 {
+                        let step=steps.Get(k);
+                        if (h.inside[id]==h.inside[id+step]) { continue; }
+                        let u=steps.Get((k+1)%3); let v=steps.Get((k+2)%3);
+                        if (h.inside[id]!=0) { self.face(id,step,u,v); }
+                        else { self.face(id,step,v,u); }
+                        if (self.m.tcount()>200000) { return "reduce remesh grid: over 100000 quads"; }
+                    }
+                }
+            }
+        }
+        for i in 0..self.m.vcount() {
+            let avg=c.vMul(self.m.pt(i),1.0/self.degree.Get(i) as float64);
+            self.m.set_pt(i,c.vLerp(self.centers.Get(i),avg,0.8));
+        }
+        if (!self.manifold()) { return "ambiguous quad junction; adjust grid or use voxel mode"; }
+        for step in 0..iterations { self.relax(); }
+        // Back off displacement in a difficult cell rather than emitting
+        // an inverted or concave pair. Cell centers are a convex fallback.
+        for attempt in 0..5 {
+            var ok=true;
+            for f in 0..self.m.tris.Len()/6 {
+                if (ix.quad(self.m,6*f+1,6*f+5)=="") { continue; }
+                ok=false;
+                for k in 0..6 {
+                    let id=self.m.tris.Get(6*f+k);
+                    self.m.set_pt(id,c.vLerp(self.m.pt(id),self.centers.Get(id),0.5));
+                }
+            }
+            if (ok) { break; }
+            if (attempt==4) { return "nonconvex quad; adjust the grid"; }
+        }
+        for i in 0..self.m.vcount() {
+            self.m.set_pt(i,c.vAdd(self.start,c.vMul(self.m.pt(i),self.spacing)));
+        }
+        return "";
+    }
+}
+pub fn quads(h:volume.Hull,iterations:int32) -> string {
+    let net=new Net {m:c.new_mesh("remesh"),n:h.n,start:c.vMul(h.start,1),spacing:h.step,
+        cells:Map.New(),centers:List.New(),degree:List.New()};
+    let why=net.build(h,iterations);
+    if (why=="") { h.mesh.append(net.m); }
+    return why;
+}

@@ -433,7 +433,7 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Local refinement
 
-`refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. An optional Agent-only `collapse_ratio` contracts an independent set of short interior edges onto existing endpoints. The old-to-new map applies to skin and interpolated morphs before the brush. All three stages form one replayable edit.
+`refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. An optional Agent-only `collapse_ratio` contracts an independent set of short interior edges onto existing endpoints. The old-to-new map applies to skin and interpolated morphs before the brush. All three stages form one replayable edit. A symmetry stroke can require disjoint reciprocal edge pairs. Both contractions must be valid before either is committed. Solid remeshing is separate: the geometry CLI and sculpt tools share the occupancy sampler. The quad method emits one dual face per crossing, relaxes along perimeter edges rather than storage diagonals, and persists editable pairings in Agent project edits.
 
 ## Authoring data versus pipe operations
 

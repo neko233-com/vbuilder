@@ -247,13 +247,21 @@ Append a new mesh to an unbound scene. Both named inputs stay intact. [Script pa
 
 Use one standard vertex selector. The full part defines the source axial extent, then the selected vertices blend toward the [curve result](spec.md#curve-deformation) with selection weights. This edits rest positions, not bone or morph channels. Script and Agent accept the same path, scale and roll settings.
 
+## Solid remesh
+
+`{"op":"model.remesh","sources":["head","ears"],"name":"unified","method":"quad","grid":32,"relax":2}`
+
+Generate one static part from the union of 1..64 outward, watertight single solids on an unbound scene. Source parts stay unchanged. The copy inherits the first material factors, not UVs, indexed layers, skins or animation. Re-unwrap before texturing. `grid` is 16..96 samples across the longest dimension (default 32). The default `quad` method builds dual surface nets, with 0..8 perimeter relaxation steps (default 2); every pair of consecutive triangles gets an editable diagonal in `faceAttributes`. This is a grid-based algorithm, not a directional field solver. `voxel` uses marching tetrahedra instead and disallows `relax`.
+
+Limits: one million source triangles, eight million sample queries, 200k output triangles. Sub-grid parts, disconnected output, invalid winding or ambiguous quad fans fail instead of producing a broken shell. Inspect `detail.spacing`, `occupied`, `vertices`, `triangles`, `volume`, `genus`, and in quad mode `quads`.
+
 ## Adaptive sculpt
 
 `{"op":"mesh.dyntopo","part":"panel","region":{"center":[0,0,2],"radius":6},"edge_length":1,"passes":2,"collapse_ratio":0.35,"stroke":{"mode":"raise","strength":0.5,"distance":0.4}}`
 
 Choose one vertex selector as for `mesh.brush` (including optional explicit `amounts`). Refine edges touching positive influence, optionally collapse short edges, then sculpt in the same operation. Put only brush parameters, including symmetry if needed, inside `stroke`. Midpoints inherit averaged influence, interpolated skin and morph deltas, and are locked only if both parents are locked. UVs interpolate per corner. Receipt: `passes` actually performed, `new_vertices`, `output_faces`, `stroke_vertices` (positive influences before mirroring). See [limits](spec.md#local-refinement).
 
-`collapse_ratio` is a number in [0, 0.5], default 0. A positive ratio excludes `stroke.symmetry`. One deterministic pass contracts independent edges strictly shorter than `edge_length * collapse_ratio`. Both endpoints must have positive influence and unlocked, smooth interior fans without UV seams. Reject nonmanifold links, face or UV flips, new overlong edges and renumbering of locked vertices. The existing survivor keeps its attributes and the larger influence. The receipt reports `collapsed_edges`; when nonzero, `collapse_pairs` ([removed, survivor] after splits) and `moved_vertices` ([old, compacted]) show up to 128 pairs each. Vertex count changes by `new_vertices - collapsed_edges`. Re-probe before referring to new IDs.
+`collapse_ratio` is a number in [0, 0.5], default 0. With a positive ratio and `stroke.symmetry`, explicitly set `paired_collapse:true`. Opposite endpoints must be mutual reflected matches after refinement, away from the symmetry plane. Paired edges are skipped together if either side is unsafe or the endpoints touch across the mirror. One deterministic pass contracts independent edges strictly shorter than `edge_length * collapse_ratio`. Both endpoints must be influenced directly or by reflection and have unlocked, smooth interior fans without UV seams. Reject nonmanifold links, face or UV flips, new overlong edges and renumbering of locked vertices. The existing survivor keeps its attributes and the larger influence. The receipt reports `collapsed_edges`; when nonzero, `collapse_pairs` ([removed, survivor] after splits) and `moved_vertices` ([old, compacted]) show up to 128 pairs each. Vertex count changes by `new_vertices - collapsed_edges`. Re-probe before referring to new IDs.
 
 ## Loop tools
 
