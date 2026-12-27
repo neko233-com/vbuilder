@@ -13,8 +13,9 @@
 - `split(index)`：在内部锚点拆成两条开放曲线；开放曲线要求两侧各至少 2 点，闭合曲线沿两个方向拆成共享端点与拆分点的开放曲线。
 - `join_with(other, tolerance)`：连接两条同类型开放曲线；首末端距离不超过 `tolerance` 时合并共享锚点，否则直接连接。闭合曲线不能直接 join。
 - `sample(steps)` / `sample_record(steps)`：输出采样点、折线弧长和闭合标记。
+- `trim(start, end)`：按归一化弧长 `[0,1]` 裁剪曲线（要求 `0 <= start < end <= 1`），在采样段上精确插值端点，输出开放 `polyline` 曲线；开放与闭合曲线均可用，闭合曲线裁剪后不再保留闭合标记，完整区间 `[0,1]` 为无操作。
 
-同一组操作也通过纯 JSON 函数 `model.curve_op(op)` 暴露（操作名 `curve.add_point`、`curve.delete_point`、`curve.drag_tangent`、`curve.set_closed`、`curve.split`、`curve.join`、`curve.sample`、`curve.validate`），输入带 `curve` 文档，成功回执含 `ok:true` 与 `curve`（`split` 返回两条 `curves`，`sample` 返回 `sample`），失败返回 `ok:false` 与 `error`，不会静默修正越界索引或非法切线。
+同一组操作也通过纯 JSON 函数 `model.curve_op(op)` 暴露（操作名 `curve.add_point`、`curve.delete_point`、`curve.drag_tangent`、`curve.set_closed`、`curve.trim`、`curve.split`、`curve.join`、`curve.sample`、`curve.validate`），输入带 `curve` 文档，成功回执含 `ok:true` 与 `curve`（`split` 返回两条 `curves`，`sample` 返回 `sample`），失败返回 `ok:false` 与 `error`，不会静默修正越界索引或非法切线。
 
 `model.curve`、`model.hair`、`model.card`（以及 `model.sweep`）除 `path`/`bezier` 外也接受 `curve` 对象；三者互斥。曲线自带的 `samples`/`closed` 生效，操作上的 `samples` 可覆盖采样密度。编辑后的曲线 JSON 可直接保存、重载并生成管、发束或双层发片。
 
@@ -44,6 +45,7 @@
 - `model.curve` 生成圆管；`width` 为直径，`up` 投影到第一截面作为宽向，不能平行于初始切线。可选 `sides`（3–128）、总扭转 `twist`（度）、`closed:true`。闭合时首尾未重合则直连，闭环扭转接缝需要人工检查。
 - `model.hair` 发束、`model.card` 双列发片同样接受引导线、宽度、宽向和扭转。可选 `tip` 正末端宽度，`count:1..128`，多束时用 `spread` 指定最外两束中心间距。发束可设 sides。横向 U、根至梢 V 按弧长递增；多束复用相同 UV，不自动附透明纹理。
 - `model.sweep` 使用引导线与闭合截面 `profile:[[x,y],...]`；`model.revolve` 使用 `profile:[[半径,z],...]` 和 `segments:3..128` 围绕 Z 轴旋转。沿用现有扫掠和旋转体内核。
+- `model.text` 使用内置矢量笔画字体生成挤出三维文字网格：`text` 为 1–256 个 ASCII 字符（大小写字母、数字与常用标点，空格仅推进光标），`size>0`（默认 1）、`depth>0`（默认 `size*0.15`）、笔画粗细 `stroke>0`（默认 `size*0.08`）、字距 `spacing:0..8`（默认 0.5）、对齐 `align` 为 `left`/`center`/`right`、原点 `origin:[x,y,z]`，`font` 默认为 `builtin`（`stroke` 为同义名）。每个笔画挤出为封闭梁体并写入按整段文字包围盒归一化的角点 UV；回执 `detail` 含 `glyphs`、`font`、`width`、`height` 与 `depth`。不支持的字符、空文本或非法参数会被拒绝，不追加部件。不加载外部 TTF/OTF 文件。
 - `model.loft` 复用 `profile_loft`：`sections:[[z,x左,x右,y前,y后],...]` 从低到高，`segments` 为 8–256 中的 4 的倍数，可选 `pins:[[x,z,目标y,半径],...]`。
 
 ## 服装层次与穿插标记（VB-158）
