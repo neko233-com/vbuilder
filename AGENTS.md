@@ -28,7 +28,7 @@ plus PNG previews.
 - **Platform scope (v0.2.0+)**: vbuilder is a visual desktop tool and ships / verifies **only Windows (x86_64) and macOS (arm64)**. Do NOT release Linux packages, cross-compile for Linux, or validate on Linux. If someone builds from source on Linux anyway, Ubuntu **24.04 LTS (glibc 2.39)** remains the permanent minimum baseline (never target Ubuntu 22.04).
 - Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Cross-compilation from macOS to Windows x64 must work Go `CGO_ENABLED=0`-style with zero host C toolchain/sysroot (Wang built-in freestanding PE linker).
 - Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
-- Do not run `git commit` / `git push`; commit and push happen only with owner authorization.
+- During the current rapid-build phase the owner authorizes phased commits and fast-forward pushes directly to `main` for requested work. Do not push unrelated work, force-push or release packages.
 
 ## Build and test commands
 
@@ -181,6 +181,6 @@ Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI ma
 
 ## Git / PR rules
 
-- Branch work on `main` as the integrator directs; no feature worktrees for this repo.
+- 当前快速补齐阶段：直接在 `main` 并行开发互不冲突的模块，一文件一写者；由集成者统一复核、验证和分阶段提交、推送，不默认开 PR 或新建 worktree。用户另有要求或远端保护阻止时暂停确认，不绕过保护。
 - Before push: verify clean checkout, review the diff, confirm remote URL and default branch,
-  read back after push. Never auto-commit or push without owner authorization.
+  read back after push. Never force-push or mix in unrelated changes.
