@@ -7,7 +7,9 @@
 
 Use `film check` for `revision_sha256`, `sample` for actor transforms and projections, `audit` for landmark checks, then `frame --frame 0 -o first.png`. After review, `film render CUT --expect-source SHA --preview first.png -o NEW.mp4`; `timeline render PROJECT.vproject` with MP4 output uses the same contract. `film verify FILE.mp4 [--against CUT] [--expect-sha256 HEX]` inspects the AVC index, access units and file hash without decoding. Read-only MCP tool: `film`.
 
-**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture`.
+**[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file.
+
+**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look`.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.
@@ -50,6 +52,7 @@ agent measure FILE --points JSON
 agent probe FILE --rig JSON
 agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
 agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
+agent look FILE --look FILE.json (--dry-run | -o NEW.png)
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
 agent export-uv|export-static FILE -o NEW.glb
 assets index|find PROJECT [--type TYPE --name TEXT --source TEXT --tag TAG --state used|unused|missing|invalid --id ID --uses ID --used-by ID --offset N --limit N --thumbnail NEW.png]
@@ -321,7 +324,7 @@ vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|w
          [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
          [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
          [--shading studio|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
-         [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation] [--ui-scale N]
+         [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
          [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
          [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache]
          [--agent-panel] [--capture OUT.bmp] [--capture-delay N] [--json] [--ui-map]

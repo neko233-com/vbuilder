@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。
+
 **[跨网格转移与数值验收](docs/surface.md)**：`agent map` 先核对三角面与重心坐标，再转移权重、形态偏移和 UV。可按帧检查受保护表面、边长与面积变化、顶点间隙，无需出图。
 
 **[已有 GLB / glTF 变成可编辑工程](docs/skin-import.md)**：`vbuilder-cli agent import asset.glb --dry-run --json`。支持单套蒙皮、骨骼动作与形态键，按帧比较后另存；不把推断的骨尾、重算法线或采样轨道当作无损还原。
@@ -37,6 +39,10 @@
 左下角切换 UV 岛编辑（展开、点选、变换、打包、撤销）和骨架工作区（骨骼检查、姿势、双骨 IK 蒙皮预览）。这些是原生内置工具，不代表已兼容全部 DCC 功能或插件。
 
 ![深色工作区与角色视图](demo/screenshots/studio.png)
+
+| 曲线控制点 | 网格雕刻 | 材质节点 |
+|---|---|---|
+| ![曲线控制点](demo/screenshots/curves.png) | ![雕刻笔刷](demo/screenshots/sculpt.png) | ![材质接线](demo/screenshots/nodes.png) |
 
 ```powershell
 # PowerShell 7；可用 WANG_EXE 指向已验证的 Wang Release 编译器
@@ -147,7 +153,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 | 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
 | 导出格式 | GLB/glTF（PBR、蒙皮与动画）、BVH 动作、静态 FBX/DAE/USDA/OBJ/STL/PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV/贴图格式 |
 | 角色管线 | 128 条内置 clip、**外来骨架**重定向（`anim inject`）、蒙皮+动画 GLB 导出、任意导入 GLB 的 CPU LBS 预览、`anim check` 一致性门禁 | 无——只做静态 CSG | 完整骨骼/IK/约束栈、NLA、形态键 |
-| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光（折痕角法线） | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
+| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光；另有 `agent look` CPU 路径追踪 | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
 | 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 
 vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe，仅借鉴工作流。`bench/tasks/bob/` 保留了未改动的 Bob MIT 基准脚本（见 `bench/LICENSE.bob`）。单竖线 `|` 会被拒绝并提示使用 `|>`。
@@ -294,7 +300,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 ## 诚实的限制与未验证项
 
 - 渲染器是带着色的**软件光栅化器**：正交 Z-up 视图、Gouraud 顶点法线着色 + Blinn-Phong
-  式高光、渐变背景。它**不是**光线追踪器或路径追踪器。不支持透明/折射；`glass`
+  式高光、渐变背景。另有独立 CPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
   材质预设只是着色偏色预设。
 - Motion 支持分层片段、局部姿势与双骨 IK，不包含通用曲线编辑器或任意约束栈。
   三角形、材质、碰撞、LOD 与帧耗预算仍需在目标游戏中验收。
@@ -319,7 +325,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 ## v0.6.0 — Blender 级建模算子 + 插件包（生产可用）
 
 - **Blender 风格算子**（`src/BlenderOps.wang`，严格水密门禁）：
-  `profile_loft`、`rounded_box`、`revolve`/`lathe`、`sweep`/`tube`、`bevel`、`inset`、`subdivide`、
+  `curve_tube`、`nurbs_patch`、`curve_array`、`profile_loft`、`rounded_box`、`revolve`/`lathe`、`sweep`/`tube`、`bevel`、`inset`、`subdivide`、
   `smooth`（Taubin）、`decimate`（水密 LOD）、`weld`、`flip`、`recalc`、`hollow`/`solidify`、`uv`。
 - **Blender 风格插件包**（`vbuilder-cli addon list|info|run|enable|disable|catalog`，MCP `addon_*`）：
   `examples/addons/` 内置 4 个原生 `.wang` 热加载插件 —— `quick_hardsurface`、

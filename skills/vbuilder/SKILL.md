@@ -9,6 +9,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 - For UV or rig captures, check `ui_map.context.uv` or `ui_map.context.rig` in the corresponding desktop workspace. A preview is neither a saved rig nor a timeline edit. Never reuse island IDs across revisions.
 
+- Use `curve_tube` for tapered cables or braids, `curve_array` for repeated meshes along a path and `nurbs_patch` for a closed surface from a U-first point grid. See `examples/curve_studio.vbuilder`.
+- Apply `mesh.brush` with a bounded region or explicit vertex falloffs in a revision-pinned plan. For appearance use `agent look FILE --look FILE.json --dry-run` and inspect `primary_hits` and `rgba_sha256`. Use a new PNG via local `-o` only; MCP takes an inline `look` object and `dry_run:true`. See [fields](../../docs/agent.md#look-and-brush).
 - For loops, consult `agent spec --json` → `loop_tools`. Use `mesh.circle` on closed rims, `mesh.space` on either path type and `mesh.straighten` on open chains. Use exact edge IDs on triangulated caps; dry-run with the current revision first.
 - For requested desktop assistance, `vbuilder-cli gui FILE --capture build/view.bmp --json --ui-map` pairs the screenshot with current controls. Respect `ui_map.modal`, check for truncated selections and recapture after changes. `--agent-panel` is local only. Never treat a copied context as a revision or consent to write.
 
@@ -183,7 +185,7 @@ Queries: `volume(m)`, `area(m)`, `tris(m)`.
 - `eval`/`convert` default strict; `trace` defaults non-strict so broken intermediates can be
   bisected.
 - Reported metrics are in script units (`volume` unit³, `area` unit²), not exported meters.
-- No `bevel`/`shell`/`subsurf`/`loft`/`smooth`, no 3MF, no path tracing, no `--spp`;
+- No `shell`/`subsurf`/`loft` aliases, 3MF or global `--spp`;
   unsupported flags/formats exit 2 explicitly.
 - `--set name=value` overrides a top-level `let` RHS; unknown name → `E_SET_UNKNOWN`.
 

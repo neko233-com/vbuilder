@@ -181,6 +181,23 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Look and brush
+
+```powershell
+$cli = "./build/bin/vbuilder-cli.exe"
+& $cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json --dry-run --json
+& $cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json
+```
+
+MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","look":{"schema":"vbuilder.look/1","width":128,"height":96},"dry_run":true}`. Dry runs trace actual pixels, never publish. CLI reads `--look` from a JSON file and requires exactly one of dry run or a **new** PNG. An optional `expect_source` checks the revision. Results include dimensions, samples, pass, camera samples, primary mesh hits, shadow/secondary/total rays and `rgba_sha256`; publication adds output path and PNG SHA-256.
+
+- `schema:"vbuilder.look/1"`. Width/height 16..2048 (default 192×160), `samples` 1..128 (4), `bounces` 0..8 (2), `seed` 1..2147483646 (7331). At most 4M camera samples, 12M rays, 120M triangle candidates, 1M triangles, 1.5M vertices. Budget errors never publish an incomplete image.
+- The orthographic camera fits all rest meshes. `yaw` ±360°, `pitch` ±90° (24,14). A ground plane is used for positive pitch unless `ground:false`; `light` 0..20 (9) controls the area light. `pass`: `beauty` (default), `albedo`, `normal` (world XYZ remapped to RGB), `depth` (normalized, near white), `id` (part palette). Data passes bypass color grading.
+- `overrides`: up to 128 unique entries with `part` name and optional `graph` (inline `vbuilder.material-graph/1`) plus `inputs`. The graph is evaluated **once per part**, taking base color, occlusion, emission, roughness and metal. Optional `pattern` solid/bands/checker samples normalized world coordinates per hit, `scale` 0.01..1024 and `tint` RGB 0..1. No transmission, arbitrary shader execution, animation sampling or automatic use of linked image files.
+- Beauty pipeline: optional `denoise:true` (up to 1,048,576 pixels; desktop default on, API default off) filters linear radiance with first-hit object, normal, depth and albedo guides. Then HDR bloom (0..4), exposure (−10..10 EV), vignette (0..1), saturation (0..4), fitted tone curve, sRGB and contrast (0..4). Defaults: 0, 0, 0.22, 1, 1. This is a bounded CPU renderer, not real-time playback.
+
+Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
+
 ## Loop tools
 
 Use `agent spec --json` → `loop_tools`. Each example is **one op** inside a normal pinned plan. CLI and MCP dry-run through the same edit path.

@@ -1,0 +1,403 @@
+// Finite CPU path integrator. A single normalized, immutable scene is shared
+// by camera, shadow and continuation rays. The raster viewport stays independent.
+import "Core.wang" as c;
+import "TextureBake.wang" as bake;
+import "MaterialGraph.wang" as mg;
+import "EditJson.wang" as j;
+import "DeliveryFrames.wang" as frames;
+import "AgentPublish.wang" as writer;
+import "FsUtil.wang" as files;
+import png;
+
+fn clamp(x:float64) -> float64 { return Math.Min(1.0,Math.Max(0.0,x)); }
+fn mul(a:c.V3,b:c.V3) -> c.V3 { return c.v3(a.x*b.x,a.y*b.y,a.z*b.z); }
+fn add(a:c.V3,b:c.V3,k:float64) -> c.V3 { return c.vAdd(a,c.vMul(b,k)); }
+fn lum(a:c.V3) -> float64 { return 0.2126*a.x+0.7152*a.y+0.0722*a.z; }
+fn id_color(k:int32) -> float64 { return k as float64/255.0; }
+fn gray(v:float64) -> c.V3 { return c.v3(v,v,v); }
+fn rgb(x:float64) -> int32 { return Math.Round(255*clamp(x)) as int32; }
+fn tone(x:float64) -> float64 {
+    let v=Math.Max(x,0.0);
+    return mg.linear_to_srgb(clamp(v*(2.51*v+0.03)/(v*(2.43*v+0.59)+0.14)));
+}
+fn num(q:json,key:string,d:float64) -> float64 {
+    if (!Json.Has(q,key)) { return d; }
+    return Json.AsF64(Json.Get(q,key));
+}
+fn option(q:json,key:string,d:string) -> string {
+    if (!Json.Has(q,key)) { return d; }
+    return j.text(q,key);
+}
+fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
+    if (!Json.Has(q,key)) { return false; }
+    let n=Json.Get(q,key);
+    return !j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
+}
+fn check(q:json) -> string {
+    let bad=j.fields(q,"schema width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
+    if (bad!="") { return bad; }
+    if (j.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
+    let keys=["width","height","samples","bounces","seed"];
+    let low=[16,16,1,0,1]; let high=[2048,2048,128,8,2147483646];
+    for i in 0..keys.Len() {
+        let k=keys.Get(i);
+        if (Json.Has(q,k) && !j.integer(Json.Get(q,k),low.Get(i),high.Get(i))) { return "invalid "+k; }
+    }
+    if (Json.Has(q,"denoise") && Json.Type(Json.Get(q,"denoise"))!="bool") { return "expected boolean denoise"; }
+    if (Json.Has(q,"ground") && Json.Type(Json.Get(q,"ground"))!="bool") { return "expected boolean ground"; }
+    let passes=["beauty","normal","depth","albedo","id"];
+    if (!passes.Contains(option(q,"pass","beauty"))) { return "unknown pass"; }
+    if (invalid(q,"yaw",-360,360) || invalid(q,"pitch",-90,90) || invalid(q,"light",0,20) || invalid(q,"exposure",-10,10) ||
+        invalid(q,"contrast",0,4) || invalid(q,"saturation",0,4) || invalid(q,"vignette",0,1) || invalid(q,"bloom",0,4)) { return "invalid camera, light or compositing value"; }
+    return "";
+}
+
+class Surface {
+    color:c.V3; emission:c.V3; rough:float64; metal:float64;
+    pattern:string; scale:float64; tint:c.V3;
+    fn albedo(p:c.V3) -> c.V3 {
+        if (self.pattern=="solid") { return c.vMul(self.color,1); }
+        let s=self.scale;
+        if (self.pattern=="checker") {
+            let k=Math.Floor(s*p.x)+Math.Floor(s*p.y)+Math.Floor(s*p.z);
+            if (k-2*Math.Floor(k*0.5)<0.5) { return c.vMul(self.color,1); }
+            return c.vMul(self.tint,1);
+        }
+        return c.vLerp(self.color,self.tint,0.5+0.5*Math.Sin(2*c.pi()*p.z*s));
+    }
+}
+fn surface(color:c.V3,metal:float64,rough:float64) -> Surface {
+    return new Surface {color:c.vMul(color,1),metal:metal,rough:rough,emission:gray(0),pattern:"solid",scale:8,tint:gray(0.05)};
+}
+class Palette {
+    items:List<Surface>;
+    fn collect(parts:List<c.Mesh>,q:json) -> string {
+        for i in 0..parts.Len() {
+            let m=parts.Get(i);
+            self.items.Push(surface(c.v3(m.r,m.g,m.b),clamp(m.metallic),clamp(m.roughness)));
+        }
+        self.items.Push(surface(c.v3(0.17,0.21,0.29),0.0,0.74));
+        if (!Json.Has(q,"overrides")) { return ""; }
+        let a=Json.Get(q,"overrides");
+        if (Json.Type(a)!="array" || Json.Len(a)>128) { return "expected up to 128 part overrides"; }
+        let seen:List<string> = List.New();
+        for i in 0..Json.Len(a) {
+            let row=j.row(a,i); let bad=j.fields(row,"part graph inputs pattern scale tint");
+            if (bad!="") { return bad; }
+            let name=j.text(row,"part"); let idx=j.part_index(parts,name);
+            if (idx<0 || seen.Contains(name)) { return "unknown or repeated material part: "+name; }
+            seen.Push(name);
+            let s=self.items.Get(idx); s.pattern=option(row,"pattern","solid");
+            if (s.pattern!="solid" && s.pattern!="checker" && s.pattern!="bands") { return "invalid surface pattern"; }
+            if (invalid(row,"scale",0.01,1024)) { return "invalid texture scale"; }
+            s.scale=num(row,"scale",8);
+            if (Json.Has(row,"tint")) {
+                if (!j.vector(Json.Get(row,"tint"),3)) { return "expected tint RGB"; }
+                s.tint=j.point(Json.Get(row,"tint"));
+                if (clamp(s.tint.x)!=s.tint.x || clamp(s.tint.y)!=s.tint.y || clamp(s.tint.z)!=s.tint.z) { return "tint outside 0..1"; }
+            }
+            if (Json.Has(row,"inputs") && (!Json.Has(row,"graph") || Json.Type(Json.Get(row,"inputs"))!="object")) { return "expected graph and input object"; }
+            if (Json.Has(row,"graph")) {
+                var inputs=Json.Object(); if (Json.Has(row,"inputs")) { inputs=Json.Get(row,"inputs"); }
+                let fields=mg.to_material_fields(Json.Get(row,"graph"),inputs);
+                if (!j.flag(fields,"ok")) { return "material graph: "+j.text(fields,"error"); }
+                s.color=c.vMul(j.point(Json.Get(fields,"base_color")),num(fields,"occlusion",1));
+                s.emission=j.point(Json.Get(fields,"emission")); s.rough=num(fields,"roughness",0.5); s.metal=num(fields,"metallic",0);
+            }
+        }
+        return "";
+    }
+}
+
+fn fresnel(f0:c.V3,dot:float64) -> c.V3 {
+    let f=1-clamp(dot); return c.vLerp(f0,gray(1),f*f*f*f*f);
+}
+fn smith(cosine:float64,a2:float64) -> float64 {
+    return 2*cosine/(cosine+Math.Sqrt(a2+(1-a2)*cosine*cosine));
+}
+fn local(n:c.V3,phi:float64,z:float64) -> c.V3 {
+    var up=c.v3(0,0,1); if (Math.Abs(n.z)>0.95) { up=c.v3(1,0,0); }
+    let x=c.vNorm(c.vCross(up,n)); let y=c.vCross(n,x);
+    let r=Math.Sqrt(Math.Max(0,1-z*z));
+    return c.vAdd(c.vMul(n,z),c.vAdd(c.vMul(x,r*Math.Cos(phi)),c.vMul(y,r*Math.Sin(phi))));
+}
+fn sky(d:c.V3) -> c.V3 {
+    let band=0.18+0.42*clamp(0.5+0.5*d.z);
+    let rim=Math.Pow(clamp(0.55*d.x+0.8*d.y+0.23*d.z),32)*3.5;
+    return c.vAdd(c.vMul(c.v3(0.58,0.72,1),band),c.vMul(c.v3(0.54,0.84,1),rim));
+}
+// Edge-aware à trous filter. Guide buffers are recorded from the first
+// camera sample, never from a shadow or continuation hit.
+class Guide {
+    ids:List<int32>; normals:List<c.V3>; albedo:List<c.V3>; depth:List<float64>;
+    fn record(id:int32,n:c.V3,color:c.V3,z:float64) {
+        self.ids.Push(id); self.normals.Push(c.vMul(n,1)); self.albedo.Push(c.vMul(color,1)); self.depth.Push(z);
+    }
+    fn filter(src:List<c.V3>,w:int32,h:int32,stride:int32) -> List<c.V3> {
+        let out:List<c.V3> = List.New();
+        for y in 0..h {
+            for x in 0..w {
+                let i=y*w+x; let center=src.Get(i);
+                var r=0.0; var g=0.0; var b=0.0; var total=0.0;
+                let bright=lum(center); let color=self.albedo.Get(i);
+                for dy in 0..3 {
+                    let v=y+(dy-1)*stride; if (v<0 || v>=h) { continue; }
+                    for dx in 0..3 {
+                        let u=x+(dx-1)*stride; if (u<0 || u>=w) { continue; }
+                        let k=v*w+u;
+                        if (self.ids.Get(k)!=self.ids.Get(i)) { continue; }
+                        let cos=clamp(c.vDot(self.normals.Get(i),self.normals.Get(k)));
+                        let diff=c.vSub(color,self.albedo.Get(k));
+                        let dz=Math.Abs(self.depth.Get(k)-self.depth.Get(i))*h as float64/stride as float64;
+                        let sample=src.Get(k); let l=lum(sample);
+                        let dl=(bright-l)/(0.1+bright+l);
+                        var f=cos*cos*cos*cos/(1+10*c.vDot(diff,diff)+0.04*dz*dz+6*dl*dl);
+                        if (dy==1) { f*=2; }
+                        if (dx==1) { f*=2; }
+                        total+=f; r+=f*sample.x; g+=f*sample.y; b+=f*sample.z;
+                    }
+                }
+                if (total>0.0001) { out.Push(c.v3(r/total,g/total,b/total)); }
+                else { out.Push(c.vMul(center,1)); }
+            }
+        }
+        return out;
+    }
+}
+
+class Scene {
+    m:c.Mesh; rays:bake.Rays; ids:List<int32>; mats:List<Surface>;
+    seed:int64; bounces:int32; ground:bool; floor:float64; pass:string; intensity:float64;
+    continuations:int32; hits:int32; shadows:int32; guide:Guide;
+    fn rng() -> float64 {
+        self.seed=self.seed*48271%2147483647;
+        return self.seed as float64/2147483647.0;
+    }
+    fn trace(o:c.V3,d:c.V3,record:bool) -> c.V3 {
+        var throughput=gray(1); var radiance=gray(0); var origin=o; var dir=d;
+        for bounce in 0..self.bounces+1 {
+            if (bounce>0) { self.continuations+=1; }
+            var distance=10000.0; var floor_hit=false;
+            if (self.ground && dir.z< -1e-8 && origin.z>self.floor) {
+                distance=(self.floor-origin.z)/dir.z; floor_hit=true;
+            }
+            var idx=self.mats.Len()-1; var n=c.v3(0,0,1); var gn=c.v3(0,0,1);
+            if (self.rays.cast(self.m,origin,dir,distance)) {
+                let f=self.rays.hit; distance=self.rays.distance; idx=self.ids.Get(f);
+                gn=self.m.fnormal(f);
+                if (c.vDot(gn,dir)>0) { gn=c.vMul(gn,-1); }
+                n=bake.normal(self.rays.normals,f,self.rays.u,self.rays.v);
+                if (c.vDot(n,gn)<0) { n=c.vMul(n,-1); }
+                if (c.vDot(n,dir)>= -0.00001) { n=c.vMul(gn,1); }
+                if (bounce==0) { self.hits+=1; }
+            } else if (!floor_hit) {
+                if (record && bounce==0) { self.guide.record(-1,dir,gray(0),0); }
+                if (self.pass!="beauty") { return gray(0); }
+                if (bounce==0) { return c.vLerp(c.v3(0.025,0.036,0.07),c.v3(0.15,0.21,0.34),clamp(origin.z+0.45)); }
+                return c.vAdd(radiance,mul(throughput,sky(dir)));
+            }
+            let p=add(origin,dir,distance); let mat=self.mats.Get(idx); let color=mat.albedo(p);
+            if (record && bounce==0) { self.guide.record(idx,n,color,distance); }
+            if (self.pass=="albedo") { return color; }
+            if (self.pass=="normal") { return add(gray(0.5),n,0.5); }
+            if (self.pass=="depth") { return gray(clamp((3.9-distance)/1.8)); }
+            if (self.pass=="id") { return c.v3(id_color((idx*127+60)%255),id_color((idx*173+157)%255),id_color((idx*49+220)%255)); }
+            origin=add(p,gn,0.000002);
+            let v=c.vMul(dir,-1); let nv=Math.Max(0.00001,c.vDot(n,v));
+            let f0=c.vLerp(gray(0.04),color,mat.metal); let diffuse=c.vMul(color,1-mat.metal);
+            let a=Math.Max(0.006,mat.rough*mat.rough); let a2=a*a;
+            radiance=c.vAdd(radiance,mul(throughput,mat.emission));
+            // Next-event estimation: uniform samples on a downward facing rectangle.
+            let lamp=c.v3(-0.85+(self.rng()-0.5)*1.8,-0.95+(self.rng()-0.5)*1.35,1.85);
+            let delta=c.vSub(lamp,origin); let r=c.vLen(delta); let l=c.vMul(delta,1/r);
+            let nl=c.vDot(n,l);
+            if (nl>0 && c.vDot(gn,l)>0 && self.intensity>0) {
+                self.shadows+=1;
+                if (!self.rays.cast(self.m,origin,l,r)) {
+                    let h=c.vNorm(c.vAdd(l,v)); let nh=clamp(c.vDot(n,h));
+                    let fr=fresnel(f0,c.vDot(h,v)); let t=nh*nh*(a2-1)+1;
+                    let spec=a2/(c.pi()*t*t)*smith(nl,a2)*smith(nv,a2)/(4*nl*nv);
+                    let brdf=add(c.vMul(mul(diffuse,c.vSub(gray(1),fr)),1/c.pi()),fr,spec);
+                    let light=c.vMul(c.v3(1,0.93,0.84),self.intensity*2.43*l.z*nl/(r*r));
+                    radiance=c.vAdd(radiance,mul(throughput,mul(light,brdf)));
+                }
+            }
+            if (bounce==self.bounces) { break; }
+            let chance=0.18+0.8*mat.metal; let phi=self.rng()*2*c.pi(); let u=self.rng();
+            if (self.rng()<chance) {
+                let h=local(n,phi,Math.Sqrt((1-u)/(1+(a2-1)*u)));
+                let vh=c.vDot(v,h); dir=add(dir,h,2*vh);
+                let ns=c.vDot(n,dir);
+                if (vh<=0 || ns<=0) { break; }
+                let weight=smith(nv,a2)*smith(ns,a2)*vh/(nv*c.vDot(n,h)*chance);
+                throughput=mul(throughput,c.vMul(fresnel(f0,vh),weight));
+            } else {
+                dir=local(n,phi,Math.Sqrt(1-u));
+                let fr=fresnel(f0,c.vDot(v,c.vNorm(c.vAdd(dir,v))));
+                throughput=mul(throughput,c.vMul(mul(diffuse,c.vSub(gray(1),fr)),1/(1-chance)));
+            }
+            if (c.vDot(dir,gn)<=0 || lum(throughput)<0.00001) { break; }
+        }
+        return radiance;
+    }
+}
+
+fn blur(src:List<c.V3>,w:int32,h:int32,horizontal:bool) -> List<c.V3> {
+    let out:List<c.V3> = List.New();
+    for y in 0..h {
+        for x in 0..w {
+            var total=0.0; var sum=gray(0);
+            for k in 0..13 {
+                var u=x; var v=y;
+                if (horizontal) { u+=k-6; } else { v+=k-6; }
+                if (u>=0 && u<w && v>=0 && v<h) { let f=7.0-Math.Abs(k as float64-6); total+=f; sum=add(sum,src.Get(v*w+u),f); }
+            }
+            out.Push(c.vMul(sum,1.0/total));
+        }
+    }
+    return out;
+}
+pub class Frame {
+    w:int32; h:int32; px:bytes; report:json; error:string;
+    fn composite(hdr:List<c.V3>,q:json,beauty:bool) {
+        let gain=Math.Pow(2,num(q,"exposure",0)); let contrast=num(q,"contrast",1); let saturation=num(q,"saturation",1);
+        let vignette=num(q,"vignette",0.22); let bloom=num(q,"bloom",0);
+        var light:List<c.V3> = List.New();
+        if (beauty && bloom>0) {
+            for i in 0..hdr.Len() {
+                let p=hdr.Get(i); let l=lum(p);
+                light.Push(c.vMul(p,clamp((l-0.8)/Math.Max(0.000001,l))));
+            }
+            light=blur(blur(light,self.w,self.h,true),self.w,self.h,false);
+        }
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let i=y*self.w+x; var col=hdr.Get(i);
+                if (beauty) {
+                    if (bloom>0) { col=add(col,light.Get(i),bloom); }
+                    let u=(2.0*x as float64+1)/self.w as float64-1; let v=(2.0*y as float64+1)/self.h as float64-1;
+                    col=c.vMul(col,gain*(1-vignette*(u*u+v*v)*0.5));
+                    col=c.vLerp(gray(lum(col)),col,saturation);
+                    col=c.vLerp(gray(0.5),c.v3(tone(col.x),tone(col.y),tone(col.z)),contrast);
+                }
+                self.px[i*4]=rgb(col.x); self.px[i*4+1]=rgb(col.y); self.px[i*4+2]=rgb(col.z); self.px[i*4+3]=255;
+            }
+        }
+    }
+    pub fn save(path:string) -> string {
+        if (self.error!="") { return self.error; }
+        if (!Json.Has(self.report,"rgba_sha256")) { return "render not complete"; }
+        if (files.ext_lower(path)!=".png" || files.exists(path)) { return "expected a new .png path"; }
+        let data=png.encode_rgba8(self.px,0,self.w,self.h,self.w*4,32*1024*1024);
+        if (!data.ok || data.data.Len()==0 || !writer.write_new_bytes(path,data.data)) { return "unable to create PNG"; }
+        Json.Set(self.report,"sha256",Json.FromString(frames.signature(data.data)));
+        return "";
+    }
+}
+pub fn empty() -> Frame { return new Frame {w:0,h:0,px:Bytes.New(0),error:"",report:Json.Object()}; }
+
+// Same deterministic sample order for headless execution and the desktop.
+// A partial buffer is display-only. Publication requires a completed digest.
+pub class Job {
+    frame:Frame; active:bool; scene:List<Scene>; hdr:List<c.V3>; settings:json;
+    spp:int32; scale:float64; smooth:bool; side:c.V3; up:c.V3; eye:c.V3; dir:c.V3;
+    pub fn progress() -> int32 {
+        if (!self.active) { return 0; }
+        return self.hdr.Len()*100/(self.frame.w*self.frame.h);
+    }
+    pub fn advance(samples:int32) {
+        if (!self.active) { return; }
+        let out=self.frame; let scene=self.scene.Get(0); let q=self.settings;
+        let w=out.w; let h=out.h; let spp=self.spp; let smooth=self.smooth; let pass=scene.pass;
+        var size=samples/spp; if (size<1) { size=1; }
+        var limit=self.hdr.Len()+size; if (limit>w*h) { limit=w*h; }
+        let first=self.hdr.Len();
+        for i in first..limit {
+            let x=i%w; let y=i/w; var sum=gray(0);
+            for sample in 0..spp {
+                let u=(x as float64+scene.rng()-w as float64*0.5)*self.scale;
+                let v=(h as float64*0.5-y as float64-scene.rng())*self.scale;
+                let eye=add(add(self.eye,self.side,u),self.up,v);
+                sum=c.vAdd(sum,scene.trace(eye,self.dir,smooth && sample==0));
+                if (scene.rays.exhausted) {
+                    out.error="ray or intersection budget exceeded; reduce samples, geometry or resolution";
+                    self.active=false; self.scene.Clear(); self.hdr.Clear(); out.w=0; out.h=0; out.px=Bytes.New(0); return;
+                }
+            }
+            let pixel=c.vMul(sum,1.0/spp as float64);
+            if (limit<w*h) {
+                var col=c.vMul(pixel,1);
+                if (pass=="beauty") { col.set(tone(pixel.x),tone(pixel.y),tone(pixel.z)); }
+                out.px[i*4]=rgb(col.x); out.px[i*4+1]=rgb(col.y); out.px[i*4+2]=rgb(col.z); out.px[i*4+3]=255;
+            }
+            self.hdr.Push(pixel);
+        }
+        if (limit<w*h) { return; }
+        if (smooth) {
+            self.hdr=scene.guide.filter(self.hdr,w,h,1);
+            self.hdr=scene.guide.filter(self.hdr,w,h,2);
+            self.hdr=scene.guide.filter(self.hdr,w,h,4);
+        }
+        Json.Set(out.report,"denoised",Json.FromBool(smooth));
+        out.composite(self.hdr,q,pass=="beauty");
+        let r=out.report; Json.Set(r,"schema",Json.FromString("vbuilder.look-result/1")); Json.Set(r,"pass",Json.FromString(pass));
+        Json.Set(r,"width",j.idx(w)); Json.Set(r,"height",j.idx(h)); Json.Set(r,"samples",j.idx(spp)); Json.Set(r,"bounces",j.idx(scene.bounces));
+        Json.Set(r,"camera_samples",j.idx(w*h*spp)); Json.Set(r,"primary_hits",j.idx(scene.hits)); Json.Set(r,"rays",j.idx(scene.rays.rays));
+        Json.Set(r,"secondary_rays",j.idx(scene.continuations)); Json.Set(r,"shadow_rays",j.idx(scene.shadows));
+        Json.Set(r,"rgba_sha256",Json.FromString(frames.signature(out.px)));
+        self.active=false; self.hdr.Clear(); self.scene.Clear();
+    }
+}
+pub fn idle() -> Job {
+    return new Job {frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
+        smooth:false,side:gray(0),up:gray(0),eye:gray(0),dir:gray(0)};
+}
+
+pub fn start(parts:List<c.Mesh>,q:json) -> Job {
+    let job=idle(); let out=job.frame; out.error=check(q);
+    if (out.error!="") { return job; }
+    let w=j.get_int(q,"width",192); let h=j.get_int(q,"height",160); let spp=j.get_int(q,"samples",4); let b=j.get_int(q,"bounces",2);
+    if (w*h>4000000/spp) { out.error="limit is 4000000 camera samples"; return job; }
+    let palette=new Palette {items:List.New()}; out.error=palette.collect(parts,q);
+    if (out.error!="") { return job; }
+    let ids:List<int32> = List.New(); let mesh=c.new_mesh("world");
+    for i in 0..parts.Len() {
+        let item=parts.Get(i);
+        if (item.tcount()>1000000-mesh.tcount() || item.vcount()>1500000-mesh.vcount()) { out.error="look scene too large"; return job; }
+        mesh.append(item);
+        for k in 0..item.tcount() { ids.Push(i); }
+    }
+    if (mesh.tcount()==0) { out.error="empty scene"; return job; }
+    let yaw=num(q,"yaw",24)*c.deg2rad(); let pitch=num(q,"pitch",14)*c.deg2rad();
+    let side=c.v3(Math.Cos(yaw),Math.Sin(yaw),0);
+    let back=c.v3(Math.Sin(yaw)*Math.Cos(pitch),-Math.Cos(yaw)*Math.Cos(pitch),Math.Sin(pitch));
+    let up=c.vCross(back,side); let dir=c.vMul(back,-1);
+    let lo=gray(1e30); let hi=gray(-1e30);
+    for i in 0..mesh.vcount() {
+        let p=mesh.pt(i);
+        lo.set(Math.Min(lo.x,p.x),Math.Min(lo.y,p.y),Math.Min(lo.z,p.z));
+        hi.set(Math.Max(hi.x,p.x),Math.Max(hi.y,p.y),Math.Max(hi.z,p.z));
+    }
+    let mid=c.vLerp(lo,hi,0.5); let diagonal=c.vLen(c.vSub(hi,lo));
+    if (!(diagonal>1e-12 && diagonal<1e20)) { out.error="invalid scene size"; return job; }
+    var extent=0.0;
+    for i in 0..mesh.vcount() {
+        let p=c.vMul(c.vSub(mesh.pt(i),mid),1.0/diagonal); mesh.set_pt(i,p);
+        extent=Math.Max(extent,Math.Max(Math.Abs(c.vDot(p,side))*h as float64/w as float64,Math.Abs(c.vDot(p,up))));
+    }
+    let scale=Math.Max(0.00001,extent*2.36)/h as float64;
+    let pass=option(q,"pass","beauty"); let seed=j.get_int(q,"seed",7331);
+    let smooth=j.flag(q,"denoise") && pass=="beauty";
+    if (smooth && w*h>1048576) { out.error="denoising requires at most 1048576 pixels"; return job; }
+    let scene=new Scene {guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
+        ground:(!Json.Has(q,"ground") || j.flag(q,"ground")) && pitch>0,floor:(lo.z-mid.z)/diagonal-0.00005,
+        pass:pass,intensity:num(q,"light",9),continuations:0,hits:0,shadows:0};
+    job.scale=scale; job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
+    job.eye=c.vMul(back,3.0); job.side=side; job.up=up; job.dir=dir;
+    out.w=w; out.h=h; out.px=Bytes.New(w*h*4);
+    job.scene.Push(scene); job.active=true; return job;
+}
+
+pub fn render(parts:List<c.Mesh>,q:json) -> Frame {
+    let job=start(parts,q); job.advance(4000000); return job.frame;
+}

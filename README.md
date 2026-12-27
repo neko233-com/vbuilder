@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+**[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches and paintable skin weights.
+
 [Surface mapping and numeric QA](docs/surface.md): transfer skin, shape offsets and UVs between
 different meshes. Check unedited vertices, deformation and clearance over a take without rendering.
 
@@ -44,6 +46,10 @@ The desktop uses a floating tool rail, scene-sampled glass and adjustable tint. 
 The bottom workspace switch opens a UV island editor (unwrap, pick, transform, pack, undo) and a rig inspector with pose and two-bone IK skin previews. These are focused built-ins, not full DCC or plug-in compatibility.
 
 ![Native layout](demo/screenshots/studio.png)
+
+| Edit the path | Sculpt the mesh | Mix a material |
+|---|---|---|
+| ![Curve control cage](demo/screenshots/curves.png) | ![Sculpt workspace](demo/screenshots/sculpt.png) | ![Material wiring](demo/screenshots/nodes.png) |
 
 ```powershell
 # PowerShell 7; set WANG_EXE to a verified Wang release compiler if needed
@@ -167,7 +173,7 @@ when deriving pivots; side detection is name-based.
 | Editor tooling | Built-in `fmt`, `symbols`, `lsp --stdio` + VS Code `.vsix` | Script files + CLI | Native full DCC UI |
 | Export formats | GLB/glTF (PBR, skinned + animated), BVH motion, static FBX/DAE/USDA/OBJ/STL/PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs, textures |
 | Character pipeline | 128 built-in clips, retargeting to **foreign** skeletons (`anim inject`), skinned+animated GLB export, CPU LBS preview of any imported GLB, `anim check` conformance gate | none — static CSG only | Full armature/IK/constraint stack, NLA, shape keys |
-| Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer (crease-angle normals) | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
+| Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer; separate CPU path tracer via `agent look` | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | CLI / JSON output | Operator / Python automation |
 
 vbuilder-pipe is **not** compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are product
@@ -345,7 +351,7 @@ verifies GLB structure and sampled character deformation without changing the en
 
 - The renderer is a shaded **software rasterizer** with orthographic Z-up views, Gouraud
   vertex-normal shading plus a Blinn-Phong-style specular term and a gradient backdrop. It is
-  **not** a raytracer or path tracer. There is no transparency / refraction; the `glass`
+  separate from the CPU path tracer (`agent look`). There is no transparency / refraction; the `glass`
   material preset is a tinted shading preset only.
 - Motion supports layered strips and two-bone IK, not a full graph editor or arbitrary constraint stack. Validate asset budgets, physics, LODs and shading in your game.
 - BSP CSG works by plane splitting on each mesh. Exact coplanar touching faces can produce
@@ -370,7 +376,7 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 ## v0.6.0 — Blender-grade modeling kit + add-ons (production)
 
 - **Blender-style operators** (`src/BlenderOps.wang`, strict watertight gate):
-  `profile_loft`, `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
+  `curve_tube`, `nurbs_patch`, `curve_array`, `profile_loft`, `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
   `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
 - **Blender-style add-ons** (`vbuilder-cli addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
   four bundled native `.wang` hot-reload add-ons in `examples/addons/` — `quick_hardsurface`,

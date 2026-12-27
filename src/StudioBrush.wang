@@ -1,0 +1,194 @@
+// Freeze projection and the depth mask on mouse-down. The smooth capsule
+// swept across each pointer segment makes the stroke independent of event rate.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "Viewport.wang" as vp;
+import "StudioComponents.wang" as components;
+import "EditorState.wang" as editor;
+import "StudioMotion.wang" as motion;
+import "AgentSkin.wang" as skin;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "AgentPublish.wang" as writer;
+import "FsUtil.wang" as files;
+
+pub class Brush {
+    mode:string; paint:string; radius:int32; strength:int32; joint:int32; through:bool; mirror:bool;
+    active:bool; part:int32; start:int64; mask:List<float64>; screen:List<c.V3>;
+    x:float64; y:float64; x0:float64; y0:float64; reverse:bool; unit:float64;
+    session:int64; painters:List<skin.WeightPainter>; indices:List<int32>; dirty:bool; count:int32;
+
+    pub fn prepare(st:editor.EditorState,t:motion.Transport) -> string {
+        if (t.bound!=st.generation || t.weights.Len()!=st.parts.Len() || t.skeleton.count()==0) { return "Bind the character first"; }
+        if (self.session!=t.bound) {
+            self.indices.Clear(); self.painters.Clear(); self.dirty=false;
+            let r=t.skeleton;
+            if (r.skins.Len()==0) {
+                for i in 0..st.parts.Len() {
+                    if (st.parts.Get(i).vcount()!=t.weights.Get(i).Len()) { return "Invalid skin size"; }
+                }
+                for i in 0..st.parts.Len() {
+                    let s=rig.skin(st.parts.Get(i).name); let w=t.weights.Get(i);
+                    for k in 0..w.Len() { s.append(w.Get(k),false); }
+                    t.apply_skin(i,s);
+                }
+            }
+            if (r.skins.Len()!=st.parts.Len()) { return "Incomplete skin"; }
+            for i in 0..st.parts.Len() {
+                let s=r.skins.Get(i);
+                if (s.part!=st.parts.Get(i).name || s.weights.Len()!=st.parts.Get(i).vcount()) { return "Stale skin"; }
+            }
+            self.session=t.bound;
+            self.joint=0;
+        }
+        return "";
+    }
+    pub fn strongest(st:editor.EditorState,t:motion.Transport) {
+        let index=st.view.selected;
+        if (t.bound!=st.generation || index<0 || index>=t.weights.Len()) { return; }
+        let sums:List<float64> = List.New();
+        for k in 0..t.skeleton.count() { sums.Push(0.0); }
+        let rows=t.weights.Get(index); var best=0.0;
+        for i in 0..rows.Len() {
+            let row=rows.Get(i);
+            for j0 in 0..4 {
+                let k=row.joint(j0);
+                if (k<0 || k>=sums.Len()) { continue; }
+                let n=sums.Get(k)+row.amount(j0); sums.Set(k,n);
+                if (n>best) { best=n; self.joint=k; }
+            }
+        }
+        st.brush_notice(t.skeleton.bones.Get(self.joint).name);
+    }
+    pub fn weight(st:editor.EditorState,t:motion.Transport,action:string,ids:json,amounts:json) -> string {
+        let bad=self.prepare(st,t); if (bad!="") { return bad; }
+        let i=st.view.selected; let r=t.skeleton;
+        if (i<0 || i>=st.parts.Len() || self.joint<0 || self.joint>=r.count()) { return "Select a part and joint"; }
+        var k=0;
+        while (k<self.indices.Len() && self.indices.Get(k)!=i) { k+=1; }
+        if (k==self.indices.Len()) {
+            self.indices.Push(i);
+            self.painters.Push(skin.painter(rig.from_bones(r.kind,r.height,r.bones),st.parts.Get(i),r.skins.Get(i)));
+        }
+        let p=self.painters.Get(k); var error="";
+        if (action=="undo") { if (!p.undo()) { return "No stroke to undo"; } }
+        else if (action=="redo") { if (!p.redo()) { return "No stroke to redo"; } }
+        else if (action=="smooth") { error=p.smooth(ids,amounts,1.0,1,Json.Array()); }
+        else if (action=="lock" || action=="unlock") { error=p.lock(ids,action=="lock"); }
+        else if (action=="paint" || action=="erase") {
+            let bone=r.bones.Get(self.joint); var fallback=bone.parent;
+            if (fallback<0 && r.count()>1) { fallback=(self.joint+1)%r.count(); }
+            var name=""; if (fallback>=0) { name=r.bones.Get(fallback).name; }
+            var goal=1.0;
+            if (action=="erase") { goal=0.0; }
+            error=p.paint(ids,amounts,bone.name,goal,name,Json.Array());
+        } else { return "Invalid paint action"; }
+        if (error!="") { return error; }
+        if (p.history.Len()>24) { p.history.Remove(0); }
+        t.apply_skin(i,p.skin);
+        self.dirty=true; st.brush_notice(action); return "";
+    }
+    pub fn save(st:editor.EditorState,t:motion.Transport,path:string) -> string {
+        if (self.session!=st.generation || st.src!=st.evaluated || !st.ok) { return "Binding changed; rebind before export"; }
+        let bad=self.prepare(st,t); if (bad!="") { return bad; }
+        if (files.ext_lower(path)!=".json" || files.exists(path)) { return "Choose a new .json file"; }
+        let text=Json.Stringify(binding.document(t.skeleton,st.parts,st.unit));
+        let b=binding.parse(text,st.parts,st.unit);
+        if (b.error!="") { return b.error; }
+        if (!writer.write_new(path,text+"\n")) { return "Could not write binding"; }
+        self.dirty=false; return "";
+    }
+    pub fn heat(st:editor.EditorState,t:motion.Transport,s:vp.Raster) {
+        let part=st.view.selected;
+        if (part<0 || part>=st.parts.Len() || t.bound!=st.generation || self.session!=t.bound || self.joint>=t.skeleton.count()) { return; }
+        let rows=t.weights.Get(part); let locks=t.skeleton.skins.Get(part).locks;
+        s.start_heat(part);
+        for i in 0..rows.Len() {
+            let amount=rows.Get(i).influence(self.joint);
+            var col=c.vLerp(c.v3(0.055,0.115,0.42),c.v3(0.03,0.83,0.93),Math.Min(1,amount*3));
+            if (amount>0.333333) { col=c.vLerp(c.v3(0.03,0.83,0.93),c.v3(1,0.86,0.12),Math.Min(1,amount*3-1)); }
+            if (amount>0.666667) { col=c.vLerp(c.v3(1,0.86,0.12),c.v3(1,0.13,0.22),amount*3-2); }
+            if (locks.Get(i)) { col=c.v3(0.58,0.48,0.66); }
+            s.push_heat(col.x,col.y,col.z);
+        }
+    }
+    pub fn begin(st:editor.EditorState,canvas:vp.Frame,w:int32,h:int32,x:float64,y:float64,reverse:bool) -> bool {
+        let part=st.view.selected;
+        if (part<0 || part>=st.parts.Len() || !st.ok || st.src!=st.evaluated || w<=0 || h<=0) { return false; }
+        let m=st.parts.Get(part);
+        if (m.vcount()>250000) { st.brush_notice("Brush limit: 250000 vertices per part"); return false; }
+        let points:List<c.V3> = List.New();
+        for i in 0..m.vcount() { points.Push(m.pt(i)); }
+        self.screen=vp.project_overlay(st.parts,st.view,w,h,points);
+        let gate=components.create(); gate.index=part; gate.through=self.through;
+        self.unit=1.0/Math.Max(0.000001,vp.projection(st.parts,st.view,w,h,1.0).scale);
+        self.mask.Clear(); self.count=0; self.part=part; self.start=st.generation; self.reverse=reverse;
+        for i in 0..self.screen.Len() {
+            if (gate.visible(canvas,self.screen.Get(i),w,h)) { self.mask.Push(0.0); }
+            else { self.mask.Push(-1.0); }
+        }
+        self.x0=x; self.y0=y; self.x=x; self.y=y; self.active=true;
+        self.drag(x,y,false); return true;
+    }
+    pub fn drag(x:float64,y:float64,grab:bool) {
+        if (!self.active) { return; }
+        if (!grab) {
+            let dx=x-self.x; let dy=y-self.y; let d2=Math.Max(1e-9,dx*dx+dy*dy);
+            let r=self.radius as float64;
+            for i in 0..self.screen.Len() {
+                if (self.mask.Get(i)<0) { continue; }
+                let p=self.screen.Get(i); let u=p.x-self.x; let v=p.y-self.y;
+                let k=Math.Min(1,Math.Max(0,(u*dx+v*dy)/d2)); let a=u-k*dx; let b=v-k*dy;
+                if (a*a+b*b>=r*r) { continue; }
+                let f=1.0-Math.Sqrt(a*a+b*b)/r;
+                if (self.mask.Get(i)==0) { self.count+=1; }
+                self.mask.Set(i,Math.Max(self.mask.Get(i),f*f*(3-2*f)));
+            }
+        }
+        self.x=x; self.y=y;
+    }
+    pub fn finish(st:editor.EditorState,t:motion.Transport,weights:bool) {
+        if (!self.active) { return; }
+        self.active=false;
+        if (st.generation!=self.start || self.part!=st.view.selected || self.count==0) { st.brush_notice("No vertices under brush"); return; }
+        let ids=Json.Array(); let amounts=Json.Array(); let power=self.strength as float64*0.01;
+        for i in 0..self.mask.Len() {
+            var k=self.mask.Get(i);
+            if (k<=0) { continue; }
+            if (weights) { k*=power; }
+            Json.Push(ids,j.idx(i)); Json.Push(amounts,Json.FromF64(k));
+        }
+        if (weights) {
+            var action=self.paint;
+            if (self.reverse && action=="paint") { action="erase"; }
+            else if (self.reverse && action=="erase") { action="paint"; }
+            let error=self.weight(st,t,action,ids,amounts);
+            if (error=="") { st.brush_notice(action+"  /  "+ToString(self.count)); } else { st.brush_notice(error); }
+            return;
+        }
+        var mode=self.mode;
+        if (self.reverse && mode=="raise") { mode="lower"; } else if (self.reverse && mode=="lower") { mode="raise"; }
+        let op=Json.Object(); Json.Set(op,"op",Json.FromString("mesh.brush")); Json.Set(op,"mode",Json.FromString(mode));
+        if (self.mirror) { Json.Set(op,"symmetry",Json.FromString("x")); }
+        Json.Set(op,"strength",Json.FromF64(power)); Json.Set(op,"vertices",ids); Json.Set(op,"amounts",amounts);
+        if (mode=="raise" || mode=="lower" || mode=="crease") { Json.Set(op,"distance",Json.FromF64(self.unit*self.radius as float64*0.25)); }
+        if (mode=="grab") {
+            let a=st.view.yaw*c.deg2rad(); let b=st.view.pitch*c.deg2rad();
+            let u=(self.x-self.x0)*self.unit; let v=(self.y0-self.y)*self.unit;
+            Json.Set(op,"delta",j.xyz(c.v3(u*Math.Cos(a)-v*Math.Sin(a)*Math.Sin(b),u*Math.Sin(a)+v*Math.Cos(a)*Math.Sin(b),v*Math.Cos(b))));
+        }
+        st.sculpt(op);
+    }
+    pub fn context(weights:bool) -> json {
+        let out=Json.Object(); var mode=self.mode;
+        if (weights) { mode=self.paint; Json.Set(out,"joint",j.idx(self.joint)); Json.Set(out,"pending",Json.FromBool(self.dirty)); }
+        if (!weights && self.mirror) { Json.Set(out,"symmetry",Json.FromString("x")); }
+        Json.Set(out,"mode",Json.FromString(mode)); Json.Set(out,"through",Json.FromBool(self.through));
+        Json.Set(out,"strength",Json.FromF64(self.strength as float64*0.01)); Json.Set(out,"radius_px",j.idx(self.radius));
+        Json.Set(out,"stroke_vertices",j.idx(self.count)); return out;
+    }
+}
+pub fn create() -> Brush {
+    return new Brush {mode:"raise",paint:"paint",radius:56,strength:55,joint:0,through:false,mirror:false,active:false,part:-1,start:-1,
+        mask:List.New(),screen:List.New(),x:0,y:0,x0:0,y0:0,reverse:false,unit:1,session:-1,painters:List.New(),indices:List.New(),dirty:false,count:0};
+}

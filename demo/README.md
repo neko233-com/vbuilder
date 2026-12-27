@@ -10,6 +10,14 @@ The permanent official character is full-size Lune. The GLB contains 56,420 tria
 32 material batches, a 25-joint skin and 128 animations. Source and output are original
 Wang geometry. The studio cel preview shader is not embedded in the PBR file.
 
+The built-in [curve tools](screenshots/curves.png), [sculpt brushes](screenshots/sculpt.png) and [shader graph](screenshots/nodes.png) are captured in Simplified Chinese. These are live editor views; the cable/chain source and a separate headless render recipe are in [examples](../examples/curve_studio.vbuilder).
+
+```powershell
+& ./build/bin/vbuilder examples/curve_studio.vbuilder --lang zh-CN --workspace curves --capture build/curves.bmp
+& ./build/bin/vbuilder examples/curve_studio.vbuilder --lang zh-CN --workspace nodes --capture build/nodes.bmp
+& ./build/bin/vbuilder --preset camera --select 'Focus ring' --lang zh-CN --workspace sculpt --capture build/sculpt.bmp
+```
+
 Native Windows desktop captures (PNG, no external renderer). The floating rail, glass sheets and axis compass are part of the editor, not overlaid after capture:
 [Layout](screenshots/studio.png), [Axis handles](screenshots/handles.png),
 [First run](screenshots/preferences.png), [Game export](screenshots/game.png)

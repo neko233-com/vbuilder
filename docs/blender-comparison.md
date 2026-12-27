@@ -2,7 +2,7 @@
 
 This table is derived from `src/BlenderCompare.wang` (query it live with `vbuilder-cli compare blender --json` or `vbuilder-cli spec blender`) and cross-checked by `scripts/check-capability-docs.ps1`. Inspect the Blender-style add-on command table with `vbuilder-cli addon catalog --json`.
 
-Blender capability vs vbuilder (native | partial | not-goal)
+Blender capability vs vbuilder (native | partial | missing)
 | Domain | Blender | Status | vbuilder equivalent | Notes |
 |---|---|---|---|---|
 | Mesh primitives | Cube/Cylinder/Cone/UV Sphere/Torus | native | box, rounded_box, cylinder/cyl, cone, sphere, torus, pipe, polygon, extrude, gear, revolve, sweep | Analytic watertight solids; exact parameters in .vbuilder |
@@ -10,26 +10,26 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Parametric modeling | Geometry Nodes / drivers | native | vbuilder-pipe let bindings + |> pipelines + --set / precise patch | Human GUI inspector & agent scene_state/patch target exact lines |
 | Modifiers / array / mirror | Array, Mirror, Bevel, Solidify, Subdivision, Smooth, Decimate | native | mirror, mirror_both, array, radial, bevel, inset, subdivide, smooth, decimate, hollow/solidify, weld, recalc | Desktop stage toggles and arrays; linked data needs an Agent plan |
 | Edit-mode mesh ops | Extrude/inset/loop-cut/knife/bevel/smooth | native | Component selection, extrusion, inset, loop cuts, knife, bevel, welded edits, paired triangles and circle/space/straighten loops | Deterministic code-driven topology, no interactive BMesh |
-| Curve / Bezier / text | Curves, bevel depth, 3D Text | partial | sweep(profile, path) tube along 3D polyline; revolve(profile) lathe; animation CurveEdit cubic Bezier/Hermite data kernel | No editable modeling Bezier spline or font text; polyline sweep is watertight; no full desktop graph editor UI |
-| Sculpting / remesh / voxel | Sculpt brushes, Voxel Remesh, QuadriFlow | partial | sculpt_region soft selections, connected islands, mirrored transforms, hash-guarded agent edits | Static voxel remesh is separate; no full freehand sculpt workspace |
+| Curve / Bezier / text | Curves, bevel depth, 3D Text | partial | Editable clamped NURBS paths and patches, cubic Bezier cables, taper, twist and arc-length arrays | Sampled mesh output; no font outlines or trim loops |
+| Sculpting / remesh / voxel | Sculpt brushes, Voxel Remesh, QuadriFlow | partial | Desktop depth-aware raise, lower, pinch, crease, grab, flatten and smooth; replayable mesh.brush | Fixed topology per stroke; static voxel remesh is separate |
 | UV unwrapping / editing | Smart UV, seams, UV editor | partial | uv(padding) box projection + Agent seams/islands/density/packing/lightmaps (TEXCOORD_0/TEXCOORD_1) | Desktop UV island picking, transforms, unwrap and pack; no interactive seam drawing; CLI/Agent data tools documented in docs/uv-tools.md |
-| Materials / PBR | Principled BSDF, node graphs | partial | material() presets + explicit RGB/metallic/roughness embedded in GLB; .blend Principled BSDF/node graph import | No vbuilder node editor; imported .blend node graphs extract Principled factors and image links |
-| Shader node editor | Full procedural node network | not-goal | - | Not planned |
-| Texture painting / images | Image textures, baking | partial | Material slots, image links, UV paint and texture baking | No live node graph or animated texture delivery |
+| Materials / PBR | Principled BSDF, node graphs | partial | material() factors in GLB, Principled import, per-part look graph overrides | Render overrides do not modify exported mesh materials |
+| Shader node editor | Full procedural node network | partial | Mix, color, roughness, metal and emission wiring with path-traced previews | Fixed desktop node palette; extended graph input via agent look |
+| Texture painting / images | Image textures, baking | partial | Material slots, image links, UV paint, texture baking and procedural patterns | No animated texture delivery |
 | Viewport shading | Solid / Material / Rendered (EEVEE) | native | Studio, Material, Solid, Wire; CPU rasterization + DX12/Metal presentation and depth picking | Interactive human GUI |
 | Headless previews | Background render | native | zero-GPU orthographic Z-buffer Gouraud renderer (PNG, iso/front/quad) + MCP image block | Fast, deterministic, no GPU dependency |
-| Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | not-goal | - | Software rasterizer is explicitly not a raytracer |
-| EEVEE / realtime PBR | EEVEE Next | not-goal | - | Fixed orthographic BlackEngine comparison profile, not EEVEE |
-| Compositor / color management | Compositor nodes, OCIO/AgX | not-goal | - | Not planned |
-| Rigging / armatures / skinning | Armature, bones, weight paint | native | rig.json joints/sockets + rig build/check/import + GLB skin/pose/retarget + interactive pose and limb IK previews | No interactive weight paint brush |
+| Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | partial | agent look: CPU BVH path tracing with area shadows, secondary rays and five passes | Bounded opaque orthographic scenes; guided denoising; no GPU integrator |
+| EEVEE / realtime PBR | EEVEE Next | partial | Native raster viewport, PBR factors and BlackEngine comparison profile | No EEVEE shader pipeline |
+| Compositor / color management | Compositor nodes, OCIO/AgX | partial | Linear exposure, bloom, saturation, vignette, fitted tone curve, display contrast and sRGB output | Fixed stage order, no OCIO |
+| Rigging / armatures / skinning | Armature, bones, weight paint | native | Rig build, GLB skin, retarget, pose and limb IK, paint/erase/smooth/lock and heatmap | Export edited weights as a new validated binding |
 | Keyframe animation / NLA | Timeline, fcurves, constraints | partial | Motion strips, masks, crossfades, bone keys, events, 128 procedural clips plus JSON packs, GLB/glTF, BVH, PNG sequences, GIF; timeline IK/pose constraints/spring bake; CurveEdit kernel; .blend sampled Action layers and NLA stacks | Chain IK, pose constraints and spring baking; Blender IK/Spline IK and B-Bone snapshots, slot-scoped tracks and scale companions; no full graph editor |
 | Physics / cloth / fluid / particles | Rigid body, Mantaflow, Geometry Nodes sims | partial | Pattern sewing, draped meshes, secondary motion, runtime collider tags and deterministic Film particles (CPU) | No general self-collision or fluid simulation |
-| Grease Pencil / 2D animation | Grease Pencil | not-goal | - | Out of scope |
-| Video Sequence Editor | VSE editing and rendering | not-goal | - | Out of scope |
-| Audio / Video editing | Sequencer strips, audio | not-goal | - | Out of scope |
+| Grease Pencil / 2D animation | Grease Pencil | missing | - | Drawing layers and stroke animation missing |
+| Video Sequence Editor | VSE editing and rendering | missing | - | Film output is not a strip editor |
+| Audio / Video editing | Sequencer strips, audio | missing | - | No audio strip mixer or video trimming |
 | Scripting API | In-process scripting | native | .wang generators and add-ons, vbuilder-pipe scene data | No separate DCC runtime required |
 | Plugin system | Python add-ons | native | OpenIDEA-inspired .wang / WASM plugins, capability consent ledger, git/HTTP install | 4 bundled Blender-style add-ons + plugin install/update/uninstall + enable/disable |
-| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | partial | vbuilder-cli addon list/info/run/catalog: quick_hardsurface, blender_lod_chain, blender_character_sockets, blender_modifier_stack | Native .wang tools and built-in loop operations; no arbitrary Blender plug-in compatibility |
+| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | partial | Native loop tools, cable braiding, path arrays, UV packing, skin tools plus four bundled add-ons | Comparison concerns built-in tool functions, not plugin file formats |
 | Agent CLI | blender --background --python script.py | native | eval/verify/trace/inspect/convert/patch/session/plugin/addon --json; deterministic exit codes + schemas | First-class headless contract |
 | Agent MCP | third-party bridges | native | built-in stdio MCP (NDJSON), scene_state, precise patch, addon_* + plugin tools + contributed mcpTools | Native, no bridge process |
 | Precise modification | Data lookup by name | native | semantic locators (let/part/stage/check/line) + base_rev CAS + exact diff + GUI line hints | Pick a named part to locate its source |

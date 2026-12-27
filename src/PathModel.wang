@@ -1,0 +1,223 @@
+// Shared rational basis for editable paths and tensor product surfaces.
+import "Core.wang" as c;
+
+fn frac(a:int32,b:int32) -> float64 { return a as float64/b as float64; }
+class Span {
+    first:int32; factors:List<float64>;
+}
+fn knot(i:int32,n:int32,d:int32) -> float64 {
+    if (i<=d) { return 0.0; }
+    if (i>=n) { return 1.0; }
+    return frac(i-d,n-d);
+}
+fn basis(t:float64,n:int32,d:int32,kind:string) -> Span {
+    var spans=n-d;
+    if (kind=="bezier") { spans=(n-1)/3; }
+    var k=Math.Floor(t*spans as float64) as int32;
+    if (k>=spans) { k=spans-1; }
+    let s=new Span {first:k,factors:List.New()};
+    if (kind=="bezier") {
+        s.first=3*k;
+        let f=t*spans as float64-k as float64; let g=1.0-f;
+        s.factors.Push(g*g*g); s.factors.Push(3*f*g*g); s.factors.Push(3*g*f*f); s.factors.Push(f*f*f);
+        return s;
+    }
+    s.factors.Push(1.0);
+    for j in 1..d+1 {
+        var saved=0.0;
+        for i in 0..j {
+            let a=knot(k+d+1+i-j,n,d); let b=knot(k+d+1+i,n,d);
+            let w=s.factors.Get(i)/(b-a);
+            s.factors.Set(i,saved+(b-t)*w);
+            saved=(t-a)*w;
+        }
+        s.factors.Push(saved);
+    }
+    return s;
+}
+fn quad(m:c.Mesh,a:int32,b:int32,d:int32,e:int32,u:float64,v:float64,x:float64,y:float64) {
+    m.add_tri(a,b,d); m.add_tri(a,d,e);
+    m.add_corner_uv(u,v); m.add_corner_uv(x,v); m.add_corner_uv(x,y);
+    m.add_corner_uv(u,v); m.add_corner_uv(x,y); m.add_corner_uv(u,y);
+}
+fn push(m:c.Mesh,p:c.V3) { m.add_vert(p.x,p.y,p.z); }
+fn radial(x:c.V3,y:c.V3,a:float64) -> c.V3 {
+    return c.vAdd(c.vMul(x,Math.Cos(a)),c.vMul(y,Math.Sin(a)));
+}
+fn seed(z:c.V3) -> c.V3 {
+    if (Math.Abs(z.y)<0.92) { return c.vNorm(c.vCross(c.v3(0,1,0),z)); }
+    return c.vNorm(c.vCross(c.v3(0,0,1),z));
+}
+fn cap_uv(m:c.Mesh,a:float64) { m.add_corner_uv(0.5+0.5*Math.Cos(a),0.5+0.5*Math.Sin(a)); }
+fn cap(m:c.Mesh,base:int32,n:int32,p:c.V3,flip:bool) {
+    let idx=m.add_vert(p.x,p.y,p.z);
+    for j in 0..n {
+        var a=j; var b=(j+1)%n;
+        if (flip) { a=b; b=j; }
+        m.add_tri(idx,base+a,base+b);
+        m.add_corner_uv(0.5,0.5); cap_uv(m,2*c.pi()*frac(a,n)); cap_uv(m,2*c.pi()*frac(b,n));
+    }
+}
+pub class Path {
+    xyz:List<float64>; weights:List<float64>; error:string;
+    pub fn valid(d:int32,n:int32) -> bool {
+        if (n<2 || n>4096 || d<1 || d>7 || d>=n) { self.error="degree must be 1..7 and less than control count (2..4096)"; return false; }
+        if (self.xyz.Len()>3*4096 || self.xyz.Len()%3!=0 || (self.weights.Len()!=0 && self.weights.Len()!=self.xyz.Len()/3)) {
+            self.error="expected up to 4096 XYZ control points and one weight per point"; return false;
+        }
+        for i in 0..self.xyz.Len() {
+            if (!(Math.Abs(self.xyz.Get(i))<=1000000)) { self.error="invalid control point"; return false; }
+        }
+        for i in 0..self.weights.Len() {
+            let w=self.weights.Get(i);
+            if (!(w>=0.000001 && w<=1000000)) { self.error="weights must be in 1e-6..1e6"; return false; }
+        }
+        return true;
+    }
+    fn eval(u:Span,v:Span,cols:int32) -> c.V3 {
+        var x=0.0; var y=0.0; var z=0.0; var total=0.0;
+        for j in 0..v.factors.Len() {
+            for i in 0..u.factors.Len() {
+                let k=(v.first+j)*cols+u.first+i;
+                var w=u.factors.Get(i)*v.factors.Get(j);
+                if (self.weights.Len()>0) { w*=self.weights.Get(k); }
+                total+=w; x+=w*self.xyz.Get(k*3); y+=w*self.xyz.Get(k*3+1); z+=w*self.xyz.Get(k*3+2);
+            }
+        }
+        return c.v3(x/total,y/total,z/total);
+    }
+    // Oversample each span and invert cumulative arc length, including both ends.
+    fn sample(kind:string,d:int32,steps:int32) -> List<c.V3> {
+        let out:List<c.V3> = List.New();
+        let n=self.xyz.Len()/3;
+        if (!self.valid(d,n)) { return out; }
+        if (kind!="nurbs" && kind!="poly" && kind!="bezier") { self.error="kind must be nurbs, bezier or poly"; return out; }
+        if (kind=="bezier" && (n<4 || (n-1)%3!=0)) { self.error="cubic bezier needs 3k+1 controls"; return out; }
+        var spans=n-d;
+        if (kind=="bezier") { spans=(n-1)/3; }
+        var divs=steps*5/spans+1;
+        if (divs<12) { divs=12; }
+        if (divs%2!=0) { divs+=1; }
+        if (kind=="poly") { divs=1; }
+        let count=divs*spans;
+        let row=basis(0,1,0,"nurbs");
+        let samples:List<c.V3> = List.New(); let lengths:List<float64> = List.New();
+        var length=0.0;
+        for i in 0..count+1 {
+            let pos=self.eval(basis(frac(i,count),n,d,kind),row,n);
+            if (i>0) { length+=c.vLen(c.vSub(pos,samples.Get(i-1))); }
+            samples.Push(pos); lengths.Push(length);
+        }
+        if (length<1e-8) { self.error="zero length curve"; return out; }
+        var k=1;
+        for i in 0..steps+1 {
+            let target=length*(frac(i,steps));
+            while (k<count && (lengths.Get(k)<target || lengths.Get(k)==lengths.Get(k-1))) { k+=1; }
+            let lo=lengths.Get(k-1); let delta=lengths.Get(k)-lo;
+            var f=1.0;
+            if (delta>0) { f=(target-lo)/delta; }
+            out.Push(c.vLerp(samples.Get(k-1),samples.Get(k),f));
+        }
+        return out;
+    }
+    pub fn sweep(src:c.Mesh,instances:bool,kind:string,degree:int32,steps:int32,sides:int32,r0:float64,r1:float64,strands:int32,spread:float64,turns:float64) -> c.Mesh {
+        let out=c.new_mesh("curve_tube");
+        if (steps<1 || steps>4096 || sides<3 || sides>128 || strands<1 || strands>32 || !(Math.Abs(turns)<=1024)) {
+            self.error="use 1..4096 segments, 3..128 sides, 1..32 strands, up to 1024 turns"; return out;
+        }
+        if (instances) {
+            out.name=src.name; out.copy_material_from(src);
+            if (src.vcount()>1000000/(steps+1) || src.tcount()>2000000/(steps+1)) { self.error="curve array too large"; return out; }
+        } else if (!(r0>0 && r1>0 && r0<=1000000 && r1<=1000000 && spread>=0 && spread<=1000000) || (strands>1 && spread==0) || (steps+1)*sides*strands>500000) {
+            self.error="use positive radii, distinct strands and at most 500000 ring vertices"; return out;
+        }
+        let path=self.sample(kind,degree,steps);
+        if (self.error!="") { return out; }
+        let rings:List<int32> = List.New();
+        var prev=c.v3(0,0,1); var x=c.v3(1,0,0);
+        for i in 0..steps+1 {
+            var a=i-1; if (a<0) { a=0; }
+            var b=i+1; if (b>steps) { b=steps; }
+            let z=c.vNorm(c.vSub(path.Get(b),path.Get(a)));
+            let den=1.0+c.vDot(prev,z);
+            if (c.vLen(z)<0.5 || (i>0 && den<1e-8)) { self.error="undefined frame at curve cusp"; return c.new_mesh(""); }
+            // Parallel transport by shortest rotation, avoiding flips across the up axis.
+            if (i==0) { x=seed(z); }
+            else { x=c.vNorm(c.vSub(x,c.vMul(c.vAdd(prev,z),c.vDot(x,z)/den))); }
+            let y=c.vCross(z,x); prev=c.vMul(z,1);
+            let t=frac(i,steps); let theta=2*c.pi()*turns*t;
+            let p=path.Get(i);
+            if (instances) {
+                let rx=radial(x,y,theta); let ry=c.vCross(z,rx);
+                let item=src.clone();
+                for j in 0..item.vcount() {
+                    let q=src.pt(j);
+                    item.set_pt(j,c.vAdd(p,c.vAdd(c.vAdd(c.vMul(rx,q.x),c.vMul(ry,q.y)),c.vMul(z,q.z))));
+                }
+                out.append(item);
+                if (src.has_uv) { for j in 0..src.uvu.Len() { out.add_corner_uv(src.uvu.Get(j),src.uvv.Get(j)); } }
+            } else {
+                let radius=r0+(r1-r0)*t;
+                for h in 0..strands {
+                    let mid=c.vAdd(p,c.vMul(radial(x,y,theta+2*c.pi()*frac(h,strands)),spread));
+                    let base=out.vcount(); rings.Push(base);
+                    for j in 0..sides { push(out,c.vAdd(mid,c.vMul(radial(x,y,2*c.pi()*frac(j,sides)),radius))); }
+                    if (i>0) {
+                        let last=rings.Get((i-1)*strands+h);
+                        for j in 0..sides {
+                            let next=(j+1)%sides;
+                            quad(out,last+j,last+next,base+next,base+j,frac(j,sides),frac((i-1),steps),frac((j+1),sides),t);
+                        }
+                    }
+                    if (i==0 || i==steps) { cap(out,base,sides,mid,i==0); }
+                }
+            }
+        }
+        return out;
+    }
+    pub fn patch(cols:int32,du:int32,dv:int32,nu:int32,nv:int32,thickness:float64) -> c.Mesh {
+        let m=c.new_mesh("nurbs_patch");
+        if (cols<2 || self.xyz.Len()/3%cols!=0 || nu<1 || nv<1 || nu>256 || nv>256 || !(thickness>0 && thickness<=1000000)) {
+            self.error="expected rectangular grid, positive thickness and 1..256 steps per axis"; return m;
+        }
+        let rows=self.xyz.Len()/3/cols;
+        if (!self.valid(du,cols) || !self.valid(dv,rows)) { return m; }
+        let grid:List<c.V3> = List.New(); let us:List<Span> = List.New();
+        for i in 0..nu+1 { us.Push(basis(frac(i,nu),cols,du,"nurbs")); }
+        for j in 0..nv+1 {
+            let v=basis(frac(j,nv),rows,dv,"nurbs");
+            for i in 0..nu+1 { grid.Push(self.eval(us.Get(i),v,cols)); }
+        }
+        let stride=nu+1;
+        for j in 0..nv+1 {
+            for i in 0..nu+1 {
+                let k=j*stride+i;
+                var l=k; var r=k; var b=k; var t=k;
+                if (i>0) { l-=1; } if (i<nu) { r+=1; }
+                if (j>0) { b-=stride; } if (j<nv) { t+=stride; }
+                let n=c.vNorm(c.vCross(c.vSub(grid.Get(r),grid.Get(l)),c.vSub(grid.Get(t),grid.Get(b))));
+                if (c.vLen(n)<0.5) { self.error="degenerate patch tangent"; return c.new_mesh(""); }
+                let h=c.vMul(n,0.5*thickness);
+                push(m,c.vAdd(grid.Get(k),h)); push(m,c.vSub(grid.Get(k),h));
+            }
+        }
+        for j in 0..nv {
+            for i in 0..nu {
+                let a=(j*stride+i)*2; let b=a+2; let e=a+2*stride; let d=e+2;
+                let u=frac(i,nu); let v=frac(j,nv); let x=frac((i+1),nu); let y=frac((j+1),nv);
+                quad(m,a,b,d,e,u,v,x,y); quad(m,e+1,d+1,b+1,a+1,u,y,x,v);
+                if (i==0) { quad(m,a,e,e+1,a+1,v,0,y,1); }
+                if (i==nu-1) { quad(m,d,b,b+1,d+1,y,0,v,1); }
+                if (j==0) { quad(m,b,a,a+1,b+1,x,0,u,1); }
+                if (j==nv-1) { quad(m,e,d,d+1,e+1,u,0,x,1); }
+            }
+        }
+        return m;
+    }
+}
+pub fn path(xyz:List<float64>,weights:List<float64>) -> Path {
+    let out=new Path {xyz:List.New(),weights:List.New(),error:""};
+    for i in 0..xyz.Len() { out.xyz.Push(xyz.Get(i)); }
+    for i in 0..weights.Len() { out.weights.Push(weights.Get(i)); }
+    return out;
+}

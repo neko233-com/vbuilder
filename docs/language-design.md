@@ -389,14 +389,17 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
   compatibility.
 - No hidden variables or globals; no mutable global state in scripts.
 - No random builtins and no wall-clock input in evaluation; scripts are deterministic.
-- No `bevel`, `shell`, `subsurf`, `loft`, `smooth` modifier; scripts referencing them fail
+- No `shell`, `subsurf` or `loft` aliases; scripts referencing them fail
   loudly.
 - No transparency or refraction rendering; the `glass` preset is a tinted shading preset only.
 - No 3MF export; unsupported formats and unknown flags (e.g. `--spp`) exit with usage error
   instead of being silently ignored.
-- The renderer is a zero-GPU pure-Wang shaded software rasterizer (orthographic Z-up, Gouraud
+- The default preview renderer is a zero-GPU pure-Wang shaded software rasterizer (orthographic Z-up, Gouraud
   vertex-normal shading + Blinn-Phong-style specular, Z-buffer, non-black gradient backdrop).
-  It is not a raytracer or path tracer.
+  The independent `agent look` CPU integrator reuses the baking BVH, not the raster buffer.
+  Its Monte Carlo seed is local to a render. Look overrides, including material graphs, do not mutate model data.
+
+`curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
 ## Authoring data versus pipe operations
 
