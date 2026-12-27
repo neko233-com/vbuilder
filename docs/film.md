@@ -32,7 +32,7 @@ Each shot optionally has up to 32 `particles` emitters. Unknown fields, duplicat
 | `id`, `seed` | Unique safe ID per shot (1–48 ASCII letters, digits, underscore or dash), integer seed 0..2147483647 (default 1). Identity is (shot, emitter, ordinal); choose different seeds to decorrelate emitters. |
 | `start`, `end`, `life` | Inclusive local emission window (default whole shot); required life 1..3600 output frames. Alive on [birth,birth+life), clipped at cut. |
 | `burst`, `rate` | Integer initial burst 0..2048, stream 0..4096/s; at least one positive. Burst IDs first. Stream k starts at start + floor(k × fps_num / (fps_den × rate)), k from 0. Seek/reel order independent. |
-| `actor`, `bone` | Optional local simulation attached to current actor or its bone. Actor must cover the full conservative lifetime. Without actor: world Z-up metres. Positions follow the anchor including scale; billboard radii stay in world metres. |
+| `actor`, `bone` | Optional local simulation attached to current actor or its bone. Actor must cover first birth through the last actual live frame. Without actor: world Z-up metres. Positions follow the anchor including scale; billboard radii stay in world metres. |
 | `position`, `curve`, `disk` | XYZ constant or track sampled **at birth**; linear/smooth/hold as for actors. Uniform local XY disk radius (0..1000 m). |
 | `velocity`, `jitter`, `gravity` | XYZ m/s, radial speed variation 0..1000 m/s, XYZ m/s²; components ±1000. Defaults zero. Analytic p + vt + ½at², in the selected space. |
 | `floor_z`, `bounce` | Optional plane in simulation space, one analytic rebound of the centre then slide. Restitution 0..1 (default 0), nonpositive Z acceleration, all birth positions on/above plane. No mesh collision. |

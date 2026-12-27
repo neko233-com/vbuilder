@@ -16,11 +16,13 @@ import "EditJson.wang" as j;
 import "FsUtil.wang" as files;
 import "StudioPacks.wang" as packs;
 
-fn read(path:string) -> json {
+fn verified(path:string,expected:string) -> json {
     let rec=files.read_text_record(path);
     if (!rec.ok || rec.data.Len()>16777216 || !j.object(rec.data)) { return Json.Object(); }
+    if (expected!="" && Crypto.Sha256(rec.data)!=expected) { return Json.Object(); }
     return Json.Parse(rec.data);
 }
+fn read(path:string) -> json { return verified(path,""); }
 
 fn leaf(name:string,suffix:string) -> bool {
     if (name.Len()<=suffix.Len() || !name.EndsWith(suffix)) { return false; }
@@ -59,6 +61,16 @@ fn probe(f:film.Film,b:json) -> metrics.Audit {
     Json.Set(q,"max_particles",Json.Get(b,"max_particles"));
     Json.Set(q,"max_particle_pixels",Json.Get(b,"max_particle_pixels"));
     return metrics.audit(f,q,3600);
+}
+
+fn evidence(record:json,b:json,frames:int32) -> bool {
+    let a=Json.Get(record,"audit");
+    let verified=Json.Get(record,"runtime_verified");
+    return Json.Type(verified)=="bool" && !Json.AsBool(verified) && frames>0 && frames<=3600 &&
+        j.get_int(a,"sampled_frames",-1)==frames && j.get_int(a,"violations",-1)==0 &&
+        j.get_int(a,"outside",-1)==0 && j.get_int(a,"near_clipped",-1)==0 &&
+        j.integer(Json.Get(a,"peak_particles"),0,j.get_int(b,"max_particles",-1)) &&
+        j.integer(Json.Get(a,"peak_particle_pixels"),0,j.get_int(b,"max_particle_pixels",-1));
 }
 
 fn volume(d:doc.Document,b:json) -> string {
@@ -169,12 +181,14 @@ class Run {
     fn deliver(root:string,review:string,dir:string) -> string {
         self.code="E_REVIEW";
         let proof=root+"/proof.json"; let png=root+"/first.png";
-        let r=read(review); let p=read(proof); let hash=io.sha256(proof);
-        if (hash=="" || j.text(p,"schema")!="vbuilder.production-proof/1" ||
+        let r=read(review); let hash=j.text(r,"proof_sha256");
+        let p=verified(proof,hash);
+        if (hash.Len()!=64 || j.text(p,"schema")!="vbuilder.production-proof/1" ||
+            j.text(p,"state")!="awaiting_review" ||
             j.fields(r,"schema decision reviewer reference notes proof_sha256 preview_sha256")!="" ||
             j.text(r,"schema")!="vbuilder.production-review/1" || j.text(r,"decision")!="approved" ||
             !j.label(j.text(r,"reviewer")) || !j.label(j.text(r,"reference")) || !j.label(j.text(r,"notes")) ||
-            j.text(r,"proof_sha256")!=hash || j.text(r,"preview_sha256")!=j.text(p,"preview_sha256") ||
+            j.text(r,"preview_sha256")!=j.text(p,"preview_sha256") ||
             io.sha256(png)!=j.text(p,"preview_sha256")) { return "independent review missing, rejected or stale"; }
         let review_id=Crypto.Sha256(Json.Stringify(r));
         let b=Json.Get(p,"budgets"); let why=limits(b); if (why!="") { return why; }
@@ -184,8 +198,12 @@ class Run {
             f.revision!=j.text(p,"film_sha256") || frame.preview_ok(f,png)!="" || f.gate()!="" ||
             f.frames>3600 || f.width*f.height>2073600) { return "invalid film revision, project or preview"; }
         let d=f.assets.Get(0).d;
+        let checks=Json.Get(p,"checks");
+        if (!evidence(p,b,f.frames) || Json.Type(checks)!="array" || Json.Len(checks)==0) { return "incomplete proof"; }
+        for i in 0..Json.Len(checks) { if (!j.flag(j.row(checks,i),"ok")) { return "failed proof check"; } }
         if (d.revision!=j.text(p,"project_revision") || volume(d,b)!="") { return "project changed"; }
         let audit=probe(f,b); if (audit.error!="") { self.code=audit.code; return audit.error; }
+        if (Json.Stringify(audit.report())!=Json.Stringify(Json.Get(p,"audit"))) { return "audit changed since proof"; }
         self.code="E_DELIVERY";
         let glb=dir+"/asset.glb";
         let result=bake.run(d,glb,1,0.0001,false);
@@ -211,7 +229,7 @@ class Run {
             j.text(index,"proof_mp4")!=j.text(movie.report,"sha256") ||
             j.text(index,"effects_particles_jsonl")!=j.text(fx,"sha256") || io.sha256(proof)!=hash ||
             Crypto.Sha256(Json.Stringify(read(review)))!=review_id || !d.current() ||
-            frame.preview_ok(f,png)!="" || film.read(f.path).revision!=f.revision) {
+            io.sha256(png)!=j.text(p,"preview_sha256") || frame.preview_ok(f,png)!="" || film.read(f.path).revision!=f.revision) {
             return "proof, review, inputs or outputs changed during delivery";
         }
         let manifest=Json.Parse(r#"{"schema":"vbuilder.production-package/1","runtime_verified":false,"video_decoded":false}"#);
@@ -224,11 +242,12 @@ class Run {
 
     fn verify(dir:string,expected:string) -> string {
         self.code="E_INTEGRITY";
-        let path=dir+"/package.json"; let m=read(path);
-        if (expected.Len()!=64 || io.sha256(path)!=expected || j.text(m,"schema")!="vbuilder.production-package/1") {
+        let path=dir+"/package.json"; let m=verified(path,expected);
+        if (expected.Len()!=64 || j.text(m,"schema")!="vbuilder.production-package/1") {
             return "missing or mismatched package SHA-256";
         }
         let b=Json.Get(m,"budgets"); let why=limits(b); if (why!="") { return why; }
+        if (!evidence(m,b,j.get_int(m,"frames",-1))) { return "inconsistent package audit"; }
         let index=index_files(dir);
         if (Json.Keys(index).Len()!=3 || Json.Stringify(index)!=Json.Stringify(Json.Get(m,"files"))) {
             return "missing or modified GLB, particle sidecar or MP4";
@@ -237,6 +256,9 @@ class Run {
         if (!j.flag(cost,"ok")) { return "GLB failed delivery audit"; }
         let info=mp4.verify(dir+"/proof.mp4");
         if (info.error!="" || info.frames()!=j.get_int(m,"frames",-1)) { return "invalid movie index"; }
+        if (io.sha256(path)!=expected || Json.Stringify(index_files(dir))!=Json.Stringify(index)) {
+            return "package changed during verification";
+        }
         Json.Set(self.out,"files",index); Json.Set(self.out,"frames",j.idx(info.frames())); return "";
     }
 

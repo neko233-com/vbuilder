@@ -32,7 +32,11 @@ try {
     $null=Step plan @('agent','apply',$src,'--plan','examples/beacon/beacon.plan.json','--dry-run')
     $result=Step prepare @('production','prepare','examples/beacon/beacon.production.json','-o',$proof)
     $receipt=Get-Content -Raw -LiteralPath $result.receipt | ConvertFrom-Json -Depth 100
+    $frame=Get-Content -Raw -LiteralPath ($result.preview+'.frame.json') | ConvertFrom-Json
     if ($result.state -cne 'awaiting_review' -or $result.runtime_verified -ne $false -or
+        $receipt.state -cne $result.state -or $receipt.runtime_verified -ne $false -or
+        $receipt.preview_sha256 -cne $result.preview_sha256 -or $frame.png_sha256 -cne $result.preview_sha256 -or
+        $frame.frame -ne 0 -or $frame.film_sha256 -cne $receipt.film_sha256 -or
         (Get-FileHash -LiteralPath $result.receipt).Hash.ToLowerInvariant() -cne $result.sha256 -or
         (Get-FileHash -LiteralPath $result.preview).Hash.ToLowerInvariant() -cne $result.preview_sha256) { throw 'Bad proof receipt' }
     $null=Step project @('project','check',"$proof/asset.vproject")
@@ -40,6 +44,7 @@ try {
     $sheet="$proof/cut.film.json"
     $null=Step sample @('film','particles',$sheet,'--frame','8','--expect-source',$receipt.film_sha256)
     $null=Step budget @('film','audit',$sheet,'--step','1','--max-particles','131') 'E_ASSERT'
+    $null=Step pixels @('film','audit',$sheet,'--step','1','--max-particle-pixels','0') 'E_ASSERT'
     $null=Step blocked @('production','deliver',$proof,'--review',"$work/missing.json",'-o',"$work/not-approved") 'E_REVIEW'
     if ((Test-Path -LiteralPath "$work/not-approved") -or $receipt.audit.sampled_frames -ne 48 -or
         $receipt.audit.peak_particles -ne 132 -or $receipt.audit.offscreen_particle_samples -ne 0) { throw "Unexpected QA output; see $work" }
