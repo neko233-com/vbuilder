@@ -6,6 +6,7 @@ import os;
 import binary;
 import "MovieFile.wang" as win;
 import "LookKernel.wang" as kernel;
+import "LookPost.wang" as post;
 
 fn slot(o:ptr,k:int32) -> ptr { return Ptr.LoadPtr(Ptr.Add(Ptr.LoadPtr(o),8*k)); }
 fn release(o:ptr) { if (!Ptr.IsNull(o)) { Ptr.CallI32(slot(o,2),o); } }
@@ -17,9 +18,12 @@ fn adapter_name(desc:ptr) -> string {
     Ptr.Free(text); return name;
 }
 
+class Target { data:ptr; view:ptr; }
+
 pub class Compute {
     dxgi:ptr; d3d:ptr; compiler:ptr; device:ptr; ctx:ptr; shader:ptr;
-    constants:ptr; input_view:ptr; output:ptr; output_view:ptr; staging:ptr;
+    constants:ptr; input_view:ptr; targets:List<Target>; staging:ptr;
+    post_shader:ptr; pixels:int32; post_dispatches:int32;
     scratch:ptr; mapped:bool; adapter:int32; name:string; vram:int64;
     dispatches:int32; error:string; adapters:json;
 
@@ -73,11 +77,14 @@ pub class Compute {
         return true;
     }
 
-    fn compile() -> bool {
+    fn compile(final_pass:bool) -> bool {
         let compile_fn=win.proc(self.compiler,"D3DCompile");
         if (Ptr.IsNull(compile_fn)) { self.error="system D3DCompiler_47 unavailable"; return false; }
-        let source=kernel.program(); let code=Ptr.ToCstr(source);
-        let entry=Ptr.ToCstr("traceTile"); let profile=Ptr.ToCstr("cs_5_0");
+        var source=""; var name="traceTile";
+        if (final_pass) { source=post.program(); name="postTile"; }
+        else { source=kernel.program(); }
+        let code=Ptr.ToCstr(source);
+        let entry=Ptr.ToCstr(name); let profile=Ptr.ToCstr("cs_5_0");
         let blob=self.scratch; let msgs=Ptr.Add(blob,8);
         Ptr.StorePtr(blob,Ptr.Null()); Ptr.StorePtr(msgs,Ptr.Null());
         let hr=Ptr.CallI32(compile_fn,code,source.AsBytes().Len(),0,0,0,entry,profile,0,0,blob,msgs);
@@ -93,7 +100,10 @@ pub class Compute {
         }
         let data=Ptr.CallPtr(slot(compiled,3),compiled); let size=Ptr.CallI64(slot(compiled,4),compiled);
         let ok=self.accept(Ptr.CallI32(slot(self.device,18),self.device,data,size,0,blob),"CreateComputeShader");
-        if (ok) { self.shader=Ptr.LoadPtr(blob); }
+        if (ok) {
+            if (final_pass) { self.post_shader=Ptr.LoadPtr(blob); }
+            else { self.shader=Ptr.LoadPtr(blob); }
+        }
         release(compiled); return ok;
     }
 
@@ -139,39 +149,79 @@ pub class Compute {
     pub fn open(requested:int32) -> bool {
         if (!self.connect(requested,false)) { return false; }
         self.compiler=win.system_dll("d3dcompiler_47.dll");
-        return self.compile();
+        return self.compile(false) && self.compile(true);
     }
-    pub fn upload(data:ptr,entries:int32) -> bool {
+    fn target(count:int32,stride:int32) -> bool {
+        let data=self.buffer(count*stride,128,stride,Ptr.Null());
+        if (Ptr.IsNull(data)) { return false; }
+        let view=self.view(data,count,8);
+        if (Ptr.IsNull(view)) { release(data); return false; }
+        Ptr.StorePtr(self.scratch,view);
+        Ptr.CallI32(slot(self.ctx,68),self.ctx,self.targets.Len(),1,self.scratch,0);
+        self.targets.Push(new Target {data:data,view:view}); return true;
+    }
+    pub fn upload(data:ptr,entries:int32,pixels:int32,smooth:bool,bloom:bool) -> bool {
         let src=self.buffer(entries*16,8,16,data);
         if (Ptr.IsNull(src)) { return false; }
         self.input_view=self.view(src,entries,7); release(src);
         if (Ptr.IsNull(self.input_view)) { return false; }
         self.constants=self.buffer(16,4,0,Ptr.Null()); if (Ptr.IsNull(self.constants)) { return false; }
-        self.output=self.buffer(4096*64,128,64,Ptr.Null()); if (Ptr.IsNull(self.output)) { return false; }
-        self.output_view=self.view(self.output,4096,8); if (Ptr.IsNull(self.output_view)) { return false; }
-        self.staging=self.buffer(4096*64,0,0,Ptr.Null()); if (Ptr.IsNull(self.staging)) { return false; }
+        // u0: 64 group receipts + optional RGBA8 preview; u1/u2: HDR pair;
+        // u3/u4: guides; u5: final RGBA8. Unused slots cost one row each.
+        self.pixels=pixels;
+        var temp=1; var guides=1;
+        if (smooth || bloom) { temp=pixels; }
+        if (smooth) { guides=pixels; }
+        if (!self.target(4352,4) || !self.target(pixels,16) || !self.target(temp,16) ||
+            !self.target(guides,16) || !self.target(guides,16) || !self.target(pixels,4)) { return false; }
+        self.staging=self.buffer(4352*4,0,0,Ptr.Null()); if (Ptr.IsNull(self.staging)) { return false; }
         let p=self.scratch; let ctx=self.ctx;
         Ptr.CallI32(slot(ctx,69),ctx,self.shader,0,0);
         Ptr.StorePtr(p,self.input_view); Ptr.CallI32(slot(ctx,67),ctx,0,1,p);
-        Ptr.StorePtr(p,self.output_view); Ptr.CallI32(slot(ctx,68),ctx,0,1,p,0);
         Ptr.StorePtr(p,self.constants); Ptr.CallI32(slot(ctx,71),ctx,0,1,p);
         return true;
     }
-    // Map provides a synchronization point and bounds in-flight work.
-    pub fn dispatch(first:int32,count:int32) -> ptr {
-        if (self.mapped || count<1 || count>4096 || Ptr.IsNull(self.staging)) {
-            self.error="invalid GPU tile"; return Ptr.Null();
-        }
+    fn run(first:int32,count:int32,stage:int32,read_b:int32) {
         let p=self.scratch; let ctx=self.ctx;
-        Ptr.StoreI32(p,first); Ptr.StoreI32(Ptr.Add(p,4),count); Ptr.StoreI64(Ptr.Add(p,8),0);
+        Ptr.StoreI32(p,first); Ptr.StoreI32(Ptr.Add(p,4),count);
+        Ptr.StoreI32(Ptr.Add(p,8),stage); Ptr.StoreI32(Ptr.Add(p,12),read_b);
         Ptr.CallI32(slot(ctx,48),ctx,self.constants,0,0,p,0,0);
         Ptr.CallI32(slot(ctx,41),ctx,(count+63)/64,1,1);
-        Ptr.CallI32(slot(ctx,47),ctx,self.staging,self.output);
+    }
+    fn readback(index:int32) -> ptr {
+        let p=self.scratch; let ctx=self.ctx;
+        Ptr.CallI32(slot(ctx,47),ctx,self.staging,self.targets.Get(index).data);
         if (!self.accept(Ptr.CallI32(slot(ctx,14),ctx,self.staging,0,1,0,p),"GPU readback")) { return Ptr.Null(); }
-        self.mapped=true; self.dispatches+=1;
+        self.mapped=true;
         let data=Ptr.LoadPtr(p);
         if (Ptr.IsNull(data)) { self.error="GPU returned an empty readback"; }
         return data;
+    }
+    // Each Map bounds in-flight work and lets us enforce the budgets
+    // before the next dispatch. No host-side float image or guide list.
+    pub fn dispatch(first:int32,count:int32,preview:bool) -> ptr {
+        if (self.mapped || count<1 || count>4096 || first<0 || first>self.pixels-count || Ptr.IsNull(self.staging)) {
+            self.error="invalid GPU tile"; return Ptr.Null();
+        }
+        var show=0; if (preview) { show=1; }
+        self.run(first,count,show,0); self.dispatches+=1;
+        return self.readback(0);
+    }
+    pub fn finish(smooth:bool,bloom:bool) -> ptr {
+        if (self.mapped || self.pixels<1 || Ptr.IsNull(self.staging)) { self.error="invalid GPU finish"; return Ptr.Null(); }
+        release(self.staging); self.staging=self.buffer(self.pixels*4,0,0,Ptr.Null());
+        if (Ptr.IsNull(self.staging)) { return Ptr.Null(); }
+        Ptr.CallI32(slot(self.ctx,69),self.ctx,self.post_shader,0,0);
+        var src=0;
+        if (smooth) {
+            let strides=[1,2,4];
+            for i in 0..3 { self.run(0,self.pixels,strides.Get(i),src); src=1-src; }
+            self.post_dispatches+=3;
+        }
+        // Bloom X writes the spare HDR buffer. Bloom Y is fused with grading.
+        if (bloom) { self.run(0,self.pixels,8,src); self.post_dispatches+=1; }
+        self.run(0,self.pixels,16,src); self.post_dispatches+=1;
+        return self.readback(5);
     }
     pub fn unmap() {
         if (self.mapped) { Ptr.CallI32(slot(self.ctx,15),self.ctx,self.staging,0); self.mapped=false; }
@@ -179,7 +229,11 @@ pub class Compute {
     pub fn close() {
         if (Ptr.IsNull(self.scratch)) { return; }
         self.unmap();
-        release(self.staging); release(self.output_view); release(self.output);
+        release(self.staging); release(self.post_shader);
+        for i in 0..self.targets.Len() {
+            let t=self.targets.Get(i); release(t.view); release(t.data);
+        }
+        self.targets.Clear();
         release(self.constants); release(self.input_view); release(self.shader);
         release(self.ctx); release(self.device);
         win.close_dll(self.compiler); win.close_dll(self.d3d); win.close_dll(self.dxgi);
@@ -188,6 +242,6 @@ pub class Compute {
 }
 pub fn idle() -> Compute {
     return new Compute {dxgi:Ptr.Null(),d3d:Ptr.Null(),compiler:Ptr.Null(),device:Ptr.Null(),ctx:Ptr.Null(),
-        shader:Ptr.Null(),constants:Ptr.Null(),input_view:Ptr.Null(),output:Ptr.Null(),output_view:Ptr.Null(),
+        shader:Ptr.Null(),constants:Ptr.Null(),input_view:Ptr.Null(),targets:List.New(),post_shader:Ptr.Null(),pixels:0,post_dispatches:0,
         staging:Ptr.Null(),scratch:Ptr.Null(),mapped:false,adapter:-1,name:"",vram:0,dispatches:0,error:"",adapters:Json.Array()};
 }

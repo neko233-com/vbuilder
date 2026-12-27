@@ -308,7 +308,7 @@ pub fn empty() -> Frame { return new Frame {w:0,h:0,px:Bytes.New(0),error:"",rep
 pub class Job {
     frame:Frame; active:bool; scene:List<Scene>; hdr:List<c.V3>; settings:json;
     spp:int32; scale:float64; smooth:bool; side:c.V3; up:c.V3; eye:c.V3; dir:c.V3;
-    gpu:compute.Compute; hardware:bool;
+    gpu:compute.Compute; hardware:bool; done:int32; bloom:bool;
     fn setup_gpu(scene:Scene) -> bool {
         let gpu=self.gpu;
         if (!gpu.open(j.get_int(self.settings,"adapter",-1))) { return false; }
@@ -323,6 +323,12 @@ pub class Job {
         let ground=size-1;
         data.row(4,c.v3(floor,data.materials as float64,data.triangles as float64),ground as float64);
         data.options(scene.seed,self.spp,scene.bounces,scene.pass);
+        let q=self.settings;
+        data.row(6,c.v3(Math.Pow(2,num(q,"exposure",0)),num(q,"saturation",1),num(q,"contrast",1)),num(q,"vignette",0.22));
+        var filter=0.0; if (self.smooth) { filter=1; }
+        var glow=0.0; if (scene.pass=="beauty") { glow=num(q,"bloom",0); }
+        self.bloom=glow>0;
+        data.row(7,c.v3(glow,filter,0),0);
         data.geometry(scene.m,scene.rays,scene.ids);
         for i in 0..size {
             let mat=scene.mats.Get(i); let row=data.materials+i*3;
@@ -332,7 +338,7 @@ pub class Job {
             else if (mat.pattern=="bands") { scale=mat.scale; }
             data.row(row+2,mat.tint,scale);
         }
-        let ok=gpu.upload(data.data,data.entries); data.close(); return ok;
+        let ok=gpu.upload(data.data,data.entries,self.frame.w*self.frame.h,self.smooth,self.bloom); data.close(); return ok;
     }
     pub fn cancel() {
         self.gpu.close(); self.active=false; self.hardware=false;
@@ -349,48 +355,48 @@ pub class Job {
             out.px[i*4]=rgb(col.x); out.px[i*4+1]=rgb(col.y); out.px[i*4+2]=rgb(col.z); out.px[i*4+3]=255;
         }
     }
+    fn copy_rgba(data:ptr,start:int32,count:int32) {
+        let out=self.frame.px;
+        for k in 0..count*4 { out[start*4+k]=Ptr.LoadU8(Ptr.Add(data,k)) as int32; }
+    }
     fn gpu_pixels(limit:int32,preview:bool) -> string {
         let scene=self.scene.Get(0);
-        // Limit both threads and samples per dispatch. Counters come
-        // from the shader, including the shadow-ray early-out traversal.
-        while (self.hdr.Len()<limit) {
-            let start=self.hdr.Len(); var n=limit-start;
+        while (self.done<limit) {
+            var n=limit-self.done;
             if (n>4096/self.spp) { n=4096/self.spp; }
-            let data=self.gpu.dispatch(start,n);
+            let data=self.gpu.dispatch(self.done,n,preview);
             if (Ptr.IsNull(data)) { return self.gpu.error; }
-            for k in 0..n {
-                let p=Ptr.Add(data,k*64);
-                let hits=Ptr.LoadI32(Ptr.Add(p,48)) as int32;
-                let secondary=Ptr.LoadI32(Ptr.Add(p,52)) as int32;
-                let shadows=Ptr.LoadI32(Ptr.Add(p,56)) as int32;
-                let tested=Ptr.LoadI32(Ptr.Add(p,60)) as int32;
-                if (hits>self.spp) { return "GPU traversal budget exceeded or nonfinite radiance"; }
-                scene.rays.rays+=self.spp+secondary+shadows; scene.rays.candidates+=tested;
-                if (scene.rays.rays>12000000 || scene.rays.candidates>120000000) {
-                    return "ray or intersection budget exceeded; reduce samples, geometry or resolution";
-                }
+            let groups=(n+63)/64;
+            for k in 0..groups {
+                let p=Ptr.Add(data,k*16);
+                let hits=Ptr.LoadI32(p) as int32;
+                let secondary=Ptr.LoadI32(Ptr.Add(p,4)) as int32;
+                let shadows=Ptr.LoadI32(Ptr.Add(p,8)) as int32;
+                let tested=Ptr.LoadI32(Ptr.Add(p,12)) as int32;
+                if (hits>64*self.spp) { return "GPU traversal budget exceeded or nonfinite radiance"; }
+                scene.rays.rays+=secondary+shadows; scene.rays.candidates+=tested;
                 scene.hits+=hits; scene.continuations+=secondary; scene.shadows+=shadows;
-                if (self.smooth) {
-                    scene.guide.record(packed.number(p,3) as int32,packed.vector(p,4),packed.vector(p,8),packed.number(p,7));
-                }
-                let pixel=packed.vector(p,0);
-                self.preview_pixel(start+k,pixel,preview,scene.pass=="beauty"); self.hdr.Push(pixel);
             }
-            self.gpu.unmap();
+            scene.rays.rays+=n*self.spp;
+            if (scene.rays.rays>12000000 || scene.rays.candidates>120000000) {
+                return "ray or intersection budget exceeded; reduce samples, geometry or resolution";
+            }
+            if (preview) { self.copy_rgba(Ptr.Add(data,1024),self.done,n); }
+            self.gpu.unmap(); self.done+=n;
         }
         return "";
     }
     pub fn progress() -> int32 {
         if (!self.active) { return 0; }
-        return self.hdr.Len()*100/(self.frame.w*self.frame.h);
+        return self.done*100/(self.frame.w*self.frame.h);
     }
     pub fn advance(samples:int32) {
         if (!self.active) { return; }
         let out=self.frame; let scene=self.scene.Get(0); let q=self.settings;
         let w=out.w; let h=out.h; let spp=self.spp; let smooth=self.smooth; let pass=scene.pass;
         var size=samples/spp; if (size<1) { size=1; }
-        var limit=self.hdr.Len()+size; if (limit>w*h) { limit=w*h; }
-        let first=self.hdr.Len();
+        var limit=self.done+size; if (limit>w*h) { limit=w*h; }
+        let first=self.done;
         if (self.hardware) {
             let why=self.gpu_pixels(limit,limit<w*h);
             if (why!="") { self.abort(why); return; }
@@ -409,16 +415,24 @@ pub class Job {
                 let pixel=c.vMul(sum,1.0/spp as float64);
                 self.preview_pixel(i,pixel,limit<w*h,pass=="beauty"); self.hdr.Push(pixel);
             }
+            self.done=limit;
         }
         if (limit<w*h) { return; }
-        if (self.hardware) { Json.Set(out.report,"dispatches",j.idx(self.gpu.dispatches)); self.gpu.close(); }
-        if (smooth) {
-            self.hdr=scene.guide.filter(self.hdr,w,h,1);
-            self.hdr=scene.guide.filter(self.hdr,w,h,2);
-            self.hdr=scene.guide.filter(self.hdr,w,h,4);
+        if (self.hardware) {
+            let pixels=self.gpu.finish(smooth,self.bloom);
+            if (Ptr.IsNull(pixels)) { self.abort(self.gpu.error); return; }
+            self.copy_rgba(pixels,0,w*h); self.gpu.unmap();
+            Json.Set(out.report,"dispatches",j.idx(self.gpu.dispatches));
+            Json.Set(out.report,"post_dispatches",j.idx(self.gpu.post_dispatches));
+        } else {
+            if (smooth) {
+                self.hdr=scene.guide.filter(self.hdr,w,h,1);
+                self.hdr=scene.guide.filter(self.hdr,w,h,2);
+                self.hdr=scene.guide.filter(self.hdr,w,h,4);
+            }
+            out.composite(self.hdr,q,pass=="beauty");
         }
         Json.Set(out.report,"denoised",Json.FromBool(smooth));
-        out.composite(self.hdr,q,pass=="beauty");
         let r=out.report; Json.Set(r,"schema",Json.FromString("vbuilder.look-result/1")); Json.Set(r,"pass",Json.FromString(pass));
         Json.Set(r,"width",j.idx(w)); Json.Set(r,"height",j.idx(h)); Json.Set(r,"samples",j.idx(spp)); Json.Set(r,"bounces",j.idx(scene.bounces));
         Json.Set(r,"camera_samples",j.idx(w*h*spp)); Json.Set(r,"primary_hits",j.idx(scene.hits)); Json.Set(r,"rays",j.idx(scene.rays.rays));
@@ -428,7 +442,7 @@ pub class Job {
     }
 }
 pub fn idle() -> Job {
-    return new Job {gpu:compute.idle(),hardware:false,frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
+    return new Job {gpu:compute.idle(),hardware:false,done:0,bloom:false,frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
         smooth:false,side:gray(0),up:gray(0),eye:gray(0),dir:gray(0)};
 }
 
