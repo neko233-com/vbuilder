@@ -34,7 +34,7 @@
 
 ### UV 和骨架工作区
 
-- **UV 选边模式**：打开右上角「选边模式」，在 UV 图上点击双侧边多选，再点取消；红色高亮同一几何边的两侧。首条边所点侧为基准面，可用「切换侧面」反转。「切开 UV」按当前步长沿 U 移动基准面一侧，需要选完整切口。「对齐缝合」固定基准岛，移动、旋转并等比缩放另一个岛。「平均缝合」只平均缝上的角点。每次操作可单独撤销，改动后清空选边。
+- **UV 选边模式**：打开右上角「选边模式」，在 UV 图上点击双侧边多选，再点取消；红色高亮同一几何边的两侧。打开「手绘选边」后沿边拖动可连续追加，按住 Ctrl 起笔为擦除，Esc 或右键取消当前笔。重复经过同一边不反选，拖出图外暂停，松手只确认选区（最多 4096 条），不改模型。首条边所点侧为基准面，可用「切换侧面」反转。「切开 UV」按当前步长沿 U 移动基准面一侧，需要选完整切口。「对齐缝合」固定基准岛，移动、旋转并等比缩放另一个岛。「平均缝合」只平均缝上的角点。每次操作可单独撤销，改动后清空选边。
 - **UV**：点左右箭头换部件。点「智能 UV」生成或重新展开，点图中的三角面选岛（叠放时重复点击轮选），也可用岛序号旁的箭头切换。蓝色为当前岛，开启接缝时以金色高亮边界。可调 UV 步长、平移、绕包围盒中心旋转和缩放、整层打包。变换使用 Agent 的 `uv.transform`，与智能展开、打包一样写入可撤销的网格修订。导入只读模型仅供查看；带绑定、受保护数据或关联层的修改请走 Agent。单部件显示上限 25 万三角面。
 - **骨架**：角色和已关联绑定优先使用工作区绑定，其余模型需点击「绑定预览」。可在骨骼列表滚动和点选关节、切换局部与世界坐标、旋转或重置姿势，创建四肢 IK，拖动目标或极向手柄，切换权重观察蒙皮变化。IK 使用匹配关节命名的两段链，拖动松开后求解。没有打开时间线时为本地临时预览。已打开时间线时可显式把姿势或 IK 写入当前时间线，再按正常流程保存。预览不等于重写绑定文件。
 
@@ -206,7 +206,7 @@ $cli = './build/bin/vbuilder-cli'
 
 - **IK 与约束**：上文“未包含 IK/足底锁定”只适用于 128 段内置程序化动作库本身。时间轴与 Agent 编辑已支持双骨 IK、`anim.chain_ik`、姿势约束、单平面 `anim.ground` 与弹簧次级运动（见 [双骨 IK](ik.md)、[姿势与约束](pose-constraints.md)）；没有的是完整桌面 IK 操纵器控件（本批只补齐曲线/动作条/洋葱皮面板状态与简化绘制）。
 - **曲线编辑**：`CurveEdit` 已提供有理帧率、step/linear/cubic Bezier/Hermite 采样、自动手柄、关键帧增删/移动/减键、dope-sheet 摘要、轨迹采样与 onion frames 数据内核（见 [curve-edit](curve-edit.md)）；桌面已接入 Dope Sheet / Graph Editor 交互状态（见下节），但尚未实现完整像素级贝塞尔切线拖拽画布。
-- **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；桌面二维工作区现可选岛、变换、展开与打包，尚无手绘接缝。
+- **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；桌面二维工作区可选岛、变换、展开、打包及手绘选边后切缝或缝合。
 - **FBX / glTF 交换**：`anim bake -o out.fbx` 已写出骨骼 FBX 7.4 ASCII 子集（见 [fbx-skel](fbx-skel.md)）；静态 FBX/DAE/USDA/OBJ/STL/PLY 网格可通过 `assets import` 导入，可编辑 GLB/glTF（含显式外置 BIN/图片侧车）通过 `project import`/`agent import` 导入（见 [skin-import](skin-import.md)、[gltf-scene](gltf-scene.md)）；仍不提供骨骼 FBX 导入或通用 USD 场景管线。
 - **形态键**：可编辑工程支持校正形态键（见 [morph](morph.md)），但内置动作库与 `anim inject` 不生成/混合形态键或混合树。
 

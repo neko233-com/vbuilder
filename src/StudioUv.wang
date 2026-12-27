@@ -4,6 +4,7 @@ import "Core.wang" as core;
 import "UvAnalysis.wang" as uv;
 import "ComponentGraph.wang" as graph;
 import "EditJson.wang" as j;
+import "UvEdgeIndex.wang" as picker;
 
 fn pair(a:float64,b:float64) -> json {
     let p=Json.Array(); Json.Push(p,Json.FromF64(a)); Json.Push(p,Json.FromF64(b)); return p;
@@ -19,8 +20,12 @@ pub class Desk {
     edge_mode:bool; edge_a:List<int32>; edge_b:List<int32>; side:List<int32>;
     opposite:List<int32>; marked:List<bool>; picks:List<int32>; anchor:int32;
 
+    index:picker.Index; freehand:bool; drawing:bool; erase:bool; tracking:bool;
+    last_x:int64; last_y:int64; saved:List<int32>; saved_anchor:int32; saved_island:int32;
+
     pub fn sync(parts:List<core.Mesh>,idx:int32,gen:int64) {
         if (gen==self.generation && idx==self.part) { return; }
+        self.finish_stroke(false); self.index=picker.create();
         self.generation=gen; self.part=idx; self.selected= -1; self.note="";
         self.island=List.New(); self.seam=List.New(); self.faces=List.New();
         self.edge_a.Clear(); self.edge_b.Clear(); self.side.Clear(); self.opposite.Clear();
@@ -57,9 +62,11 @@ pub class Desk {
         }
     }
     pub fn layout(width:int64,y:int64,h:int64) {
+        let old=self.size; let previous_x=self.left; let previous_y=self.top;
         self.size=width-80; if (self.size>h-126) { self.size=h-126; }
         if (self.size<1) { self.size=1; }
         self.left=(width-self.size)/2; self.top=y+(h-self.size)/2-8;
+        if (old!=self.size || previous_x!=self.left || previous_y!=self.top) { self.finish_stroke(true); }
     }
     pub fn x(u:float64) -> float64 { return self.left as float64+(u-self.u0)*self.size as float64/self.span; }
     pub fn y(v:float64) -> float64 { return self.top as float64+(1-(v-self.v0)/self.span)*self.size as float64; }
@@ -86,7 +93,8 @@ pub class Desk {
         if (next>=0) { return next; }
         return first;
     }
-    pub fn clear_edges() {
+    pub fn clear_edges() { self.finish_stroke(false); self.reset_marks(); }
+    fn reset_marks() {
         for i in 0..self.picks.Len() { self.marked.Set(self.side.Get(self.picks.Get(i)),false); }
         self.picks.Clear(); self.anchor= -1;
     }
@@ -97,33 +105,24 @@ pub class Desk {
         else { self.anchor=k/3; }
         self.selected=self.island.Get(self.anchor);
     }
-    // Return a face corner, not just an edge: the clicked side controls the
-    // direction of a cut or anchors a sew. UV coordinates may lie off tile.
-    pub fn nearest_edge(m:core.Mesh,mx:int64,my:int64) -> int32 {
+    fn hit(m:core.Mesh,mx:float64,my:float64,tx:float64,ty:float64) -> int32 {
         if (self.size<1 || self.side.Len()!=m.tris.Len() || !m.has_uv) { return -1; }
-        let u=self.u0+(mx-self.left) as float64*self.span/self.size as float64;
-        let v=self.v0+(self.size-my+self.top) as float64*self.span/self.size as float64;
-        let unit=self.span/self.size as float64; var best=49*unit*unit; var id= -1;
-        var best_priority= -1;
-        for k in 0..self.side.Len() {
-            if (self.opposite.Get(k)<0) { continue; }
-            let h=uv.next(k); let x=m.uvu.Get(k); let y=m.uvv.Get(k);
-            let dx=m.uvu.Get(h)-x; let dy=m.uvv.Get(h)-y;
-            let length=dx*dx+dy*dy; if (length<=1e-24) { continue; }
-            let factor=Math.Max(0,Math.Min(1,((u-x)*dx+(v-y)*dy)/length));
-            let a=u-x-factor*dx; let b=v-y-factor*dy; let d=a*a+b*b;
-            if (d>best+1e-8*unit*unit) { continue; }
-            var priority=0;
-            if (cross(dx,dy,u-x,v-y)*uv.signed(m,k/3)>=0) { priority+=2; }
-            if (self.island.Get(k/3)==self.selected) { priority+=1; }
-            if (id>=0 && Math.Abs(d-best)<=1e-8*unit*unit && priority<=best_priority) { continue; }
-            best=d; id=k; best_priority=priority;
-        }
-        return id;
+        if (self.index.bins.Len()==0) { self.index.build(m,self.opposite,self.u0,self.v0,self.span); }
+        let unit=self.span/self.size as float64;
+        let u=self.u0+(mx-self.left as float64)*unit;
+        let v=self.v0+(self.size as float64-my+self.top as float64)*unit;
+        return self.index.hit(m,self.island,self.selected,u,v,unit,tx,ty);
+    }
+    pub fn nearest_edge(m:core.Mesh,mx:int64,my:int64) -> int32 {
+        return self.hit(m,mx as float64,my as float64,0,0);
     }
     pub fn toggle_edge(m:core.Mesh,mx:int64,my:int64) -> bool {
         let k=self.nearest_edge(m,mx,my); if (k<0) { return false; }
-        let e=self.side.Get(k);
+        return self.mark(k,!self.marked.Get(self.side.Get(k)));
+    }
+    fn mark(k:int32,on:bool) -> bool {
+        if (k<0) { return true; }
+        let e=self.side.Get(k); if (self.marked.Get(e)==on) { return true; }
         if (self.marked.Get(e)) {
             for i in 0..self.picks.Len() {
                 if (self.side.Get(self.picks.Get(i))!=e) { continue; }
@@ -142,6 +141,47 @@ pub class Desk {
         }
         if (self.anchor>=0) { self.selected=self.island.Get(self.anchor); }
         return true;
+    }
+    // A stroke stages a selection only. Committing a cut or sew is still
+    // one explicit EditorState edit, with the exact same Agent edge pairs.
+    pub fn finish_stroke(cancel:bool) {
+        if (!self.drawing) { return; }
+        self.drawing=false;
+        if (cancel) {
+            self.reset_marks();
+            for i in 0..self.saved.Len() {
+                let k=self.saved.Get(i); self.marked.Set(self.side.Get(k),true); self.picks.Push(k);
+            }
+            self.anchor=self.saved_anchor; self.selected=self.saved_island;
+        }
+        self.saved.Clear(); self.tracking=false;
+    }
+    pub fn begin_stroke(m:core.Mesh,mx:int64,my:int64,erase:bool) -> bool {
+        self.finish_stroke(true);
+        self.saved_anchor=self.anchor; self.saved_island=self.selected;
+        for i in 0..self.picks.Len() { self.saved.Push(self.picks.Get(i)); }
+        self.drawing=true; self.erase=erase; self.tracking=false;
+        return self.drag_stroke(m,mx,my);
+    }
+    pub fn drag_stroke(m:core.Mesh,mx:int64,my:int64) -> bool {
+        if (!self.drawing) { return false; }
+        if (mx<self.left || my<self.top || mx>self.left+self.size || my>self.top+self.size) {
+            self.tracking=false; return true;
+        }
+        if (!self.tracking) {
+            self.tracking=true; self.last_x=mx; self.last_y=my;
+            if (!self.mark(self.nearest_edge(m,mx,my),!self.erase)) { self.finish_stroke(true); return false; }
+            return true;
+        }
+        let dx=(mx-self.last_x) as float64; let dy=(my-self.last_y) as float64;
+        let length=Math.Sqrt(dx*dx+dy*dy); if (length<0.5) { return true; }
+        let steps=1+(length as int32)/3;
+        for i in 0..steps {
+            let t=(i+1) as float64/steps as float64;
+            let k=self.hit(m,self.last_x as float64+t*dx,self.last_y as float64+t*dy,dx/length,-dy/length);
+            if (!self.mark(k,!self.erase)) { self.finish_stroke(true); return false; }
+        }
+        self.last_x=mx; self.last_y=my; return true;
     }
     pub fn edge_pairs() -> json {
         let pairs=Json.Array();
@@ -194,6 +234,8 @@ pub class Desk {
 }
 pub fn desk() -> Desk {
     return new Desk {generation: -1,part: -1,selected: -1,island:List.New(),faces:List.New(),seam:List.New(),
+        index:picker.create(),freehand:false,drawing:false,erase:false,tracking:false,
+        last_x:0,last_y:0,saved:List.New(),saved_anchor:-1,saved_island:-1,
         edge_mode:false,edge_a:List.New(),edge_b:List.New(),side:List.New(),opposite:List.New(),marked:List.New(),picks:List.New(),anchor:-1,
         u0:0,v0:0,span:1,left:0,top:0,size:1,grid:true,seams:true,step:0.01,note:""};
 }

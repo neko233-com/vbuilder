@@ -13,7 +13,7 @@ four-influence skinning, pose constraints, timeline corrections and verified GLB
 
 **[Even-width panel insets](examples/panel_inset.vbuilder)**: select coplanar faces to add a rim, recess or raised panel without shrinking toward the center.
 
-**[UV seam editing](docs/agent.md#anchored-uv-sewing)**: pick edges, cut an island or sew two shells while keeping one stationary. Agent plans share the same UV operations.
+**[UV seam editing](docs/agent.md#anchored-uv-sewing)**: click edges or trace a path with **Freehand** (Ctrl to erase), then cut an island or sew two shells while keeping one stationary. Agent plans share the same UV operations.
 
 **[Scatter props on a surface](examples/scatter.vbuilder)** by area, slope, height, spacing and density. Agent plans can also return individual transforms.
 

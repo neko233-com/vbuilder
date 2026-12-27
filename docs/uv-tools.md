@@ -21,7 +21,7 @@ vbuilder-cli agent probe build/Props.vproject --part sleeve --uv '{"layer":"bake
 | `uv.set` | `corners` 和一一对应的 `values:[[u,v],...]`，不改变共享顶点的其他角点。 |
 | `uv.transform` | 选择器五选一：`corners`、`faces`、`islands`、`edges`、[三维 component](component-tools.md)。前三项是对应 ID 数组；`edges` 是一侧 UV 边的起始角点列表，终点为本三角形下一个角点；三维边选择则覆盖共享边的所有侧。组件选择不带 falloff。围绕 `pivot` 依次进行 `scale`、`rotate`（度）、`offset`；除旋转外均为二维数组。 |
 | `uv.unwrap` | 不传 `seams` 沿用 Smart UV。传 `seams:[[a,b],...]` 以明确的三维边链切开，每岛沿三角邻接生成树依边长铺展，再打包。可传空数组展开已开口曲面。闭合或强弯曲面需手动增加接缝；回路共点取首次赋值，出现折返会拒绝，不保证消除所有重叠。可传 `padding`、`rotate` 同打包。 |
-| `uv.seam` | `edges:[[a,b],...]` 指定完整切口，`face` 指明移动侧，`offset:[du,dv]` 非零。切口须使选定岛与另一侧分离。切口直接体现在 UV 中，不另外保留布尔标记。 |
+| `uv.seam` | `edges:[[a,b],...]` 指定完整切口（桌面「选边模式」→「手绘选边」拖动可构造相同的边列表，Ctrl 擦除，Esc 取消，点「切开 UV」提交），`face` 指明移动侧，`offset:[du,dv]` 非零。切口须使选定岛与另一侧分离。切口直接体现在 UV 中，不另外保留布尔标记。 |
 | `uv.stitch` | 对 `edges:[[a,b],...]` 重建连接。默认平均等价角点。指定 `anchor_face` 时固定该面所在的 UV 岛，对另一整岛做旋转、平移和等比缩放，再精确吸附对应角点。限两个不同岛之间的双侧接缝；退化、相反 UV 朝向和不能等比重合的边链会被拒绝。不自动检查全岛重叠。 |
 | `uv.straighten` | 同一岛上的 `rails:[[角点A,角点B],...]` 从左到右为各列的下、上端，按 `box:[u,v,width,height]` 等距排布，自动带动同 UV 的连通角点。不能重复同一 UV 点。 |
 | `uv.relax` | `islands` 为岛 ID 列表，每岛通过 `pins` 指定至少两个不同的固定角点组，`iterations` 1–128。在当前面积密度下迭代减少边长误差。固定只在本步生效。 |
