@@ -401,6 +401,10 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
+## Drawing animation
+
+Stroke keys share the shot clock, not the mesh or bone coordinate system. The numeric probe and compositor use the same pressure and arc-length sampler. Standalone paper shots need no dummy actor or mesh. Neither ink nor paper adds pipe syntax.
+
 ## Capability inventory
 
 The human report and JSON compute percentages from the same domain rows, without assigning an arbitrary completion fraction to partial features. The denominator includes host workflows and is not a language or external product feature count.

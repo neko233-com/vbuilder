@@ -7,6 +7,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Tool-first mode and visual stop rule
 
+- For layered line animation, author shot `ink` or a standalone `paper` shot. Probe `film ink FILE --frame N --json` before rendering; see [animated ink](../../docs/film.md#animated-ink).
 - Report progress using `compare blender --json` → `counts.total` and `area_percent.not_native` (partial plus missing inventory rows). Never report that as an exhaustive Blender/Maya parity score.
 
 - For UV or rig captures, check `ui_map.context.uv` or `ui_map.context.rig` in the corresponding desktop workspace. A preview is neither a saved rig nor a timeline edit. Never reuse island IDs across revisions.

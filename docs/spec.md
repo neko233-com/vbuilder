@@ -15,6 +15,8 @@ Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
 
 ## Film host contract
 
+Optional shot `ink` and `paper` use the [animated drawing contract](film.md#animated-ink). Read-only CLI/MCP action `ink` samples stroke coordinates and appearance without a media file.
+
 Optional `shots[].particles`: [emission, local space and budget contract](film.md#particle-fx). `film particles` and `film audit` are read-only. CLI-only `film particle-cache` writes a `vbuilder.particles/1` JSONL header followed by one frame per line, never GLB geometry.
 
 [`vbuilder.film/1`](film.md) is a non-executable JSON document separate from the pipe language.

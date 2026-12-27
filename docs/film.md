@@ -7,6 +7,15 @@ sheet can sequence many takes, actors and cameras without creating a single
 enormous skeletal clip. The same evaluated pose can be probed numerically, shown
 as a single PNG, or streamed to H.264 MP4.
 
+## Animated ink
+
+Inspect [an editable drawing](../examples/ink.film.json) without generating media: `vbuilder-cli film ink examples/ink.film.json --frame 12 --json`. MCP `film` accepts `{"action":"ink","path":"examples/ink.film.json","frame":12}`. The result lists contributing shots in order, local frame, combined fade/dissolve gain, optional paper RGB and visible strokes with effective style, length and sampled [x,y,pressure] points. `film check` lists ink_layers and ink_strokes. Normal film output composites strokes above particles, before shot fades, dissolves and resolution reduction.
+
+- Add `ink` to a 3D shot, or set `paper:[r,g,b]`, `actors:[]` and nonempty ink for 2D-only shots (no camera or particles). A paper-only film uses `assets:[]`. Pixel coordinates start at the top left, +Y down, independent of supersampling.
+- Layers draw in listed order. Each needs a unique `id` and `strokes`. Optional `visible` (true), `blend` (alpha/add/multiply), `curve` (linear/smooth/hold), scalar or keyed `x`, `y` offsets and `opacity` multiplier. Overlapping strokes composite independently.
+- Strokes need a layer-unique id and **either** static `points` or ascending `keys:[{"frame":0,"points":[...]}]`. Points are [x,y] or [x,y,pressure] with pressure 0..1 (default 1) multiplying line width. Supply 2..4096 points, no consecutive repeats; for `closed:true` supply at least three without repeating the start. Matching uses normalized arc length, so point counts can change. Endpoints hold outside the keyed range; `start` and `end` restrict visibility inclusively.
+- Stroke `curve` defaults to linear, independent of the layer. `color` (RGB 0..255, white), `width` (0.1..512 px, default 3), `opacity` and `reveal` (0..1, default 1) accept constants or shot-local tracks. Reveal clips the interpolated line by length. Up to 32 layers, 512 strokes per layer, 1024 drawings per stroke, 2048 strokes and 65536 keyed points including closures per shot. Raster budget: 67,108,864 segment and stroke bounding-box pixels per sampled shot.
+
 ## Particle FX
 
 [Beacon ignition](../examples/beacon/beacon.film.json) pairs a UV-mapped mechanical prop with a local halo, continuous ions and a world-space spark burst. These are authored CPU effects, not Blender particle import, GPU simulation, mesh collision, lighting or an engine-native asset.
@@ -179,7 +188,7 @@ encoder** for every worker. These commands are an alternative to `render`:
   table, decode clock, NAL boundaries and whole-file digest. `--against`
   compares dimensions, count and exact clock, **not** visual identity; pin
   the output digest for byte identity. This is **not** a video decoder.
-- MCP `film` exposes `spec/check/jobs/sample/audit/verify` only. Arguments use
+- MCP `film` exposes `spec/check/jobs/sample/ink/particles/audit/verify` only. Arguments use
   snake_case names; `checks` is the inline array. No writes or auto-rendering.
 
 ## Sheet reference
@@ -192,9 +201,9 @@ Fields are case-sensitive; unknown keys are rejected.
 | `size`, `samples` | Even width and height, each ≥16. `samples` 1 or 2 renders at 1× or 2× per axis then box filters. Each internal dimension ≤4096. |
 | `fps` | Integer or `[numerator,denominator]`, 1–120 fps, numerator ≤120000, denominator ≤1001. No accumulated frame rounding. |
 | `bitrate_kbps`, `reel_frames` | System bitrate target 64–200000 (default 8000); 1–3600 pictures per reel (default 120). Jobs also split at shot starts. |
-| `assets` | 1–256 unique `{id,source}` entries. Sources relative to the sheet, no absolute paths or traversal. Optional `expect_source` and `allow_open:true` for intentional valid open surfaces. |
+| `assets` | 0–256 unique `{id,source}` entries. Sources relative to the sheet, no absolute paths or traversal. Optional `expect_source` and `allow_open:true` for intentional valid open surfaces. |
 | `shots` | 1–10000 unique `{id,frames,actors}` entries. `frames` counts pictures; film total ≤5000000 and ≤100000 reels. Optional `camera`, `dissolve` (overlap with preceding cut), `fade_in` and `fade_out` (black, in frames). No triple overlap. |
-| `actors` | 1–128 per shot. Each needs `id` and `asset`. Optional `parts` filters named source parts; `start` and `end` are inclusive local frames. At least one actor must be active per frame. |
+| `actors` | 1–128 per 3D shot; empty for paper shots. Each needs `id` and `asset`. Optional `parts` filters named source parts; `start` and `end` are inclusive local frames. At least one actor must be active per frame. |
 | `parent`, `bone` | Follow an earlier actor, optionally at a named joint. Local offset/rotation/scale follow that joint's posed head transform. Child visibility cannot exceed the parent's. |
 | `source_in`, `source_out`, `speed`, `play` | Source frame interval, within `[0,take.frames]`. Speed −128…128; zero freezes, negative starts from the end. `hold` clamps, `loop` omits the duplicate endpoint, `pingpong` reverses. |
 | `position`, `rotation`, `scale` | Actor local XYZ translation in metres, Euler degrees, positive uniform scale. |

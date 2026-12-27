@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+**[分层笔画动画](docs/film.md#animated-ink)**：支持独立二维画纸或叠加在三维镜头上，笔压、逐笔显现、轮廓关键帧和图层混合均可采样。[示例](examples/ink.film.json)。
+
 [能力清单](docs/blender-comparison.md)：`vbuilder-cli compare blender --json` 按能力域统计内置、部分支持及缺失的数量和占比；不代表两款软件的全部命令完成度。
 
 **[等宽内插](examples/panel_inset.vbuilder)**：面模式选中共面三角形，用步长控制边框宽度、一键生成凹槽或凸台。

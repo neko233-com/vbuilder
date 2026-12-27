@@ -26,7 +26,7 @@ Blender capability vs vbuilder (native | partial | missing)
 | Rigging / armatures / skinning | Armature, bones, weight paint | native | Rig build, GLB skin, retarget, pose and limb IK, paint/erase/smooth/lock and heatmap | Export edited weights as a new validated binding |
 | Keyframe animation / NLA | Timeline, fcurves, constraints | partial | Motion strips, masks, crossfades, bone keys, events, 128 procedural clips plus JSON packs, GLB/glTF, BVH, PNG sequences, GIF; timeline IK/pose constraints/spring bake; CurveEdit kernel; .blend sampled Action layers and NLA stacks | Chain IK, pose constraints and spring baking; Blender IK/Spline IK and B-Bone snapshots, slot-scoped tracks and scale companions; no full graph editor |
 | Physics / cloth / fluid / particles | Rigid body, Mantaflow, Geometry Nodes sims | partial | Pattern sewing, draped meshes, secondary motion, runtime collider tags and deterministic Film particles (CPU) | No general self-collision or fluid simulation |
-| Grease Pencil / 2D animation | Grease Pencil | missing | - | Drawing layers and stroke animation missing |
+| Grease Pencil / 2D animation | Grease Pencil | partial | Film drawing layers, pressure, keyed stroke interpolation and animated reveal | Screen-space strokes and standalone paper shots; no live tablet canvas or 3D attachment |
 | Video Sequence Editor | VSE editing and rendering | missing | - | Film output is not a strip editor |
 | Audio / Video editing | Sequencer strips, audio | missing | - | No audio strip mixer or video trimming |
 | Scripting API | In-process scripting | native | .wang generators and add-ons, vbuilder-pipe scene data | No separate DCC runtime required |
