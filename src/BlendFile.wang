@@ -2,7 +2,7 @@
 // file keys, never host pointers. DATA keys are scoped to the preceding ID.
 // Supports uncompressed files, bounded gzip (RFC 1952/1951) and bounded
 // Zstandard frames (raw/RLE/compressed blocks, Huffman literals, FSE sequences,
-// skippable frames, XXH64 checksum verification and raw content dictionaries).
+// skippable frames, XXH64 checksum verification, raw and formatted dictionaries).
 // The source hash always covers the original on-disk bytes, before decompression.
 import "FsUtil.wang" as files;
 import fs;
@@ -760,7 +760,7 @@ class ZOut {
 // compressed blocks. Compressed blocks decode raw/RLE/Huffman literals and
 // FSE-coded sequences with repeat offsets and frame window history. Skippable
 // frames are skipped, content size and optional XXH64 checksums are verified,
-// and dictionaries are rejected. Decoded output is capped at 256 MiB.
+// and an explicit dictionary can seed each frame. Decoded output is capped at 256 MiB.
 
 class ZFBits {
     data: bytes;
@@ -876,11 +876,36 @@ class ZHuf {
     bits: List<int32>;
 }
 
+// Decoder tables are immutable once built. Keep the dictionary's initial
+// tables separate: compressed blocks replace the active ones, never these.
+class ZSeed {
+    huff: ZHuf;
+    ll: ZFse;
+    of: ZFse;
+    ml: ZFse;
+    rep1: int64;
+    rep2: int64;
+    rep3: int64;
+}
+
 fn zempty_fse() -> ZFse {
     return new ZFse { valid:false, log:0, symbols:List.New(), bits:List.New(), base:List.New() };
 }
 fn zempty_huf() -> ZHuf {
     return new ZHuf { valid:false, table_log:0, symbols:List.New(), bits:List.New() };
+}
+fn zcopy_cells(cells: List<int32>) -> List<int32> {
+    let out: List<int32> = List.New();
+    for i in 0..cells.Len() { out.Push(cells.Get(i)); }
+    return out;
+}
+fn zcopy_fse(t: ZFse) -> ZFse {
+    return new ZFse { valid:t.valid, log:t.log, symbols:zcopy_cells(t.symbols),
+        bits:zcopy_cells(t.bits), base:zcopy_cells(t.base) };
+}
+fn zcopy_huf(t: ZHuf) -> ZHuf {
+    return new ZHuf { valid:t.valid, table_log:t.table_log,
+        symbols:zcopy_cells(t.symbols), bits:zcopy_cells(t.bits) };
 }
 fn zfse_read_fail() -> ZFseRead {
     return new ZFseRead { ok:false, table:zempty_fse(), used:0 };
@@ -1155,6 +1180,7 @@ class ZDec {
     dict_present: bool;
     dict_formatted: bool;
     dict_id: int64;
+    seed: ZSeed;
 
     fn fail(code: string, msg: string) {
         if (self.code == "") { self.code = code; self.msg = msg; }
@@ -1182,6 +1208,10 @@ class ZDec {
         self.fail("E_BLEND_ZSTD_MALFORMED", "malformed Zstandard frame: " + what);
     }
     fn malformed_block(what: string) {
+        if (self.dict_formatted && !self.seed.huff.valid) {
+            self.fail("E_BLEND_ZSTD_DICTIONARY_FORMAT", "malformed formatted Zstandard dictionary: " + what);
+            return;
+        }
         self.fail("E_BLEND_ZSTD_COMPRESSED", "malformed Zstandard compressed blocks payload: " + what);
     }
 
@@ -1246,10 +1276,10 @@ class ZDec {
         return new ZFse { valid:true, log:log, symbols:syms, bits:nbs, base:bases };
     }
 
-    fn parse_fse_desc(start: int32, end: int32, max_symbol: int32, max_log: int32) -> ZFseRead {
+    fn parse_fse_desc(source: bytes, start: int32, end: int32, max_symbol: int32, max_log: int32) -> ZFseRead {
         if (self.code != "") { return zfse_read_fail(); }
         if (start >= end) { self.malformed_block("missing FSE table description"); return zfse_read_fail(); }
-        let bits = new ZFBits { data:self.data, start:start, end:end, bitpos:0, ok:true };
+        let bits = new ZFBits { data:source, start:start, end:end, bitpos:0, ok:true };
         let log = bits.read(4) + 5;
         if (!bits.ok || log > max_log) {
             self.malformed_block("FSE accuracy log exceeds limit");
@@ -1300,11 +1330,11 @@ class ZDec {
                     let r = bits.read(2);
                     if (!bits.ok) { self.malformed_block("truncated FSE zero repeat"); return zfse_read_fail(); }
                     zeros += r;
+                    if (zeros > max_symbol + 1 - sym) {
+                        self.malformed_block("FSE zero repeat exceeds alphabet");
+                        return zfse_read_fail();
+                    }
                     if (r != 3) { done = true; }
-                }
-                if (zeros > max_symbol + 1 - sym) {
-                    self.malformed_block("FSE zero repeat exceeds alphabet");
-                    return zfse_read_fail();
                 }
                 sym += zeros;
             }
@@ -1324,9 +1354,9 @@ class ZDec {
         return new ZFseRead { ok:true, table:table, used:used };
     }
 
-    fn read_huffman(start: int32, limit: int32) -> int32 {
+    fn read_huffman(source: bytes, start: int32, limit: int32) -> int32 {
         if (start >= limit) { self.malformed_block("missing Huffman tree description"); return -1; }
-        let hdr = self.data[start] as int32;
+        let hdr = source[start] as int32;
         var p = start + 1;
         let weights: List<int32> = List.New();
         if (hdr >= 128) {
@@ -1335,7 +1365,7 @@ class ZDec {
             if (bytes_n > limit - p) { self.malformed_block("truncated direct Huffman weights"); return -1; }
             var n: int32 = 0;
             while (n < count) {
-                let byte = self.data[p + n / 2] as int32;
+                let byte = source[p + n / 2] as int32;
                 if (n % 2 == 0) { weights.Push(byte / 16); } else { weights.Push(byte % 16); }
                 n += 1;
             }
@@ -1345,11 +1375,11 @@ class ZDec {
             if (csize <= 0 || csize > limit - p) { self.malformed_block("truncated FSE Huffman weights"); return -1; }
             let fse_start = p;
             let fse_end = p + csize;
-            let r = self.parse_fse_desc(fse_start, fse_end, 11, 6);
+            let r = self.parse_fse_desc(source, fse_start, fse_end, 11, 6);
             if (!r.ok) { return -1; }
             if (r.used >= csize) { self.malformed_block("missing Huffman weights bitstream"); return -1; }
             let stream_start = fse_start + r.used;
-            let bits = new ZRBits { data:self.data, start:stream_start, cursor:-1, ok:false, overflow:false };
+            let bits = new ZRBits { data:source, start:stream_start, cursor:-1, ok:false, overflow:false };
             if (!bits.init(stream_start, fse_end)) { self.malformed_block("invalid Huffman weights bitstream"); return -1; }
             let t = r.table;
             var s1 = bits.read(t.log);
@@ -1438,6 +1468,36 @@ class ZDec {
         if (pos != total) { self.malformed_block("Huffman table fill mismatch"); return -1; }
         self.huff = new ZHuf { valid:true, table_log:table_log, symbols:syms, bits:nbs };
         return p;
+    }
+
+    // RFC 8878 §5: the three distributions are *not* in block order.
+    // Reserve the repeated-offset triplet while decoding variable-size tables.
+    fn read_dictionary() -> bool {
+        let d = self.dict_data;
+        let limit = d.Len() - 12;
+        var p = self.read_huffman(d, 8, limit);
+        if (p < 0) { return false; }
+        let offsets = self.parse_fse_desc(d, p, limit, 31, 8);
+        if (!offsets.ok) { return false; }
+        p += offsets.used;
+        let matches = self.parse_fse_desc(d, p, limit, 52, 9);
+        if (!matches.ok) { return false; }
+        p += matches.used;
+        let literals = self.parse_fse_desc(d, p, limit, 35, 9);
+        if (!literals.ok) { return false; }
+        p += literals.used;
+        let size = limit - p;
+        let r1 = binary.read_le(d,p,4);
+        let r2 = binary.read_le(d,p+4,4);
+        let r3 = binary.read_le(d,p+8,4);
+        if (r1 < 1 || r2 < 1 || r3 < 1 || r1 > size as int64 || r2 > size as int64 || r3 > size as int64) {
+            self.fail("E_BLEND_ZSTD_DICTIONARY_FORMAT","formatted Zstandard dictionary repeat offset outside content");
+            return false;
+        }
+        self.seed = new ZSeed { huff:zcopy_huf(self.huff), of:offsets.table, ml:matches.table,
+            ll:literals.table, rep1:r1, rep2:r2, rep3:r3 };
+        self.dict_len = size;
+        return true;
     }
 
     fn decode_huff_stream(start: int32, end: int32, count: int32, out_offset: int32) -> bool {
@@ -1541,7 +1601,7 @@ class ZDec {
         let content_end = content + comp;
         var stream_start = content;
         if (ltype == 2) {
-            stream_start = self.read_huffman(content, content_end);
+            stream_start = self.read_huffman(self.data, content, content_end);
             if (stream_start < 0) { return false; }
         } else if (!self.huff.valid) {
             self.malformed_block("treeless literals without previous Huffman table");
@@ -1626,7 +1686,7 @@ class ZDec {
         if (mode == 2) {
             var max_log = 9;
             if (kind == 1) { max_log = 8; }
-            let r = self.parse_fse_desc(start, end, max_symbol, max_log);
+            let r = self.parse_fse_desc(self.data, start, end, max_symbol, max_log);
             if (!r.ok) { return -1; }
             if (kind == 0) { self.prev_ll = r.table; } else if (kind == 1) { self.prev_of = r.table; } else { self.prev_ml = r.table; }
             return start + r.used;
@@ -1747,14 +1807,12 @@ class ZDec {
             let produced: int64 = (self.out.filled - self.frame_start) as int64;
             if (off <= 0) { self.malformed_block("invalid match offset"); return false; }
             if (off > produced + (self.dict_len as int64)) {
-                if (self.dict_formatted) {
-                    self.fail("E_BLEND_ZSTD_DICTIONARY_FORMAT", "formatted Zstandard dictionary content reuse is not supported; provide a raw content dictionary");
-                    return false;
-                }
                 self.malformed_block("match offset exceeds decoded history");
                 return false;
             }
-            if (off > self.window) { self.malformed_block("match offset exceeds window"); return false; }
+            // Before the window fills, all dictionary content is reachable,
+            // including offsets larger than a small single-segment frame.
+            if (produced >= self.window && off > self.window) { self.malformed_block("match offset exceeds window"); return false; }
             let used = self.out.filled - self.block_out_start;
             if (match_len > self.block_max - used) { self.malformed_block("output exceeds block maximum"); return false; }
             if (!self.spend(match_len as int64)) { return false; }
@@ -1772,7 +1830,7 @@ class ZDec {
                         self.malformed_block("match offset exceeds decoded history");
                         return false;
                     }
-                    self.out.data[base_filled + k] = self.dict_data[self.dict_len - back];
+                    self.out.data[base_filled + k] = self.dict_data[self.dict_data.Len() - back];
                 }
                 k += 1;
             }
@@ -1855,16 +1913,8 @@ class ZDec {
                     self.fail("E_BLEND_ZSTD_DICTIONARY", "Zstandard frame requires dictionary ID "+ToString(id)+"; supply dictionary bytes with read_with_dictionary");
                     return -1;
                 }
-                if (self.dict_formatted) {
-                    if (self.dict_id != id) {
-                        self.fail("E_BLEND_ZSTD_DICTIONARY", "Zstandard dictionary ID mismatch: frame requires "+ToString(id)+", supplied formatted dictionary has "+ToString(self.dict_id));
-                        return -1;
-                    }
-                    self.fail("E_BLEND_ZSTD_DICTIONARY_FORMAT", "formatted Zstandard dictionary entropy reuse is not supported; supply raw content dictionary bytes");
-                    return -1;
-                }
                 if (self.dict_id != id) {
-                    self.fail("E_BLEND_ZSTD_DICTIONARY", "Zstandard dictionary ID mismatch: frame requires "+ToString(id)+", supplied raw content dictionary has ID 0");
+                    self.fail("E_BLEND_ZSTD_DICTIONARY", "Zstandard dictionary ID mismatch: frame requires "+ToString(id)+", supplied dictionary has ID "+ToString(self.dict_id));
                     return -1;
                 }
             }
@@ -1897,13 +1947,17 @@ class ZDec {
         if (window_size < block_max as int64) { block_max = window_size as int32; }
         if (block_max < 0) { block_max = 0; }
         self.block_max = block_max;
-        self.rep1 = 1;
-        self.rep2 = 4;
-        self.rep3 = 8;
-        self.huff = zempty_huf();
-        self.prev_ll = zempty_fse();
-        self.prev_of = zempty_fse();
-        self.prev_ml = zempty_fse();
+        // Decode once, after the frame ID check, even for ID-elided frames.
+        if (self.dict_formatted && !self.seed.huff.valid && !self.read_dictionary()) { return -1; }
+        self.rep1 = self.seed.rep1;
+        self.rep2 = self.seed.rep2;
+        self.rep3 = self.seed.rep3;
+        let cells = 2*self.seed.huff.bits.Len()+3*(self.seed.ll.bits.Len()+self.seed.of.bits.Len()+self.seed.ml.bits.Len());
+        if (!self.spend(cells as int64)) { return -1; }
+        self.huff = zcopy_huf(self.seed.huff);
+        self.prev_ll = zcopy_fse(self.seed.ll);
+        self.prev_of = zcopy_fse(self.seed.of);
+        self.prev_ml = zcopy_fse(self.seed.ml);
         var last: int32 = 0;
         var block_count: int32 = 0;
         while (last == 0) {
@@ -2018,6 +2072,7 @@ fn zstd_subset(data: bytes, dictionary: bytes) -> InflateResult {
             return inflate_fail("E_BLEND_ZSTD_DICTIONARY", "formatted Zstandard dictionary header is truncated");
         }
         dict_id = binary.read_le(dictionary, 4, 4) as int64;
+        if (dict_id == 0) { return inflate_fail("E_BLEND_ZSTD_DICTIONARY", "formatted Zstandard dictionary ID must be nonzero"); }
     }
     let dec = new ZDec {
         data:data,
@@ -2029,7 +2084,8 @@ fn zstd_subset(data: bytes, dictionary: bytes) -> InflateResult {
         prev_ll:zempty_fse(), prev_of:zempty_fse(), prev_ml:zempty_fse(),
         rep1:1, rep2:4, rep3:8,
         lit_data:Bytes.New(0), lit_size:0, lit_next:0,
-        dict_data:dictionary, dict_len:dict_len, dict_present:present, dict_formatted:formatted, dict_id:dict_id
+        dict_data:dictionary, dict_len:dict_len, dict_present:present, dict_formatted:formatted, dict_id:dict_id,
+        seed:new ZSeed { huff:zempty_huf(), ll:zempty_fse(), of:zempty_fse(), ml:zempty_fse(), rep1:1, rep2:4, rep3:8 }
     };
     return dec.run();
 }

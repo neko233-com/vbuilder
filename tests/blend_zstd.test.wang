@@ -585,3 +585,126 @@ fn expect_error(path: string, data: bytes, code: string, needle: string) {
     let fmt_trunc = file.read_with_dictionary(path,trunc_dict);
     Assert(fmt_trunc.error_code == "E_BLEND_ZSTD_DICTIONARY" && fmt_trunc.error.Contains("truncated"));
 }
+
+// Synthetic samples trained with zstd 1.5.7 --train-fastcover --maxdict=400
+// --dictID=1234567. The frame is minimal_blend() compressed with -D and
+// checksum. It uses all three dictionary FSE tables (mode byte 0xfc).
+fn trained_dictionary() -> bytes {
+    return Crypto.HexDecodeBytes("37a430ec87d61200091010df303333b3770a33f1783c1e8fc7e3f1783ccff3bcf7d44241414141414141414141414141414141414141414141414141a15028140a8542a15028140a85a2288aa2284a297d74e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1f1783c1e8fc7e3f1789ee779ef01010000000400000008000000434f4d505245535345442d424c4f434b2d544553542d303132333435363738392d6c696e652d31333731330a564255494c44434f4d505245535345442d424c4f434b2d544553542d303132333435363738392d6c696e652d31333031370a564255494c44434f4d505245535345442d424c4f434b2d544553542d303132333435363738392d6c696e652d31323536310a564255494c444f4d505245535345442d424c4f434b2d544553542d303132333435363738392d6c696e652d31343133360a564255494c4445363738392d6c696e652d31333331370a424c454e4445522d76333030444e41313400000000000000000000000000000001000000000100000053444e414e414d450100000061000000");
+}
+
+@Test fn formatted_reference_dictionary_and_repeated_tables() {
+    let dict=trained_dictionary();
+    let zs=Crypto.HexDecodeBytes("28b52ffd2787d6120070850100e8545950450100000058000000544c454e040000005354524301454e444206fc5000007989183bb8cda5aee65e260104a52e1147");
+    let path=stem("trained")+".blend";
+    files.write_bytes(path,zs);
+    let a=file.read_with_dictionary(path,dict);
+    if (a.error!="") { Io.Println(a.error); }
+    Assert(a.error=="" && a.compression=="zstd" && same_bytes(a.data,minimal_blend()));
+    Assert(a.source_hash==hash_original(zs));
+    Assert(file.read(path).error_code=="E_BLEND_ZSTD_DICTIONARY");
+    let hidden=new ZBuf {data:Bytes.New(256),p:0};
+    hidden.put_bytes(zs,0,4); hidden.u8(0x24); hidden.put_bytes(zs,9,zs.Len()-9);
+    files.write_bytes(path,hidden.slice());
+    Assert(same_bytes(file.read_with_dictionary(path,dict).data,minimal_blend()));
+
+    // A prior frame overrides the three active tables and repcodes.
+    // A second, ID-bearing frame must start with fresh dictionary tables.
+    let pair=new ZBuf {data:Bytes.New(256),p:0};
+    frame_open(pair,false,0,false,0,0);
+    raw_block(pair,minimal_blend(),false);
+    comp_block(pair,Crypto.HexDecodeBytes("0001540003000b"),true);
+    skippable(pair,1,Bytes.New(0));
+    pair.put_bytes(zs,0,zs.Len());
+    files.write_bytes(path,pair.slice());
+    let b=file.read_with_dictionary(path,dict);
+    Assert(b.error=="" && b.data.Len()==227 && same_bytes(b.data.Slice(115,227),minimal_blend()));
+    zs[zs.Len()-1]=0;
+    files.write_bytes(path,zs);
+    Assert(file.read_with_dictionary(path,dict).error_code=="E_BLEND_ZSTD_CHECKSUM");
+}
+
+// Replace the reference dictionary's 10-byte FSE-coded Huffman header with
+// direct weights for A/B. Keep its OF,ML,LL distributions (bytes 18..114).
+fn direct_dictionary() -> bytes {
+    let d=new ZBuf {data:Bytes.New(512),p:0};
+    let trained=trained_dictionary();
+    d.put_bytes(trained,0,8);
+    d.u8(193); d.put_bytes(Bytes.New(32),0,32); d.u8(1);
+    d.put_bytes(trained,18,97);
+    d.u32(7); d.u32(161); d.u32(11);
+    d.text("BLE"); d.put_bytes(Bytes.New(147),0,147);
+    d.text("NDE..XYZ...");
+    return d.slice();
+}
+
+@Test fn formatted_dictionary_repcodes_treeless_and_frame_reset() {
+    let dict=direct_dictionary();
+    let path=stem("treeless")+".blend";
+    let buf=new ZBuf {data:Bytes.New(512),p:0};
+    for i in 0..2 {
+        frame_open(buf,true,0,false,120,0);
+        // LL=0, offset value=1 selects rep2. It equals the full content
+        // length (161), beyond this single-segment frame's 120-byte window.
+        comp_block(buf,Crypto.HexDecodeBytes("00015400000001"),false);
+        raw_block(buf,minimal_blend().Slice(3,112),false);
+        comp_block(buf,Crypto.HexDecodeBytes("4340001600"),false);
+        // Replace A/B with 0/1. The next frame must not inherit this tree.
+        comp_block(buf,Crypto.HexDecodeBytes("42c00080101600"),true);
+    }
+    frame_open(buf,false,0,false,0,0);
+    // LL=0, offset value=2 selects rep3 at start of frame.
+    comp_block(buf,Crypto.HexDecodeBytes("00015400010002"),true);
+    frame_open(buf,false,0,false,0,0);
+    // LL=1, offset value=1 selects rep1 after a literal '!'.
+    comp_block(buf,Crypto.HexDecodeBytes("0821015401000001"),true);
+    files.write_bytes(path,buf.slice());
+    let a=file.read_with_dictionary(path,dict);
+    if (a.error!="") { Io.Println(a.error); }
+    let expected=new ZBuf {data:Bytes.New(256),p:0};
+    for i in 0..2 {
+        expected.put_bytes(minimal_blend(),0,112); expected.text("ABBA");
+        expected.u8(0); expected.u8(1); expected.u8(1); expected.u8(0);
+    }
+    expected.text("NDE!XYZ");
+    Assert(a.error=="" && same_bytes(a.data,expected.slice()));
+}
+
+@Test fn formatted_dictionary_corruption_and_history_boundaries() {
+    let path=stem("malformed-dict")+".blend";
+    let buf=new ZBuf {data:Bytes.New(512),p:0};
+    frame_open(buf,true,0,false,112,0); raw_block(buf,minimal_blend(),true);
+    files.write_bytes(path,buf.slice());
+    let dict=trained_dictionary();
+    for i in 8..128 {
+        let damaged=file.read_with_dictionary(path,dict.Slice(0,i));
+        Assert(damaged.error_code=="E_BLEND_ZSTD_DICTIONARY_FORMAT");
+    }
+    let zero_id=trained_dictionary(); binary.write_le(zero_id,4,4,0);
+    Assert(file.read_with_dictionary(path,zero_id).error_code=="E_BLEND_ZSTD_DICTIONARY");
+    let bad_fse=trained_dictionary(); bad_fse[18]=15;
+    Assert(file.read_with_dictionary(path,bad_fse).error_code=="E_BLEND_ZSTD_DICTIONARY_FORMAT");
+    for i in 0..3 {
+        let bad=trained_dictionary(); binary.write_le(bad,115+i*4,4,0);
+        Assert(file.read_with_dictionary(path,bad).error_code=="E_BLEND_ZSTD_DICTIONARY_FORMAT");
+        binary.write_le(bad,115+i*4,4,274);
+        Assert(file.read_with_dictionary(path,bad).error_code=="E_BLEND_ZSTD_DICTIONARY_FORMAT");
+    }
+    // Explicit offset 162: a byte of entropy metadata must never leak into
+    // the history window (only 161 bytes of content available).
+    let overflow=new ZBuf {data:Bytes.New(64),p:0};
+    frame_open(overflow,false,0,false,0,0);
+    comp_block(overflow,Crypto.HexDecodeBytes("000154000700a5"),true);
+    files.write_bytes(path,overflow.slice());
+    let fail=file.read_with_dictionary(path,direct_dictionary());
+    Assert(fail.error_code=="E_BLEND_ZSTD_COMPRESSED" && fail.error.Contains("history"));
+    // At 1024 output bytes, a window of 1024 no longer admits dictionary
+    // offsets. Offset 1025 would otherwise hit the last dictionary byte.
+    let full=new ZBuf {data:Bytes.New(64),p:0};
+    frame_open(full,false,0,false,0,0);
+    rle_block(full,0,1024,false);
+    comp_block(full,Crypto.HexDecodeBytes("000154000a000404"),true);
+    files.write_bytes(path,full.slice());
+    let stale=file.read_with_dictionary(path,dict);
+    Assert(stale.error_code=="E_BLEND_ZSTD_COMPRESSED" && stale.error.Contains("window"));
+}
