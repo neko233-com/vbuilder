@@ -251,9 +251,9 @@ Use one standard vertex selector. The full part defines the source axial extent,
 
 ## Solid remesh
 
-`{"op":"model.remesh","sources":["head","ears"],"name":"unified","method":"quad","grid":32,"relax":2}`
+`{"op":"model.remesh","sources":["head","ears"],"name":"unified","method":"field","grid":32,"relax":1}`
 
-Generate one static part from the union of 1..64 outward, watertight single solids on an unbound scene. Source parts stay unchanged. The copy inherits the first material factors, not UVs, indexed layers, skins or animation. Re-unwrap before texturing. `grid` is 16..96 samples across the longest dimension (default 32). The default `quad` method builds dual surface nets, with 0..8 perimeter relaxation steps (default 2); every pair of consecutive triangles gets an editable diagonal in `faceAttributes`. This is a grid-based algorithm, not a directional field solver. `voxel` uses marching tetrahedra instead and disallows `relax`.
+Generate one static part from the union of 1..64 outward, watertight single solids on an unbound scene. Source parts stay unchanged. The copy inherits the first material factors, not UVs, indexed layers, skins or animation. Re-unwrap before texturing. `grid` is 16..96 samples across the longest dimension (default 32). `quad` builds dual surface nets with 0..8 perimeter relaxation steps (default 2); `field` keeps the same manifold all-quad topology but solves a regularized per-cell QEF from the union signed-distance field's crossing-edge normals, snaps sharp features and reports `detail.solver:"qef_distance_field"`; both `quad` and `field` allow 0..8 relaxation steps and write editable face pairings to `faceAttributes`. `voxel` uses marching tetrahedra instead and disallows `relax`. All methods are deterministic built-in solvers (not third-party QuadriFlow code).
 
 Limits: one million source triangles, eight million sample queries, 200k output triangles. Sub-grid parts, disconnected output, invalid winding or ambiguous quad fans fail instead of producing a broken shell. Inspect `detail.spacing`, `occupied`, `vertices`, `triangles`, `volume`, `genus`, and in quad mode `quads`.
 
