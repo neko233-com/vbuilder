@@ -64,6 +64,11 @@ fn check(q:json) -> string {
 class Surface {
     color:c.V3; emission:c.V3; rough:float64; metal:float64;
     pattern:string; scale:float64; tint:c.V3;
+    transmission:float64; ior:float64; absorption:c.V3;
+    fn attenuate(distance:float64) -> c.V3 {
+        let t= -1.4426950408889634*distance;
+        return c.v3(Math.Pow(2,t*self.absorption.x),Math.Pow(2,t*self.absorption.y),Math.Pow(2,t*self.absorption.z));
+    }
     fn albedo(p:c.V3) -> c.V3 {
         if (self.pattern=="solid") { return c.vMul(self.color,1); }
         let s=self.scale;
@@ -76,7 +81,8 @@ class Surface {
     }
 }
 fn surface(color:c.V3,metal:float64,rough:float64) -> Surface {
-    return new Surface {color:c.vMul(color,1),metal:metal,rough:rough,emission:gray(0),pattern:"solid",scale:8,tint:gray(0.05)};
+    return new Surface {color:c.vMul(color,1),metal:metal,rough:rough,emission:gray(0),pattern:"solid",scale:8,tint:gray(0.05),
+        transmission:0,ior:1.5,absorption:gray(0)};
 }
 class Palette {
     items:List<Surface>;
@@ -91,7 +97,7 @@ class Palette {
         if (Json.Type(a)!="array" || Json.Len(a)>128) { return "expected up to 128 part overrides"; }
         let seen:List<string> = List.New();
         for i in 0..Json.Len(a) {
-            let row=j.row(a,i); let bad=j.fields(row,"part graph inputs pattern scale tint");
+            let row=j.row(a,i); let bad=j.fields(row,"part graph inputs pattern scale tint transmission ior absorption");
             if (bad!="") { return bad; }
             let name=j.text(row,"part"); let idx=j.part_index(parts,name);
             if (idx<0 || seen.Contains(name)) { return "unknown or repeated material part: "+name; }
@@ -100,6 +106,20 @@ class Palette {
             if (s.pattern!="solid" && s.pattern!="checker" && s.pattern!="bands") { return "invalid surface pattern"; }
             if (invalid(row,"scale",0.01,1024)) { return "invalid texture scale"; }
             s.scale=num(row,"scale",8);
+            if (invalid(row,"transmission",0,1)) { return "expected transmission in 0..1"; }
+            if (invalid(row,"ior",1,3)) { return "expected ior in 1..3"; }
+            s.transmission=num(row,"transmission",0); s.ior=num(row,"ior",1.5);
+            if (s.transmission==0 && (Json.Has(row,"ior") || Json.Has(row,"absorption"))) {
+                return "ior and absorption require positive transmission";
+            }
+            if (Json.Has(row,"absorption")) {
+                let coeff=Json.Get(row,"absorption");
+                if (!j.vector(coeff,3)) { return "expected RGB absorption"; }
+                for k in 0..3 {
+                    let a=Json.AsF64(j.row(coeff,k)); if (a<0 || a>32) { return "absorption outside 0..32"; }
+                }
+                s.absorption=j.point(coeff);
+            }
             if (Json.Has(row,"tint")) {
                 if (!j.vector(Json.Get(row,"tint"),3)) { return "expected tint RGB"; }
                 s.tint=j.point(Json.Get(row,"tint"));
@@ -116,6 +136,19 @@ class Palette {
         }
         return "";
     }
+}
+
+// Smooth air / dielectric interface. eta is incident IOR divided by
+// transmitted IOR. A negative transmitted cosine signals total reflection.
+pub fn transmitted_cosine(eta:float64,ci:float64) -> float64 {
+    let q=1-eta*eta*(1-ci*ci);
+    if (q<=0) { return -1; }
+    return Math.Sqrt(q);
+}
+pub fn dielectric(eta:float64,ci:float64,ct:float64) -> float64 {
+    if (ct<0) { return 1; }
+    let rs=(eta*ci-ct)/(eta*ci+ct); let rp=(ci-eta*ct)/(ci+eta*ct);
+    return clamp(0.5*(rs*rs+rp*rp));
 }
 
 fn fresnel(f0:c.V3,dot:float64) -> c.V3 {
@@ -182,6 +215,24 @@ class Scene {
         self.seed=self.seed*48271%2147483647;
         return self.seed as float64/2147483647.0;
     }
+    // Straight-line area-light visibility (not a caustic solver). Each
+    // query is charged as a shadow ray, including the final unobstructed leg.
+    fn visibility(start:c.V3,l:c.V3,distance:float64) -> c.V3 {
+        var p=start; var limit=distance; var weight=gray(1);
+        for segment in 0..17 {
+            self.shadows+=1;
+            if (!self.rays.cast(self.m,p,l,limit)) { return weight; }
+            let f=self.rays.hit; let s=self.mats.Get(self.ids.Get(f));
+            if (s.transmission<=0 || segment==16) { return gray(0); }
+            let r=(s.ior-1)/(s.ior+1);
+            weight=c.vMul(weight,s.transmission*(1-r*r));
+            if (c.vDot(self.m.fnormal(f),l)>0) { weight=mul(weight,s.attenuate(self.rays.distance)); }
+            let step=self.rays.distance+0.000002; limit-=step;
+            if (limit<=0 || lum(weight)<1e-5) { return weight; }
+            p=add(p,l,step);
+        }
+        return gray(0);
+    }
     fn trace(o:c.V3,d:c.V3,record:bool) -> c.V3 {
         var throughput=gray(1); var radiance=gray(0); var origin=o; var dir=d;
         for bounce in 0..self.bounces+1 {
@@ -190,11 +241,11 @@ class Scene {
             if (self.ground && dir.z< -1e-8 && origin.z>self.floor) {
                 distance=(self.floor-origin.z)/dir.z; floor_hit=true;
             }
-            var idx=self.mats.Len()-1; var n=c.v3(0,0,1); var gn=c.v3(0,0,1);
+            var idx=self.mats.Len()-1; var inside=false; var n=c.v3(0,0,1); var gn=c.v3(0,0,1);
             if (self.rays.cast(self.m,origin,dir,distance)) {
                 let f=self.rays.hit; distance=self.rays.distance; idx=self.ids.Get(f);
                 gn=self.m.fnormal(f);
-                if (c.vDot(gn,dir)>0) { gn=c.vMul(gn,-1); }
+                if (c.vDot(gn,dir)>0) { inside=true; gn=c.vMul(gn,-1); }
                 n=bake.normal(self.rays.normals,f,self.rays.u,self.rays.v);
                 if (c.vDot(n,gn)<0) { n=c.vMul(n,-1); }
                 if (c.vDot(n,dir)>= -0.00001) { n=c.vMul(gn,1); }
@@ -215,24 +266,38 @@ class Scene {
             if (self.pass=="normal") { return add(gray(0.5),n,0.5); }
             if (self.pass=="depth") { return gray(clamp(self.lens.depth(distance,dir))); }
             if (self.pass=="id") { return c.v3(id_color((idx*127+60)%255),id_color((idx*173+157)%255),id_color((idx*49+220)%255)); }
+            if (inside && mat.transmission>0) { throughput=mul(throughput,mat.attenuate(distance)); }
+            radiance=c.vAdd(radiance,mul(throughput,mat.emission));
+            if (mat.transmission>0 && self.rng()<mat.transmission) {
+                if (bounce==self.bounces) { break; }
+                var eta=1.0/mat.ior; if (inside) { eta=mat.ior; }
+                let ci=clamp(-c.vDot(dir,gn)); let ct=transmitted_cosine(eta,ci);
+                if (self.rng()<dielectric(eta,ci,ct)) {
+                    dir=c.vNorm(add(dir,gn,2*ci)); origin=add(p,gn,0.000002);
+                } else {
+                    dir=c.vNorm(add(c.vMul(dir,eta),gn,eta*ci-ct)); origin=add(p,gn,-0.000002);
+                    throughput=c.vMul(throughput,eta*eta);
+                }
+                if (lum(throughput)<1e-5) { break; }
+                continue;
+            }
             origin=add(p,gn,0.000002);
             let v=c.vMul(dir,-1); let nv=Math.Max(0.00001,c.vDot(n,v));
             let f0=c.vLerp(gray(0.04),color,mat.metal); let diffuse=c.vMul(color,1-mat.metal);
             let a=Math.Max(0.006,mat.rough*mat.rough); let a2=a*a;
-            radiance=c.vAdd(radiance,mul(throughput,mat.emission));
             // Next-event estimation: uniform samples on a downward facing rectangle.
             let lamp=c.v3(-0.85+(self.rng()-0.5)*1.8,-0.95+(self.rng()-0.5)*1.35,1.85);
             let delta=c.vSub(lamp,origin); let r=c.vLen(delta); let l=c.vMul(delta,1/r);
             let nl=c.vDot(n,l);
             if (nl>0 && c.vDot(gn,l)>0 && self.intensity>0) {
-                self.shadows+=1;
-                if (!self.rays.cast(self.m,origin,l,r)) {
+                let visibility=self.visibility(origin,l,r);
+                if (lum(visibility)>0) {
                     let h=c.vNorm(c.vAdd(l,v)); let nh=clamp(c.vDot(n,h));
                     let fr=fresnel(f0,c.vDot(h,v)); let t=nh*nh*(a2-1)+1;
                     let spec=a2/(c.pi()*t*t)*smith(nl,a2)*smith(nv,a2)/(4*nl*nv);
                     let brdf=add(c.vMul(mul(diffuse,c.vSub(gray(1),fr)),1/c.pi()),fr,spec);
                     let light=c.vMul(c.v3(1,0.93,0.84),self.intensity*2.43*l.z*nl/(r*r));
-                    radiance=c.vAdd(radiance,mul(throughput,mul(light,brdf)));
+                    radiance=c.vAdd(radiance,mul(throughput,mul(visibility,mul(light,brdf))));
                 }
             }
             if (bounce==self.bounces) { break; }
@@ -337,13 +402,17 @@ pub class Job {
         self.bloom=glow>0;
         data.row(7,c.v3(glow,filter,lens.focus),lens.aperture);
         data.geometry(scene.m,scene.rays,scene.ids);
+        var has_glass=0.0;
+        for i in 0..size { if (scene.mats.Get(i).transmission>0) { has_glass=1; break; } }
         for i in 0..size {
-            let mat=scene.mats.Get(i); let row=data.materials+i*3;
+            let mat=scene.mats.Get(i); let row=data.materials+i*5;
             data.row(row,mat.color,mat.rough); data.row(row+1,mat.emission,mat.metal);
             var scale=0.0;
             if (mat.pattern=="checker") { scale= -mat.scale; }
             else if (mat.pattern=="bands") { scale=mat.scale; }
             data.row(row+2,mat.tint,scale);
+            data.row(row+3,mat.absorption,mat.transmission);
+            data.row(row+4,c.v3(mat.ior,has_glass,0),0);
         }
         let ok=gpu.upload(data.data,data.entries,self.frame.w*self.frame.h,self.smooth,self.bloom); data.close(); return ok;
     }

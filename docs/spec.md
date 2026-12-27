@@ -352,8 +352,7 @@ Exact RGB (0..1), metallic and roughness values from the implementation:
 | `concrete` | 0.62 | 0.62 | 0.60 | 0.00 | 0.90 |
 | `glass` | 0.75 | 0.88 | 0.95 | 0.05 | 0.08 |
 
-`glass` is a tinted shading preset only; there is no refraction or transmission in the
-renderer.
+`glass` is still a tinted preset in the pipe and raster preview. For physical interfaces use a separate `vbuilder.look/1` part override with `transmission` (0..1), optional `ior` (1..3) and `absorption` (RGB, each 0..32). See [Agent look](agent.md#look-and-brush).
 
 ## 8. `check` rules
 

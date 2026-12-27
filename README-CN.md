@@ -316,8 +316,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 ## 诚实的限制与未验证项
 
 - 渲染器是带着色的**软件光栅化器**：正交 Z-up 视图、Gouraud 顶点法线着色 + Blinn-Phong
-  式高光、渐变背景。另有独立 CPU / GPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
-  材质预设只是着色偏色预设。
+  式高光、渐变背景。另有独立 CPU / GPU 路径追踪器（`agent look`）。封闭实体可通过[玻璃渲染配置](examples/glass.look.json)实现折射和按厚度吸收；脚本中的 `glass` 仍只是偏色预设。
 - Motion 支持分层片段、局部姿势与双骨 IK，不包含通用曲线编辑器或任意约束栈。
   三角形、材质、碰撞、LOD 与帧耗预算仍需在目标游戏中验收。
 - BSP CSG 通过对每个网格做平面分割完成。精确共面接触可能产生碎三角形；做布尔并集时

@@ -70,6 +70,34 @@ float3 sky(float3 d) {
     float rim=pow(saturate(dot(float3(0.55,0.8,0.23),d)),32.0)*3.5;
     return float3(0.58,0.72,1)*band+float3(0.54,0.84,1)*rim;
 }
+float dielectric(float eta,float ci,float ct) {
+    if(ct<0) return 1.0;
+    float rs=(eta*ci-ct)/(eta*ci+ct), rp=(ci-eta*ct)/(ci+eta*ct);
+    return saturate(0.5*(rs*rs+rp*rp));
+}
+float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uint matBase,bool opaque,
+                  VB_REF(Pixel) px,VB_REF(uint) work) {
+    float3 weight=1;
+    [loop] for(uint seg=0;seg<=16;++seg) {
+        ++px.counts.z;
+        uint tested=0;
+        Hit h=intersectScene(VB_SOURCE startPos,l,limit,triBase,opaque,work,tested);
+        px.counts.w+=tested;
+        if(work>65536) return 0;
+        if(h.tri==0) return weight;
+        if(opaque || seg==16) return 0;
+        uint f=h.tri, mat=matBase+5*(uint)scene[f].w;
+        float4 glass=scene[mat+3];
+        if(glass.w<=0) return 0;
+        float ior=scene[mat+4].x, r=(ior-1)/(ior+1);
+        weight*=glass.w*(1-r*r);
+        if(dot(cross(scene[f+1].xyz,scene[f+2].xyz),l)>0) weight*=exp(-glass.xyz*h.t);
+        float advance=h.t+0.000002; limit-=advance;
+        if(limit<=0 || dot(weight,float3(0.2126,0.7152,0.0722))<0.00001) return weight;
+        startPos+=l*advance;
+    }
+    return 0;
+}
 float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
              VB_REF(uint) rng,VB_REF(Pixel) px,VB_REF(uint) work) {
     const float pi=3.14159265359;
@@ -85,12 +113,13 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
         px.counts.w+=checkedCount;
         if(work>65536) return 0;
         uint idx=(uint)info.w;
+        bool exiting=false;
         float3 gn=float3(0,0,1), n=gn;
         if(h.tri!=0) {
             uint f=h.tri;
             idx=(uint)scene[f].w;
             gn=normalize(cross(scene[f+1].xyz,scene[f+2].xyz));
-            if(dot(gn,d)>0) gn=-gn;
+            if(dot(gn,d)>0) { exiting=true; gn=-gn; }
             n=scene[f+3].xyz*(1-h.uv.x-h.uv.y)+scene[f+4].xyz*h.uv.x+scene[f+5].xyz*h.uv.y;
             n=dot(n,n)>1e-14?normalize(n):gn;
             if(dot(n,gn)<0) n=-n;
@@ -107,7 +136,7 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
             return radiance+throughput*sky(d);
         }
         float3 p=o+d*h.t;
-        uint mat=(uint)info.y+3*idx;
+        uint mat=(uint)info.y+5*idx;
         float4 base=scene[mat], emission=scene[mat+1], tint=scene[mat+2];
         float3 color=base.xyz;
         if(tint.w<0) {
@@ -124,28 +153,43 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
             return saturate((length(scene[0].xyz)+0.9-axial)/1.8);
         }
         if(mode==4) return float3((idx*127+60)%255,(idx*173+157)%255,(idx*49+220)%255)/255.0;
+        float4 glass=scene[mat+3], optics=scene[mat+4];
+        if(exiting && glass.w>0) throughput*=exp(-glass.xyz*h.t);
+        radiance+=throughput*emission.xyz;
+        bool transmit=false;
+        if(glass.w>0) transmit=rnd(rng)<glass.w;
+        if(transmit) {
+            if(bounce==depth) break;
+            float eta=exiting?optics.x:1.0/optics.x;
+            float ci=saturate(-dot(d,gn)), q=1-eta*eta*(1-ci*ci);
+            float ct=q<=0?-1.0:sqrt(max(0.0,q));
+            if(rnd(rng)<dielectric(eta,ci,ct)) {
+                d=normalize(d+gn*(2*ci)); o=p+gn*0.000002;
+            } else {
+                d=normalize(eta*d+gn*(eta*ci-ct)); o=p-gn*0.000002;
+                throughput*=eta*eta;
+            }
+            if(dot(throughput,float3(0.2126,0.7152,0.0722))<0.00001) break;
+            continue;
+        }
         o=p+gn*0.000002;
         float3 v=-d;
         float nv=max(0.00001,dot(n,v)), metalness=emission.w;
         float3 f0=lerp(0.04,color,metalness), diffuse=color*(1-metalness);
         float alpha=max(0.006,base.w*base.w), a2=alpha*alpha;
-        radiance+=throughput*emission.xyz;
         float sx=rnd(rng); float sy=rnd(rng);
         float3 delta=float3(-0.85+(sx-0.5)*1.8,-0.95+(sy-0.5)*1.35,1.85)-o;
         float r=length(delta); float3 l=delta/r; float nl=dot(n,l);
         if(nl>0 && dot(gn,l)>0 && scene[3].w>0) {
-            ++px.counts.z;
-            checkedCount=0;
-            Hit blocker=intersectScene(VB_SOURCE o,l,r,triBase,true,work,checkedCount);
-            px.counts.w+=checkedCount;
+            float3 visible=visibility(VB_SOURCE o,l,r,triBase,(uint)info.y,optics.y==0,px,work);
             if(work>65536) return 0;
-            if(blocker.tri==0) {
+            if(any(visible>0)) {
                 float3 halfDir=normalize(l+v);
                 float nh=saturate(dot(n,halfDir)), t=nh*nh*(a2-1)+1;
                 float3 fr=fresnel(f0,dot(halfDir,v));
                 float spec=a2/(pi*t*t)*smith(nl,a2)*smith(nv,a2)/(4*nl*nv);
                 float3 brdf=diffuse*(1-fr)/pi+fr*spec;
-                radiance+=throughput*float3(1,0.93,0.84)*(scene[3].w*2.43*l.z*nl/(r*r))*brdf;
+                radiance+=throughput*visible*float3(1,0.93,0.84)*(scene[3].w*2.43*l.z*nl/(r*r))*brdf;
             }
         }
         if(bounce==depth) break;

@@ -171,7 +171,7 @@ check max_tris=3000
 ### Material presets
 
 `plastic`, `ceramic`, `steel`, `aluminum`, `brass`, `copper`, `gold`, `rubber`, `wood`,
-`concrete`, `glass`. `glass` is a tinted shading preset only — no refraction/transmission.
+`concrete`, `glass`. `glass` is a tinted pipe preset only. For refraction use a separate look override `{"part":"lens","transmission":1,"ior":1.5,"absorption":[2,0.5,0]}` on a closed outward-wound part, with 4..6 bounces.
 
 ### `check` rules
 
