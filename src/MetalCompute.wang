@@ -1,0 +1,207 @@
+// Headless Apple Silicon compute. Fixed framework paths and kernel source;
+// no AppKit, layer, window, user shader, renderer plugin or external tool.
+import os;
+import "LookMetal.wang" as shader;
+
+fn objc(s:string) -> ptr { return Ptr.Resolve("/usr/lib/libobjc.A.dylib",s); }
+fn send() -> ptr { return objc("objc_msgSend"); }
+fn sel(s:string) -> ptr {
+    let c=Ptr.ToCstr(s); let v=Ptr.CallPtr(objc("sel_registerName"),c); Ptr.Free(c); return v;
+}
+fn klass(s:string) -> ptr {
+    let c=Ptr.ToCstr(s); let v=Ptr.CallPtr(objc("objc_getClass"),c); Ptr.Free(c); return v;
+}
+fn get(o:ptr,name:string) -> ptr { return Ptr.CallPtr(send(),o,sel(name)); }
+fn release(o:ptr) { if (!Ptr.IsNull(o)) { Ptr.CallVoid(send(),o,sel("release")); } }
+fn string_obj(s:string) -> ptr {
+    let c=Ptr.ToCstr(s);
+    let obj=Ptr.CallPtr(send(),klass("NSString"),sel("stringWithUTF8String:"),c);
+    Ptr.Free(c); return obj;
+}
+fn text(o:ptr) -> string {
+    if (Ptr.IsNull(o)) { return ""; }
+    let c=get(o,"UTF8String");
+    if (Ptr.IsNull(c)) { return ""; }
+    return Ptr.ReadCstr(c);
+}
+fn push_pool() -> ptr { return Ptr.CallPtr(objc("objc_autoreleasePoolPush")); }
+fn pop_pool(pool:ptr) { Ptr.CallVoid(objc("objc_autoreleasePoolPop"),pool); }
+pub fn mac() -> bool { return os.platform()=="macos" || os.platform()=="darwin"; }
+
+fn sys_flag(name:string) -> bool {
+    let query=Ptr.Resolve("/usr/lib/libSystem.B.dylib","sysctlbyname");
+    let key=Ptr.ToCstr(name); let p=Ptr.Alloc(16);
+    Ptr.StoreI64(p,4); let value=Ptr.Add(p,8); Ptr.StoreI64(value,0);
+    let ok=Ptr.CallI32(query,key,value,p,0,0)==0 && Ptr.LoadI32(value)==1;
+    Ptr.Free(p); Ptr.Free(key); return ok;
+}
+class Storage { handle:ptr; }
+
+pub class Compute {
+    device:ptr; queue:ptr; trace:ptr; post:ptr; scratch:ptr; buffers:List<Storage>;
+    name:string; error:string; pixels:int32; dispatches:int32; post_dispatches:int32; mapped:bool;
+
+    fn fail(at:string,err:ptr) -> bool {
+        self.error="Metal: "+at;
+        if (!Ptr.IsNull(err)) { self.error+=": "+text(get(err,"localizedDescription")); }
+        return false;
+    }
+    fn connect(requested:int32) -> bool {
+        if (!mac() || !sys_flag("hw.optional.arm64") || sys_flag("sysctl.proc_translated")) {
+            return self.fail("native macOS arm64 required",Ptr.Null());
+        }
+        if (requested!= -1 && requested!=0) { return self.fail("only adapter 0 is available",Ptr.Null()); }
+        let create=Ptr.Resolve("/System/Library/Frameworks/Metal.framework/Metal","MTLCreateSystemDefaultDevice");
+        if (Ptr.IsNull(create)) { return self.fail("framework unavailable",Ptr.Null()); }
+        self.device=Ptr.CallPtr(create);
+        if (Ptr.IsNull(self.device)) { return self.fail("no default device",Ptr.Null()); }
+        self.name=text(get(self.device,"name"));
+        self.queue=get(self.device,"newCommandQueue");
+        if (Ptr.IsNull(self.queue)) { return self.fail("command queue unavailable",Ptr.Null()); }
+        return true;
+    }
+    pub fn scan() -> json {
+        let info=Json.Parse(r#"{"schema":"vbuilder.look-devices/1","cpu":true,"adapters":[]}"#);
+        if (!mac()) { Json.Set(info,"unavailable",Json.FromString("Metal requires macOS arm64")); return info; }
+        let pool=push_pool();
+        if (self.connect(-1)) {
+            let rows=Json.Array(); let row=Json.Parse(r#"{"adapter":0,"dedicated_bytes":0,"unified_memory":true}"#);
+            Json.Set(row,"gpu_name",Json.FromString(self.name)); Json.Push(rows,row);
+            Json.Set(info,"adapters",rows); Json.Set(info,"preferred_adapter",Json.FromI64(0));
+            Json.Set(info,"backend",Json.FromString("metal-compute"));
+        } else { Json.Set(info,"unavailable",Json.FromString(self.error)); }
+        self.close(); pop_pool(pool); return info;
+    }
+    fn pipeline(library:ptr,entry:string) -> ptr {
+        let function=Ptr.CallPtr(send(),library,sel("newFunctionWithName:"),string_obj(entry));
+        if (Ptr.IsNull(function)) { self.fail("missing "+entry,Ptr.Null()); return Ptr.Null(); }
+        Ptr.StorePtr(self.scratch,Ptr.Null());
+        let state=Ptr.CallPtr(send(),self.device,sel("newComputePipelineStateWithFunction:error:"),function,self.scratch);
+        release(function);
+        if (Ptr.IsNull(state)) { self.fail(entry,Ptr.LoadPtr(self.scratch)); return Ptr.Null(); }
+        if (Ptr.CallI64(send(),state,sel("maxTotalThreadsPerThreadgroup"))<64) {
+            release(state); self.fail("64 lanes unavailable",Ptr.Null()); return Ptr.Null();
+        }
+        return state;
+    }
+    fn compile() -> bool {
+        self.scratch=Ptr.Alloc(64);
+        if (Ptr.IsNull(self.scratch)) { return self.fail("allocation failed",Ptr.Null()); }
+        let options=get(klass("MTLCompileOptions"),"new");
+        Ptr.CallVoid(send(),options,sel("setFastMathEnabled:"),0);
+        Ptr.StorePtr(self.scratch,Ptr.Null());
+        let code=string_obj(shader.program());
+        let lib=Ptr.CallPtr(send(),self.device,sel("newLibraryWithSource:options:error:"),code,options,self.scratch);
+        release(options);
+        if (Ptr.IsNull(lib)) { return self.fail("compile",Ptr.LoadPtr(self.scratch)); }
+        self.trace=self.pipeline(lib,"traceTile");
+        if (!Ptr.IsNull(self.trace)) { self.post=self.pipeline(lib,"postTile"); }
+        release(lib); return !Ptr.IsNull(self.post);
+    }
+    pub fn open(requested:int32) -> bool {
+        if (!mac()) { return self.fail("macOS arm64 required",Ptr.Null()); }
+        let pool=push_pool();
+        let ok=self.connect(requested) && self.compile();
+        pop_pool(pool); return ok;
+    }
+    fn allocate(size:int32,initial:ptr) -> bool {
+        var buffer=Ptr.Null();
+        if (Ptr.IsNull(initial)) {
+            buffer=Ptr.CallPtr(send(),self.device,sel("newBufferWithLength:options:"),size,0);
+        } else {
+            buffer=Ptr.CallPtr(send(),self.device,sel("newBufferWithBytes:length:options:"),initial,size,0);
+        }
+        if (Ptr.IsNull(buffer)) { return self.fail("cannot allocate "+ToString(size)+" bytes",Ptr.Null()); }
+        self.buffers.Push(new Storage {handle:buffer}); return true;
+    }
+    pub fn upload(data:ptr,entries:int32,pixels:int32,smooth:bool,bloom:bool) -> bool {
+        self.pixels=pixels;
+        var temp=1; var guides=1;
+        if (smooth || bloom) { temp=pixels; }
+        if (smooth) { guides=pixels; }
+        let pool=push_pool();
+        let ok=self.allocate(entries*16,data) && self.allocate(4352*4,Ptr.Null()) &&
+            self.allocate(pixels*16,Ptr.Null()) && self.allocate(temp*16,Ptr.Null()) &&
+            self.allocate(guides*16,Ptr.Null()) && self.allocate(guides*16,Ptr.Null()) &&
+            self.allocate(pixels*4,Ptr.Null());
+        pop_pool(pool); return ok;
+    }
+
+    // Use a serial encoder per plane. On Darwin arm64 each 24-byte
+    // MTLSize argument is passed indirectly via its own aligned copy.
+    fn encode(cmd:ptr,state:ptr,first:int32,count:int32,stage:int32,src:int32) -> bool {
+        let enc=get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(enc)) { return self.fail("no compute encoder",Ptr.Null()); }
+        Ptr.CallVoid(send(),enc,sel("setComputePipelineState:"),state);
+        let bind=sel("setBuffer:offset:atIndex:");
+        for i in 0..self.buffers.Len() {
+            Ptr.CallVoid(send(),enc,bind,self.buffers.Get(i).handle,0,i);
+        }
+        let p=self.scratch;
+        Ptr.StoreI32(p,first); Ptr.StoreI32(Ptr.Add(p,4),count);
+        Ptr.StoreI32(Ptr.Add(p,8),stage); Ptr.StoreI32(Ptr.Add(p,12),src);
+        Ptr.CallVoid(send(),enc,sel("setBytes:length:atIndex:"),p,16,7);
+        let groups=Ptr.Add(p,16); let lanes=Ptr.Add(p,40);
+        Ptr.StoreI64(groups,(count+63)/64); Ptr.StoreI64(Ptr.Add(groups,8),1); Ptr.StoreI64(Ptr.Add(groups,16),1);
+        Ptr.StoreI64(lanes,64); Ptr.StoreI64(Ptr.Add(lanes,8),1); Ptr.StoreI64(Ptr.Add(lanes,16),1);
+        Ptr.CallVoid(send(),enc,sel("dispatchThreadgroups:threadsPerThreadgroup:"),groups,lanes);
+        Ptr.CallVoid(send(),enc,sel("endEncoding")); return true;
+    }
+    fn complete(cmd:ptr,index:int32) -> ptr {
+        Ptr.CallVoid(send(),cmd,sel("commit"));
+        Ptr.CallVoid(send(),cmd,sel("waitUntilCompleted"));
+        if (Ptr.CallI64(send(),cmd,sel("status"))!=4) {
+            self.fail("command buffer",get(cmd,"error")); return Ptr.Null();
+        }
+        let ptr_data=get(self.buffers.Get(index).handle,"contents");
+        if (Ptr.IsNull(ptr_data)) { self.fail("empty shared buffer",Ptr.Null()); }
+        else { self.mapped=true; }
+        return ptr_data;
+    }
+    pub fn dispatch(first:int32,count:int32,preview:bool) -> ptr {
+        if (self.mapped || self.buffers.Len()!=7 || count<1 || count>4096 || first<0 || first>self.pixels-count) {
+            self.error="invalid Metal tile"; return Ptr.Null();
+        }
+        let pool=push_pool(); let cmd=get(self.queue,"commandBuffer");
+        var show=0; if (preview) { show=1; }
+        var data=Ptr.Null();
+        if (self.encode(cmd,self.trace,first,count,show,0)) {
+            data=self.complete(cmd,1); self.dispatches+=1;
+        }
+        pop_pool(pool); return data;
+    }
+    fn frame_pass(cmd:ptr,stage:int32,src:int32) -> bool {
+        var first=0;
+        while (first<self.pixels) {
+            var n=self.pixels-first; if (n>65535*64) { n=65535*64; }
+            if (!self.encode(cmd,self.post,first,n,stage,src)) { return false; }
+            self.post_dispatches+=1; first+=n;
+        }
+        return true;
+    }
+    pub fn finish(smooth:bool,bloom:bool) -> ptr {
+        if (self.mapped || self.buffers.Len()!=7) { self.error="invalid Metal finish"; return Ptr.Null(); }
+        let pool=push_pool(); let cmd=get(self.queue,"commandBuffer"); var data=Ptr.Null();
+        var ok=true; var src=0;
+        if (smooth) {
+            ok=self.frame_pass(cmd,1,0) && self.frame_pass(cmd,2,1) && self.frame_pass(cmd,4,0);
+            src=1;
+        }
+        if (ok && bloom) { ok=self.frame_pass(cmd,8,src); }
+        if (ok && self.frame_pass(cmd,16,src)) { data=self.complete(cmd,6); }
+        pop_pool(pool); return data;
+    }
+    pub fn unmap() { self.mapped=false; }
+    pub fn close() {
+        self.unmap();
+        for i in 0..self.buffers.Len() { release(self.buffers.Get(i).handle); }
+        self.buffers.Clear();
+        release(self.trace); self.trace=Ptr.Null(); release(self.post); self.post=Ptr.Null();
+        release(self.queue); self.queue=Ptr.Null(); release(self.device); self.device=Ptr.Null();
+        if (!Ptr.IsNull(self.scratch)) { Ptr.Free(self.scratch); self.scratch=Ptr.Null(); }
+    }
+}
+pub fn idle() -> Compute {
+    return new Compute {device:Ptr.Null(),queue:Ptr.Null(),trace:Ptr.Null(),post:Ptr.Null(),scratch:Ptr.Null(),
+        buffers:List.New(),name:"",error:"",pixels:0,dispatches:0,post_dispatches:0,mapped:false};
+}

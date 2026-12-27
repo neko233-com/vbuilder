@@ -19,7 +19,7 @@
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。
 
-**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。「渲染」可选自动、CPU 或 GPU。两种后端均支持[透视镜头与景深](examples/lens.look.json)。GPU 可完成路径追踪、引导降噪、辉光和色调映射，支持预算内的 4K UHD；用 `vbuilder-cli agent devices --json` 查看可用显卡。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把节点底色、金属度和粗糙度保存到模型并导出 GLB。
+**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。「渲染」可选自动、CPU 或 GPU。两种后端均支持[透视镜头与景深](examples/lens.look.json)。GPU 可完成路径追踪、引导降噪、辉光和色调映射，支持预算内的 4K UHD；用 `vbuilder-cli agent devices --json` 查看可用显卡。Windows 使用 D3D11 计算，macOS arm64 新增 Metal 计算路径，待 Mac 真机验证。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把节点底色、金属度和粗糙度保存到模型并导出 GLB。
 
 **[跨网格转移与数值验收](docs/surface.md)**：`agent map` 先核对三角面与重心坐标，再转移权重、形态偏移和 UV。可按帧检查受保护表面、边长与面积变化、顶点间隙，无需出图。
 
@@ -169,7 +169,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 | 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
 | 导出格式 | GLB/glTF（PBR、蒙皮与动画）、BVH 动作、静态 FBX/DAE/USDA/OBJ/STL/PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV/贴图格式 |
 | 角色管线 | 128 条内置 clip、**外来骨架**重定向（`anim inject`）、蒙皮+动画 GLB 导出、任意导入 GLB 的 CPU LBS 预览、`anim check` 一致性门禁 | 无——只做静态 CSG | 完整骨骼/IK/约束栈、NLA、形态键 |
-| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光；另有 `agent look` [CPU / Windows GPU 路径追踪](docs/agent.md#look-and-brush) | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
+| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光；另有 `agent look` [CPU / GPU 路径追踪](docs/agent.md#look-and-brush) | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
 | 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 
 vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe，仅借鉴工作流。`bench/tasks/bob/` 保留了未改动的 Bob MIT 基准脚本（见 `bench/LICENSE.bob`）。单竖线 `|` 会被拒绝并提示使用 `|>`。
@@ -316,7 +316,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 ## 诚实的限制与未验证项
 
 - 渲染器是带着色的**软件光栅化器**：正交 Z-up 视图、Gouraud 顶点法线着色 + Blinn-Phong
-  式高光、渐变背景。另有独立 CPU / Windows GPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
+  式高光、渐变背景。另有独立 CPU / GPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
   材质预设只是着色偏色预设。
 - Motion 支持分层片段、局部姿势与双骨 IK，不包含通用曲线编辑器或任意约束栈。
   三角形、材质、碰撞、LOD 与帧耗预算仍需在目标游戏中验收。

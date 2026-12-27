@@ -21,7 +21,7 @@ four-influence skinning, pose constraints, timeline corrections and verified GLB
 
 **[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. The Agent edit carries UV seams, skin and morphs through each split.
 
-**[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches and paintable skin weights. In **Render** choose Auto, CPU or GPU. Both backends support [perspective and thin-lens focus](examples/lens.look.json). The GPU runs tracing, guided denoising, bloom and display grading up to 4K UHD within the scene budget. List compatible hardware with `vbuilder-cli agent devices --json`. Use **Nodes → Bake PBR** or [`material.bake_pbr`](docs/agent.md#bake-graph-factors) to keep graph color, metallic and roughness in GLB exports.
+**[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches and paintable skin weights. In **Render** choose Auto, CPU or GPU. Both backends support [perspective and thin-lens focus](examples/lens.look.json). The GPU runs tracing, guided denoising, bloom and display grading up to 4K UHD within the scene budget. List compatible hardware with `vbuilder-cli agent devices --json`. Windows uses D3D11 compute; the new macOS arm64 Metal backend awaits hardware validation. Use **Nodes → Bake PBR** or [`material.bake_pbr`](docs/agent.md#bake-graph-factors) to keep graph color, metallic and roughness in GLB exports.
 
 [Surface mapping and numeric QA](docs/surface.md): transfer skin, shape offsets and UVs between
 different meshes. Check unedited vertices, deformation and clearance over a take without rendering.
@@ -189,7 +189,7 @@ when deriving pivots; side detection is name-based.
 | Editor tooling | Built-in `fmt`, `symbols`, `lsp --stdio` + VS Code `.vsix` | Script files + CLI | Native full DCC UI |
 | Export formats | GLB/glTF (PBR, skinned + animated), BVH motion, static FBX/DAE/USDA/OBJ/STL/PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs, textures |
 | Character pipeline | 128 built-in clips, retargeting to **foreign** skeletons (`anim inject`), skinned+animated GLB export, CPU LBS preview of any imported GLB, `anim check` conformance gate | none — static CSG only | Full armature/IK/constraint stack, NLA, shape keys |
-| Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer; separate [CPU / Windows GPU path tracer](docs/agent.md#look-and-brush) via `agent look` | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
+| Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer; separate [CPU / GPU path tracer](docs/agent.md#look-and-brush) via `agent look` | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | CLI / JSON output | Operator / Python automation |
 
 vbuilder-pipe is **not** compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are product
@@ -367,7 +367,7 @@ verifies GLB structure and sampled character deformation without changing the en
 
 - The renderer is a shaded **software rasterizer** with orthographic Z-up views, Gouraud
   vertex-normal shading plus a Blinn-Phong-style specular term and a gradient backdrop. It is
-  separate from the CPU / Windows GPU path tracer (`agent look`). There is no transparency / refraction; the `glass`
+  separate from the CPU / GPU path tracer (`agent look`). There is no transparency / refraction; the `glass`
   material preset is a tinted shading preset only.
 - Motion supports layered strips and two-bone IK, not a full graph editor or arbitrary constraint stack. Validate asset budgets, physics, LODs and shading in your game.
 - BSP CSG works by plane splitting on each mesh. Exact coplanar touching faces can produce

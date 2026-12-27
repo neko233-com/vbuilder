@@ -20,7 +20,7 @@ Blender capability vs vbuilder (native | partial | missing)
 | Texture painting / images | Image textures, baking | partial | Material slots, image links, UV paint, texture baking and procedural patterns | No animated texture delivery |
 | Viewport shading | Solid / Material / Rendered (EEVEE) | native | Studio, Material, Solid, Wire; CPU rasterization + DX12/Metal presentation and depth picking | Interactive human GUI |
 | Headless previews | Background render | native | zero-GPU orthographic Z-buffer Gouraud renderer (PNG, iso/front/quad) + MCP image block | Fast, deterministic, no GPU dependency |
-| Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | partial | agent look: CPU and Windows GPU BVH tracing, area shadows, secondary rays and five passes | Ortho and thin-lens perspective, guided denoising; opaque only, no Metal path tracer |
+| Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | partial | agent look: CPU, D3D11 and Metal BVH tracing, area shadows, secondary rays and five passes | Ortho and thin-lens perspective, guided denoising; opaque only, Metal hardware validation pending |
 | EEVEE / realtime PBR | EEVEE Next | partial | Native raster viewport, PBR factors and BlackEngine comparison profile | No EEVEE shader pipeline |
 | Compositor / color management | Compositor nodes, OCIO/AgX | partial | Linear exposure, bloom, saturation, vignette, fitted tone curve, display contrast and sRGB output | Fixed stage order, no OCIO |
 | Rigging / armatures / skinning | Armature, bones, weight paint | native | Rig build, GLB skin, retarget, pose and limb IK, paint/erase/smooth/lock and heatmap | Export edited weights as a new validated binding |
