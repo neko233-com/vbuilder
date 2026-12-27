@@ -26,6 +26,8 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 ## Guarded mesh revisions
 
+`mesh.circle`, `mesh.space` and `mesh.straighten` are [Agent plan operations](agent.md#loop-tools), not new pipeline syntax. The desktop and Agent both encode their result with the existing `mesh_patch` stage. Neither glass appearance nor `--ui-map` capture metadata is part of a scene file.
+
 `mesh |> mesh_patch(sha256)` applies the inert `#@vpatch1 <sha256> <payload>` record in this
 document. [Agent edits](agent.md) generate these records. The outer SHA-256 hashes the ASCII payload;
 the first 64 characters pin the upstream VBM1 binary at author scale. Mode D carries sorted,

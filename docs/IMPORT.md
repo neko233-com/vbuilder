@@ -92,7 +92,7 @@ missing node or accessor fails instead of producing a silently broken GLB.
 - **UV/texture scope for this pipeline.** `anim check/inject/preview` pass source UVs and textures through
   untouched and never sample textures in the preview renderer. vbuilder can author/unwrap UVs via
   `uv()` and the Agent `uv.*` seams/islands/packing/lightmap tools ([uv-tools.md](uv-tools.md)); there is
-  no desktop 2D UV editor and no texture baking.
+  a [desktop island editor](studio.md), but no freehand seam drawing or texture baking in this importer.
 - **Morph scope.** `anim inject` neither creates nor edits morph targets; editable projects support
   corrective shape animation through the Morph module ([morph.md](morph.md)). Blend trees are out of
   scope for this pipeline.

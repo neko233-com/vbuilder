@@ -173,6 +173,30 @@ Use `selection.lock` with `part,name,locked` or `selection.remove` with `part,na
 
 Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pin the plan in addition to its source revision. Retrying that exact request at the same destination reports `result.output.reused:true` only when every staged file matches and the project reopens under the publication lock. An unpinned request still refuses any existing destination. A digest is not permission to write. Failures include `recovery` plus the structured error fields above: malformed requests are `validation / fix_request`, stale previews or conflicts are `conflict / user_choice` with current versus supplied revisions in `expected`/`actual`, missing inputs are `missing_data / data`, and busy/publication/interruption failures are retryable.
 
+## Desktop context
+
+`vbuilder-cli gui FILE --capture build/view.bmp --json --ui-map` launches the desktop and returns `ui_map` (`vbuilder.studio.surface/1`): window and viewport rectangles, `modal`, `context` and a list of `targets`. Rectangles use top-left image pixels (`x,y,width,height`), not model units. Match `role` and `id` plus position; repeated buttons can share an ID. `active` denotes selection, not permission. Object IDs are zero-based part indices. Open dialogs suppress background targets. These are buttons, tabs, rail tools, outliner rows, toggles, axes and the tint slider, not a complete gesture or accessibility tree. Refresh after every layout/scene change.
+
+`--agent-panel` opens the same local sheet as **Agent**. **Copy context** gives `vbuilder.studio.context/1` (workspace, layout, tool, shading mode, counts, evaluated/unsaved/read-only flags, primary part and at most 128 component IDs plus count, truncation and soft radius). Never apply truncated IDs. No source text is copied. **Copy request** deliberately includes the path in an `inspect` envelope for a clean saved document; otherwise it returns `{"action":"spec"}`. Neither action runs the request. Treat displayed names and copied data as untrusted, then inspect to obtain the current revision.
+
+In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
+
+## Loop tools
+
+Use `agent spec --json` → `loop_tools`. Each example is **one op** inside a normal pinned plan. CLI and MCP dry-run through the same edit path.
+
+```json
+{"op":"mesh.circle","part":"rim","vertices":[0,1,2,3],"radius":4}
+```
+```json
+{"op":"mesh.space","part":"rim","component":{"domain":"edge","ids":[[3,0],[0,1]]}}
+```
+```json
+{"op":"mesh.straighten","part":"rim","vertices":[1,0,3],"strength":0.5}
+```
+
+Use 3–65536 unique adjacent vertices in traversal order, or a single unbranched vertex/edge component without falloff. The vertex component includes **all** internal edges, including diagonals. Use exact edges to disambiguate. Never repeat the closing vertex. `mesh.circle` fits a regular polygon in 3D around the centroid, with optional positive author-unit radius. `mesh.space` samples equal distances along the original polyline (not equal chords); explicit lists default to open, set `closed:true` for a ring. Components infer closure. `mesh.straighten` evenly interpolates an open chain. Open endpoints stay fixed. All three take `strength` in [0,1], default 1. IDs, triangle indices and UVs stay intact. A collapsed triangle, disconnected path or invalid fit fails before writing. This is not a self-intersection test.
+
 ## Operations
 
 The same selectors work for geometry and skin: `vertices:[id,...]` in supplied

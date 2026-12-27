@@ -32,6 +32,10 @@
 官方演示固定为成年长身角色 **露弥 · 星图**。[动画 GLB](demo/models/lune.glb) · [分层源场景](examples/characters/lune.vbuilder) · [角色档案与复现](docs/lune.md) · [建模 Skill](skills/anime-character/SKILL.md)。
 74 个带 UV 的编辑层、56,420 个三角形、25 个关节、128 段烘焙动作。Q 版仅通过 `--preset chibi` 或手动选择打开。
 
+原生桌面采用悬浮工具栏、实时背景采样和可调玻璃浓度。**编辑网格 → 修改** 支持成环、等距和拉直，与 [Agent 计划](docs/agent.md#loop-tools) 共用实现。点 **Agent** 可复制本地上下文或只读请求；`vbuilder-cli gui --capture build/layout.bmp --json --ui-map` 同时返回该帧控件位置。
+
+左下角切换 UV 岛编辑（展开、点选、变换、打包、撤销）和骨架工作区（骨骼检查、姿势、双骨 IK 蒙皮预览）。这些是原生内置工具，不代表已兼容全部 DCC 功能或插件。
+
 ![深色工作区与角色视图](demo/screenshots/studio.png)
 
 ```powershell

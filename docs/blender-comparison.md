@@ -9,10 +9,10 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Boolean CSG | Boolean modifier (Exact) | native | union, cut, intersect (BSP + T-junction repair) | Deterministic; overlap by epsilon; strict watertight gate |
 | Parametric modeling | Geometry Nodes / drivers | native | vbuilder-pipe let bindings + |> pipelines + --set / precise patch | Human GUI inspector & agent scene_state/patch target exact lines |
 | Modifiers / array / mirror | Array, Mirror, Bevel, Solidify, Subdivision, Smooth, Decimate | native | mirror, mirror_both, array, radial, bevel, inset, subdivide, smooth, decimate, hollow/solidify, weld, recalc | Desktop stage toggles and arrays; linked data needs an Agent plan |
-| Edit-mode mesh ops | Extrude/inset/loop-cut/knife/bevel/smooth | native | Component selection, extrusion, inset, loop cuts, knife, bevel, welded edits and paired triangles | Deterministic code-driven topology, no interactive BMesh |
+| Edit-mode mesh ops | Extrude/inset/loop-cut/knife/bevel/smooth | native | Component selection, extrusion, inset, loop cuts, knife, bevel, welded edits, paired triangles and circle/space/straighten loops | Deterministic code-driven topology, no interactive BMesh |
 | Curve / Bezier / text | Curves, bevel depth, 3D Text | partial | sweep(profile, path) tube along 3D polyline; revolve(profile) lathe; animation CurveEdit cubic Bezier/Hermite data kernel | No editable modeling Bezier spline or font text; polyline sweep is watertight; no full desktop graph editor UI |
 | Sculpting / remesh / voxel | Sculpt brushes, Voxel Remesh, QuadriFlow | partial | sculpt_region soft selections, connected islands, mirrored transforms, hash-guarded agent edits | Static voxel remesh is separate; no full freehand sculpt workspace |
-| UV unwrapping / editing | Smart UV, seams, UV editor | partial | uv(padding) box projection + Agent seams/islands/density/packing/lightmaps (TEXCOORD_0/TEXCOORD_1) | No desktop 2D seam/UV editor; CLI/Agent data tools documented in docs/uv-tools.md |
+| UV unwrapping / editing | Smart UV, seams, UV editor | partial | uv(padding) box projection + Agent seams/islands/density/packing/lightmaps (TEXCOORD_0/TEXCOORD_1) | Desktop UV island picking, transforms, unwrap and pack; no interactive seam drawing; CLI/Agent data tools documented in docs/uv-tools.md |
 | Materials / PBR | Principled BSDF, node graphs | partial | material() presets + explicit RGB/metallic/roughness embedded in GLB; .blend Principled BSDF/node graph import | No vbuilder node editor; imported .blend node graphs extract Principled factors and image links |
 | Shader node editor | Full procedural node network | not-goal | - | Not planned |
 | Texture painting / images | Image textures, baking | partial | Material slots, image links, UV paint and texture baking | No live node graph or animated texture delivery |
@@ -21,7 +21,7 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | not-goal | - | Software rasterizer is explicitly not a raytracer |
 | EEVEE / realtime PBR | EEVEE Next | not-goal | - | Fixed orthographic BlackEngine comparison profile, not EEVEE |
 | Compositor / color management | Compositor nodes, OCIO/AgX | not-goal | - | Not planned |
-| Rigging / armatures / skinning | Armature, bones, weight paint | native | rig.json joints/sockets + rig build/check/import + GLB skin/pose/retarget | No interactive weight paint brush |
+| Rigging / armatures / skinning | Armature, bones, weight paint | native | rig.json joints/sockets + rig build/check/import + GLB skin/pose/retarget + interactive pose and limb IK previews | No interactive weight paint brush |
 | Keyframe animation / NLA | Timeline, fcurves, constraints | partial | Motion strips, masks, crossfades, bone keys, events, 128 procedural clips plus JSON packs, GLB/glTF, BVH, PNG sequences, GIF; timeline IK/pose constraints/spring bake; CurveEdit kernel; .blend sampled Action layers and NLA stacks | Chain IK, pose constraints and spring baking; Blender IK/Spline IK and B-Bone snapshots, slot-scoped tracks and scale companions; no full graph editor |
 | Physics / cloth / fluid / particles | Rigid body, Mantaflow, Geometry Nodes sims | partial | Pattern sewing, draped meshes, secondary motion, runtime collider tags and deterministic Film particles (CPU) | No general self-collision or fluid simulation |
 | Grease Pencil / 2D animation | Grease Pencil | not-goal | - | Out of scope |
@@ -29,11 +29,11 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Audio / Video editing | Sequencer strips, audio | not-goal | - | Out of scope |
 | Scripting API | In-process scripting | native | .wang generators and add-ons, vbuilder-pipe scene data | No separate DCC runtime required |
 | Plugin system | Python add-ons | native | OpenIDEA-inspired .wang / WASM plugins, capability consent ledger, git/HTTP install | 4 bundled Blender-style add-ons + plugin install/update/uninstall + enable/disable |
-| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | native | vbuilder-cli addon list|info|run|catalog: quick_hardsurface, blender_lod_chain, blender_character_sockets, blender_modifier_stack | Native .wang hot-reload add-ons with hotkeys, panels, templates and MCP tools |
+| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | partial | vbuilder-cli addon list/info/run/catalog: quick_hardsurface, blender_lod_chain, blender_character_sockets, blender_modifier_stack | Native .wang tools and built-in loop operations; no arbitrary Blender plug-in compatibility |
 | Agent CLI | blender --background --python script.py | native | eval/verify/trace/inspect/convert/patch/session/plugin/addon --json; deterministic exit codes + schemas | First-class headless contract |
 | Agent MCP | third-party bridges | native | built-in stdio MCP (NDJSON), scene_state, precise patch, addon_* + plugin tools + contributed mcpTools | Native, no bridge process |
 | Precise modification | Data lookup by name | native | semantic locators (let/part/stage/check/line) + base_rev CAS + exact diff + GUI line hints | Pick a named part to locate its source |
-| Human ↔ agent coexistence | file save conflicts / manual merge | native | session rev + sha256 + NDJSON journal; GUI reload and conflict-safe automatic saving; E_CONFLICT on stale patch | Designed for shared editing |
+| Human ↔ agent coexistence | file save conflicts / manual merge | native | session rev + sha256 + NDJSON journal; GUI reload and conflict-safe automatic saving; E_CONFLICT on stale patch | Local Agent handoff and opt-in capture hit map; no remote control |
 | Geometry verification | manual/manifold add-on | native | finite, degenerate, watertight, non-manifold, consistent winding, volume, genus, components, mesh_hash, check rules | Strict gate before any export write |
 | Pipeline debugging | modifier stack toggles | native | trace --until-stage / --dump-dir; per-stage bbox/volume/watertight/mesh_hash | Bisect geometry defects deterministically |
 | Version control friendliness | .blend binary diff | native | plain-text .vbuilder scripts + JSON manifests/journals | git diff / git review of geometry changes |
@@ -44,8 +44,8 @@ Blender capability vs vbuilder (native | partial | not-goal)
 | Units / scale | metric/imperial + unit scale | native | units(m|cm|mm), --export-scale, asset.extras.unit_scale | Deterministic conversion |
 | Scale / performance | C++/Python hybrid, heavy scenes | partial | pure-Wang native AOT; O(n²)-ish BSP CSG; 10k tris render ~127 ms | Fine for CAD-scale parametric parts; not million-poly scanned meshes |
 
-Intent: replace Blender for deterministic, code-driven parametric CAD-mesh asset creation,
-human GUI inspection + agent loops; leave sculpting/NLA/raytracing/video to DCCs.
+Native denotes a built-in workflow, not full product or plugin parity.
+This inventory is not an exhaustive feature list or a percentage of Blender or Maya.
 
 ## Capability fact audit
 

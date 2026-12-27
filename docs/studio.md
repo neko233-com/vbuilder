@@ -10,6 +10,19 @@
 
 **Reference** 打开独立 PNG，支持 Wipe、Ghost、Only、Off、Shift 拖动和 Shift 滚轮。先做[单帧评审](art-review.md)，未通过不继续。Motion 的 **Timeline** 打开工程内或自选时间轴，**New take** 从动作库新建独立文件。片段叠加、自动关键帧、撤销重做、热加载、引擎检查机位见[时间轴](timeline.md)；手脚目标见[双骨 IK](ik.md)。
 
+## 悬浮工具与 Agent 协作
+
+布局视图左侧的选择、移动、旋转、缩放及建模工具可悬停查看名称和快捷键。左下角可切换建模、UV、骨架和四视图。设置中的「玻璃浓度」可点击或拖动：0 为最透明、100 关闭背景采样；应用后保存到 `preferences.json` 的 `glass_tint`，旧配置默认 38。已配置时 Esc 放弃预览。此效果只用于桌面，不进入模型导出或离线渲染。
+
+选中可编辑零件 → 左栏「网格编辑」→ 点左栏的「点」切换到「边」 → Shift 追加一条连续边链或边环，关闭衰减，在修改页使用成环、等距或拉直。成环要闭合，拉直要开放，不支持分叉路径；失败查看底部原因，成功可撤销和重做。三角化平面建议精确选边，避免选点时自动包含对角线。
+
+顶部 Agent 按钮打开本地交接面板，不连接网络。点「复制上下文」或 Ctrl+C 复制当前状态；「复制请求」为可检查的已保存文件生成含文件路径的只读 inspect 请求，其余情况生成 spec。发送前自行核对内容。也可用 `--agent-panel` 打开，截图加 `--json --ui-map` 可得到[控件坐标与状态](agent.md#desktop-context)。
+
+### UV 和骨架工作区
+
+- **UV**：点左右箭头换部件。点「智能 UV」生成或重新展开，点图中的三角面选岛（叠放时重复点击轮选），也可用岛序号旁的箭头切换。蓝色为当前岛，开启接缝时以金色高亮边界。可调 UV 步长、平移、绕包围盒中心旋转和缩放、整层打包。变换使用 Agent 的 `uv.transform`，与智能展开、打包一样写入可撤销的网格修订。导入只读模型仅供查看；带绑定、受保护数据或关联层的修改请走 Agent。单部件显示上限 25 万三角面。
+- **骨架**：角色和已关联绑定优先使用工作区绑定，其余模型需点击「绑定预览」。可在骨骼列表滚动和点选关节、切换局部与世界坐标、旋转或重置姿势，创建四肢 IK，拖动目标或极向手柄，切换权重观察蒙皮变化。IK 使用匹配关节命名的两段链，拖动松开后求解。没有打开时间线时为本地临时预览。已打开时间线时可显式把姿势或 IK 写入当前时间线，再按正常流程保存。预览不等于重写绑定文件。
+
 ## 第一次使用
 
 首次正常启动会出现操作习惯选择器。默认简体中文，Tab 或语言两侧的箭头切换至 English。用 1–7 选择键位，Enter 确认。之后点击 Settings（设置）或按 Ctrl+, 重新选择；已配置时 Esc 放弃未应用的选择。安装或删除文件是独立操作，不受取消设置影响。桌面启动参数只影响此次会话，除非在设置中确认。
@@ -170,7 +183,7 @@ $cli = './build/bin/vbuilder-cli'
 
 测试从 `StudioDefaults.chinese()` 提取全部 288 个英文消息键，在 0.875/1.0/1.25/1.5/2.0 多档缩放下验证全部标签无截断、无单词溢出；按钮/标签组按多档缩放打包验证零重叠；长句换行不超过 `hint_max_lines=4` 且行高预算一致；所有重点前景/背景对比度通过。
 
-**接入状态（本批已接线）**：`StudioUi` 创建时加载 `DesignTokens.at_scale(1.0)`，通过 `color_token()` 将 header/footer/panel/panel_alt/surface/accent/selection/warning/danger 等令牌实际用于标题栏、工具栏、侧栏、标签页、按钮、场景树和新增面板的绘制；`ui_scale_set(scale)`（`GuiApp --ui-scale N`，范围 0.5..4.0）重建缩放的排版/间距/布局视图，侧栏宽度、footer 高度和 viewport header 由缩放后的 `layout` 令牌驱动。`design_snapshot()` 暴露实际应用的 scale、颜色、侧栏/页脚尺寸与 label 字号。诚实边界：字号令牌驱动新面板与状态数据，但既有按钮/文字仍按原像素网格绘制（未做逐像素字体渲染）；模糊/遮罩令牌仍为数据字段，原生窗口未执行实时背景模糊；缩放后部分固定像素按钮宽度没有全部按排版角色重排。
+**接入状态（本批已接线）**：`StudioUi` 创建时加载 `DesignTokens.at_scale(1.0)`，通过 `color_token()` 将 header/footer/panel/panel_alt/surface/accent/selection/warning/danger 等令牌实际用于标题栏、工具栏、侧栏、标签页、按钮、场景树和新增面板的绘制；`ui_scale_set(scale)`（`GuiApp --ui-scale N`，范围 0.5..4.0）重建缩放的排版/间距/布局视图，侧栏宽度、footer 高度和 viewport header 由缩放后的 `layout` 令牌驱动。`design_snapshot()` 暴露实际应用的 scale、颜色、侧栏/页脚尺寸与 label 字号。原生端 `StudioInk` 缓存系统字形，`GlassRaster` 在悬浮层下采样、模糊并混合背景；`glass_tint=100` 改用不透明底色。部分固定像素控件尚未按缩放后的排版角色自动重排，模糊半径和阴影仍由合成器实现控制。
 
 ## 过时能力说明更正（VB-050）
 
@@ -178,7 +191,7 @@ $cli = './build/bin/vbuilder-cli'
 
 - **IK 与约束**：上文“未包含 IK/足底锁定”只适用于 128 段内置程序化动作库本身。时间轴与 Agent 编辑已支持双骨 IK、`anim.chain_ik`、姿势约束、单平面 `anim.ground` 与弹簧次级运动（见 [双骨 IK](ik.md)、[姿势与约束](pose-constraints.md)）；没有的是完整桌面 IK 操纵器控件（本批只补齐曲线/动作条/洋葱皮面板状态与简化绘制）。
 - **曲线编辑**：`CurveEdit` 已提供有理帧率、step/linear/cubic Bezier/Hermite 采样、自动手柄、关键帧增删/移动/减键、dope-sheet 摘要、轨迹采样与 onion frames 数据内核（见 [curve-edit](curve-edit.md)）；桌面已接入 Dope Sheet / Graph Editor 交互状态（见下节），但尚未实现完整像素级贝塞尔切线拖拽画布。
-- **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；没有的是桌面二维 UV 编辑窗口。
+- **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；桌面二维工作区现可选岛、变换、展开与打包，尚无手绘接缝。
 - **FBX / glTF 交换**：`anim bake -o out.fbx` 已写出骨骼 FBX 7.4 ASCII 子集（见 [fbx-skel](fbx-skel.md)）；静态 FBX/DAE/USDA/OBJ/STL/PLY 网格可通过 `assets import` 导入，可编辑 GLB/glTF（含显式外置 BIN/图片侧车）通过 `project import`/`agent import` 导入（见 [skin-import](skin-import.md)、[gltf-scene](gltf-scene.md)）；仍不提供骨骼 FBX 导入或通用 USD 场景管线。
 - **形态键**：可编辑工程支持校正形态键（见 [morph](morph.md)），但内置动作库与 `anim inject` 不生成/混合形态键或混合树。
 

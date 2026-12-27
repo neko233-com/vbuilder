@@ -39,6 +39,10 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 **Lune / Star Atlas** is the permanent full-size demo. [Animated GLB](demo/models/lune.glb) · [Editable scene](examples/characters/lune.vbuilder) · [Character guide](docs/lune.md) · [Modeling skill](skills/anime-character/SKILL.md).
 74 UV-mapped layers, 56,420 triangles, 25 joints, 128 baked clips. Use `--preset chibi` only to open the optional miniature.
 
+The desktop uses a floating tool rail, scene-sampled glass and adjustable tint. In **Edit mesh → Modify**, reshape a single path with **Circle**, **Space evenly** or **Straighten**. The same operations are available through [agent plans](docs/agent.md#loop-tools). **Agent** copies a local context or read-only request; `vbuilder-cli gui --capture build/layout.bmp --json --ui-map` returns hit rectangles for that frame.
+
+The bottom workspace switch opens a UV island editor (unwrap, pick, transform, pack, undo) and a rig inspector with pose and two-bone IK skin previews. These are focused built-ins, not full DCC or plug-in compatibility.
+
 ![Native layout](demo/screenshots/studio.png)
 
 ```powershell

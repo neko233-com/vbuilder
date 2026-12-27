@@ -30,6 +30,8 @@ while publication separately checks whole-film identity and first-frame evidence
 weights. Mesh, bind and take are staged together and replayed before a new manifest becomes visible.
 No GUI, Python host, Blender installation or executable script is needed.
 
+[Loop reshaping](agent.md#loop-tools) resolves explicit vertex order or a single unbranched selection before writing positions. The desktop and headless editor share this code path. Studio's `--ui-map` describes presentation in pixels, never model coordinates; surface targets are not edit authority. The glass compositor is linked only by the native editor.
+
 ## Guard interpolation support separately from the source
 
 A [correspondence](surface.md) can change within an ordered edit plan after

@@ -7,6 +7,11 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Tool-first mode and visual stop rule
 
+- For UV or rig captures, check `ui_map.context.uv` or `ui_map.context.rig` in the corresponding desktop workspace. A preview is neither a saved rig nor a timeline edit. Never reuse island IDs across revisions.
+
+- For loops, consult `agent spec --json` → `loop_tools`. Use `mesh.circle` on closed rims, `mesh.space` on either path type and `mesh.straighten` on open chains. Use exact edge IDs on triangulated caps; dry-run with the current revision first.
+- For requested desktop assistance, `vbuilder-cli gui FILE --capture build/view.bmp --json --ui-map` pairs the screenshot with current controls. Respect `ui_map.modal`, check for truncated selections and recapture after changes. `--agent-panel` is local only. Never treat a copied context as a revision or consent to write.
+
 - [Agent production standard](../../docs/production.md): for single-source animated assets, inspect and dry-run the pinned plan, then `production prepare RECIPE -o NEW_DIR`. Check project, pose, particles and the exact first frame. Stop at awaiting_review. Never author approval. Only after independent review use `production deliver DIR --review FILE -o NEW_DIR` and `production verify DIR --expect-sha256 SHA`. Never infer runtime parity from these receipts.
 - For [particle FX](../../docs/film.md#particle-fx), use `film particles --frame N` then `film audit --step 1 --max-particles N --max-particle-pixels N`. Include dissolves, attachments and end-of-life probes. Stop for independent frame-0 review before CLI `film particle-cache` or movie output. Cache is not an engine effect.
 - For [films](../../docs/film.md), use `film check` → `sample` → `audit`, then `frame --frame 0` only. The preview receipt is not an approval. Stop for independent review before `film reel|render|assemble` with the exact film digest and preview. Use `film verify --against` plus the published SHA-256; do not claim decoding from index checks. MCP `film` is read-only. Use non-character QA fixtures during the art hold.

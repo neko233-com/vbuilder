@@ -208,7 +208,7 @@ malformed hierarchies, channels or motion rows fail with `E_INPUT`.
   not bake IK or foot locking. IK is available on editable timelines and Agent edits instead: two-bone
   `ik` constraints in `vbuilder.timeline/1` plus baked chain IK, pose constraints, single-plane ground
   contact and spring secondary motion ([ik.md](ik.md), [pose-constraints.md](pose-constraints.md)).
-  There is no interactive desktop IK controller or full graph editor UI, but `CurveEdit` provides the
+  The [desktop rig workspace](studio.md) has interactive two-bone limb targets and poles. There is no full graph editor UI, but `CurveEdit` provides the
   animation curve/Bezier-handle, dope-sheet summary and onion-frame data kernel ([curve-edit.md](curve-edit.md)).
 - No blend trees or root-motion extraction; engine-side state machines are expected to pick clips by
   name. Corrective morph targets are supported on editable projects through the Morph module

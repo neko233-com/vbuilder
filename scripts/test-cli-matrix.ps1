@@ -715,9 +715,18 @@ if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $cap = Join-Path $workRoot 'gui-inspector.bmp'
     $gRes = Invoke-C @('examples/bracket.vbuilder','--capture',$cap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI inspector tab capture' ($gRes.rc -eq 0 -and (Test-Path -LiteralPath $cap) -and (Get-Item -LiteralPath $cap).Length -gt 10000) $gRes.out
-    $shot = Invoke-C @('--capture',$cap,'--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $shot = Invoke-C @('--capture',$cap,'--json','--ui-map') -TimeoutOverrideSec 60 -Exe $guiBin
     $report = Parse-JsonSafe $shot.out
     Add-Check 'desktop default Layout and Studio shading' ($shot.rc -eq 0 -and $report.workspace -eq 'Layout' -and $report.shading -eq 'studio' -and $report.parts -gt 20) $shot.out
+    Add-Check 'desktop sampled glass and opt-in surface map' ($report.glass_layers -ge 3 -and $report.ui_map.schema -eq 'vbuilder.studio.surface/1' -and $report.ui_map.targets.id -contains 'Agent' -and $report.ui_map.targets.id -contains 'mesh' -and $report.ui_map.context.parts -eq $report.parts) $shot.out
+    $panel = Invoke-C @('gui','examples/quad_plate.vbuilder','--gui-exe',$guiBin,'--agent-panel','--capture',$cap,'--json','--ui-map') -TimeoutOverrideSec 60
+    $surface = (Parse-JsonSafe $panel.out).ui_map
+    Add-Check 'CLI forwards local Agent panel without background controls' ($panel.rc -eq 0 -and $surface.modal -eq 'Agent' -and $surface.targets.Count -eq 3 -and $surface.targets.id -contains 'Copy request' -and $surface.targets.id -notcontains 'Save') $panel.out
+    $atlas = Invoke-C @('examples/beacon/beacon.vbuilder','--workspace','uv','--capture',$cap,'--json','--ui-map') -TimeoutOverrideSec 60 -Exe $guiBin
+    $surface = (Parse-JsonSafe $atlas.out).ui_map
+    Add-Check 'desktop UV workspace exposes actual islands' ($atlas.rc -eq 0 -and $surface.context.uv.islands -gt 0 -and $surface.targets.id -contains 'atlas') $atlas.out
+    $invalidMap = Invoke-C @('--ui-map','--json') -Exe $guiBin
+    Add-Check 'desktop rejects map without capture' ($invalidMap.rc -eq 2) $invalidMap.out
     $shot = Invoke-C @('examples/game.vproject','--anim','walk','--time','0.28','--bones','--ortho','--no-grid','--shading','wire','--capture',$cap,'--json') -TimeoutOverrideSec 60 -Exe $guiBin
     $report = Parse-JsonSafe $shot.out
     Add-Check 'desktop .vproject, skeletal pose, projection, wire and grid flags' ($shot.rc -eq 0 -and $report.workspace -eq 'Motion' -and $report.clip -eq 'walk' -and $report.time -eq 0.28 -and $report.bones -and !$report.perspective -and !$report.grid -and $report.shading -eq 'wire') $shot.out

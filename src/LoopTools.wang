@@ -1,0 +1,209 @@
+// Non-destructive loop reshaping. No welding: coincident vertices can be
+// different seams. Resolve the full path before moving a single vertex.
+import "Core.wang" as v;
+import "EditJson.wang" as j;
+import "AgentSelect.wang" as sel;
+import "ComponentGraph.wang" as graph;
+
+pub fn known(name:string) -> bool {
+    return name=="mesh.circle" || name=="mesh.space" || name=="mesh.straighten";
+}
+
+pub fn catalog() -> json {
+    return Json.Parse(r#"{
+        "selection":"vertices in connected path order OR one connected vertex/edge component without falloff",
+        "strength":{"type":"number","minimum":0,"maximum":1,"default":1},
+        "mesh.circle":{"closed":true,"radius":"optional positive author units; otherwise best-fit","example":{"op":"mesh.circle","part":"rim","vertices":[0,1,2,3],"strength":1}},
+        "mesh.space":{"closed":"optional boolean for vertices, inferred for components","example":{"op":"mesh.space","part":"rim","component":{"domain":"edge","ids":[[2,1],[0,1]]}}},
+        "mesh.straighten":{"closed":false,"example":{"op":"mesh.straighten","part":"rim","vertices":[0,1,2]}}
+    }"#);
+}
+
+class Path {
+    ids:List<int32>; targets:List<v.V3>; closed:bool; first:List<int32>; second:List<int32>;
+    fn link(a:int32,b:int32) -> bool {
+        if (self.first.Get(a)<0) { self.first.Set(a,b); return true; }
+        if (self.second.Get(a)>=0 || self.first.Get(a)==b) { return false; }
+        self.second.Set(a,b); return true;
+    }
+
+    // Edge selections define the exact route; induced vertex subgraphs
+    // reject branches rather than guess which way to cross a triangulated cap.
+    fn components(m:v.Mesh,g:graph.Graph,s:sel.Selection) -> string {
+        let domain=j.text(s.component,"domain");
+        if (domain!="vertex" && domain!="edge") { return "expected vertex or edge component"; }
+        for i in 0..m.vcount() { self.first.Push(-1); self.second.Push(-1); }
+        if (domain=="edge") {
+            let edges=Json.Get(s.component,"ids");
+            for i in 0..Json.Len(edges) {
+                let e=g.parse_edge(j.row(edges,i));
+                if (e<0) { return "invalid edge"; }
+                let a=g.a.Get(e); let b=g.b.Get(e);
+                if (!self.link(a,b) || !self.link(b,a)) { return "branched or repeated edge"; }
+            }
+        } else {
+            for i in 0..s.ids.Len() {
+                let a=s.ids.Get(i); let adjacent=g.incident.Get(a);
+                for k in 0..adjacent.Len() {
+                    let b=g.opposite(adjacent.Get(k),a);
+                    if (s.active.Get(b) && !self.link(a,b)) { return "branched path: select the exact edges"; }
+                }
+            }
+        }
+        var start=m.vcount(); var endpoint=m.vcount(); var ends=0;
+        for k in 0..s.ids.Len() {
+            let id=s.ids.Get(k);
+            if (id<start) { start=id; }
+            if (self.first.Get(id)<0) { return "isolated vertex in path"; }
+            if (self.second.Get(id)<0) {
+                if (id<endpoint) { endpoint=id; }
+                ends+=1;
+            }
+        }
+        if (ends!=0 && ends!=2) { return "expected one connected path"; }
+        self.closed=ends==0;
+        if (ends==2) { start=endpoint; }
+        var previous=-1; var cursor=start;
+        for i in 0..s.ids.Len() {
+            if (cursor<0 || (i>0 && cursor==start)) { return "disconnected path"; }
+            self.ids.Push(cursor);
+            var next=self.first.Get(cursor); let other=self.second.Get(cursor);
+            if (next==previous || (i==0 && self.closed && other<next)) { next=other; }
+            previous=cursor; cursor=next;
+        }
+        if ((self.closed && cursor!=start) || (!self.closed && cursor>=0)) { return "invalid loop"; }
+        return "";
+    }
+
+    fn read(m:v.Mesh,op:json,name:string) -> string {
+        let selection=sel.vertices(m,op);
+        if (selection.error!="") { return selection.error; }
+        if (selection.ids.Len()<3 || selection.ids.Len()>65536) { return "select 3..65536 distinct path vertices"; }
+        let g=graph.graph(m);
+        if (Json.Has(op,"component")) {
+            if (Json.Has(Json.Get(op,"component"),"falloff")) { return "loop tools require hard selection"; }
+            let error=self.components(m,g,selection);
+            if (error!="") { return error; }
+        } else {
+            self.closed=name=="mesh.circle";
+            for k in 0..selection.ids.Len() { self.ids.Push(selection.ids.Get(k)); }
+        }
+        if (Json.Has(op,"closed")) {
+            if (Json.Type(Json.Get(op,"closed"))!="bool") { return "closed must be boolean"; }
+            if (Json.Has(op,"component") && self.closed!=j.flag(op,"closed")) { return "closed conflicts with selected path"; }
+            self.closed=j.flag(op,"closed");
+        }
+        if (name=="mesh.circle" && !self.closed) { return "circle needs a closed loop"; }
+        if (name=="mesh.straighten" && self.closed) { return "straighten needs an open chain"; }
+        for i in 0..self.ids.Len() {
+            if (i==0 && !self.closed) { continue; }
+            let a=self.ids.Get((i+self.ids.Len()-1)%self.ids.Len()); let b=self.ids.Get(i);
+            if (g.edge(a,b)<0) { return "path vertices are not joined by an edge"; }
+            if (!(v.vLen(v.vSub(m.pt(a),m.pt(b)))>1e-10)) { return "zero length path edge"; }
+        }
+        return "";
+    }
+
+    // Least-squares regular polygon, with the first harmonic fixing the
+    // orientation in 3D. No world-axis assumption or cyclic seam rotation.
+    fn circle(m:v.Mesh,op:json) -> string {
+        let n=self.ids.Len(); let inc=2*v.pi()/n as float64;
+        var center=v.v3(0,0,0);
+        for i in 0..n { center=v.vAdd(center,m.pt(self.ids.Get(i))); }
+        center=v.vMul(center,1.0/n as float64);
+        var u=v.v3(0,0,0); var w=v.v3(0,0,0);
+        for i in 0..n {
+            let theta=inc*i as float64;
+            let p=v.vSub(m.pt(self.ids.Get(i)),center);
+            u=v.vAdd(u,v.vMul(p,Math.Cos(theta))); w=v.vAdd(w,v.vMul(p,Math.Sin(theta)));
+        }
+        let normal=v.vCross(u,w);
+        if (!(v.vLen(normal)>1e-9*v.vLen(u)*v.vLen(w))) { return "degenerate circle plane"; }
+        let z=v.vNorm(normal);
+        let axis=v.vAdd(u,v.vCross(w,z));
+        let x=v.vNorm(axis); let y=v.vCross(z,x);
+        if (v.vLen(y)<0.99) { return "degenerate circle orientation"; }
+        var radius=v.vLen(axis)/n as float64;
+        if (Json.Has(op,"radius")) {
+            if (!j.number(Json.Get(op,"radius"))) { return "expected numeric radius"; }
+            radius=Json.AsF64(Json.Get(op,"radius"));
+        }
+        if (!(radius>1e-10 && radius<=1e12)) { return "expected positive radius within model range"; }
+        for i in 0..n {
+            let theta=inc*i as float64;
+            self.targets.Push(v.vAdd(center,v.vAdd(v.vMul(x,radius*Math.Cos(theta)),v.vMul(y,radius*Math.Sin(theta)))));
+        }
+        return "";
+    }
+
+    fn distribute(m:v.Mesh,line:bool) -> string {
+        let n=self.ids.Len(); var edges=n-1;
+        if (self.closed) { edges=n; }
+        let first=m.pt(self.ids.Get(0)); let last=m.pt(self.ids.Get(n-1));
+        if (line && v.vLen(v.vSub(first,last))<1e-10) { return "coincident path ends"; }
+        let arc:List<float64> = [0.0];
+        for k in 0..edges {
+            let len=v.vLen(v.vSub(m.pt(self.ids.Get(k)),m.pt(self.ids.Get((k+1)%n))));
+            arc.Push(arc.Get(k)+len);
+        }
+        var seg=0;
+        for i in 0..n {
+            let t=i as float64/edges as float64;
+            if (line) { self.targets.Push(v.vLerp(first,last,t)); continue; }
+            let d=t*arc.Get(edges);
+            while (seg+1<edges && arc.Get(seg+1)<d) { seg+=1; }
+            let f=(d-arc.Get(seg))/(arc.Get(seg+1)-arc.Get(seg));
+            self.targets.Push(v.vLerp(m.pt(self.ids.Get(seg)),m.pt(self.ids.Get((seg+1)%n)),f));
+        }
+        return "";
+    }
+}
+
+pub fn apply(m:v.Mesh,op:json) -> string {
+    let name=j.text(op,"op");
+    var keys="op part vertices component strength";
+    if (name=="mesh.circle") { keys+=" radius"; }
+    else if (name=="mesh.space") { keys+=" closed"; }
+    else if (name!="mesh.straighten") { return "unknown loop operation"; }
+    let bad=j.fields(op,keys); if (bad!="") { return bad; }
+    var strength=1.0;
+    if (Json.Has(op,"strength")) {
+        if (!j.number(Json.Get(op,"strength"))) { return "expected numeric strength"; }
+        strength=Json.AsF64(Json.Get(op,"strength"));
+        if (!(strength>=0 && strength<=1)) { return "strength must be 0..1"; }
+    }
+    let path=new Path {ids:List.New(),targets:List.New(),closed:false,first:List.New(),second:List.New()};
+    var error=path.read(m,op,name);
+    if (error!="") { return error; }
+    let targets=path.targets;
+    if (name=="mesh.circle") { error=path.circle(m,op); }
+    else { error=path.distribute(m,name=="mesh.straighten"); }
+    if (error!="") { return error; }
+    if (strength==0) { return ""; }
+    // Keep the plan atomic. Straightening both edges of a triangulated
+    // corner can flatten its face; a topology-preserving tool must reject it.
+    let slots:List<int32> = List.New();
+    for i in 0..m.vcount() { slots.Push(-1); }
+    for k in 0..path.ids.Len() {
+        if (!path.closed && (k==0 || k==path.ids.Len()-1)) { continue; }
+        let id=path.ids.Get(k); slots.Set(id,k);
+        targets.Set(k,v.vLerp(m.pt(id),targets.Get(k),strength));
+    }
+    for t in 0..m.tcount() {
+        let a=m.tris.Get(3*t); let b=m.tris.Get(3*t+1); let c=m.tris.Get(3*t+2);
+        let ia=slots.Get(a); let ib=slots.Get(b); let ic=slots.Get(c);
+        if (ia<0 && ib<0 && ic<0) { continue; }
+        var pa=m.pt(a); var pb=m.pt(b); var pc=m.pt(c);
+        let before=v.vLen(v.vCross(v.vSub(pb,pa),v.vSub(pc,pa)));
+        if (ia>=0) { pa=targets.Get(ia); }
+        if (ib>=0) { pb=targets.Get(ib); }
+        if (ic>=0) { pc=targets.Get(ic); }
+        let after=v.vLen(v.vCross(v.vSub(pb,pa),v.vSub(pc,pa)));
+        if (!(after>=before*1e-10)) { return "would collapse face "+ToString(t)+"; reduce strength"; }
+    }
+    for k in 0..path.ids.Len() {
+        let id=path.ids.Get(k);
+        if (slots.Get(id)>=0) { m.set_pt(id,targets.Get(k)); }
+    }
+    return "";
+}

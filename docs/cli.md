@@ -324,10 +324,16 @@ vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|w
          [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation] [--ui-scale N]
          [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
          [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache]
-         [--capture OUT.bmp] [--capture-delay N] [--json]
-vbuilder-cli gui [file] [--gui-exe PATH] [--capture OUT.bmp] [--json]
+         [--agent-panel] [--capture OUT.bmp] [--capture-delay N] [--json] [--ui-map]
+vbuilder-cli gui [file] [--gui-exe PATH] [--agent-panel] [--capture OUT.bmp] [--json] [--ui-map]
 vbuilder-cli run TRUSTED.wang [eval options]
 ```
+
+### Desktop handoff
+
+`--agent-panel` opens the local Agent panel instead of onboarding (not with `--preferences`); it never copies automatically. `--ui-map` requires both `--capture OUT.bmp` and `--json`. The `vbuilder.gui.capture/1` receipt adds `glass_tint` (0–100) and `glass_layers` (blurred surfaces this frame); only on request it adds [`ui_map`](agent.md#desktop-context). The headless launcher forwards both switches. For component editing, `agent spec --json` includes [`loop_tools`](agent.md#loop-tools).
+
+Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part with `--select NAME`), or `--workspace rig` for bone inspection, pose and four-limb IK previews. See the [desktop workflows](studio.md).
 
 ### Settings and data packs
 
@@ -486,7 +492,7 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 # 9. Render a quick ASCII-sized preview
 ./build/bin/vbuilder-cli eval examples/quad_plate.vbuilder --preview --render build/quad.png
 
-# 10. Launch the native Metal/DX12 GUI (CLI forwards file + --capture + --gui-exe)
+# 10. Launch the native Metal/DX12 GUI (CLI forwards file, --capture, --ui-map and --agent-panel; --gui-exe selects the binary)
 ./build/bin/vbuilder-cli gui examples/flange.vbuilder
 
 # Standalone GUI binary (--preset / --scene / --capture-delay / --yaw / --pitch / --zoom also supported)
