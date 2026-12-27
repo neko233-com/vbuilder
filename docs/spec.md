@@ -34,6 +34,12 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 `mesh |> curve_array(points, count=8, kind="nurbs", degree=auto, weights=[], turns=0)` or `curve_array(mesh, points, count, ...)` makes 2..4097 copies; local +Z follows the tangent, turns are total roll revolutions. At most 1M vertices and 2M triangles. The mesh origin follows the curve; material and corner UVs are copied.
 
+### Even panel insets
+
+`mesh |> panel_inset(faces, thickness, depth=0, segments=1, individual=false)` offsets each boundary inward by a perpendicular distance in author units, not a distance toward the centroid. Supply unique zero-based triangle IDs. Grouped faces must be coplanar, consistently oriented and bounded by disjoint contours. Holes expand while the exterior contracts. Alternatively `individual=true` operates on each triangle in its own plane. Thickness (0,1e9], depth ±1e9; positive depth raises the panel, negative cuts a recess. One to 32 rings use linear width and cubic smoothstep depth. Only faces and thickness can be positional after the mesh.
+
+Cap triangle IDs, corner UVs and material stay in place. Interior cap vertices move only along the normal. Rim UVs span the combined perimeter and normalized profile. Collapsing edges and inverted cap triangles reject the operation. No global collision or UV overlap test. Maximum 1M output vertices / 2M triangles. [Example](../examples/panel_inset.vbuilder).
+
 ### UV seam editing
 
 This is an Agent/Studio operation, not new pipe syntax. `uv.stitch` accepts optional `anchor_face` for a two-island similarity fit; omitting it retains corner averaging. Studio UV handoff includes `edge_mode` and, in that mode, `edges` as vertex pairs and `active_face` (−1 if none). See [UV tools](uv-tools.md).

@@ -198,6 +198,10 @@ MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","loo
 
 Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
 
+## Panel insets
+
+`{"op":"mesh.inset_faces","part":"panel","faces":[2,3],"thickness":1,"depth":-0.5,"segments":4}`. Use exactly one of thickness, factor or distance. Only [thickness](spec.md#even-panel-insets) accepts depth and segments. Each generated vertex inherits its source boundary vertex’s skin, lock and sparse morph delta. Receipt includes cap_faces, first_new_face, first_new_vertex, boundary_edges and profile parameters.
+
 ## Anchored UV sewing
 
 `{"op":"uv.stitch","part":"tile","edges":[[1,4],[4,7]],"anchor_face":0}` holds the island containing face 0 fixed and fits the other island by translation, rotation and uniform scale. Use only two-sided seams between the same two islands, with matching orientation and similar shapes. Incompatible chains fail instead of warping the shell. Omit `anchor_face` for legacy corner averaging. Check UV overlaps separately. The Studio UV context exposes `edges` and `active_face`; for `uv.seam` that face identifies the **moving** side, for anchored `uv.stitch` it identifies the **fixed** side.
@@ -340,7 +344,7 @@ See [face attributes](face-attributes.md) for quad pairing and shading. For a st
 
 ## Topology, diagnostics and protected-set preflight updates
 
-- `mesh.inset_faces` now accepts `distance` (positive fixed inset distance, clamped before crossing the center) as well as `factor`, with `individual:true` per-triangle inset.
+- `mesh.inset_faces` accepts `thickness` (even width), `distance` (radial distance clamped before crossing the center) or `factor`, with `individual:true` per-triangle inset.
 - `mesh.slide` accepts `distance` as fixed signed rail distance as well as `factor`; they are mutually exclusive and the distance must be shorter than each rail edge.
 - `mesh.knife` validates the entire explicit path before editing and supports `through:true` to split coincident disconnected layers (`cut_vertices`/`layers` receipt). `AgentTopology.bisect_preflight(mesh, op)` returns exact affected counts, ID ranges and coordinate bounds before `mesh.bisect`.
 - `mesh.bridge` accepts unequal loop counts with explicit `resample:"arc"|"index"` (up to 4096 points per loop when resampling), plus `start`, `twist` and `segments`; the receipt records those values and source/target counts.

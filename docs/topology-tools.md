@@ -17,7 +17,7 @@
 | 操作 | 参数与边界 |
 |---|---|
 | `mesh.extrude_faces` | `faces` 和 `distance`（面积加权区域法线距离）或 `delta:[x,y,z]`。保留顶面编号和原角点 UV，只在边界生成侧壁。可选 `individual:true` 逐三角形处理，邻接共面向同一方向可能产生重叠，需自行分开试算。不支持孤立点挤出。 |
-| `mesh.inset_faces` | `faces` 加互斥的 `factor`（(0,1) 内，向选中顶点算术中心收缩）或 `distance`（正数，沿各点到区域中心方向移动固定距离，超过 0.99 倍半径时夹紧）。可选 `individual:true` 每个三角形独立向内收缩；共享边的相邻面会产生重叠侧壁，需自行分开试算。回执记录 `individual` 与 `factor`/`distance`。 |
+| `mesh.inset_faces` | `faces` 加互斥的 [`thickness`](spec.md#even-panel-insets)（垂直于边的等宽内插，可加 `depth` 和 `segments:1..32`）、`factor`（(0,1) 内，向选中顶点算术中心收缩）或 `distance`（正数，沿各点到区域中心方向移动固定距离，超过 0.99 倍半径时夹紧）。可选 `individual:true` 每个三角形独立向内收缩；共享边的相邻面会产生重叠侧壁，需自行分开试算。回执记录所用模式和对应参数。 |
 | `mesh.loop_cut` | `rails` 是沿带排序的平行边，各边均从同一侧指向另一侧，首边不重复。可选 `closed:true`、`cuts:1..128`。每对相邻边必须构成两个绕序一致的三角形，不能跨对角 UV 缝、极点、凹四边形或产生 T 接缝。每条轨道从起点向终点依次追加 cuts 个等距点。 |
 | `mesh.slide` | `rails:[[移动点,目标点],...]` 必须为已有边。`factor`（0 到 1 之间）与 `distance`（非零，沿 `a→b` 方向的有符号定距，绝对值必须小于每条轨道边长）二选一。所有点按原位置同时移动，UV、权重随点保留；回执含 `slide_mode` 和对应数值。 |
 | `mesh.bevel_edge` | 一条 `edge`、正 `width`，可选 `segments:1..64`、`profile:0..1`（非零至少两段，向原棱线拉近）。宽度不能跨越相邻三角形的对角，不做全局自交检测。 |

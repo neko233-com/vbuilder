@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+**[等宽内插](examples/panel_inset.vbuilder)**：面模式选中共面三角形，用步长控制边框宽度、一键生成凹槽或凸台。
+
 **[UV 切缝和对齐缝合](docs/uv-tools.md)**：UV 工作区可直接多选边、切换基准面、切开或缝合。Agent 也可以固定一个岛，对齐另一个岛。
 
 **[表面散布](examples/scatter.vbuilder)**：在「曲线 → 散布」按坡度、间距和随机种子铺设道具。脚本可按高度和逐点密度筛选，Agent 可读取每个副本的位置、朝向和缩放。
