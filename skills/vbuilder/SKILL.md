@@ -16,7 +16,7 @@ For game work prioritize character, building and level workflows. For a greybox,
 - For UV or rig captures, check `ui_map.context.uv` or `ui_map.context.rig` in the corresponding desktop workspace. A preview is neither a saved rig nor a timeline edit. Never reuse island IDs across revisions.
 
 - Use `curve_tube` for tapered cables or braids, `curve_array` for repeated meshes along a path and `nurbs_patch` for a closed surface from a U-first point grid. See `examples/curve_studio.vbuilder`.
-- To persist graph factors use [`material.bake_pbr`](../../docs/agent.md#bake-graph-factors) in a revision-pinned edit. Check `steps[i].detail.set` and `.excluded` first. Only connected base color, metallic and roughness transfer; no per-pixel bake.
+- To persist graph factors use [`material.bake_pbr`](../../docs/agent.md#bake-graph-factors) in a revision-pinned edit. Check `steps[i].detail.set`, `.excluded` and `.samples` first. Every connected output socket transfers (base color, metallic, roughness, emission, alpha, clearcoat, sheen, specular, ior, transmission, anisotropy, iridescence, subsurface, normal, occlusion, cel fields); use inputs.samples or inputs.uv_grid for an average factor bake, not a per-pixel texture bake.
 - For perspective and depth of field use `examples/lens.look.json` with `examples/curve_studio.vbuilder`. Verify `result.camera.focus_distance`; omit perspective-specific keys for `ortho`.
 - Discover usable local adapters with `agent devices --json` or MCP `{"action":"devices"}`. Do not transfer pinned adapter indices across machines. For a hardware-only path trace, use `agent look FILE --look examples/gpu.look.json --dry-run --json`. Confirm `result.backend` is `d3d11-compute` on Windows or `metal-compute` on macOS arm64, `gpu_name`, positive `dispatches` and `post_dispatches`; `device:"auto"` can instead report a CPU fallback. Read `agent spec` → `look.gpu_limits` before raising resolution; at UHD use 1..8 samples and check the ray budget. No user shader code.
 - Apply `mesh.brush` with a bounded region or explicit vertex falloffs in a revision-pinned plan. For appearance use `agent look FILE --look FILE.json --dry-run` and inspect `primary_hits` and `rgba_sha256`. Use a new PNG via local `-o` only; MCP takes an inline `look` object and `dry_run:true`. See [fields](../../docs/agent.md#look-and-brush).
@@ -170,7 +170,7 @@ check max_tris=3000
 `smooth(iterations=2, factor=0.35)` (Taubin smoothing, topology/UV preserved),
 `decimate(ratio=0.5)` (watertight grid-clustering LOD), `weld(distance=0.001)` (merge near verts),
 `hollow(thickness=1.0)` (alias `solidify`, inverted inner shell), `flip()`, `recalc()` (alias `recalc_normals`, consistent outward winding),
-`material(preset="plastic", color="", metallic=..., roughness=...)`,
+`material(preset="plastic", color="", metallic=..., roughness=...)` plus extended PBR keywords (`emission`, `alpha`, `alpha_mode`, `ior`, `transmission`, `clearcoat`, `sheen`, `specular`, `anisotropy`, `iridescence`, `subsurface`, `normal`, `occlusion`, `cel_bands`, `outline_width`),
 `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))`.
 
 ### Material presets

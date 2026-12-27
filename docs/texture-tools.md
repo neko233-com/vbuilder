@@ -15,7 +15,7 @@
 ]
 ```
 
-- 新建槽必须提供非空面列表；在同一版本内同面不可分属两槽。未指定的面沿用原部件材质。已有槽按字段更新；`copy` 只用于新建，生成独立副本，不会随原槽再次变化。`material.remove` 需要 `part,name`。每个槽以原材质为缺省，可指定线性 `color`、`emission`、`metallic`、`roughness`、`alpha`、`mode:opaque|mask|blend`、`cutoff`、`two_sided`、`invert_back`。透明度为基色 Alpha、独立 Alpha 红通道与 alpha 常量的乘积，opaque 忽略，mask 按 cutoff 二值化。
+- 新建槽必须提供非空面列表；在同一版本内同面不可分属两槽。未指定的面沿用原部件材质。已有槽按字段更新；`copy` 只用于新建，生成独立副本，不会随原槽再次变化。`material.remove` 需要 `part,name`。每个槽以原材质为缺省（同时读取扩展 PBR 的 `emission`/`emission_strength`、`alpha`、`alpha_mode`/`alpha_cutoff` 与 `double_sided`），可指定线性 `color`、`emission`、`metallic`、`roughness`、`alpha`、`mode:opaque|mask|blend`、`cutoff`、`two_sided`、`invert_back`。透明度为基色 Alpha、独立 Alpha 红通道与 alpha 常量的乘积，opaque 忽略，mask 按 cutoff 二值化。
 - `material.image` 可以同时携带下方的 `flipbook`。重新导入不带此字段时恢复为单张图片。
 - `material.image` 还需 `channel,file,sha256`，文件是工程或脚本目录下的相对 PNG 路径；用 `(Get-FileHash .\paint.png -Algorithm SHA256).Hash` 获取原件摘要。仅接受非交错 RGB8/RGBA8，文件 ≤8 MiB、解码 ≤4 Mi 像素。通道为 `base/normal/roughness/metallic/occlusion/emission/alpha/mask/projection`。可设置 `space:srgb|linear`（默认仅基色、自发光、投影为 sRGB）、`filter:nearest|bilinear`、`wrap:clamp|repeat`。再次提交仅更新指定通道；损坏、尺寸改变或摘要不符均拒绝，不读取旧版本外部路径。需主动提交，不是文件监视器；记录会保存来源相对的 `file` 字段，供下述显式刷新 API 使用。
 - 通道采样语义：`base` 与 `emission` 按 sRGB 贴图线性化后参与线性运算，输出 PNG 再编码为 sRGB；`normal/roughness/metallic/occlusion` 默认按线性数据读取并原样输出线性数值。`normal` 不乘常量，缺图时返回切线空间默认值 `[0.5,0.5,1]`（字节 `128,128,255`）；`roughness/metallic` 为对应常量与贴图 RGB 逐分量相乘，缺图时为常量；`occlusion` 缺图时为 1；`emission` 显式给出 `emission` 常量时与贴图相乘，未显式给出但存在自发光贴图时按乘数 1 采样，缺图时为 `emission` 常量（默认 0）。`alpha` 模式 `opaque/mask/blend`、基色 Alpha、独立 alpha 红通道与 `alpha` 常量继续按原组合；`two_sided`、`invert_back` 保留在槽上。`space` 只线性化 RGB 三通道，Alpha 不变；`filter:nearest|bilinear`、`wrap:clamp|repeat` 作用于所有通道。
@@ -55,7 +55,7 @@ vbuilder-cli agent texture build/Next.vproject --part shell --texture '{"channel
 
 ### 逐面材质槽静态 GLB 导出
 
-`TextureTools.export_slots_glb(d, path, unit_scale)` 是纯 Wang 模块 API：校验槽结构后，把每个部件的活动材质槽拆成独立子网格/节点（存在多个槽时节点名为 `part.槽名`，材质名为槽名），写入槽的 PBR 标量 `baseColorFactor`（线性 `color`）、`metallicFactor`、`roughnessFactor`，保留原 UV，并在 `asset.extras` 标记 `material_slots:true`、`per_face_slots:true`。`path` 必须是尚不存在的 `.glb`，`unit_scale` 为正；原文档不被修改。该导出只覆盖静态几何与标量 PBR：不嵌入 `material.image` 贴图字节、自发光、法线/粗糙/遮蔽贴图、透明模式、双面标志、蒙皮、形态或动画；这些仍由 `agent texture` 与现有交付/动画资产路径处理。
+`TextureTools.export_slots_glb(d, path, unit_scale)` 是纯 Wang 模块 API：校验槽结构后，把每个部件的活动材质槽拆成独立子网格/节点（存在多个槽时节点名为 `part.槽名`，材质名为槽名），写入槽的 PBR 标量（线性 `color`、`metallic`、`roughness`、显式 `emission`、`alpha`、`mode` 映射的 `alpha_mode/alpha_cutoff` 与 `two_sided`），保留原 UV，并在 `asset.extras` 标记 `material_slots:true`、`per_face_slots:true`。`path` 必须是尚不存在的 `.glb`，`unit_scale` 为正；原文档不被修改。该导出只覆盖静态几何与标量 PBR：不嵌入 `material.image` 贴图字节、法线/粗糙/遮蔽贴图、`invert_back`、蒙皮、形态或动画；这些仍由 `agent texture` 与现有交付/动画资产路径处理。
 
 ## Flipbook
 

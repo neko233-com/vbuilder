@@ -23,7 +23,7 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` (optional `"collapse_ratio":0.35` to contract short edges; add `paired_collapse:true` for symmetry) or `model.remesh` for a voxel / quad copy with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.
 
-**[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check the resolved and excluded channels before writing a new project.
+**[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check `detail.set`, `detail.excluded` and `detail.samples` before writing a new project.
 
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. Use `--look examples/lens.look.json` on the same model for perspective and depth of field, or `--look examples/glass.look.json` for refractive glass on a hardware GPU. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file. For strict GPU tracing (Windows D3D11 or macOS arm64 Metal) use `--look examples/gpu.look.json` and inspect `result.device`, `result.gpu_name`, `result.dispatches` and `result.post_dispatches`. See `agent spec --json` → `result.look.gpu_limits` for UHD budgets.
 

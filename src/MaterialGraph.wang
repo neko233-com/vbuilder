@@ -143,6 +143,18 @@ fn socket_names() -> List<string> {
     out.Push("face_shadow_mask");
     out.Push("hair_highlight");
     out.Push("outline_width");
+    out.Push("emission_strength");
+    out.Push("ior");
+    out.Push("transmission");
+    out.Push("clearcoat");
+    out.Push("clearcoat_roughness");
+    out.Push("sheen");
+    out.Push("sheen_roughness");
+    out.Push("specular");
+    out.Push("anisotropy");
+    out.Push("iridescence");
+    out.Push("subsurface");
+    out.Push("normal_scale");
     return out;
 }
 
@@ -702,6 +714,11 @@ fn default_output(socket:string) -> json {
     if (socket=="occlusion") { return Json.FromF64(1.0); }
     if (socket=="alpha") { return Json.FromF64(1.0); }
     if (socket=="cel_bands") { return Json.FromF64(3.0); }
+    if (socket=="emission_strength") { return Json.FromF64(1.0); }
+    if (socket=="ior") { return Json.FromF64(1.5); }
+    if (socket=="sheen_roughness") { return Json.FromF64(0.5); }
+    if (socket=="specular") { return Json.FromF64(0.5); }
+    if (socket=="normal_scale") { return Json.FromF64(1.0); }
     return Json.FromF64(0.0);
 }
 
@@ -932,11 +949,142 @@ pub fn to_material_fields(graph:json, inputs:json) -> json {
     return material_fields(evaluate(graph,inputs));
 }
 
-// Resolve a single sample, not a texture or a live shader. Unwired factors
-// must retain the model value rather than taking the graph preview defaults.
+fn accum_socket(agg:json,key:string,v:json) {
+    if (!Json.Has(agg,key)) { Json.Set(agg,key,Json.Parse(Json.Stringify(v))); return; }
+    let cur=Json.Get(agg,key);
+    if (Json.Type(cur)=="array" && Json.Type(v)=="array") {
+        let row=Json.Array();
+        let n=Json.Len(cur);
+        if (Json.Len(v)<n) { n=Json.Len(v); }
+        for i in 0..n { Json.Push(row,Json.FromF64(Json.AsF64(j.row(cur,i))+Json.AsF64(j.row(v,i)))); }
+        Json.Set(agg,key,row);
+        return;
+    }
+    if (is_num(cur) && is_num(v)) {
+        Json.Set(agg,key,Json.FromF64(Json.AsF64(cur)+Json.AsF64(v)));
+    }
+}
+
+fn scaled_socket(key:string,v:json,inv:float64) -> json {
+    if (Json.Type(v)=="array") {
+        let out=Json.Array();
+        for i in 0..Json.Len(v) { Json.Push(out,Json.FromF64(Json.AsF64(j.row(v,i))*inv)); }
+        return out;
+    }
+    if (is_num(v)) { return Json.FromF64(Json.AsF64(v)*inv); }
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn bake_many(g:ParsedGraph,inputs:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"outputs",Json.Object());
+    Json.Set(out,"samples",Json.FromI64(0));
+    if (Json.Type(inputs)!="object") {
+        Json.Set(out,"error",Json.FromString("expected inputs object"));
+        return out;
+    }
+    var samples=Json.Array();
+    if (Json.Has(inputs,"samples")) {
+        let arr=Json.Get(inputs,"samples");
+        if (Json.Type(arr)!="array" || Json.Len(arr)<1 || Json.Len(arr)>256) {
+            Json.Set(out,"error",Json.FromString("inputs.samples must be an array of 1..256 objects"));
+            return out;
+        }
+        samples=arr;
+    } else if (Json.Has(inputs,"uv_grid")) {
+        let grid=Json.Get(inputs,"uv_grid");
+        if (Json.Type(grid)!="object" || j.fields(grid,"u0 v0 u1 v1 cols rows")!="") {
+            Json.Set(out,"error",Json.FromString("inputs.uv_grid must be an object with u0 v0 u1 v1 cols rows"));
+            return out;
+        }
+        let cols=j.get_int(grid,"cols",0); let rows=j.get_int(grid,"rows",0);
+        if (cols<1 || rows<1 || cols>16 || rows>16) {
+            Json.Set(out,"error",Json.FromString("inputs.uv_grid cols and rows must be 1..16"));
+            return out;
+        }
+        let bounds=["u0","v0","u1","v1"];
+        for i in 0..4 {
+            let key=bounds.Get(i);
+            if (Json.Has(grid,key) && !j.number(Json.Get(grid,key))) {
+                Json.Set(out,"error",Json.FromString("inputs.uv_grid bounds must be numbers"));
+                return out;
+            }
+        }
+        var u0=0.0; var v0=0.0; var u1=1.0; var v1=1.0;
+        if (Json.Has(grid,"u0")) { u0=Json.AsF64(Json.Get(grid,"u0")); }
+        if (Json.Has(grid,"v0")) { v0=Json.AsF64(Json.Get(grid,"v0")); }
+        if (Json.Has(grid,"u1")) { u1=Json.AsF64(Json.Get(grid,"u1")); }
+        if (Json.Has(grid,"v1")) { v1=Json.AsF64(Json.Get(grid,"v1")); }
+        for r in 0..rows {
+            for c in 0..cols {
+                let sample=Json.Parse(Json.Stringify(inputs));
+                let uv=Json.Array();
+                var fu=0.0; var fv=0.0;
+                if (cols>1) { fu=(c as float64)/((cols-1) as float64); }
+                if (rows>1) { fv=(r as float64)/((rows-1) as float64); }
+                Json.Push(uv,Json.FromF64(u0+(u1-u0)*fu));
+                Json.Push(uv,Json.FromF64(v0+(v1-v0)*fv));
+                Json.Set(sample,"uv",uv);
+                Json.Push(samples,sample);
+            }
+        }
+    }
+    let agg=Json.Object();
+    var count=0;
+    let names=socket_names();
+    if (samples.Len()==0) {
+        let ev=evaluate_parsed(g,inputs);
+        if (!j.flag(ev,"ok")) {
+            Json.Set(out,"error",Json.Get(ev,"error"));
+            return out;
+        }
+        Json.Set(out,"ok",Json.FromBool(true));
+        Json.Set(out,"outputs",Json.Get(ev,"outputs"));
+        Json.Set(out,"samples",Json.FromI64(1));
+        return out;
+    }
+    for k in 0..samples.Len() {
+        let item=j.row(samples,k);
+        if (Json.Type(item)!="object") {
+            Json.Set(out,"error",Json.FromString("inputs.samples entries must be objects"));
+            return out;
+        }
+        let ev=evaluate_parsed(g,item);
+        if (!j.flag(ev,"ok")) {
+            Json.Set(out,"error",Json.Get(ev,"error"));
+            return out;
+        }
+        let outputs=Json.Get(ev,"outputs");
+        for i in 0..names.Len() {
+            let key=names.Get(i);
+            accum_socket(agg,key,Json.Get(outputs,key));
+        }
+        count+=1;
+    }
+    if (count<=0) {
+        Json.Set(out,"error",Json.FromString("no samples evaluated"));
+        return out;
+    }
+    let inv=1.0/(count as float64);
+    let averaged=Json.Object();
+    for i in 0..names.Len() {
+        let key=names.Get(i);
+        Json.Set(averaged,key,scaled_socket(key,Json.Get(agg,key),inv));
+    }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"outputs",averaged);
+    Json.Set(out,"samples",Json.FromI64(count as int64));
+    return out;
+}
+
+// Resolve factors from one sample or a multi-sample / UV-grid average, not from
+// a live shader. Unwired sockets retain the model value.
 pub fn bake_pbr(part:string,graph:json,inputs:json) -> json {
     let g=parse_graph(graph);
-    let fields=material_fields(evaluate_parsed(g,inputs));
+    let ev=bake_many(g,inputs);
+    let fields=material_fields(ev);
     let detail=Json.Object();
     if (!j.flag(fields,"ok")) { Json.Set(detail,"error",Json.Get(fields,"error")); return detail; }
     let patch=Json.Object(); let excluded=Json.Array(); let names=socket_names();
@@ -946,16 +1094,25 @@ pub fn bake_pbr(part:string,graph:json,inputs:json) -> json {
     for i in 0..names.Len() {
         let socket=names.Get(i);
         if (!g.has_input(g.output,socket)) { continue; }
-        if (socket=="base_color") { Json.Set(patch,"color",Json.Get(fields,socket)); }
-        else if (socket=="roughness" || socket=="metallic") { Json.Set(patch,socket,Json.Get(fields,socket)); }
-        else { Json.Push(excluded,Json.FromString(socket)); continue; }
+        var target=socket;
+        if (socket=="base_color") { target="color"; }
+        else if (socket=="occlusion") { target="occlusion"; }
+        if (target=="color" || target=="emission" || target=="normal") {
+            Json.Set(patch,target,Json.Get(fields,target));
+        } else if (target=="cel_bands") {
+            Json.Set(patch,"cel_bands",Json.Get(fields,"cel_bands"));
+        } else {
+            Json.Set(patch,target,Json.Get(fields,target));
+        }
         count+=1;
     }
     if (count==0) {
-        Json.Set(detail,"error",Json.FromString("connect base_color, metallic or roughness to the output"));
+        Json.Set(detail,"error",Json.FromString("connect at least one supported output to the output node"));
         return detail;
     }
-    Json.Set(detail,"set",patch); Json.Set(detail,"excluded",excluded);
+    Json.Set(detail,"set",patch);
+    Json.Set(detail,"excluded",excluded);
+    Json.Set(detail,"samples",Json.Get(ev,"samples"));
     return detail;
 }
 
@@ -977,11 +1134,23 @@ fn material_fields(ev:json) -> json {
     let alpha=clamp01(field_scalar(Json.Get(outputs,"alpha"),1.0));
     let shadow_mask=clamp01(field_scalar(Json.Get(outputs,"face_shadow_mask"),0.0));
     let hair=clamp01(field_scalar(Json.Get(outputs,"hair_highlight"),0.0));
-    let outline=clamp01(field_scalar(Json.Get(outputs,"outline_width"),0.0));
+    let outline=clampf(field_scalar(Json.Get(outputs,"outline_width"),0.0),0.0,0.5);
     let raw_bands=field_scalar(Json.Get(outputs,"cel_bands"),3.0);
     let rounded_bands=Math.Round(raw_bands);
     let band_int=rounded_bands as int32;
     let bands=clamp_int(band_int,2,16);
+    let es=clampf(field_scalar(Json.Get(outputs,"emission_strength"),1.0),0.0,1000.0);
+    let ior=clampf(field_scalar(Json.Get(outputs,"ior"),1.5),1.0,3.0);
+    let transmission=clamp01(field_scalar(Json.Get(outputs,"transmission"),0.0));
+    let clearcoat=clamp01(field_scalar(Json.Get(outputs,"clearcoat"),0.0));
+    let clearcoat_rough=clamp01(field_scalar(Json.Get(outputs,"clearcoat_roughness"),0.0));
+    let sheen=clamp01(field_scalar(Json.Get(outputs,"sheen"),0.0));
+    let sheen_rough=clamp01(field_scalar(Json.Get(outputs,"sheen_roughness"),0.5));
+    let specular=clamp01(field_scalar(Json.Get(outputs,"specular"),0.5));
+    let anis=clampf(field_scalar(Json.Get(outputs,"anisotropy"),0.0),-1.0,1.0);
+    let irid=clamp01(field_scalar(Json.Get(outputs,"iridescence"),0.0));
+    let sss=clamp01(field_scalar(Json.Get(outputs,"subsurface"),0.0));
+    let nscale=clampf(field_scalar(Json.Get(outputs,"normal_scale"),1.0),0.0,10.0);
     Json.Set(out,"ok",Json.FromBool(true));
     Json.Set(out,"error",Json.FromString(""));
     Json.Set(out,"base_color",base);
@@ -995,6 +1164,18 @@ fn material_fields(ev:json) -> json {
     Json.Set(out,"face_shadow_mask",Json.FromF64(shadow_mask));
     Json.Set(out,"hair_highlight",Json.FromF64(hair));
     Json.Set(out,"outline_width",Json.FromF64(outline));
+    Json.Set(out,"emission_strength",Json.FromF64(es));
+    Json.Set(out,"ior",Json.FromF64(ior));
+    Json.Set(out,"transmission",Json.FromF64(transmission));
+    Json.Set(out,"clearcoat",Json.FromF64(clearcoat));
+    Json.Set(out,"clearcoat_roughness",Json.FromF64(clearcoat_rough));
+    Json.Set(out,"sheen",Json.FromF64(sheen));
+    Json.Set(out,"sheen_roughness",Json.FromF64(sheen_rough));
+    Json.Set(out,"specular",Json.FromF64(specular));
+    Json.Set(out,"anisotropy",Json.FromF64(anis));
+    Json.Set(out,"iridescence",Json.FromF64(irid));
+    Json.Set(out,"subsurface",Json.FromF64(sss));
+    Json.Set(out,"normal_scale",Json.FromF64(nscale));
     return out;
 }
 

@@ -2,11 +2,12 @@
 
 `MaterialGraph`（`vbuilder.material-graph/1`）用有向无环图描述可复用游戏材质：
 
-- 节点：常量颜色、UV 坐标、贴图采样（通道、默认值、色彩空间）、遮罩、数学（add/sub/mul/div/mix/min/max/pow/clamp）、色带 `color_ramp`、法线贴图、菲涅尔等；输出包含 base_color、roughness、metallic、normal、occlusion、emission、alpha、cel_bands、face_shadow_mask、hair_highlight、outline_width。
+- 节点：常量颜色、UV 坐标、贴图采样（通道、默认值、色彩空间）、遮罩、数学（add/sub/mul/div/mix/min/max/pow/clamp）、色带 `color_ramp`、法线贴图、菲涅尔等；输出包含 base_color、roughness、metallic、normal、occlusion、emission、alpha、cel_bands、face_shadow_mask、hair_highlight、outline_width、emission_strength、ior、transmission、clearcoat、clearcoat_roughness、sheen、sheen_roughness、specular、anisotropy、iridescence、subsurface、normal_scale（共 23 个端口）。
 - `validate(graph)` 返回带完整环路径的错误，拒绝重复节点 ID、未知节点/端口、越界连接与超限图。
 - `evaluate(graph, inputs)` 在给定像素/UV/标量/贴图纹素上求值；`srgb_to_linear` 与 `linear_to_srgb` 区分颜色贴图与数据贴图；`to_material_fields` 输出渲染/导出可消费的基础 PBR 字段。
 - `compile_cel(params)` 把可编辑色阶数、阴影色、描边宽度/颜色、脸部阴影遮罩、发丝高光阈值与局部覆盖校验并映射为渲染器/引擎字段。
 - `describe(graph)` 返回节点、端口与公开参数摘要，便于 UI 与 Agent 查询。
+- `bake_pbr(part, graph, inputs)` 将所有已连接输出解析为可重放的 `material.set` 补丁（`base_color` 写到 `color`），支持单次输入、`inputs.samples` 数组或 `inputs.uv_grid` 采样网格平均；未连接字段保持原值，`excluded` 为空数组。
 
 `tests/material_graph.test.wang` 覆盖 DAG 环检测错误链、数学/mix/ramp 求值、sRGB 转换、贴图默认值与纹素采样、卡通编译默认/覆盖/非法值。
 
