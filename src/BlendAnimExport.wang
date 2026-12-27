@@ -1,7 +1,6 @@
 // Scoped Blender action/F-curve extraction and vbuilder.timeline/1 candidate
-// conversion. Looks only at DNA-exposed legacy bAction.curves lists; layered
-// actions, drivers, constraints and NLA are reported as unsupported instead of
-// being guessed. No Blender evaluation or code execution.
+// conversion, including a scoped absolute shape time sample. No Blender
+// evaluation or code execution.
 import "BlendFile.wang" as file;
 import "BlendCatalog.wang" as catalog;
 import "EditJson.wang" as j;
@@ -170,10 +169,24 @@ fn parse_channel(path:string,array_index:int32) -> Channel {
     return ch;
 }
 
+fn rna_path(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int32) -> string {
+    if (!ex.offsets.Has("FCurve.rna_path")) { return ""; }
+    if (ex.widths.Get("FCurve.rna_path")!=a.ptr) { return ex_text(a,ex,fbase,"FCurve.rna_path"); }
+    let index=ex_resolve(a,ex,owner,fbase,"FCurve.rna_path");
+    if (index<0) { return ""; }
+    let b=a.blocks.Get(index);
+    if (b.code!="DATA" || b.size<1 || b.size>65536) { return ""; }
+    return a.name(b.start,b.size);
+}
+
 fn channel_from_fcurve(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int32,features:json) -> Channel {
-    let path=ex_text(a,ex,fbase,"FCurve.rna_path");
+    return read_channel(a,ex,owner,fbase,features,false);
+}
+fn read_channel(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int32,features:json,time_channel:bool) -> Channel {
+    let path=rna_path(a,ex,owner,fbase);
     let array_index=ex_int(a,ex,fbase,"FCurve.array_index",-1);
     let ch=parse_channel(path,array_index);
+    if (time_channel && path=="eval_time" && array_index==0) { ch.supported=true; ch.reason=""; }
     if (ex_ptr_nonempty(a,ex,fbase,"FCurve.modifiers")) {
         add_feature(features,"fcurve_modifiers",path,"F-Curve modifiers are not evaluated or converted.");
         ch.supported=false; ch.reason="F-Curve modifiers are not supported";
@@ -193,7 +206,7 @@ fn channel_from_fcurve(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int3
         if (ex.sizes.Has("BezTriple")) { stride=ex.sizes.Get("BezTriple"); }
         var vec_off=-1;
         if (ex.offsets.Has("BezTriple.vec") && ex.widths.Get("BezTriple.vec")>=36) { vec_off=ex.offsets.Get("BezTriple.vec"); }
-        if (bezt<0 || stride<=0 || vec_off<0 || a.blocks.Get(bezt).size<totvert*stride) {
+        if (bezt<0 || stride<=0 || vec_off<0 || vec_off>stride-36 || totvert>a.blocks.Get(bezt).size/stride) {
             if (ch.supported) { ch.reason="missing BezTriple keyframe layout or data"; }
             ch.supported=false;
             add_feature(features,"missing_bezier_layout",path,"BezTriple keyframe coordinates are not exposed by DNA.");
@@ -214,6 +227,7 @@ fn channel_from_fcurve(a:file.Archive,ex:catalog.DnaExtra,owner:int32,fbase:int3
                 let hr_y=a.real(bstart+vec_off+28);
                 let ipo=ex_int(a,ex,bstart,"BezTriple.ipo",1);
                 if (!finite(frame) || !finite(value)) { any_bad=true; continue; }
+                if (ipo==2 && (!finite(hl_x) || !finite(hl_y) || !finite(hr_x) || !finite(hr_y))) { any_bad=true; continue; }
                 if (frame<=prev_frame) { any_bad=true; add_feature(features,"non_monotonic_keys",path,"Blender keyframes must be strictly increasing in frame."); }
                 prev_frame=frame;
                 if (ipo!=0 && ipo!=1 && ipo!=2) {
@@ -283,6 +297,7 @@ fn eval_channel(ch:Channel,frame:float64) -> float64 {
     for i in 0..last {
         let a=ch.frames.Get(i); let b=ch.frames.Get(i+1);
         if (frame>=a && frame<=b) {
+            if (frame==b) { return ch.values.Get(i+1); }
             if (ch.ipos.Get(i)==0) { return ch.values.Get(i); }
             if (b==a) { return ch.values.Get(i); }
             if (ch.ipos.Get(i)==2) { return bezier_eval(ch,i,frame); }
@@ -291,6 +306,167 @@ fn eval_channel(ch:Channel,frame:float64) -> float64 {
         }
     }
     return ch.values.Get(last);
+}
+
+// Do not pick the first action in the archive. Follow Key.adt -> AnimData
+// -> its active action. An unsupported animation is not a static slider.
+pub class TimeSample {
+    value:float64; source:string; error:string; report:json;
+    curves:List<int32>; strip:int32;
+
+    fn evaluate(a:file.Archive,ex:catalog.DnaExtra,key:int32,base:int32,scene:int32,scenes:int32) -> string {
+        let adloc=a.field(base,"Key.adt",a.ptr);
+        if (adloc>=0 && !a.empty_ptr(adloc)) {
+            if (ex.error!="") { return "Key.eval_time unavailable: "+ex.error; }
+            let ad=extra_base(a,ex,a.resolve(key,adloc),"AnimData");
+            if (ad<0) { return "Key.eval_time unresolved AnimData"; }
+            if (ex_ptr_nonempty(a,ex,ad,"AnimData.drivers") || ex_ptr_nonempty(a,ex,ad,"AnimData.nla_tracks")) {
+                return "Key.eval_time drivers or NLA are not evaluated";
+            }
+            let loc=ex_ptr_loc(a,ex,ad,"AnimData.action");
+            if (loc<0) { return "Key.eval_time unknown AnimData.action layout"; }
+            if (!a.empty_ptr(loc)) {
+                let ac=a.resolve(-1,loc); let ab=extra_base(a,ex,ac,"bAction");
+                if (ab<0 || a.blocks.Get(ac).code!="AC") { return "Key.eval_time unresolved active action"; }
+                Json.Set(self.report,"action",Json.FromString(catalog.raw_label(a,ac,"AC")));
+                let issue=self.active_curves(a,ex,ad,ac,ab);
+                if (issue!="") { return "Key.eval_time "+issue; }
+                var target = -1;
+                let curves=self.curves;
+                for i in 0..curves.Len() {
+                    let fb=extra_base(a,ex,curves.Get(i),"FCurve");
+                    if (fb<0) { return "Key.eval_time corrupt FCurve"; }
+                    let path=rna_path(a,ex,ac,fb);
+                    if (path=="") { return "Key.eval_time unresolved RNA path"; }
+                    if (path!="eval_time") { continue; }
+                    if (target>=0) { return "Key.eval_time ambiguous active FCurves"; }
+                    target=fb;
+                }
+                if (target>=0) {
+                    self.source="eval_time";
+                    if (scenes!=1) { return "Key.eval_time requires one unambiguous scene clock"; }
+                    let sc=a.typed(scene,"Scene");
+                    if (!ex.sizes.Has("RenderData")) { return "Key.eval_time missing RenderData"; }
+                    let render=a.field(sc,"Scene.r",ex.sizes.Get("RenderData"));
+                    if (render<0 || !ex.offsets.Has("RenderData.cfra")) { return "Key.eval_time missing RenderData.cfra"; }
+                    let sub=ex_float(a,ex,render,"RenderData.subframe",0);
+                    let length=ex_float(a,ex,render,"RenderData.framelen",1);
+                    if (sub<0 || sub>=1 || length<=0) { return "Key.eval_time invalid scene subframe or time scale"; }
+                    let frame=(ex_int(a,ex,render,"RenderData.cfra",0) as float64+sub)*length;
+                    Json.Set(self.report,"frame",Json.FromF64(frame));
+                    if (self.strip>=0) {
+                        // Blender stores infinite endpoints for an unbounded strip.
+                        let lo=ex_float(a,ex,self.strip,"ActionStrip.frame_start",-1e12);
+                        let hi=ex_float(a,ex,self.strip,"ActionStrip.frame_end",1e12);
+                        if (frame<lo || frame>hi) { return "Key.eval_time scene frame outside keyframe strip"; }
+                    }
+                    let flags=ex_int(a,ex,target,"FCurve.flag",0);
+                    if (flags/16%2!=0 || flags/1024%2!=0 || ex_ptr_nonempty(a,ex,target,"FCurve.driver")) {
+                        return "Key.eval_time muted, disabled or driven FCurve";
+                    }
+                    let n=ex_int(a,ex,target,"FCurve.totvert",0);
+                    if (n<1 || n>65536) { return "Key.eval_time expected 1..65536 keys"; }
+                    let ch=read_channel(a,ex,ac,target,Json.Array(),true);
+                    if (!ch.supported) { return "Key.eval_time "+ch.reason; }
+                    if (ex_int(a,ex,target,"FCurve.extend",0)!=0 && (frame<ch.frames.Get(0) || frame>ch.frames.Last())) {
+                        return "Key.eval_time nonconstant extrapolation is unsupported";
+                    }
+                    Json.Set(self.report,"keys",j.idx(n));
+                    self.value=eval_channel(ch,frame); return "";
+                }
+            }
+        }
+        self.source="ctime";
+        var loc=a.field(base,"Key.ctime",4);
+        if (loc<0) { loc=a.field(base,"Key.eval_time",4); self.source="eval_time"; }
+        if (loc<0) { return "Key.eval_time missing Key.ctime"; }
+        self.value=a.real(loc); return "";
+    }
+    fn active_curves(a:file.Archive,ex:catalog.DnaExtra,ad:int32,ac:int32,ab:int32) -> string {
+        if (ex_ptr_nonempty(a,ex,ab,"bAction.layer_array") || ex_ptr_nonempty(a,ex,ab,"bAction.layers") ||
+            ex_int(a,ex,ab,"bAction.layer_array_num",0)!=0) {
+            if (ex_ptr_nonempty(a,ex,ab,"bAction.curves")) { return "ambiguous layered and legacy curves"; }
+            return self.slot_curves(a,ex,ad,ac,ab);
+        }
+        if (!ex.offsets.Has("bAction.curves")) { return "missing legacy curve layout"; }
+        if (!ex_ptr_nonempty(a,ex,ab,"bAction.curves")) { return ""; }
+        var cursor=ex_list_first(a,ex,ac,ab,"bAction.curves");
+        if (ex.widths.Get("bAction.curves")==a.ptr) { cursor=ex_resolve(a,ex,ac,ab,"bAction.curves"); }
+        let seen:Map<string,bool> = Map.New();
+        while (cursor>=0) {
+            let fb=extra_base(a,ex,cursor,"FCurve");
+            if (fb<0 || self.curves.Len()>=4096 || seen.Has(ToString(cursor))) { return "invalid, excessive or cyclic FCurves"; }
+            seen.Set(ToString(cursor),true); self.curves.Push(cursor);
+            let next=ex_ptr_loc(a,ex,fb,"FCurve.next");
+            if (next<0 || a.empty_ptr(next)) { return ""; }
+            cursor=a.resolve(ac,next);
+        }
+        return "unresolved FCurve link";
+    }
+
+    // A single replace layer and one static keyframe strip. Only read the
+    // channel bag selected by this Key's AnimData, never neighbouring slots.
+    fn slot_curves(a:file.Archive,ex:catalog.DnaExtra,ad:int32,ac:int32,ab:int32) -> string {
+        let slot=ex_int(a,ex,ad,"AnimData.slot_handle",ex_int(a,ex,ad,"AnimData.action_slot_handle",-1));
+        if (slot<=0) { return "no active action slot"; }
+        let layers=ex_pointer_array(a,ex,ac,ab,"bAction.layer_array","bAction.layer_array_num",1);
+        if (layers.Len()!=1) { return "layered action blending is unsupported"; }
+        let layer=extra_base(a,ex,layers.Get(0),"ActionLayer");
+        if (layer<0 || ex_float(a,ex,layer,"ActionLayer.influence",0)!=1 ||
+            ex_int(a,ex,layer,"ActionLayer.layer_flags",0)!=0 || ex_int(a,ex,layer,"ActionLayer.layer_mix_mode",0)!=0) {
+            return "requires one unflagged replace layer at full influence";
+        }
+        let strips=ex_pointer_array(a,ex,ac,layer,"ActionLayer.strip_array","ActionLayer.strip_array_num",1);
+        if (strips.Len()!=1) { return "expected a single static keyframe strip"; }
+        let sb=extra_base(a,ex,strips.Get(0),"ActionStrip");
+        if (sb<0 || ex_int(a,ex,sb,"ActionStrip.strip_type",-1)!=0 || ex_float(a,ex,sb,"ActionStrip.frame_offset",1)!=0) {
+            return "unsupported keyframe strip type or offset";
+        }
+        self.strip=sb;
+        let index=ex_int(a,ex,sb,"ActionStrip.data_index",-1);
+        let sets=ex_pointer_array(a,ex,ac,ab,"bAction.strip_keyframe_data_array","bAction.strip_keyframe_data_array_num",4096);
+        if (index<0 || index>=sets.Len() || sets.Len()!=ex_int(a,ex,ab,"bAction.strip_keyframe_data_array_num",-1)) {
+            return "invalid keyframe strip data index";
+        }
+        let kd=extra_base(a,ex,sets.Get(index),"ActionStripKeyframeData");
+        let bags=ex_pointer_array(a,ex,ac,kd,"ActionStripKeyframeData.channelbag_array","ActionStripKeyframeData.channelbag_array_num",4096);
+        if (kd<0 || bags.Len()!=ex_int(a,ex,kd,"ActionStripKeyframeData.channelbag_array_num",-1)) { return "incomplete channel bags"; }
+        let name=bag_name(ex);
+        var matched=false;
+        for i in 0..bags.Len() {
+            let cb=extra_base(a,ex,bags.Get(i),name);
+            if (cb<0) { return "unreadable channel bag"; }
+            if (ex_int(a,ex,cb,name+".slot_handle",-1)!=slot) { continue; }
+            if (matched) { return "ambiguous slot channel bags"; }
+            matched=true;
+            let rows=ex_pointer_array(a,ex,ac,cb,name+".fcurve_array",name+".fcurve_array_num",4096);
+            if (rows.Len()!=ex_int(a,ex,cb,name+".fcurve_array_num",-1)) { return "unresolved slot FCurves"; }
+            for k in 0..rows.Len() { self.curves.Push(rows.Get(k)); }
+        }
+        if (!matched) { return "missing active slot channel bag"; }
+        Json.Set(self.report,"slot_handle",j.idx(slot)); return "";
+    }
+}
+
+fn bag_name(ex:catalog.DnaExtra) -> string {
+    if (ex.offsets.Has("ActionChannelbag.slot_handle")) { return "ActionChannelbag"; }
+    return "ActionChannelBag";
+}
+
+fn extra_base(a:file.Archive,ex:catalog.DnaExtra,index:int32,name:string) -> int32 {
+    if (index<0 || index>=a.blocks.Len() || !ex.sizes.Has(name)) { return -1; }
+    let b=a.blocks.Get(index);
+    if (b.dna<0 || b.dna>=a.structures.Len() || a.structures.Get(b.dna)!=name ||
+        ex.sizes.Get(name)<1 || b.size<ex.sizes.Get(name)) { return -1; }
+    return b.start;
+}
+
+pub fn key_time(a:file.Archive,ex:catalog.DnaExtra,key:int32,base:int32,scene:int32,scenes:int32) -> TimeSample {
+    let t=new TimeSample {value:0,source:"unavailable",error:"",report:Json.Object(),curves:List.New(),strip:-1};
+    t.error=t.evaluate(a,ex,key,base,scene,scenes);
+    if (t.error=="" && !finite(t.value)) { t.error="Key.eval_time invalid time value"; }
+    if (t.error=="") { Json.Set(t.report,"value",Json.FromF64(t.value)); }
+    return t;
 }
 
 class TrackIds {
@@ -780,8 +956,9 @@ fn action_doc_for(action_timelines:json,action_name:string) -> json {
 
 fn static_key_curve_blocks(a:file.Archive,ex:catalog.DnaExtra,owner:int32,cb_base:int32) -> List<int32> {
     var out:List<int32> = List.New();
-    if (ex.offsets.Has("ActionChannelBag.fcurve_array") && ex.offsets.Has("ActionChannelBag.fcurve_array_num")) {
-        out=ex_pointer_array(a,ex,owner,cb_base,"ActionChannelBag.fcurve_array","ActionChannelBag.fcurve_array_num",4096);
+    let bag=bag_name(ex);
+    if (ex.offsets.Has(bag+".fcurve_array") && ex.offsets.Has(bag+".fcurve_array_num")) {
+        out=ex_pointer_array(a,ex,owner,cb_base,bag+".fcurve_array",bag+".fcurve_array_num",4096);
     }
     if (out.Len()==0 && ex.offsets.Has("ActionChannelBag.fcurves")) {
         var cursor=ex_list_first(a,ex,owner,cb_base,"ActionChannelBag.fcurves");
@@ -943,7 +1120,7 @@ fn parse_action(a:file.Archive,ex:catalog.DnaExtra,ac_block:int32,name:string,bo
                 for cbi in 0..cb_blocks.Len() {
                     let cb_base=a.blocks.Get(cb_blocks.Get(cbi)).start;
                     let cbr=Json.Object();
-                    Json.Set(cbr,"slot_handle",j.idx(ex_int(a,ex,cb_base,"ActionChannelBag.slot_handle",-1)));
+                    Json.Set(cbr,"slot_handle",j.idx(ex_int(a,ex,cb_base,bag_name(ex)+".slot_handle",-1)));
                     let fcs=static_key_curve_blocks(a,ex,ac_block,cb_base);
                     let fcr=Json.Array();
                     for fi in 0..fcs.Len() {
