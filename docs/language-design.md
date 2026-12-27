@@ -401,6 +401,10 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
+## Encoded media strips
+
+Sequence edits operate on a separate JSON data model. Use zero-based half-open strips internally and convert to the one-based MP4 sync table at remux. Only an IDR may start a strip, and the sample clock must match. Reordering encoded bytes does not run source code or re-evaluate the scene.
+
 ## Drawing animation
 
 Stroke keys share the shot clock, not the mesh or bone coordinate system. The numeric probe and compositor use the same pressure and arc-length sampler. Standalone paper shots need no dummy actor or mesh. Neither ink nor paper adds pipe syntax.

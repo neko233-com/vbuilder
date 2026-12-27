@@ -7,6 +7,35 @@ sheet can sequence many takes, actors and cameras without creating a single
 enormous skeletal clip. The same evaluated pose can be probed numerically, shown
 as a single PNG, or streamed to H.264 MP4.
 
+## Non-destructive strip editing
+
+`film sequence` reads a **.sequence.json** sheet and existing silent VBuilder MP4 files, not a film render recipe. No preview or re-encoding is required for byte-range copies. Use a new output. For example, place the following beside an existing 24 fps movie of at least 72 frames with an IDR at frame 48.
+
+```json
+{
+  "schema":"vbuilder.sequence/1","fps":24,
+  "sources":[{"id":"shot","path":"take.mp4"}],
+  "strips":[{"id":"whole","source":"shot","in":0,"out":72}],
+  "edits":[
+    {"op":"split","id":"whole","at":48,"new_id":"tail"},
+    {"op":"move","id":"tail","index":0},
+    {"op":"trim","id":"whole","out":24},
+    {"op":"repeat","id":"tail","count":2}
+  ]
+}
+```
+
+```powershell
+$plan = & $cli film sequence cut.sequence.json --frame 24 --json | ConvertFrom-Json
+if ($plan.ok) { & $cli film splice cut.sequence.json --expect-source $plan.revision_sha256 -o new.mp4 --json }
+```
+
+- Source ids and strip ids are unique within their respective lists. Each source takes a relative MP4 path (no traversal) and optional `expect_sha256`. Use matching constant fps (integer or rational pair), dimensions and AVC sample descriptions. Only silent single-track AVC without frame reordering, not a general external video importer.
+- Strips concatenate in order. Ranges are zero-based source frames **[in,out)**, defaulting to the whole source. In points must be IDR sync frames; invalid starts report the preceding sync without silently rounding. Optional `repeat` 1..128 and `muted` boolean. A muted strip contributes no frames.
+- Optional `edits` run in order. Use `trim` with in and/or out, `split` with an interior source frame at and new_id on a non-repeated strip, `duplicate` with new_id, `move` to a zero-based final index, `mute` with muted, `repeat` with count, or `delete`. Each targets id. `{"op":"undo"}` and `{"op":"redo"}` have no id. New edits after undo clear redo. Sources and the input sheet never change.
+- The read-only CLI/MCP action `sequence` reports resolved strips with inclusive first/last output frames and optional sample (strip, source, source_frame, iteration). Its revision covers the sheet and all source digests. CLI-only `splice` rechecks pinned input bytes, remaps sync and sample tables, verifies the staged movie and never overwrites a file. No frame decoding, transitions, or sound.
+- Up to 1 MiB per sheet, 64 sources, 512 strips, 128 edits, 5M total input frames and 5M output frames, 20M cumulative index scans and 64 GiB cumulative input rechecks.
+
 ## Animated ink
 
 Inspect [an editable drawing](../examples/ink.film.json) without generating media: `vbuilder-cli film ink examples/ink.film.json --frame 12 --json`. MCP `film` accepts `{"action":"ink","path":"examples/ink.film.json","frame":12}`. The result lists contributing shots in order, local frame, combined fade/dissolve gain, optional paper RGB and visible strokes with effective style, length and sampled [x,y,pressure] points. `film check` lists ink_layers and ink_strokes. Normal film output composites strokes above particles, before shot fades, dissolves and resolution reduction.
@@ -188,7 +217,7 @@ encoder** for every worker. These commands are an alternative to `render`:
   table, decode clock, NAL boundaries and whole-file digest. `--against`
   compares dimensions, count and exact clock, **not** visual identity; pin
   the output digest for byte identity. This is **not** a video decoder.
-- MCP `film` exposes `spec/check/jobs/sample/ink/particles/audit/verify` only. Arguments use
+- MCP `film` exposes `spec/check/jobs/sample/ink/sequence/particles/audit/verify` only. Arguments use
   snake_case names; `checks` is the inline array. No writes or auto-rendering.
 
 ## Sheet reference

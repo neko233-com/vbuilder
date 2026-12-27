@@ -15,6 +15,8 @@ Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
 
 ## Film host contract
 
+`vbuilder.sequence/1` defines ordered silent video strips, half-open sync-aligned cuts, a non-destructive edit history and output fps. [Contract](film.md#non-destructive-strip-editing). The `sequence` and `splice` actions use the existing film report envelope.
+
 Optional shot `ink` and `paper` use the [animated drawing contract](film.md#animated-ink). Read-only CLI/MCP action `ink` samples stroke coordinates and appearance without a media file.
 
 Optional `shots[].particles`: [emission, local space and budget contract](film.md#particle-fx). `film particles` and `film audit` are read-only. CLI-only `film particle-cache` writes a `vbuilder.particles/1` JSONL header followed by one frame per line, never GLB geometry.

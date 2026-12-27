@@ -1,0 +1,95 @@
+import "../src/VideoSequence.wang" as sequence;
+import "../src/FilmCli.wang" as cli;
+import "../src/PortableMovie.wang" as video;
+import "../src/Mp4Index.wang" as mp4;
+import "../src/Mp4Mux.wang" as mux;
+import "../src/MovieFile.wang" as io;
+import "../src/FsUtil.wang" as files;
+import "../src/EditJson.wang" as j;
+
+fn main() {}
+fn root(label:string) -> string {
+    let path="build/model-tools/cuts-"+label+"-"+ToString(Time.NowMs())+"/";
+    files.ensure_parent(path+"sheet.sequence.json"); return path;
+}
+// A per-frame integer pattern exercises actual IDR and predictive samples.
+// No viewport, image files or visual comparison.
+fn source(path:string,shift:int32) {
+    let w=video.writer(); Assert(w.open(path,16,16,2,1)); let data=Ptr.Alloc(16*16*4);
+    for i in 0..10 {
+        let red=(shift+15*i)%256;
+        for p in 0..256 { Ptr.StoreI32(Ptr.Add(data,p*4),red*65536-16777216); }
+        Assert(w.push(data));
+    }
+    w.close(true); Ptr.Free(data); Assert(w.error=="");
+}
+fn sample(m:mp4.Index,index:int32) -> bytes {
+    var start=0;
+    for i in 0..m.chunks.Len() {
+        let c=m.chunks.Get(i);
+        if (index<start+c.samples) {
+            var offset=c.start;
+            for k in start..index { offset+=m.sizes.Get(k) as int64; }
+            let s=io.stream(); Assert(s.open(m.path,false));
+            let b=s.read_at(offset,m.sizes.Get(index)); s.close(); return b;
+        }
+        start+=c.samples;
+    }
+    return Bytes.New(0);
+}
+fn recipe() -> string {
+    return r#"{"schema":"vbuilder.sequence/1","fps":[2,1],"sources":[{"id":"a","path":"a.mp4"},{"id":"b","path":"b.mp4"}],"strips":[{"id":"one","source":"a","out":7},{"id":"two","source":"b","in":4,"out":6}],"edits":[{"op":"split","id":"one","at":4,"new_id":"tail"},{"op":"move","id":"tail","index":0},{"op":"trim","id":"one","out":2},{"op":"repeat","id":"two","count":2},{"op":"duplicate","id":"tail","new_id":"extra"},{"op":"mute","id":"extra","muted":true},{"op":"delete","id":"one"},{"op":"undo"},{"op":"redo"},{"op":"undo"}]}"#;
+}
+fn request(path:string,action:string) -> json {
+    let q=Json.Object(); Json.Set(q,"action",Json.FromString(action)); Json.Set(q,"path",Json.FromString(path)); return q;
+}
+
+@Test fn split_reorder_repeat_and_history_resolve_the_correct_frame() {
+    let base=root("edit"); source(base+"a.mp4",0); source(base+"b.mp4",64);
+    let p=base+"edit.sequence.json"; let data=recipe(); files.write_text(p,data);
+    let args:List<string> = ["sequence",p,"--frame","7","--json"];
+    let result=cli.execute(args);
+    if (!j.flag(result,"ok")) { Io.Println(Json.Stringify(result)); }
+    Assert(j.flag(result,"ok") && j.get_int(result,"result.frames",-1)==9);
+    Assert(j.text(result,"result.strips[0].id")=="tail" && j.flag(result,"result.strips[1].muted"));
+    Assert(j.get_int(result,"result.undo",0)==6 && j.get_int(result,"result.redo",0)==1);
+    Assert(j.text(result,"result.sample.source")=="b" && j.get_int(result,"result.sample.source_frame",-1)==4 && j.get_int(result,"result.sample.iteration",-1)==1);
+    Assert(files.read_text(p)==data && !j.flag(result,"result.reencoded"));
+}
+
+@Test fn actual_avc_samples_retain_identity_across_cuts_and_multi_chunk_retrim() {
+    let base=root("splice"); source(base+"a.mp4",0); source(base+"b.mp4",64);
+    let p=base+"sheet.sequence.json"; files.write_text(p,recipe());
+    let preview=cli.dispatch(request(p,"sequence"),false); Assert(j.flag(preview,"ok"));
+    let path=base+"out.mp4"; let q=request(p,"splice"); Json.Set(q,"out",Json.FromString(path));
+    Json.Set(q,"expect_source",Json.Get(preview,"revision_sha256"));
+    Assert(j.text(cli.dispatch(q,false),"code")=="E_READ_ONLY" && !files.exists(path));
+    let saved=cli.dispatch(q,true); if (!j.flag(saved,"ok")) { Io.Println(Json.Stringify(saved)); }
+    Assert(j.flag(saved,"ok") && io.sha256(path)==j.text(saved,"sha256"));
+    let out=mp4.verify(path); let a=mp4.verify(base+"a.mp4"); let b=mp4.verify(base+"b.mp4");
+    Assert(out.error=="" && out.frames()==9 && out.chunks.Len()==4 && out.sync.Len()==4 && out.ticks==9 && out.timescale==2);
+    let ids=[4,5,6,0,1,4,5,4,5];
+    for i in 0..9 {
+        if (i<5) { Assert(mux.same_bytes(sample(a,ids.Get(i)),sample(out,i))); }
+        else { Assert(mux.same_bytes(sample(b,ids.Get(i)),sample(out,i))); }
+    }
+    Assert(!j.flag(cli.dispatch(q,true),"ok") && io.sha256(path)==j.text(saved,"sha256"));
+    files.write_text(p,r#"{"schema":"vbuilder.sequence/1","fps":2,"sources":[{"id":"out","path":"out.mp4"}],"strips":[{"id":"cut","source":"out","in":3,"out":8}]}"#);
+    let partial=sequence.read(p,4); Assert(partial.error=="" && partial.save(base+"short.mp4")=="");
+    let short=mp4.verify(base+"short.mp4"); Assert(short.error=="" && short.frames()==5 && short.sync.Len()==3);
+    for i in 0..5 { Assert(mux.same_bytes(sample(out,i+3),sample(short,i))); }
+}
+
+@Test fn invalid_clock_non_keyframe_and_stale_plan_reject_without_publication() {
+    let base=root("fail"); source(base+"a.mp4",0);
+    let p=base+"sheet.sequence.json"; let out=base+"no.mp4";
+    let data=r#"{"schema":"vbuilder.sequence/1","fps":2,"sources":[{"id":"a","path":"a.mp4"}],"strips":[{"id":"a","source":"a","in":0,"out":6}]}"#;
+    files.write_text(p,data); let s=sequence.read(p,5); Assert(s.error=="");
+    let q=request(p,"splice"); Json.Set(q,"out",Json.FromString(out)); Json.Set(q,"expect_source",Json.FromString(s.revision));
+    files.write_text(p,data.Replace("6","7")); Assert(j.text(cli.dispatch(q,true),"code")=="E_REVISION" && !files.exists(out));
+    files.write_text(p,data.Replace("in\":0","in\":3")); Assert(sequence.read(p,-1).error.Contains("IDR"));
+    files.write_text(p,data.Replace("fps\":2","fps\":3")); Assert(sequence.read(p,-1).error.Contains("fps"));
+    files.write_text(p,data.Replace("a.mp4","../a.mp4")); Assert(sequence.read(p,-1).error!="");
+    files.write_text(p,data); Assert(sequence.read(p,6).error!="");
+    Assert(!files.exists(out));
+}

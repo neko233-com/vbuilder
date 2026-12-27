@@ -7,6 +7,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Tool-first mode and visual stop rule
 
+- For silent AVC trimming/reordering, use [film sequence](../../docs/film.md#non-destructive-strip-editing). In points must be IDR; out is exclusive. Inspect the source mapping and use that revision for CLI-only `film splice` to a new path.
 - For layered line animation, author shot `ink` or a standalone `paper` shot. Probe `film ink FILE --frame N --json` before rendering; see [animated ink](../../docs/film.md#animated-ink).
 - Report progress using `compare blender --json` → `counts.total` and `area_percent.not_native` (partial plus missing inventory rows). Never report that as an exhaustive Blender/Maya parity score.
 
