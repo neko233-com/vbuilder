@@ -101,15 +101,13 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 验证命令：
 ```
 
-### 批量实现，分层验证
+### 按功能分阶段，默认只验证增量
 
-- 开始测试前完成本次已约定范围内的全部功能实现，以及必要的规范/用户文档和测试用例更新。可以边实现边编写测试，但不要每完成一个子问题就启动测试，更不要触发全面回归。
-- 实现期间持续自查调用链、错误路径、边界条件、文档同步和变更范围；把互相关联的工作作为一个连贯批次完成，避免因过早验收打断迭代。
-- 整批实现完成后才开始验证，并按影响面由窄到宽：先运行直接覆盖改动的定向测试，再运行相关集成检查；完整 CLI/LSP/项目/原生矩阵和仓库卫生检查只用于交付前最终验收，或确有跨模块风险时。
-- 定向测试失败时先修复，再重跑失败用例及直接受影响的检查；不要因单个修复反复重跑全套。若后续改动没有触及已验证范围，可复用已有结果；依赖、编译器、环境或输入变化时才使相关结果失效。
-- 最终报告只列实际改动、实际运行的检查及结果；未运行的测试明确标注未验证，不把计划执行或跳过项说成通过。
-
-Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI matrix (`scripts/test-cli-matrix.ps1`, 129 assertions) + LSP stdio (`scripts/test-editor-lsp.ps1`, 10 assertions) + `test-project.ps1` (25 assertions, plus `-IncludeExternal` public release fetch) + `wang test tests/*.test.wang --native` (15 files) + `check-repo-hygiene.ps1`, verified on the pure AOT binary (`build/bin/vbuilder` on macOS arm64 and cross-compiled `vbuilder.exe` run on Windows real hardware). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in freestanding PE linker produces a single ~1 MB static Win64 executable without MSVC, LLVM or host sysroots. Optional GUI (`-WithGui`) smoke uses `--capture out.bmp --json` (convert with `sips -s format png`).
+- 以可独立交付的小功能为一阶段。先读相关代码，完成该阶段实现、必要的契约同步和用例，再做针对性检查；不要等整张功能清单做完才推送。
+- 日常只验证**本次新增、修改的行为和直接受影响的调用链**。优先选择最小的 `wang check`、单个测试文件、过滤到相关用例的原生测试或已有 CLI 的定向请求。失败只修复并复测受影响项；不重复跑已通过且未变化的范围。
+- **数据优先，默认不做视觉验收。** 用顶点/面、拓扑、UV、权重、矩阵、误差、序列化回读、状态变化和 GUI 事件/命中数据等判断功能。除非用户明确要求，或问题本身只能靠视觉判断，不启动 GUI 截图、渲染对比、录屏或人工美术评审。
+- **不把打包、全量编译、完整测试矩阵、全库卫生扫描或跨平台验收作为日常提交、推送前置条件。** 用户明确要求全量验收或正式发布时才按发布门禁运行 CLI/LSP、项目、原生矩阵、仓库卫生与对应平台检查；不因普通功能跨模块就自动升级到全量。正式发布仍需另行授权。
+- 每个阶段按下文 Git 规则独立提交并快进推送。没有现成自动用例或暂时缺乏验证条件时，复核差异、确认没有已知错误后即可推送；不必为推送专门补一套验收程序。已发现错误须先处理，未验证项如实说明，不能把没有报错写成已通过测试。
 
 ## BlackEngine integration contract
 
@@ -174,13 +172,13 @@ Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI ma
 - One file, one writer. Cross-agent changes must not collide.
 - When grammar, primitives, operators, CLI flags, or JSON fields change, update in the SAME
   change: `src/Script.wang`, `src/main.wang` / CLI dispatch, `docs/spec.md`, `docs/cli.md`,
-  `docs/language-design.md`, `skills/vbuilder/SKILL.md`, `README.md`, `README-CN.md`. Run the
-  spec-sync and examples tests after the change.
+  `docs/language-design.md`, `skills/vbuilder/SKILL.md`, `README.md`, `README-CN.md`.
+  Verify only the affected spec entries and examples; do not run both suites for unrelated changes.
 - Spec sync source of truth: `docs/spec.md` documents the language; `vbuilder spec` summarizes
   it; tests assert advertised functions exist and appear in docs.
 
 ## Git / PR rules
 
-- 当前快速补齐阶段：直接在 `main` 并行开发互不冲突的模块，一文件一写者；由集成者统一复核、验证和分阶段提交、推送，不默认开 PR 或新建 worktree。用户另有要求或远端保护阻止时暂停确认，不绕过保护。
+- 当前快速补齐阶段：直接在 `main` 开发，一文件一写者；每个独立阶段完成后复核差异、按上述增量规则检查并单独提交、快进推送，不积压到最后，不默认开 PR 或新建 worktree。用户另有要求或远端保护阻止时暂停确认，不绕过保护。
 - Before push: verify clean checkout, review the diff, confirm remote URL and default branch,
   read back after push. Never force-push or mix in unrelated changes.
