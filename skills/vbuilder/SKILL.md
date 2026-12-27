@@ -11,6 +11,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 - Use `curve_tube` for tapered cables or braids, `curve_array` for repeated meshes along a path and `nurbs_patch` for a closed surface from a U-first point grid. See `examples/curve_studio.vbuilder`.
 - Apply `mesh.brush` with a bounded region or explicit vertex falloffs in a revision-pinned plan. For appearance use `agent look FILE --look FILE.json --dry-run` and inspect `primary_hits` and `rgba_sha256`. Use a new PNG via local `-o` only; MCP takes an inline `look` object and `dry_run:true`. See [fields](../../docs/agent.md#look-and-brush).
+- To sew two similar UV seams without moving the fixed shell, pass `anchor_face` to `uv.stitch`; omit it to average matched corners. Studio UV context uses geometric vertex pairs under `edges`.
 - For prop distribution use `prop |> scatter(ground, 32, min_up=0.5, seed=5)`; the output excludes the ground. Agent `model.scatter` on an unbound scene accepts source, surface and a new name. Request `transforms:true` to reuse placement bases (≤2048 copies).
 - Use `curve_deform(points,axis="z",end_scale=0.8)` on a longitudinally subdivided mesh; `curve_array` is for copies. Agent `mesh.curve_deform` accepts a soft selection and one XYZ control list.
 - Use `refine(1,passes=2)` to add resolution without smoothing. In Agent plans choose `mesh.dyntopo` with a selector, positive `edge_length`, 1..5 passes and optional nested brush `stroke`; re-probe IDs after topology changes.

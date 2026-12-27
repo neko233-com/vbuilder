@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+**[UV seam editing](docs/agent.md#anchored-uv-sewing)**: pick edges, cut an island or sew two shells while keeping one stationary. Agent plans share the same UV operations.
+
 **[Scatter props on a surface](examples/scatter.vbuilder)** by area, slope, height, spacing and density. Agent plans can also return individual transforms.
 
 **[Bend an existing mesh](examples/curve_deform.vbuilder)** with a weighted guide, roll and taper. Studio → Curves → Bend previews the selected part before applying a modifier.

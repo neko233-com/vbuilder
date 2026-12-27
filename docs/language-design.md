@@ -401,6 +401,10 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
+## Anchored UV sewing
+
+The optional `anchor_face` on `uv.stitch` selects a stationary island before any cuts are applied. A single 2D similarity preserves the rest of the other shell; exact snapping of matched corner groups restores adjacency. No geometry or new pipe syntax is involved.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.

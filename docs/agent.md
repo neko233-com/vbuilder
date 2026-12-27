@@ -198,6 +198,10 @@ MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","loo
 
 Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
 
+## Anchored UV sewing
+
+`{"op":"uv.stitch","part":"tile","edges":[[1,4],[4,7]],"anchor_face":0}` holds the island containing face 0 fixed and fits the other island by translation, rotation and uniform scale. Use only two-sided seams between the same two islands, with matching orientation and similar shapes. Incompatible chains fail instead of warping the shell. Omit `anchor_face` for legacy corner averaging. Check UV overlaps separately. The Studio UV context exposes `edges` and `active_face`; for `uv.seam` that face identifies the **moving** side, for anchored `uv.stitch` it identifies the **fixed** side.
+
 ## Surface scatter
 
 `{"op":"model.scatter","name":"rocks","source":"stone","surface":"terrain","count":40,"seed":31,"min_up":0.6,"min_distance":2,"transforms":true}`

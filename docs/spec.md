@@ -34,6 +34,10 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 `mesh |> curve_array(points, count=8, kind="nurbs", degree=auto, weights=[], turns=0)` or `curve_array(mesh, points, count, ...)` makes 2..4097 copies; local +Z follows the tangent, turns are total roll revolutions. At most 1M vertices and 2M triangles. The mesh origin follows the curve; material and corner UVs are copied.
 
+### UV seam editing
+
+This is an Agent/Studio operation, not new pipe syntax. `uv.stitch` accepts optional `anchor_face` for a two-island similarity fit; omitting it retains corner averaging. Studio UV handoff includes `edge_mode` and, in that mode, `edges` as vertex pairs and `active_face` (−1 if none). See [UV tools](uv-tools.md).
+
 ### Surface scatter
 
 `prop |> scatter(surface, count=32, seed=1, min_distance=0, min_scale=1, max_scale=min_scale, min_up=-1, max_up=1, min_z=-1e9, max_z=1e9, spin=360, offset=0, align=true, density=[])`. Only surface (a mesh) and count may be positional after the source. Output contains **copies only**, with the source material and corner UVs, in placement order. Center the prop's base at the origin before scattering. See [example](../examples/scatter.vbuilder).
