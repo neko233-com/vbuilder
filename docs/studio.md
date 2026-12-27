@@ -226,6 +226,7 @@ $cli = './build/bin/vbuilder-cli'
 
 - **IK 与约束**：上文“未包含 IK/足底锁定”只适用于 128 段内置程序化动作库本身。时间轴与 Agent 编辑已支持双骨 IK、`anim.chain_ik`、姿势约束、单平面 `anim.ground` 与弹簧次级运动（见 [双骨 IK](ik.md)、[姿势与约束](pose-constraints.md)）；没有的是完整桌面 IK 操纵器控件（本批只补齐曲线/动作条/洋葱皮面板状态与简化绘制）。
 - **曲线编辑**：`CurveEdit` 已提供有理帧率、step/linear/cubic Bezier/Hermite 采样、自动手柄、关键帧增删/移动/减键、dope-sheet 摘要、轨迹采样与 onion frames 数据内核（见 [curve-edit](curve-edit.md)）；桌面 Graph Editor 已实现可缩放曲线画布、关键帧点击/拖拽、框选、插值切换与 Bezier 切线手柄拖拽（见下节），并与 Dope Sheet / Take / Onion 共用面板状态。
+- **Grease Pencil**：Render 工作区侧栏的 `Grease Pencil` 按钮打开模态画布（`panel_view="ink"`）；实时指针绘制/擦除、压力档位、帧前进后退、清空当前帧、64 步撤销重做和 Copy JSON 均操作 `vbuilder.grease/1` 文档。`ink_pointer(x,y,pressure,down,erase)` 也接受外部压感 API 数据；`ink_document()`/`ink_film_json()` 导出给 Film 或 `model.ink` 三维双面带状部件。
 - **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；桌面二维工作区可选岛、实时拖动平移/变换、展开、打包、松弛、密度及手绘选边后切缝或缝合。
 - **FBX / glTF 交换**：`anim bake -o out.fbx` 已写出骨骼 FBX 7.4 ASCII 子集（见 [fbx-skel](fbx-skel.md)）；静态 FBX/DAE/USDA/OBJ/STL/PLY 网格可通过 `assets import` 导入，可编辑 GLB/glTF（含显式外置 BIN/图片侧车）通过 `project import`/`agent import` 导入（见 [skin-import](skin-import.md)、[gltf-scene](gltf-scene.md)）；仍不提供骨骼 FBX 导入或通用 USD 场景管线。
 - **形态键**：可编辑工程支持校正形态键（见 [morph](morph.md)），但内置动作库与 `anim inject` 不生成/混合形态键或混合树。

@@ -1,0 +1,378 @@
+// Grease-pencil sheet data, pressure-aware live drawing state and 3D ribbons.
+// Stored ink layers use the same JSON contract consumed by FilmInk/FilmFrame.
+import "Core.wang" as v;
+import "FilmInk.wang" as ink;
+import "EditJson.wang" as j;
+
+pub class MeshResult { mesh:v.Mesh; detail:json; error:string; }
+
+fn clampf(x:float64,lo:float64,hi:float64) -> float64 {
+    if (x<lo) { return lo; }
+    if (x>hi) { return hi; }
+    return x;
+}
+fn copy_json(q:json) -> json { return Json.Parse(Json.Stringify(q)); }
+fn new_layers() -> json {
+    let layers=Json.Array();
+    let layer=Json.Object();
+    Json.Set(layer,"id",Json.FromString("layer1"));
+    Json.Set(layer,"blend",Json.FromString("alpha"));
+    Json.Set(layer,"visible",Json.FromBool(true));
+    Json.Set(layer,"opacity",j.idx(1));
+    Json.Set(layer,"x",j.idx(0)); Json.Set(layer,"y",j.idx(0));
+    Json.Set(layer,"curve",Json.FromString("linear"));
+    Json.Set(layer,"strokes",Json.Array());
+    Json.Push(layers,layer);
+    return layers;
+}
+
+pub class Sheet {
+    width:int32; height:int32; fps:int32; frames:int32; paper:v.V3;
+    layers:json; frame:int32; active:string; color:v.V3; width_px:float64; opacity:float64; blend:string;
+    pressure:float64; drawing:bool; points:json; undo:List<json>; redo:List<json>; notice:string; erase_mode:bool; seq:int32;
+
+    pub fn record() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.grease/1"));
+        Json.Set(out,"width",j.idx(self.width)); Json.Set(out,"height",j.idx(self.height));
+        Json.Set(out,"fps",j.idx(self.fps)); Json.Set(out,"frames",j.idx(self.frames));
+        Json.Set(out,"paper",j.xyz(self.paper));
+        Json.Set(out,"layers",copy_json(self.layers));
+        return out;
+    }
+    pub fn film_ink_json() -> json { return copy_json(self.layers); }
+    pub fn selected_layer() -> json {
+        for i in 0..Json.Len(self.layers) {
+            let row=j.row(self.layers,i);
+            if (j.text(row,"id")==self.active) { return row; }
+        }
+        if (Json.Len(self.layers)>0) { self.active=j.text(j.row(self.layers,0),"id"); return j.row(self.layers,0); }
+        return Json.Null();
+    }
+    fn layer_index(id:string) -> int32 {
+        for i in 0..Json.Len(self.layers) {
+            if (j.text(j.row(self.layers,i),"id")==id) { return i; }
+        }
+        return -1;
+    }
+    fn snapshot() -> json { return copy_json(self.layers); }
+    fn push_undo() {
+        self.undo.Push(copy_json(self.layers));
+        if (self.undo.Len()>64) { self.undo.Remove(0); }
+        self.redo=List.New();
+    }
+    pub fn load(text:string) -> bool {
+        if (!j.object(text)) { self.notice="Grease JSON must be an object"; return false; }
+        let doc=Json.Parse(text);
+        let bad=j.fields(doc,"schema width height fps frames paper layers");
+        if (bad!="" || j.text(doc,"schema")!="vbuilder.grease/1") { self.notice="Expected vbuilder.grease/1: "+bad; return false; }
+        var w=640; var h=360; var f=24; var count=1; var paper=v.v3(245,242,232);
+        if (Json.Has(doc,"width")) { if (!j.integer(Json.Get(doc,"width"),16,2048)) { self.notice="Invalid grease width"; return false; } w=j.get_int(doc,"width",640); }
+        if (Json.Has(doc,"height")) { if (!j.integer(Json.Get(doc,"height"),16,2048)) { self.notice="Invalid grease height"; return false; } h=j.get_int(doc,"height",360); }
+        if (Json.Has(doc,"fps")) { if (!j.integer(Json.Get(doc,"fps"),1,120)) { self.notice="Invalid grease fps"; return false; } f=j.get_int(doc,"fps",24); }
+        if (Json.Has(doc,"frames")) { if (!j.integer(Json.Get(doc,"frames"),1,100000)) { self.notice="Invalid grease frames"; return false; } count=j.get_int(doc,"frames",1); }
+        if (Json.Has(doc,"paper")) {
+            if (!j.vector(Json.Get(doc,"paper"),3)) { self.notice="Paper must be RGB"; return false; }
+            for i in 0..3 { let x=Json.AsF64(j.row(Json.Get(doc,"paper"),i)); if (x<0 || x>255) { self.notice="Paper RGB must be 0..255"; return false; } }
+            paper=j.point(Json.Get(doc,"paper"));
+        }
+        let layers=Json.Get(doc,"layers");
+        let stack=ink.stack();
+        let why=stack.parse(layers,count);
+        if (why!="") { self.notice="Ink: "+why; return false; }
+        if (Json.Len(layers)<1) { self.notice="Expected at least one ink layer"; return false; }
+        self.width=w; self.height=h; self.fps=f; self.frames=count; self.paper=paper;
+        self.layers=copy_json(layers); self.frame=0; self.active=j.text(j.row(self.layers,0),"id");
+        self.undo=List.New(); self.redo=List.New(); self.drawing=false; self.points=Json.Array(); self.notice=""; self.seq=0;
+        return true;
+    }
+    pub fn add_layer() -> string {
+        self.seq+=1;
+        var id="layer"+ToString(self.seq);
+        while (self.layer_index(id)>=0) { self.seq+=1; id="layer"+ToString(self.seq); }
+        self.push_undo();
+        let layer=Json.Object();
+        Json.Set(layer,"id",Json.FromString(id)); Json.Set(layer,"blend",Json.FromString("alpha"));
+        Json.Set(layer,"visible",Json.FromBool(true)); Json.Set(layer,"opacity",j.idx(1));
+        Json.Set(layer,"x",j.idx(0)); Json.Set(layer,"y",j.idx(0));
+        Json.Set(layer,"curve",Json.FromString("linear")); Json.Set(layer,"strokes",Json.Array());
+        Json.Push(self.layers,layer); self.active=id; self.notice=""; return id;
+    }
+    pub fn select_layer(index:int32) -> bool {
+        if (index<0 || index>=Json.Len(self.layers)) { return false; }
+        self.active=j.text(j.row(self.layers,index),"id"); return true;
+    }
+    pub fn set_frame(frame:int32) -> bool {
+        if (frame<0 || frame>=self.frames) { return false; }
+        self.frame=frame; return true;
+    }
+    pub fn set_style(color_r:float64,color_g:float64,color_b:float64,width_px:float64,opacity:float64,blend:string) -> bool {
+        if (color_r<0 || color_r>255 || color_g<0 || color_g>255 || color_b<0 || color_b>255) { self.notice="Color must be 0..255"; return false; }
+        if (width_px<0.1 || width_px>512 || opacity<0 || opacity>1) { self.notice="Invalid width or opacity"; return false; }
+        if (blend!="alpha" && blend!="add" && blend!="multiply") { self.notice="Blend must be alpha, add or multiply"; return false; }
+        self.color=v.v3(color_r,color_g,color_b); self.width_px=width_px; self.opacity=opacity; self.blend=blend; self.notice=""; return true;
+    }
+    pub fn begin_stroke(x:float64,y:float64,pressure:float64) -> bool {
+        if (self.drawing) { return false; }
+        let p=clampf(pressure,0.0,1.0);
+        let row=Json.Array();
+        Json.Push(row,Json.FromF64(clampf(x,0.0,self.width as float64)));
+        Json.Push(row,Json.FromF64(clampf(y,0.0,self.height as float64)));
+        Json.Push(row,Json.FromF64(p));
+        self.points=Json.Array(); Json.Push(self.points,row); self.drawing=true; self.notice=""; return true;
+    }
+    pub fn append_point(x:float64,y:float64,pressure:float64) -> bool {
+        if (!self.drawing) { return false; }
+        if (Json.Len(self.points)>=4096) { self.notice="Stroke point limit 4096"; return false; }
+        let px=clampf(x,0.0,self.width as float64); let py=clampf(y,0.0,self.height as float64); let pp=clampf(pressure,0.0,1.0);
+        let last=j.row(self.points,Json.Len(self.points)-1);
+        let dx=px-Json.AsF64(j.row(last,0)); let dy=py-Json.AsF64(j.row(last,1));
+        if (dx*dx+dy*dy<0.25) { return false; }
+        let row=Json.Array();
+        Json.Push(row,Json.FromF64(px)); Json.Push(row,Json.FromF64(py)); Json.Push(row,Json.FromF64(pp));
+        Json.Push(self.points,row); return true;
+    }
+    pub fn cancel_stroke() {
+        self.drawing=false; self.points=Json.Array();
+    }
+    pub fn finish_stroke() -> bool {
+        if (!self.drawing) { return false; }
+        self.drawing=false;
+        if (Json.Len(self.points)<2) { self.points=Json.Array(); self.notice="Stroke too short"; return false; }
+        let index=self.layer_index(self.active);
+        if (index<0) { self.points=Json.Array(); self.notice="No active layer"; return false; }
+        self.push_undo();
+        let layer=j.row(self.layers,index);
+        let strokes=Json.Get(layer,"strokes");
+        self.seq+=1;
+        var id="stroke"+ToString(self.seq);
+        while (self.stroke_exists(id)) { self.seq+=1; id="stroke"+ToString(self.seq); }
+        let stroke=Json.Object();
+        Json.Set(stroke,"id",Json.FromString(id));
+        Json.Set(stroke,"start",j.idx(self.frame)); Json.Set(stroke,"end",j.idx(self.frame));
+        Json.Set(stroke,"curve",Json.FromString("linear"));
+        Json.Set(stroke,"width",Json.FromF64(self.width_px));
+        Json.Set(stroke,"color",j.xyz(self.color));
+        Json.Set(stroke,"opacity",Json.FromF64(self.opacity));
+        Json.Set(stroke,"reveal",j.idx(1));
+        let key=Json.Object(); Json.Set(key,"frame",j.idx(self.frame)); Json.Set(key,"points",self.points);
+        let keys=Json.Array(); Json.Push(keys,key); Json.Set(stroke,"keys",keys);
+        Json.Push(strokes,stroke); Json.Set(layer,"strokes",strokes); Json.Set(self.layers,j.at(index),layer);
+        self.points=Json.Array(); self.notice=""; return true;
+    }
+    fn stroke_exists(id:string) -> bool {
+        for li in 0..Json.Len(self.layers) {
+            let strokes=Json.Get(j.row(self.layers,li),"strokes");
+            for si in 0..Json.Len(strokes) {
+                if (j.text(j.row(strokes,si),"id")==id) { return true; }
+            }
+        }
+        return false;
+    }
+    fn stroke_near(stroke:json,x:float64,y:float64,r:float64) -> bool {
+        let r2=r*r;
+        if (Json.Has(stroke,"keys")) {
+            let keys=Json.Get(stroke,"keys");
+            for ki in 0..Json.Len(keys) {
+                let pts=Json.Get(j.row(keys,ki),"points");
+                for pi in 0..Json.Len(pts) {
+                    let p=j.row(pts,pi);
+                    let dx=Json.AsF64(j.row(p,0))-x; let dy=Json.AsF64(j.row(p,1))-y;
+                    if (dx*dx+dy*dy<=r2) { return true; }
+                }
+            }
+        }
+        if (Json.Has(stroke,"points")) {
+            let pts=Json.Get(stroke,"points");
+            for pi in 0..Json.Len(pts) {
+                let p=j.row(pts,pi);
+                let dx=Json.AsF64(j.row(p,0))-x; let dy=Json.AsF64(j.row(p,1))-y;
+                if (dx*dx+dy*dy<=r2) { return true; }
+            }
+        }
+        return false;
+    }
+    pub fn erase_at(x:float64,y:float64,radius:float64) -> bool {
+        let index=self.layer_index(self.active);
+        if (index<0 || radius<=0) { return false; }
+        let layer=j.row(self.layers,index);
+        let strokes=Json.Get(layer,"strokes");
+        let kept=Json.Array(); var removed=0;
+        for i in 0..Json.Len(strokes) {
+            let st=j.row(strokes,i);
+            if (self.stroke_near(st,x,y,radius)) { removed+=1; }
+            else { Json.Push(kept,copy_json(st)); }
+        }
+        if (removed==0) { return false; }
+        self.push_undo();
+        let layer2=j.row(self.layers,index);
+        Json.Set(layer2,"strokes",kept); Json.Set(self.layers,j.at(index),layer2);
+        self.notice="Erased "+ToString(removed)+" stroke(s)"; return true;
+    }
+    pub fn clear_frame() -> bool {
+        let index=self.layer_index(self.active);
+        if (index<0) { return false; }
+        let layer=j.row(self.layers,index);
+        let strokes=Json.Get(layer,"strokes");
+        let kept=Json.Array(); var removed=0;
+        for i in 0..Json.Len(strokes) {
+            let st=j.row(strokes,i);
+            let first=j.get_int(st,"start",0); let last=j.get_int(st,"end",self.frames-1);
+            if (self.frame>=first && self.frame<=last) { removed+=1; }
+            else { Json.Push(kept,copy_json(st)); }
+        }
+        if (removed==0) { return false; }
+        self.push_undo();
+        let layer2=j.row(self.layers,index);
+        Json.Set(layer2,"strokes",kept); Json.Set(self.layers,j.at(index),layer2);
+        self.notice="Cleared "+ToString(removed)+" stroke(s)"; return true;
+    }
+    pub fn undo() -> bool {
+        if (self.undo.Len()==0) { self.notice="Nothing to undo"; return false; }
+        self.redo.Push(copy_json(self.layers));
+        self.layers=self.undo.Pop();
+        if (self.layer_index(self.active)<0) { self.active=j.text(j.row(self.layers,0),"id"); }
+        self.drawing=false; self.points=Json.Array(); self.notice="Grease undone"; return true;
+    }
+    pub fn redo() -> bool {
+        if (self.redo.Len()==0) { self.notice="Nothing to redo"; return false; }
+        self.undo.Push(copy_json(self.layers));
+        self.layers=self.redo.Pop();
+        if (self.layer_index(self.active)<0) { self.active=j.text(j.row(self.layers,0),"id"); }
+        self.drawing=false; self.points=Json.Array(); self.notice="Grease redone"; return true;
+    }
+    pub fn stroke_count() -> int32 {
+        var count=0;
+        for i in 0..Json.Len(self.layers) { count+=Json.Len(Json.Get(j.row(self.layers,i),"strokes")); }
+        return count;
+    }
+    pub fn frame_stroke_count(frame:int32) -> int32 {
+        var count=0;
+        for i in 0..Json.Len(self.layers) {
+            let strokes=Json.Get(j.row(self.layers,i),"strokes");
+            for k in 0..Json.Len(strokes) {
+                let st=j.row(strokes,k);
+                if (frame>=j.get_int(st,"start",0) && frame<=j.get_int(st,"end",self.frames-1)) { count+=1; }
+            }
+        }
+        return count;
+    }
+    pub fn sample_lines(frame:int32) -> List<ink.Line> {
+        let stack=ink.stack();
+        let why=stack.parse(copy_json(self.layers),self.frames);
+        if (why!="") { return List.New(); }
+        return stack.sample(frame);
+    }
+}
+
+pub fn new_sheet(width:int32,height:int32,fps:int32,frames:int32) -> Sheet {
+    var w=width; var h=height; var f=fps; var n=frames;
+    if (w<16 || w>2048) { w=640; } if (h<16 || h>2048) { h=360; }
+    if (f<1 || f>120) { f=24; } if (n<1 || n>100000) { n=1; }
+    return new Sheet {width:w,height:h,fps:f,frames:n,paper:v.v3(245,242,232),layers:new_layers(),frame:0,active:"layer1",
+        color:v.v3(24,24,28),width_px:3.0,opacity:1.0,blend:"alpha",pressure:1.0,drawing:false,points:Json.Array(),
+        undo:List.New(),redo:List.New(),notice:"",erase_mode:false,seq:0};
+}
+
+pub fn mesh_from_layers(layers:json, frames:int32, frame:int32, height:float64, origin:v.V3,
+                        right_in:v.V3, up_in:v.V3, scale:float64) -> MeshResult {
+    let out=new MeshResult {mesh:v.new_mesh("ink"),detail:Json.Object(),error:""};
+    if (frames<1 || frames>100000 || frame<0 || frame>=frames) { out.error="ink frame must be in 0..frames-1"; return out; }
+    if (!(scale>0) || scale>1000000) { out.error="ink scale must be positive and at most 1000000"; return out; }
+    if (!(height>0) || height>4096) { out.error="ink height must be positive and at most 4096"; return out; }
+    if (v.vLen(right_in)<1e-12 || v.vLen(up_in)<1e-12) { out.error="ink right and up must be nonzero"; return out; }
+    let right=v.vNorm(right_in); let up=v.vNorm(up_in);
+    let normal_raw=v.vCross(right,up);
+    if (v.vLen(normal_raw)<1e-9) { out.error="ink right and up must not be parallel"; return out; }
+    let normal=v.vNorm(normal_raw);
+    let stack=ink.stack();
+    let why=stack.parse(copy_json(layers),frames);
+    if (why!="") { out.error=why; return out; }
+    let lines=stack.sample(frame);
+    if (lines.Len()==0) { out.error="ink frame has no visible strokes"; return out; }
+    let mesh=out.mesh; var strokes=0; var points=0;
+    var sr=0.0; var sg=0.0; var sb=0.0; var sw=0.0;
+    for li in 0..lines.Len() {
+        let line=lines.Get(li);
+        let n=line.points.Len();
+        if (n<2) { continue; }
+        if (points+n>65536) { out.error="ink exceeds 65536 ribbon points"; return out; }
+        strokes+=1;
+        let first=mash(line.points.Get(0),origin,right,up,scale,height);
+        var prev_t=v.vSub(first,first);
+        let base=mesh.vcount();
+        for pi in 0..n {
+            let p=line.points.Get(pi);
+            let center=mash(p,origin,right,up,scale,height);
+            var tan=v.v3(0,0,0);
+            if (pi==0) { tan=v.vSub(mash(line.points.Get(1),origin,right,up,scale,height),center); }
+            else if (pi==n-1) { tan=v.vSub(center,mash(line.points.Get(n-2),origin,right,up,scale,height)); }
+            else { tan=v.vSub(mash(line.points.Get(pi+1),origin,right,up,scale,height),mash(line.points.Get(pi-1),origin,right,up,scale,height)); }
+            if (v.vLen(tan)<1e-12) { tan=prev_t; }
+            if (v.vLen(tan)<1e-12) { tan=right; }
+            tan=v.vNorm(tan);
+            let side=v.vCross(normal,tan);
+            if (v.vLen(side)<1e-12) { side=right; } else { side=v.vNorm(side); }
+            let pressure=clampf(p.z,0.03,1.0);
+            let half=line.width*scale*0.5*pressure;
+            let lpos=v.vAdd(center,v.vMul(side,-half)); let rpos=v.vAdd(center,v.vMul(side,half));
+            mesh.add_vert(lpos.x,lpos.y,lpos.z); mesh.add_vert(rpos.x,rpos.y,rpos.z);
+            prev_t=tan;
+        }
+        for si in 0..n-1 {
+            let l0=base+si*2; let r0=l0+1; let l1=l0+2; let r1=l0+3;
+            mesh.tris.Push(l0); mesh.tris.Push(r0); mesh.tris.Push(l1);
+            mesh.tris.Push(r0); mesh.tris.Push(r1); mesh.tris.Push(l1);
+            mesh.tris.Push(l0); mesh.tris.Push(l1); mesh.tris.Push(r0);
+            mesh.tris.Push(r0); mesh.tris.Push(l1); mesh.tris.Push(r1);
+        }
+        points+=n;
+        let weight=line.width*Math.Max(0.03,line.opacity);
+        sr+=line.color.x*weight; sg+=line.color.y*weight; sb+=line.color.z*weight; sw+=weight;
+    }
+    if (mesh.tcount()==0 || sw<=0) { out.error="ink produced no ribbon geometry"; return out; }
+    mesh.mat_name="grease"; mesh.r=clampf(sr/sw/255.0,0.0,1.0); mesh.g=clampf(sg/sw/255.0,0.0,1.0); mesh.b=clampf(sb/sw/255.0,0.0,1.0);
+    Json.Set(out.detail,"schema",Json.FromString("vbuilder.grease.mesh/1"));
+    Json.Set(out.detail,"frame",j.idx(frame)); Json.Set(out.detail,"frames",j.idx(frames));
+    Json.Set(out.detail,"strokes",j.idx(strokes)); Json.Set(out.detail,"ribbon_points",j.idx(points));
+    Json.Set(out.detail,"scale",Json.FromF64(scale)); Json.Set(out.detail,"double_sided",Json.FromBool(true));
+    Json.Set(out.detail,"vertices",j.idx(mesh.vcount())); Json.Set(out.detail,"triangles",j.idx(mesh.tcount()));
+    return out;
+}
+fn mash(p:v.V3,origin:v.V3,right:v.V3,up:v.V3,scale:float64,height:float64) -> v.V3 {
+    return v.vAdd(origin,v.vAdd(v.vMul(right,p.x*scale),v.vMul(up,(height-p.y)*scale)));
+}
+
+pub fn make(op:json) -> MeshResult {
+    let out=new MeshResult {mesh:v.new_mesh("ink"),detail:Json.Object(),error:""};
+    let bad=j.fields(op,"op name ink frames frame width height origin right up scale");
+    if (bad!="") { out.error=bad; return out; }
+    if (!Json.Has(op,"ink")) { out.error="model.ink requires an ink layer array or vbuilder.grease/1 object"; return out; }
+    let src=Json.Get(op,"ink");
+    var layers=Json.Array(); var frames=1; var width=640.0; var height=360.0;
+    if (Json.Type(src)=="array") {
+        layers=src;
+        if (Json.Has(op,"frames")) { frames=j.get_int(op,"frames",1); }
+    } else if (Json.Type(src)=="object") {
+        if (!Json.Has(src,"layers")) { out.error="ink object needs layers"; return out; }
+        layers=Json.Get(src,"layers");
+        frames=j.get_int(src,"frames",1);
+        if (Json.Has(op,"frames")) { frames=j.get_int(op,"frames",frames); }
+        width=j.get_int(src,"width",640) as float64; height=j.get_int(src,"height",360) as float64;
+    } else {
+        out.error="ink must be an array or object"; return out;
+    }
+    if (Json.Has(op,"height")) { if (!j.integer(Json.Get(op,"height"),1,4096)) { out.error="model.ink height must be 1..4096"; return out; } height=j.get_int(op,"height",360) as float64; }
+    if (frames<1 || frames>100000) { out.error="model.ink frames must be 1..100000"; return out; }
+    let frame=j.get_int(op,"frame",0);
+    var origin=v.v3(0,0,0); var right=v.v3(1,0,0); var up=v.v3(0,1,0); var scale=0.01;
+    if (Json.Has(op,"origin")) { if (!j.vector(Json.Get(op,"origin"),3)) { out.error="model.ink origin must be XYZ"; return out; } origin=j.point(Json.Get(op,"origin")); }
+    if (Json.Has(op,"right")) { if (!j.vector(Json.Get(op,"right"),3)) { out.error="model.ink right must be XYZ"; return out; } right=j.point(Json.Get(op,"right")); }
+    if (Json.Has(op,"up")) { if (!j.vector(Json.Get(op,"up"),3)) { out.error="model.ink up must be XYZ"; return out; } up=j.point(Json.Get(op,"up")); }
+    if (Json.Has(op,"scale")) { if (!j.number(Json.Get(op,"scale"))) { out.error="model.ink scale must be numeric"; return out; } scale=Json.AsF64(Json.Get(op,"scale")); }
+    let result=mesh_from_layers(layers,frames,frame,height,origin,right,up,scale);
+    if (result.error!="") { out.error=result.error; return out; }
+    out.mesh=result.mesh; out.detail=result.detail;
+    Json.Set(out.detail,"width",Json.FromF64(width));
+    return out;
+}
