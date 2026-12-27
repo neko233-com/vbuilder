@@ -28,7 +28,7 @@ plus PNG previews.
 - **Platform scope (v0.2.0+)**: vbuilder is a visual desktop tool and ships / verifies **only Windows (x86_64) and macOS (arm64)**. Do NOT release Linux packages, cross-compile for Linux, or validate on Linux. If someone builds from source on Linux anyway, Ubuntu **24.04 LTS (glibc 2.39)** remains the permanent minimum baseline (never target Ubuntu 22.04).
 - Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Cross-compilation from macOS to Windows x64 must work Go `CGO_ENABLED=0`-style with zero host C toolchain/sysroot (Wang built-in freestanding PE linker).
 - Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
-- During the current rapid-build phase the owner authorizes phased commits and fast-forward pushes directly to `main` for requested work. Do not push unrelated work, force-push or release packages.
+- During the current rapid-build phase the owner authorizes phased commits and fast-forward pushes directly to `main` for requested work. Do not push unrelated work or force-push. Development pushes never imply release permission; the conditional release gate below applies.
 
 ## Build and test commands
 
@@ -106,9 +106,15 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 - 以可独立交付的小功能为一阶段。先读相关代码，完成该阶段实现、必要的契约同步和用例，再做针对性检查；不要等整张功能清单做完才推送。
 - 日常只验证**本次新增、修改的行为和直接受影响的调用链**。优先选择最小的 `wang check`、单个测试文件、过滤到相关用例的原生测试或已有 CLI 的定向请求。失败只修复并复测受影响项；不重复跑已通过且未变化的范围。
 - **数据优先，默认不做视觉验收。** 用顶点/面、拓扑、UV、权重、矩阵、误差、序列化回读、状态变化和 GUI 事件/命中数据等判断功能。除非用户明确要求，或问题本身只能靠视觉判断，不启动 GUI 截图、渲染对比、录屏或人工美术评审。
-- **不把打包、全量编译、完整测试矩阵、全库卫生扫描或跨平台验收作为日常提交、推送前置条件。** 用户明确要求全量验收或正式发布时才按发布门禁运行 CLI/LSP、项目、原生矩阵、仓库卫生与对应平台检查；不因普通功能跨模块就自动升级到全量。正式发布仍需另行授权。
+- **不把打包、全量编译、完整测试矩阵、全库卫生扫描或跨平台验收作为日常提交、推送前置条件。** 用户明确要求全量验收或正式发布时才按发布门禁运行 CLI/LSP、项目、原生矩阵、仓库卫生与对应平台检查；不因普通功能跨模块就自动升级到全量。除下述用户已授权的有条件发布外，正式发布仍需另行授权。
 - 汇报 Blender / Maya 补齐进度时给出当前清单的分母、内置/部分/缺失项数和待补占比（部分 + 缺失）；同一能力域内的增量单独说明。不要把清单占比说成全产品功能或工时百分比。
 - 每个阶段按下文 Git 规则独立提交并快进推送。没有现成自动用例或暂时缺乏验证条件时，复核差异、确认没有已知错误后即可推送；不必为推送专门补一套验收程序。已发现错误须先处理，未验证项如实说明，不能把没有报错写成已通过测试。
+
+### 本轮交付与发布条件
+
+- 当前仅支持 **Windows x64 和 macOS arm64**，二者同等优先。按独立功能分阶段推送到 `main`，不在开发阶段生成分发包、打标签或创建 Release。
+- 用户已授权本轮在**剩余目标全部完成后**打包发布。先逐项核实用户要求的 Blender / Maya 功能、常用插件的内置能力、Agent 与桌面功能；对照清单和实际差距核验，不以空白项为零、隐藏缺项、调整分母、仅有接口或 CPU 回退代替完成。无需兼容第三方插件文件格式。
+- 所有目标完成后再进入发布阶段：固定同一提交，执行现有完整发布门禁（含 `scripts/release-candidate.ps1 -Mode Full`）、两平台原生 AOT 与对应 GPU 真机数据检查；核对分发包、版本和校验和后再正式发布。平台缺失、用例失败或未验证时报告阻塞，不把交叉编译或单平台通过算成双平台验收，不提前发布。
 
 ## BlackEngine integration contract
 
