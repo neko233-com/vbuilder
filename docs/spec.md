@@ -72,7 +72,7 @@ All four curve tools take a flat list of 2..4096 XYZ tuples (coordinates within 
 
 [Flipbooks](texture-tools.md#flipbook) are optional material image metadata (`material.image` or `material.flipbook`), not pipe syntax. Texture and look requests accept `time` in seconds; `sheet` on a texture request emits a PNG atlas with a reusable `flipbook` descriptor. `image_slot` selects the embedded base image on a look override.
 
-The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe syntax. `vbuilder.builtin/1` returns `id`, `ok`, resolved `args`, `parts`, `sockets`, source text in `result_json` and optional `lod_group`; failures contain `error`. `model.lod` is an Agent operation, not a new pipe operator.
+The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe syntax. `vbuilder.builtin/1` returns `id`, `ok`, resolved `args`, `parts`, `sockets`, source text in `result_json` and optional `lod_group` or `layout` ([vbuilder.level/1](game-assets.md#level-layout)); failures contain `error`. `model.lod` is an Agent operation, not a new pipe operator.
 
 `mesh.brush` is a replayable mesh edit; `vbuilder.look/1` is a separate [render request](agent.md#look-and-brush), not a pipe token. The [Agent operation `material.bake_pbr`](agent.md#bake-graph-factors) takes a graph sample and records connected color, metal and roughness factors only. The comparison API reports `native`, `partial` or `missing`; `counts.not_goal` remains zero for older readers.
 

@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+**[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯和整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
+
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。可在「视图 → GPU 视口」查看实际后端。
 
 **[视频片段剪辑](docs/film.md#non-destructive-strip-editing)**：对已有等帧率静音 AVC 素材做关键帧裁剪、拆分、重排、重复及撤销，Agent 可逐帧查来源。拼接不重新编码。
@@ -39,7 +41,7 @@
 
 **[Agent 精确修复](docs/agent.md)**：`vbuilder-cli agent inspect` 获取工程版本，按原始顶点、UV 角点、骨骼与帧号定位，先预演再另存。支持四权重蒙皮、姿态反解、目标拟合和 GLB 逐帧回读。MCP 只开放查看、检查和预演。
 
-**当前优先完善编辑器，暂停角色制作。** 下面保留的旧版角色是回归样本，不是已通过的美术目标。后续先用一张工作图和独立参考做[首帧评审](docs/art-review.md)，方向错误立即停下，不继续批量出图。
+**当前优先完善游戏角色制作、建筑和地编工具。** 下面保留的旧版角色是回归样本，不是已通过的美术目标。后续先用一张工作图和独立参考做[首帧评审](docs/art-review.md)，方向错误立即停下，不继续批量出图。
 
 - **[打开 Blender 工程](docs/blend.md)**：桌面打开或运行 `vbuilder scene.blend`；Agent 用 `vbuilder-cli inspect scene.blend --json`。未压缩、gzip、Zstandard `.blend` / `.blend1` 原件只读。显式字典先用 `project import FILE.blend --zstd-dict PATH --dry-run --json`，写入时锁定双摘要。桌面选择 **Import all / Import one**，或用 `vbuilder-cli project import scene.blend -o Props.vproject --json` 提取可编辑静态工程，支持场景/集合/对象筛选、材质分组与局部修改。不依赖 Blender 或 `bpy`；跨对象 Mirror/Array 和绝对形态键时间提供快照回执，纯骨架用 `vbuilder-cli inspect IK.blend --rig --full --json`。可检查 IK、Spline IK 与 B-Bone 的实际变形回执，按槽取分层动作或读取 NLA 全栈混合结果。静态工程不会自动播放动画。另见[真实引擎导入与 GPU 首帧检查](docs/platforms.md)。
 - **[工程主流程](docs/project-flow.md)**：`project compose` 只建清单，不生成示例模型。`project status FILE.vproject --json` 汇总参考、场景、评审、时间轴和交付状态，显式加 `--check` 才验证模型。桌面、CLI、只读 MCP 共用同一份工程。

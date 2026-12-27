@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+Level recipes are host data, not pipe vocabulary. The generator resolves negative grid coordinates and both representations of a shared wall into one logical slot. It emits ordinary named parts, plus a `# game-grid/1 GRID_CM STORY_CM` comment for reopening the floor grid in Studio. Slot identity comes from reserved `lvl_` names, not spatial queries on edited triangles. Hand-moving or renaming a generated part does not regenerate the recipe.
+
 Studio sends the same projected triangles used by the software viewport into a bounded 16×16 tile list. One GPU thread resolves one pixel (BGRA, depth, 1-based object ID); reverse list order plus replacement on equal depth preserves first-face priority. GPU dispatch is desktop policy, never a scene instruction. It is independent of the cache planner and offscreen path tracer.
 
 ## Animation offsets do not rewrite script geometry

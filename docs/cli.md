@@ -345,7 +345,7 @@ vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|w
          [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
          [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
          [--shading studio|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
-         [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
+         [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|level|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
          [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
          [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache] [--no-viewport-gpu]
          [--agent-panel] [--capture OUT.bmp] [--capture-delay N] [--json] [--ui-map]
@@ -680,6 +680,8 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ```
 
 ## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
+
+**Game levels**: `vbuilder --workspace level` starts an editable room with a character. `vbuilder map.vbuilder --workspace level` edits an existing source. `vbuilder-cli addon builtin level --json` returns the source plus [layout metadata](game-assets.md#level-layout); omit `--json` for plain pipe. Level `--args` accepts up to 32768 characters subject to host command-line limits.
 
 **No-plugin path**: `vbuilder-cli addon builtin lod --args '{"radius":8,"segments":32,"lod1":50,"lod2":20}' --json`. Omit `--json` for source only. `addon catalog` lists `builtins` with defaults. MCP `addon_builtin` takes `id` and optional `args`. No grants, plugin directories or writes are needed. For [selected mesh LOD](agent.md#built-in-kits-and-auto-lod), use `agent apply`.
 

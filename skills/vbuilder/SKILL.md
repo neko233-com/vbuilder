@@ -5,7 +5,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
-For game work prioritize character, building and level workflows. Studio prefers GPU rasterization in single view. Read `viewport_gpu.backend` and `reason` in existing capture metadata, not the window backend. Use `--no-viewport-gpu` for a CPU override; this does not switch offline rendering.
+For game work prioritize character, building and level workflows. For a greybox, call `addon_builtin` with `id:"level"` and a [piece list](../../docs/game-assets.md#level-layout); retain `result_json` and `layout` together. Rebuild metadata when the recipe changes. Do not treat a proportion model as a skinned actor. Studio prefers GPU rasterization in single view. Read `viewport_gpu.backend` and `reason` in existing capture metadata, not the window backend. Use `--no-viewport-gpu` for a CPU override; this does not switch offline rendering.
 
 ## Tool-first mode and visual stop rule
 
@@ -24,7 +24,7 @@ For game work prioritize character, building and level workflows. Studio prefers
 - To sew two similar UV seams without moving the fixed shell, pass `anchor_face` to `uv.stitch`; omit it to average matched corners. Studio UV context uses geometric vertex pairs under `edges`.
 - For [animated textures](../../docs/texture-tools.md#flipbook), attach a grid to a pinned PNG via `material.flipbook`. Pass `time` in seconds to `agent texture` or `agent look` with an `image_slot` override. For engine delivery retain the PNG and the returned `flipbook` object together.
 - To resample static solids without mutating them use `{"op":"model.remesh","name":"shell","sources":["body"],"method":"quad","grid":32,"relax":2}`. Use `"method":"voxel"` without relax for triangle output. Rebuild UVs on the copy.
-- For compiled generators use MCP `addon_builtin` or `addon builtin` with bevel, lod, character or modifier, not a plugin grant. On existing static assets use `{"op":"model.lod","source":"body","name":"game","ratios":[0.5,0.2]}`; inspect `detail.levels` and use `detail.lod_group` for runtime selection.
+- For compiled generators use MCP `addon_builtin` or `addon builtin` with bevel, lod, character, level or modifier, not a plugin grant. On existing static assets use `{"op":"model.lod","source":"body","name":"game","ratios":[0.5,0.2]}`; inspect `detail.levels` and use `detail.lod_group` for runtime selection.
 - For prop distribution use `prop |> scatter(ground, 32, min_up=0.5, seed=5)`; the output excludes the ground. Agent `model.scatter` on an unbound scene accepts source, surface and a new name. Request `transforms:true` to reuse placement bases (≤2048 copies).
 - Use `curve_deform(points,axis="z",end_scale=0.8)` on a longitudinally subdivided mesh; `curve_array` is for copies. Agent `mesh.curve_deform` accepts a soft selection and one XYZ control list.
 - Use `refine(1,passes=2)` to add resolution without smoothing. In Agent plans choose `mesh.dyntopo` with a selector, positive `edge_length`, 1..5 passes and optional nested brush `stroke`; add `"collapse_ratio":0.35` for local contraction and add `"paired_collapse":true` if using symmetry; re-probe IDs after topology changes.

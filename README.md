@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+**[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
+
 **[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. See View → GPU viewport for the actual backend.
 
 **[Video strip editing](docs/film.md#non-destructive-strip-editing)**: trim, split and reorder existing constant-rate silent AVC footage without re-encoding. Query the frame map from CLI or MCP.

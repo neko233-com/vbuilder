@@ -72,6 +72,36 @@ named parts**: `head`, `neck`, `torso`, `pelvis`, `arm_upper_l/r`, `arm_lower_l/
 
 ## 4. Level design / 地编
 
+<a id="level-layout"></a>
+### Level layout: authored cells and game-space data
+
+Start with `vbuilder --workspace level` or open **Game → Level design**. [Studio controls](studio.md). The same generator is available to agents through MCP `addon_builtin`, id `level`. This example creates a room, a character facing its door, an exterior approach, a two-cell flight and an upper landing:
+
+```powershell
+$pieces = '{"grid_cm":200,"story_cm":300,"height_cm":175,"pieces":[{"kind":"room","x":-1,"y":-1,"w":3,"d":3},{"kind":"character","x":0,"y":0,"turn":2},{"kind":"floor","x":-1,"y":-2,"w":5},{"kind":"stairs","x":2,"y":-1},{"kind":"floor","x":2,"y":1,"floor":1}]}'
+$r = vbuilder-cli addon builtin level --args $pieces --json | ConvertFrom-Json
+if (!$r.ok) { throw $r.error }
+$r.result_json | Set-Content -Encoding utf8 -Path build/room.vbuilder
+$r.layout | ConvertTo-Json -Depth 12 | Set-Content -Encoding utf8 -Path build/room.layout.json
+vbuilder build/room.vbuilder --workspace level
+```
+
+All parameters are integers except `kind`. Grid spacing is 150–600 cm, story height 260–480 cm, human height 100–210 cm. Each entry needs `kind,x,y` (cell indices −4096…4096); optional `floor` (−32…32) and `turn` (quarter turns 0…3 about +Z) default to zero. At most 128 entries, 16 actors and 1536 new parts per generation.
+
+| Piece | Grid semantics |
+|---|---|
+| `floor` | Top at floor × story height. Optional `w,d` span 1–16 tiles along +X,+Y from the start cell. No rotation. |
+| `wall`, `window`, `door` | Boundary faces −Y, +X, +Y, −X for turns 0,1,2,3. Corner posts are shared. Sills, piers and lintels are separate boxes; a doorway remains open. |
+| `room`, `house` | Same footprint as floor. Entrance side follows turn. Room has no ceiling; house adds a flat upper deck. Stack by placing another story on that deck. |
+| `stairs` | Two cells toward +Y, −X, −Y, +X respectively. Rise at most 18 cm per step. Leave both cells open on the floor above; add a landing one cell beyond the flight. |
+| `character` | Static scale figure, oriented like stairs. Measured sole-to-crown height excludes the seven attachment markers. |
+
+Deck and post slots can be shared. Conflicting walls, occupied body slots, stair obstructions across the middle edge and upper slabs over a flight reject the operation. These are grid occupancy rules, not continuous collision detection or a navmesh.
+
+The response includes editable `result_json` and a `layout` object (`vbuilder.level/1`, right-handed centimeters, +Z up). `collision_boxes` records part name, center and full XYZ size per architectural solid. `doorways` records threshold position, outward normal, width and height. `stairs` records start, end, count (`steps`), rise and run. `spawns` gives a part prefix, feet, forward and height for replacing static figures. These values describe the generated source, not later free edits, and are not implicitly embedded in GLB. Keep the scene origin when exporting and convert the layout to your engine basis too.
+
+### Loose tile kit
+
 `vbuilder-cli asset tilekit --grid 200 --wall 300 --thickness 20` generates 8 seam-safe modular
 parts on exact grid boundaries: `tile_floor`, `tile_wall`, `tile_wall_side`, `tile_pillar`,
 `tile_doorframe_l/r/top`, `tile_ramp`.

@@ -227,6 +227,8 @@ Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-
 
 ## Built-in kits and Auto LOD
 
+For game levels use MCP `addon_builtin` with `{"id":"level","args":{"pieces":[{"kind":"room","x":-1,"y":-1,"w":3,"d":3},{"kind":"character","x":0,"y":0}]}}`. Use `layout.collision_boxes` for architecture and `layout.spawns` to replace character proxies with runtime actors. [Coordinates, dimensions, limits and stair openings](game-assets.md#level-layout). No agent-side plugin is needed.
+
 `agent spec` exposes `builtins`. Invoke MCP `addon_builtin` with e.g. `{"id":"character","args":{"style":"human","height_cm":180}}`, or [use the CLI](cli.md). The response contains editable source, measured part sizes and socket names; no external code runs.
 
 For an **existing** static closed part use this op in an unbound Agent plan:
