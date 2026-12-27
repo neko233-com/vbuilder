@@ -1,0 +1,214 @@
+// Deterministic bounded shallow-water fluid solver and closed heightfield mesh.
+// Water depth lives on an N x N cell grid; staggered face velocities update
+// under gravity with CFL substeps and reflective walls. No hidden state.
+import "Core.wang" as v;
+import "EditJson.wang" as j;
+
+pub class Result { mesh:v.Mesh; detail:json; error:string; }
+
+pub fn make(op:json) -> Result {
+    let out=new Result {mesh:v.new_mesh("fluid"),detail:Json.Object(),error:""};
+    let bad=j.fields(op,"op name size grid fill dam steps dt gravity damping viscosity skin");
+    if (bad!="") { out.error=bad; return out; }
+    let size=Json.Get(op,"size");
+    if (!j.vector(size,3)) { out.error="fluids need size [width,depth,height]"; return out; }
+    let W=Json.AsF64(j.row(size,0)); let D=Json.AsF64(j.row(size,1)); let H=Json.AsF64(j.row(size,2));
+    if (!(W>0 && D>0 && H>0) || W>10000 || D>10000 || H>10000) { out.error="fluid size must be positive and at most 10000"; return out; }
+    let grid=j.get_int(op,"grid",24);
+    if (grid<8 || grid>64) { out.error="fluid grid must be 8..64"; return out; }
+    let steps=j.get_int(op,"steps",60);
+    if (steps<1 || steps>600) { out.error="fluid steps must be 1..600"; return out; }
+    var fill=0.55; var dam=0.5; var dt=0.016; var gravity=9.81; var damping=0.02; var viscosity=0.02;
+    if (Json.Has(op,"fill")) { if (!j.number(Json.Get(op,"fill"))) { out.error="fluid fill must be numeric"; return out; } fill=Json.AsF64(Json.Get(op,"fill")); }
+    if (Json.Has(op,"dam")) { if (!j.number(Json.Get(op,"dam"))) { out.error="fluid dam must be numeric"; return out; } dam=Json.AsF64(Json.Get(op,"dam")); }
+    if (Json.Has(op,"dt")) { if (!j.number(Json.Get(op,"dt"))) { out.error="fluid dt must be numeric"; return out; } dt=Json.AsF64(Json.Get(op,"dt")); }
+    if (Json.Has(op,"gravity")) { if (!j.number(Json.Get(op,"gravity"))) { out.error="fluid gravity must be numeric"; return out; } gravity=Json.AsF64(Json.Get(op,"gravity")); }
+    if (Json.Has(op,"damping")) { if (!j.number(Json.Get(op,"damping"))) { out.error="fluid damping must be numeric"; return out; } damping=Json.AsF64(Json.Get(op,"damping")); }
+    if (Json.Has(op,"viscosity")) { if (!j.number(Json.Get(op,"viscosity"))) { out.error="fluid viscosity must be numeric"; return out; } viscosity=Json.AsF64(Json.Get(op,"viscosity")); }
+    var skin=Math.Max(0.000001,H*0.001);
+    if (Json.Has(op,"skin")) { if (!j.number(Json.Get(op,"skin"))) { out.error="fluid skin must be numeric"; return out; } skin=Json.AsF64(Json.Get(op,"skin")); }
+    if (!(fill>0 && fill<=1) || !(dam>0 && dam<=1)) { out.error="fluid fill and dam must be in (0,1]"; return out; }
+    if (dt<0.0001 || dt>0.25 || gravity<0 || gravity>100 || damping<0 || damping>1 || viscosity<0 || viscosity>1) {
+        out.error="fluid dt 0.0001..0.25, gravity 0..100, damping/viscosity 0..1";
+        return out;
+    }
+    if (!(skin>0) || skin>H) { out.error="fluid skin must be positive and no larger than size height"; return out; }
+
+    let n=grid; let cells=n*n; let nf=n as float64;
+    let ax=W/nf; let ay=D/nf; let area=ax*ay;
+    let ucount=(n-1)*n; let vcount=n*(n-1);
+    var h:List<float64> = List.New(); var h2:List<float64> = List.New();
+    let u:List<float64> = List.New(); let u2:List<float64> = List.New();
+    let vx:List<float64> = List.New(); let vx2:List<float64> = List.New();
+    for k in 0..cells { h.Push(0.0); h2.Push(0.0); }
+    for k in 0..ucount { u.Push(0.0); u2.Push(0.0); }
+    for k in 0..vcount { vx.Push(0.0); vx2.Push(0.0); }
+    var filled=Math.Round(dam*(n as float64)) as int32;
+    if (filled<1) { filled=1; } if (filled>n) { filled=n; }
+    let initial=fill*H;
+    var max_h=0.0;
+    for jy in 0..n {
+        for ix in 0..filled {
+            let idx=ix+jy*n;
+            h.Set(idx,initial);
+            if (initial>max_h) { max_h=initial; }
+        }
+    }
+    var mass_start=0.0;
+    for k in 0..cells { mass_start+=h.Get(k)*area; }
+    let wave=Math.Sqrt(gravity*max_h);
+    var cfl_dt=0.25;
+    if (wave>1e-12) { cfl_dt=0.42*Math.Min(ax,ay)/wave; }
+    var sub=1;
+    if (dt>cfl_dt) { sub=Math.Ceiling(dt/cfl_dt) as int32; if (sub<1) { sub=1; } }
+    if (sub>256) { out.error="fluid dt exceeds CFL substep limit 256; reduce dt or domain contrast"; return out; }
+    let work=(cells as int64)*(steps as int64)*(sub as int64);
+    if (work>48000000) { out.error="fluid work limit exceeded; reduce grid, steps or dt"; return out; }
+    let subf=sub as float64;
+    let dt_sub=dt/subf;
+
+    for step in 0..steps {
+        for ss in 0..sub {
+            // Staggered face momentum from surface-height gradients.
+            for jy in 0..n {
+                for ix in 0..n-1 {
+                    let idx=ix+jy*(n-1); let a=ix+jy*n;
+                    u.Set(idx,u.Get(idx)-dt_sub*gravity*(h.Get(a+1)-h.Get(a))/ax);
+                }
+            }
+            for jy in 0..n-1 {
+                for ix in 0..n {
+                    let idx=ix+jy*n; let a=ix+jy*n;
+                    vx.Set(idx,vx.Get(idx)-dt_sub*gravity*(h.Get(a+n)-h.Get(a))/ay);
+                }
+            }
+            // Divergence update; walls use zero normal velocity outside the domain.
+            for jy in 0..n {
+                for ix in 0..n {
+                    let a=ix+jy*n;
+                    var ur=0.0; var ul=0.0; var vu=0.0; var vd=0.0;
+                    if (ix<n-1) { ur=u.Get(ix+jy*(n-1)); }
+                    if (ix>0) { ul=u.Get(ix-1+jy*(n-1)); }
+                    if (jy<n-1) { vu=vx.Get(ix+jy*n); }
+                    if (jy>0) { vd=vx.Get(ix+(jy-1)*n); }
+                    var value=h.Get(a)+dt_sub*((ul-ur)/ax+(vd-vu)/ay);
+                    if (value<0.0) { value=0.0; }
+                    h2.Set(a,value);
+                }
+            }
+            let swap_h=h; h=h2; h2=swap_h;
+        }
+        let keep=1.0-damping;
+        for k in 0..u.Len() { u.Set(k,u.Get(k)*keep); }
+        for k in 0..vx.Len() { vx.Set(k,vx.Get(k)*keep); }
+        if (viscosity>0) {
+            for jy in 0..n {
+                for ix in 0..n-1 {
+                    let k=ix+jy*(n-1);
+                    var sum=u.Get(k); var count=1;
+                    if (ix>0) { sum+=u.Get(k-1); count+=1; }
+                    if (ix<n-2) { sum+=u.Get(k+1); count+=1; }
+                    if (jy>0) { sum+=u.Get(k-(n-1)); count+=1; }
+                    if (jy<n-1) { sum+=u.Get(k+(n-1)); count+=1; }
+                    let avg=sum/count as float64;
+                    u2.Set(k,u.Get(k)+viscosity*(avg-u.Get(k)));
+                }
+            }
+            for k in 0..u.Len() { u.Set(k,u2.Get(k)); }
+            for jy in 0..n-1 {
+                for ix in 0..n {
+                    let k=ix+jy*n;
+                    var sum=vx.Get(k); var count=1;
+                    if (jy>0) { sum+=vx.Get(k-n); count+=1; }
+                    if (jy<n-2) { sum+=vx.Get(k+n); count+=1; }
+                    if (ix>0) { sum+=vx.Get(k-1); count+=1; }
+                    if (ix<n-1) { sum+=vx.Get(k+1); count+=1; }
+                    let avg=sum/count as float64;
+                    vx2.Set(k,vx.Get(k)+viscosity*(avg-vx.Get(k)));
+                }
+            }
+            for k in 0..vx.Len() { vx.Set(k,vx2.Get(k)); }
+        }
+    }
+
+    var mass_end=0.0; var volume=0.0; var max_depth=0.0; var min_depth=1e300; var kinetic=0.0;
+    for k in 0..cells {
+        let dep=h.Get(k);
+        mass_end+=dep*area; volume+=dep*area;
+        if (dep>max_depth) { max_depth=dep; }
+        if (dep<min_depth) { min_depth=dep; }
+    }
+    let density=1.0;
+    for jy in 0..n {
+        for ix in 0..n {
+            var su=0.0; var sv=0.0; var cnt=0;
+            if (ix>0) { su+=u.Get(ix-1+jy*(n-1)); cnt+=1; }
+            if (ix<n-1) { su+=u.Get(ix+jy*(n-1)); cnt+=1; }
+            if (jy>0) { sv+=vx.Get(ix+(jy-1)*n); cnt+=1; }
+            if (jy<n-1) { sv+=vx.Get(ix+jy*n); cnt+=1; }
+            if (cnt>0) { let sp=su/cnt as float64; let sq=sv/cnt as float64; kinetic+=0.5*density*h.Get(ix+jy*n)*area*(sp*sp+sq*sq); }
+        }
+    }
+    let mass_error=Math.Abs(mass_end-mass_start)/(mass_start+1e-12);
+
+    let mesh=out.mesh; let side=n+1;
+    let top_count=side*side; let bottom_offset=top_count;
+    for jy in 0..n+1 {
+        for ix in 0..n+1 {
+            let x=ix as float64*ax; let y=jy as float64*ay;
+            var sum=0.0; var count=0;
+            if (ix>0 && jy>0) { sum+=h.Get((ix-1)+(jy-1)*n); count+=1; }
+            if (ix<n && jy>0) { sum+=h.Get(ix+(jy-1)*n); count+=1; }
+            if (ix>0 && jy<n) { sum+=h.Get((ix-1)+jy*n); count+=1; }
+            if (ix<n && jy<n) { sum+=h.Get(ix+jy*n); count+=1; }
+            var z=0.0;
+            if (count>0) { z=sum/count as float64; }
+            if (z<skin) { z=skin; }
+            mesh.add_vert(x,y,z);
+        }
+    }
+    for jy in 0..n+1 {
+        for ix in 0..n+1 {
+            let x=ix as float64*ax; let y=jy as float64*ay;
+            mesh.add_vert(x,y,0);
+        }
+    }
+    // Top and bottom grids.
+    for jy in 0..n {
+        for ix in 0..n {
+            let a=ix+jy*side; let b=a+1; let d=a+side; let c=d+1;
+            mesh.tris.Push(a); mesh.tris.Push(b); mesh.tris.Push(c);
+            mesh.tris.Push(a); mesh.tris.Push(c); mesh.tris.Push(d);
+            let a0=bottom_offset+a; let b0=bottom_offset+b; let c0=bottom_offset+c; let d0=bottom_offset+d;
+            mesh.tris.Push(a0); mesh.tris.Push(c0); mesh.tris.Push(b0);
+            mesh.tris.Push(a0); mesh.tris.Push(d0); mesh.tris.Push(c0);
+        }
+    }
+    // Four CCW boundary walls connect matching top and bottom vertices.
+    for ix in 0..n { add_side(mesh,ix,ix+1,bottom_offset); }
+    for jy in 0..n { let a=n+jy*side; add_side(mesh,a,a+side,bottom_offset); }
+    for ix in 0..n { let a=(n-ix)+n*side; let b=(n-ix-1)+n*side; add_side(mesh,a,b,bottom_offset); }
+    for jy in 0..n { let a=0+(n-jy)*side; let b=0+(n-jy-1)*side; add_side(mesh,a,b,bottom_offset); }
+
+    let detail=out.detail;
+    Json.Set(detail,"schema",Json.FromString("vbuilder.fluid/1"));
+    Json.Set(detail,"solver",Json.FromString("staggered_shallow_water"));
+    Json.Set(detail,"grid",j.idx(n)); Json.Set(detail,"cells",j.idx(cells));
+    Json.Set(detail,"steps",j.idx(steps)); Json.Set(detail,"substeps",j.idx(sub));
+    Json.Set(detail,"dt",Json.FromF64(dt)); Json.Set(detail,"time",Json.FromF64((steps as float64)*dt));
+    Json.Set(detail,"gravity",Json.FromF64(gravity)); Json.Set(detail,"damping",Json.FromF64(damping));
+    Json.Set(detail,"viscosity",Json.FromF64(viscosity)); Json.Set(detail,"fill",Json.FromF64(fill));
+    Json.Set(detail,"dam",Json.FromF64(dam)); Json.Set(detail,"skin",Json.FromF64(skin));
+    Json.Set(detail,"mass_start",Json.FromF64(mass_start)); Json.Set(detail,"mass_end",Json.FromF64(mass_end));
+    Json.Set(detail,"mass_error",Json.FromF64(mass_error)); Json.Set(detail,"volume",Json.FromF64(volume));
+    Json.Set(detail,"min_depth",Json.FromF64(min_depth)); Json.Set(detail,"max_depth",Json.FromF64(max_depth));
+    Json.Set(detail,"kinetic_energy",Json.FromF64(kinetic));
+    Json.Set(detail,"vertices",j.idx(mesh.vcount())); Json.Set(detail,"triangles",j.idx(mesh.tcount()));
+    return out;
+}
+
+fn add_side(mesh:v.Mesh,a:int32,b:int32,offset:int32) {
+    let a0=a+offset; let b0=b+offset;
+    mesh.tris.Push(a); mesh.tris.Push(a0); mesh.tris.Push(b0);
+    mesh.tris.Push(a); mesh.tris.Push(b0); mesh.tris.Push(b);
+}
