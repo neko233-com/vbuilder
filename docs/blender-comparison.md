@@ -18,7 +18,7 @@ Blender capability vs vbuilder (native | partial | missing)
 | Materials / PBR | Principled BSDF, node graphs | partial | Principled import and Studio / Agent graph factors baked into GLB materials | Explicit one-sample bake: base color, metallic and roughness only |
 | Shader node editor | Full procedural node network | partial | Mix, color, roughness, metal and emission wiring with path-traced previews | Fixed desktop palette; extended graphs via agent look or material.bake_pbr |
 | Texture painting / images | Image textures, baking | native | Image slots, UV paint, procedural baking, timed flipbooks, PNG sheets and CPU/GPU UV lookup | Frames use embedded sprite grids, not video codecs or animated GLB materials |
-| Viewport shading | Solid / Material / Rendered (EEVEE) | native | Studio, Material, Solid, Wire; CPU rasterization + DX12/Metal presentation and depth picking | Interactive human GUI |
+| Viewport shading | Solid / Material / Rendered (EEVEE) | native | Studio, Material, Solid: GPU tile coverage, depth and picking with CPU fallback; CPU Wire; DX12/Metal presentation | Interactive human GUI |
 | Headless previews | Background render | native | zero-GPU orthographic Z-buffer Gouraud renderer (PNG, iso/front/quad) + MCP image block | Fast, deterministic, no GPU dependency |
 | Raytracing / Cycles / path tracing | Cycles CPU/GPU, denoising | partial | agent look: CPU, D3D11 and Metal BVH tracing, area shadows, secondary rays and five passes | Ortho, perspective, denoising and smooth glass; no nested media or caustics, Metal hardware validation pending |
 | EEVEE / realtime PBR | EEVEE Next | partial | Native raster viewport, PBR factors and BlackEngine comparison profile | No EEVEE shader pipeline |

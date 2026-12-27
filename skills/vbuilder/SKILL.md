@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+For game work prioritize character, building and level workflows. Studio prefers GPU rasterization in single view. Read `viewport_gpu.backend` and `reason` in existing capture metadata, not the window backend. Use `--no-viewport-gpu` for a CPU override; this does not switch offline rendering.
+
 ## Tool-first mode and visual stop rule
 
 - For silent AVC trimming/reordering, use [film sequence](../../docs/film.md#non-destructive-strip-editing). In points must be IDR; out is exclusive. Inspect the source mapping and use that revision for CLI-only `film splice` to a new path.

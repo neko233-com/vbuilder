@@ -347,7 +347,7 @@ vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|w
          [--shading studio|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
          [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
          [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
-         [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache]
+         [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache] [--no-viewport-gpu]
          [--agent-panel] [--capture OUT.bmp] [--capture-delay N] [--json] [--ui-map]
 vbuilder-cli gui [file] [--gui-exe PATH] [--agent-panel] [--capture OUT.bmp] [--json] [--ui-map]
 vbuilder-cli run TRUSTED.wang [eval options]
@@ -356,6 +356,8 @@ vbuilder-cli run TRUSTED.wang [eval options]
 ### Desktop handoff
 
 `--agent-panel` opens the local Agent panel instead of onboarding (not with `--preferences`); it never copies automatically. `--ui-map` requires both `--capture OUT.bmp` and `--json`. The `vbuilder.gui.capture/1` receipt adds `glass_tint` (0–100) and `glass_layers` (blurred surfaces this frame); only on request it adds [`ui_map`](agent.md#desktop-context). The headless launcher forwards both switches. For component editing, `agent spec --json` includes [`loop_tools`](agent.md#loop-tools).
+
+Desktop single-view rasterization prefers GPU unless `--no-viewport-gpu` is set. Capture JSON `viewport_gpu` reports the actual last backend, fallback reason, GPU frame count and submitted faces/tile references; top-level `backend` describes window presentation only. [Limits](studio.md#gpu-viewport).
 
 Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part with `--select NAME`), or `--workspace rig` for bone inspection, pose and four-limb IK previews. See the [desktop workflows](studio.md).
 

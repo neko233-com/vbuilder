@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+Studio sends the same projected triangles used by the software viewport into a bounded 16×16 tile list. One GPU thread resolves one pixel (BGRA, depth, 1-based object ID); reverse list order plus replacement on equal depth preserves first-face priority. GPU dispatch is desktop policy, never a scene instruction. It is independent of the cache planner and offscreen path tracer.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the

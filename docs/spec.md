@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `backend`, `reason`, `gpu_frames`, `triangles` and `tile_references`. Frame-local GPU counts are zero for the CPU path. `gpu_frames` is cumulative for the window.
+
 ## Binding and morph host contract
 
 [Shapes](morph.md) are optional in `vbuilder.binding/1` and `vbuilder.timeline/1`:

@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+**[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. See View → GPU viewport for the actual backend.
+
 **[Video strip editing](docs/film.md#non-destructive-strip-editing)**: trim, split and reorder existing constant-rate silent AVC footage without re-encoding. Query the frame map from CLI or MCP.
 
 **[Layered stroke animation](docs/film.md#animated-ink)**: draw on a 2D sheet or over a 3D shot with pressure, keyed shapes and progressive reveal. [Example](examples/ink.film.json).

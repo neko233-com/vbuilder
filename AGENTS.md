@@ -2,6 +2,8 @@
 
 ## Mission
 
+- 产品优先级：游戏角色（建模、绑定、动画与装备）、模块化建筑、关卡地编及其引擎交付。优先接通同一份可编辑场景的桌面、Agent 与导出流程；视口与渲染优先使用 GPU。区分 GPU 计算、窗口显示与 CPU 回退，不以功能清单百分比替代游戏制作可用性。
+
 `vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus an optional deferred native 3D editor GUI (`-WithGui`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
