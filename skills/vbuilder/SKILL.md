@@ -7,6 +7,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 ## Tool-first mode and visual stop rule
 
+- Report progress using `compare blender --json` → `counts.total` and `area_percent.not_native` (partial plus missing inventory rows). Never report that as an exhaustive Blender/Maya parity score.
+
 - For UV or rig captures, check `ui_map.context.uv` or `ui_map.context.rig` in the corresponding desktop workspace. A preview is neither a saved rig nor a timeline edit. Never reuse island IDs across revisions.
 
 - Use `curve_tube` for tapered cables or braids, `curve_array` for repeated meshes along a path and `nurbs_patch` for a closed surface from a U-first point grid. See `examples/curve_studio.vbuilder`.

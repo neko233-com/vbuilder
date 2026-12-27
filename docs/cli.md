@@ -7,6 +7,8 @@
 
 Use `film check` for `revision_sha256`, `sample` for actor transforms and projections, `audit` for landmark checks, then `frame --frame 0 -o first.png`. After review, `film render CUT --expect-source SHA --preview first.png -o NEW.mp4`; `timeline render PROJECT.vproject` with MP4 output uses the same contract. `film verify FILE.mp4 [--against CUT] [--expect-sha256 HEX]` inspects the AVC index, access units and file hash without decoding. Read-only MCP tool: `film`.
 
+**[Capability coverage](blender-comparison.md)**: `vbuilder-cli compare blender --json` reports `counts`, `basis` and `area_percent`. Use `not_native` for partial plus missing areas, not a percentage of outstanding implementation effort.
+
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 
 **[Anchored UV sewing](agent.md#anchored-uv-sewing)**: inspect `agent spec --json` → `uv_stitch`, then use `agent apply --dry-run` with a pinned plan.

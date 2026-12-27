@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+[Tracked capabilities](docs/blender-comparison.md): `vbuilder-cli compare blender --json` reports counts and percentages by area, not product parity.
+
 **[Even-width panel insets](examples/panel_inset.vbuilder)**: select coplanar faces to add a rim, recess or raised panel without shrinking toward the center.
 
 **[UV seam editing](docs/agent.md#anchored-uv-sewing)**: pick edges, cut an island or sew two shells while keeping one stationary. Agent plans share the same UV operations.

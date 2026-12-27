@@ -2,6 +2,8 @@
 
 This table is derived from `src/BlenderCompare.wang` (query it live with `vbuilder-cli compare blender --json` or `vbuilder-cli spec blender`) and cross-checked by `scripts/check-capability-docs.ps1`. Inspect the Blender-style add-on command table with `vbuilder-cli addon catalog --json`.
 
+**How to read progress:** `counts.total` is the number of rows, each weighted equally. `area_percent.native`, `.partial` and `.missing` give the share of rows at each status; `.not_native` is (partial + missing) / total × 100. Figures are independently rounded to one decimal. This is not a time estimate, does not assume partial means half finished and cannot measure the full Blender/Maya or add-on feature set.
+
 Blender capability vs vbuilder (native | partial | missing)
 | Domain | Blender | Status | vbuilder equivalent | Notes |
 |---|---|---|---|---|

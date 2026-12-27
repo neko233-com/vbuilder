@@ -34,6 +34,10 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 `mesh |> curve_array(points, count=8, kind="nurbs", degree=auto, weights=[], turns=0)` or `curve_array(mesh, points, count, ...)` makes 2..4097 copies; local +Z follows the tangent, turns are total roll revolutions. At most 1M vertices and 2M triangles. The mesh origin follows the curve; material and corner UVs are copied.
 
+### Capability inventory
+
+The `vbuilder.blender.comparison/1` host report adds `counts.total`, `counts.not_native`, `area_percent` (native, partial, missing, not_native) and `basis`. See [scope and rounding](blender-comparison.md). No pipe grammar change.
+
 ### Even panel insets
 
 `mesh |> panel_inset(faces, thickness, depth=0, segments=1, individual=false)` offsets each boundary inward by a perpendicular distance in author units, not a distance toward the centroid. Supply unique zero-based triangle IDs. Grouped faces must be coplanar, consistently oriented and bounded by disjoint contours. Holes expand while the exterior contracts. Alternatively `individual=true` operates on each triangle in its own plane. Thickness (0,1e9], depth ±1e9; positive depth raises the panel, negative cuts a recess. One to 32 rings use linear width and cubic smoothstep depth. Only faces and thickness can be positional after the mesh.

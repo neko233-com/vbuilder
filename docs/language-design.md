@@ -401,6 +401,10 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
+## Capability inventory
+
+The human report and JSON compute percentages from the same domain rows, without assigning an arbitrary completion fraction to partial features. The denominator includes host workflows and is not a language or external product feature count.
+
 ## Even panel insets
 
 `panel_inset` shares one offset kernel with face-mode Studio and Agent edits. Oriented boundaries identify the material side, including around holes. The minimum of each cap triangle's quadratic signed area during offset prevents folds even when the final winding alone would look valid. Existing radial inset modes retain their previous parameters.
