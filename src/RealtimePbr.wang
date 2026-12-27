@@ -1,0 +1,230 @@
+// Realtime viewport PBR shading used by the Material preview mode.
+// Mirrors extended PBR factors with a bounded analytic studio probe and
+// display color management; no ray tracing or textures are sampled here.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "PbrMaterial.wang" as pm;
+import "ColorPipeline.wang" as color;
+
+pub class Setup {
+    ok:bool; error:string;
+    key:float64; fill:float64; rim:float64; env:float64; exposure:float64; rotation:float64;
+    view:int32; look:int32; display:int32; shadows:bool;
+}
+pub class Factors {
+    base:c.V3; metal:float64; rough:float64;
+    emission:c.V3; emission_strength:float64;
+    alpha:float64; alpha_mode:string; alpha_cutoff:float64; double_sided:bool;
+    ior:float64; transmission:float64; thickness:float64; attenuation:c.V3; attenuation_distance:float64;
+    clearcoat:float64; clearcoat_roughness:float64; sheen:float64; sheen_roughness:float64; sheen_color:c.V3;
+    specular:float64; specular_color:c.V3; anisotropy:float64; anisotropy_rotation:float64;
+    iridescence:float64; iridescence_ior:float64; iridescence_thickness:float64;
+    subsurface:float64; subsurface_color:c.V3; occlusion:float64;
+}
+fn sat(x:float64) -> float64 { return Math.Min(1.0,Math.Max(0.0,x)); }
+fn clamp01(x:float64) -> float64 { return sat(x); }
+fn mul(a:c.V3,b:c.V3) -> c.V3 { return c.v3(a.x*b.x,a.y*b.y,a.z*b.z); }
+fn scale(a:c.V3,k:float64) -> c.V3 { return c.v3(a.x*k,a.y*k,a.z*k); }
+fn mix(a:c.V3,b:c.V3,t:float64) -> c.V3 { return c.vLerp(a,b,t); }
+fn vnorm(v:c.V3) -> c.V3 {
+    let len=c.vLen(v); if (len<1e-12) { return c.v3(0,0,1); }
+    return c.vMul(v,1.0/len);
+}
+fn opt_num(q:json,key:string,fallback:float64,lo:float64,hi:float64,out:Setup) -> bool {
+    if (!Json.Has(q,key)) { return true; }
+    let v=Json.Get(q,key);
+    if (!j.number(v)) { out.error=key+" must be numeric"; return false; }
+    let x=Json.AsF64(v);
+    if (x<lo || x>hi) { out.error=key+" must be "+ToString(lo)+".."+ToString(hi); return false; }
+    if (key=="key") { out.key=x; }
+    else if (key=="fill") { out.fill=x; }
+    else if (key=="rim") { out.rim=x; }
+    else if (key=="env") { out.env=x; }
+    else if (key=="exposure") { out.exposure=x; }
+    else if (key=="rotation") { out.rotation=x; }
+    return true;
+}
+
+pub fn default_setup() -> Setup {
+    return new Setup {ok:true,error:"",key:1.0,fill:1.0,rim:1.0,env:0.7,exposure:0.0,rotation:0.0,
+        view:0,look:0,display:0,shadows:true};
+}
+pub fn setup(q:json) -> Setup {
+    let out=default_setup();
+    if (Json.Type(q)!="object") { out.ok=false; out.error="realtime PBR config must be an object"; return out; }
+    let bad=j.fields(q,"key fill rim env exposure rotation view_transform look display shadows");
+    if (bad!="") { out.ok=false; out.error=bad; return out; }
+    if (!opt_num(q,"key",1.0,0.0,8.0,out)) { out.ok=false; return out; }
+    if (!opt_num(q,"fill",1.0,0.0,8.0,out)) { out.ok=false; return out; }
+    if (!opt_num(q,"rim",1.0,0.0,8.0,out)) { out.ok=false; return out; }
+    if (!opt_num(q,"env",0.7,0.0,4.0,out)) { out.ok=false; return out; }
+    if (!opt_num(q,"exposure",0.0,-10.0,10.0,out)) { out.ok=false; return out; }
+    if (!opt_num(q,"rotation",0.0,-360.0,360.0,out)) { out.ok=false; return out; }
+    if (Json.Has(q,"view_transform")) {
+        let s=j.text(q,"view_transform"); out.view=color.view_id(s);
+        if (out.view<0) { out.ok=false; out.error="view_transform must be aces_fitted, agx, reinhard or linear"; return out; }
+    }
+    if (Json.Has(q,"look")) {
+        let s=j.text(q,"look"); out.look=color.look_id(s);
+        if (out.look<0) { out.ok=false; out.error="look must be none, medium_high_contrast, high_contrast or punchy"; return out; }
+    }
+    if (Json.Has(q,"display")) {
+        let s=j.text(q,"display"); out.display=color.display_id(s);
+        if (out.display<0) { out.ok=false; out.error="display must be srgb or linear"; return out; }
+    }
+    if (Json.Has(q,"shadows")) {
+        if (Json.Type(Json.Get(q,"shadows"))!="bool") { out.ok=false; out.error="shadows must be boolean"; return out; }
+        out.shadows=Json.AsBool(Json.Get(q,"shadows"));
+    }
+    return out;
+}
+pub fn factors(m:c.Mesh) -> Factors {
+    let f=pm.fields_of(m);
+    let out=new Factors {base:c.v3(m.r,m.g,m.b),metal:clamp01(m.metallic),rough:clamp01(m.roughness),
+        emission:c.v3(0,0,0),emission_strength:1.0,alpha:1.0,alpha_mode:"opaque",alpha_cutoff:0.5,double_sided:false,
+        ior:1.5,transmission:0.0,thickness:0.0,attenuation:c.v3(1,1,1),attenuation_distance:0.0,
+        clearcoat:0.0,clearcoat_roughness:0.0,sheen:0.0,sheen_roughness:0.5,sheen_color:c.v3(1,1,1),
+        specular:0.5,specular_color:c.v3(1,1,1),anisotropy:0.0,anisotropy_rotation:0.0,
+        iridescence:0.0,iridescence_ior:1.3,iridescence_thickness:0.0,
+        subsurface:0.0,subsurface_color:c.v3(1,1,1),occlusion:1.0};
+    out.emission=j.point(Json.Get(f,"emission")); out.emission_strength=Json.AsF64(Json.Get(f,"emission_strength"));
+    out.alpha=Json.AsF64(Json.Get(f,"alpha")); out.alpha_mode=j.text(f,"alpha_mode"); out.alpha_cutoff=Json.AsF64(Json.Get(f,"alpha_cutoff"));
+    out.double_sided=Json.AsBool(Json.Get(f,"double_sided")); out.ior=Json.AsF64(Json.Get(f,"ior"));
+    out.transmission=Json.AsF64(Json.Get(f,"transmission")); out.thickness=Json.AsF64(Json.Get(f,"thickness"));
+    out.attenuation=j.point(Json.Get(f,"attenuation_color")); out.attenuation_distance=Json.AsF64(Json.Get(f,"attenuation_distance"));
+    out.clearcoat=Json.AsF64(Json.Get(f,"clearcoat")); out.clearcoat_roughness=Json.AsF64(Json.Get(f,"clearcoat_roughness"));
+    out.sheen=Json.AsF64(Json.Get(f,"sheen")); out.sheen_roughness=Json.AsF64(Json.Get(f,"sheen_roughness"));
+    out.sheen_color=j.point(Json.Get(f,"sheen_color")); out.specular=Json.AsF64(Json.Get(f,"specular"));
+    out.specular_color=j.point(Json.Get(f,"specular_color")); out.anisotropy=Json.AsF64(Json.Get(f,"anisotropy"));
+    out.anisotropy_rotation=Json.AsF64(Json.Get(f,"anisotropy_rotation"));
+    out.iridescence=Json.AsF64(Json.Get(f,"iridescence")); out.iridescence_ior=Json.AsF64(Json.Get(f,"iridescence_ior"));
+    out.iridescence_thickness=Json.AsF64(Json.Get(f,"iridescence_thickness"));
+    out.subsurface=Json.AsF64(Json.Get(f,"subsurface")); out.subsurface_color=j.point(Json.Get(f,"subsurface_color"));
+    out.occlusion=Json.AsF64(Json.Get(f,"occlusion"));
+    return out;
+}
+fn rotate_z(v:c.V3,a:float64) -> c.V3 {
+    let co=Math.Cos(a); let si=Math.Sin(a);
+    return c.v3(v.x*co-v.y*si,v.x*si+v.y*co,v.z);
+}
+fn env_probe(dir_in:c.V3,rough:float64,env:float64) -> c.V3 {
+    let d=vnorm(dir_in);
+    let up=sat(0.5+0.5*d.y);
+    let sky=mix(c.v3(0.045,0.075,0.12),c.v3(0.42,0.55,0.78),up);
+    let width=0.12+rough*0.55;
+    let strip=sat(1.0-Math.Abs(d.y-0.62)/width);
+    let side=sat(1.0-Math.Abs(d.x-0.72)/(width*0.8));
+    let glow=strip*strip*0.9+side*side*0.55;
+    let horizon=sat(1.0-Math.Abs(d.y+0.12)/(0.10+rough*0.30))*0.18;
+    let col=c.vAdd(sky,c.v3(glow*0.92,glow*0.94,glow*1.0));
+    col=c.vAdd(col,c.v3(horizon*0.28,horizon*0.36,horizon*0.44));
+    return scale(col,env);
+}
+pub fn shade(n_in:c.V3, pf:Factors, cfg:Setup, glass:bool) -> c.V3 {
+    let n=vnorm(n_in);
+    let a=cfg.rotation*c.deg2rad();
+    let kd=vnorm(rotate_z(c.v3(-0.49,0.65,0.58),a));
+    let fd=vnorm(rotate_z(c.v3(0.80,0.33,0.30),a));
+    let rd=vnorm(rotate_z(c.v3(-0.20,-0.45,0.35),a));
+    let ndl=sat(c.vDot(n,kd)); let nfl=sat(c.vDot(n,fd)); let nrim=sat(c.vDot(n,rd));
+    let ndv=Math.Max(0.0001,n.z);
+    let rough=Math.Max(0.03,Math.Min(1.0,pf.rough)); let metal=clamp01(pf.metal);
+    let occ=clamp01(pf.occlusion);
+    var transmission=clamp01(pf.transmission);
+    if (glass && transmission<=0.0) { transmission=0.92; }
+    let hemi=0.5+0.5*n.y;
+    let amb=cfg.env*(0.28+0.58*hemi)+0.06;
+    let diffuse_weight=(1.0-metal)*(1.0-0.85*transmission);
+    var col=scale(pf.base,diffuse_weight*(amb*occ+cfg.key*0.85*ndl*occ+cfg.fill*0.34*nfl*occ+cfg.rim*0.14*nrim));
+    // Wrapped subsurface contribution.
+    if (pf.subsurface>0.0) {
+        let wrap=sat((c.vDot(n,kd)+0.55)/1.55)*pf.subsurface*cfg.key;
+        col=c.vAdd(col,scale(mul(mul(pf.base,pf.subsurface_color),c.v3(1,0.82,0.72)),wrap*0.45));
+    }
+    // Environment reflection and direct specular lobe.
+    let refl=c.v3(2.0*n.z*n.x,2.0*n.z*n.y,2.0*n.z*n.z-1.0);
+    let f0=mix(c.v3(0.08*clamp01(pf.specular),0.08*clamp01(pf.specular),0.08*clamp01(pf.specular)),pf.base,metal);
+    let f0s=mul(f0,pf.specular_color);
+    let fres_pow=Math.Pow(1.0-ndv,5.0);
+    let fres=c.vAdd(f0s,scale(c.vSub(c.v3(1,1,1),f0s),fres_pow));
+    let hvec=vnorm(c.vAdd(kd,c.v3(0,0,1)));
+    let nh=sat(c.vDot(n,hvec));
+    let spec_pow=8.0+180.0*(1.0-rough)*(1.0-rough);
+    let spec_lobe=Math.Pow(nh,spec_pow)*(0.35+0.65*sat(nh*(1.0-rough)+rough));
+    let aniso=Math.Abs(pf.anisotropy);
+    if (aniso>1e-4) {
+        let ar=pf.anisotropy_rotation;
+        let dir=sat(1.0-Math.Abs((n.x*Math.Cos(ar)+n.y*Math.Sin(ar))*aniso*2.2));
+        let modifier=0.7+0.7*dir;
+        col=c.vAdd(col,scale(mul(fres,c.v3(1,1,1)),spec_lobe*modifier*(1-aniso*0.35)*(cfg.key*1.35+cfg.fill*0.25)));
+    } else {
+        col=c.vAdd(col,scale(fres,spec_lobe*(cfg.key*1.35+cfg.fill*0.25)));
+    }
+    let env_refl=env_probe(refl,rough,cfg.env);
+    let gloss=Math.Pow(1.0-rough,1.6);
+    let env_spec=scale(mul(fres,env_refl),gloss*0.95);
+    col=c.vAdd(col,env_spec);
+    // Clear coat lobe.
+    if (pf.clearcoat>0.0) {
+        let coat=clamp01(pf.clearcoat);
+        let cr=clamp01(pf.clearcoat_roughness);
+        let cf=0.04+0.96*Math.Pow(1.0-ndv,5.0);
+        let cp=Math.Pow(nh,12.0+280.0*(1.0-cr)*(1.0-cr));
+        col=c.vAdd(col,scale(c.v3(1,1,1),coat*(cf*cp*cfg.key*1.6+cf*0.35*cfg.env*sat(env_probe(refl,cr,1.0).x))));
+    }
+    // Sheen grazing fiber highlight.
+    if (pf.sheen>0.0) {
+        let sf=scale(pf.sheen_color,clamp01(pf.sheen)*Math.Pow(1.0-ndv,3.0)*(0.45+0.55*nrim)*(0.35+0.65*cfg.env));
+        col=c.vAdd(col,sf);
+    }
+    // Iridescent Fresnel tint.
+    if (pf.iridescence>0.0) {
+        let phase=(pf.iridescence_thickness*0.011+pf.iridescence_ior*1.3+(1.0-ndv)*2.0)*6.283185307179586;
+        let ic=c.v3(0.5+0.5*Math.Sin(phase),0.5+0.5*Math.Sin(phase+2.0943951),0.5+0.5*Math.Sin(phase+4.1887902));
+        let k=clamp01(pf.iridescence)*Math.Pow(1.0-ndv,1.4);
+        col=c.vAdd(col,scale(mul(ic,env_refl),k*0.85));
+        col=c.vAdd(col,scale(ic,k*fres_pow*cfg.key*0.8));
+    }
+    // Approximate translucency using the studio probe and thickness tint.
+    if (transmission>0.0) {
+        var tint=mix(pf.base,pf.attenuation,0.45);
+        if (pf.thickness>0.0 && pf.attenuation_distance>0.0) {
+            let g=pf.thickness/pf.attenuation_distance;
+            tint=c.v3(tint.x*Math.Pow(clamp01(pf.attenuation.x),g),tint.y*Math.Pow(clamp01(pf.attenuation.y),g),tint.z*Math.Pow(clamp01(pf.attenuation.z),g));
+        }
+        let back=sat(0.5-0.5*c.vDot(n,kd));
+        let through=scale(tint,0.18+0.55*back*cfg.key+0.36*cfg.env);
+        col=mix(col,through,transmission*0.72);
+        col=c.vAdd(col,scale(mul(fres,env_refl),transmission*0.65));
+    }
+    // Self emission and alpha approximation.
+    col=c.vAdd(col,scale(pf.emission,pf.emission_strength));
+    if (pf.alpha_mode=="blend") {
+        let alpha=clamp01(pf.alpha);
+        col=mix(c.v3(0.05,0.06,0.08),col,alpha);
+    }
+    col=scale(col,Math.Pow(2.0,cfg.exposure));
+    col=color.view_transform(col,cfg.view,cfg.display);
+    if (cfg.look!=0) { col=color.apply_look(col,cfg.look); }
+    return col;
+}
+pub fn record(s:Setup) -> json {
+    let out=Json.Object();
+    Json.Set(out,"key",Json.FromF64(s.key)); Json.Set(out,"fill",Json.FromF64(s.fill)); Json.Set(out,"rim",Json.FromF64(s.rim));
+    Json.Set(out,"env",Json.FromF64(s.env)); Json.Set(out,"exposure",Json.FromF64(s.exposure)); Json.Set(out,"rotation",Json.FromF64(s.rotation));
+    var view="aces_fitted"; if (s.view==1) { view="agx"; } else if (s.view==2) { view="reinhard"; } else if (s.view==3) { view="linear"; }
+    var look="none"; if (s.look==1) { look="medium_high_contrast"; } else if (s.look==2) { look="high_contrast"; } else if (s.look==3) { look="punchy"; }
+    var display="srgb"; if (s.display==1) { display="linear"; }
+    Json.Set(out,"view_transform",Json.FromString(view)); Json.Set(out,"look",Json.FromString(look));
+    Json.Set(out,"display",Json.FromString(display)); Json.Set(out,"shadows",Json.FromBool(s.shadows));
+    return out;
+}
+
+pub fn default_json() -> json {
+    let out=Json.Object();
+    Json.Set(out,"key",Json.FromF64(1.0)); Json.Set(out,"fill",Json.FromF64(1.0)); Json.Set(out,"rim",Json.FromF64(1.0));
+    Json.Set(out,"env",Json.FromF64(0.7)); Json.Set(out,"exposure",Json.FromF64(0.0)); Json.Set(out,"rotation",Json.FromF64(0.0));
+    Json.Set(out,"view_transform",Json.FromString("aces_fitted")); Json.Set(out,"look",Json.FromString("none"));
+    Json.Set(out,"display",Json.FromString("srgb")); Json.Set(out,"shadows",Json.FromBool(true));
+    return out;
+}
