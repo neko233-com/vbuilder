@@ -1,5 +1,7 @@
 # Agent-first asset repair
 
+For the end-to-end animated prop route, use [production](production.md). The [Beacon](../examples/beacon) example includes modeling, UV, rigid weights, animation checks, shot particles, proof and a separately reviewed delivery step.
+
 Use `vbuilder-cli`, not the desktop, for measured edits. There is no Blender,
 Python, plugin or GUI process. A raw `.blend` must first be [imported](blend.md);
 that importer currently handles static geometry, **not** the original rig/animation.

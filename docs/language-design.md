@@ -10,6 +10,8 @@ base-mesh change. GLB delivers sampled weights, not the authoring expressions.
 
 ## Separate clocks and output identity
 
+[Production recipes](production.md) are inert host JSON. They bind a source revision, Agent edit plan, shot template and budgets without giving pipe scripts filesystem access or approval authority.
+
 [Particles](film.md#particle-fx) are shot-local host data; stable spawn ordinals on the rational film clock make random seeks independent of render order. No particle operator, mutable RNG or I/O is added to the pipe.
 
 A [film sheet](film.md) sequences projects rather than adding state or file I/O to the pipe

@@ -9,6 +9,10 @@ the default or keyed value times all gains, sum offsets and then skin. One
 skin row encoding per part: `rigid`, `rows`, `uniform` or checksummed `packed`.
 Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
 
+## Production host contract
+
+[Production](production.md) is a CLI-only workflow. `vbuilder.production/1` references one source, pinned Agent plan, film and budgets. Prepare writes `vbuilder.production-proof/1`; deliver consumes a matching external `vbuilder.production-review/1` and writes `vbuilder.production-package/1` last. Verify requires its SHA-256. All three return `vbuilder.production-report/1` with `ok`, `runtime_verified:false` and error `code` / `message` on failure.
+
 ## Film host contract
 
 Optional `shots[].particles`: [emission, local space and budget contract](film.md#particle-fx). `film particles` and `film audit` are read-only. CLI-only `film particle-cache` writes a `vbuilder.particles/1` JSONL header followed by one frame per line, never GLB geometry.

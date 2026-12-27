@@ -1,5 +1,7 @@
 # Testing
 
+For a headless mechanical production pass run `pwsh -NoProfile -File scripts/test-production.ps1` after building the pure AOT CLI. Also part of the Geometry tier. It checks the plan, prepared project, mid-take pose, one particle frame, budget rejection and missing-review rejection. It stops at one PNG, never approves the Beacon or runs character regressions. `tests/production.test.wang` separately uses a tiny synthetic cube and a test-only review fixture to exercise delivery, independent receipt verification and tampering. See [the production standard](production.md).
+
 ## 1. Toolchain
 
 - Shell: pwsh 7 only. On macOS `pwsh` may be installed via Homebrew at

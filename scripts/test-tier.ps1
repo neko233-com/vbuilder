@@ -74,6 +74,7 @@ try {
             foreach ($test in Get-ChildItem -LiteralPath tests -Filter '*.test.wang' -File | Sort-Object Name) {
                 Run-Step $test.BaseName $WangExe @('test',$test.FullName,'--native')
             }
+            Run-Suite test-production @('-Binary',$Binary)
             Run-Suite test-project @('-Binary',$Binary)
             Run-Suite test-cli-matrix @('-Binary',$Binary,'-SkipGui','-SkipGitFixture','-Label','geometry')
         }

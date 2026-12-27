@@ -1,5 +1,7 @@
 # vbuilder CLI Reference
 
+**[Production](production.md)** — `production prepare RECIPE -o NEW_DIR`, `production deliver PROOF_DIR --review FILE -o NEW_DIR`, `production verify PACKAGE_DIR --expect-sha256 SHA`. Add `--json` for machine output. A proof is not an approval. Failed directories without a final receipt must not be consumed.
+
 **[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|particles|particle-cache|audit|frame|reel|render|assemble|verify`.
 [Particle FX](film.md#particle-fx): `film particles FILE --frame N`, `film audit FILE --max-particles N --max-particle-pixels N`, `film particle-cache FILE --preview first.png --expect-source SHA -o NEW.particles.jsonl`.
 
