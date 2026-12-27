@@ -19,7 +19,7 @@
 
 **当前优先完善编辑器，暂停角色制作。** 下面保留的旧版角色是回归样本，不是已通过的美术目标。后续先用一张工作图和独立参考做[首帧评审](docs/art-review.md)，方向错误立即停下，不继续批量出图。
 
-- **[打开 Blender 工程](docs/blend.md)**：桌面打开或运行 `vbuilder scene.blend`；Agent 用 `vbuilder-cli inspect scene.blend --json`。未压缩 `.blend` / `.blend1` 原件只读。桌面选择 **Import all / Import one**，或用 `vbuilder-cli project import scene.blend -o Props.vproject --json` 提取可编辑静态工程，支持场景/集合/对象筛选、材质分组与局部修改。不依赖 Blender 或 `bpy`，不迁移骨架和动画。
+- **[打开 Blender 工程](docs/blend.md)**：桌面打开或运行 `vbuilder scene.blend`；Agent 用 `vbuilder-cli inspect scene.blend --json`。未压缩、gzip、Zstandard `.blend` / `.blend1` 原件只读。显式字典先用 `project import FILE.blend --zstd-dict PATH --dry-run --json`，写入时锁定双摘要。桌面选择 **Import all / Import one**，或用 `vbuilder-cli project import scene.blend -o Props.vproject --json` 提取可编辑静态工程，支持场景/集合/对象筛选、材质分组与局部修改。不依赖 Blender 或 `bpy`；跨对象 Mirror/Array 和绝对形态键时间提供快照回执，骨架与动作候选不等于完整场景回放。
 - **[工程主流程](docs/project-flow.md)**：`project compose` 只建清单，不生成示例模型。`project status FILE.vproject --json` 汇总参考、场景、评审、时间轴和交付状态，显式加 `--check` 才验证模型。桌面、CLI、只读 MCP 共用同一份工程。
 - **[参考图 → 可编辑底模](docs/views.md)**：`vbuilder-cli views inspect front.png --json`。支持单图、三联图和独立三视图。用 `sheet` 看带来源标记的轮廓，`build` 生成带 UV 的 `profile_loft` 部件，`compare` 实测脸部标点和身体轮廓，可用 `--focus face` 放大指定窗口，`texture` 投影可见颜色到新静态 GLB。不是照片级补全，也不自动绑骨。
 - 桌面 Reference 支持原图、拖动分界线、透明叠加与对齐；`review measure|check` 量化标志点偏差，数值合格不等于美术通过。

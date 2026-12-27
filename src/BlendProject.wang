@@ -504,8 +504,40 @@ fn enrich_blend_scene(scene:json, mapping:json) -> json {
     return out;
 }
 
+fn local_dictionary(path:string) -> bool {
+    // Reject UNC, devices and URI schemes before path normalization collapses
+    // repeated separators. A colon is legal only in an absolute drive prefix.
+    let s=path.Replace(r#"\"#,"/");
+    if (s.StartsWith("//") || s.StartsWith("-") || s.Trim()!=s) { return false; }
+    let bytes_path=s.AsBytes();
+    for i in 0..bytes_path.Len() { if (bytes_path[i]<32 || bytes_path[i]==127) { return false; } }
+    if (!s.Contains(":")) { return true; }
+    return s.Len()>3 && s.Substr(1,2)==":/" && "abcdefghijklmnopqrstuvwxyz".Contains(s.Substr(0,1).ToLower())
+        && !s.Substr(3,s.Len()-3).Contains(":");
+}
+
+fn valid_digest(value:string) -> bool {
+    let b=value.AsBytes();
+    if (b.Len()!=64) { return false; }
+    for i in 0..64 { if ((b[i]<48 || b[i]>57) && (b[i]<97 || b[i]>102)) { return false; } }
+    return true;
+}
+
+// Require a regular file and bound the size on the actual open handle before
+// allocating. Never propagate the stream error text (it contains the path).
+fn open_dictionary(path:string,s:native.Stream) -> bool {
+    let info=Sys.FsStat(files.to_fs_path(path),false);
+    files.restore_cwd_root();
+    if (!j.flag(info,"ok") || !j.flag(info,"value.is_file")) { return false; }
+    let size=Json.AsI64(Json.Get(info,"value.size"));
+    if (size<1 || size>67108864 || !s.open(path,false)) { return false; }
+    if (s.size!=size) { s.close(); return false; }
+    return true;
+}
+
 class Job {
     input:string; output:string; expected:string;
+    dictionary:string; expected_dict:string;
     scene:string; collection:string; dry:bool; plain:bool;
     objects:List<string>; used:Map<string,bool>;
     report:json; options:json; inputs:container.Package;
@@ -556,9 +588,23 @@ class Job {
                 self.objects.Push(s);
             }
             else if (k=="--expect-source") { self.expected=s.ToLower(); }
+            else if (k=="--zstd-dict") { self.dictionary=s; }
+            else if (k=="--expect-dict") { self.expected_dict=s.ToLower(); }
             else { return "unknown option "+k; }
         }
         let ext=files.ext_lower(self.input);
+        if (self.expected_dict!="" && self.dictionary=="") { return "--expect-dict requires --zstd-dict"; }
+        if (self.dictionary!="") {
+            if ((ext!=".blend" && ext!=".blend1") || !local_dictionary(self.dictionary)) {
+                return "--zstd-dict requires a local file and Zstandard .blend or .blend1 input";
+            }
+            if ((!self.dry || self.expected_dict!="") && !valid_digest(self.expected_dict)) {
+                return "inspect with --dry-run first, then pass --expect-dict SHA256";
+            }
+            if ((!self.dry || self.expected!="") && !valid_digest(self.expected)) {
+                return "inspect with --dry-run first, then pass --expect-source SHA256";
+            }
+        }
         if (ext==".obj") { self.plain=true; }
         if (!self.plain && (ext==".glb" || ext==".gltf") &&
             (self.rigid || self.mesh_only || self.drop_anim || self.drop_skel || self.drop_tex || self.drop_cam || self.keep_hierarchy)) {
@@ -570,7 +616,7 @@ class Job {
         if (self.plain) {
             if (ext!=".obj" && ext!=".glb" && ext!=".gltf") { return "--static requires .obj, .glb or .gltf"; }
             if (self.scene!="" || self.collection!="") { return "scene/collection filters require Blender input"; }
-        } else if (ext!=".blend" && ext!=".blend1") { return "expected an uncompressed .blend or .blend1 file"; }
+        } else if (ext!=".blend" && ext!=".blend1") { return "expected a .blend or .blend1 file"; }
         if (self.output=="" && !self.dry) { return "use -o NEW.vproject or --dry-run"; }
         if (self.output!="" && (!self.output.ToLower().EndsWith(".vproject") || leaf(self.output).Len()<=9)) {
             return "choose a new named .vproject file";
@@ -600,6 +646,7 @@ class Job {
 
     fn set_preimport(pre:json) {
         let p=copy_json(pre);
+        if (self.dictionary!="") { Json.Set(p,"dict_sha256",Json.Get(self.report,"dict_sha256")); }
         Json.Set(self.report,"preimport",p);
         Json.Set(self.report,"import_report",copy_json(p));
         let keys=["orientation","unit","objects","object_count","skeleton","animation","textures","dependencies","missing_dependencies","will_lose","will_lose_keys","options","ready"];
@@ -1080,8 +1127,27 @@ class Job {
             self.assemble(model.parts,names,slots,model.unit_scale,digest,0,name,entry,rel);
             return;
         }
-        let a=file.read(self.input);
+        var dict=Bytes.New(0);
+        if (self.dictionary!="") {
+            let stream=native.stream();
+            if (!open_dictionary(self.dictionary,stream)) {
+                self.fail("E_READ","expected a readable local Zstandard dictionary (1 byte to 64 MiB)"); return;
+            }
+            let size=stream.size as int32;
+            dict=stream.read_at(0,size);
+            stream.close();
+            if (stream.error!="" || dict.Len()!=size) { self.fail("E_READ","cannot read Zstandard dictionary"); return; }
+            let hash=Crypto.Sha256Hex(Crypto.HexEncode(dict));
+            Json.Set(self.report,"dict_sha256",Json.FromString(hash));
+            if (self.expected_dict!="" && self.expected_dict!=hash) {
+                self.fail("E_CONFLICT","dictionary changed; inspect the new version first"); return;
+            }
+        }
+        let a=file.read_with_dictionary(self.input,dict);
         Json.Set(self.report,"source_sha256",Json.FromString(a.source_hash));
+        if (self.dictionary!="" && a.compression!="zstd") {
+            self.fail("E_USAGE","--zstd-dict requires Zstandard-compressed Blender input"); return;
+        }
         if (self.expected!="" && self.expected!=a.source_hash) {
             self.fail("E_CONFLICT","the Blender file changed; inspect the new version first"); return;
         }
@@ -1272,6 +1338,7 @@ class Job {
         let provenance=Json.Parse(r#"{"schema":"vbuilder.blend.source/1","mode":"static-mesh"}"#);
         Json.Set(provenance,"file",Json.FromString(leaf(self.input)));
         Json.Set(provenance,"source_sha256",Json.FromString(digest));
+        if (self.dictionary!="") { Json.Set(provenance,"dict_sha256",Json.Get(self.report,"dict_sha256")); }
         if (self.plain) { Json.Set(provenance,"schema",Json.FromString("vbuilder.mesh.source/1")); }
         else { Json.Set(provenance,"version_code",Json.FromI64(version as int64)); }
         Json.Set(provenance,"scale_to_meters",Json.FromF64(scale));
@@ -1399,6 +1466,14 @@ class Job {
             } else if (native.sha256(self.input)!=digest) {
                 self.fail("E_CONFLICT","source changed before publication"); return;
             }
+            if (self.dictionary!="") {
+                let stream=native.stream();
+                var hash="";
+                if (open_dictionary(self.dictionary,stream)) { hash=stream.digest(); stream.close(); }
+                if (hash=="" || hash!=self.expected_dict || stream.error!="") {
+                    self.fail("E_CONFLICT","dictionary changed before publication"); return;
+                }
+            }
             for i in 0..self.image_files.Len() {
                 if (native.sha256(self.image_files.Get(i))!=self.image_hashes.Get(i)) {
                     self.fail("E_CONFLICT","external image changed before publication"); return;
@@ -1436,7 +1511,7 @@ class Job {
 }
 
 pub fn execute(args:List<string>) -> json {
-    let job=new Job {input:"",output:"",expected:"",scene:"",collection:"",dry:false,plain:false,
+    let job=new Job {input:"",output:"",expected:"",dictionary:"",expected_dict:"",scene:"",collection:"",dry:false,plain:false,
         objects:List.New(),used:Map.New(),options:Json.Object(),inputs:container.empty(),report:Json.Parse(r#"{"schema":"vbuilder.project.import/1","ok":false,"written":[]}"#),
         images:Json.Null(),image_files:List.New(),image_hashes:List.New(),image_resolved:Json.Array(),
         drop_anim:false,drop_skel:false,drop_tex:false,drop_cam:false,rigid:false,mesh_only:false,keep_hierarchy:false};
@@ -1453,6 +1528,7 @@ pub fn execute(args:List<string>) -> json {
         Json.Set(pre,"schema",Json.FromString("vbuilder.import.report/1"));
         Json.Set(pre,"ok",Json.FromBool(false)); Json.Set(pre,"ready",Json.FromBool(false));
         Json.Set(pre,"format",Json.FromString(fmt_name));
+        if (Json.Has(job.report,"dict_sha256")) { Json.Set(pre,"dict_sha256",Json.Get(job.report,"dict_sha256")); }
         Json.Set(pre,"code",Json.FromString(j.text(job.report,"code")));
         Json.Set(pre,"error",Json.FromString(j.text(job.report,"message")));
         Json.Set(pre,"orientation",Json.Object()); Json.Set(pre,"unit",Json.Object());

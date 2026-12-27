@@ -1,8 +1,8 @@
 // Scoped armature skinning and shape-key mixing for .blend migration.
 // Reads DNA-exposed rest bones, PoseChannel transforms, vertex weights and
 // KeyBlock coordinates. Supports linear blend skinning for identity/rest pose
-// and simple PoseChannel location/Euler/quaternion/scale without constraints
-// or IK; unsupported non-identity poses return explicit errors so the caller
+// and simple PoseChannel transforms plus local root Limit Location. Other
+// constraints, IK and segmented B-Bones return explicit errors so the caller
 // can degrade honestly. No Blender evaluation or code execution.
 import "BlendFile.wang" as file;
 import "Core.wang" as core;
@@ -50,11 +50,6 @@ fn list_first(a:file.Archive, owner:int32, base:int32, id:string) -> int32 {
         return ref(a,owner,first);
     }
     return -1;
-}
-
-fn list_nonempty(a:file.Archive, owner:int32, base:int32, id:string) -> bool {
-    let first=list_first(a,owner,base,id);
-    return first>=0;
 }
 
 fn vec3_field(a:file.Archive, base:int32, id:string, defx:float64, defy:float64, defz:float64) -> core.V3 {
@@ -585,8 +580,7 @@ class ChanRec {
     has_eul:bool;
     has_quat:bool;
     has_size:bool;
-    has_constraints:bool;
-    has_ik:bool;
+    limits:int32;
     identity:bool;
 }
 
@@ -679,15 +673,102 @@ fn read_weights(a:file.Archive, object_block:int32, ob:int32, mesh_block:int32, 
     return out;
 }
 
-fn read_channels(a:file.Archive, arm_obj_block:int32, arm_ob:int32, pose_block:int32, out_ok:bool) -> List<ChanRec> {
+// Constraint records are outside the static-mesh SDNA whitelist. Resolve
+// the supplemental layout once, only for poses that actually use it.
+class Constraints {
+    dna:catalog.DnaExtra; parsed:bool; error:string; limits:int32; inactive:int32; ik_settings:int32;
+    fn fail(reason:string) { self.error=reason; }
+    fn field(base:int32,key:string,width:int32) -> int32 {
+        if (!self.dna.widths.Has(key) || self.dna.widths.Get(key)!=width) { return -1; }
+        return base+self.dna.offsets.Get(key);
+    }
+    fn block(a:file.Archive,bi:int32,name:string) -> int32 {
+        if (bi<0 || a.structure(bi)!=name || !self.dna.sizes.Has(name)) { return -1; }
+        let b=a.blocks.Get(bi);
+        if (b.code!="DATA" || b.size<self.dna.sizes.Get(name)) { return -1; }
+        return b.start;
+    }
+    fn limit(a:file.Archive,owner:int32,base:int32,loc:core.V3,influence:float64) -> string {
+        let space=self.field(base,"bConstraint.ownspace",1);
+        if (space<0 || a.data[space]!=1) { return "Limit Location requires LOCAL owner space"; }
+        let id=ref(a,owner,self.field(base,"bConstraint.data",a.ptr));
+        let data=self.block(a,id,"bLocLimitConstraint");
+        if (data<0) { return "missing Limit Location data"; }
+        let flags=a.short(self.field(data,"bLocLimitConstraint.flag",2));
+        if (flags<0 || flags>63) { return "invalid Limit Location flags"; }
+        let axes=["x","y","z"];
+        var mask=flags;
+        for i in 0..3 {
+            let key="bLocLimitConstraint."+axes.Get(i);
+            var v=loc.x; if (i==1) { v=loc.y; } else if (i==2) { v=loc.z; }
+            var target=v; var minimum=-1.0e12;
+            if (mask%2==1) {
+                let p=self.field(data,key+"min",4);
+                if (p<0 || !finite(a.real(p))) { return "invalid Limit Location minimum"; }
+                minimum=a.real(p); target=Math.Max(target,minimum);
+            }
+            if (mask/2%2==1) {
+                let p=self.field(data,key+"max",4);
+                if (p<0 || !finite(a.real(p)) || a.real(p)<minimum) { return "invalid Limit Location maximum"; }
+                target=Math.Min(target,a.real(p));
+            }
+            let value=v+(target-v)*influence;
+            if (i==0) { loc.set(value,loc.y,loc.z); } else if (i==1) { loc.set(loc.x,value,loc.z); } else { loc.set(loc.x,loc.y,value); }
+            mask/=4;
+        }
+        self.limits+=1; return "";
+    }
+    fn apply(a:file.Archive,owner:int32,channel:int32,loc:core.V3) -> string {
+        // DNA_action_types: ikflag stores DOF locks and limits, NOT solver activation.
+        if (int_any(a,channel,"bPoseChannel.ikflag",0)!=0) { self.ik_settings+=1; }
+        let flags=int_any(a,channel,"bPoseChannel.constflag",0);
+        if (flags/64%2==1) { return "IK chain influence is not evaluated"; }
+        if (!a.list_nonempty_field(channel,"bPoseChannel.constraints")) {
+            if (flags%2==1 || flags/32%2==1 || flags/8%2==1) { return "IK or Spline IK indicated without a readable list"; }
+            if (flags/2%2==1) { return "constraint flags without a readable list"; }
+            return "";
+        }
+        if (!self.parsed) {
+            self.parsed=true;
+            let wanted:List<string> = ["bConstraint","bLocLimitConstraint"];
+            if (self.dna.parse(a,wanted)!="") { return "constraint layout unavailable"; }
+        }
+        var cursor=list_first(a,owner,channel,"bPoseChannel.constraints");
+        let seen:Map<string,bool> = Map.New();
+        for step in 0..128 {
+            let base=self.block(a,cursor,"bConstraint");
+            if (base<0 || seen.Has(ToString(cursor))) { return "unresolved or cyclic constraint list"; }
+            seen.Set(ToString(cursor),true);
+            let kind=a.short(self.field(base,"bConstraint.type",2));
+            let flag=a.short(self.field(base,"bConstraint.flag",2));
+            let p=self.field(base,"bConstraint.enforce",4);
+            if (flag<0 || p<0 || !(a.real(p)>=0 && a.real(p)<=1)) { return "invalid constraint settings"; }
+            if (flag/4%2==1 || flag/512%2==1 || a.real(p)==0) { self.inactive+=1; }
+            else if (kind==3 || kind==22) { return "IK or Spline IK constraints are not evaluated"; }
+            else if (kind==6 && flag/64%2==0) {
+                let why=self.limit(a,owner,base,loc,a.real(p)); if (why!="") { return why; }
+            } else { return "unsupported pose constraint type "+ToString(kind); }
+            let next=self.field(base,"bConstraint.next",a.ptr);
+            if (next<0) { return "constraint list layout unavailable"; }
+            if (a.empty_ptr(next)) { return ""; }
+            cursor=ref(a,owner,next);
+        }
+        return "constraint list exceeds 128";
+    }
+}
+
+fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Constraints) -> List<ChanRec> {
     let out:List<ChanRec> = List.New();
     if (pose_block<0) { return out; }
-    let pbase=a.blocks.Get(pose_block).start;
+    let pbase=a.typed(pose_block,"bPose");
+    if (pbase<0) { state.fail("invalid bPose"); return out; }
     let first=list_first(a,arm_obj_block,pbase,"bPose.chanbase");
+    if (first<0 && a.list_nonempty_field(pbase,"bPose.chanbase")) { state.fail("unresolved pose channel list"); return out; }
     var cursor=first;
     var count=0;
     while (cursor>=0 && count<4096) {
-        let cbase=a.blocks.Get(cursor).start;
+        let cbase=a.typed(cursor,"bPoseChannel");
+        if (cbase<0) { state.fail("invalid pose channel"); return out; }
         let name=a.text_field(cbase,"bPoseChannel.name");
         let has_loc=a.offsets.Has("bPoseChannel.loc") && a.widths.Get("bPoseChannel.loc")>=12;
         let has_eul=a.offsets.Has("bPoseChannel.eul") && a.widths.Get("bPoseChannel.eul")>=12;
@@ -698,8 +779,9 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, arm_ob:int32, pose_block:i
         let quat=vec4_field(a,cbase,"bPoseChannel.quat",1.0);
         let size=vec3_field(a,cbase,"bPoseChannel.size",1,1,1);
         let rotmode=int_any(a,cbase,"bPoseChannel.rotmode",0);
-        let has_constraints=list_nonempty(a,arm_obj_block,cbase,"bPoseChannel.constraints");
-        let ikflag=int_any(a,cbase,"bPoseChannel.ikflag",0);
+        let before=state.limits;
+        let why=state.apply(a,arm_obj_block,cbase,loc);
+        if (why!="") { state.fail(name+": "+why); return out; }
         var identity=true;
         if (has_loc) {
             if (Math.Abs(loc.x)>1e-9 || Math.Abs(loc.y)>1e-9 || Math.Abs(loc.z)>1e-9) { identity=false; }
@@ -731,12 +813,16 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, arm_ob:int32, pose_block:i
         }
         let rec=new ChanRec {name:name,loc:loc,eul:eul,quat:quat,size:size,rotmode:rotmode,
             has_loc:has_loc,has_eul:has_eul,has_quat:has_quat,has_size:has_size,
-            has_constraints:has_constraints,has_ik:ikflag!=0,identity:identity};
+            limits:state.limits-before,identity:identity};
         out.Push(rec);
         let nxt=field_ptr(a,arm_obj_block,cbase,"bPoseChannel.next");
-        if (nxt<0) { break; }
+        if (nxt<0) {
+            if (a.nonempty_field_ptr(cbase,"bPoseChannel.next")) { state.fail("unresolved next pose channel"); }
+            return out;
+        }
         cursor=nxt; count+=1;
     }
+    if (cursor>=0) { state.fail("cyclic or excessive pose channel list"); }
     return out;
 }
 
@@ -751,8 +837,6 @@ fn find_chan(chans:List<ChanRec>, name:string) -> int32 {
 }
 
 fn chan_local(c:ChanRec) -> XfInv {
-    if (c.has_constraints) { return new XfInv {ok:false,xf:xf_identity()}; }
-    if (c.has_ik) { return new XfInv {ok:false,xf:xf_identity()}; }
     var rot=new XfInv {ok:true,xf:xf_identity()};
     if (c.rotmode==0) {
         if (c.has_quat) {
@@ -802,12 +886,29 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     if (arm_ob<0 || a.short(a.field(arm_ob,"Object.type",2))!=25) {
         out.ok=false; out.error="Armature modifier target is not an armature object"; return out;
     }
-    let arm_var=a.short(a.field(arm_ob,"Object.type",2));
     let dp=a.field(arm_ob,"Object.data",a.ptr);
     var arm_data_block=-1;
     if (dp>=0 && !a.empty_ptr(dp)) { arm_data_block=ref(a,arm_obj_block,dp); }
     var arm_data_name="";
     if (arm_data_block>=0) { arm_data_name=catalog_name_arm(a,arm_data_block); }
+    if (arm_data_block<0 || (a.typed(arm_data_block,"bArmature")<0 && a.typed(arm_data_block,"Armature")<0)) {
+        out.ok=false; out.error="armature data is unresolved"; return out;
+    }
+    // Check every owned Bone block, not just the roots linked by bonebase.
+    // A segmented child can bend even if every rigid TRS is identity.
+    for bi in arm_data_block+1..a.blocks.Len() {
+        let b=a.blocks.Get(bi);
+        if (b.code!="DATA") { break; }
+        if (a.structure(bi)!="Bone") { continue; }
+        let stride=a.stride("Bone");
+        if (stride<1 || b.size<stride || b.size/stride>4096) { out.ok=false; out.error="invalid bone data"; return out; }
+        for k in 0..b.size/stride {
+            let bb=b.start+k*stride;
+            if (int_any(a,bb,"Bone.segments",1)>1) {
+                out.ok=false; out.error="segmented B-Bone is not evaluated: "+a.text_field(bb,"Bone.name"); return out;
+            }
+        }
+    }
     // Bones
     let bones:List<BoneRec> = List.New();
     var bones_valid=false;
@@ -861,21 +962,30 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     }
     // Pose
     var pose_block=-1;
-    var pose_layout=true;
+    let state=new Constraints {dna:new catalog.DnaExtra {offsets:Map.New(),widths:Map.New(),sizes:Map.New(),
+        error:"",data:Bytes.New(0),cur:0,lim:0,ptr:a.ptr},parsed:false,error:"",limits:0,inactive:0,ik_settings:0};
     if (a.offsets.Has("Object.pose") && a.widths.Get("Object.pose")==a.ptr) {
         let pp=a.field(arm_ob,"Object.pose",a.ptr);
-        if (pp>=0 && !a.empty_ptr(pp)) { pose_block=ref(a,arm_obj_block,pp); }
+        if (pp>=0 && !a.empty_ptr(pp)) {
+            pose_block=ref(a,arm_obj_block,pp);
+            if (pose_block<0) { out.ok=false; out.error="armature pose is unresolved"; return out; }
+        }
     }
     var chans:List<ChanRec> = List.New();
     if (pose_block>=0) {
         if (!a.offsets.Has("bPose.chanbase")) {
             out.ok=false; out.error="armature pose exists but bPose.chanbase layout is unavailable"; return out;
         }
-        chans=read_channels(a,arm_obj_block,arm_ob,pose_block,true);
+        chans=read_channels(a,arm_obj_block,pose_block,state);
+        if (state.error!="") { out.ok=false; out.error="armature pose: "+state.error; return out; }
         for i in 0..chans.Len() {
             let c=chans.Get(i);
-            if (c.has_constraints) { out.ok=false; out.error="armature pose constraints are not evaluated"; return out; }
-            if (c.has_ik) { out.ok=false; out.error="armature pose IK is not evaluated"; return out; }
+            if (c.limits==0) { continue; }
+            let idx=find_bone(bones,c.name);
+            if (!c.has_loc || idx<0 || bones.Get(idx).parent_block>=0 ||
+                int_any(a,a.blocks.Get(bones.Get(idx).block).start,"Bone.flag",0)/4194304%2==1) {
+                out.ok=false; out.error="Limit Location requires a root bone with local translation"; return out;
+            }
         }
     }
     // Determine non-identity channels
@@ -906,6 +1016,9 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     Json.Set(receipt,"armature_object",Json.FromString(catalog_name_ob(a,arm_obj_block)));
     Json.Set(receipt,"armature_data",Json.FromString(arm_data_name));
     Json.Set(receipt,"pose_channels",j.idx(chans.Len()));
+    Json.Set(receipt,"local_location_limits",j.idx(state.limits));
+    Json.Set(receipt,"inactive_constraints",j.idx(state.inactive));
+    Json.Set(receipt,"ik_settings_channels",j.idx(state.ik_settings));
     Json.Set(receipt,"non_identity_channels",j.idx(non_identity));
     Json.Set(receipt,"bone_count",j.idx(bones.Len()));
     Json.Set(receipt,"weights_available",Json.FromBool(weights.has_data && weights.complete && weights.weighted_vertices>0));

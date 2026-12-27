@@ -275,7 +275,7 @@ JSON schema `vbuilder.verify/1`:
 
 ## 5. `vbuilder-cli inspect [options] <file>`
 
-Read uncompressed `.blend`/`.blend1` or `.glb`, `.obj`, `.stl`, `.ply` via `Formats.read_model` and output per-part diagnostics
+Read plain, gzip or Zstandard `.blend`/`.blend1` or `.glb`, `.obj`, `.stl`, `.ply` via `Formats.read_model` and output per-part diagnostics
 (text lines or `--json` `vbuilder.report/1` with `inspected`, `all_watertight`,
 `total_faces`, `total_verts`, `parts`).
 
@@ -292,7 +292,7 @@ from external sources may be triangle soup / non-indexed; `diagnose` welds verti
 
 ## 6. `vbuilder-cli convert <input> -o <out> [options]`
 
-Input is a `.vbuilder` script, an uncompressed `.blend`/`.blend1` project (static meshes only), or `.glb`/`.obj`/`.stl`/`.ply` model. Repeatable `-o`/`--out`
+Input is a `.vbuilder` script, a `.blend`/`.blend1` project (mesh snapshots), or `.glb`/`.obj`/`.stl`/`.ply` model. Repeatable `-o`/`--out`
 outputs `.glb`, `.gltf`, `.fbx`, `.dae`, `.usda`, `.obj`, `.stl`, `.ply`, or `.png` (`.png` renders a preview instead of a mesh).
 `convert` does NOT accept `--script`; script input is passed as the input file path. At least
 one `-o` is required (exit 2 otherwise).
@@ -553,10 +553,12 @@ Pass a directory or a named file such as `props/hero.vproject` to init/status/ch
 
 ```text
 project import skin.glb|skin.gltf [--buffers JSON] [--clip NAME | --clip-index I | --bind-only] [--fps N --unit mm --drop-appearance --tolerance-m F] (--dry-run | --expect-source SHA -o NEW.vproject) [--json]
-project import FILE.blend|FILE.blend1 [-o NEW.vproject] [--scene NAME] [--collection NAME] [--object NAME ...] [--expect-source SHA256] [--dry-run] [--json]
+project import FILE.blend|FILE.blend1 [--zstd-dict PATH --expect-dict SHA256] [-o NEW.vproject] [--scene NAME] [--collection NAME] [--object NAME ...] [--expect-source SHA256] [--dry-run] [--json]
 project compose NEW.vproject --entry FILE.vbuilder [--name NAME] [--views FILE.views.json] [--timeline FILE.timeline.json] [--review FILE.review.json] [--dry-run] [--json]
 project status [dir|FILE.vproject] [--check [--allow-open]] [--json]
 ```
+
+For a Zstandard dictionary use `--zstd-dict PATH --dry-run`, then supply both `--expect-source SHA256` and `--expect-dict SHA256` from that report. Only the explicit local dictionary is used; neither inspect nor MCP looks one up. Check `modifiers[].evaluation_mode` and `shape_key_details[].eval_time` before accepting snapshots. Check Armature constraint receipts and NLA timeline time_map separately; neither implies full IK or NLA stack evaluation.
 
 [Blender import](blend.md) creates a new manifest and self-contained, editable sibling scene. Start with `--dry-run --json` to inventory exact selectors, topology issues and source SHA-256; no destination is required until committing. Use `--expect-source` to reject stale input. Repeated `--object` names form a union within the chosen scene and recursive collection. No overwrites. `project check`, `project status --check` and `project build` accept `--allow-open` for intentional manifold boundaries; strict by default. Other defects and explicit script checks still fail.
 

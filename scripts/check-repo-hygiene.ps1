@@ -16,6 +16,8 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot enumerate repository files' }
     $localState = @($files | Where-Object { $_ -match '(^|/)(\.vbuilder/|\.vbuilder-film\.lock$|\.env(\..+)?\.local$|\.env$)|\.partial-\d' })
     if ($localState.Count) { $failures.Add("project state or local settings in repository: " + ($localState -join ', ')) }
+    $privateData = @($files | Where-Object { $_ -match '\.(particles\.jsonl|zdict|zstd\.dict|zstd-dict)$' })
+    if ($privateData.Count) { $failures.Add("particle caches or private dictionaries in repository: " + ($privateData -join ', ')) }
     $py = @($files | Where-Object { $_ -match '\.py$' -or $_ -match '\.pyc$' })
     if ($py.Count -gt 0) { $failures.Add("tracked Python files: " + ($py -join ', ')) }
 

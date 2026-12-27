@@ -4,7 +4,7 @@ For the end-to-end animated prop route, use [production](production.md). The [Be
 
 Use `vbuilder-cli`, not the desktop, for measured edits. There is no Blender,
 Python, plugin or GUI process. A raw `.blend` must first be [imported](blend.md);
-that importer currently handles static geometry, **not** the original rig/animation.
+the editable mesh snapshot and any rig/action candidates do **not** recreate the full Blender dependency graph.
 
 For animation delivery beyond a single game clip, [film](film.md) schedules these
 projects, checks posed landmarks in world metres and screen pixels, and writes

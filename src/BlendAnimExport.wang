@@ -294,18 +294,16 @@ fn eval_channel(ch:Channel,frame:float64) -> float64 {
     if (frame<=ch.frames.Get(0)) { return ch.values.Get(0); }
     let last=ch.frames.Len()-1;
     if (frame>=ch.frames.Get(last)) { return ch.values.Get(last); }
-    for i in 0..last {
-        let a=ch.frames.Get(i); let b=ch.frames.Get(i+1);
-        if (frame>=a && frame<=b) {
-            if (frame==b) { return ch.values.Get(i+1); }
-            if (ch.ipos.Get(i)==0) { return ch.values.Get(i); }
-            if (b==a) { return ch.values.Get(i); }
-            if (ch.ipos.Get(i)==2) { return bezier_eval(ch,i,frame); }
-            let t=(frame-a)/(b-a);
-            return ch.values.Get(i)+(ch.values.Get(i+1)-ch.values.Get(i))*t;
-        }
+    var lo=0; var hi=last;
+    while (hi-lo>1) {
+        let mid=(hi+lo)/2;
+        if (ch.frames.Get(mid)<=frame) { lo=mid; } else { hi=mid; }
     }
-    return ch.values.Get(last);
+    let a=ch.frames.Get(lo); let b=ch.frames.Get(hi);
+    if (frame==a || ch.ipos.Get(lo)==0 || b==a) { return ch.values.Get(lo); }
+    if (ch.ipos.Get(lo)==2) { return bezier_eval(ch,lo,frame); }
+    let t=(frame-a)/(b-a);
+    return ch.values.Get(lo)+(ch.values.Get(hi)-ch.values.Get(lo))*t;
 }
 
 // Do not pick the first action in the archive. Follow Key.adt -> AnimData
@@ -941,13 +939,13 @@ fn ex_ptr_block(a:file.Archive,ex:catalog.DnaExtra,owner:int32,base:int32,id:str
     return bi;
 }
 
-fn action_doc_for(action_timelines:json,action_name:string) -> json {
+fn action_doc_for(action_timelines:json,block:int32) -> json {
     if (Json.Type(action_timelines)!="array") { return Json.Null(); }
     for i in 0..Json.Len(action_timelines) {
         let row=j.row(action_timelines,i);
-        if (j.text(row,"action")!=action_name) { continue; }
+        if (j.get_int(row,"block",-1)!=block) { continue; }
         let tl=Json.Get(row,"timeline");
-        if (Json.Type(tl)!="object") { continue; }
+        if (j.text(tl,"status")!="converted" || j.get_int(tl,"scale_tracks",0)>0) { continue; }
         let doc=Json.Get(tl,"document");
         if (Json.Type(doc)=="object") { return doc; }
     }
@@ -1355,8 +1353,94 @@ fn shift_timeline_doc(doc:json,offset_sec:float64,new_name:string,duration:float
     return out;
 }
 
+// An isolated REPLACE strip can be evaluated directly. Sample the original
+// F-Curves, not the action candidate's whole-frame Bezier approximation.
+// Integer repeat endpoints hold the final action frame; internal seams wrap.
+class NlaSample {
+    start:float64; end:float64; first:float64; last:float64; scale:float64; repeats:float64;
+    output:json; rows:int32;
+
+    fn source(frame:float64) -> float64 {
+        if (frame==self.end && self.repeats==Math.Floor(self.repeats)) { return self.last; }
+        let period=(self.last-self.first)*self.scale;
+        let t=frame-self.start;
+        return self.first+(t-Math.Floor(t/period)*period)/self.scale;
+    }
+
+    fn convert(a:file.Archive,ex:catalog.DnaExtra,ac:int32,doc:json,name:string,fps:float64,budget:int32) -> string {
+        let ab=extra_base(a,ex,ac,"bAction");
+        if (ab<0 || ex_ptr_nonempty(a,ex,ab,"bAction.layer_array") || ex_ptr_nonempty(a,ex,ab,"bAction.layers") ||
+            ex_int(a,ex,ab,"bAction.layer_array_num",0)!=0) { return "only legacy single-action strips can be retimed"; }
+        let tracks=Json.Get(doc,"tracks");
+        let first=self.start as int32; let last=self.end as int32;
+        if (Json.Len(tracks)<1 || Json.Len(tracks)>256 || Json.Len(tracks)>budget/(last-first+1)) {
+            return "NLA sample budget exceeded";
+        }
+        let raw=new TimeSample {value:0,source:"",error:"",report:Json.Object(),curves:List.New(),strip:-1};
+        let reason=raw.active_curves(a,ex,-1,ac,ab);
+        if (reason!="") { return reason; }
+        let channels:List<Channel> = List.New();
+        var total=0;
+        for i in 0..raw.curves.Len() {
+            let fb=extra_base(a,ex,raw.curves.Get(i),"FCurve");
+            let n=ex_int(a,ex,fb,"FCurve.totvert",0);
+            if (n<1 || n>65536-total) { return "NLA source key budget exceeded"; }
+            total+=n;
+            let flags=ex_int(a,ex,fb,"FCurve.flag",0);
+            if (flags/16%2!=0 || flags/1024%2!=0 || ex_ptr_nonempty(a,ex,fb,"FCurve.driver") ||
+                ex_int(a,ex,fb,"FCurve.extend",0)!=0) { return "disabled, driven or extrapolated source curve"; }
+            let ch=read_channel(a,ex,ac,fb,Json.Array(),false);
+            if (!ch.supported || (ch.prop!="rotation_euler" && ch.prop!="location") ||
+                find_channel(channels,ch.bone,ch.prop,ch.comp)>=0) { return "requires unique supported Euler and optional location channels"; }
+            channels.Push(ch);
+        }
+        let out=clone_json(doc); let result=Json.Array();
+        var used=0;
+        for ti in 0..Json.Len(tracks) {
+            let track=clone_json(j.row(tracks,ti)); let bone=j.text(track,"bone");
+            let width=Json.Len(Json.Get(track,"keys[0]"));
+            if (width!=4 && width!=7) { return "unsupported action track"; }
+            let indices:List<int32> = List.New();
+            for col in 0..(width-1) {
+                var prop="rotation_euler"; if (col>=3) { prop="location"; }
+                let ix=find_channel(channels,bone,prop,col%3);
+                if (ix<0) { return "incomplete action track"; }
+                indices.Push(ix); used+=1;
+            }
+            let keys=Json.Array();
+            for frame in first..(last+1) {
+                let t=self.source(frame as float64);
+                let row=Json.Array(); Json.Push(row,Json.FromF64(frame as float64/fps));
+                for col in 0..indices.Len() {
+                    var v=eval_channel(channels.Get(indices.Get(col)),t);
+                    if (col<3) { v*=180.0/3.14159265358979323846; }
+                    if (!finite(v) || Math.Abs(v)>=1000000) { return "NLA sample outside timeline range"; }
+                    Json.Push(row,Json.FromF64(v));
+                }
+                Json.Push(keys,row);
+            }
+            Json.Set(track,"keys",keys); Json.Set(track,"curve",Json.FromString("linear"));
+            Json.Push(result,track);
+        }
+        if (used!=channels.Len()) { return "unmapped action curves"; }
+        Json.Set(out,"name",Json.FromString(safe_doc_name(name,ac)));
+        Json.Set(out,"duration",Json.FromF64(self.end/fps)); Json.Set(out,"tracks",result);
+        self.output=out; self.rows=Json.Len(tracks)*(last-first+1); return "";
+    }
+}
+
+fn nla_numbers(a:file.Archive,ex:catalog.DnaExtra,sb:int32) -> bool {
+    let keys=["start","end","actstart","actend","scale","repeat","blendin","blendout","influence"];
+    for i in 0..keys.Len() {
+        let field="NlaStrip."+keys.Get(i);
+        if (!ex.offsets.Has(field) || ex.widths.Get(field)!=4 || !finite(a.real(sb+ex.offsets.Get(field)))) { return false; }
+    }
+    return ex.offsets.Has("NlaStrip.blendmode") && ex.offsets.Has("NlaStrip.flag") && ex.offsets.Has("NlaStrip.type");
+}
+
 pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<string>,action_timelines:json) -> json {
     let rows=Json.Array();
+    var sample_budget=65536;
     if (ex.error!="" || !ex.offsets.Has("Object.adt")) { return rows; }
     for bi in 0..a.blocks.Len() {
         if (a.blocks.Get(bi).code!="OB") { continue; }
@@ -1386,8 +1470,13 @@ pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<str
         if (drivers) {
             add_feature(nla_features,"animdata_drivers","object:"+obj_name,"AnimData drivers are not evaluated or converted.");
         }
+        let visited:Map<string,bool> = Map.New();
         while (cursor>=0 && tcount<256) {
-            let tbase=a.blocks.Get(cursor).start;
+            let tbase=extra_base(a,ex,cursor,"NlaTrack");
+            if (tbase<0 || visited.Has(ToString(cursor))) {
+                add_feature(nla_features,"invalid_nla_track","object:"+obj_name,"Invalid or cyclic NLA track."); break;
+            }
+            visited.Set(ToString(cursor),true);
             let tr=Json.Object();
             Json.Set(tr,"name",Json.FromString(ex_text(a,ex,tbase,"NlaTrack.name")));
             Json.Set(tr,"index",j.idx(ex_int(a,ex,tbase,"NlaTrack.index",-1)));
@@ -1396,7 +1485,11 @@ pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<str
             var scur=ex_list_first(a,ex,owner,tbase,"NlaTrack.strips");
             var scount=0;
             while (scur>=0 && scount<256) {
-                let sb=a.blocks.Get(scur).start;
+                let sb=extra_base(a,ex,scur,"NlaStrip");
+                if (sb<0 || visited.Has(ToString(scur))) {
+                    add_feature(nla_features,"invalid_nla_strip","object:"+obj_name,"Invalid or cyclic NLA strip."); break;
+                }
+                visited.Set(ToString(scur),true);
                 var sname=ex_text(a,ex,sb,"NlaStrip.name");
                 if (sname=="") { sname="strip_"+ToString(scount); }
                 let srepeat=ex_float(a,ex,sb,"NlaStrip.repeat",1.0);
@@ -1432,29 +1525,47 @@ pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<str
                 Json.Set(srow,"extendmode",j.idx(extendmode));
                 Json.Set(srow,"type",j.idx(stype));
                 Json.Set(srow,"flag",j.idx(sflag));
-                let static_strip=(Math.Abs(srepeat-1.0)<1e-6 && Math.Abs(sscale-1.0)<1e-6
-                    && Math.Abs(sblendin)<1e-6 && Math.Abs(sblendout)<1e-6
-                    && Math.Abs(sinfluence-1.0)<1e-6 && stype==0);
+                let tf=ex_int(a,ex,tbase,"NlaTrack.flag",-1);
+                let solo_track=tcount==0 && !ex_ptr_nonempty(a,ex,tbase,"NlaTrack.next") && !ex_ptr_nonempty(a,ex,tbase,"NlaTrack.prev");
+                let solo_strip=scount==0 && !ex_ptr_nonempty(a,ex,sb,"NlaStrip.next") && !ex_ptr_nonempty(a,ex,sb,"NlaStrip.prev");
+                let fixed=nla_numbers(a,ex,sb) && stype==0 && sblendin==0 && sblendout==0 && sinfluence==1 && blendmode==0 &&
+                    (sflag>=0 && sflag<=3 || sflag>=512 && sflag<=515) && tf>=0 && tf<=3 &&
+                    !ex_ptr_nonempty(a,ex,sb,"NlaStrip.fcurves") && !ex_ptr_nonempty(a,ex,sb,"NlaStrip.modifiers") &&
+                    !ex_ptr_nonempty(a,ex,abase,"AnimData.action") && !drivers && solo_track;
+                let static_strip=fixed && srepeat==1 && sscale==1;
                 Json.Set(srow,"static",Json.FromBool(static_strip));
                 var converted=false;
                 var sreason="";
                 var sdoc=Json.Null();
-                if (!static_strip) {
-                    sreason="NLA strip has non-static parameters (repeat/scale/blend/influence/type) and is not converted.";
+                var sampled=0;
+                let valid_range=sstart>=0 && send>sstart && send<=3600 && Math.Round(sstart)==sstart && Math.Round(send)==send &&
+                    sactstart>=0 && sactend>sactstart && sactend<=3600 && sscale>0 && srepeat>0 && srepeat<=3600 &&
+                    Math.Abs(send-sstart-(sactend-sactstart)*sscale*srepeat)<=1e-4;
+                if (!fixed || !valid_range || (!static_strip && !solo_strip)) {
+                    sreason="NLA non-static, mixed or invalid strip; requires one unmodified REPLACE track, full influence and consistent whole-frame range.";
                     add_feature(nla_features,"non_static_nla_strip","object:"+obj_name+":strip:"+sname,sreason);
                 } else if (aname=="") {
                     sreason="NLA strip has no readable action reference.";
                     add_feature(nla_features,"empty_nla_strip_action","object:"+obj_name+":strip:"+sname,sreason);
                 } else {
-                    let doc=action_doc_for(action_timelines,aname);
+                    let doc=action_doc_for(action_timelines,act_bi);
                     if (Json.Type(doc)!="object") {
-                        sreason="Referenced action has no converted vbuilder.timeline/1 document.";
+                        sreason="Referenced action lacks a complete vbuilder.timeline/1 document without separate scale tracks.";
                         add_feature(nla_features,"unresolved_nla_action_timeline","object:"+obj_name+":strip:"+sname,sreason);
+                    } else if (!static_strip || sactstart!=0 || Math.Abs(sactend-Json.AsF64(Json.Get(doc,"duration"))*fps)>1e-4) {
+                        let sample=new NlaSample {start:sstart,end:send,first:sactstart,last:sactend,scale:sscale,repeats:srepeat,
+                            output:Json.Null(),rows:0};
+                        if (!solo_strip) { sreason="Trimmed or retimed NLA requires an isolated strip."; }
+                        else { sreason=sample.convert(a,ex,act_bi,doc,aname+"_"+sname,fps,sample_budget); }
+                        if (sreason!="") {
+                            add_feature(nla_features,"unsupported_nla_mapping","object:"+obj_name+":strip:"+sname,sreason);
+                        } else {
+                            sdoc=sample.output; sample_budget-=sample.rows; sampled=sample.rows;
+                            converted=true; sreason="Isolated NLA REPLACE strip sampled from action F-Curves at whole scene frames; not an NLA stack bake.";
+                        }
                     } else {
                         let offset_sec=(sstart-sactstart)/fps;
-                        var dur=send/fps;
-                        if (dur<0.0) { dur=Json.AsF64(Json.Get(doc,"duration")); }
-                        sdoc=shift_timeline_doc(doc,offset_sec,aname+"_"+sname,dur);
+                        sdoc=shift_timeline_doc(doc,offset_sec,aname+"_"+sname,send/fps);
                         converted=true;
                         sreason="Static linear NLA strip converted by shifting the referenced action timeline candidate to strip frame_start.";
                     }
@@ -1465,7 +1576,10 @@ pub fn extract_nla(a:file.Archive,ex:catalog.DnaExtra,fps:float64,bones:List<str
                     let tl=Json.Object();
                     Json.Set(tl,"status",Json.FromString("converted"));
                     Json.Set(tl,"document",sdoc);
-                    Json.Set(tl,"time_shift_seconds",Json.FromF64((sstart-sactstart)/fps));
+                    if (sampled>0) {
+                        Json.Set(tl,"time_map",Json.FromString("sampled-action-frames"));
+                        Json.Set(tl,"sampled_keys",j.idx(sampled));
+                    } else { Json.Set(tl,"time_shift_seconds",Json.FromF64((sstart-sactstart)/fps)); }
                     Json.Set(srow,"timeline",tl);
                 } else {
                     Json.Set(srow,"timeline",Json.Null());
