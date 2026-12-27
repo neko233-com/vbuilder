@@ -44,7 +44,7 @@ Blender capability vs vbuilder (native | partial | missing)
 | Human character blockout | manual primitive assembly / MakeHuman | native | vbuilder-cli asset human --height 180 (8-head parts + named sockets) | Feet at Z=0, +Y forward, root/head/hand/foot sockets for rig & weapon attachment |
 | Level-design modular kit | manual tile modeling + snap settings | native | Studio grid stamping and addon builtin level: rooms, buildings, stairs, actor scale and colliders; asset tilekit | Exact grid boundaries, floor top at Z=0, origin pivot for snapping |
 | Units / scale | metric/imperial + unit scale | native | units(m|cm|mm), --export-scale, asset.extras.unit_scale | Deterministic conversion |
-| Scale / performance | C++/Python hybrid, heavy scenes | partial | pure-Wang native AOT; O(n²)-ish BSP CSG; 10k tris render ~127 ms | Fine for CAD-scale parametric parts; not million-poly scanned meshes |
+| Scale / performance | C++/Python hybrid, heavy scenes | native | pure-Wang native AOT; BVH parity CSG kernel with verified BSP fallback, triangle-grid parity and disjoint-AABB shortcuts; cached-normal incremental-edge software rasterizer; linear hash topology diagnostics; million-vertex-class exchange import ceilings (1M verts/2M tris) | Single-threaded CPU execution; preview rasterizer is software not GPU; very heavy scenes remain slower than Blender's C++/GPU pipeline and updated timings await native re-measurement after deferred verification |
 
 Native denotes a built-in workflow, not full product or plugin parity.
 This inventory is not an exhaustive feature list or a percentage of Blender or Maya.

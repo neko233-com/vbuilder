@@ -112,9 +112,13 @@ core.Mesh (Core.wang)
 ## 7. Renderer notes
 
 - Orthographic fit per view; scene bbox centered and scaled to the canvas with 1.2 margin.
-- Shading: accumulated vertex normals per vertex, two-sided, dual diffuse lights, Blinn-Phong
-  specular exponent 24 scaled by roughness and metallic.
+- Shading: accumulated crease-angle vertex normals, two-sided, dual diffuse lights, Blinn-Phong
+  specular exponent 24 scaled by roughness and metallic. Crease normals are computed once per
+  mesh and shared by all tiles/viewports in a render (quad views no longer recompute them four
+  times).
 - Depth test per pixel; non-black gradient backdrop (dark blue-gray vertical gradient).
+  Scanline rasterization steps triangle edge functions incrementally per pixel/row and hoists
+  the inverse area outside the span loops.
 - Views: `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad` (2×2: front,
   right, top, iso). Dimension clamp 16..4096.
 - This is a software rasterizer, not a raytracer/path tracer. No transparency/refraction;
@@ -137,7 +141,11 @@ platforms from interpreter timings.
 
 Optimization priorities: incremental/cached builds where available, parallel build jobs, and
 SIMD where it applies to numeric loops. Performance changes must record before/after measured
-numbers rather than estimates.
+numbers rather than estimates. The table above predates the cached-normal/incremental-edge
+rasterizer, the default BVH parity CSG kernel (verified watertight outputs with BSP fallback,
+triangle-grid parity and disjoint-AABB shortcuts), and the raised exchange import ceilings
+(1M vertices / 2M triangles); re-measure after native verification resumes and replace this
+baseline with the new numbers.
 
 ## 9. Build and runtime boundaries
 

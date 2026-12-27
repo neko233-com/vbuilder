@@ -196,7 +196,7 @@ of:
 
 - `E_EXCHANGE_IO` — file not found;
 - `E_EXCHANGE_LIMIT` — text/part/vertex/triangle/node limits exceeded
-  (32 MiB, 256 parts, 200000 vertices, 400000 triangles, 4096 nodes);
+  (128 MiB, 256 parts, 1,000,000 vertices, 2,000,000 triangles, 12,000,000 scalar values, 4096 nodes);
 - `E_EXCHANGE_MALFORMED` — syntax/count/index/reference error;
 - `E_EXCHANGE_UNSUPPORTED` — recognised format outside the readable subset (binary FBX,
   binary USD, `.gltf`, unsupported version/axis/primitive/object).
