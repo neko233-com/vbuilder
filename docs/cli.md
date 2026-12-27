@@ -27,7 +27,7 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file. For strict Windows GPU tracing use `--look examples/gpu.look.json` and inspect `result.device`, `result.gpu_name` and `result.dispatches`.
 
-**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look`.
+**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look`.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.
@@ -70,6 +70,7 @@ agent measure FILE --points JSON
 agent probe FILE --rig JSON
 agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
 agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
+agent devices --json  # CPU availability, compatible GPU adapters and preferred index
 agent look FILE --look FILE.json (--dry-run | -o NEW.png)
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
 agent export-uv|export-static FILE -o NEW.glb
