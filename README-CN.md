@@ -17,6 +17,8 @@
 
 **[沿曲线弯曲网格](examples/curve_deform.vbuilder)**：选中部件，进入「曲线 → 沿线变形」，拖动控制点预览。可切换轴向、扭转、收尖，确认后写入修改器栈。
 
+**[动画贴图](docs/texture-tools.md#flipbook)**：CPU / GPU 按时间采样内嵌图集，UV 绘制结果可烘焙为 PNG 图集和播放参数。
+
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。非镜像笔刷还可启用「折叠短边」（`collapse_ratio: 0.35`），局部减面后再变形。
 
 **[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。「渲染」可选自动、CPU 或 GPU。两种后端均支持[透视镜头与景深](examples/lens.look.json)。GPU 可完成路径追踪、引导降噪、辉光和色调映射，支持预算内的 4K UHD；用 `vbuilder-cli agent devices --json` 查看可用显卡。Windows 使用 D3D11 计算，macOS arm64 新增 Metal 计算路径，待 Mac 真机验证。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把节点底色、金属度和粗糙度保存到模型并导出 GLB。

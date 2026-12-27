@@ -6,6 +6,10 @@ import "LookBuffer.wang" as packed;
 import "LookLimits.wang" as limits;
 import "LookCamera.wang" as camera;
 import "TextureBake.wang" as bake;
+import "TextureTools.wang" as textures;
+import "TextureMaterial.wang" as image;
+import "AgentDoc.wang" as doc;
+import "Flipbook.wang" as flip;
 import "MaterialGraph.wang" as mg;
 import "EditJson.wang" as j;
 import "DeliveryFrames.wang" as frames;
@@ -38,8 +42,9 @@ fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
     return !j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
 }
 fn check(q:json) -> string {
-    let bad=j.fields(q,"schema device adapter projection fov aperture focus_part focus_offset width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
+    let bad=j.fields(q,"schema device adapter projection fov aperture focus_part focus_offset width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise time");
     if (bad!="") { return bad; }
+    if (!flip.valid_time(q)) { return "expected time in seconds 0..86400"; }
     if (j.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
     let device=option(q,"device","cpu");
     if (device!="cpu" && device!="gpu" && device!="auto") { return "expected device cpu, gpu or auto"; }
@@ -64,7 +69,15 @@ fn check(q:json) -> string {
 class Surface {
     color:c.V3; emission:c.V3; rough:float64; metal:float64;
     pattern:string; scale:float64; tint:c.V3;
-    transmission:float64; ior:float64; absorption:c.V3;
+    transmission:float64; ior:float64; absorption:c.V3; maps:List<image.Texture>;
+    fn sample(m:c.Mesh,face:int32,u:float64,v:float64,p:c.V3) -> c.V3 {
+        let color=self.albedo(p);
+        if (self.maps.Len()==0 || face<0) { return color; }
+        let k=3*face; let w=1-u-v;
+        let x=w*m.uvu.Get(k)+u*m.uvu.Get(k+1)+v*m.uvu.Get(k+2);
+        let y=w*m.uvv.Get(k)+u*m.uvv.Get(k+1)+v*m.uvv.Get(k+2);
+        return mul(color,self.maps.Get(0).read(x,y));
+    }
     fn attenuate(distance:float64) -> c.V3 {
         let t= -1.4426950408889634*distance;
         return c.v3(Math.Pow(2,t*self.absorption.x),Math.Pow(2,t*self.absorption.y),Math.Pow(2,t*self.absorption.z));
@@ -82,11 +95,12 @@ class Surface {
 }
 fn surface(color:c.V3,metal:float64,rough:float64) -> Surface {
     return new Surface {color:c.vMul(color,1),metal:metal,rough:rough,emission:gray(0),pattern:"solid",scale:8,tint:gray(0.05),
-        transmission:0,ior:1.5,absorption:gray(0)};
+        transmission:0,ior:1.5,absorption:gray(0),maps:List.New()};
 }
 class Palette {
-    items:List<Surface>;
-    fn collect(parts:List<c.Mesh>,q:json) -> string {
+    items:List<Surface>; texels:int32; sampled:json;
+    fn collect(parts:List<c.Mesh>,q:json,project:doc.Document) -> string {
+        var retained:int64=0;
         for i in 0..parts.Len() {
             let m=parts.Get(i);
             self.items.Push(surface(c.v3(m.r,m.g,m.b),clamp(m.metallic),clamp(m.roughness)));
@@ -97,12 +111,32 @@ class Palette {
         if (Json.Type(a)!="array" || Json.Len(a)>128) { return "expected up to 128 part overrides"; }
         let seen:List<string> = List.New();
         for i in 0..Json.Len(a) {
-            let row=j.row(a,i); let bad=j.fields(row,"part graph inputs pattern scale tint transmission ior absorption");
+            let row=j.row(a,i); let bad=j.fields(row,"part graph inputs pattern scale tint transmission ior absorption image_slot");
             if (bad!="") { return bad; }
             let name=j.text(row,"part"); let idx=j.part_index(parts,name);
             if (idx<0 || seen.Contains(name)) { return "unknown or repeated material part: "+name; }
             seen.Push(name);
             let s=self.items.Get(idx); s.pattern=option(row,"pattern","solid");
+            if (Json.Has(row,"image_slot")) {
+                let label=j.text(row,"image_slot"); let m=parts.Get(idx);
+                if (!j.label(label) || !m.has_uv || m.uvu.Len()!=m.tris.Len() || m.uvv.Len()!=m.tris.Len()) {
+                    return "image_slot needs a named slot and complete corner UVs";
+                }
+                let library=textures.library(); let why=library.load(project,m);
+                if (why!="") { return why; }
+                for k in 1..library.slots.Len() {
+                    let slot=library.slots.Get(k); if (slot.name!=label) { continue; }
+                    let index=slot.image("base"); if (index<0) { return "image_slot has no base image"; }
+                    let tex=slot.images.Get(index); tex.grid.seek(num(q,"time",0));
+                    retained+=tex.data.Len() as int64;
+                    if (retained>134217728 || tex.width*tex.height>4194304-self.texels) { return "look texture budget exceeded"; }
+                    self.texels+=tex.width*tex.height; s.maps.Push(tex);
+                    let item=Json.Object(); Json.Set(item,"part",Json.FromString(name)); Json.Set(item,"slot",Json.FromString(label));
+                    Json.Set(item,"frame",j.idx(tex.grid.index)); Json.Set(item,"width",j.idx(tex.width)); Json.Set(item,"height",j.idx(tex.height));
+                    Json.Push(self.sampled,item); break;
+                }
+                if (s.maps.Len()==0) { return "unknown image_slot for "+name; }
+            }
             if (s.pattern!="solid" && s.pattern!="checker" && s.pattern!="bands") { return "invalid surface pattern"; }
             if (invalid(row,"scale",0.01,1024)) { return "invalid texture scale"; }
             s.scale=num(row,"scale",8);
@@ -260,7 +294,7 @@ class Scene {
                 }
                 return c.vAdd(radiance,mul(throughput,sky(dir)));
             }
-            let p=add(origin,dir,distance); let mat=self.mats.Get(idx); let color=mat.albedo(p);
+            let p=add(origin,dir,distance); let mat=self.mats.Get(idx); let color=mat.sample(self.m,self.rays.hit,self.rays.u,self.rays.v,p);
             if (record && bounce==0) { self.guide.record(idx,n,color,distance); }
             if (self.pass=="albedo") { return color; }
             if (self.pass=="normal") { return add(gray(0.5),n,0.5); }
@@ -384,7 +418,12 @@ pub class Job {
         let gpu=self.gpu;
         if (!gpu.open(j.get_int(self.settings,"adapter",-1))) { return false; }
         let size=scene.mats.Len();
-        let data=packed.create(scene.rays.tree.node_count,scene.m.tcount(),size);
+        var texels=0;
+        for i in 0..size {
+            let maps=scene.mats.Get(i).maps;
+            if (maps.Len()>0) { texels+=maps.Get(0).width*maps.Get(0).height; }
+        }
+        let data=packed.sized(scene.rays.tree.node_count,scene.m.tcount(),size,texels);
         if (Ptr.IsNull(data.data)) { gpu.error="GPU scene exceeds 128 MiB or allocation failed"; return false; }
         let lens=scene.lens;
         data.row(0,lens.eye,lens.scale);
@@ -402,10 +441,10 @@ pub class Job {
         self.bloom=glow>0;
         data.row(7,c.v3(glow,filter,lens.focus),lens.aperture);
         data.geometry(scene.m,scene.rays,scene.ids);
-        var has_glass=0.0;
+        var has_glass=0.0; var cursor=data.materials+size*6;
         for i in 0..size { if (scene.mats.Get(i).transmission>0) { has_glass=1; break; } }
         for i in 0..size {
-            let mat=scene.mats.Get(i); let row=data.materials+i*5;
+            let mat=scene.mats.Get(i); let row=data.materials+i*6;
             data.row(row,mat.color,mat.rough); data.row(row+1,mat.emission,mat.metal);
             var scale=0.0;
             if (mat.pattern=="checker") { scale= -mat.scale; }
@@ -413,6 +452,13 @@ pub class Job {
             data.row(row+2,mat.tint,scale);
             data.row(row+3,mat.absorption,mat.transmission);
             data.row(row+4,c.v3(mat.ior,has_glass,0),0);
+            if (mat.maps.Len()==0) { data.row(row+5,gray(0),0); continue; }
+            let tex=mat.maps.Get(0); var flags=0.0;
+            if (tex.bilinear) { flags+=1; } if (tex.repeat_uv) { flags+=2; }
+            data.row(row+5,c.v3(cursor as float64,tex.width as float64,tex.height as float64),flags);
+            for y in 0..tex.height {
+                for x in 0..tex.width { data.row(cursor,tex.pixel(x,y),1); cursor+=1; }
+            }
         }
         let ok=gpu.upload(data.data,data.entries,self.frame.w*self.frame.h,self.smooth,self.bloom); data.close(); return ok;
     }
@@ -531,6 +577,12 @@ pub fn idle() -> Job {
 }
 
 pub fn start(parts:List<c.Mesh>,q:json) -> Job {
+    return start_with_project(parts,q,doc.empty());
+}
+pub fn render_project(project:doc.Document,q:json) -> Frame {
+    let job=start_with_project(project.parts,q,project); job.finish(); return job.frame;
+}
+pub fn start_with_project(parts:List<c.Mesh>,q:json,project:doc.Document) -> Job {
     let job=idle(); let out=job.frame; out.error=check(q);
     if (out.error!="") { return job; }
     let w=j.get_int(q,"width",192); let h=j.get_int(q,"height",160); let spp=j.get_int(q,"samples",4); let b=j.get_int(q,"bounces",2);
@@ -542,13 +594,20 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
     if (device=="cpu") { out.error=cpu_error; }
     else { out.error=gpu.check(w,h,spp,smooth); }
     if (out.error!="") { return job; }
-    let palette=new Palette {items:List.New()}; out.error=palette.collect(parts,q);
+    let palette=new Palette {items:List.New(),texels:0,sampled:Json.Array()}; out.error=palette.collect(parts,q,project);
     if (out.error!="") { return job; }
     let ids:List<int32> = List.New(); let mesh=c.new_mesh("world");
     for i in 0..parts.Len() {
         let item=parts.Get(i);
         if (item.tcount()>1000000-mesh.tcount() || item.vcount()>1500000-mesh.vcount()) { out.error="look scene too large"; return job; }
         mesh.append(item);
+        if (palette.texels>0) {
+            let mapped=palette.items.Get(i).maps.Len()>0;
+            for k in 0..item.tris.Len() {
+                if (mapped) { mesh.add_corner_uv(item.uvu.Get(k),item.uvv.Get(k)); }
+                else { mesh.add_corner_uv(0,0); }
+            }
+        }
         for k in 0..item.tcount() { ids.Push(i); }
     }
     if (mesh.tcount()==0) { out.error="empty scene"; return job; }
@@ -556,6 +615,9 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
     let lens=camera.fit(mesh,parts,w,h,yaw,pitch,q);
     if (lens.error!="") { out.error=lens.error; return job; }
     Json.Set(out.report,"camera",lens.report);
+    if (palette.texels>0) {
+        Json.Set(out.report,"image_frames",palette.sampled); Json.Set(out.report,"time",Json.FromF64(num(q,"time",0)));
+    }
     let scene=new Scene {lens:lens,guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
         ground:(!Json.Has(q,"ground") || j.flag(q,"ground")) && pitch>0,floor:lens.floor,
         pass:pass,intensity:num(q,"light",9),continuations:0,hits:0,shadows:0};

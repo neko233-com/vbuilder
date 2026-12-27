@@ -112,6 +112,8 @@ Use `project build --dry-run` for the write plan. `--only` is a declared relativ
 
 See [Agent editing](agent.md) for selectors and pinned retries, [budget estimates](delivery.md) for assumptions, and [Studio](studio.md) for editing a copy, locale coverage and portable controls.
 
+For [timed textures](texture-tools.md#flipbook) use `agent texture FILE --part shell --texture '{"channel":"base","time":0.25,"size":256,"sheet":{"columns":4,"frames":8,"fps":12}}' -o build/sheet.png --json`. Use a new output. `agent look` accepts `time` and a per-part `image_slot`.
+
 ## Reference images and reconstruction
 
 ```text
