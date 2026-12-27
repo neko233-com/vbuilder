@@ -181,6 +181,19 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Bake graph factors
+
+To keep the result of a shader edit in the model, put this operation in a revision-pinned `agent apply` plan. The graph object can also come from **Nodes → Copy graph** or the `graph` field of a look override.
+
+```json
+{"op":"material.bake_pbr","part":"bar","inputs":{"masks":{"wear":0.38}},
+ "graph":{"schema":"vbuilder.material-graph/1","nodes":[
+   {"type":"mask","id":"wear","name":"wear"},{"type":"output","id":"out"}],
+   "connections":[{"from":"wear","from_socket":"value","to":"out","to_socket":"roughness"}]}}
+```
+
+This changes only roughness. The evaluator samples once with the supplied inputs (or its defaults), not per pixel or UV. A connected `base_color` writes linear RGB; `metallic` and `roughness` are unit factors. Unconnected fields, the material name and separate face slot records are retained. At least one supported output must be connected. Inspect `steps[i].detail.set` for the exact replayable `material.set` and `steps[i].detail.excluded` for other connected outputs, e.g. emission. The graph and preview-only patterns are not embedded in the GLB. Applying the plan to a new project persists the factors; `agent look` alone never modifies them.
+
 ## Look and brush
 
 ```powershell
@@ -260,6 +273,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `mesh.add_faces` | `triangles:[[i,j,k],...]` and, on textured parts, flat `uv:[[u,v],...]` for the new corners. |
 | `mesh.fill_loop`, `mesh.bridge` | Ordered `loop` for planar fan or `loop` and `other` for matching disjoint rings. See [topology tools](topology-tools.md) for UV, grid, winding, twist and segment rules. |
 | `uv.unwrap`, `uv.set`, `uv.transform` | Replace the layer with smart projection (`padding` 0..0.25), or address `corners` with matching `values:[[u,v],...]` / `pivot`, `offset`, `scale` and `rotate` degrees. |
+| `material.bake_pbr` | Inline `graph` and optional object `inputs`. Store only wired base color, metal and roughness on `part`. See [graph baking](#bake-graph-factors). |
 | `material.set` | Any of `name`, `color:[r,g,b]`, `metallic` and `roughness`. Numeric components in 0..1. |
 | `rig.create` | Either custom `bones` (one root, parents declared first) or `kind:humanoid/animal_humanoid`. `method:rigid` + `bone`, `method:nearest` + optional `slots` 1..4, or `method:capture` for existing fitted weights. Does not overwrite a binding. |
 | `bone.add`, `bone.set`, `bone.move` | `bone` and `head`/`tail` for set, both and `parent` for add; move uses `delta` and optional `subtree:true`. |

@@ -66,7 +66,7 @@ This is an Agent/Studio operation, not new pipe syntax. `uv.stitch` accepts opti
 
 All four curve tools take a flat list of 2..4096 XYZ tuples (coordinates within ±1e6). Only the first two tool parameters can be positional. Optional weights are per control in 1e-6..1e6. `auto` means omit the degree: each clamped uniform rational B-spline dimension uses min(3, controls−1), with explicit degrees 1..7 below the control count. Paths also take `kind="bezier"` (piecewise cubic, 3k+1 controls) or `"poly"` (degree one), without a degree option. Paths use sampled arc length, parallel transport and up to ±1024 turns. No collision removal: inspect self-intersections, especially with thick profiles. See [example](../examples/curve_studio.vbuilder).
 
-`mesh.brush` is a replayable mesh edit; `vbuilder.look/1` is a separate [render request](agent.md#look-and-brush), not a pipe token. The comparison API reports `native`, `partial` or `missing`; `counts.not_goal` remains zero for older readers.
+`mesh.brush` is a replayable mesh edit; `vbuilder.look/1` is a separate [render request](agent.md#look-and-brush), not a pipe token. The [Agent operation `material.bake_pbr`](agent.md#bake-graph-factors) takes a graph sample and records connected color, metal and roughness factors only. The comparison API reports `native`, `partial` or `missing`; `counts.not_goal` remains zero for older readers.
 
 `mesh.circle`, `mesh.space` and `mesh.straighten` are [Agent plan operations](agent.md#loop-tools), not new pipeline syntax. The desktop and Agent both encode their result with the existing `mesh_patch` stage. Neither glass appearance nor `--ui-map` capture metadata is part of a scene file.
 

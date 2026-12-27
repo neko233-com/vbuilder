@@ -19,7 +19,7 @@
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。
 
-**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。
+**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把节点底色、金属度和粗糙度保存到模型并导出 GLB。
 
 **[跨网格转移与数值验收](docs/surface.md)**：`agent map` 先核对三角面与重心坐标，再转移权重、形态偏移和 UV。可按帧检查受保护表面、边长与面积变化、顶点间隙，无需出图。
 

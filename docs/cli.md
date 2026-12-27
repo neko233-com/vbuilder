@@ -23,6 +23,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.
 
+**[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check the resolved and excluded channels before writing a new project.
+
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file.
 
 **[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look`.

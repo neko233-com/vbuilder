@@ -1,0 +1,101 @@
+import "../src/AgentDoc.wang" as doc;
+import "../src/AgentEdit.wang" as edit;
+import "../src/AgentCli.wang" as cli;
+import "../src/EditJson.wang" as j;
+import "../src/StudioWork.wang" as work;
+import "../src/EditorState.wang" as editor;
+import "../src/Formats.wang" as fmt;
+import "../src/FsUtil.wang" as files;
+import "../src/Core.wang" as core;
+
+fn main() {}
+fn fixture() -> string {
+    return "part \"bar\" = box(4,3,2) |> material(\"steel\")\npart \"base\" = box(1,1,1) |> material(\"gold\")\n";
+}
+fn source() -> doc.Document {
+    let path="build/test-out/bake-pbr/script.vbuilder";
+    files.write_text(path,fixture());
+    let d=doc.read(path); Assert(d.error==""); return d;
+}
+fn plan(d:doc.Document,op:json) -> json {
+    let p=Json.Parse(r#"{"schema":"vbuilder.agent-edit/1"}"#);
+    Json.Set(p,"base_sha256",Json.FromString(d.revision)); let ops=Json.Array();
+    Json.Push(ops,op); Json.Set(p,"ops",ops); return p;
+}
+fn sparse() -> json {
+    return Json.Parse(r#"{"op":"material.bake_pbr","part":"bar","inputs":{"masks":{"wear":0.38}},
+        "graph":{"schema":"vbuilder.material-graph/1","nodes":[
+        {"type":"mask","id":"wear","name":"wear"},{"type":"output","id":"out"}],
+        "connections":[{"from":"wear","from_socket":"value","to":"out","to_socket":"roughness"}]}}"#);
+}
+fn near(a:float64,b:float64) -> bool { return Math.Abs(a-b)<0.000002; }
+fn check_factors(m:core.Mesh) {
+    // 25% blend of palette entries #3478ff and #32d7d4, in Studio's linear palette.
+    Assert(near(m.r,(52.0*52*0.75+50.0*50*0.25)/65025.0));
+    Assert(near(m.g,(120.0*120*0.75+215.0*215*0.25)/65025.0));
+    Assert(near(m.b,(255.0*255*0.75+212.0*212*0.25)/65025.0));
+    Assert(near(m.metallic,0.65) && near(m.roughness,0.12));
+}
+fn material() -> work.Material {
+    let m=work.material("bar"); m.factor=25; m.metal=65; m.rough=12; m.glow=true;
+    return m;
+}
+
+@Test fn studio_stage_bakes_the_selected_wire_and_is_undoable() {
+    let st=editor.create(); st.set_source(fixture(),""); st.select_part(0);
+    let before=st.src; let m=material(); st.apply_stage(m.bake_stage("steel"));
+    Assert(st.ok && st.src.Contains("|> material(") && st.src!=before);
+    check_factors(st.parts.Get(0)); Assert(st.parts.Get(1).mat_name=="gold");
+    st.history(false); Assert(st.src==before);
+    st.history(true); check_factors(st.parts.Get(0));
+    m.link=2; st.select_part(0); st.apply_stage(m.bake_stage("steel"));
+    Assert(near(st.parts.Get(0).g,215.0*215/65025.0));
+}
+
+@Test fn agent_lowers_wired_factors_and_reports_unsupported_outputs_through_export() {
+    let d=source(); let draft=material();
+    let op=Json.Parse(r#"{"op":"material.bake_pbr","part":"bar"}"#);
+    Json.Set(op,"graph",Json.Get(draft.row(),"graph"));
+    let p=plan(d,op); let preview=edit.apply(d,p,true,"",false);
+    if (preview.error!="") { Io.Println(preview.error); }
+    Assert(preview.error==""); check_factors(preview.after.parts.Get(0));
+    let detail=Json.Get(j.row(Json.Get(preview.report,"steps"),0),"detail");
+    Assert(j.text(detail,"set.op")=="material.set" && j.text(detail,"set.part")=="bar");
+    Assert(Json.Stringify(Json.Get(detail,"excluded"))==r#"["emission"]"#);
+    let base="build/test-out/bake-pbr/candidate-"+ToString(Time.NowMs());
+    let applied=edit.apply_pinned(d,p,false,base+".vproject",false,j.text(preview.report,"plan_sha256"));
+    if (applied.error!="") { Io.Println(applied.error); }
+    Assert(applied.error==""); let saved=doc.read(base+".vproject");
+    Assert(saved.error=="" && saved.parts.Len()==2); check_factors(saved.parts.Get(0));
+    Assert(fmt.write_glb(saved.parts,base+".glb",0.001));
+    let exported=fmt.read_glb(base+".glb"); Assert(exported.ok && exported.parts.Len()==2);
+    check_factors(exported.parts.Get(0));
+    Assert(exported.parts.Get(1).mat_name=="gold" && files.read_text(d.path)==fixture());
+}
+
+@Test fn single_mask_keeps_the_other_channels_and_can_be_replayed() {
+    Assert(j.text(cli.spec(),"bake_pbr.op")=="material.bake_pbr");
+    let d=source(); let op=sparse(); let t=edit.apply(d,plan(d,op),true,"",false);
+    if (t.error!="") { Io.Println(t.error); }
+    Assert(t.error=="");
+    let m=t.after.parts.Get(0); let original=d.parts.Get(0);
+    Assert(near(m.roughness,0.38) && m.mat_name=="steel");
+    Assert(near(m.metallic,original.metallic) && near(m.r,original.r) && near(m.g,original.g) && near(m.b,original.b));
+    let patch=Json.Get(j.row(t.steps,0),"detail.set");
+    Assert(Json.Has(patch,"roughness") && !Json.Has(patch,"color") && !Json.Has(patch,"metallic"));
+    let replay=edit.apply(d,plan(d,patch),true,"",false);
+    Assert(replay.error=="" && replay.after.source==t.after.source);
+}
+
+@Test fn no_pbr_connection_invalid_graph_and_unknown_fields_are_rejected() {
+    let d=source(); let text=Json.Stringify(sparse());
+    let ops=[text.Replace("roughness","emission"),text.Replace("roughness","not_a_socket"),
+        text.Replace("bar","unknown"),text.Replace("inputs","typo")];
+    for i in 0..ops.Len() {
+        let bad=edit.apply(d,plan(d,Json.Parse(ops.Get(i))),true,"",false);
+        Assert(bad.error!="" && bad.code=="E_OPERATION");
+    }
+    let op=sparse(); Json.Set(op,"inputs",Json.Array());
+    let bad=edit.apply(d,plan(d,op),true,"",false);
+    Assert(bad.error.Contains("inputs object") && files.read_text(d.path)==fixture());
+}

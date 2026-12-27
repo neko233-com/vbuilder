@@ -397,7 +397,7 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 - The default preview renderer is a zero-GPU pure-Wang shaded software rasterizer (orthographic Z-up, Gouraud
   vertex-normal shading + Blinn-Phong-style specular, Z-buffer, non-black gradient backdrop).
   The independent `agent look` CPU integrator reuses the baking BVH, not the raster buffer.
-  Its Monte Carlo seed is local to a render. Look overrides, including material graphs, do not mutate model data.
+  Its Monte Carlo seed is local to a render. Look overrides, including material graphs, do not mutate model data. Studio’s explicit **Bake PBR** action emits an ordinary `material(...)` stage. Agent `material.bake_pbr` uses the same graph evaluator and lowers only connected factors to `material.set`; this is not a live graph dependency.
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
