@@ -1,0 +1,268 @@
+// Replayable spatial edits. All brush targets and masks sample the original
+// cage; visit order cannot feed a deformation back into the same pass.
+import "Core.wang" as core;
+import "AgentSelect.wang" as sel;
+import "SurfaceMap.wang" as surface;
+import "EditJson.wang" as j;
+
+pub fn known(name:string) -> bool {
+    return name=="mesh.deform" || name=="mesh.lattice" || name=="mesh.curve" ||
+        name=="mesh.displace" || name=="mesh.pinch" || name=="mesh.flatten" || name=="mesh.relax_surface";
+}
+
+fn local_point(p:core.V3,axis:string) -> core.V3 {
+    if (axis=="x") { return core.v3(p.y,p.z,p.x); }
+    if (axis=="y") { return core.v3(p.z,p.x,p.y); }
+    return core.v3(p.x,p.y,p.z);
+}
+
+fn world_point(p:core.V3,axis:string) -> core.V3 {
+    if (axis=="x") { return core.v3(p.z,p.x,p.y); }
+    if (axis=="y") { return core.v3(p.y,p.z,p.x); }
+    return core.v3(p.x,p.y,p.z);
+}
+
+fn unit(v:float64) -> float64 { return Math.Min(1,Math.Max(0,v)); }
+
+pub class Edit {
+    mesh:core.Mesh; receipt:json; error:string;
+    selected:sel.Selection; gain:List<float64>;
+
+    fn mask(op:json) -> string {
+        let q=Json.Get(op,"mask");
+        for i in 0..self.mesh.vcount() { self.gain.Push(self.selected.amount.Get(i)); }
+        if (!Json.Has(op,"mask")) { return ""; }
+        let bad=j.fields(q,"vertices values invert feather"); if (bad!="") { return "mask: "+bad; }
+        let s=sel.indices(Json.Get(q,"vertices"),self.mesh.vcount()); if (s.error!="") { return "mask: "+s.error; }
+        if (Json.Has(q,"invert") && Json.Type(Json.Get(q,"invert"))!="bool") { return "mask.invert must be boolean"; }
+        if (Json.Has(q,"values")) {
+            let values=Json.Get(q,"values"); if (!j.vector(values,s.ids.Len())) { return "one mask value per vertex"; }
+            for i in 0..s.ids.Len() {
+                let t=Json.AsF64(j.row(values,i)); if (t<0 || t>1) { return "mask values must be in 0..1"; }
+                s.amount.Set(s.ids.Get(i),t);
+            }
+        }
+        if (Json.Has(q,"feather")) {
+            let n=j.get_int(q,"feather",-1); if (n<0 || n>32) { return "mask.feather expects 0..32 rings"; }
+            let adj=sel.adjacency(self.mesh);
+            for k in 0..n {
+                let next:List<float64> = List.New();
+                for i in 0..self.mesh.vcount() {
+                    let row=adj.Get(i); var sum=s.amount.Get(i);
+                    for m in 0..row.Len() { sum+=s.amount.Get(row.Get(m)); }
+                    let count=row.Len()+1; next.Push(Math.Max(s.amount.Get(i),sum/count as float64));
+                }
+                s.amount=next;
+            }
+        }
+        let invert=j.flag(q,"invert");
+        for i in 0..self.gain.Len() {
+            var factor=1-s.amount.Get(i); if (invert) { factor=s.amount.Get(i); }
+            self.gain.Set(i,self.gain.Get(i)*factor);
+        }
+        return "";
+    }
+
+    fn put(id:int32,target:core.V3) {
+        if (self.gain.Get(id)<=0) { return; }
+        self.mesh.set_pt(id,core.vLerp(self.mesh.pt(id),target,self.gain.Get(id)));
+    }
+
+    fn lattice(op:json) -> string {
+        let dims=Json.Get(op,"size"); let controls=Json.Get(op,"deltas");
+        if (!j.vector(Json.Get(op,"min"),3) || !j.vector(Json.Get(op,"max"),3) || !j.vector(dims,3)) { return "expected min/max XYZ and size [nx,ny,nz]"; }
+        let a=j.point(Json.Get(op,"min")); let b=j.point(Json.Get(op,"max"));
+        if (b.x<=a.x || b.y<=a.y || b.z<=a.z) { return "empty lattice bounds"; }
+        for k in 0..3 { if (!j.integer(j.row(dims,k),2,32)) { return "lattice dimensions 2..32"; } }
+        let nx=j.get_int(dims,"[0]",0); let ny=j.get_int(dims,"[1]",0); let nz=j.get_int(dims,"[2]",0);
+        let offsets:List<core.V3> = List.New();
+        if (Json.Type(controls)!="array" || Json.Len(controls)!=nx*ny*nz) { return "one delta per lattice control point (X fastest)"; }
+        for k in 0..Json.Len(controls) {
+            let v=j.row(controls,k); if (!j.vector(v,3)) { return "invalid lattice delta at "+j.at(k); }
+            offsets.Push(j.point(v));
+        }
+        for k in 0..self.selected.ids.Len() {
+            let id=self.selected.ids.Get(k); let p=self.mesh.pt(id);
+            if (p.x<a.x || p.x>b.x || p.y<a.y || p.y>b.y || p.z<a.z || p.z>b.z) { continue; }
+            let x=(p.x-a.x)/(b.x-a.x)*(nx as float64-1); let y=(p.y-a.y)/(b.y-a.y)*(ny as float64-1);
+            let z=(p.z-a.z)/(b.z-a.z)*(nz as float64-1);
+            var u=Math.Floor(x) as int32; var v=Math.Floor(y) as int32; var w=Math.Floor(z) as int32;
+            if (u>=nx-1) { u=nx-2; } if (v>=ny-1) { v=ny-2; } if (w>=nz-1) { w=nz-2; }
+            let tx=x-u as float64; let ty=y-v as float64; let tz=z-w as float64;
+            var delta=core.v3(0,0,0);
+            for corner in 0..8 {
+                let dx=corner%2; let dy=corner/2%2; let dz=corner/4;
+                var sx=1-tx; var sy=1-ty; var sz=1-tz;
+                if (dx==1) { sx=tx; } if (dy==1) { sy=ty; } if (dz==1) { sz=tz; }
+                let index=u+dx+nx*(v+dy+ny*(w+dz));
+                delta=core.vAdd(delta,core.vMul(offsets.Get(index),sx*sy*sz));
+            }
+            self.put(id,core.vAdd(p,delta));
+        }
+        return "";
+    }
+
+    fn deform(op:json,curve:bool) -> string {
+        let axis=j.text(op,"axis"); let span=Json.Get(op,"span");
+        if ((axis!="x" && axis!="y" && axis!="z") || !j.vector(span,2) || !j.vector(Json.Get(op,"pivot"),3)) {
+            return "expected axis x/y/z, pivot XYZ and span [start,end] relative to pivot";
+        }
+        let origin=j.point(Json.Get(op,"pivot")); let low=Json.AsF64(j.row(span,0)); let high=Json.AsF64(j.row(span,1));
+        if (high<=low) { return "span must be increasing"; }
+        let length=high-low; let mode=j.text(op,"mode"); var amount=0.0;
+        let points:List<core.V3> = List.New(); let distances:List<float64> = List.New();
+        let rights:List<core.V3> = List.New(); let tangents:List<core.V3> = List.New();
+        if (curve) {
+            let path=Json.Get(op,"path"); let size=Json.Len(path);
+            if (Json.Type(path)!="array" || size<2 || size>4096 || !j.vector(Json.Get(op,"up"),3)) { return "expected up XYZ and 2..4096 path points"; }
+            var up=core.vNorm(j.point(Json.Get(op,"up"))); distances.Push(0.0);
+            for i in 0..size {
+                let q=j.row(path,i); if (!j.vector(q,3)) { return "invalid curve point"; }
+                points.Push(j.point(q)); if (i==0) { continue; }
+                let v=core.vSub(points.Get(i),points.Get(i-1)); let z=core.vNorm(v);
+                var x=core.vNorm(core.vCross(up,z));
+                if (core.vLen(x)<0.5 && i>1) {
+                    let prev=rights.Get(i-2);
+                    x=core.vNorm(core.vSub(prev,core.vMul(z,core.vDot(z,prev))));
+                }
+                if (core.vLen(x)<0.5) { return "zero segment or parallel starting up vector"; }
+                up=core.vCross(z,x); rights.Push(x); tangents.Push(z); distances.Push(distances.Get(i-1)+core.vLen(v));
+            }
+        } else {
+            if (mode!="twist" && mode!="bend" && mode!="taper" && mode!="stretch") { return "mode must be twist, bend, taper or stretch"; }
+            if (!j.number(Json.Get(op,"amount"))) { return "expected numeric amount"; }
+            amount=Json.AsF64(Json.Get(op,"amount"));
+            if ((mode=="stretch" || mode=="taper") && amount<= -1) { return "scale change must exceed -1"; }
+            if (mode=="twist" || mode=="bend") { amount*=core.deg2rad(); }
+            if (Math.Abs(amount)<1e-12) { return "amount too small"; }
+        }
+        for i in 0..self.selected.ids.Len() {
+            let id=self.selected.ids.Get(i); let p=local_point(core.vSub(self.mesh.pt(id),origin),axis);
+            let t=unit((p.z-low)/length); let angle=amount*t;
+            if (curve) {
+                let distance=t*distances.Last(); var a=0; var b=points.Len()-1;
+                while (b-a>1) { let mid=(a+b)/2; if (distances.Get(mid)<=distance) { a=mid; } else { b=mid; } }
+                let z=tangents.Get(a); let x=rights.Get(a); let y=core.vCross(z,x);
+                let along=distance-distances.Get(a)+p.z-low-t*length;
+                let center=core.vAdd(points.Get(a),core.vMul(z,along));
+                self.put(id,core.vAdd(center,core.vAdd(core.vMul(x,p.x),core.vMul(y,p.y)))); continue;
+            }
+            var result=core.v3(p.x,p.y,p.z);
+            if (mode=="taper") { result.set(p.x*(1+angle),p.y*(1+angle),p.z); }
+            if (mode=="stretch") { result.z+=angle*length; }
+            if (mode=="twist") { result.set(p.x*Math.Cos(angle)-p.y*Math.Sin(angle),p.x*Math.Sin(angle)+p.y*Math.Cos(angle),p.z); }
+            if (mode=="bend") {
+                let r=length/amount; let tail=p.z-low-length*t;
+                result.set(r+(p.x-r)*Math.Cos(angle)+tail*Math.Sin(angle),p.y,low+(r-p.x)*Math.Sin(angle)+tail*Math.Cos(angle));
+            }
+            self.put(id,core.vAdd(origin,world_point(result,axis)));
+        }
+        return "";
+    }
+
+    fn relax(op:json) -> string {
+        let count=j.get_int(op,"iterations",0);
+        if (count<1 || count>32 || !j.number(Json.Get(op,"strength"))) { return "expected strength and 1..32 iterations"; }
+        let strength=Json.AsF64(Json.Get(op,"strength")); if (strength<=0 || strength>1) { return "expected strength in (0,1]"; }
+        let base=self.mesh.clone(); let adj=sel.adjacency(base); let search=surface.searcher();
+        let bad=search.prepare(base,Json.Get(op,"surface"),"position"); if (bad!="") { return bad; }
+        if (Json.Has(Json.Get(op,"surface"),"expect_sha256")) { return "relaxation is iterative; no fixed map digest"; }
+        let normals=surface.normals(base);
+        for step in 0..count {
+            let old=self.mesh.clone();
+            for k in 0..self.selected.ids.Len() {
+                let id=self.selected.ids.Get(k); let row=adj.Get(id);
+                if (row.Len()==0 || self.gain.Get(id)==0) { continue; }
+                var sum=core.v3(0,0,0);
+                for n in 0..row.Len() { sum=core.vAdd(sum,old.pt(row.Get(n))); }
+                let candidate=core.vLerp(old.pt(id),core.vMul(sum,1.0/row.Len() as float64),strength*self.gain.Get(id));
+                let reason=search.find(base,candidate,normals.Get(id));
+                if (reason!="") { return "relaxation: "+reason+" at vertex "+ToString(id); }
+                self.mesh.set_pt(id,core.v3(search.best.x,search.best.y,search.best.z));
+            }
+        }
+        Json.Set(self.receipt,"iterations",j.idx(count));
+        Json.Set(self.receipt,"strength",Json.FromF64(strength));
+        return "";
+    }
+
+    fn brush(op:json,name:string) -> string {
+        let normals=surface.normals(self.mesh);
+        if (name=="mesh.displace") {
+            let values=Json.Get(op,"heights");
+            if (!j.vector(values,self.selected.ids.Len()) || !j.number(Json.Get(op,"scale"))) { return "expected scale and one height per selected vertex"; }
+            let scale=Json.AsF64(Json.Get(op,"scale"));
+            for i in 0..self.selected.ids.Len() {
+                let id=self.selected.ids.Get(i); let delta=scale*Json.AsF64(j.row(values,i));
+                self.put(id,core.vAdd(self.mesh.pt(id),core.vMul(normals.Get(id),delta)));
+            }
+            return "";
+        }
+        if (!j.number(Json.Get(op,"strength"))) { return "expected brush strength"; }
+        let strength=Json.AsF64(Json.Get(op,"strength")); if (strength<0 || strength>1) { return "strength must be in 0..1"; }
+        if (name=="mesh.flatten") {
+            if (!j.vector(Json.Get(op,"point"),3) || !j.vector(Json.Get(op,"normal"),3)) { return "expected plane point and normal"; }
+            let origin=j.point(Json.Get(op,"point")); let n=core.vNorm(j.point(Json.Get(op,"normal"))); let side=j.text(op,"side");
+            if (core.vLen(n)<0.5 || (side!="positive" && side!="negative" && side!="both")) { return "expected a plane normal and side positive, negative or both"; }
+            for i in 0..self.selected.ids.Len() {
+                let id=self.selected.ids.Get(i); let p=self.mesh.pt(id); let d=core.vDot(core.vSub(p,origin),n);
+                if ((side=="positive" && d<0) || (side=="negative" && d>0)) { continue; }
+                self.put(id,core.vSub(p,core.vMul(n,strength*d)));
+            }
+            return "";
+        }
+        let points=Json.Get(op,"stroke"); let n=Json.Len(points);
+        if (Json.Type(points)!="array" || n<2 || n>4096 || self.selected.ids.Len()>16000000/n ||
+            !j.number(Json.Get(op,"depth")) || !j.number(Json.Get(op,"radius"))) { return "expected bounded stroke, depth and radius"; }
+        let radius=Json.AsF64(Json.Get(op,"radius")); let depth=Json.AsF64(Json.Get(op,"depth"));
+        if (radius<=0) { return "radius must be positive"; }
+        let curve:List<core.V3> = List.New();
+        for i in 0..n {
+            if (!j.vector(j.row(points,i),3)) { return "expected XYZ stroke"; }
+            curve.Push(j.point(j.row(points,i)));
+        }
+        for i in 0..self.selected.ids.Len() {
+            let id=self.selected.ids.Get(i); let p=self.mesh.pt(id);
+            var best=radius; var pull=core.v3(0,0,0);
+            for k in 1..n {
+                let a=curve.Get(k-1); let v=core.vSub(curve.Get(k),a); let len=core.vDot(v,v);
+                if (len<1e-24) { continue; }
+                let q=core.vAdd(a,core.vMul(v,unit(core.vDot(core.vSub(p,a),v)/len)));
+                let diff=core.vSub(q,p); let dist=core.vLen(diff);
+                if (dist<best) { best=dist; pull=diff; }
+            }
+            if (best>=radius) { continue; }
+            let t=1-best/radius; let falloff=t*t*(3-2*t); let axis=normals.Get(id);
+            let tangent=core.vSub(pull,core.vMul(axis,core.vDot(pull,axis)));
+            let delta=core.vSub(core.vMul(tangent,strength),core.vMul(axis,depth));
+            self.put(id,core.vAdd(p,core.vMul(delta,falloff)));
+        }
+        return "";
+    }
+
+    fn apply(op:json) -> string {
+        let name=j.text(op,"op");
+        var keys="op part vertices range region all component mask";
+        if (name=="mesh.deform") { keys+=" axis pivot span mode amount"; }
+        else if (name=="mesh.curve") { keys+=" axis pivot span path up"; }
+        else if (name=="mesh.lattice") { keys+=" min max size deltas"; }
+        else if (name=="mesh.flatten") { keys+=" point normal strength side"; }
+        else if (name=="mesh.pinch") { keys+=" stroke strength depth radius"; }
+        else if (name=="mesh.displace") { keys+=" heights scale"; }
+        else if (name=="mesh.relax_surface") { keys+=" iterations strength surface"; }
+        else { return "unknown sculpt tool"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        self.selected=sel.vertices(self.mesh,op); if (self.selected.error!="") { return self.selected.error; }
+        let reason=self.mask(op); if (reason!="") { return reason; }
+        Json.Set(self.receipt,"selected",j.idx(self.selected.ids.Len()));
+        if (name=="mesh.lattice") { return self.lattice(op); }
+        if (name=="mesh.deform" || name=="mesh.curve") { return self.deform(op,name=="mesh.curve"); }
+        if (name=="mesh.relax_surface") { return self.relax(op); }
+        return self.brush(op,name);
+    }
+}
+
+pub fn edit(m:core.Mesh,op:json) -> Edit {
+    let out=new Edit {mesh:m.clone(),receipt:Json.Object(),error:"",selected:sel.empty(0),gain:List.New()};
+    out.error=out.apply(op); return out;
+}

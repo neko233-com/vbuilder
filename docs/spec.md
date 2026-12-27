@@ -1,8 +1,110 @@
 # vbuilder-pipe Specification
 
-This document is the complete reference for vbuilder-pipe v0.1. `vbuilder spec` summarizes
+## Binding and morph host contract
+
+[Shapes](morph.md) are optional in `vbuilder.binding/1` and `vbuilder.timeline/1`:
+a unique `(part,name)`, sparse XYZ offsets on original IDs, optional default and
+local joint drivers in a binding; frame/weight pairs in a timeline. Evaluate
+the default or keyed value times all gains, sum offsets and then skin. One
+skin row encoding per part: `rigid`, `rows`, `uniform` or checksummed `packed`.
+Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
+
+## Film host contract
+
+[`vbuilder.film/1`](film.md) is a non-executable JSON document separate from the pipe language.
+Film revisions cover sheet bytes, evaluated asset revisions and renderer version. Actors reference
+original part names and vertex IDs; shot-local transforms use metres and XYZ degrees. The output
+clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports use
+`vbuilder.film-report/1`. New PNG proofs and reel cache entries are paired with
+`vbuilder.film.frame/1` and `vbuilder.film.reel/1` receipts. No operator or language version change.
+
+## Guarded mesh revisions
+
+`mesh |> mesh_patch(sha256)` applies the inert `#@vpatch1 <sha256> <payload>` record in this
+document. [Agent edits](agent.md) generate these records. The outer SHA-256 hashes the ASCII payload;
+the first 64 characters pin the upstream VBM1 binary at author scale. Mode D carries sorted,
+unique position and UV corner deltas (little-endian u32 counts followed by u32 IDs and f64 XYZ/UV);
+mode F carries a replacement VBM1 binary for topology, material or dense changes. Both are hex
+encoded after the one-letter mode. No code, paths or plugin loading. Missing, stale, duplicated,
+out-of-range or corrupt records fail evaluation rather than silently moving another vertex.
+
+This document is the complete reference for vbuilder-pipe v0.1. `vbuilder-cli spec` summarizes
 the language; tests assert advertised functions exist and appear in these docs. For the
-machine-readable spec, run `vbuilder spec --json`.
+machine-readable spec, run `vbuilder-cli spec --json`.
+
+## Agent surface measurements
+
+[Surface mapping](surface.md) addresses source triangles with barycentric
+coordinates. `map_sha256` covers the full ordered correspondence despite
+paging. Plan consumers include `mesh.wrap`, `uv.transfer`, skin/shape transfer
+and mirroring. `unchanged_surface`, `strain` and `clearance` use inclusive
+**frame** ranges, not end-exclusive vertex ranges. No new pipe syntax.
+
+## Skinned asset interchange
+
+[GLB/glTF intake](skin-import.md) uses a read-only preflight (`agent import` or
+`project import`), explicit external buffers, sampled pose comparisons and
+new-file publication. A `vbuilder.skin-map/1` in asset extras and the
+`_VBUILDER_ID` stream preserve source IDs across normal and UV splits.
+Numbers in that map are in native author units, not already scaled.
+No script URI is executed. `mesh_snapshot` and validated binding/timeline
+documents are the editable output. `agent bake` writes GLB or glTF + BIN.
+
+## Read-only Blender projects
+
+`cli.mesh_imports` lists `blend`, `blend1`, `glb`, `obj`, `stl`, `ply`. Neither Blender extension is a mesh export or script.
+For [Blender projects](blend.md) (uncompressed, gzip, or Zstandard standard frames including compressed blocks and raw-content dictionaries) successful `inspect` / `convert` reports include
+`blend` (mode `static-mesh`, `read_only: true`, integer `version_code`, `scenes`, `objects`, `imported`,
+`skipped_meshes`, `non_mesh_objects`, `modifier_stacks`, `modifiers_evaluated`, `cameras`, `lights`, `armatures`, `actions`,
+`libraries`, `with_uv`, `with_material`, `compression`, source `unit_scale`, `source_sha256`, `scene_names`, `collection_names`, `mesh_names`, `filtered_objects`, `material_groups`, plus structured `modifiers`, `material_details`, `custom_attributes`, `weight_details`, `shape_key_details`, `action_details`, `action_timelines`, `degraded` and `capabilities`) and a `W_BLEND_STATIC` warning (with `W_BLEND_DEGRADED` when scoped metadata remains).
+These are inventory and imported/evaluated counts with explicit degraded items, not proof of full Blender scene/dependency-graph parity.
+Direct opening and conversion use the read-only source. Explicit `project import` emits
+`vbuilder.project.import/1`: input SHA-256, scale, static import warnings, mapping, open_surfaces,
+repair_required, triangles, script_sha256 and written files. The new `vbuilder.project/1` has a
+relative sceneSources entry and optional `blenderImport` provenance (`vbuilder.blend.source/1`).
+The original is not required to load it. `project check`, `project status --check` and
+`project build` default to closed meshes; `--allow-open` accepts finite, nondegenerate,
+consistently wound surfaces with boundary edges and no non-manifold edges, without claiming
+they have a volume. Explicit checks are never removed.
+
+## Project control plane
+
+`project compose` emits `vbuilder.project.compose/1` and optionally writes a fresh `vbuilder.project/1` with project-relative source and links. Optional `referenceViews` points to a .views.json; it is not an approval gate. The desktop, views CLI and MCP use the same active entry (`activeScene`, falling back to the first scene then first source). `defaultAsset` pins legacy top-level links; `assetLinks` rows resolve by source. Each source is declared once. `componentSets`, `uvLayers` and `materialSlots` are asset-scoped metadata, not new language constructs. `project status` emits `vbuilder.project.status/1`: source inventory, input digests, link states, advisory next step and explicit argv lists with a writes flag. Only --check runs geometry verification. [Project workflow](project-flow.md).
+
+The shared status/check/build plan is `vbuilder.project.plan/1`. Build receipts use `vbuilder.project.delivery/1`, and history records use `vbuilder.project.revision/1`. `advice`, `blockers` and `readiness` distinguish optional steps from required ones. A static OBJ/GLB copy records `meshImport` (`vbuilder.mesh.source/1`); no silent fallback from skinned import. [Project options](cli.md) include read-only planning and immutable revision output.
+
+[Component probes and selections](agent.md) expose indexed vertex, edge and triangle domains. Lock identity binds the number of indexed vertices and ordered triangle stream, not spatial proximity. `vbuilder.agent-edit/1` also supports [UV layers](uv-tools.md), [topology edits](topology-tools.md), [curve parts](model-tools.md), [timeline edits](timeline.md) and [baked constraints](pose-constraints.md). Query `agent spec --json` for the operation list. The pipe version is unchanged.
+
+## Orthographic reconstruction
+
+`vbuilder.views/1` and `vbuilder.views-report/1` are opt-in CLI documents, not project requirements or a new scripting language. [Reference pipeline](views.md): `views inspect|sheet|build|compare|texture`. The profile builder writes pipe source, one named `profile_loft` per closed shell, with explicit millimetre units. Image provenance can be observed, generated or inferred. The last two are not reference measurements. Per-window segment counts can override the default. Compare with `--focus PART` reprojects a named front window at its own scale. No view command approves art or rewrites the input.
+
+### Project authoring and independent tools
+
+`project import --static` supports OBJ, GLB and glTF with explicit local BIN inputs. `meshImport.source_scene` records source node indices, parent indices, local column-major matrices (Y-up metres), primitive bindings and unresolved image hints. Editable snapshots use world coordinates. The indexed `faceAttributes`, `sceneObjects` and `rigJoints` records follow the active source on relocation. No new pipe operator is required.
+
+[Agent](agent.md) spec includes request rules, measurement, scene changes, face attributes and static GLB. [Fusion](view-tools.md) may write a new snapshot script from masks. [Viewport](viewport.md) consumes `vbuilder.viewport/1` and reports `vbuilder.viewport-report/1`. [Resources](assets.md) use `vbuilder.asset-index/1`, distinct from the external fetch manifest. `geometry remesh|clearance|thickness` use `vbuilder.geometry/1`. [Delivery](delivery.md) separates optimization, loss analysis, package integrity and runtime verification. [Studio](studio.md) preference overrides, [extension reports](extensions.md) and [reproduction packs](repro.md) are data, not executable scripts.
+
+## Region edits and animated character delivery
+
+`mesh |> sculpt_region(center=(x,y,z), radius=r, delta=(0,0,0), core=0, connected=false, mirror="none", scale=(1,1,1), rotate=(0,0,0), inflate=0, smooth=0)`
+
+A deterministic mesh modifier, also callable as `sculpt_region(mesh, ...)`. Supply at least one non-identity edit. The open sphere and pivot are in the input mesh's author coordinates. `core` is the full-influence radius fraction [0,1], followed by smooth falloff. `connected` limits the brush to the nearest vertex's indexed component. `mirror` is none/x/y/z across the origin. Apply positive scale, XYZ Euler degrees, translation, normal inflation in model units and one-ring smoothing (0..1) from the original mesh, then feather the result. Indices and corner UVs stay intact. [Region CLI and edit receipts](region.md).
+
+A project's optional `artReview` is a relative `.review.json` file. [Review](art-review.md) compares paired pixel landmarks normalized by a single height; `review check` needs a current affirmative decision in addition to numeric tolerances. This gates project build, scene-bound desktop export and project-bound timeline bake and batch render. The first PNG is permitted before approval. `timeline render` defaults to a single frame; multi-frame output requires `--sequence`.
+
+A project's optional `timeline` is a relative `.timeline.json` for its first scene (or first source). `project check` compiles the take; static builds do not implicitly bake it. Use `timeline check|sample|key|bake|render` against the project or a standalone document. The JSON protocols are additive and separate from the pipe grammar:
+
+| Schema | Purpose |
+|---|---|
+| `vbuilder.review/1` → `vbuilder.review-report/1` | One independent reference, first frame, source, view and points → normalized error, pixel corrections, state and fingerprint |
+| `vbuilder.region/1` → `vbuilder.region.report/1` | Named brush, selection, source SHA-256, mesh hashes, affected vertices and preservation checks |
+| `vbuilder.timeline/1` → `vbuilder.timeline-report/1` | FPS, seconds, strips, tracks, markers and optional two-bone IK → frame count, pose, outputs or event crossings |
+| `vbuilder.events/1` | Baked clip identity, fps, duration, loop and timed event names + frame numbers |
+| `vbuilder.delivery.audit/1`, `vbuilder.delivery.compare/1` | GLB validation and frame comparison; failing thresholds return `ok:false` and a nonzero exit |
+| `vbuilder.workflow/1` | Local acceptance report written by `scripts/test-character-workflow.ps1` |
+
+`vbuilder.preview/1` includes `view`. Reference captures include `reference` and `overlay`. Timeline reports include `source_sha256`; key edits include `before`, `after`, local key counts and `after_sha256`. A desktop timeline capture adds `timeline`, `frame`, `fps`, `strips`, `markers` to `vbuilder.gui.capture/1`. See [timeline](timeline.md), [IK](ik.md), [delivery](delivery.md) and [CLI](cli.md).
 
 ## 1. Identity
 
@@ -14,7 +116,22 @@ machine-readable spec, run `vbuilder spec --json`.
 | Report schema | `vbuilder.report/1` |
 | Spec schema | `vbuilder.spec/1` |
 | Verify schema | `vbuilder.verify/1` |
-| Product version | `0.4.0` |
+| Product version | `0.6.0` |
+| Desktop / headless (`desktop_executable`, `headless_executable`) | `vbuilder` / `vbuilder-cli` |
+| Project / automation (`project_extension`, `automation_extension`) | `.vproject` / `.wang` |
+
+The four executable and extension fields are additive in every `vbuilder.spec/1` topic.
+They do not change the scene grammar. A `.vproject` is UTF-8 JSON, for example:
+
+```json
+{"schema":"vbuilder.project/1","name":"Hero","sceneSources":["scenes/main.vbuilder"],"sources":["models/prop.vbuilder"],"outDir":"dist"}
+```
+
+One or both source arrays must contain at least one project-relative `.vbuilder` or `.vb`
+path. Absolute paths and `..` components are rejected. Opening selects the first scene, else the
+first model; saving writes the source, not the manifest. A project cannot run a generator.
+Use `vbuilder-cli run generator.wang` or desktop `vbuilder --run generator.wang` only for trusted code.
+See [desktop options, Auto Save and capture JSON](cli.md#7-desktop-editor).
 
 ## 2. Files, units and coordinates
 
@@ -28,12 +145,28 @@ machine-readable spec, run `vbuilder spec --json`.
 | `cm` | 0.01 |
 | `mm` | 0.001 |
 
-- Exports: `.glb` converts Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by
+- Exports: `.glb` / `.gltf` convert Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by
   `unit_scale` (or `--export-scale` override), embeds PBR material color/metallic/roughness and
   `asset.extras.unit_scale`. `.obj`, `.stl`, `.ply` keep Z-up and multiply by `unit_scale`.
 - Report metrics are in **script units**: `volume` in `unit³`, `area` in `unit²`.
 
+- Static FBX (ASCII 7.4), DAE (1.4.1) and USDA emit Y-up meshes with base colors
+  and optional corner UVs. Game `export` applies the target's native axes and units to
+  OBJ/STL/PLY, and records `format` and `output_space` in the report and manifest.
+  Each split glTF references its accompanying .bin by filename; consult `written`.
+- Skeletal FBX 7.4 ASCII is written by `anim bake ... -o out.fbx` (exactly one clip) and
+  `timeline bake ... -o out.fbx`: bone hierarchy, bind pose, normalized skin weights,
+  UV/base material factors, one linear baked take and fps/loop metadata are retained.
+  Textures, morph/shape keys, cameras, lights, constraints/IK rigs, material node graphs,
+  authoring layers and exact interpolation/easing are not exported; see [fbx-skel](fbx-skel.md).
+  `delivery losses fbx` and the MCP `fbx_losses` tool expose the `vbuilder.fbx.loss/1`
+  capability/loss report with `ok`, `fields` (`retained`/`lost`/`unsupported`),
+  `retained`, `lost` and `unsupported`. `anim bake` also supports GLB/glTF skins and
+  a single motion-only BVH.
+
 ## 3. Statements and comments
+
+A reserved standalone comment `#@vmesh1 SHA256 LOWERCASE_HEX` stores a VBM1 snapshot. It is data, not a statement. `mesh_snapshot` requires exactly one matching record, whose raw bytes must have the stated SHA-256. No path lookup. Missing, duplicate, invalid, oversized or modified records fail with `E_SNAPSHOT`. VBM1 little-endian layout: ASCII magic, four u32 (vertex count, triangle count, UV flag 0/1, UTF-8 material name byte length), five f64 (RGB, metallic, roughness), material name, XYZ f64 triples, then triangle corners (u32 vertex index and, if flagged, two f64 UVs). Limit 128 MiB per decoded record and per import selection.
 
 - Line comments `#` or `//` outside double-quoted strings. `"#e8f0ff"` is valid inside a string.
   A single `/` stays division (e.g. `d/2`); `//` outside strings comments to end of line.
@@ -89,14 +222,17 @@ Usable in `let` bindings or numeric expressions.
 
 ## 5. Primitives
 
-All return a new `core.Mesh` with CCW outward normals. All accept the common placement kwargs
+All return a new `core.Mesh` with CCW outward normals. All except `mesh_snapshot`, `atelier` and `profile_loft` accept the common placement kwargs
 in fixed order: `rot=(rx,ry,rz)` → `z0=<number>` → `at=(x,y)` / `(x,y,z)` / point list.
 
-Except `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
+Except `mesh_snapshot`, `atelier`, `profile_loft` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
 given Z.
 
 | Primitive | Parameters, defaults, valid ranges |
 |---|---|
+| `mesh_snapshot(sha256)` | One quoted digest. Reads an embedded immutable VBM1 record as a fresh editable mesh in script units. Generated by `project import`. |
+| `profile_loft(sections, segments=48, pins=[])` | 2..1024 numeric tuples `(z,xmin,xmax,ymin,ymax)` in **strictly increasing Z**; width and depth positive. Segments 8..256, multiple of four. Keyword-only pins: ≤64 tuples `(x,z,target_y,radius)`, radius positive. Magnitudes ≤1e6 in scene units. Fixed X/Z, back and cap rings; compact support moves only front vertices. Chart seam +X, two cap islands, corner UV. Apply placement via pipeline operators. |
+| `atelier(layer)` | One string, e.g. `atelier("lune_head_porcelain")`. Loads a fresh UV-mapped layer at its authored position in mm. The [canonical scene](../examples/characters/lune.vbuilder) enumerates legal IDs. Prefix an ID with `mini_` only for the optional miniature. Unknown or extra arguments produce E_ARGS. Apply transforms via `\|>`. |
 | `box(width, depth, height)` | Required `width`, `depth`, `height` > 0. |
 | `cylinder(radius, height, segments=32)` | Alias `cyl`. `radius > 0`, `height > 0`, `segments` integer ≥ 6. |
 | `cone(radius1, radius2, height, segments=32)` | Bottom `radius1`, top `radius2` (≥ 0; at least one > 0; `radius2=0` for pointed cone), `height > 0`, `segments` ≥ 6. |
@@ -202,12 +338,13 @@ hint>`. `L`/`C` are 1-based; source-independent engine gates report line/column 
 | `E_SET_UNKNOWN` | `--set name=value` has no matching top-level `let` binding. | Add `let name = <default>` at top level of the script. |
 | `E_SET_FORMAT` | Override string malformed, or variable name not an identifier. | Use `--set width=2.5` or `--set radius=0.04` form. |
 | `E_OUT_EXT` | PNG passed to `--out` (mesh output). | Use `--render <path.png>` for PNG previews. |
-| `E_WRITE` | Model file could not be written. | Use a writable path ending in `.glb`, `.obj`, `.stl` or `.ply`. |
+| `E_WRITE` | Model file could not be written. | Use a writable path ending in `.glb`, `.gltf`, `.fbx`, `.dae`, `.usda`, `.obj`, `.stl` or `.ply`. |
 | `E_RENDER` | PNG preview could not be rendered/written. | Use a writable `.png` path and a supported `--view`. |
-| `E_INSPECT` | Input model could not be read or contains no mesh parts. | Pass a readable `.glb`, `.obj`, `.stl` or `.ply` mesh file. |
+| `E_INSPECT` | Input model could not be read or contains no mesh parts. | Pass an uncompressed `.blend`/`.blend1` containing mesh faces, or a readable `.glb`, `.obj`, `.stl` or `.ply` file. |
 | `E_READ` | Script or model input file could not be read. | Pass an existing script/model path. |
 | `E_USAGE` | CLI usage error: unknown subcommand/flag, missing flag value, invalid `--size`/`--view`/`--format`/`--set`/`--until-stage`, unknown spec topic, missing positional file, too many positionals, `convert` without `-o`, `--preview` without `--render`. | See `docs/cli.md`; invalid flags fail explicitly instead of being silently ignored. |
-| `E_GUI_NOT_FOUND` | GUI binary not found in `--gui-exe`, `build/bin/vbuilder-gui[.exe]`, or `build/gui/vbuilder[.exe]`. | Build with `scripts/build.ps1 -WithGui` or pass `--gui-exe` with an absolute path. |
+| `E_GUI_NOT_FOUND` | Editor not found by the explicit CLI launcher. | Build both binaries or supply `--gui-exe`. |
+| `E_WANG` | Trusted generator not found, failed or emitted no scene. | Check the .wang path and pinned Wang compiler. |
 
 ## 10. Report and JSON schemas
 
@@ -294,11 +431,34 @@ Error object:
 ### 10.3 `vbuilder.spec/1`
 
 Top-level fields: `schema`, `language`, `language_version`, `extension`, `version`, `topic` plus
-topic-specific arrays. Run `vbuilder spec --json` as the machine source of truth for inner
+topic-specific arrays. Run `vbuilder-cli spec --json` as the machine source of truth for inner
 keys; this document summarizes the same surface.
+
+### Studio data contracts
+
+`vbuilder-cli spec cli --json` publishes `cli.mesh_exports`, `cli.animation_exports` (including `fbx`, written by `anim bake`/`timeline bake` for one skeletal take) and commands. Skeletal FBX capability/loss reporting is available through `delivery losses fbx` and MCP `fbx_losses` (`vbuilder.fbx.loss/1`).
+`studio list|resolve|check|use|install|remove` emits `vbuilder.studio/1`: ok, home, configured,
+language, keymap, languages, keymaps, label, action, bindings, extensions and invalid on success;
+usage/pack errors include ok=false and error. `studio template KIND` prints an installable object.
+Desktop captures also report language, keymap, preferences (chooser visible) and tool.
+`vbuilder.preferences/1` stores language and keymap IDs; packs are data, never executable code.
+Each pack requires a nonempty name and schema. Filenames supply the IDs.
+
+- `vbuilder.locale/1`: strings maps English labels (periods encoded as underscores) to text.
+  Missing labels use English. Logs, paths, user script text, object and clip names remain data.
+- `vbuilder.keymap/1`: base is a built-in preset; bindings maps known commands to chords such
+  as Ctrl+Shift+S or the empty string (unbind). An override claims its shortcut; duplicate
+  nonempty chords within the same pack are rejected.
+- `vbuilder.motion/1`: duration in (0.01,600] seconds, loop boolean, tracks keyed by humanoid
+  joint. Each track has 2–1024 strictly increasing [u,rx,ry,rz] or [u,rx,ry,rz,tx,ty,tz]
+  rows spanning 0..1, degrees and reference millimeters. Clip ID = custom_ + file ID.
+
+See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/).
 
 ## 11. Source of truth
 
-`docs/spec.md` documents the language; `vbuilder spec` summarizes it. When grammar, primitives,
+`docs/spec.md` documents the language; `vbuilder-cli spec` summarizes it. When grammar, primitives,
 operators, flags or JSON fields change, update this file and the CLI/Script implementation in
 the same change, then run spec-sync and examples tests.
+
+An opt-in `project build --job ID` exposes `vbuilder.build-job/1` through `project progress|cancel OUT_DIR ID` (`vbuilder.build-job-control/1`). Cancellation is cooperative at source boundaries. `--continue-from` requires a canceled predecessor with the same plan and an unused job ID. See [project flow](project-flow.md).

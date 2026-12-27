@@ -1,6 +1,11 @@
 // Catmull-Clark subdivision over the polygon kernel. Faces are n-gons (level 1 output is all quads),
 // so a planar region that booleans produced as one polygon subdivides smoothly instead of inheriting
 // a triangle fan. Triangles only appear when the result is handed back as a mesh.
+//
+// Controls (VB-078): edge crease weights 0..1, per-vertex corner sharpness 0..1, boundary
+// interpolation ("smooth" standard Catmull-Clark boundary rule or "fixed" pinned boundary),
+// and per-corner UV propagation that keeps UV seams split instead of averaging across the seam.
+// A CageSubdiv keeps the editable low-poly cage separate from its evaluated display level.
 import "Core.wang" as core;
 import "PolyMesh.wang" as poly;
 
@@ -10,27 +15,101 @@ fn ekey(a: int32, b: int32) -> string {
     return ToString(x as int64) + "_" + ToString(y as int64);
 }
 
-pub fn cc_once(p: poly.Poly) -> poly.Poly {
+fn clamp01(w: float64) -> float64 {
+    var out = w;
+    if (out < 0.0) { out = 0.0; }
+    if (out > 1.0) { out = 1.0; }
+    return out;
+}
+
+fn lerp3(ax: float64, ay: float64, az: float64, bx: float64, by: float64, bz: float64, t: float64) -> List<float64> {
+    return [ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t];
+}
+
+// Sparse subdivision controls. Weights are clamped to 0..1; 1 is a full crease/corner pin,
+// fractional values blend between the smooth and sharp rule.
+pub class Controls {
+    crease: Map<string, float64>;
+    corner: Map<int64, float64>;
+    boundary: string;
+
+    pub fn add_crease(a: int32, b: int32, weight: float64) {
+        let w = clamp01(weight);
+        if (w <= 0.0) { return; }
+        let k = ekey(a, b);
+        var prev = 0.0;
+        if (self.crease.Has(k)) { prev = self.crease.Get(k); }
+        if (w > prev) { self.crease.Set(k, w); }
+    }
+
+    pub fn add_corner(v: int32, weight: float64) {
+        let w = clamp01(weight);
+        if (w <= 0.0) { return; }
+        var prev = 0.0;
+        if (self.corner.Has(v as int64)) { prev = self.corner.Get(v as int64); }
+        if (w > prev) { self.corner.Set(v as int64, w); }
+    }
+
+    pub fn set_boundary(mode: string) {
+        if (mode == "fixed" || mode == "smooth") { self.boundary = mode; }
+    }
+}
+
+pub fn controls() -> Controls {
+    return new Controls { crease: Map.New(), corner: Map.New(), boundary: "smooth" };
+}
+
+fn crease_of(c: Controls, k: string) -> float64 {
+    if (c.crease.Has(k)) { return c.crease.Get(k); }
+    return 0.0;
+}
+
+fn corner_of(c: Controls, v: int32) -> float64 {
+    if (c.corner.Has(v as int64)) { return c.corner.Get(v as int64); }
+    return 0.0;
+}
+
+class Step {
+    p: poly.Poly;
+    has_uv: bool;
+    uvu: List<float64>;
+    uvv: List<float64>;
+    next: Controls;
+}
+
+fn cc_step(p: poly.Poly, in_has_uv: bool, in_uvu: List<float64>, in_uvv: List<float64>, ctrl: Controls) -> Step {
     let out = poly.new_poly();
     out.name = p.name; out.mat_name = p.mat_name; out.r = p.r; out.g = p.g; out.b = p.b;
     out.metallic = p.metallic; out.roughness = p.roughness;
+    let next = controls();
+    next.boundary = ctrl.boundary;
     let nv = p.nv();
     let nf = p.nf();
-    if (nf == 0) { return out; }
+    if (nf == 0 || nv == 0) {
+        return new Step { p: out, has_uv: in_has_uv, uvu: List.New(), uvv: List.New(), next: next };
+    }
 
-    // ---- face points
+    // ---- face points (coordinates and face-local UV center)
     let fx: List<float64> = List.New();
     let fy: List<float64> = List.New();
     let fz: List<float64> = List.New();
+    let fu: List<float64> = List.New();
+    let fv: List<float64> = List.New();
     for f in 0..nf {
         let n = p.flen(f);
+        let base = p.start.Get(f);
         var sx = 0.0; var sy = 0.0; var sz = 0.0;
+        var su = 0.0; var sv = 0.0;
         for k in 0..n {
             let v = p.fv(f, k);
             sx += p.x.Get(v); sy += p.y.Get(v); sz += p.z.Get(v);
+            if (in_has_uv) {
+                su += in_uvu.Get(base + k); sv += in_uvv.Get(base + k);
+            }
         }
         let kf = n as float64;
         fx.Push(sx / kf); fy.Push(sy / kf); fz.Push(sz / kf);
+        if (in_has_uv) { fu.Push(su / kf); fv.Push(sv / kf); }
     }
 
     // ---- edges with their two faces
@@ -65,17 +144,20 @@ pub fn cc_once(p: poly.Poly) -> poly.Poly {
     let sumRy: List<float64> = List.New();
     let sumRz: List<float64> = List.New();
     let cntR: List<int32> = List.New();
-    let sumBx: List<float64> = List.New();
-    let sumBy: List<float64> = List.New();
-    let sumBz: List<float64> = List.New();
+    let bna: List<int32> = List.New();
+    let bnb: List<int32> = List.New();
     let cntB: List<int32> = List.New();
+    let crNbr: List<List<int32>> = List.New();
+    let crW: List<List<float64>> = List.New();
     for i in 0..nv {
         sumFx.Push(0.0); sumFy.Push(0.0); sumFz.Push(0.0); cntF.Push(0);
         sumRx.Push(0.0); sumRy.Push(0.0); sumRz.Push(0.0); cntR.Push(0);
-        sumBx.Push(0.0); sumBy.Push(0.0); sumBz.Push(0.0); cntB.Push(0);
+        bna.Push(-1); bnb.Push(-1); cntB.Push(0);
+        crNbr.Push(List.New()); crW.Push(List.New());
     }
     for f in 0..nf {
         let n = p.flen(f);
+        let base = p.start.Get(f);
         for k in 0..n {
             let v = p.fv(f, k);
             sumFx.Set(v, sumFx.Get(v) + fx.Get(f));
@@ -84,6 +166,9 @@ pub fn cc_once(p: poly.Poly) -> poly.Poly {
             cntF.Set(v, cntF.Get(v) + 1);
         }
     }
+    let epX: List<float64> = List.New();
+    let epY: List<float64> = List.New();
+    let epZ: List<float64> = List.New();
     for e in 0..ne {
         let a = e0.Get(e); let b = e1.Get(e);
         let mx = (p.x.Get(a) + p.x.Get(b)) * 0.5;
@@ -91,51 +176,107 @@ pub fn cc_once(p: poly.Poly) -> poly.Poly {
         let mz = (p.z.Get(a) + p.z.Get(b)) * 0.5;
         sumRx.Set(a, sumRx.Get(a) + mx); sumRy.Set(a, sumRy.Get(a) + my); sumRz.Set(a, sumRz.Get(a) + mz); cntR.Set(a, cntR.Get(a) + 1);
         sumRx.Set(b, sumRx.Get(b) + mx); sumRy.Set(b, sumRy.Get(b) + my); sumRz.Set(b, sumRz.Get(b) + mz); cntR.Set(b, cntR.Get(b) + 1);
+        let key = ekey(a, b);
         if (ef1.Get(e) < 0) {
-            sumBx.Set(a, sumBx.Get(a) + mx); sumBy.Set(a, sumBy.Get(a) + my); sumBz.Set(a, sumBz.Get(a) + mz); cntB.Set(a, cntB.Get(a) + 1);
-            sumBx.Set(b, sumBx.Get(b) + mx); sumBy.Set(b, sumBy.Get(b) + my); sumBz.Set(b, sumBz.Get(b) + mz); cntB.Set(b, cntB.Get(b) + 1);
+            let ca = cntB.Get(a); if (ca == 0) { bna.Set(a, b); } else if (ca == 1) { bnb.Set(a, b); }
+            let cb = cntB.Get(b); if (cb == 0) { bna.Set(b, a); } else if (cb == 1) { bnb.Set(b, a); }
+            cntB.Set(a, cntB.Get(a) + 1);
+            cntB.Set(b, cntB.Get(b) + 1);
+            epX.Push(mx); epY.Push(my); epZ.Push(mz);
+        } else {
+            let w = crease_of(ctrl, key);
+            if (w > 0.0) {
+                crNbr.Get(a).Push(b); crW.Get(a).Push(w);
+                crNbr.Get(b).Push(a); crW.Get(b).Push(w);
+            }
+            let fa = ef0.Get(e); let fb = ef1.Get(e);
+            let sx = (p.x.Get(a) + p.x.Get(b) + fx.Get(fa) + fx.Get(fb)) * 0.25;
+            let sy = (p.y.Get(a) + p.y.Get(b) + fy.Get(fa) + fy.Get(fb)) * 0.25;
+            let sz = (p.z.Get(a) + p.z.Get(b) + fz.Get(fa) + fz.Get(fb)) * 0.25;
+            let pos = lerp3(sx, sy, sz, mx, my, mz, w);
+            epX.Push(pos.Get(0)); epY.Push(pos.Get(1)); epZ.Push(pos.Get(2));
         }
     }
 
     // ---- new positions: originals, edge points, face points
     for v in 0..nv {
         let px = p.x.Get(v); let py = p.y.Get(v); let pz = p.z.Get(v);
-        if (cntB.Get(v) > 0) {
-            let k = 6.0 + (cntB.Get(v) as float64);
-            out.add_vert((6.0 * px + sumBx.Get(v)) / k, (6.0 * py + sumBy.Get(v)) / k, (6.0 * pz + sumBz.Get(v)) / k);
+        let cb = cntB.Get(v);
+        if (cb > 0) {
+            var bx = px; var by = py; var bz = pz;
+            if (ctrl.boundary == "smooth" && cb == 2 && bna.Get(v) >= 0 && bnb.Get(v) >= 0) {
+                let na = bna.Get(v); let nb = bnb.Get(v);
+                bx = (6.0 * px + p.x.Get(na) + p.x.Get(nb)) / 8.0;
+                by = (6.0 * py + p.y.Get(na) + p.y.Get(nb)) / 8.0;
+                bz = (6.0 * pz + p.z.Get(na) + p.z.Get(nb)) / 8.0;
+            }
+            let cw = corner_of(ctrl, v);
+            let pos = lerp3(bx, by, bz, px, py, pz, cw);
+            out.add_vert(pos.Get(0), pos.Get(1), pos.Get(2));
+            if (cw > 0.0) { next.add_corner(v, cw); }
             continue;
         }
         let n = cntR.Get(v) as float64;
-        if (n < 3.0 || cntF.Get(v) == 0) { out.add_vert(px, py, pz); continue; }
-        let cf = cntF.Get(v) as float64;
-        let fxx = sumFx.Get(v) / cf;
-        let fyy = sumFy.Get(v) / cf;
-        let fzz = sumFz.Get(v) / cf;
-        let rxx = sumRx.Get(v) / n;
-        let ryy = sumRy.Get(v) / n;
-        let rzz = sumRz.Get(v) / n;
-        out.add_vert((fxx + 2.0 * rxx + (n - 3.0) * px) / n,
-                     (fyy + 2.0 * ryy + (n - 3.0) * py) / n,
-                     (fzz + 2.0 * rzz + (n - 3.0) * pz) / n);
+        var sx = px; var sy = py; var sz = pz;
+        if (n >= 3.0 && cntF.Get(v) > 0) {
+            let cf = cntF.Get(v) as float64;
+            let fxx = sumFx.Get(v) / cf;
+            let fyy = sumFy.Get(v) / cf;
+            let fzz = sumFz.Get(v) / cf;
+            let rxx = sumRx.Get(v) / n;
+            let ryy = sumRy.Get(v) / n;
+            let rzz = sumRz.Get(v) / n;
+            sx = (fxx + 2.0 * rxx + (n - 3.0) * px) / n;
+            sy = (fyy + 2.0 * ryy + (n - 3.0) * py) / n;
+            sz = (fzz + 2.0 * rzz + (n - 3.0) * pz) / n;
+        }
+        var bx = sx; var by = sy; var bz = sz;
+        let pins = crNbr.Get(v);
+        let pws = crW.Get(v);
+        if (pins.Len() == 2) {
+            let i1 = pins.Get(0); let i2 = pins.Get(1);
+            let cx = (6.0 * px + p.x.Get(i1) + p.x.Get(i2)) / 8.0;
+            let cy = (6.0 * py + p.y.Get(i1) + p.y.Get(i2)) / 8.0;
+            let cz = (6.0 * pz + p.z.Get(i1) + p.z.Get(i2)) / 8.0;
+            let wavg = (pws.Get(0) + pws.Get(1)) * 0.5;
+            let pos = lerp3(sx, sy, sz, cx, cy, cz, wavg);
+            bx = pos.Get(0); by = pos.Get(1); bz = pos.Get(2);
+        } else if (pins.Len() >= 3) {
+            var wmax = 0.0;
+            for k in 0..pws.Len() { if (pws.Get(k) > wmax) { wmax = pws.Get(k); } }
+            let pos = lerp3(sx, sy, sz, px, py, pz, wmax);
+            bx = pos.Get(0); by = pos.Get(1); bz = pos.Get(2);
+        }
+        let cw = corner_of(ctrl, v);
+        if (cw > 0.0) {
+            let pos = lerp3(bx, by, bz, px, py, pz, cw);
+            bx = pos.Get(0); by = pos.Get(1); bz = pos.Get(2);
+        }
+        out.add_vert(bx, by, bz);
+        if (cw > 0.0) { next.add_corner(v, cw); }
     }
     let epBase = nv;
     for e in 0..ne {
+        out.add_vert(epX.Get(e), epY.Get(e), epZ.Get(e));
         let a = e0.Get(e); let b = e1.Get(e);
-        if (ef1.Get(e) < 0) {
-            out.add_vert((p.x.Get(a) + p.x.Get(b)) * 0.5, (p.y.Get(a) + p.y.Get(b)) * 0.5, (p.z.Get(a) + p.z.Get(b)) * 0.5);
-            continue;
+        if (ef1.Get(e) >= 0) {
+            let w = crease_of(ctrl, ekey(a, b));
+            if (w > 0.0) {
+                let ep = epBase + e;
+                next.add_crease(a, ep, w);
+                next.add_crease(ep, b, w);
+            }
         }
-        let fa = ef0.Get(e); let fb = ef1.Get(e);
-        out.add_vert((p.x.Get(a) + p.x.Get(b) + fx.Get(fa) + fx.Get(fb)) * 0.25,
-                     (p.y.Get(a) + p.y.Get(b) + fy.Get(fa) + fy.Get(fb)) * 0.25,
-                     (p.z.Get(a) + p.z.Get(b) + fz.Get(fa) + fz.Get(fb)) * 0.25);
     }
     let fpBase = nv + ne;
     for f in 0..nf { out.add_vert(fx.Get(f), fy.Get(f), fz.Get(f)); }
 
-    // ---- one quad per face corner
+    // ---- one quad per face corner, carrying face-varying corner UVs so UV seams stay split
+    let outU: List<float64> = List.New();
+    let outV: List<float64> = List.New();
     for f in 0..nf {
         let n = p.flen(f);
+        let base = p.start.Get(f);
         for k in 0..n {
             let v = p.fv(f, k);
             let vNext = p.fv(f, (k + 1) % n);
@@ -146,20 +287,154 @@ pub fn cc_once(p: poly.Poly) -> poly.Poly {
             let quad: List<int32> = List.New();
             quad.Push(v); quad.Push(epNext); quad.Push(fp); quad.Push(epPrev);
             out.add_face(quad);
+            if (in_has_uv) {
+                let kn = (k + 1) % n;
+                let kp = (k + n - 1) % n;
+                let cu = in_uvu.Get(base + k); let cv = in_uvv.Get(base + k);
+                let nu = (in_uvu.Get(base + k) + in_uvu.Get(base + kn)) * 0.5;
+                let nv2 = (in_uvv.Get(base + k) + in_uvv.Get(base + kn)) * 0.5;
+                let pu = (in_uvu.Get(base + kp) + in_uvu.Get(base + k)) * 0.5;
+                let pv2 = (in_uvv.Get(base + kp) + in_uvv.Get(base + k)) * 0.5;
+                outU.Push(cu); outV.Push(cv);
+                outU.Push(nu); outV.Push(nv2);
+                outU.Push(fu.Get(f)); outV.Push(fv.Get(f));
+                outU.Push(pu); outV.Push(pv2);
+            }
+        }
+    }
+    return new Step { p: out, has_uv: in_has_uv, uvu: outU, uvv: outV, next: next };
+}
+
+pub fn cc_once(p: poly.Poly) -> poly.Poly {
+    return cc_step(p, false, List.New(), List.New(), controls()).p;
+}
+
+pub fn cc_once_controls(p: poly.Poly, c: Controls) -> poly.Poly {
+    return cc_step(p, false, List.New(), List.New(), c).p;
+}
+
+fn subdivide_poly_impl(p: poly.Poly, levels: int32, c: Controls) -> Step {
+    var lv = levels;
+    if (lv < 1) { lv = 1; }
+    if (lv > 3) { lv = 3; }
+    var cur = cc_step(p, false, List.New(), List.New(), c);
+    for i in 1..lv {
+        cur = cc_step(cur.p, false, List.New(), List.New(), cur.next);
+    }
+    return cur;
+}
+
+pub fn subdivide_poly(p: poly.Poly, levels: int32) -> poly.Poly {
+    return subdivide_poly_impl(p, levels, controls()).p;
+}
+
+pub fn subdivide_poly_controls(p: poly.Poly, c: Controls, levels: int32) -> poly.Poly {
+    return subdivide_poly_impl(p, levels, c).p;
+}
+
+class UVPoly {
+    p: poly.Poly;
+    uvu: List<float64>;
+    uvv: List<float64>;
+}
+
+// UV-aware triangle -> polygon input. Each triangle stays a face with its exact corner UVs,
+// so coplanar UV seams / split corners are never merged away before subdivision.
+fn from_mesh_uv(m: core.Mesh) -> UVPoly {
+    let p = poly.new_poly();
+    p.name = m.name; p.mat_name = m.mat_name; p.r = m.r; p.g = m.g; p.b = m.b;
+    p.metallic = m.metallic; p.roughness = m.roughness;
+    for i in 0..m.vcount() { p.add_vert(m.x.Get(i), m.y.Get(i), m.z.Get(i)); }
+    let u: List<float64> = List.New();
+    let v: List<float64> = List.New();
+    for t in 0..m.tcount() {
+        let face: List<int32> = List.New();
+        face.Push(m.tris.Get(3 * t));
+        face.Push(m.tris.Get(3 * t + 1));
+        face.Push(m.tris.Get(3 * t + 2));
+        p.add_face(face);
+        for k in 0..3 {
+            u.Push(m.uvu.Get(3 * t + k));
+            v.Push(m.uvv.Get(3 * t + k));
+        }
+    }
+    return new UVPoly { p: p, uvu: u, uvv: v };
+}
+
+fn to_mesh_uv(p: poly.Poly, uvu: List<float64>, uvv: List<float64>) -> core.Mesh {
+    let out = core.new_mesh(p.name);
+    out.mat_name = p.mat_name; out.r = p.r; out.g = p.g; out.b = p.b;
+    out.metallic = p.metallic; out.roughness = p.roughness;
+    for i in 0..p.nv() { out.add_vert(p.x.Get(i), p.y.Get(i), p.z.Get(i)); }
+    for f in 0..p.nf() {
+        let n = p.flen(f);
+        let base = p.start.Get(f);
+        for k in 1..n - 1 {
+            out.add_tri(p.fv(f, 0), p.fv(f, k), p.fv(f, k + 1));
+            out.add_corner_uv(uvu.Get(base), uvv.Get(base));
+            out.add_corner_uv(uvu.Get(base + k), uvv.Get(base + k));
+            out.add_corner_uv(uvu.Get(base + k + 1), uvv.Get(base + k + 1));
         }
     }
     return out;
 }
 
-pub fn subdivide_poly(p: poly.Poly, levels: int32) -> poly.Poly {
-    var cur = p;
+fn mesh_has_corner_uv(m: core.Mesh) -> bool {
+    return m.has_uv && m.uvu.Len() == 3 * m.tcount() && m.uvv.Len() == 3 * m.tcount();
+}
+
+fn subdivide_mesh_impl(m: core.Mesh, c: Controls, levels: int32) -> core.Mesh {
     var lv = levels;
     if (lv < 1) { lv = 1; }
     if (lv > 3) { lv = 3; }
-    for i in 0..lv { cur = cc_once(cur); }
-    return cur;
+    if (mesh_has_corner_uv(m)) {
+        let src = from_mesh_uv(m);
+        var cur = cc_step(src.p, true, src.uvu, src.uvv, c);
+        for i in 1..lv {
+            cur = cc_step(cur.p, true, cur.uvu, cur.uvv, cur.next);
+        }
+        return to_mesh_uv(cur.p, cur.uvu, cur.uvv);
+    }
+    let p = poly.from_tri(m);
+    return poly.to_tri(subdivide_poly_impl(p, lv, c).p);
 }
 
 pub fn subdivide(m: core.Mesh, levels: int32) -> core.Mesh {
-    return poly.to_tri(subdivide_poly(poly.from_tri(m), levels));
+    return subdivide_mesh_impl(m, controls(), levels);
+}
+
+pub fn subdivide_controls(m: core.Mesh, c: Controls, levels: int32) -> core.Mesh {
+    return subdivide_mesh_impl(m, c, levels);
+}
+
+// Non-destructive cage vs display split: the cage mesh stays untouched while display()
+// evaluates the current display level on demand from a copy.
+pub class CageSubdiv {
+    cage: core.Mesh;
+    ctrl: Controls;
+    display_level: int32;
+
+    pub fn cage_mesh() -> core.Mesh { return self.cage.clone(); }
+    pub fn cage_vertices() -> int32 { return self.cage.vcount(); }
+    pub fn cage_triangles() -> int32 { return self.cage.tcount(); }
+
+    pub fn set_display_level(level: int32) {
+        var lv = level;
+        if (lv < 0) { lv = 0; }
+        if (lv > 3) { lv = 3; }
+        self.display_level = lv;
+    }
+
+    pub fn display_level_value() -> int32 { return self.display_level; }
+
+    pub fn display() -> core.Mesh {
+        if (self.display_level <= 0) { return self.cage.clone(); }
+        return subdivide_mesh_impl(self.cage, self.ctrl, self.display_level);
+    }
+
+    pub fn replace_cage(m: core.Mesh) { self.cage = m.clone(); }
+}
+
+pub fn cage_subdiv(m: core.Mesh) -> CageSubdiv {
+    return new CageSubdiv { cage: m.clone(), ctrl: controls(), display_level: 1 };
 }

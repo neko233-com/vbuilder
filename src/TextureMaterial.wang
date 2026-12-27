@@ -1,0 +1,388 @@
+// Embedded texture snapshots. Rendering never resolves an authored path,
+// executes code, or relies on the contents of an external image.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "MeshSnapshot.wang" as snap;
+import "DeliveryFrames.wang" as frames;
+import "Cel.wang" as cel;
+import "MaterialGraph.wang" as mg;
+
+pub fn sat(x:float64) -> float64 { return Math.Max(0.0,Math.Min(1.0,x)); }
+pub fn scalar(x:float64) -> c.V3 { return c.v3(x,x,x); }
+fn linear(x:float64) -> float64 {
+    if (x<=0.04045) { return x/12.92; }
+    return Math.Pow((x+0.055)/1.055,2.4);
+}
+pub fn srgb(p:c.V3) -> c.V3 { return c.v3(cel.srgb(sat(p.x)),cel.srgb(sat(p.y)),cel.srgb(sat(p.z))); }
+pub fn field_ok(row:json,key:string,lo:float64,hi:float64) -> bool {
+    if (!Json.Has(row,key)) { return true; }
+    let n=Json.Get(row,key); return j.number(n) && Json.AsF64(n)>=lo && Json.AsF64(n)<=hi;
+}
+pub fn rgb(q:json) -> bool {
+    if (!j.vector(q,3)) { return false; }
+    let p=j.point(q); return p.x>=0 && p.x<=1 && p.y>=0 && p.y<=1 && p.z>=0 && p.z<=1;
+}
+pub fn channel(name:string) -> bool {
+    let names=["base","normal","roughness","metallic","occlusion","emission","alpha","mask","projection"];
+    return names.Contains(name);
+}
+fn times(a:c.V3,b:c.V3) -> c.V3 { return c.v3(a.x*b.x,a.y*b.y,a.z*b.z); }
+fn coord(x:int32,n:int32,repeat:bool) -> int32 {
+    if (repeat) { return (x+n)%n; }
+    if (x<0) { return 0; } if (x>=n) { return n-1; } return x;
+}
+
+pub class Texture {
+    name:string; width:int32; height:int32; data:bytes; color:bool; bilinear:bool; repeat_uv:bool;
+    fn get(x:int32,y:int32,k:int32) -> float64 {
+        let i=coord(x,self.width,self.repeat_uv); let n=coord(y,self.height,self.repeat_uv);
+        let sample=self.data[4*(n*self.width+i)+k] as float64/255.0;
+        if (self.color && k<3) { return linear(sample); }
+        return sample;
+    }
+    pub fn sample(u:float64,v:float64,k:int32) -> float64 {
+        var a=sat(u); var b=sat(v);
+        if (self.repeat_uv) { a=u-Math.Floor(u); b=v-Math.Floor(v); }
+        let x=a*self.width as float64-0.5; let y=b*self.height as float64-0.5;
+        if (!self.bilinear) { return self.get(Math.Floor(x+0.5) as int32,Math.Floor(y+0.5) as int32,k); }
+        let i=Math.Floor(x) as int32; let n=Math.Floor(y) as int32;
+        let fx=x-i as float64; let fy=y-n as float64;
+        let top=self.get(i,n,k)*(1-fx)+self.get(i+1,n,k)*fx;
+        let bottom=self.get(i,n+1,k)*(1-fx)+self.get(i+1,n+1,k)*fx;
+        return top*(1-fy)+bottom*fy;
+    }
+    pub fn read(u:float64,v:float64) -> c.V3 {
+        return c.v3(self.sample(u,v,0),self.sample(u,v,1),self.sample(u,v,2));
+    }
+}
+class Node {
+    action:string; color:c.V3; input:int32; mask:int32; factor:float64;
+}
+class Stroke {
+    kind:string; center:c.V3; radius:float64; strength:float64; color:c.V3;
+    x:c.V3; y:c.V3; size:float64;
+}
+
+pub class Slot {
+    name:string; base:c.V3; emission:c.V3; emission_set:bool; metal:float64; rough:float64;
+    alpha:float64; mode:string; cutoff:float64; two_sided:bool; invert_back:bool;
+    bands:int32; shadow:float64; shine:float64; outline:float64;
+    images:List<Texture>; nodes:List<Node>; strokes:List<Stroke>;
+    pub fn image(name:string) -> int32 {
+        for i in 0..self.images.Len() { if (self.images.Get(i).name==name) { return i; } }
+        return -1;
+    }
+    fn load_image(row:json) -> string {
+        let name=j.text(row,"channel"); let hash=j.text(row,"sha256");
+        if (!channel(name) || self.image(name)>=0) { return "invalid or duplicate image channel"; }
+        let payload=j.text(row,"png");
+        if (payload.Len()>16777216 || !snap.valid_payload(payload) || Crypto.Sha256Hex(payload)!=hash) { return "image digest mismatch"; }
+        let decoded=frames.decode(Crypto.HexDecodeBytes(payload));
+        if (!decoded.ok || decoded.width*decoded.height>4194304) { return "expected PNG up to 4 MiPixels"; }
+        let space=j.text(row,"space"); let filter=j.text(row,"filter"); let wrap=j.text(row,"wrap");
+        if ((space!="srgb" && space!="linear") || (filter!="nearest" && filter!="bilinear") ||
+            (wrap!="repeat" && wrap!="clamp")) { return "invalid image sampling"; }
+        let item=new Texture {name:name,width:decoded.width,height:decoded.height,data:decoded.data,
+            color:space=="srgb",bilinear:filter=="bilinear",repeat_uv:wrap=="repeat"};
+        self.images.Push(item); return "";
+    }
+    fn node(row:json) -> string {
+        let why=j.fields(row,"op color image mask factor"); if (why!="") { return why; }
+        let action=j.text(row,"op");
+        if (action!="mix" && action!="multiply" && action!="add") { return "expected mix, multiply or add"; }
+        if (Json.Has(row,"color")==Json.Has(row,"image") || !field_ok(row,"factor",0,1)) { return "expected one color or image and optional factor"; }
+        let node=new Node {action:action,color:scalar(1),input:-1,mask:-1,factor:1};
+        if (Json.Has(row,"factor")) { node.factor=Json.AsF64(Json.Get(row,"factor")); }
+        if (Json.Has(row,"color")) {
+            if (!rgb(Json.Get(row,"color"))) { return "expected linear RGB"; }
+            node.color=j.point(Json.Get(row,"color"));
+        } else {
+            node.input=self.image(j.text(row,"image")); if (node.input<0) { return "missing node image"; }
+        }
+        if (Json.Has(row,"mask")) {
+            node.mask=self.image(j.text(row,"mask")); if (node.mask<0) { return "missing node mask"; }
+        }
+        self.nodes.Push(node); return "";
+    }
+    fn stroke(row:json) -> string {
+        let kind=j.text(row,"kind"); var keys="kind center radius strength";
+        if (kind=="color") { keys+=" color"; }
+        else if (kind=="clone") { keys+=" source_uv"; }
+        else if (kind=="project") { keys+=" x y size"; }
+        else if (kind!="erase" && kind!="mask" && kind!="unmask") { return "unknown paint mode"; }
+        let why=j.fields(row,keys); if (why!="") { return why; }
+        if (!j.vector(Json.Get(row,"center"),3) || !j.number(Json.Get(row,"radius")) ||
+            Json.AsF64(Json.Get(row,"radius"))<=0 || !field_ok(row,"strength",0,1)) { return "expected center, positive radius, strength 0..1"; }
+        let s=new Stroke {kind:kind,center:j.point(Json.Get(row,"center")),radius:Json.AsF64(Json.Get(row,"radius")),
+            strength:1,color:scalar(0),x:scalar(0),y:scalar(0),size:1};
+        if (Json.Has(row,"strength")) { s.strength=Json.AsF64(Json.Get(row,"strength")); }
+        if (kind=="color") {
+            if (!rgb(Json.Get(row,"color"))) { return "expected paint color"; }
+            s.color=j.point(Json.Get(row,"color"));
+        }
+        if (kind=="clone") {
+            let p=Json.Get(row,"source_uv"); let index=self.image("base");
+            if (!j.vector(p,2) || index<0) { return "clone requires source_uv and base image"; }
+            s.color=self.images.Get(index).read(Json.AsF64(j.row(p,0)),Json.AsF64(j.row(p,1)));
+        }
+        if (kind=="project") {
+            if (!j.vector(Json.Get(row,"x"),3) || !j.vector(Json.Get(row,"y"),3) ||
+                !j.number(Json.Get(row,"size")) || Json.AsF64(Json.Get(row,"size"))<=0 || self.image("projection")<0) {
+                return "project requires x, y directions, positive size and projection image";
+            }
+            s.x=c.vNorm(j.point(Json.Get(row,"x"))); s.y=c.vNorm(j.point(Json.Get(row,"y")));
+            s.size=Json.AsF64(Json.Get(row,"size"));
+            if (c.vLen(c.vCross(s.x,s.y))<0.999999) { return "expected perpendicular projection axes"; }
+        }
+        self.strokes.Push(s); return "";
+    }
+    pub fn load(row:json) -> string {
+        self.name=j.text(row,"name");
+        if (!j.label(self.name)) { return "invalid material slot name"; }
+        let checks=["metallic","roughness","alpha","cutoff","shadow","shine","outline"];
+        for i in 0..checks.Len() { if (!field_ok(row,checks.Get(i),0,1)) { return "expected 0..1: "+checks.Get(i); } }
+        if (Json.Has(row,"color")) {
+            if (!rgb(Json.Get(row,"color"))) { return "expected linear color"; }
+            self.base=j.point(Json.Get(row,"color"));
+        }
+        if (Json.Has(row,"emission")) {
+            if (!rgb(Json.Get(row,"emission"))) { return "expected linear emission"; }
+            self.emission=j.point(Json.Get(row,"emission"));
+            self.emission_set=true;
+        }
+        if (Json.Has(row,"metallic")) { self.metal=Json.AsF64(Json.Get(row,"metallic")); }
+        if (Json.Has(row,"roughness")) { self.rough=Json.AsF64(Json.Get(row,"roughness")); }
+        if (Json.Has(row,"alpha")) { self.alpha=Json.AsF64(Json.Get(row,"alpha")); }
+        if (Json.Has(row,"cutoff")) { self.cutoff=Json.AsF64(Json.Get(row,"cutoff")); }
+        if (Json.Has(row,"shadow")) { self.shadow=Json.AsF64(Json.Get(row,"shadow")); }
+        if (Json.Has(row,"shine")) { self.shine=Json.AsF64(Json.Get(row,"shine")); }
+        if (Json.Has(row,"outline")) { self.outline=Json.AsF64(Json.Get(row,"outline")); }
+        if (Json.Has(row,"mode")) { self.mode=j.text(row,"mode"); }
+        if (self.mode!="opaque" && self.mode!="mask" && self.mode!="blend") { return "expected opaque, mask or blend"; }
+        if (Json.Has(row,"bands")) { self.bands=j.get_int(row,"bands",-1); }
+        if (self.bands<2 || self.bands>16) { return "expected 2..16 bands"; }
+        if ((Json.Has(row,"two_sided") && Json.Type(Json.Get(row,"two_sided"))!="bool") ||
+            (Json.Has(row,"invert_back") && Json.Type(Json.Get(row,"invert_back"))!="bool")) { return "invalid two_sided or invert_back"; }
+        self.two_sided=j.flag(row,"two_sided"); self.invert_back=j.flag(row,"invert_back");
+        let lists=["images","nodes","paint"]; let caps=[9,32,256];
+        for k in 0..3 {
+            if (!Json.Has(row,lists.Get(k))) { continue; }
+            let rows=Json.Get(row,lists.Get(k));
+            if (Json.Type(rows)!="array" || Json.Len(rows)>caps.Get(k)) { return "invalid or oversized "+lists.Get(k); }
+            for i in 0..Json.Len(rows) {
+                var error="";
+                if (k==0) { error=self.load_image(j.row(rows,i)); }
+                if (k==1) { error=self.node(j.row(rows,i)); }
+                if (k==2) { error=self.stroke(j.row(rows,i)); }
+                if (error!="") { return error; }
+            }
+        }
+        return "";
+    }
+    pub fn opacity(u:float64,v:float64) -> float64 {
+        if (self.mode=="opaque") { return 1; }
+        var a=self.alpha;
+        let base=self.image("base"); let alpha=self.image("alpha");
+        if (base>=0) { a*=self.images.Get(base).sample(u,v,3); }
+        if (alpha>=0) { a*=self.images.Get(alpha).sample(u,v,0); }
+        if (self.mode=="mask") { if (a<self.cutoff) { return 0; } return 1; }
+        return a;
+    }
+    pub fn sample(name:string,u:float64,v:float64,p:c.V3) -> c.V3 {
+        let index=self.image(name);
+        var value=scalar(1);
+        if (name=="alpha") { return scalar(self.opacity(u,v)); }
+        if (name=="base") { value=self.base; }
+        if (name=="metallic") { value=scalar(self.metal); }
+        if (name=="roughness") { value=scalar(self.rough); }
+        if (name=="emission") {
+            if (index>=0 && !self.emission_set) { value=scalar(1); }
+            else { value=self.emission; }
+        }
+        if (name=="normal" && index<0) { return c.v3(0.5,0.5,1); }
+        if (name=="mask" && index<0) { value=scalar(0); }
+        if (index>=0) { value=times(value,self.images.Get(index).read(u,v)); }
+        if (name=="base") {
+            for k in 0..self.nodes.Len() {
+                let node=self.nodes.Get(k); var x=node.color; var weight=node.factor;
+                if (node.input>=0) { x=self.images.Get(node.input).read(u,v); }
+                if (node.mask>=0) { weight*=self.images.Get(node.mask).sample(u,v,0); }
+                if (node.action=="multiply") { x=times(value,x); }
+                if (node.action=="add") { x=c.vAdd(value,x); }
+                value=c.vLerp(value,x,weight);
+            }
+        }
+        if (name!="base" && name!="mask") { return c.v3(value.x,value.y,value.z); }
+        let initial=c.v3(value.x,value.y,value.z);
+        for k in 0..self.strokes.Len() {
+            let s=self.strokes.Get(k);
+            if ((name=="mask")!=(s.kind=="mask" || s.kind=="unmask")) { continue; }
+            let d=c.vSub(p,s.center); let t=1-c.vLen(d)/s.radius; if (t<=0) { continue; }
+            var target=s.color; var w=t*t*(3-2*t)*s.strength;
+            if (s.kind=="erase") { target=c.v3(initial.x,initial.y,initial.z); }
+            if (s.kind=="mask") { target=scalar(1); }
+            if (s.kind=="project") {
+                let x=c.vDot(d,s.x)/s.size+0.5; let y=c.vDot(d,s.y)/s.size+0.5;
+                if (x<0 || x>1 || y<0 || y>1) { continue; }
+                let src=self.images.Get(self.image("projection")); target=src.read(x,y); w*=src.sample(x,y,3);
+            }
+            value=c.vLerp(value,target,w);
+        }
+        return c.v3(value.x,value.y,value.z);
+    }
+    pub fn shade(u:float64,v:float64,p:c.V3,normal:c.V3,eye:c.V3) -> c.V3 {
+        var n=c.v3(normal.x,normal.y,normal.z);
+        if (self.invert_back && c.vDot(n,eye)<0) { n=c.vMul(n,-1); }
+        let mask=self.sample("mask",u,v,p).x;
+        let light=sat(0.65*n.z+0.61*n.y-0.45*n.x-mask);
+        let levels=self.bands-1;
+        let band=Math.Round(light*levels as float64)/levels as float64;
+        let brightness=self.shadow+(1-self.shadow)*band;
+        let spec=self.shine*sat(1-Math.Abs(n.y-0.36)*7.0);
+        let base=self.sample("base",u,v,p); let emission=self.sample("emission",u,v,p);
+        if (Math.Abs(c.vDot(n,eye))<self.outline) { return scalar(0); }
+        return srgb(c.vAdd(c.vAdd(c.vMul(base,brightness),emission),scalar(spec)));
+    }
+}
+pub fn slot(m:c.Mesh) -> Slot {
+    return new Slot {name:m.mat_name,base:c.v3(m.r,m.g,m.b),emission:scalar(0),emission_set:false,metal:m.metallic,rough:m.roughness,
+        alpha:1,mode:"opaque",cutoff:0.5,two_sided:false,invert_back:false,bands:3,shadow:0.55,shine:0,outline:0,
+        images:List.New(),nodes:List.New(),strokes:List.New()};
+}
+// ---------------- stylized/cel evaluation ----------------
+
+fn smooth01(lo:float64,hi:float64,x:float64) -> float64 {
+    if (hi-lo<=1e-12) {
+        if (x<lo) { return 0.0; }
+        return 1.0;
+    }
+    var t=(x-lo)/(hi-lo);
+    if (t<0.0) { t=0.0; }
+    if (t>1.0) { t=1.0; }
+    return t*t*(3.0-2.0*t);
+}
+
+fn cel_eval_fail(out:json,msg:string) -> json {
+    let result=Json.Parse(Json.Stringify(out));
+    Json.Set(result,"ok",Json.FromBool(false));
+    Json.Set(result,"error",Json.FromString(msg));
+    return result;
+}
+
+fn eff_num(base:json,ov:json,key:string) -> float64 {
+    if (Json.Has(ov,key)) { return Json.AsF64(Json.Get(ov,key)); }
+    return Json.AsF64(Json.Get(base,key));
+}
+
+fn eff_color(base:json,ov:json,key:string) -> c.V3 {
+    if (Json.Has(ov,key)) { return j.point(Json.Get(ov,key)); }
+    return j.point(Json.Get(base,key));
+}
+
+pub fn evaluate_cel(params:json, inputs:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.cel-eval/1"));
+    let bad=j.fields(inputs,"base_color light shadow_mask hair ndotv slot");
+    if (bad!="") { return cel_eval_fail(out,bad); }
+    let compiled=mg.compile_cel(params);
+    if (!j.flag(compiled,"ok")) { return cel_eval_fail(out,j.text(compiled,"error")); }
+    var base=c.v3(1.0,1.0,1.0);
+    if (Json.Has(inputs,"base_color")) {
+        if (!rgb(Json.Get(inputs,"base_color"))) { return cel_eval_fail(out,"expected base_color RGB 0..1"); }
+        base=j.point(Json.Get(inputs,"base_color"));
+    }
+    var light=0.5;
+    if (Json.Has(inputs,"light")) {
+        let n=Json.Get(inputs,"light");
+        if (!j.number(n) || Json.AsF64(n)<0.0 || Json.AsF64(n)>1.0) { return cel_eval_fail(out,"expected light 0..1"); }
+        light=Json.AsF64(n);
+    }
+    var shadow_mask=0.0;
+    if (Json.Has(inputs,"shadow_mask")) {
+        let n=Json.Get(inputs,"shadow_mask");
+        if (!j.number(n) || Json.AsF64(n)<0.0 || Json.AsF64(n)>1.0) { return cel_eval_fail(out,"expected shadow_mask 0..1"); }
+        shadow_mask=Json.AsF64(n);
+    }
+    var hair=0.0;
+    if (Json.Has(inputs,"hair")) {
+        let n=Json.Get(inputs,"hair");
+        if (!j.number(n) || Json.AsF64(n)<0.0 || Json.AsF64(n)>1.0) { return cel_eval_fail(out,"expected hair 0..1"); }
+        hair=Json.AsF64(n);
+    }
+    var ndotv=1.0;
+    if (Json.Has(inputs,"ndotv")) {
+        let n=Json.Get(inputs,"ndotv");
+        if (!j.number(n) || Json.AsF64(n)<0.0 || Json.AsF64(n)>1.0) { return cel_eval_fail(out,"expected ndotv 0..1"); }
+        ndotv=Json.AsF64(n);
+    }
+    let slot_name=j.text(inputs,"slot");
+    if (Json.Has(inputs,"slot") && (Json.Type(Json.Get(inputs,"slot"))!="string" ||
+        (slot_name!="" && (!j.label(slot_name) || slot_name.Len()>64)))) {
+        return cel_eval_fail(out,"expected slot name");
+    }
+    var ov=Json.Object(); var matched=false;
+    if (slot_name!="") {
+        let rows=Json.Get(compiled,"local_overrides");
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i);
+            if (j.text(row,"slot")==slot_name) { ov=row; matched=true; }
+        }
+    }
+    var bands=j.get_int(compiled,"bands",3);
+    if (matched && Json.Has(ov,"bands")) { bands=j.get_int(ov,"bands",bands); }
+    let shadow_color=eff_color(compiled,ov,"shadow_color");
+    let shadow_strength=eff_num(compiled,ov,"shadow_strength");
+    let outline_width=eff_num(compiled,ov,"outline_width");
+    let outline_color=eff_color(compiled,ov,"outline_color");
+    let face_threshold=eff_num(compiled,ov,"face_shadow_threshold");
+    let face_softness=eff_num(compiled,ov,"face_shadow_softness");
+    let hair_threshold=eff_num(compiled,ov,"hair_highlight_threshold");
+    let hair_softness=eff_num(compiled,ov,"hair_highlight_softness");
+    let hair_intensity=eff_num(compiled,ov,"hair_highlight_intensity");
+    let hair_color=eff_color(compiled,ov,"hair_highlight_color");
+    var face_mask=j.text(compiled,"face_shadow_mask");
+    if (matched && Json.Has(ov,"face_shadow_mask")) { face_mask=j.text(ov,"face_shadow_mask"); }
+    let raw=Math.Floor(light*bands as float64);
+    var band_int=raw as int32;
+    if (band_int<0) { band_int=0; }
+    if (band_int>bands-1) { band_int=bands-1; }
+    let levels_f=(bands-1) as float64;
+    let band_f=band_int as float64;
+    let band_value=band_f/levels_f;
+    let face_shadow=smooth01(face_threshold-face_softness,face_threshold+face_softness,shadow_mask);
+    let face_lit=1.0-face_shadow;
+    let shadow_weight=shadow_strength*(1.0-face_lit);
+    let brightness=band_value*(1.0-shadow_weight);
+    let tint=c.vLerp(c.v3(1.0,1.0,1.0),shadow_color,shadow_weight);
+    let lit=c.v3(base.x*brightness*tint.x,base.y*brightness*tint.y,base.z*brightness*tint.z);
+    let hair_weight=smooth01(hair_threshold-hair_softness,hair_threshold+hair_softness,hair);
+    let boost=hair_intensity*hair_weight;
+    let boosted=c.vAdd(lit,c.vMul(hair_color,boost));
+    let shaded=c.v3(sat(boosted.x),sat(boosted.y),sat(boosted.z));
+    var outline=false; var final=shaded;
+    if (ndotv<outline_width) { outline=true; final=c.v3(outline_color.x,outline_color.y,outline_color.z); }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"slot",Json.FromString(slot_name));
+    Json.Set(out,"slot_matched",Json.FromBool(matched));
+    Json.Set(out,"bands",j.idx(bands));
+    Json.Set(out,"band",j.idx(band_int));
+    Json.Set(out,"band_value",Json.FromF64(band_value));
+    Json.Set(out,"face_shadow_mask",Json.FromString(face_mask));
+    Json.Set(out,"face_lit",Json.FromF64(face_lit));
+    Json.Set(out,"shadow_weight",Json.FromF64(shadow_weight));
+    Json.Set(out,"hair_weight",Json.FromF64(hair_weight));
+    Json.Set(out,"outline",Json.FromBool(outline));
+    Json.Set(out,"base_color",j.xyz(base));
+    Json.Set(out,"color",j.xyz(final));
+    Json.Set(out,"color_srgb",mg.linear_color_to_srgb(j.xyz(final)));
+    Json.Set(out,"outline_color",j.xyz(outline_color));
+    let engine=Json.Get(compiled,"engine");
+    Json.Set(out,"engine",engine);
+    if (matched && Json.Has(ov,"engine_properties")) {
+        Json.Set(out,"engine_properties",Json.Get(ov,"engine_properties"));
+    } else {
+        Json.Set(out,"engine_properties",Json.Get(engine,"properties"));
+    }
+    return out;
+}

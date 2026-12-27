@@ -1,0 +1,1572 @@
+// Explicit indexed repairs. Topology and every affected attribute are staged
+// together; a final whole-scene diagnostic gate runs after all operations.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "SkinWeights.wang" as weights;
+import "AgentSelect.wang" as sel;
+import "EditJson.wang" as j;
+import "TopologyIndex.wang" as ix;
+import "SurfaceMap.wang" as surface;
+import "SculptTools.wang" as sculpt;
+
+pub fn known(name:string) -> bool {
+    return name=="mesh.flip_faces" || name=="mesh.delete_faces" || name=="mesh.add_faces" ||
+        name=="mesh.split_edge" || name=="mesh.collapse_edge" || name=="mesh.fill_loop" || name=="mesh.bridge" ||
+        name=="mesh.extrude_faces" || name=="mesh.inset_faces" || name=="mesh.rip" || name=="mesh.loop_cut" ||
+        name=="mesh.slide" || name=="mesh.rotate_edge" || name=="mesh.weld" || name=="mesh.delete_edges" ||
+        name=="mesh.delete_vertices" || name=="mesh.knife" || name=="mesh.connect" || name=="mesh.bevel_edge" ||
+        name=="mesh.bisect" || name=="mesh.dissolve" || name=="mesh.symmetry" ||
+        name=="mesh.solidify" || name=="mesh.subdivide" || sculpt.known(name);
+}
+
+pub class Origin { a:int32; b:int32; t:float64; }
+class KnifeHit { edge:bool; a:int32; b:int32; t:float64; id:int32; }
+class EdgePair { a:int32; b:int32; }
+class PlaneCut { ok:bool; error:string; point:core.V3; normal:core.V3; mode:string; cap:bool; }
+
+fn bisect_plane(op:json) -> PlaneCut {
+    let out=new PlaneCut {ok:false,error:"",point:core.v3(0,0,0),normal:core.v3(0,0,1),mode:"positive",cap:false};
+    let bad=j.fields(op,"op part point normal keep cap"); if (bad!="") { out.error=bad; return out; }
+    if (!j.vector(Json.Get(op,"point"),3) || !j.vector(Json.Get(op,"normal"),3)) {
+        out.error="expected XYZ plane point and normal"; return out;
+    }
+    let point=j.point(Json.Get(op,"point")); var axis=core.vNorm(j.point(Json.Get(op,"normal")));
+    let mode=j.text(op,"keep");
+    if (core.vLen(axis)<0.5 || (mode!="positive" && mode!="negative" && mode!="both")) {
+        out.error="expected nonzero normal and keep positive, negative or both"; return out;
+    }
+    if (Json.Has(op,"cap") && Json.Type(Json.Get(op,"cap"))!="bool") { out.error="cap must be a boolean"; return out; }
+    if (mode=="both" && j.flag(op,"cap")) { out.error="cap requires a single retained side"; return out; }
+    if (mode=="negative") { axis=core.vMul(axis,-1); }
+    out.ok=true; out.point=point; out.normal=axis; out.mode=mode; out.cap=j.flag(op,"cap");
+    return out;
+}
+
+fn fraction(k:int32,n:int32) -> float64 { return k as float64/n as float64; }
+
+fn subdiv_edge_key(a:int32,b:int32) -> string {
+    var x=a; var y=b;
+    if (x>y) { let t=x; x=y; y=t; }
+    return ToString(x as int64)+"_"+ToString(y as int64);
+}
+
+pub class Edit {
+    mesh:core.Mesh; skin:rig.Skin; bound:bool;
+    receipt:json; error:string;
+    added:List<Origin>; remap:List<int32>; average:List<int32>; center_id:int32;
+    mirror:string; mirror_normal:core.V3; mirror_point:core.V3;
+
+    fn reflect_point(p:core.V3) -> core.V3 {
+        if (self.mirror=="plane") {
+            let d=core.vDot(core.vSub(p,self.mirror_point),self.mirror_normal);
+            return core.vSub(p,core.vMul(self.mirror_normal,2*d));
+        }
+        if (self.mirror=="x") { return sel.reflect(p,"x",self.mirror_point.x); }
+        if (self.mirror=="y") { return sel.reflect(p,"y",self.mirror_point.y); }
+        return sel.reflect(p,"z",self.mirror_point.z);
+    }
+    fn reflect_delta(v:core.V3) -> core.V3 {
+        if (self.mirror=="plane") {
+            return core.vSub(v,core.vMul(self.mirror_normal,2*core.vDot(v,self.mirror_normal)));
+        }
+        return sel.reflect(v,self.mirror,0);
+    }
+
+    // Mutate only the selected part's sparse morph offsets, and only after a
+    // successful operation. The original split/collapse path has its own remap.
+    pub fn remap_shapes(r:rig.Rig) {
+        if (self.added.Len()==0 && self.remap.Len()==0) { return; }
+        for i in 0..r.shapes.items.Len() {
+            let t=r.shapes.items.Get(i);
+            if (t.part!=self.mesh.name) { continue; }
+            for k in 0..self.added.Len() {
+                let origin=self.added.Get(k);
+                var end=self.mesh.vcount(); if (self.remap.Len()>0) { end=self.remap.Len(); }
+                let id=end-self.added.Len()+k;
+                if (self.mirror=="") { t.split_edge(origin.a,origin.b,id,origin.t); }
+                else {
+                    let v=self.reflect_delta(t.delta(origin.a));
+                    if (core.vLen(v)>0) { t.add(id,v.x,v.y,v.z); }
+                }
+            }
+            if (self.remap.Len()==0) { continue; }
+            let ids:List<int32> = List.New(); let offsets:List<core.V3> = List.New();
+            for k in 0..t.ids.Len() {
+                let id=self.remap.Get(t.ids.Get(k));
+                if (id<0 || id==self.center_id) { continue; }
+                ids.Push(id); offsets.Push(t.delta(t.ids.Get(k)));
+            }
+            if (self.center_id>=0) {
+                var sum=core.v3(0,0,0);
+                for k in 0..self.average.Len() { sum=core.vAdd(sum,t.delta(self.average.Get(k))); }
+                if (core.vLen(sum)>0) { ids.Push(self.center_id); offsets.Push(core.vMul(sum,fraction(1,self.average.Len()))); }
+            }
+            t.replace_points(ids,offsets);
+        }
+    }
+
+    fn between(a:int32,b:int32,t:float64) -> int32 {
+        let p=core.vLerp(self.mesh.pt(a),self.mesh.pt(b),t);
+        self.added.Push(new Origin {a:a,b:b,t:t});
+        if (self.bound) {
+            let w=weights.lerp(self.skin.weights.Get(a),self.skin.weights.Get(b),t);
+            self.skin.append(w,self.skin.locks.Get(a) && self.skin.locks.Get(b));
+        }
+        return self.mesh.add_vert(p.x,p.y,p.z);
+    }
+
+    fn quad(a:int32,b:int32,c:int32,d:int32,u:float64,v:float64,x:float64,y:float64) {
+        self.mesh.add_tri(a,b,c); self.mesh.add_tri(a,c,d);
+        if (self.mesh.has_uv) {
+            self.mesh.add_corner_uv(u,v); self.mesh.add_corner_uv(x,v); self.mesh.add_corner_uv(x,y);
+            self.mesh.add_corner_uv(u,v); self.mesh.add_corner_uv(x,y); self.mesh.add_corner_uv(u,y);
+        }
+    }
+
+    fn faces(op:json,flip:bool) -> string {
+        let bad=j.fields(op,"op part faces"); if (bad!="") { return bad; }
+        let s=sel.indices(Json.Get(op,"faces"),self.mesh.tcount());
+        if (s.error!="") { return s.error; }
+        let m=self.mesh.clone();
+        self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        for f in 0..m.tcount() {
+            if (s.active.Get(f) && !flip) { continue; }
+            for q in 0..3 {
+                var k=3*f+q;
+                if (s.active.Get(f) && q>0) { k=3*f+3-q; }
+                self.mesh.tris.Push(m.tris.Get(k));
+                if (m.has_uv) { self.mesh.add_corner_uv(m.uvu.Get(k),m.uvv.Get(k)); }
+            }
+        }
+        if (self.mesh.tcount()==0) { return "cannot remove the last face"; }
+        if (!flip) { Json.Set(self.receipt,"removed_faces",Json.Get(op,"faces")); }
+        return "";
+    }
+
+    fn add(op:json) -> string {
+        let bad=j.fields(op,"op part triangles uv"); if (bad!="") { return bad; }
+        let rows=Json.Get(op,"triangles"); let uv=Json.Get(op,"uv");
+        if (Json.Type(rows)!="array" || Json.Len(rows)==0) { return "expected triangles"; }
+        if (self.mesh.has_uv!=Json.Has(op,"uv")) { return "provide uv only for a mesh with a UV layer"; }
+        if (self.mesh.has_uv && (Json.Type(uv)!="array" || Json.Len(uv)!=3*Json.Len(rows))) { return "one UV per new corner required"; }
+        for i in 0..Json.Len(rows) {
+            let t=j.row(rows,i);
+            if (Json.Type(t)!="array" || Json.Len(t)!=3) { return "expected vertex triples"; }
+            for k in 0..3 {
+                let v=j.get_int(t,j.at(k),-1);
+                if (v<0 || v>=self.mesh.vcount()) { return "unknown triangle vertex"; }
+                self.mesh.tris.Push(v);
+                if (self.mesh.has_uv) {
+                    let p=j.row(uv,3*i+k); if (!j.vector(p,2)) { return "invalid corner UV"; }
+                    self.mesh.add_corner_uv(Json.AsF64(j.row(p,0)),Json.AsF64(j.row(p,1)));
+                }
+            }
+        }
+        return "";
+    }
+
+    fn coincident(base:core.Mesh, a:int32, b:int32) -> List<EdgePair> {
+        let out:List<EdgePair> = List.New();
+        let pa=base.pt(a); let pb=base.pt(b);
+        let seen:Map<int64,bool> = Map.New();
+        for c in 0..base.tris.Len() {
+            let u=base.tris.Get(c); let v=base.tris.Get(ix.next_corner(c));
+            var lo=u; var hi=v; if (lo>hi) { let k=lo; lo=hi; hi=k; }
+            let key=lo as int64*2147483648+hi as int64;
+            if (seen.Has(key)) { continue; }
+            seen.Set(key,true);
+            if ((u==a && v==b) || (u==b && v==a)) { continue; }
+            let pu=base.pt(u); let pv=base.pt(v);
+            let forward=core.vLen(core.vSub(pu,pa))<=1e-9 && core.vLen(core.vSub(pv,pb))<=1e-9;
+            let backward=core.vLen(core.vSub(pu,pb))<=1e-9 && core.vLen(core.vSub(pv,pa))<=1e-9;
+            if (forward || backward) { out.Push(new EdgePair {a:u,b:v}); }
+        }
+        return out;
+    }
+
+    fn bridge_loop(ids:List<int32>, target:int32, strategy:string) -> List<int32> {
+        let n=ids.Len();
+        let out:List<int32> = List.New();
+        if (target==n) { for i in 0..n { out.Push(ids.Get(i)); } return out; }
+        let extra=target-n;
+        if (extra<0) { return out; }
+        let lens:List<float64> = List.New(); var total=0.0;
+        for i in 0..n {
+            let d=core.vLen(core.vSub(self.mesh.pt(ids.Get((i+1)%n)),self.mesh.pt(ids.Get(i))));
+            lens.Push(d); total+=d;
+        }
+        if (strategy=="arc" && total<=1e-15) { return List.New(); }
+        let extra_counts:List<int32> = List.New();
+        var assigned=0; var cum=0.0;
+        for i in 0..n {
+            var q=extra;
+            if (i<n-1) {
+                if (strategy=="arc") {
+                    cum+=lens.Get(i);
+                    q=Math.Floor(extra as float64*cum/total+1e-9) as int32;
+                } else {
+                    let num: int64 = (extra as int64) * ((i+1) as int64);
+                    let den: int64 = n as int64;
+                    q=(num/den) as int32;
+                }
+                if (q<assigned) { q=assigned; }
+                if (q>extra) { q=extra; }
+            }
+            extra_counts.Push(q-assigned); assigned=q;
+        }
+        for i in 0..n {
+            let a=ids.Get(i); let b=ids.Get((i+1)%n);
+            out.Push(a);
+            let segments=1+extra_counts.Get(i);
+            var prev=a;
+            for step in 1..segments {
+                var t=1.0/((segments-step+1) as float64);
+                let why=self.split(prev,b,t);
+                if (why!="") { return List.New(); }
+                let added=self.mesh.vcount()-1;
+                out.Push(added); prev=added;
+            }
+        }
+        return out;
+    }
+
+    fn loops(op:json,bridge:bool) -> string {
+        var keys="op part loop";
+        if (bridge) { keys+=" other twist segments start resample"; }
+        else { keys+=" grid_width"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let a=sel.indices(Json.Get(op,"loop"),self.mesh.vcount());
+        let n=a.ids.Len();
+        if (a.error!="" || n<3) { return "expected an ordered loop of at least three unique IDs"; }
+        Json.Set(self.receipt,"first_new_face",j.idx(self.mesh.tcount()));
+        let borders=ix.index(self.mesh);
+        for i in 0..n {
+            let u=a.ids.Get(i); let v=a.ids.Get((i+1)%n);
+            if (borders.corner(v,u)<0 || borders.corner(u,v)!= -1) { return "loop must run opposite the existing boundary winding"; }
+        }
+        if (bridge) {
+            let b=sel.indices(Json.Get(op,"other"),self.mesh.vcount());
+            if (b.error!="" || b.ids.Len()<3) { return "expected an ordered other loop of at least three unique IDs"; }
+            let m=b.ids.Len(); var count=n; if (m>count) { count=m; }
+            var resample="";
+            if (Json.Has(op,"resample")) {
+                if (Json.Type(Json.Get(op,"resample"))!="string") { return "resample must be arc or index"; }
+                resample=j.text(op,"resample");
+                if (resample!="arc" && resample!="index") { return "resample must be arc or index"; }
+            }
+            if (n!=m && resample=="") { return "bridge unequal loops requires explicit resample arc or index"; }
+            if (n!=m && count>4096) { return "bridge resampling supports up to 4096 vertices per loop"; }
+            var twist=0; var segments=1; var start=0;
+            if (Json.Has(op,"twist")) {
+                if (!j.integer(Json.Get(op,"twist"),-count,count)) { return "twist must be an integer within one revolution"; }
+                twist=j.get_int(op,"twist",0);
+            }
+            if (Json.Has(op,"start")) {
+                if (!j.integer(Json.Get(op,"start"),0,count-1)) { return "start must be an integer within the target loop"; }
+                start=j.get_int(op,"start",0);
+            }
+            if (Json.Has(op,"segments")) { segments=j.get_int(op,"segments",0); }
+            if (segments<1 || segments>128 || count>1000000/segments) { return "bridge expects 1..128 segments and at most one million quads"; }
+            for i in 0..n {
+                if (b.active.Get(a.ids.Get(i))) { return "bridge loops must be disjoint"; }
+            }
+            for i in 0..m {
+                let u=b.ids.Get(i); let v=b.ids.Get((i+1)%m);
+                if (borders.corner(u,v)<0 || borders.corner(v,u)!= -1) { return "other must follow its boundary winding"; }
+            }
+            var a_ids=a.ids; var b_ids=b.ids;
+            if (n!=m) {
+                if (n<m) {
+                    a_ids=self.bridge_loop(a.ids,count,resample);
+                    if (a_ids.Len()!=count) { return "cannot resample the first bridge loop"; }
+                } else {
+                    b_ids=self.bridge_loop(b.ids,count,resample);
+                    if (b_ids.Len()!=count) { return "cannot resample the second bridge loop"; }
+                }
+            }
+            Json.Set(self.receipt,"first_new_face",j.idx(self.mesh.tcount()));
+            Json.Set(self.receipt,"start",j.idx(start)); Json.Set(self.receipt,"twist",j.idx(twist));
+            Json.Set(self.receipt,"segments",j.idx(segments));
+            if (resample!="") { Json.Set(self.receipt,"resample",Json.FromString(resample)); }
+            Json.Set(self.receipt,"resampled",Json.FromBool(n!=m));
+            let source_counts=Json.Array(); Json.Push(source_counts,j.idx(n)); Json.Push(source_counts,j.idx(m));
+            Json.Set(self.receipt,"source_counts",source_counts);
+            Json.Set(self.receipt,"target_count",j.idx(count));
+            let row:List<int32> = List.New();
+            for i in 0..count { row.Push(a_ids.Get((start+i)%count)); }
+            for k in 1..segments+1 {
+                let next:List<int32> = List.New();
+                for i in 0..count {
+                    let ai=a_ids.Get((start+i)%count);
+                    let end=b_ids.Get((start+i+twist+count)%count);
+                    if (k==segments) { next.Push(end); }
+                    else { next.Push(self.between(ai,end,fraction(k,segments))); }
+                }
+                for i in 0..count {
+                    let h=(i+1)%count;
+                    self.quad(row.Get(i),row.Get(h),next.Get(h),next.Get(i),
+                        fraction(i,count),fraction(k-1,segments),fraction(i+1,count),fraction(k,segments));
+                }
+                for i in 0..count { row.Set(i,next.Get(i)); }
+            }
+        } else if (Json.Has(op,"grid_width")) {
+            let w=j.get_int(op,"grid_width",0); let h=n/2-w;
+            if (n%2!=0 || w<1 || h<1 || w>1000000/h) { return "grid needs 2*(width+height) boundary edges and at most one million quads"; }
+            let grid:List<int32> = List.New();
+            for y in 0..h+1 {
+                let left=a.ids.Get((n-y)%n); let right=a.ids.Get(w+y);
+                for x in 0..w+1 {
+                    if (y==0) { grid.Push(a.ids.Get(x)); }
+                    else if (y==h) { grid.Push(a.ids.Get(n-h-x)); }
+                    else if (x==0) { grid.Push(left); }
+                    else if (x==w) { grid.Push(right); }
+                    else { grid.Push(self.between(left,right,fraction(x,w))); }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let i=y*(w+1)+x;
+                    self.quad(grid.Get(i),grid.Get(i+1),grid.Get(i+w+2),grid.Get(i+w+1),
+                        fraction(x,w),fraction(y,h),fraction(x+1,w),fraction(y+1,h));
+                }
+            }
+        } else {
+            let normal=core.v3(0,0,0);
+            let p=self.mesh.pt(a.ids.Get(0));
+            let x=core.vNorm(core.vSub(self.mesh.pt(a.ids.Get(1)),p));
+            var size=0.0;
+            for i in 1..n { size=Math.Max(size,core.vLen(core.vSub(self.mesh.pt(a.ids.Get(i)),p))); }
+            for i in 1..n-1 {
+                let u=core.vSub(self.mesh.pt(a.ids.Get(i)),p);
+                let v=core.vSub(self.mesh.pt(a.ids.Get(i+1)),p);
+                let axis=core.vNorm(core.vCross(u,v));
+                if (i==1) { normal.x=axis.x; normal.y=axis.y; normal.z=axis.z; }
+                if (core.vDot(normal,axis)<0.9999) { return "fan is not planar or consistently wound; supply explicit triangles"; }
+                self.mesh.add_tri(a.ids.Get(0),a.ids.Get(i),a.ids.Get(i+1));
+                if (self.mesh.has_uv) {
+                    let y=core.vCross(normal,x);
+                    self.mesh.add_corner_uv(0.5,0.5);
+                    self.mesh.add_corner_uv(0.5+0.5*core.vDot(u,x)/size,0.5+0.5*core.vDot(u,y)/size);
+                    self.mesh.add_corner_uv(0.5+0.5*core.vDot(v,x)/size,0.5+0.5*core.vDot(v,y)/size);
+                }
+            }
+        }
+        return "";
+    }
+
+    // A region replaces its cap in place. Only boundary vertices are cloned:
+    // interior vertices belong exclusively to the cap and keep their indices.
+    fn region(op:json,name:string) -> string {
+        let rip=name=="mesh.rip"; let inset=name=="mesh.inset_faces";
+        var keys="op part faces";
+        if (rip) { keys+=" delta"; }
+        else if (inset) { keys+=" factor distance individual"; }
+        else { keys+=" delta distance individual"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let s=sel.indices(Json.Get(op,"faces"),self.mesh.tcount());
+        if (s.error!="") { return s.error; }
+        if (Json.Has(op,"individual") && Json.Type(Json.Get(op,"individual"))!="bool") { return "individual must be a boolean"; }
+        let individual=j.flag(op,"individual");
+        var factor=0.0; var distance=0.0; var delta=core.v3(0,0,0); var use_distance=false;
+        if (inset) {
+            let has_factor=Json.Has(op,"factor"); let has_distance=Json.Has(op,"distance");
+            if (has_factor==has_distance) { return "provide inset factor or distance"; }
+            if (has_factor) {
+                if (!j.number(Json.Get(op,"factor"))) { return "expected inset factor"; }
+                factor=Json.AsF64(Json.Get(op,"factor"));
+                if (!(factor>0 && factor<1)) { return "inset factor must be in (0,1)"; }
+            } else {
+                if (!j.number(Json.Get(op,"distance"))) { return "expected inset distance"; }
+                distance=Json.AsF64(Json.Get(op,"distance"));
+                if (!(distance>0)) { return "inset distance must be positive"; }
+                use_distance=true;
+            }
+        } else if (Json.Has(op,"delta")) {
+            if (Json.Has(op,"distance") || !j.vector(Json.Get(op,"delta"),3)) { return "choose a delta vector or a normal distance"; }
+            delta=j.point(Json.Get(op,"delta"));
+            if (core.vLen(delta)<=1e-15) { return "expected a nonzero delta"; }
+        } else {
+            if (!j.number(Json.Get(op,"distance"))) { return "provide a delta or normal distance"; }
+            distance=Json.AsF64(Json.Get(op,"distance"));
+            if (distance==0) { return "expected nonzero distance"; }
+        }
+        let old=self.mesh.clone();
+        let selected=ix.edges(); let all=ix.index(old);
+        let border:Map<int32,bool> = Map.New(); let moved:Map<int32,int32> = Map.New();
+        let touched=sel.empty(old.vcount()); let sides:List<int32> = List.New();
+        var normal=core.v3(0,0,0); var center=core.v3(0,0,0);
+        for i in 0..s.ids.Len() {
+            let f=s.ids.Get(i);
+            let p=old.pt(old.tris.Get(3*f)); let q=old.pt(old.tris.Get(3*f+1)); let r=old.pt(old.tris.Get(3*f+2));
+            normal=core.vAdd(normal,core.vCross(core.vSub(q,p),core.vSub(r,p)));
+            for k in 0..3 {
+                let c=3*f+k; let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c));
+                if (all.corner(a,b)!=c || all.corner(b,a)== -2) { return "ambiguous or non-manifold edge"; }
+                selected.add(a,b,c);
+                if (!touched.active.Get(a)) { touched.add(a,1); center=core.vAdd(center,old.pt(a)); }
+            }
+        }
+        center=core.vMul(center,fraction(1,touched.ids.Len()));
+        if (!inset && distance!=0 && !individual) {
+            if (core.vLen(normal)<1e-15) { return "region has no unique normal; specify delta"; }
+            delta=core.vMul(core.vNorm(normal),distance);
+        }
+        for i in 0..s.ids.Len() {
+            let f=s.ids.Get(i);
+            for k in 0..3 {
+                let c=3*f+k; let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c));
+                if (individual || selected.corner(b,a)<0) {
+                    if (rip && all.corner(b,a)<0) { continue; }
+                    border.Set(a,true); border.Set(b,true); sides.Push(c);
+                }
+            }
+        }
+        if (sides.Len()==0) { return "selection has no editable boundary"; }
+        if (sides.Len()>1000000) { return "region too large"; }
+        Json.Set(self.receipt,"first_new_vertex",j.idx(old.vcount()));
+        Json.Set(self.receipt,"cap_faces",Json.Get(op,"faces"));
+        for i in 0..s.ids.Len() {
+            let f=s.ids.Get(i);
+            if (individual) {
+                if (!inset && distance!=0) { delta=core.vMul(old.fnormal(f),distance); }
+                center=core.v3(0,0,0);
+                for k in 0..3 { center=core.vAdd(center,old.pt(old.tris.Get(3*f+k))); }
+                center=core.vMul(center,1.0/3.0);
+            }
+            for k in 0..3 {
+                let c=3*f+k; let id=old.tris.Get(c);
+                if (individual || !moved.Has(id)) {
+                    var dst=id;
+                    if (border.Has(id)) { dst=self.between(id,id,0); }
+                    let p=old.pt(id);
+                    var target=core.vAdd(core.vLerp(p,center,factor),delta);
+                    if (inset && use_distance) {
+                        let toward=core.vSub(center,p); let span=core.vLen(toward);
+                        if (span>1e-15) {
+                            var step=distance; if (step>=span) { step=span*0.99; }
+                            target=core.vAdd(p,core.vMul(toward,step/span));
+                        } else { target=p; }
+                    }
+                    self.mesh.set_pt(dst,target);
+                    moved.Set(id,dst);
+                }
+                self.mesh.tris.Set(c,moved.Get(id));
+            }
+        }
+        if (inset) {
+            Json.Set(self.receipt,"individual",Json.FromBool(individual));
+            if (use_distance) { Json.Set(self.receipt,"distance",Json.FromF64(distance)); }
+            else { Json.Set(self.receipt,"factor",Json.FromF64(factor)); }
+        }
+        if (!rip) {
+            Json.Set(self.receipt,"first_new_face",j.idx(old.tcount()));
+            for i in 0..sides.Len() {
+                let c=sides.Get(i); let d=ix.next_corner(c);
+                self.quad(old.tris.Get(c),old.tris.Get(d),self.mesh.tris.Get(d),self.mesh.tris.Get(c),
+                    fraction(i,sides.Len()),0,fraction(i+1,sides.Len()),1);
+            }
+        }
+        return "";
+    }
+
+    // Keep every possible surviving ID in place. Only tail vertices move
+    // into gaps, and every such change is observable in the receipt.
+    fn compact(op:json,weld:bool) -> string {
+        var keys="op part vertices"; if (weld) { keys+=" target"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let old=self.mesh.clone(); let s=sel.indices(Json.Get(op,"vertices"),old.vcount());
+        if (s.error!="") { return s.error; }
+        var keep = -1; var average=false;
+        if (weld) {
+            if (s.ids.Len()<2) { return "select at least two vertices to weld"; }
+            keep=s.ids.Last();
+            if (Json.Has(op,"target")) {
+                if (j.text(op,"target")=="center") { average=true; }
+                else if (j.text(op,"target")!="last") {
+                    keep=j.get_int(op,"target",-1);
+                    if (keep<0 || keep>=old.vcount() || !s.active.Get(keep)) { return "target must be last, center or a selected vertex ID"; }
+                }
+            }
+        }
+        var size=old.vcount()-s.ids.Len(); if (weld) { size+=1; }
+        if (size<3) { return "too few vertices"; }
+        let removed=Json.Array(); let moved=Json.Array();
+        var hole=0;
+        for id in 0..old.vcount() {
+            var dst=id;
+            if (s.active.Get(id) && id!=keep) { dst = -1; Json.Push(removed,j.idx(id)); }
+            else if (id>=size) {
+                while (hole<size && (!s.active.Get(hole) || hole==keep)) { hole+=1; }
+                if (hole>=size) { return "invalid vertex remap"; }
+                dst=hole; hole+=1;
+                let row=Json.Array(); Json.Push(row,j.idx(id)); Json.Push(row,j.idx(dst)); Json.Push(moved,row);
+            }
+            if (self.bound && self.skin.locks.Get(id) && (dst!=id || (id==keep && average))) { return "cannot remove, renumber or average a locked vertex"; }
+            self.remap.Push(dst);
+        }
+        if (average) {
+            var p=core.v3(0,0,0); let mix=weights.mix();
+            for i in 0..s.ids.Len() {
+                let id=s.ids.Get(i); self.average.Push(id);
+                p=core.vAdd(p,old.pt(id));
+                if (self.bound) { mix.include(self.skin.weights.Get(id),1); }
+            }
+            self.center_id=self.remap.Get(keep);
+            self.mesh.set_pt(keep,core.vMul(p,fraction(1,s.ids.Len())));
+            if (self.bound) { self.skin.weights.Set(keep,mix.normalized(4)); }
+        }
+        for id in size..old.vcount() {
+            let dst=self.remap.Get(id);
+            if (dst<0) { continue; }
+            self.mesh.set_pt(dst,self.mesh.pt(id));
+            if (self.bound) {
+                self.skin.weights.Set(dst,self.skin.weights.Get(id).clone());
+                self.skin.locks.Set(dst,self.skin.locks.Get(id));
+            }
+        }
+        while (self.mesh.vcount()>size) {
+            let end=self.mesh.vcount()-1;
+            self.mesh.x.Remove(end); self.mesh.y.Remove(end); self.mesh.z.Remove(end);
+            if (self.bound) { self.skin.weights.Remove(end); self.skin.locks.Remove(end); }
+        }
+        self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        let gone=Json.Array();
+        for f in 0..old.tcount() {
+            let tri:List<int32> = List.New(); var drop=false;
+            for k in 0..3 {
+                var id=old.tris.Get(3*f+k);
+                if (weld && s.active.Get(id)) { id=keep; }
+                let dst=self.remap.Get(id);
+                if (dst<0 || tri.Contains(dst)) { drop=true; break; }
+                tri.Push(dst);
+            }
+            if (drop) { Json.Push(gone,j.idx(f)); continue; }
+            self.mesh.add_tri(tri.Get(0),tri.Get(1),tri.Get(2));
+            if (old.has_uv) {
+                for k in 0..3 { self.mesh.add_corner_uv(old.uvu.Get(3*f+k),old.uvv.Get(3*f+k)); }
+            }
+        }
+        if (self.mesh.tcount()==0) { return "cannot remove the last face"; }
+        if (weld) { Json.Set(self.receipt,"target",j.idx(self.remap.Get(keep))); }
+        Json.Set(self.receipt,"removed_vertices",removed); Json.Set(self.receipt,"moved_vertices",moved);
+        Json.Set(self.receipt,"removed_faces",gone);
+        return "";
+    }
+
+    fn rotate_edge(op:json) -> string {
+        let bad=j.fields(op,"op part edge"); if (bad!="") { return bad; }
+        let e=sel.indices(Json.Get(op,"edge"),self.mesh.vcount());
+        if (e.error!="" || e.ids.Len()!=2) { return "expected edge endpoints"; }
+        let edges=ix.index(self.mesh); let old=self.mesh.clone();
+        let x=edges.corner(e.ids.Get(0),e.ids.Get(1)); let y=edges.corner(e.ids.Get(1),e.ids.Get(0));
+        if (x<0 || y<0) { return "edge must have two consistently oriented incident faces"; }
+        let c=ix.prev_corner(x); let d=ix.prev_corner(y);
+        if (edges.corner(old.tris.Get(c),old.tris.Get(d))!= -1 || edges.corner(old.tris.Get(d),old.tris.Get(c))!= -1) {
+            return "opposite diagonal already exists";
+        }
+        let why=ix.quad(old,c,d); if (why!="") { return why; }
+        let corners=[c,d,ix.next_corner(x),d,c,ix.next_corner(y)];
+        for i in 0..6 {
+            var dest=3*(x/3)+i; if (i>=3) { dest=3*(y/3)+i-3; }
+            let src=corners.Get(i); self.mesh.tris.Set(dest,old.tris.Get(src));
+            if (old.has_uv) { self.mesh.uvu.Set(dest,old.uvu.Get(src)); self.mesh.uvv.Set(dest,old.uvv.Get(src)); }
+        }
+        let line=Json.Array(); Json.Push(line,j.idx(old.tris.Get(c))); Json.Push(line,j.idx(old.tris.Get(d)));
+        Json.Set(self.receipt,"edge",line); return "";
+    }
+
+    fn rails(op:json,name:string) -> string {
+        let cut=name=="mesh.loop_cut"; let del=name=="mesh.delete_edges";
+        var keys="op part rails factor distance";
+        if (cut) { keys="op part rails closed cuts"; }
+        if (del) { keys="op part edges"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let edges=ix.index(self.mesh); var rows=Json.Get(op,"rails");
+        if (del) { rows=Json.Get(op,"edges"); }
+        let r=ix.rails(self.mesh,rows,edges,cut);
+        if (r.error!="") { return r.error; }
+        let n=r.a.Len();
+        if (del) {
+            let faces=Json.Array(); let group=sel.empty(self.mesh.tcount());
+            for i in 0..n {
+                let a=r.a.Get(i); let b=r.b.Get(i);
+                let corners=[edges.corner(a,b),edges.corner(b,a)];
+                for k in 0..2 {
+                    let c=corners.Get(k);
+                    if (c>=0 && !group.active.Get(c/3)) { group.add(c/3,1); Json.Push(faces,j.idx(c/3)); }
+                }
+            }
+            let q=Json.Object(); Json.Set(q,"faces",faces);
+            return self.faces(q,false);
+        }
+        let old=self.mesh.clone();
+        if (!cut) {
+            let has_factor=Json.Has(op,"factor"); let has_distance=Json.Has(op,"distance");
+            if (has_factor==has_distance) { return "provide slide factor or distance"; }
+            var t=0.0; var dist=0.0; var use_distance=false;
+            if (has_factor) {
+                if (!j.number(Json.Get(op,"factor"))) { return "expected slide factor"; }
+                t=Json.AsF64(Json.Get(op,"factor")); if (!(t>0 && t<1)) { return "slide factor must be in (0,1)"; }
+            } else {
+                if (!j.number(Json.Get(op,"distance"))) { return "expected slide distance"; }
+                dist=Json.AsF64(Json.Get(op,"distance"));
+                if (dist==0) { return "slide distance must be nonzero"; }
+                use_distance=true;
+            }
+            let moved=sel.empty(old.vcount());
+            for i in 0..n {
+                let a=r.a.Get(i); let b=r.b.Get(i);
+                if (moved.active.Get(a)) { return "each slide source must be unique"; }
+                moved.add(a,1);
+                if (use_distance) {
+                    let span=core.vLen(core.vSub(old.pt(b),old.pt(a)));
+                    if (span<=1e-15 || Math.Abs(dist)>=span) { return "slide distance must be shorter than each rail edge"; }
+                }
+            }
+            for i in 0..n {
+                let a=r.a.Get(i); let b=r.b.Get(i);
+                if (use_distance) {
+                    let vec=core.vSub(old.pt(b),old.pt(a)); let span=core.vLen(vec);
+                    self.mesh.set_pt(a,core.vAdd(old.pt(a),core.vMul(vec,dist/span)));
+                } else {
+                    self.mesh.set_pt(a,core.vLerp(old.pt(a),old.pt(b),t));
+                }
+            }
+            if (use_distance) {
+                Json.Set(self.receipt,"slide_mode",Json.FromString("distance"));
+                Json.Set(self.receipt,"distance",Json.FromF64(dist));
+            } else {
+                Json.Set(self.receipt,"slide_mode",Json.FromString("factor"));
+                Json.Set(self.receipt,"factor",Json.FromF64(t));
+            }
+            return "";
+        }
+        if (Json.Has(op,"closed") && Json.Type(Json.Get(op,"closed"))!="bool") { return "closed must be boolean"; }
+        let closed=j.flag(op,"closed");
+        var cuts=1; if (Json.Has(op,"cuts")) { cuts=j.get_int(op,"cuts",0); }
+        if (n<2 || (closed && n<3) || cuts<1 || cuts>128 || n>1000000/cuts) {
+            return "expected 2+ rails (3+ closed), 1..128 cuts, at most one million new vertices";
+        }
+        let selected=sel.empty(old.tcount());
+        var count=n-1; if (closed) { count=n; }
+        let left:List<int32> = List.New(); let right:List<int32> = List.New();
+        let first:List<int32> = List.New(); let second:List<int32> = List.New();
+        for i in 0..count {
+            var x=i; var y=(i+1)%n;
+            var u=edges.corner(r.a.Get(x),r.b.Get(x)); var v=edges.corner(r.b.Get(y),r.a.Get(y));
+            if (ix.quad(old,u,v)!="") {
+                x=(i+1)%n; y=i;
+                u=edges.corner(r.a.Get(x),r.b.Get(x)); v=edges.corner(r.b.Get(y),r.a.Get(y));
+                let e=ix.quad(old,u,v); if (e!="") { return "invalid quad at "+j.at(i)+": "+e; }
+            }
+            if (selected.active.Get(u/3) || selected.active.Get(v/3)) { return "repeated quad"; }
+            selected.add(u/3,1); selected.add(v/3,1);
+            left.Push(u); right.Push(v); first.Push(x); second.Push(y);
+        }
+        for i in 0..n {
+            let a=r.a.Get(i); let b=r.b.Get(i);
+            let sides=[edges.corner(a,b),edges.corner(b,a)];
+            for k in 0..2 {
+                let c=sides.Get(k);
+                if (c>=0 && !selected.active.Get(c/3)) { return "cut would create a T-junction; extend the rails or close the strip"; }
+            }
+        }
+        let stride=cuts+2;
+        let ids:List<int32> = List.New();
+        Json.Set(self.receipt,"first_new_vertex",j.idx(old.vcount()));
+        Json.Set(self.receipt,"cuts",j.idx(cuts)); Json.Set(self.receipt,"rails",rows);
+        for i in 0..n {
+            ids.Push(r.a.Get(i));
+            for k in 1..cuts+1 { ids.Push(self.between(r.a.Get(i),r.b.Get(i),fraction(k,cuts+1))); }
+            ids.Push(r.b.Get(i));
+        }
+        for i in 0..count {
+            let u=left.Get(i); let v=right.Get(i);
+            for k in 0..cuts+1 {
+                for q in 0..6 {
+                    var c=u; var d=ix.next_corner(u); var index=first.Get(i)*stride;
+                    if (q==2 || q==4 || q==5) { c=ix.next_corner(v); d=v; index=second.Get(i)*stride; }
+                    var h=k; if (q==1 || q==2 || q==4) { h+=1; }
+                    let id=ids.Get(index+h);
+                    var dst=3*(u/3)+q; if (q>=3) { dst=3*(v/3)+q-3; }
+                    if (k==0) { self.mesh.tris.Set(dst,id); }
+                    else { self.mesh.tris.Push(id); }
+                    if (old.has_uv) {
+                        let t=fraction(h,cuts+1);
+                        let su=(1-t)*old.uvu.Get(c)+t*old.uvu.Get(d); let sv=(1-t)*old.uvv.Get(c)+t*old.uvv.Get(d);
+                        if (k==0) { self.mesh.uvu.Set(dst,su); self.mesh.uvv.Set(dst,sv); }
+                        else { self.mesh.add_corner_uv(su,sv); }
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    fn connect(op:json) -> string {
+        let bad=j.fields(op,"op part vertices"); if (bad!="") { return bad; }
+        let s=sel.indices(Json.Get(op,"vertices"),self.mesh.vcount());
+        if (s.error!="" || s.ids.Len()!=2) { return "choose two opposite quad vertices"; }
+        let edges=ix.index(self.mesh);
+        var found = -1;
+        for c in 0..self.mesh.tris.Len() {
+            if (self.mesh.tris.Get(ix.prev_corner(c))!=s.ids.Get(0)) { continue; }
+            let v=edges.corner(self.mesh.tris.Get(ix.next_corner(c)),self.mesh.tris.Get(c));
+            if (v>=0 && self.mesh.tris.Get(ix.prev_corner(v))==s.ids.Get(1) && ix.quad(self.mesh,ix.prev_corner(c),ix.prev_corner(v))=="") {
+                if (found>=0) { return "ambiguous route; use rotate_edge"; }
+                found=c;
+            }
+        }
+        if (found<0) { return "no shared editable quad"; }
+        let line=Json.Array(); Json.Push(line,j.idx(self.mesh.tris.Get(found))); Json.Push(line,j.idx(self.mesh.tris.Get(ix.next_corner(found))));
+        let q=Json.Object(); Json.Set(q,"edge",line); return self.rotate_edge(q);
+    }
+
+    fn knife(op:json) -> string {
+        let bad=j.fields(op,"op part path through"); if (bad!="") { return bad; }
+        if (Json.Has(op,"through") && Json.Type(Json.Get(op,"through"))!="bool") { return "through must be a boolean"; }
+        let path=Json.Get(op,"path"); let size=Json.Len(path);
+        if (Json.Type(path)!="array" || size<2 || size>4096 || self.mesh.tcount()>32000000/size) {
+            return "expected an ordered path of 2..4096 vertex IDs or [a,b,factor] hits within the work limit";
+        }
+        let n=self.mesh.vcount();
+        let original_edges=ix.index(self.mesh);
+        let hits:List<KnifeHit> = List.New();
+        let seen_edges:Map<int64,bool> = Map.New();
+        for i in 0..size {
+            let raw=j.row(path,i);
+            let kind=Json.Type(raw);
+            if (kind=="array") {
+                if (Json.Len(raw)!=3) { return "invalid edge hit at "+j.at(i)+": expected [a,b,factor]"; }
+                let ea=j.row(raw,0); let eb=j.row(raw,1); let ef=j.row(raw,2);
+                if (!j.integer(ea,0,n-1) || !j.integer(eb,0,n-1)) { return "invalid edge endpoints at "+j.at(i); }
+                let a=Json.AsI64(ea) as int32; let b=Json.AsI64(eb) as int32;
+                if (a==b) { return "edge endpoints must differ at "+j.at(i); }
+                if (!j.number(ef)) { return "invalid edge factor at "+j.at(i); }
+                let t=Json.AsF64(ef);
+                if (!(t>0 && t<1)) { return "edge hit factor must be in (0,1) at "+j.at(i); }
+                if (original_edges.corner(a,b)<0 && original_edges.corner(b,a)<0) {
+                    return "edge hit references a missing or non-manifold edge at "+j.at(i);
+                }
+                var lo=a; var hi=b; if (lo>hi) { let swap=lo; lo=hi; hi=swap; }
+                let key=lo as int64*2147483648+hi as int64;
+                if (seen_edges.Has(key)) { return "duplicate edge hit at "+j.at(i); }
+                seen_edges.Set(key,true);
+                hits.Push(new KnifeHit { edge:true, a:a, b:b, t:t, id:-1 });
+            } else if (kind=="int") {
+                if (!j.integer(raw,0,n-1)) { return "invalid vertex hit at "+j.at(i); }
+                hits.Push(new KnifeHit { edge:false, a:-1, b:-1, t:0, id:Json.AsI64(raw) as int32 });
+            } else {
+                return "path point at "+j.at(i)+" must be a vertex ID or [a,b,factor]";
+            }
+        }
+        let through=j.flag(op,"through");
+        let base=self.mesh.clone();
+        let extras:List<List<EdgePair>> = List.New();
+        if (through) {
+            for i in 0..hits.Len() {
+                let h=hits.Get(i);
+                if (h.edge) { extras.Push(self.coincident(base,h.a,h.b)); }
+                else { extras.Push(List.New()); }
+            }
+        }
+        let done_extra:Map<int64,bool> = Map.New();
+        let ids:List<int32> = List.New(); let line=Json.Array(); let cut_ids=Json.Array();
+        var layers=0;
+        for i in 0..hits.Len() {
+            let h=hits.Get(i);
+            if (h.edge) {
+                let why=self.split(h.a,h.b,h.t); if (why!="") { return j.at(i)+": "+why; }
+                let id=self.mesh.vcount()-1;
+                ids.Push(id); Json.Push(line,j.idx(id)); Json.Push(cut_ids,j.idx(id));
+                layers+=1;
+                if (through) {
+                    let extra=extras.Get(i);
+                    for k in 0..extra.Len() {
+                        let e=extra.Get(k);
+                        var lo=e.a; var hi=e.b; if (lo>hi) { let sw=lo; lo=hi; hi=sw; }
+                        let key=lo as int64*2147483648+hi as int64;
+                        if (done_extra.Has(key)) { continue; }
+                        let current=ix.index(self.mesh);
+                        if (current.corner(e.a,e.b)<0 && current.corner(e.b,e.a)<0) { continue; }
+                        let pa=base.pt(h.a); let pb=base.pt(h.b);
+                        let pu=base.pt(e.a); let pv=base.pt(e.b);
+                        var local_t=h.t;
+                        if (core.vLen(core.vSub(pu,pa))>1e-9) { local_t=1.0-h.t; }
+                        let extra_why=self.split(e.a,e.b,local_t);
+                        if (extra_why=="") {
+                            let eid=self.mesh.vcount()-1;
+                            Json.Push(cut_ids,j.idx(eid)); layers+=1; done_extra.Set(key,true);
+                        }
+                    }
+                }
+            } else {
+                ids.Push(h.id); Json.Push(line,j.idx(h.id));
+            }
+        }
+        let edges=ix.index(self.mesh);
+        for i in 1..size {
+            let a=ids.Get(i-1); let b=ids.Get(i);
+            if (a==b || (edges.corner(a,b)<0 && edges.corner(b,a)<0)) { return "path skips a face crossing at "+j.at(i); }
+        }
+        self.receipt=Json.Object();
+        Json.Set(self.receipt,"vertices",line);
+        Json.Set(self.receipt,"through",Json.FromBool(through));
+        if (through) { Json.Set(self.receipt,"cut_vertices",cut_ids); Json.Set(self.receipt,"layers",j.idx(layers)); }
+        return "";
+    }
+
+    fn bevel(op:json) -> string {
+        let bad=j.fields(op,"op part edge width profile segments"); if (bad!="") { return bad; }
+        let e=sel.indices(Json.Get(op,"edge"),self.mesh.vcount());
+        if (e.error!="" || e.ids.Len()!=2 || !j.number(Json.Get(op,"width"))) { return "choose a manifold edge and width"; }
+        let width=Json.AsF64(Json.Get(op,"width")); var count=1; var profile=0.0;
+        if (Json.Has(op,"segments")) { count=j.get_int(op,"segments",0); }
+        if (Json.Has(op,"profile")) {
+            if (!j.number(Json.Get(op,"profile"))) { return "expected profile amount"; }
+            profile=Json.AsF64(Json.Get(op,"profile"));
+        }
+        if (width<=0 || count<1 || count>64 || profile<0 || profile>1 || (profile>0 && count<2)) {
+            return "expected positive width, 1..64 segments and profile 0..1 (nonzero requires 2+ segments)";
+        }
+        let old=self.mesh.clone(); let edges=ix.index(old);
+        let a=e.ids.Get(0); let b=e.ids.Get(1); let x=edges.corner(a,b); let y=edges.corner(b,a);
+        if (x<0 || y<0) { return "bevel needs two oriented faces"; }
+        let c=old.tris.Get(ix.prev_corner(x)); let d=old.tris.Get(ix.prev_corner(y));
+        let axis=core.vNorm(core.vSub(old.pt(b),old.pt(a)));
+        let hc=core.vLen(core.vCross(axis,core.vSub(old.pt(c),old.pt(a))));
+        let hd=core.vLen(core.vCross(axis,core.vSub(old.pt(d),old.pt(a))));
+        if (c==d || width>=hc || width>=hd) { return "bevel would cross an opposite corner"; }
+        let left=width/hc; let right=width/hd;
+        self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        for i in 0..old.tris.Len() {
+            if (i/3==x/3 || i/3==y/3) { continue; }
+            self.mesh.tris.Push(old.tris.Get(i));
+            if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(i),old.uvv.Get(i)); }
+        }
+        let starts=[a,b,b,a]; let ends=[c,c,d,d]; let ratios=[left,left,right,right];
+        let ids:List<int32> = List.New();
+        for i in 0..4 {
+            let u=starts.Get(i); let v=ends.Get(i); let t=ratios.Get(i);
+            if (edges.corner(u,v)== -2 || edges.corner(v,u)== -2) { return "invalid adjacent edge"; }
+            if (edges.corner(u,v)>=0 && edges.corner(v,u)>=0) {
+                let why=self.split(u,v,t); if (why!="") { return why; }
+                ids.Push(self.mesh.vcount()-1);
+            } else { ids.Push(self.between(u,v,t)); }
+        }
+        self.mesh.add_tri(ids.Get(0),ids.Get(1),c); self.mesh.add_tri(ids.Get(2),ids.Get(3),d);
+        if (old.has_uv) {
+            for i in 0..2 {
+                var start=x; var t=left; if (i==1) { start=y; t=right; }
+                let last=ix.prev_corner(start);
+                for k in 0..2 {
+                    var corner=start; if (k==1) { corner=ix.next_corner(start); }
+                    self.mesh.add_corner_uv((1-t)*old.uvu.Get(corner)+t*old.uvu.Get(last),(1-t)*old.uvv.Get(corner)+t*old.uvv.Get(last));
+                }
+                self.mesh.add_corner_uv(old.uvu.Get(last),old.uvv.Get(last));
+            }
+        }
+        self.receipt=Json.Object(); Json.Set(self.receipt,"first_bevel_face",j.idx(self.mesh.tcount()));
+        var u=ids.Get(0); var v=ids.Get(1);
+        for k in 1..count+1 {
+            let t=fraction(k,count); let prev=fraction(k-1,count);
+            var p=ids.Get(3); var q=ids.Get(2);
+            if (k<count) {
+                p=self.between(ids.Get(0),ids.Get(3),t); q=self.between(ids.Get(1),ids.Get(2),t);
+                let amount=2*t*(1-t)*profile;
+                self.mesh.set_pt(p,core.vLerp(self.mesh.pt(p),old.pt(a),amount));
+                self.mesh.set_pt(q,core.vLerp(self.mesh.pt(q),old.pt(b),amount));
+            }
+            self.quad(u,p,q,v,prev,0,t,1);
+            self.mesh.add_tri(u,a,p); self.mesh.add_tri(b,v,q);
+            if (self.mesh.has_uv) {
+                self.mesh.add_corner_uv(prev,1); self.mesh.add_corner_uv(0.5,0); self.mesh.add_corner_uv(t,1);
+                self.mesh.add_corner_uv(0.5,0); self.mesh.add_corner_uv(prev,1); self.mesh.add_corner_uv(t,1);
+            }
+            u=p; v=q;
+        }
+        return "";
+    }
+
+    fn dissolve(op:json) -> string {
+        let bad=j.fields(op,"op part vertex edge angle"); if (bad!="") { return bad; }
+        let has_vertex=Json.Has(op,"vertex"); let has_edge=Json.Has(op,"edge");
+        if (has_vertex==has_edge) { return "choose a vertex or an edge to dissolve"; }
+        var angle=1.0;
+        if (Json.Has(op,"angle")) {
+            if (!j.number(Json.Get(op,"angle"))) { return "expected angle in degrees"; }
+            angle=Json.AsF64(Json.Get(op,"angle"));
+        }
+        if (angle<0 || angle>90) { return "expected a 0..90 degree angle limit"; }
+        if (has_edge) {
+            let e=sel.indices(Json.Get(op,"edge"),self.mesh.vcount());
+            if (e.error!="" || e.ids.Len()!=2) { return "edge dissolve expects two distinct vertex IDs"; }
+            let a=e.ids.Get(0); let b=e.ids.Get(1);
+            let edges=ix.index(self.mesh);
+            let x=edges.corner(a,b); let y=edges.corner(b,a);
+            if (x<0 || y<0) { return "edge dissolve requires an interior manifold edge"; }
+            if (x/3==y/3) { return "edge dissolve requires two incident faces"; }
+            if (core.vDot(self.mesh.fnormal(x/3),self.mesh.fnormal(y/3))+1e-12 < Math.Cos(angle*core.deg2rad())) {
+                return "dissolve angle exceeded";
+            }
+            let q=Json.Object(); Json.Set(q,"op",Json.FromString("mesh.rotate_edge"));
+            Json.Set(q,"part",Json.Get(op,"part")); Json.Set(q,"edge",Json.Get(op,"edge"));
+            let why=self.rotate_edge(q); if (why!="") { return why; }
+            let new_edge=Json.Get(self.receipt,"edge");
+            let removed=Json.Array(); Json.Push(removed,j.idx(a)); Json.Push(removed,j.idx(b));
+            Json.Set(self.receipt,"dissolved_edge",removed);
+            Json.Set(self.receipt,"new_edge",new_edge);
+            Json.Set(self.receipt,"angle",Json.FromF64(angle));
+            return "";
+        }
+        let v=j.get_int(op,"vertex",-1);
+        if (v<0 || v>=self.mesh.vcount()) { return "choose a vertex and a 0..90 degree angle limit"; }
+        let old=self.mesh.clone(); let edges=ix.index(old); var start = -1; var count=0;
+        for i in 0..old.tris.Len() {
+            if (old.tris.Get(i)==v) { count+=1; start=i; }
+        }
+        if (count<3 || count>2048) { return "expected a closed fan with 3..2048 edges"; }
+        var c=start; var axis=core.v3(0,0,0);
+        let ring:List<int32> = List.New(); let corners:Map<int32,int32> = Map.New();
+        for k in 0..count {
+            let next=ix.next_corner(c); let x=old.tris.Get(next); let y=old.tris.Get(ix.prev_corner(c));
+            let d=edges.corner(v,y);
+            if (d<0 || corners.Has(x)) { return "expected one closed manifold fan"; }
+            if (ix.seam(old,c,d) || ix.seam(old,ix.prev_corner(c),ix.next_corner(d))) { return "cannot dissolve across a UV seam"; }
+            if (core.vDot(old.fnormal(c/3),old.fnormal(d/3))+1e-12<Math.Cos(angle*core.deg2rad())) { return "dissolve angle exceeded"; }
+            axis=core.vAdd(axis,old.fnormal(c/3));
+            ring.Push(x); corners.Set(x,next); c=d;
+        }
+        if (c!=start) { return "inconsistent fan winding"; }
+        let tris=ix.triangulate(old,ring,core.vNorm(axis));
+        if (tris.Len()==0) { return "cannot retriangulate fan"; }
+        for i in 0..tris.Len() {
+            let id=tris.Get(i); self.mesh.tris.Push(id);
+            if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(corners.Get(id)),old.uvv.Get(corners.Get(id))); }
+        }
+        let q=Json.Object(); let vertices=Json.Array(); Json.Push(vertices,j.idx(v)); Json.Set(q,"vertices",vertices);
+        return self.compact(q,false);
+    }
+
+    fn cap_plane(on:List<bool>,axis:core.V3) -> string {
+        let boundary=ix.index(self.mesh); let next:Map<int32,int32> = Map.New();
+        let ids:List<int32> = List.New();
+        for i in 0..self.mesh.tris.Len() {
+            let a=self.mesh.tris.Get(i); let b=self.mesh.tris.Get(ix.next_corner(i));
+            if (!on.Get(a) || !on.Get(b) || boundary.corner(b,a)!= -1) { continue; }
+            if (next.Has(b)) { return "branching plane boundary"; }
+            next.Set(b,a); ids.Push(b);
+        }
+        if (ids.Len()==0) { return "no plane boundary to cap"; }
+        let seen:Map<int32,bool> = Map.New();
+        var loops=0;
+        for i in 0..ids.Len() {
+            let start=ids.Get(i); if (seen.Has(start)) { continue; }
+            let path:List<int32> = List.New(); var v=start;
+            let p=self.mesh.pt(start); var size=0.0;
+            while (!seen.Has(v)) {
+                if (!next.Has(v)) { return "open plane section cannot be capped"; }
+                seen.Set(v,true); path.Push(v);
+                size=Math.Max(size,core.vLen(core.vSub(self.mesh.pt(v),p))); v=next.Get(v);
+            }
+            if (v!=start || path.Len()<3 || size<=1e-15) { return "invalid plane loop"; }
+            let rows=ix.triangulate(self.mesh,path,axis);
+            if (rows.Len()==0) { return "cannot cap a nested, invalid or oversized section"; }
+            let x=core.vNorm(core.vSub(self.mesh.pt(path.Get(1)),p)); let y=core.vCross(axis,x);
+            for k in 0..rows.Len() {
+                let id=rows.Get(k); self.mesh.tris.Push(id);
+                if (self.mesh.has_uv) {
+                    let delta=core.vSub(self.mesh.pt(id),p);
+                    self.mesh.add_corner_uv(0.5+0.5*core.vDot(delta,x)/size,0.5+0.5*core.vDot(delta,y)/size);
+                }
+            }
+            loops+=1;
+        }
+        Json.Set(self.receipt,"caps",j.idx(loops)); return "";
+    }
+
+    fn bisect(op:json) -> string {
+        let spec=bisect_plane(op); if (!spec.ok) { return spec.error; }
+        let point=spec.point; let axis=spec.normal; let mode=spec.mode;
+        let old=self.mesh.clone(); let distance:List<float64> = List.New(); let on:List<bool> = List.New();
+        let removed=Json.Array(); var positive=false; var negative=false;
+        for i in 0..old.vcount() {
+            var d=core.vDot(axis,core.vSub(old.pt(i),point));
+            if (Math.Abs(d)<1e-10) { d=0; }
+            if (d<0) { negative=true; if (mode!="both") { Json.Push(removed,j.idx(i)); } }
+            if (d>0) { positive=true; }
+            distance.Push(d); on.Push(d==0);
+        }
+        if (!positive || !negative) { return "plane does not divide the mesh"; }
+        self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        let crossings:Map<int64,int32> = Map.New();
+        for f in 0..old.tcount() {
+            var passes=1;
+            if (mode=="both") {
+                for k in 0..3 { if (distance.Get(old.tris.Get(3*f+k))<0) { passes=2; break; } }
+            }
+            for pass in 0..passes {
+                var sign=1.0; if (pass==1) { sign = -1.0; }
+                let ids:List<int32> = List.New(); let us:List<float64> = List.New(); let vs:List<float64> = List.New();
+                for k in 0..3 {
+                    let c=3*f+k; let d=ix.next_corner(c); let a=old.tris.Get(c); let b=old.tris.Get(d);
+                    let x=distance.Get(a); let y=distance.Get(b);
+                    if (x*sign>=0) {
+                        ids.Push(a);
+                        if (old.has_uv) { us.Push(old.uvu.Get(c)); vs.Push(old.uvv.Get(c)); }
+                    }
+                    if (x*y<0) {
+                        var edge=ix.key(a,b); if (b<a) { edge=ix.key(b,a); }
+                        let t=x/(x-y);
+                        if (!crossings.Has(edge)) { crossings.Set(edge,self.between(a,b,t)); on.Push(true); }
+                        ids.Push(crossings.Get(edge));
+                        if (old.has_uv) {
+                            us.Push((1-t)*old.uvu.Get(c)+t*old.uvu.Get(d));
+                            vs.Push((1-t)*old.uvv.Get(c)+t*old.uvv.Get(d));
+                        }
+                    }
+                }
+                if (ids.Len()<3) { continue; }
+                for i in 1..ids.Len()-1 {
+                    self.mesh.add_tri(ids.Get(0),ids.Get(i),ids.Get(i+1));
+                    if (old.has_uv) {
+                        self.mesh.add_corner_uv(us.Get(0),vs.Get(0)); self.mesh.add_corner_uv(us.Get(i),vs.Get(i));
+                        self.mesh.add_corner_uv(us.Get(i+1),vs.Get(i+1));
+                    }
+                }
+            }
+        }
+        if (j.flag(op,"cap")) {
+            let why=self.cap_plane(on,core.vMul(axis,-1)); if (why!="") { return why; }
+        }
+        if (mode!="both") {
+            let q=Json.Object(); Json.Set(q,"vertices",removed); return self.compact(q,false);
+        }
+        return "";
+    }
+
+    fn shell(op:json,mirror:bool) -> string {
+        var keys="op part thickness offset";
+        if (mirror) { keys="op part axis origin tolerance copy_weights point normal clamp"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        var origin=0.0; var tol=1e-7; var thickness=0.0; var offset=0.0;
+        var plane_point=core.v3(0,0,0); var plane_normal=core.v3(0,0,1); var clamp=true;
+        if (mirror) {
+            if (Json.Has(op,"clamp")) {
+                if (Json.Type(Json.Get(op,"clamp"))!="bool") { return "clamp must be a boolean"; }
+                clamp=j.flag(op,"clamp");
+            }
+            let has_axis=Json.Has(op,"axis"); let has_point=Json.Has(op,"point"); let has_normal=Json.Has(op,"normal");
+            if (has_axis && (has_point || has_normal)) { return "choose axis/origin or point/normal for the mirror plane"; }
+            if (has_axis) {
+                self.mirror=j.text(op,"axis");
+                if (self.mirror!="x" && self.mirror!="y" && self.mirror!="z") { return "axis must be x, y or z"; }
+                if (Json.Has(op,"origin")) {
+                    if (!j.number(Json.Get(op,"origin"))) { return "expected origin"; }
+                    origin=Json.AsF64(Json.Get(op,"origin"));
+                }
+                if (self.mirror=="x") { plane_point=core.v3(origin,0,0); plane_normal=core.v3(1,0,0); }
+                else if (self.mirror=="y") { plane_point=core.v3(0,origin,0); plane_normal=core.v3(0,1,0); }
+                else { plane_point=core.v3(0,0,origin); plane_normal=core.v3(0,0,1); }
+            } else {
+                if (!has_point || !has_normal) { return "provide axis/origin or point and normal for the mirror plane"; }
+                if (!j.vector(Json.Get(op,"point"),3) || !j.vector(Json.Get(op,"normal"),3)) {
+                    return "expected XYZ plane point and normal";
+                }
+                plane_point=j.point(Json.Get(op,"point"));
+                let given=core.vNorm(j.point(Json.Get(op,"normal")));
+                if (core.vLen(given)<0.5) { return "mirror plane normal must be nonzero"; }
+                plane_normal=given; self.mirror="plane";
+            }
+            self.mirror_normal=core.v3(plane_normal.x,plane_normal.y,plane_normal.z);
+            self.mirror_point=core.v3(plane_point.x,plane_point.y,plane_point.z);
+            if (Json.Has(op,"tolerance")) {
+                if (!j.number(Json.Get(op,"tolerance")) || Json.AsF64(Json.Get(op,"tolerance"))<0) { return "expected nonnegative tolerance"; }
+                tol=Json.AsF64(Json.Get(op,"tolerance"));
+            }
+            if (Json.Has(op,"copy_weights") && Json.Type(Json.Get(op,"copy_weights"))!="bool") { return "copy_weights must be a boolean"; }
+            if (self.bound && !j.flag(op,"copy_weights")) { return "symmetry requires explicit copy_weights:true on a bound part"; }
+        } else {
+            if (!j.number(Json.Get(op,"thickness"))) { return "expected positive thickness"; }
+            thickness=Json.AsF64(Json.Get(op,"thickness"));
+            if (Json.Has(op,"offset")) {
+                if (!j.number(Json.Get(op,"offset"))) { return "expected offset"; }
+                offset=Json.AsF64(Json.Get(op,"offset"));
+            }
+            if (thickness<=0 || Math.Abs(offset)>1) { return "expected positive thickness and offset -1..1"; }
+        }
+        let old=self.mesh.clone(); let edges=ix.index(old);
+        if (mirror) {
+            if (old.vcount()>500000 || old.tcount()>1000000) { return "symmetry exceeds the mesh size limit"; }
+            let ids:List<int32> = List.New();
+            var positive_count=0; var negative_count=0;
+            for i in 0..old.vcount() {
+                let d=core.vDot(core.vSub(old.pt(i),plane_point),plane_normal);
+                if (Math.Abs(d)>tol) {
+                    if (d>0) { positive_count+=1; } else { negative_count+=1; }
+                }
+            }
+            if (positive_count==0 && negative_count==0) { return "all vertices lie on the mirror plane"; }
+            var side=1.0; if (negative_count>positive_count) { side = -1.0; }
+            var snapped=0; var clamped=0;
+            for i in 0..old.vcount() {
+                let p=old.pt(i);
+                let d=core.vDot(core.vSub(p,plane_point),plane_normal);
+                if (Math.Abs(d)<=tol) {
+                    self.mesh.set_pt(i,core.vSub(p,core.vMul(plane_normal,d)));
+                    ids.Push(i); snapped+=1; continue;
+                }
+                if (side*d<0) {
+                    if (!clamp) { return "symmetry requires a single half mesh; bisect first"; }
+                    self.mesh.set_pt(i,core.vSub(p,core.vMul(plane_normal,d)));
+                    ids.Push(i); clamped+=1; continue;
+                }
+                let q=self.reflect_point(p);
+                let id=self.between(i,i,0); ids.Push(id); self.mesh.set_pt(id,q);
+            }
+            let coplanar:List<bool> = List.New(); var coplanar_count=0;
+            for f in 0..old.tcount() {
+                for k in 0..3 {
+                    let c=3*f+k; let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c));
+                    if (edges.corner(a,b)!=c || edges.corner(b,a)== -2) { return "expected an oriented manifold mesh"; }
+                }
+                let a0=old.tris.Get(3*f); let a1=old.tris.Get(3*f+1); let a2=old.tris.Get(3*f+2);
+                let flat=ids.Get(a0)==a0 && ids.Get(a1)==a1 && ids.Get(a2)==a2;
+                coplanar.Push(flat); if (flat) { coplanar_count+=1; }
+            }
+            if (coplanar_count==old.tcount()) { return "all faces lie on the mirror plane"; }
+            self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+            for f in 0..old.tcount() {
+                if (coplanar.Get(f)) { continue; }
+                for k in 0..3 {
+                    let c=3*f+k; self.mesh.tris.Push(old.tris.Get(c));
+                    if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(c),old.uvv.Get(c)); }
+                }
+            }
+            let order=[0,2,1]; var mirrored=0;
+            for f in 0..old.tcount() {
+                if (coplanar.Get(f)) { continue; }
+                for k in 0..3 {
+                    let c=3*f+order.Get(k); let a=old.tris.Get(c);
+                    self.mesh.tris.Push(ids.Get(a));
+                    if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(c),old.uvv.Get(c)); }
+                }
+                mirrored+=1;
+            }
+            Json.Set(self.receipt,"joined_vertices",j.idx(snapped+clamped));
+            Json.Set(self.receipt,"on_plane_vertices",j.idx(snapped));
+            Json.Set(self.receipt,"clamped_vertices",j.idx(clamped));
+            Json.Set(self.receipt,"removed_plane_faces",j.idx(coplanar_count));
+            Json.Set(self.receipt,"mirrored_faces",j.idx(mirrored));
+            Json.Set(self.receipt,"walls",j.idx(0));
+            return "";
+        }
+        let normals=surface.normals(old); let ids:List<int32> = List.New();
+        var snapped=0;
+        for i in 0..old.vcount() {
+            let p=old.pt(i);
+            let normal=normals.Get(i);
+            if (core.vLen(normal)<0.5) { return "solidify requires a valid normal on every vertex"; }
+            let id=self.between(i,i,0); ids.Push(id);
+            self.mesh.set_pt(i,core.vAdd(p,core.vMul(normal,0.5*(1+offset)*thickness)));
+            self.mesh.set_pt(id,core.vAdd(p,core.vMul(normal,0.5*(offset-1)*thickness)));
+        }
+        let order=[0,2,1]; let sides:List<int32> = List.New();
+        for f in 0..old.tcount() {
+            for k in 0..3 {
+                let c=3*f+order.Get(k); let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c));
+                if (edges.corner(a,b)!=c || edges.corner(b,a)== -2) { return "expected an oriented manifold mesh"; }
+                if (edges.corner(b,a)<0) { sides.Push(c); }
+                self.mesh.tris.Push(ids.Get(a));
+                if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(c),old.uvv.Get(c)); }
+            }
+        }
+        if (sides.Len()==0) { return "solidify needs an open boundary"; }
+        for i in 0..sides.Len() {
+            let c=sides.Get(i); let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c));
+            self.quad(b,a,ids.Get(a),ids.Get(b),fraction(i,sides.Len()),0,fraction(i+1,sides.Len()),1);
+        }
+        Json.Set(self.receipt,"joined_vertices",j.idx(snapped)); Json.Set(self.receipt,"walls",j.idx(sides.Len()));
+        return "";
+    }
+
+    fn subdivide(op:json) -> string {
+        let bad=j.fields(op,"op part levels boundary creases corner_sharpness display_levels crease_weight"); if (bad!="") { return bad; }
+        var steps=1; if (Json.Has(op,"levels")) { steps=j.get_int(op,"levels",0); }
+        if (steps<1 || steps>5) { return "expected levels 1..5"; }
+        var display=steps;
+        if (Json.Has(op,"display_levels")) {
+            if (!j.integer(Json.Get(op,"display_levels"),1,5)) { return "expected display_levels 1..5"; }
+            display=j.get_int(op,"display_levels",steps);
+        }
+        let boundary=j.text(op,"boundary");
+        if (Json.Has(op,"boundary") && boundary!="fixed" && boundary!="smooth") { return "boundary must be fixed or smooth"; }
+        var cw=1.0;
+        if (Json.Has(op,"crease_weight")) {
+            if (!j.number(Json.Get(op,"crease_weight"))) { return "crease_weight must be 0..1"; }
+            cw=Json.AsF64(Json.Get(op,"crease_weight"));
+            if (cw<0.0 || cw>1.0) { return "crease_weight must be 0..1"; }
+        }
+        var sharp:Map<string,float64> = Map.New();
+        var creaseCount=0;
+        if (Json.Has(op,"creases")) {
+            let creases=ix.rails(self.mesh,Json.Get(op,"creases"),ix.index(self.mesh),false);
+            if (creases.error!="") { return creases.error; }
+            creaseCount=creases.a.Len();
+            for k in 0..creases.a.Len() {
+                let a=creases.a.Get(k); let b=creases.b.Get(k);
+                let key=subdiv_edge_key(a,b);
+                var prev=0.0; if (sharp.Has(key)) { prev=sharp.Get(key); }
+                if (cw>prev) { sharp.Set(key,cw); }
+            }
+        }
+        let corners:Map<int32,float64> = Map.New();
+        var cornerCount=0;
+        if (Json.Has(op,"corner_sharpness")) {
+            let rows=Json.Get(op,"corner_sharpness");
+            if (Json.Type(rows)!="array") { return "corner_sharpness must be an array of [vertex, weight]"; }
+            for i in 0..Json.Len(rows) {
+                let row=j.row(rows,i);
+                if (Json.Type(row)!="array" || Json.Len(row)!=2) { return "corner_sharpness must be an array of [vertex, weight]"; }
+                let vid=Json.Get(row,"[0]"); let wv=Json.Get(row,"[1]");
+                if (!j.integer(vid,0,self.mesh.vcount()-1) || !j.number(wv)) { return "corner_sharpness needs an in-range vertex and numeric weight"; }
+                let wf=Json.AsF64(wv);
+                if (wf<0.0 || wf>1.0) { return "corner sharpness weight must be 0..1"; }
+                let id=Json.AsI64(vid) as int32;
+                var prev=0.0; if (corners.Has(id)) { prev=corners.Get(id); }
+                if (wf>prev) { corners.Set(id,wf); if (prev<=0.0) { cornerCount+=1; } }
+            }
+        }
+        let cageV=self.mesh.vcount(); let cageF=self.mesh.tcount();
+        let pattern=[0,3,5,3,1,4,5,4,2,3,4,5];
+        for step in 0..steps {
+            let old=self.mesh.clone();
+            if (old.tcount()>1000000) { return "subdivision exceeds four million faces"; }
+            let edges=ix.index(old); let mid=ix.edges();
+            let adj=sel.adjacency(old); let hard:List<List<int32>> = List.New(); let hardW:List<List<float64>> = List.New();
+            let fixed:List<bool> = List.New();
+            for i in 0..old.vcount() { hard.Push(List.New()); hardW.Push(List.New()); fixed.Push(false); }
+            let nextSharp:Map<string,float64> = Map.New();
+            for c in 0..old.tris.Len() {
+                let a=old.tris.Get(c); let b=old.tris.Get(ix.next_corner(c)); let other=edges.corner(b,a);
+                if (edges.corner(a,b)!=c || other== -2) { return "subdivision needs consistently wound manifold edges"; }
+                if (mid.corner(a,b)>=0) { continue; }
+                let key=subdiv_edge_key(a,b);
+                var w=0.0;
+                if (other<0) { w=1.0; }
+                else if (sharp.Has(key)) { w=sharp.Get(key); }
+                let id=self.between(a,b,0.5);
+                mid.add(a,b,id); mid.add(b,a,id);
+                if (other<0 || w>0.0) {
+                    hard.Get(a).Push(b); hardW.Get(a).Push(w);
+                    hard.Get(b).Push(a); hardW.Get(b).Push(w);
+                    if (other<0) {
+                        if (boundary!="smooth") { fixed.Set(a,true); fixed.Set(b,true); }
+                    } else {
+                        nextSharp.Set(key,w);
+                        nextSharp.Set(subdiv_edge_key(a,id),w);
+                        nextSharp.Set(subdiv_edge_key(id,b),w);
+                    }
+                }
+                if (other>=0) {
+                    let p=old.pt(old.tris.Get(ix.prev_corner(c))); let q=old.pt(old.tris.Get(ix.prev_corner(other)));
+                    let smooth=core.vLerp(self.mesh.pt(id),core.vLerp(p,q,0.5),0.25);
+                    if (w>0.0) { self.mesh.set_pt(id,core.vLerp(smooth,self.mesh.pt(id),w)); }
+                    else { self.mesh.set_pt(id,smooth); }
+                }
+            }
+            for i in 0..old.vcount() {
+                let links=adj.Get(i); let n=links.Len(); let pins=hard.Get(i); let pinW=hardW.Get(i);
+                if (n<2 || fixed.Get(i)) { continue; }
+                let ox=old.x.Get(i); let oy=old.y.Get(i); let oz=old.z.Get(i);
+                var sx=ox; var sy=oy; var sz=oz;
+                if (n>=2) {
+                    var sumx=0.0; var sumy=0.0; var sumz=0.0;
+                    for k in 0..n {
+                        let lk=links.Get(k);
+                        sumx+=old.x.Get(lk); sumy+=old.y.Get(lk); sumz+=old.z.Get(lk);
+                    }
+                    let inv=1.0/(n as float64);
+                    var weight=0.375; if (n==3) { weight=0.5625; }
+                    sx=ox+(sumx*inv-ox)*weight;
+                    sy=oy+(sumy*inv-oy)*weight;
+                    sz=oz+(sumz*inv-oz)*weight;
+                }
+                var px=sx; var py=sy; var pz=sz;
+                if (pins.Len()==2) {
+                    let p0=pins.Get(0); let p1=pins.Get(1);
+                    let mx=(old.x.Get(p0)+old.x.Get(p1))*0.5;
+                    let my=(old.y.Get(p0)+old.y.Get(p1))*0.5;
+                    let mz=(old.z.Get(p0)+old.z.Get(p1))*0.5;
+                    let cx=ox+(mx-ox)*0.25; let cy=oy+(my-oy)*0.25; let cz=oz+(mz-oz)*0.25;
+                    let wavg=(pinW.Get(0)+pinW.Get(1))*0.5;
+                    px=sx+(cx-sx)*wavg; py=sy+(cy-sy)*wavg; pz=sz+(cz-sz)*wavg;
+                } else if (pins.Len()>=3) {
+                    var wmax=0.0;
+                    for k in 0..pinW.Len() { if (pinW.Get(k)>wmax) { wmax=pinW.Get(k); } }
+                    px=sx+(ox-sx)*wmax; py=sy+(oy-sy)*wmax; pz=sz+(oz-sz)*wmax;
+                }
+                if (corners.Has(i)) {
+                    let cwt=corners.Get(i);
+                    px=px+(ox-px)*cwt; py=py+(oy-py)*cwt; pz=pz+(oz-pz)*cwt;
+                }
+                self.mesh.set_pt(i,core.v3(px,py,pz));
+            }
+            self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+            for f in 0..old.tcount() {
+                for k in 0..12 {
+                    let corner=pattern.Get(k); let u=3*f+corner%3; let v=ix.next_corner(u);
+                    let a=old.tris.Get(u); let b=old.tris.Get(v);
+                    if (corner<3) {
+                        self.mesh.tris.Push(a);
+                        if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(u),old.uvv.Get(u)); }
+                    } else {
+                        self.mesh.tris.Push(mid.corner(a,b));
+                        if (old.has_uv) { self.mesh.add_corner_uv((old.uvu.Get(u)+old.uvu.Get(v))*0.5,(old.uvv.Get(u)+old.uvv.Get(v))*0.5); }
+                    }
+                }
+            }
+            sharp=nextSharp;
+        }
+        Json.Set(self.receipt,"levels",j.idx(steps));
+        Json.Set(self.receipt,"display_levels",j.idx(display));
+        Json.Set(self.receipt,"cage_levels",j.idx(steps));
+        Json.Set(self.receipt,"cage_vertices",j.idx(cageV));
+        Json.Set(self.receipt,"cage_faces",j.idx(cageF));
+        Json.Set(self.receipt,"output_vertices",j.idx(self.mesh.vcount()));
+        Json.Set(self.receipt,"crease_edges",j.idx(creaseCount));
+        Json.Set(self.receipt,"sharp_corners",j.idx(cornerCount));
+        if (Json.Has(op,"boundary")) { Json.Set(self.receipt,"boundary",Json.FromString(boundary)); }
+        return "";
+    }
+
+    fn split(a:int32,b:int32,t:float64) -> string {
+        let added=self.between(a,b,t);
+        let end=self.mesh.tcount(); var count=0;
+        for f in 0..end {
+            for k in 0..3 {
+                let u=3*f+k; let v=3*f+(k+1)%3; let z=3*f+(k+2)%3;
+                let x=self.mesh.tris.Get(u); let y=self.mesh.tris.Get(v);
+                if (!((x==a && y==b) || (x==b && y==a))) { continue; }
+                count+=1;
+                self.mesh.add_tri(added,y,self.mesh.tris.Get(z));
+                self.mesh.tris.Set(v,added);
+                if (self.mesh.has_uv) {
+                    var alpha=t; if (x!=a) { alpha=1-t; }
+                    let su=(1-alpha)*self.mesh.uvu.Get(u)+alpha*self.mesh.uvu.Get(v);
+                    let sv=(1-alpha)*self.mesh.uvv.Get(u)+alpha*self.mesh.uvv.Get(v);
+                    self.mesh.add_corner_uv(su,sv);
+                    self.mesh.add_corner_uv(self.mesh.uvu.Get(v),self.mesh.uvv.Get(v));
+                    self.mesh.add_corner_uv(self.mesh.uvu.Get(z),self.mesh.uvv.Get(z));
+                    self.mesh.uvu.Set(v,su); self.mesh.uvv.Set(v,sv);
+                }
+                break;
+            }
+        }
+        if (count<1 || count>2) { return "expected a boundary or manifold edge"; }
+        Json.Set(self.receipt,"new_vertex",j.idx(added));
+        Json.Set(self.receipt,"first_new_face",j.idx(end)); return "";
+    }
+
+    // Directed edge [remove, keep]. Move only the last vertex into the gap
+    // and record its new index; no global renumbering or spatial re-binding.
+    fn collapse(a:int32,b:int32) -> string {
+        let last=self.mesh.vcount()-1;
+        if (last<3) { return "too few vertices"; }
+        if (self.bound && (self.skin.locks.Get(a) || self.skin.locks.Get(last))) {
+            return "cannot remove or renumber a locked vertex";
+        }
+        let old=self.mesh.clone();
+        self.mesh.set_pt(a,old.pt(last));
+        self.mesh.x.Remove(last); self.mesh.y.Remove(last); self.mesh.z.Remove(last);
+        if (self.bound) {
+            self.skin.weights.Set(a,self.skin.weights.Get(last).clone());
+            self.skin.locks.Set(a,self.skin.locks.Get(last));
+            self.skin.weights.Remove(last); self.skin.locks.Remove(last);
+        }
+        self.mesh.tris.Clear(); self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        let removed=Json.Array();
+        for f in 0..old.tcount() {
+            var has_a=false; var has_b=false;
+            for k in 0..3 {
+                let id=old.tris.Get(3*f+k);
+                if (id==a) { has_a=true; }
+                if (id==b) { has_b=true; }
+            }
+            if (has_a && has_b) { Json.Push(removed,j.idx(f)); continue; }
+            for k in 0..3 {
+                let corner=3*f+k; var id=old.tris.Get(corner);
+                if (id==a) { id=b; }
+                if (id==last) { id=a; }
+                self.mesh.tris.Push(id);
+                if (old.has_uv) { self.mesh.add_corner_uv(old.uvu.Get(corner),old.uvv.Get(corner)); }
+            }
+        }
+        if (Json.Len(removed)==0 || Json.Len(removed)>2 || self.mesh.tcount()==0) { return "not a collapsible edge"; }
+        Json.Set(self.receipt,"removed_vertex",j.idx(a)); Json.Set(self.receipt,"removed_faces",removed);
+        if (a!=last) {
+            Json.Set(self.receipt,"moved_vertex_from",j.idx(last)); Json.Set(self.receipt,"moved_vertex_to",j.idx(a));
+        }
+        return "";
+    }
+
+    pub fn apply(op:json) -> string {
+        let name=j.text(op,"op");
+        if (sculpt.known(name)) {
+            let e=sculpt.edit(self.mesh,op);
+            if (e.error!="") { return e.error; }
+            self.mesh=e.mesh; self.receipt=e.receipt; return "";
+        }
+        if (name=="mesh.symmetry" || name=="mesh.solidify") { return self.shell(op,name=="mesh.symmetry"); }
+        if (name=="mesh.subdivide") { return self.subdivide(op); }
+        if (name=="mesh.knife") { return self.knife(op); }
+        if (name=="mesh.bevel_edge") { return self.bevel(op); }
+        if (name=="mesh.connect") { return self.connect(op); }
+        if (name=="mesh.bisect") { return self.bisect(op); }
+        if (name=="mesh.dissolve") { return self.dissolve(op); }
+        if (name=="mesh.extrude_faces" || name=="mesh.inset_faces" || name=="mesh.rip") { return self.region(op,name); }
+        if (name=="mesh.loop_cut" || name=="mesh.slide" || name=="mesh.delete_edges") { return self.rails(op,name); }
+        if (name=="mesh.weld" || name=="mesh.delete_vertices") { return self.compact(op,name=="mesh.weld"); }
+        if (name=="mesh.rotate_edge") { return self.rotate_edge(op); }
+        if (name=="mesh.flip_faces" || name=="mesh.delete_faces") { return self.faces(op,name=="mesh.flip_faces"); }
+        if (name=="mesh.add_faces") { return self.add(op); }
+        if (name=="mesh.bridge" || name=="mesh.fill_loop") { return self.loops(op,name=="mesh.bridge"); }
+        var keys="op part edge";
+        if (name=="mesh.split_edge") { keys+=" factor"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let s=sel.indices(Json.Get(op,"edge"),self.mesh.vcount());
+        if (s.error!="" || s.ids.Len()!=2) { return "edge must contain two distinct vertex IDs"; }
+        let a=s.ids.Get(0); let b=s.ids.Get(1);
+        if (name=="mesh.collapse_edge") { return self.collapse(a,b); }
+        if (name!="mesh.split_edge") { return "unknown topology operation"; }
+        var t=0.5;
+        if (Json.Has(op,"factor")) {
+            if (!j.number(Json.Get(op,"factor"))) { return "expected split factor"; }
+            t=Json.AsF64(Json.Get(op,"factor"));
+        }
+        if (!(t>0 && t<1)) { return "split factor must be in (0,1)"; }
+        let reason=self.split(a,b,t);
+        self.added.Clear(); // AgentEdit already maps a single split_edge.
+        return reason;
+    }
+}
+
+// Preflight before a bisect: exact sign counts, crossing edges, affected
+// faces/vertices, ID ranges and affected coordinate bounds. The retained side
+// is always the positive side of the returned oriented plane normal.
+pub fn bisect_preflight(m:core.Mesh, op:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(""));
+    let spec=bisect_plane(op);
+    if (!spec.ok) { Json.Set(out,"error",Json.FromString(spec.error)); return out; }
+    let nv=m.vcount(); let nt=m.tcount();
+    let distance:List<float64> = List.New();
+    var positive=0; var negative=0; var on_plane=0;
+    for i in 0..nv {
+        var d=core.vDot(spec.normal,core.vSub(m.pt(i),spec.point));
+        if (Math.Abs(d)<1e-10) { d=0; on_plane+=1; }
+        if (d>0) { positive+=1; }
+        if (d<0) { negative+=1; }
+        distance.Push(d);
+    }
+    if (positive==0 || negative==0) {
+        Json.Set(out,"error",Json.FromString("plane does not divide the mesh")); return out;
+    }
+    let removed_ids=Json.Array(); var removed_vertices=0; var kept_vertices=0;
+    for i in 0..nv {
+        let drop=spec.mode!="both" && distance.Get(i)<0;
+        if (drop) { removed_vertices+=1; Json.Push(removed_ids,j.idx(i)); }
+        else { kept_vertices+=1; }
+    }
+    let edge_seen:Map<int64,bool> = Map.New();
+    let mark_v:Map<int32,bool> = Map.New();
+    let affected_faces=Json.Array(); var split_faces=0; var removed_faces=0; var affected_count=0;
+    var face_min=-1; var face_max=-1;
+    for f in 0..nt {
+        let i0=m.tris.Get(3*f); let i1=m.tris.Get(3*f+1); let i2=m.tris.Get(3*f+2);
+        let d0=distance.Get(i0); let d1=distance.Get(i1); let d2=distance.Get(i2);
+        let has_pos=d0>0 || d1>0 || d2>0;
+        let has_neg=d0<0 || d1<0 || d2<0;
+        let has_zero=d0==0 || d1==0 || d2==0;
+        let ids=[i0,i1,i2]; let ds=[d0,d1,d2];
+        var crossing=false;
+        for k in 0..3 {
+            let u=ids.Get(k); let v=ids.Get((k+1)%3);
+            if (ds.Get(k)*ds.Get((k+1)%3)<0) {
+                crossing=true;
+                var lo=u; var hi=v; if (lo>hi) { let sw=lo; lo=hi; hi=sw; }
+                let key=lo as int64*2147483648+hi as int64;
+                if (!edge_seen.Has(key)) { edge_seen.Set(key,true); }
+            }
+        }
+        var affected=false;
+        if (crossing) { split_faces+=1; affected=true; }
+        if (spec.mode!="both") {
+            if (!has_pos && has_neg) { removed_faces+=1; affected=true; }
+            else if (has_neg && (has_pos || has_zero)) { affected=true; }
+        } else {
+            if (has_neg) { affected=true; }
+        }
+        if (affected) {
+            affected_count+=1;
+            if (face_min<0 || f<face_min) { face_min=f; }
+            if (face_max<0 || f>face_max) { face_max=f; }
+            if (Json.Len(affected_faces)<128) { Json.Push(affected_faces,j.idx(f)); }
+            for k in 0..3 { mark_v.Set(ids.Get(k),true); }
+        }
+    }
+    let affected_vertices=Json.Array(); var affected_count_vertices=0;
+    var v_min=-1; var v_max=-1;
+    var minx=0.0; var miny=0.0; var minz=0.0; var maxx=0.0; var maxy=0.0; var maxz=0.0;
+    for i in 0..nv {
+        if (!mark_v.Has(i)) { continue; }
+        let p=m.pt(i);
+        if (affected_count_vertices==0) {
+            minx=p.x; miny=p.y; minz=p.z; maxx=p.x; maxy=p.y; maxz=p.z;
+        } else {
+            if (p.x<minx) { minx=p.x; } if (p.x>maxx) { maxx=p.x; }
+            if (p.y<miny) { miny=p.y; } if (p.y>maxy) { maxy=p.y; }
+            if (p.z<minz) { minz=p.z; } if (p.z>maxz) { maxz=p.z; }
+        }
+        affected_count_vertices+=1;
+        if (Json.Len(affected_vertices)<128) { Json.Push(affected_vertices,j.idx(i)); }
+        if (v_min<0 || i<v_min) { v_min=i; }
+        if (v_max<0 || i>v_max) { v_max=i; }
+    }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"vertices",j.idx(nv)); Json.Set(out,"triangles",j.idx(nt));
+    Json.Set(out,"positive_vertices",j.idx(positive));
+    Json.Set(out,"negative_vertices",j.idx(negative));
+    Json.Set(out,"on_plane_vertices",j.idx(on_plane));
+    Json.Set(out,"kept_vertices",j.idx(kept_vertices));
+    Json.Set(out,"removed_vertices",j.idx(removed_vertices));
+    Json.Set(out,"removed_vertex_ids",removed_ids);
+    Json.Set(out,"crossing_edges",j.idx(edge_seen.Len()));
+    Json.Set(out,"split_faces",j.idx(split_faces));
+    Json.Set(out,"removed_faces",j.idx(removed_faces));
+    Json.Set(out,"affected_faces",j.idx(affected_count));
+    Json.Set(out,"affected_face_ids",affected_faces);
+    Json.Set(out,"affected_vertices",j.idx(affected_count_vertices));
+    Json.Set(out,"affected_vertex_ids",affected_vertices);
+    let face_range=Json.Array(); Json.Push(face_range,j.idx(face_min)); Json.Push(face_range,j.idx(face_max));
+    let vertex_range=Json.Array(); Json.Push(vertex_range,j.idx(v_min)); Json.Push(vertex_range,j.idx(v_max));
+    Json.Set(out,"face_range",face_range); Json.Set(out,"vertex_range",vertex_range);
+    Json.Set(out,"min",j.xyz(core.v3(minx,miny,minz)));
+    Json.Set(out,"max",j.xyz(core.v3(maxx,maxy,maxz)));
+    Json.Set(out,"mode",Json.FromString(spec.mode));
+    Json.Set(out,"normal",j.xyz(spec.normal));
+    Json.Set(out,"point",j.xyz(spec.point));
+    return out;
+}
+
+pub fn edit(m:core.Mesh,r:rig.Rig,op:json) -> Edit {
+    let i=r.skin_index(m.name);
+    let out=new Edit {mesh:m.clone(),skin:rig.skin(m.name),bound:i>=0,receipt:Json.Object(),error:"",
+        added:List.New(),remap:List.New(),average:List.New(),center_id:-1,mirror:"",
+        mirror_normal:core.v3(1,0,0),mirror_point:core.v3(0,0,0)};
+    if (i>=0) {
+        let s=r.skins.Get(i);
+        for k in 0..m.vcount() { out.skin.append(s.weights.Get(k),s.locks.Get(k)); }
+    }
+    out.error=out.apply(op); return out;
+}

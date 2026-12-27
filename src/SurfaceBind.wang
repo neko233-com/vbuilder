@@ -1,0 +1,206 @@
+// A rest-space binding is addressed by project source and target part.
+// The proxy may move; neither mesh's ordered vertex/triangle IDs may change.
+import "AgentDoc.wang" as doc;
+import "AgentSelect.wang" as sel;
+import "SurfaceMap.wang" as surface;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "ComponentSets.wang" as sets;
+import "MeshSnapshot.wang" as snap;
+import "Diagnostics.wang" as diag;
+import binary;
+import binary_float;
+
+pub fn known(name:string) -> bool {
+    return name=="mesh.bind_surface" || name=="mesh.follow_surface" || name=="mesh.unbind_surface";
+}
+
+class Basis {
+    x:core.V3; y:core.V3; z:core.V3;
+    fn load(m:core.Mesh,f:int32) -> bool {
+        let a=m.pt(m.tris.Get(3*f)); let b=m.pt(m.tris.Get(3*f+1)); let c=m.pt(m.tris.Get(3*f+2));
+        self.x=core.vNorm(core.vSub(b,a)); let v=core.vNorm(core.vSub(c,a));
+        let n=core.vCross(self.x,v); if (!(core.vLen(n)>1e-10)) { return false; }
+        self.z=core.vNorm(n); self.y=core.vCross(self.z,self.x); return true;
+    }
+    fn project(delta:core.V3) -> core.V3 {
+        return core.v3(core.vDot(delta,self.x),core.vDot(delta,self.y),core.vDot(delta,self.z));
+    }
+    fn expand(delta:core.V3) -> core.V3 {
+        return core.vAdd(core.vAdd(core.vMul(self.x,delta.x),core.vMul(self.y,delta.y)),core.vMul(self.z,delta.z));
+    }
+}
+
+fn basis() -> Basis { return new Basis {x:core.v3(0,0,0),y:core.v3(0,0,0),z:core.v3(0,0,0)}; }
+
+fn point(m:core.Mesh,f:int32,w:core.V3) -> core.V3 {
+    let a=core.vMul(m.pt(m.tris.Get(3*f)),w.x);
+    let b=core.vMul(m.pt(m.tris.Get(3*f+1)),w.y);
+    return core.vAdd(core.vAdd(a,b),core.vMul(m.pt(m.tris.Get(3*f+2)),w.z));
+}
+
+fn put(data:bytes,at:int32,p:core.V3) {
+    binary_float.write_float64_le(data,at,p.x); binary_float.write_float64_le(data,at+8,p.y);
+    binary_float.write_float64_le(data,at+16,p.z);
+}
+
+fn read_point(data:bytes,at:int32) -> core.V3 {
+    return core.v3(binary_float.read_float64_le(data,at),binary_float.read_float64_le(data,at+8),
+        binary_float.read_float64_le(data,at+16));
+}
+
+fn bounded(p:core.V3) -> bool {
+    return Math.Abs(p.x)<=1e12 && Math.Abs(p.y)<=1e12 && Math.Abs(p.z)<=1e12;
+}
+
+// samples_v1: little-endian [u32 target vertex, u32 proxy face,
+// f64x3 barycentric, f64x3 local offset, f64x3 rest position, f64 amount].
+// Keep original positions for non-cumulative partial-strength evaluations.
+fn bind(d:doc.Document,target:core.Mesh,proxy:core.Mesh,op:json,row:json,receipt:json) -> string {
+    let s=sel.vertices(target,op); if (s.error!="") { return s.error; }
+    if (s.ids.Len()<1 || s.ids.Len()>1500000) { return "select 1..1500000 surface vertices"; }
+    let correspond=surface.build(proxy,target,s,op,"position");
+    Json.Set(receipt,"surface",correspond.data); if (correspond.error!="") { return correspond.error; }
+    let data=Bytes.New(88*s.ids.Len()); let frame=basis();
+    for i in 0..s.ids.Len() {
+        let id=s.ids.Get(i); let f=correspond.faces.Get(i);
+        if (!frame.load(proxy,f)) { return "unstable proxy triangle "+ToString(f); }
+        let weights=core.v3(correspond.amount(i,0),correspond.amount(i,1),correspond.amount(i,2));
+        let rest=target.pt(id); let delta=core.vSub(rest,point(proxy,f,weights));
+        let k=88*i;
+        binary.write_le(data,k,4,id as int64); binary.write_le(data,k+4,4,f as int64);
+        put(data,k+8,weights); put(data,k+32,frame.project(delta)); put(data,k+56,rest);
+        binary_float.write_float64_le(data,k+80,s.amount.Get(id));
+    }
+    let payload=snap.hex_bytes(data);
+    Json.Set(row,"source",Json.FromString(d.links.active)); Json.Set(row,"part",Json.FromString(target.name));
+    Json.Set(row,"unit",Json.FromString(d.unit)); Json.Set(row,"proxy",Json.FromString(proxy.name));
+    Json.Set(row,"topology_sha256",Json.FromString(sets.signature(target)));
+    Json.Set(row,"proxy_topology_sha256",Json.FromString(sets.signature(proxy)));
+    Json.Set(row,"count",j.idx(s.ids.Len())); Json.Set(row,"samples_v1",Json.FromString(payload));
+    Json.Set(row,"samples_sha256",Json.FromString(Crypto.Sha256Hex(payload)));
+    return "";
+}
+
+// Validate all records before publishing any new positions. When applying,
+// the output is always a private clone, never the current in-document mesh.
+fn evaluate(target:core.Mesh,proxy:core.Mesh,row:json,apply:bool,strength:float64,receipt:json) -> string {
+    let n=j.get_int(row,"count",-1);
+    if (n<1 || n>target.vcount() || n>1500000) { return "invalid surface sample count"; }
+    let payload=j.text(row,"samples_v1");
+    if (payload.Len()!=176*n || !snap.valid_payload(payload) || Crypto.Sha256Hex(payload)!=j.text(row,"samples_sha256")) {
+        return "invalid or damaged surface samples";
+    }
+    let data=Crypto.HexDecodeBytes(payload); let frame=basis();
+    let used:Map<int32,bool> = Map.New(); var peak=0.0;
+    for i in 0..n {
+        let k=88*i; let v=binary.read_le(data,k,4); let triangle=binary.read_le(data,k+4,4);
+        if (v<0 || v>=target.vcount() as int64 || triangle<0 || triangle>=proxy.tcount() as int64) {
+            return "invalid surface sample index";
+        }
+        let id=v as int32; let f=triangle as int32;
+        if (used.Has(id)) { return "duplicate surface vertex"; } used.Set(id,true);
+        let w=read_point(data,k+8); let delta=read_point(data,k+32); let rest=read_point(data,k+56);
+        let amount=binary_float.read_float64_le(data,k+80);
+        if (!(w.x>=-1e-10 && w.y>=-1e-10 && w.z>=-1e-10 && Math.Abs(w.x+w.y+w.z-1)<=1e-9) ||
+            !bounded(delta) || !bounded(rest) || !(amount>=0 && amount<=1)) { return "invalid surface coefficients"; }
+        if (!frame.load(proxy,f)) { return "unstable proxy triangle "+ToString(f); }
+        let next=core.vAdd(point(proxy,f,w),frame.expand(delta));
+        if (!bounded(next)) { return "out of range surface position"; }
+        if (apply) {
+            let p=core.vLerp(rest,next,amount*strength);
+            peak=Math.Max(peak,core.vLen(core.vSub(p,target.pt(id)))); target.set_pt(id,p);
+        }
+    }
+    if (apply) { Json.Set(receipt,"max_displacement",Json.FromF64(peak)); }
+    return "";
+}
+
+fn static_only(d:doc.Document) -> bool {
+    return !d.has_pose() && d.r.shapes.items.Len()==0;
+}
+
+// Each target has at most one outgoing reference. In this graph an
+// undirected cycle is necessarily a directed cycle, including reciprocal pairs.
+fn check(d:doc.Document,rows:json,follow:int32,out:core.Mesh,strength:float64,receipt:json) -> string {
+    if (Json.Type(rows)!="array" || Json.Len(rows)>4096) { return "expected up to 4096 surface bindings"; }
+    let targets:Map<int32,bool> = Map.New(); let links=new diag.Uf {p:List.New()};
+    let signatures:Map<int32,string> = Map.New();
+    for i in 0..d.parts.Len() { links.p.Push(i); }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (Json.Type(Json.Get(row,"source"))!="string") { return "missing surface binding source"; }
+        if (j.text(row,"source")!=d.links.active) { continue; }
+        if (!static_only(d)) { return "remove surface bindings before skinning or animation"; }
+        let bad=j.fields(row,"source part proxy unit count topology_sha256 proxy_topology_sha256 samples_v1 samples_sha256");
+        if (bad!="") { return bad; }
+        if (j.text(row,"unit")!=d.unit) { return "surface binding unit changed"; }
+        let a=j.part_index(d.parts,j.text(row,"part")); let b=j.part_index(d.parts,j.text(row,"proxy"));
+        if (a<0 || b<0 || a==b) { return "surface binding needs two distinct existing parts"; }
+        if (targets.Has(a)) { return "duplicate surface binding"; }
+        if (links.find(a)==links.find(b)) { return "cyclic surface binding"; }
+        links.join(a,b); targets.Set(a,true);
+        let m=d.parts.Get(a); let proxy=d.parts.Get(b);
+        if (!signatures.Has(a)) { signatures.Set(a,sets.signature(m)); }
+        if (!signatures.Has(b)) { signatures.Set(b,sets.signature(proxy)); }
+        if (signatures.Get(a)!=j.text(row,"topology_sha256") || signatures.Get(b)!=j.text(row,"proxy_topology_sha256")) {
+            return "surface topology changed for "+m.name+" or "+proxy.name+"; unbind before reindexing";
+        }
+        let m_name=m.name;
+        if (follow==a) {
+            let reason=evaluate(out,proxy,row,true,strength,receipt);
+            if (reason!="") { return m_name+": "+reason; }
+        } else {
+            let dest=m.clone();
+            let reason=evaluate(dest,proxy,row,false,strength,receipt);
+            if (reason!="") { return m_name+": "+reason; }
+        }
+    }
+    return "";
+}
+
+pub fn validate(d:doc.Document) -> string {
+    if (!Json.Has(d.links.doc,"surfaceBindings")) { return ""; }
+    return check(d,Json.Get(d.links.doc,"surfaceBindings"),-1,core.new_mesh("unused"),1,Json.Object());
+}
+
+pub fn edit(d:doc.Document,index:int32,op:json,receipt:json) -> string {
+    let name=j.text(op,"op"); if (!known(name)) { return "unknown surface binding operation"; }
+    if (index<0 || index>=d.parts.Len()) { return "unknown target"; }
+    let create=name=="mesh.bind_surface"; let follow=name=="mesh.follow_surface";
+    var keys="op part";
+    if (create) { keys+=" source surface vertices all range region component"; }
+    if (follow) { keys+=" strength"; }
+    let bad=j.fields(op,keys); if (bad!="") { return bad; }
+    let m=d.parts.Get(index); let rows=Json.Get(d.links.doc,"surfaceBindings"); let kept=Json.Array();
+    if (Json.Has(d.links.doc,"surfaceBindings") && Json.Type(rows)!="array") { return "invalid surface bindings"; }
+    var found=false; var binding=Json.Object();
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (j.text(r,"source")!=d.links.active || j.text(r,"part")!=m.name) { Json.Push(kept,r); continue; }
+        if (create || found) { return "already bound; unbind first"; }
+        found=true; binding=r;
+    }
+    if (create) {
+        if (!static_only(d)) { return "surface binding requires a static unskinned document"; }
+        let p=j.part_index(d.parts,j.text(op,"source"));
+        if (p<0 || p==index) { return "choose another proxy part"; }
+        let reason=bind(d,m,d.parts.Get(p),op,binding,receipt); if (reason!="") { return reason; }
+        Json.Push(kept,binding);
+    } else if (!found) { return "no surface binding for "+m.name; }
+    if (follow) {
+        var amount=1.0;
+        if (Json.Has(op,"strength")) {
+            let v=Json.Get(op,"strength");
+            if (!j.number(v) || Json.AsF64(v)<0 || Json.AsF64(v)>1) { return "strength must be 0..1"; }
+            amount=Json.AsF64(v);
+        }
+        let out=m.clone(); let why=check(d,rows,index,out,amount,receipt); if (why!="") { return why; }
+        d.put_part(index,out);
+    } else {
+        let reason=check(d,kept,-1,m,1,receipt); if (reason!="") { return reason; }
+        d.set_link("surfaceBindings",kept);
+    }
+    Json.Set(receipt,"proxy",Json.Get(binding,"proxy")); Json.Set(receipt,"count",Json.Get(binding,"count"));
+    Json.Set(receipt,"samples_sha256",Json.Get(binding,"samples_sha256")); return "";
+}

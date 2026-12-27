@@ -1,0 +1,39 @@
+# 材质节点图与卡通材质（MaterialGraph）
+
+`MaterialGraph`（`vbuilder.material-graph/1`）用有向无环图描述可复用游戏材质：
+
+- 节点：常量颜色、UV 坐标、贴图采样（通道、默认值、色彩空间）、遮罩、数学（add/sub/mul/div/mix/min/max/pow/clamp）、色带 `color_ramp`、法线贴图、菲涅尔等；输出包含 base_color、roughness、metallic、normal、occlusion、emission、alpha、cel_bands、face_shadow_mask、hair_highlight、outline_width。
+- `validate(graph)` 返回带完整环路径的错误，拒绝重复节点 ID、未知节点/端口、越界连接与超限图。
+- `evaluate(graph, inputs)` 在给定像素/UV/标量/贴图纹素上求值；`srgb_to_linear` 与 `linear_to_srgb` 区分颜色贴图与数据贴图；`to_material_fields` 输出渲染/导出可消费的基础 PBR 字段。
+- `compile_cel(params)` 把可编辑色阶数、阴影色、描边宽度/颜色、脸部阴影遮罩、发丝高光阈值与局部覆盖校验并映射为渲染器/引擎字段。
+- `describe(graph)` 返回节点、端口与公开参数摘要，便于 UI 与 Agent 查询。
+
+`tests/material_graph.test.wang` 覆盖 DAG 环检测错误链、数学/mix/ramp 求值、sRGB 转换、贴图默认值与纹素采样、卡通编译默认/覆盖/非法值。
+
+## 卡通材质求值与引擎参数映射
+
+`compile_cel(params)` 的顶层参数与 `local_overrides` 行会同时映射为宿主引擎属性（`engine.properties` / 每槽 `engine_properties`）：
+
+| `compile_cel` 字段 | 引擎属性 |
+|---|---|
+| `bands` (2–16) | `_Bands` |
+| `shadow_color` | `_ShadowColor` |
+| `shadow_strength` | `_ShadowStrength` |
+| `outline_width` | `_OutlineWidth` |
+| `outline_color` | `_OutlineColor` |
+| `face_shadow_mask` | `_FaceShadowMask` |
+| `face_shadow_threshold` | `_FaceShadowThreshold` |
+| `face_shadow_softness` | `_FaceShadowSoftness` |
+| `hair_highlight_threshold` | `_HairHighlightThreshold` |
+| `hair_highlight_softness` | `_HairHighlightSoftness` |
+| `hair_highlight_intensity` | `_HairHighlightIntensity` |
+| `hair_highlight_color` | `_HairHighlightColor` |
+
+`TextureMaterial.evaluate_cel(params, inputs)`（`vbuilder.cel-eval/1`）是确定性的离线卡通求值器，复用 `compile_cel` 的校验、缺省值和局部覆盖。`inputs` 可含 `base_color`（线性 RGB，默认 `[1,1,1]`）、`light`/`shadow_mask`/`hair`/`ndotv`（各 0–1，默认分别为 0.5/0/0/1）以及 `slot`（选择局部覆盖）。计算顺序：
+
+1. 色阶：`band = clamp(floor(light * bands), 0, bands-1)`，`band_value = band / (bands-1)`。
+2. 脸部阴影：`face_shadow = smoothstep(threshold - softness, threshold + softness, shadow_mask)`（`softness=0` 时按阈值阶跃，`shadow_mask >= threshold` 视为阴影），`face_lit = 1 - face_shadow`；`shadow_weight = shadow_strength * (1 - face_lit)`；`brightness = band_value * (1 - shadow_weight)`；`tint = lerp(white, shadow_color, shadow_weight)`；`lit = base_color * brightness * tint`。
+3. 发丝高光：`hair_weight = smoothstep(hair_threshold - hair_softness, hair_threshold + hair_softness, hair)`；`color = saturate(lit + hair_color * hair_intensity * hair_weight)`。
+4. 描边：若 `ndotv < outline_width`，`outline:true` 且最终 `color = outline_color`（覆盖前面的着色结果）。
+
+输出 `ok/error/schema/slot/slot_matched/bands/band/band_value/face_shadow_mask/face_lit/shadow_weight/hair_weight/outline/base_color/color/color_srgb/outline_color/engine/engine_properties`；输入越界、未知字段、槽名非法或 `compile_cel` 参数错误返回 `ok:false` 与 `error`。`tests/texture_uv_advanced.test.wang` 覆盖色阶、阴影色、发丝高光、描边、局部槽覆盖、引擎属性以及材质图 `cel_bands/face_shadow_mask/hair_highlight/outline_width` 输出到 `to_material_fields` 的求值；桌面材质编辑器不在该模块 API 范围内。

@@ -1,0 +1,742 @@
+// Face material records live in an immutable project revision. Image bytes
+// are consumed only by material.image; evaluating a snapshot is offline.
+import "AgentDoc.wang" as doc;
+import "AgentPublish.wang" as publish;
+import "AgentSelect.wang" as sel;
+import "ComponentSets.wang" as sets;
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "Formats.wang" as fmt;
+import "ProjectFile.wang" as project;
+import "MeshSnapshot.wang" as snap;
+import "DeliveryFrames.wang" as frames;
+import "TextureMaterial.wang" as mat;
+import "TextureBake.wang" as bake;
+import "Render.wang" as renderer;
+import "ArtReview.wang" as art;
+import png;
+
+pub fn known(name:string) -> bool {
+    return name=="material.slot" || name=="material.image" || name=="material.remove" || name=="material.paint";
+}
+fn matches(d:doc.Document,r:json,m:c.Mesh) -> bool {
+    return j.text(r,"source")==d.links.active && j.text(r,"part")==m.name;
+}
+fn find(d:doc.Document,m:c.Mesh,name:string) -> int32 {
+    let rows=Json.Get(d.links.doc,"materialSlots");
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (matches(d,r,m) && j.text(r,"name")==name) { return i; }
+    }
+    return -1;
+}
+fn attach(d:doc.Document,row:json,op:json) -> string {
+    let channel=j.text(op,"channel"); let file=j.text(op,"file"); let digest=j.text(op,"sha256").ToLower();
+    if (!mat.channel(channel) || !project.relative_path(file) || files.ext_lower(file)!=".png" || digest.Len()!=64) {
+        return "expected image channel, project-relative .png and sha256";
+    }
+    let data=files.read_bytes(publish.parent(d.path)+"/"+file);
+    if (data.Len()<65 || data.Len()>8388608 || frames.signature(data)!=digest) { return "image missing, too large or sha256 mismatch"; }
+    let image=frames.decode(data);
+    if (!image.ok || image.width*image.height>4194304) { return "invalid PNG or more than 4 MiPixels"; }
+    let rows=Json.Get(row,"images"); let out=Json.Array();
+    for i in 0..Json.Len(rows) {
+        let old=j.row(rows,i);
+        if (j.text(old,"channel")!=channel) { Json.Push(out,old); continue; }
+        if (image.width!=j.get_int(old,"width",-1) || image.height!=j.get_int(old,"height",-1)) {
+            return "image dimensions changed; old texture kept";
+        }
+    }
+    let r=Json.Object(); var space="linear";
+    if (channel=="base" || channel=="emission" || channel=="projection") { space="srgb"; }
+    Json.Set(r,"space",Json.FromString(space)); Json.Set(r,"filter",Json.FromString("bilinear"));
+    Json.Set(r,"wrap",Json.FromString("clamp"));
+    let keys=["space","filter","wrap"];
+    for i in 0..keys.Len() {
+        let key=keys.Get(i); if (Json.Has(op,key)) { Json.Set(r,key,Json.Get(op,key)); }
+    }
+    Json.Set(r,"channel",Json.FromString(channel)); Json.Set(r,"sha256",Json.FromString(digest));
+    Json.Set(r,"file",Json.FromString(file));
+    Json.Set(r,"width",j.idx(image.width)); Json.Set(r,"height",j.idx(image.height));
+    Json.Set(r,"png",Json.FromString(snap.hex_bytes(data)));
+    Json.Push(out,r); Json.Set(row,"images",out); return "";
+}
+
+pub fn edit(d:doc.Document,index:int32,op:json) -> string {
+    let action=j.text(op,"op"); let m=d.parts.Get(index); let name=j.text(op,"name");
+    if (!known(action) || !j.label(name)) { return "expected material slot name"; }
+    var keys="op part name";
+    if (action=="material.slot") { keys+=" faces copy color emission metallic roughness alpha mode cutoff two_sided invert_back bands shadow shine outline nodes"; }
+    if (action=="material.image") { keys+=" channel file sha256 space filter wrap"; }
+    if (action=="material.paint") { keys+=" strokes clear"; }
+    let bad=j.fields(op,keys); if (bad!="") { return bad; }
+    let rows=Json.Get(d.links.doc,"materialSlots");
+    if (Json.Has(d.links.doc,"materialSlots") && Json.Type(rows)!="array") { return "invalid materialSlots"; }
+    let id=find(d,m,name); var row=Json.Object();
+    if (id>=0) { row=Json.Parse(Json.Stringify(j.row(rows,id))); }
+    else if (action!="material.slot") { return "unknown material slot"; }
+    if (action=="material.slot") {
+        if (Json.Has(op,"copy")) {
+            let from=find(d,m,j.text(op,"copy")); if (from<0 || id>=0) { return "copy requires existing parent and new slot"; }
+            row=Json.Parse(Json.Stringify(j.row(rows,from)));
+        }
+        if (id<0 && !Json.Has(op,"faces")) { return "new slot requires faces"; }
+        if (Json.Has(op,"faces")) {
+            let faces=sel.indices(Json.Get(op,"faces"),m.tcount()); if (faces.error!="") { return faces.error; }
+            Json.Set(row,"topology_sha256",Json.FromString(sets.signature(m)));
+        }
+        let fields=Json.Keys(op);
+        for k in 0..fields.Len() {
+            let key=fields.Get(k); if (key!="op" && key!="copy") { Json.Set(row,key,Json.Get(op,key)); }
+        }
+        Json.Set(row,"source",Json.FromString(d.links.active));
+    } else if (action=="material.image") {
+        let message=attach(d,row,op); if (message!="") { return message; }
+    } else if (action=="material.paint") {
+        if (Json.Has(op,"clear") && Json.Type(Json.Get(op,"clear"))!="bool") { return "clear must be boolean"; }
+        let strokes=Json.Get(op,"strokes");
+        if (Json.Has(op,"strokes") && Json.Type(strokes)!="array") { return "expected strokes array"; }
+        if (!j.flag(op,"clear") && Json.Len(strokes)==0) { return "expected strokes or clear:true"; }
+        let paint=Json.Array(); let old=Json.Get(row,"paint");
+        if (!j.flag(op,"clear")) { for i in 0..Json.Len(old) { Json.Push(paint,j.row(old,i)); } }
+        for i in 0..Json.Len(strokes) { Json.Push(paint,j.row(strokes,i)); }
+        Json.Set(row,"paint",paint);
+    }
+    let out=Json.Array();
+    for i in 0..Json.Len(rows) {
+        if (i!=id) { Json.Push(out,j.row(rows,i)); }
+        else if (action!="material.remove") { Json.Push(out,row); }
+    }
+    if (id<0) { Json.Push(out,row); }
+    if (action!="material.remove") {
+        let slot=mat.slot(m); let reason=slot.load(row); if (reason!="") { return reason; }
+    }
+    Json.Set(d.links.doc,"materialSlots",out); return "";
+}
+
+pub class Library {
+    slots:List<mat.Slot>; ids:List<int32>;
+    pub fn load(d:doc.Document,m:c.Mesh) -> string {
+        self.slots.Push(mat.slot(m));
+        for i in 0..m.tcount() { self.ids.Push(0); }
+        let rows=Json.Get(d.links.doc,"materialSlots");
+        var signature=""; var bytes_used:int64=0;
+        for i in 0..Json.Len(rows) {
+            let r=j.row(rows,i); if (!matches(d,r,m)) { continue; }
+            if (signature=="") { signature=sets.signature(m); }
+            if (j.text(r,"topology_sha256")!=signature) { return "stale material assignment: "+m.name; }
+            let faces=sel.indices(Json.Get(r,"faces"),m.tcount());
+            if (faces.error!="") { return "invalid material faces"; }
+            if (find(d,m,j.text(r,"name"))!=i) { return "duplicate material slot"; }
+            for n in 0..faces.ids.Len() {
+                let f=faces.ids.Get(n); if (self.ids.Get(f)!=0) { return "overlapping material slots on face "+ToString(f); }
+                self.ids.Set(f,self.slots.Len());
+            }
+            let slot=mat.slot(m); let why=slot.load(r); if (why!="") { return why; }
+            for n in 0..slot.images.Len() { bytes_used+=slot.images.Get(n).data.Len() as int64; }
+            if (bytes_used>134217728) { return "decoded texture budget exceeded"; }
+            self.slots.Push(slot);
+        }
+        return "";
+    }
+}
+pub fn library() -> Library { return new Library {slots:List.New(),ids:List.New()}; }
+
+pub fn validate(d:doc.Document) -> string {
+    if (!Json.Has(d.links.doc,"materialSlots")) { return ""; }
+    let rows=Json.Get(d.links.doc,"materialSlots");
+    if (Json.Type(rows)!="array" || Json.Len(rows)>1024) { return "expected up to 1024 material slots"; }
+    let seen:Map<int32,bool> = Map.New();
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i); if (j.text(r,"source")!=d.links.active) { continue; }
+        let id=j.part_index(d.parts,j.text(r,"part")); if (id<0) { return "material part missing"; }
+        if (seen.Has(id)) { continue; }
+        seen.Set(id,true);
+        let lib=library(); let why=lib.load(d,d.parts.Get(id)); if (why!="") { return why; }
+    }
+    return "";
+}
+
+fn byte_value(x:float64) -> int32 { return Math.Round(mat.sat(x)*255) as int32; }
+fn unit(x:float64,lo:float64,hi:float64) -> float64 {
+    if (hi<=lo) { return 0.5; }
+    return (x-lo)/(hi-lo);
+}
+class MapChannel {
+    name:string; index:int32; invert:bool;
+}
+
+pub class Result {
+    data:json; error:string; pixels:bytes; used:bytes; size:int32;
+    low:Library; high:Library; normals:List<c.V3>; tracer:bake.Rays;
+    high_id:int32; cage_id:int32; reach:float64; bias:float64;
+    channel:string; eye:c.V3; packing:List<MapChannel>;
+    covered:int32; missed:int32; overlap:int32; reversed:int32; work:int64;
+    missing_faces:List<int32>; wrong_faces:List<int32>;
+    ctx_ready:bool; ctx_mesh:c.Mesh; ctx_tracer:bake.Rays; ctx_part:List<int32>; ctx_face:List<int32>;
+    bleed_hits:int32; bleed_texels:int32; bleed_used:bytes;
+    bleed_counts:List<int32>; bleed_faces:List<List<int32>>;
+
+    fn put(i:int32,p:c.V3,a:float64) {
+        self.pixels[4*i]=byte_value(p.x); self.pixels[4*i+1]=byte_value(p.y);
+        self.pixels[4*i+2]=byte_value(p.z); self.pixels[4*i+3]=byte_value(a);
+    }
+    fn flag(f:int32,reverse:bool) {
+        if (reverse) {
+            self.reversed+=1;
+            if (self.wrong_faces.Len()<128 && !self.wrong_faces.Contains(f)) { self.wrong_faces.Push(f); }
+        } else {
+            self.missed+=1;
+            if (self.missing_faces.Len()<128 && !self.missing_faces.Contains(f)) { self.missing_faces.Push(f); }
+        }
+    }
+    fn setup_context(d:doc.Document,target:int32) {
+        let combined=c.new_mesh("adjacent");
+        for pi in 0..d.parts.Len() {
+            if (pi==target || pi==self.high_id || pi==self.cage_id) { continue; }
+            let part=d.parts.Get(pi);
+            for f in 0..part.tcount() {
+                let base=combined.vcount();
+                for k in 0..3 {
+                    let p=part.pt(part.tris.Get(3*f+k));
+                    combined.add_vert(p.x,p.y,p.z);
+                }
+                combined.add_tri(base,base+1,base+2);
+                self.ctx_part.Push(pi); self.ctx_face.Push(f);
+            }
+        }
+        if (combined.tcount()==0) { return; }
+        let tracer=bake.rays(combined.clone());
+        self.ctx_mesh=combined;
+        self.ctx_tracer=tracer;
+        self.ctx_ready=true;
+    }
+    fn bleed_hit(part:int32,face:int32,texel:int32) {
+        self.bleed_hits+=1;
+        if (self.bleed_used[texel]==0) { self.bleed_used[texel]=1; self.bleed_texels+=1; }
+        self.bleed_counts.Set(part,self.bleed_counts.Get(part)+1);
+        let faces=self.bleed_faces.Get(part);
+        if (faces.Len()<128 && !faces.Contains(face)) { faces.Push(face); }
+    }
+    fn ctx_cast(origin:c.V3,dir:c.V3,limit:float64,texel:int32) {
+        if (!self.ctx_ready || limit<=1e-9) { return; }
+        if (self.ctx_tracer.cast(self.ctx_mesh,origin,dir,limit)) {
+            self.bleed_hit(self.ctx_part.Get(self.ctx_tracer.hit),self.ctx_face.Get(self.ctx_tracer.hit),texel);
+        }
+    }
+    fn ctx_ao(p:c.V3,n:c.V3,texel:int32) {
+        if (!self.ctx_ready) { return; }
+        var up=c.v3(0,0,1); if (Math.Abs(n.z)>0.9) { up=c.v3(0,1,0); }
+        let x=c.vNorm(c.vCross(up,n)); let y=c.vCross(n,x);
+        let origin=c.vAdd(p,c.vMul(n,self.bias));
+        for i in 0..12 {
+            let a=i as float64*2.399963229728653;
+            let r=Math.Sqrt((i as float64+0.5)/12.0);
+            let tangent=c.vAdd(c.vMul(x,r*Math.Cos(a)),c.vMul(y,r*Math.Sin(a)));
+            let dir=c.vAdd(tangent,c.vMul(n,Math.Sqrt(1-r*r)));
+            if (self.ctx_tracer.cast(self.ctx_mesh,origin,dir,self.reach)) {
+                self.bleed_hit(self.ctx_part.Get(self.ctx_tracer.hit),self.ctx_face.Get(self.ctx_tracer.hit),texel);
+            }
+        }
+    }
+
+    fn shade(d:doc.Document,m:c.Mesh,f:int32,h:float64,q:float64,u:float64,v:float64,i:int32) {
+        var p=bake.position(m,f,h,q);
+        let low_normal=bake.normal(self.normals,f,h,q);
+        var n=c.v3(low_normal.x,low_normal.y,low_normal.z);
+        let high=d.parts.Get(self.high_id);
+        var slot_id=self.low.ids.Get(f); var slot=self.low.slots.Get(slot_id);
+        if (self.channel=="bake_normal" || self.channel=="id_high" || self.channel=="hits") {
+            var origin=c.vAdd(p,c.vMul(low_normal,self.bias));
+            if (self.cage_id>=0) { origin=bake.position(d.parts.Get(self.cage_id),f,h,q); }
+            let offset=c.vSub(p,origin); let dist=c.vLen(offset);
+            if (dist<1e-9) {
+                self.flag(f,false); self.put(i,c.v3(1,0,1),1); return;
+            }
+            let dir=c.vNorm(offset);
+            let hit=self.tracer.cast(high,origin,dir,dist+self.reach);
+            if (self.ctx_ready) {
+                var lim=dist+self.reach;
+                if (hit && self.tracer.distance-1e-9<lim) { lim=self.tracer.distance-1e-9; }
+                self.ctx_cast(origin,dir,lim,i);
+            }
+            if (!hit) {
+                self.flag(f,false); self.put(i,c.v3(1,0,1),1); return;
+            }
+            n=bake.normal(self.tracer.normals,self.tracer.hit,self.tracer.u,self.tracer.v);
+            if (c.vDot(n,low_normal)<=0) {
+                self.flag(f,true); if (self.channel=="hits") { self.put(i,c.v3(1,0.5,0),1); return; }
+            }
+            if (self.channel=="hits") { self.put(i,c.v3(0,1,0),1); return; }
+            if (self.channel=="bake_normal") { self.put(i,bake.tangent(m,f,low_normal,n),1); return; }
+            slot_id=self.high.ids.Get(self.tracer.hit);
+        }
+        if (self.channel=="id" || self.channel=="id_high") {
+            let code=slot_id+1; let red=code%256; let green=(code/256)%256;
+            self.put(i,c.v3(red as float64/255.0,green as float64/255.0,0),1); return;
+        }
+        if (self.channel=="position") {
+            let b=self.tracer.tree.bounds;
+            self.put(i,c.v3(unit(p.x,b.Get(0),b.Get(3)),unit(p.y,b.Get(1),b.Get(4)),unit(p.z,b.Get(2),b.Get(5))),1); return;
+        }
+        if (self.channel=="ao") {
+            self.put(i,mat.scalar(self.tracer.ao(m,p,n,self.reach,self.bias)),1);
+            self.ctx_ao(p,n,i);
+            return;
+        }
+        if (self.channel=="thickness") {
+            let origin=c.vSub(p,c.vMul(n,self.bias));
+            let dir=c.vMul(n,-1);
+            let hit=self.tracer.cast(m,origin,dir,self.reach);
+            if (self.ctx_ready) {
+                var lim=self.reach;
+                if (hit && self.tracer.distance-1e-9<lim) { lim=self.tracer.distance-1e-9; }
+                self.ctx_cast(origin,dir,lim,i);
+            }
+            if (!hit) {
+                self.flag(f,false); self.put(i,mat.scalar(0),0); return;
+            }
+            self.put(i,mat.scalar((self.tracer.distance+self.bias)/self.reach),1); return;
+        }
+        if (self.channel=="curvature") {
+            self.put(i,mat.scalar(c.vLen(c.vSub(n,m.fnormal(f)))),1); return;
+        }
+        if (self.channel=="preview") {
+            if (!slot.two_sided && c.vDot(n,self.eye)<0) { return; }
+            self.put(i,slot.shade(u,v,p,n,self.eye),slot.opacity(u,v)); return;
+        }
+        if (self.channel=="pack") {
+            for k in 0..4 {
+                let map=self.packing.Get(k);
+                let sample=slot.sample(map.name,u,v,p); var x=sample.x;
+                if (map.index==1) { x=sample.y; } if (map.index==2) { x=sample.z; }
+                if (map.invert) { x=1-x; }
+                self.pixels[4*i+k]=byte_value(x);
+            }
+            return;
+        }
+        let value=slot.sample(self.channel,u,v,p);
+        if (self.channel=="base" || self.channel=="emission") {
+            self.put(i,mat.srgb(value),slot.opacity(u,v)); return;
+        }
+        self.put(i,value,1);
+    }
+
+    fn raster(d:doc.Document,m:c.Mesh,f:int32) -> string {
+        let k=f*3; let size=self.size as float64;
+        let x=m.uvu.Get(k)*size; let y=m.uvv.Get(k)*size;
+        let a=m.uvu.Get(k+1)*size; let b=m.uvv.Get(k+1)*size;
+        let r=m.uvu.Get(k+2)*size; let s=m.uvv.Get(k+2)*size;
+        let det=(a-x)*(s-y)-(b-y)*(r-x);
+        if (Math.Abs(det)<1e-12) { return "collapsed UV triangle: "+ToString(f); }
+        let left=Math.Floor(Math.Min(x,Math.Min(a,r))) as int32;
+        let right=Math.Ceil(Math.Max(x,Math.Max(a,r))) as int32;
+        let top=Math.Floor(Math.Min(y,Math.Min(b,s))) as int32;
+        let bottom=Math.Ceil(Math.Max(y,Math.Max(b,s))) as int32;
+        self.work+=((right-left)*(bottom-top)) as int64;
+        if (self.work>64000000) { return "texture raster budget exceeded"; }
+        for py in top..bottom {
+            let v=py as float64+0.5;
+            for px in left..right {
+                let u=px as float64+0.5;
+                let t=((u-x)*(s-y)-(v-y)*(r-x))/det;
+                let w=((v-y)*(a-x)-(u-x)*(b-y))/det;
+                if (t< -1e-10 || w< -1e-10 || t+w>1.0000000001) { continue; }
+                let i=self.size*py+px;
+                if (self.used[i]!=0) {
+                    if (t>1e-8 && w>1e-8 && t+w<0.99999999) { self.overlap+=1; }
+                    continue;
+                }
+                self.used[i]=1; self.covered+=1;
+                self.shade(d,m,f,t,w,u/size,v/size,i);
+                if (self.tracer.exhausted) { return "ray budget exceeded; reduce resolution"; }
+            }
+        }
+        return "";
+    }
+
+    fn parse_pack(rows:json) -> string {
+        if (Json.Type(rows)!="array" || Json.Len(rows)!=4) { return "expected four RGBA channel mappings"; }
+        for i in 0..4 {
+            let row=j.row(rows,i); let name=j.text(row,"channel");
+            let bad=j.fields(row,"channel index invert"); if (bad!="") { return bad; }
+            var index=0; if (Json.Has(row,"index")) { index=j.get_int(row,"index",-1); }
+            if (!mat.channel(name) || index<0 || index>2 || (Json.Has(row,"invert") && Json.Type(Json.Get(row,"invert"))!="bool")) {
+                return "expected image channel, index 0..2 and boolean invert";
+            }
+            self.packing.Push(new MapChannel {name:name,index:index,invert:j.flag(row,"invert")});
+        }
+        return "";
+    }
+
+    pub fn run(d:doc.Document,request:json) -> string {
+        let q=Json.Get(request,"texture"); self.channel=j.text(q,"channel");
+        let high=self.channel=="bake_normal" || self.channel=="id_high" || self.channel=="hits";
+        var keys="channel size";
+        if (high) { keys+=" high cage reach bias"; }
+        else if (self.channel=="ao" || self.channel=="thickness") { keys+=" reach bias"; }
+        else if (self.channel=="pack") { keys+=" rgba"; }
+        else if (self.channel=="preview") { keys+=" eye"; }
+        else if (!mat.channel(self.channel) && self.channel!="id" && self.channel!="position" && self.channel!="curvature") {
+            return "unknown texture channel";
+        }
+        let bad=j.fields(q,keys); if (bad!="") { return bad; }
+        let id=j.part_index(d.parts,j.text(request,"part")); if (id<0) { return "unknown target part"; }
+        let m=d.parts.Get(id);
+        if (!m.has_uv || m.tcount()==0) { return "a UV mapped target is required"; }
+        for i in 0..m.tris.Len() {
+            if (!(m.uvu.Get(i)>=0 && m.uvu.Get(i)<=1 && m.uvv.Get(i)>=0 && m.uvv.Get(i)<=1)) { return "target UV outside [0,1]"; }
+        }
+        if (Json.Has(q,"size")) { self.size=j.get_int(q,"size",0); }
+        if (self.size<8 || self.size>2048) { return "texture size must be 8..2048"; }
+        if (Json.Has(q,"eye")) {
+            if (!j.vector(Json.Get(q,"eye"),3)) { return "expected eye direction"; }
+            self.eye=c.vNorm(j.point(Json.Get(q,"eye")));
+            if (c.vLen(self.eye)<0.5) { return "zero eye direction"; }
+        }
+        if (self.channel=="pack") {
+            let message=self.parse_pack(Json.Get(q,"rgba")); if (message!="") { return message; }
+        }
+        self.high_id=id;
+        let reason=self.low.load(d,m); if (reason!="") { return reason; }
+        if (high) {
+            self.high_id=j.part_index(d.parts,j.text(q,"high"));
+            if (self.high_id<0) { return "expected high part"; }
+            let why=self.high.load(d,d.parts.Get(self.high_id)); if (why!="") { return why; }
+            if (Json.Has(q,"cage")) {
+                self.cage_id=j.part_index(d.parts,j.text(q,"cage"));
+                if (self.cage_id<0 || self.cage_id==id || sets.signature(d.parts.Get(self.cage_id))!=sets.signature(m) || Json.Has(q,"bias")) {
+                    return "cage must share target indexing; choose cage or bias";
+                }
+            }
+        }
+        if (high || self.channel=="ao" || self.channel=="thickness") {
+            if (!j.number(Json.Get(q,"reach")) || Json.AsF64(Json.Get(q,"reach"))<=0) { return "expected positive ray reach"; }
+            self.reach=Json.AsF64(Json.Get(q,"reach")); self.bias=self.reach*0.0001;
+            if (Json.Has(q,"bias")) {
+                if (!j.number(Json.Get(q,"bias"))) { return "invalid ray bias"; }
+                self.bias=Json.AsF64(Json.Get(q,"bias"));
+            }
+            if (self.bias<=1e-9 || self.bias>self.reach) { return "bias must exceed 1e-9 and not exceed reach"; }
+        }
+        let path=j.text(request,"out");
+        if (path!="") {
+            if (files.ext_lower(path)!=".png" || files.exists(path)) { return "choose a new .png path"; }
+            let blocked=art.gate(d.links.review,d.source); if (blocked!="") { return blocked; }
+        }
+        self.tracer=bake.rays(d.parts.Get(self.high_id));
+        self.normals=renderer.crease_corner_normals(m);
+        self.pixels=Bytes.New(self.size*self.size*4); self.used=Bytes.New(self.size*self.size);
+        self.ctx_ready=false; self.ctx_part.Clear(); self.ctx_face.Clear();
+        self.bleed_hits=0; self.bleed_texels=0; self.bleed_used=Bytes.New(self.size*self.size);
+        self.bleed_counts.Clear(); self.bleed_faces.Clear();
+        for i in 0..d.parts.Len() { self.bleed_counts.Push(0); self.bleed_faces.Push(List.New()); }
+        if (high || self.channel=="ao" || self.channel=="thickness") { self.setup_context(d,id); }
+        for i in 0..m.tcount() { let why=self.raster(d,m,i); if (why!="") { return why; } }
+        if (self.covered==0) { return "no covered texels"; }
+        let missing=Json.Array(); let reversed=Json.Array(); let labels=Json.Array();
+        for k in 0..self.missing_faces.Len() { Json.Push(missing,j.idx(self.missing_faces.Get(k))); }
+        for k in 0..self.wrong_faces.Len() { Json.Push(reversed,j.idx(self.wrong_faces.Get(k))); }
+        var slots=self.low.slots; if (self.channel=="id_high") { slots=self.high.slots; }
+        for k in 0..slots.Len() { Json.Push(labels,Json.FromString(slots.Get(k).name)); }
+        Json.Set(self.data,"slots",labels); Json.Set(self.data,"part",Json.FromString(m.name));
+        Json.Set(self.data,"channel",Json.FromString(self.channel)); Json.Set(self.data,"size",j.idx(self.size));
+        Json.Set(self.data,"covered",j.idx(self.covered)); Json.Set(self.data,"overlap",j.idx(self.overlap));
+        Json.Set(self.data,"misses",j.idx(self.missed)); Json.Set(self.data,"miss_faces",missing);
+        Json.Set(self.data,"back_hits",j.idx(self.reversed)); Json.Set(self.data,"back_faces",reversed);
+        Json.Set(self.data,"rays",j.idx(self.tracer.rays));
+        let bleed=Json.Array(); let bleed_names=Json.Array(); let warnings=Json.Array();
+        for pi in 0..self.bleed_counts.Len() {
+            let count=self.bleed_counts.Get(pi);
+            if (count<=0) { continue; }
+            let name=d.parts.Get(pi).name;
+            let row=Json.Object();
+            Json.Set(row,"part",Json.FromString(name)); Json.Set(row,"hits",j.idx(count));
+            let faces=Json.Array(); let used=self.bleed_faces.Get(pi);
+            for k in 0..used.Len() { Json.Push(faces,j.idx(used.Get(k))); }
+            Json.Set(row,"faces",faces);
+            Json.Push(bleed,row); Json.Push(bleed_names,Json.FromString(name));
+            Json.Push(warnings,Json.FromString("adjacent-part bleed: "+name+" ("+ToString(count)+" hits)"));
+        }
+        let truncated=self.ctx_ready && self.ctx_tracer.exhausted;
+        if (truncated) { Json.Push(warnings,Json.FromString("adjacent-part bleed check truncated by ray budget")); }
+        Json.Set(self.data,"bleed_hits",j.idx(self.bleed_hits));
+        Json.Set(self.data,"bleed_texels",j.idx(self.bleed_texels));
+        Json.Set(self.data,"bleed_parts",bleed_names);
+        Json.Set(self.data,"bleed",bleed);
+        Json.Set(self.data,"bleed_truncated",Json.FromBool(truncated));
+        Json.Set(self.data,"warnings",warnings);
+        let encoded=png.encode_rgba8(self.pixels,0,self.size,self.size,self.size*4,33554432);
+        if (!encoded.ok) { return "cannot encode texture PNG"; }
+        Json.Set(self.data,"sha256",Json.FromString(frames.signature(encoded.data)));
+        if (path!="") {
+            let lease=publish.lock(publish.parent(path)+"/.vbuilder/agent.publish.lock");
+            if (lease<0) { return "cannot acquire output lock"; }
+            var message="";
+            if (!d.current()) { message="source changed during texture bake"; }
+            else if (!publish.write_new_bytes(path,encoded.data)) { message="texture publication failed"; }
+            publish.release(lease); if (message!="") { return message; }
+            Json.Set(self.data,"path",Json.FromString(path));
+        }
+        return "";
+    }
+}
+
+pub fn render(d:doc.Document,q:json) -> Result {
+    let r=new Result {data:Json.Object(),error:"",pixels:Bytes.New(0),used:Bytes.New(0),size:256,
+        low:library(),high:library(),normals:List.New(),tracer:bake.rays(c.new_mesh("")),high_id:-1,cage_id:-1,
+        reach:0,bias:0,channel:"",eye:c.v3(0,0,1),packing:List.New(),covered:0,missed:0,overlap:0,reversed:0,work:0,
+        missing_faces:List.New(),wrong_faces:List.New(),
+        ctx_ready:false,ctx_mesh:c.new_mesh(""),ctx_tracer:bake.rays(c.new_mesh("")),ctx_part:List.New(),ctx_face:List.New(),
+        bleed_hits:0,bleed_texels:0,bleed_used:Bytes.New(0),bleed_counts:List.New(),bleed_faces:List.New()};
+    r.error=r.run(d,q); return r;
+}
+fn hex_digest(s:string) -> bool {
+    if (s.Len()!=64) { return false; }
+    let b=s.AsBytes();
+    for i in 0..b.Len() {
+        let c=b[i];
+        let digit=(c>=48 && c<=57) || (c>=97 && c<=102);
+        if (!digit) { return false; }
+    }
+    return true;
+}
+
+fn validate_refresh(row:json) -> string {
+    if (Json.Type(row)!="object") { return "expected update object"; }
+    let bad=j.fields(row,"part name slot channel file sha256");
+    if (bad!="") { return bad; }
+    let part=j.text(row,"part"); let name=j.text(row,"name"); let slot=j.text(row,"slot");
+    if (part=="") { return "missing part"; }
+    if (slot!="" && name!="" && slot!=name) { return "name and slot disagree"; }
+    var chosen=name; if (chosen=="") { chosen=slot; }
+    if (chosen=="") { return "missing slot name"; }
+    if (!mat.channel(j.text(row,"channel"))) { return "unknown image channel"; }
+    if (Json.Has(row,"file") && Json.Type(Json.Get(row,"file"))!="string") { return "file must be a string"; }
+    if (Json.Has(row,"sha256")) {
+        if (Json.Type(Json.Get(row,"sha256"))!="string") { return "sha256 must be a string"; }
+        if (!hex_digest(j.text(row,"sha256").ToLower())) { return "expected 64-char sha256"; }
+    }
+    return "";
+}
+
+// Re-imports changed external textures into the matching embedded slot/channel
+// only. Missing, corrupt, mismatched or resized files keep the last usable
+// embedded bytes and are reported as warnings.
+pub class Refresh {
+    data:json; error:string;
+    updated:int32; unchanged:int32; kept:int32; skipped:int32;
+    warnings:json; rows:json;
+
+    fn add_row(status:string,row:json,message:string) {
+        Json.Set(row,"status",Json.FromString(status));
+        Json.Set(row,"message",Json.FromString(message));
+        Json.Push(self.rows,row);
+        if (status=="updated") { self.updated+=1; }
+        if (status=="unchanged") { self.unchanged+=1; }
+        if (status=="kept") { self.kept+=1; }
+        if (status=="skipped") { self.skipped+=1; }
+        if (message!="") {
+            Json.Push(self.warnings,Json.FromString(j.text(row,"part")+"/"+j.text(row,"name")+"/"+
+                j.text(row,"channel")+": "+message));
+        }
+    }
+
+    pub fn run(d:doc.Document,q:json) -> string {
+        self.updated=0; self.unchanged=0; self.kept=0; self.skipped=0;
+        self.warnings=Json.Array(); self.rows=Json.Array();
+        let bad=j.fields(q,"all updates"); if (bad!="") { return bad; }
+        if (Json.Has(q,"all") && Json.Type(Json.Get(q,"all"))!="bool") { return "all must be boolean"; }
+        let all=j.flag(q,"all");
+        if (all && Json.Has(q,"updates")) { return "use all or updates, not both"; }
+        if (!all && !Json.Has(q,"updates")) { return "expected all:true or updates"; }
+        var rows=Json.Array();
+        if (Json.Has(d.links.doc,"materialSlots")) {
+            let stored=Json.Get(d.links.doc,"materialSlots");
+            if (Json.Type(stored)!="array") { return "invalid materialSlots"; }
+            rows=Json.Parse(Json.Stringify(stored));
+        }
+        var requests=Json.Array();
+        if (all) {
+            for si in 0..Json.Len(rows) {
+                let slot=j.row(rows,si);
+                if (j.text(slot,"source")!=d.links.active) { continue; }
+                let images=Json.Get(slot,"images");
+                if (Json.Type(images)!="array") { continue; }
+                for ii in 0..Json.Len(images) {
+                    let img=j.row(images,ii);
+                    let file=j.text(img,"file");
+                    if (file=="") { continue; }
+                    let req=Json.Object();
+                    Json.Set(req,"part",Json.Get(slot,"part"));
+                    Json.Set(req,"name",Json.Get(slot,"name"));
+                    Json.Set(req,"channel",Json.FromString(j.text(img,"channel")));
+                    Json.Set(req,"file",Json.FromString(file));
+                    Json.Push(requests,req);
+                }
+            }
+        } else {
+            let updates=Json.Get(q,"updates");
+            if (Json.Type(updates)!="array" || Json.Len(updates)<1 || Json.Len(updates)>512) {
+                return "expected non-empty updates array up to 512";
+            }
+            for i in 0..Json.Len(updates) {
+                let row=j.row(updates,i);
+                let why=validate_refresh(row);
+                if (why!="") { return "update"+j.at(i)+": "+why; }
+                Json.Push(requests,Json.Parse(Json.Stringify(row)));
+            }
+        }
+        var changed=false;
+        for ri in 0..Json.Len(requests) {
+            let upd=j.row(requests,ri);
+            let part_name=j.text(upd,"part");
+            var slot_name=j.text(upd,"name");
+            if (slot_name=="") { slot_name=j.text(upd,"slot"); }
+            let channel_name=j.text(upd,"channel");
+            var file=j.text(upd,"file");
+            if (j.part_index(d.parts,part_name)<0) { return "unknown refresh part: "+part_name; }
+            var slot_idx=-1;
+            for si in 0..Json.Len(rows) {
+                let sr=j.row(rows,si);
+                if (j.text(sr,"source")==d.links.active && j.text(sr,"part")==part_name && j.text(sr,"name")==slot_name) {
+                    slot_idx=si;
+                }
+            }
+            if (slot_idx<0) { return "unknown material slot: "+slot_name; }
+            let slot=j.row(rows,slot_idx);
+            let images=Json.Get(slot,"images");
+            if (Json.Type(images)!="array") { return "material slot has invalid images"; }
+            var img_idx=-1;
+            for ii in 0..Json.Len(images) {
+                let im=j.row(images,ii);
+                if (j.text(im,"channel")==channel_name) { img_idx=ii; }
+            }
+            if (img_idx<0) { return "material slot has no image channel: "+channel_name; }
+            let old=j.row(images,img_idx);
+            if (file=="") { file=j.text(old,"file"); }
+            let report=Json.Object();
+            Json.Set(report,"part",Json.FromString(part_name));
+            Json.Set(report,"name",Json.FromString(slot_name));
+            Json.Set(report,"channel",Json.FromString(channel_name));
+            Json.Set(report,"file",Json.FromString(file));
+            Json.Set(report,"old_sha256",Json.Get(old,"sha256"));
+            Json.Set(report,"new_sha256",Json.Get(old,"sha256"));
+            if (file=="") {
+                self.add_row("kept",report,"no source file; kept last usable image"); continue;
+            }
+            if (!project.relative_path(file) || files.ext_lower(file)!=".png") {
+                self.add_row("kept",report,"invalid source path; kept last usable image"); continue;
+            }
+            let full=publish.parent(d.path)+"/"+file;
+            if (!files.exists(full)) {
+                self.add_row("kept",report,"missing texture; kept last usable image"); continue;
+            }
+            let data=files.read_bytes(full);
+            if (data.Len()<65 || data.Len()>8388608) {
+                self.add_row("kept",report,"corrupt texture; kept last usable image"); continue;
+            }
+            let image=frames.decode(data);
+            if (!image.ok || image.width*image.height>4194304) {
+                self.add_row("kept",report,"corrupt texture; kept last usable image"); continue;
+            }
+            let digest=frames.signature(data);
+            if (Json.Has(upd,"sha256") && j.text(upd,"sha256").ToLower()!=digest) {
+                self.add_row("kept",report,"sha256 mismatch; kept last usable image"); continue;
+            }
+            let old_w=j.get_int(old,"width",-1); let old_h=j.get_int(old,"height",-1);
+            if (image.width!=old_w || image.height!=old_h) {
+                let message="dimensions changed from "+ToString(old_w)+"x"+ToString(old_h)+
+                    " to "+ToString(image.width)+"x"+ToString(image.height)+"; kept last usable image";
+                self.add_row("kept",report,message); continue;
+            }
+            if (digest==j.text(old,"sha256")) {
+                self.add_row("unchanged",report,""); continue;
+            }
+            let updated_img=Json.Parse(Json.Stringify(old));
+            Json.Set(updated_img,"png",Json.FromString(snap.hex_bytes(data)));
+            Json.Set(updated_img,"sha256",Json.FromString(digest));
+            Json.Set(updated_img,"file",Json.FromString(file));
+            Json.Set(updated_img,"width",j.idx(image.width)); Json.Set(updated_img,"height",j.idx(image.height));
+            let new_images=Json.Array();
+            for ii in 0..Json.Len(images) {
+                if (ii==img_idx) { Json.Push(new_images,updated_img); }
+                else { Json.Push(new_images,j.row(images,ii)); }
+            }
+            let new_slot=Json.Parse(Json.Stringify(slot));
+            Json.Set(new_slot,"images",new_images);
+            let next_rows=Json.Array();
+            for si in 0..Json.Len(rows) {
+                if (si==slot_idx) { Json.Push(next_rows,new_slot); }
+                else { Json.Push(next_rows,j.row(rows,si)); }
+            }
+            rows=next_rows;
+            Json.Set(report,"new_sha256",Json.FromString(digest));
+            self.add_row("updated",report,"");
+            changed=true;
+        }
+        if (changed) { Json.Set(d.links.doc,"materialSlots",rows); }
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.texture-refresh/1"));
+        Json.Set(out,"ok",Json.FromBool(true));
+        Json.Set(out,"updated",j.idx(self.updated));
+        Json.Set(out,"unchanged",j.idx(self.unchanged));
+        Json.Set(out,"kept",j.idx(self.kept));
+        Json.Set(out,"skipped",j.idx(self.skipped));
+        Json.Set(out,"warnings",self.warnings);
+        Json.Set(out,"rows",self.rows);
+        self.data=out;
+        return "";
+    }
+}
+
+pub fn refresh(d:doc.Document,q:json) -> Refresh {
+    let r=new Refresh {data:Json.Object(),error:"",updated:0,unchanged:0,kept:0,skipped:0,
+        warnings:Json.Array(),rows:Json.Array()};
+    r.error=r.run(d,q); return r;
+}
+
+// Export static parts as one GLB mesh node per active per-face material slot.
+// Material values are the slot's scalar PBR factors; embedded texture images,
+// transparency modes and animation/skinning are intentionally left to the
+// dedicated texture/asset delivery paths.
+pub fn export_slots_glb(d:doc.Document,path:string,unit_scale:float64) -> string {
+    if (unit_scale<=0 || unit_scale>1e6 || files.ext_lower(path)!=".glb" || files.exists(path)) {
+        return "expected positive unit_scale and a new .glb path";
+    }
+    if (d.parts.Len()==0) { return "expected at least one part"; }
+    let out:List<c.Mesh> = List.New();
+    for pi in 0..d.parts.Len() {
+        let m=d.parts.Get(pi);
+        let lib=library();
+        let why=lib.load(d,m); if (why!="") { return why; }
+        for sid in 0..lib.slots.Len() {
+            var any=false;
+            for f in 0..m.tcount() { if (lib.ids.Get(f)==sid) { any=true; break; } }
+            if (!any) { continue; }
+            let slot=lib.slots.Get(sid);
+            var name=m.name;
+            if (lib.slots.Len()>1) { name=m.name+"."+slot.name; }
+            let split=c.new_mesh(name);
+            split.mat_name=slot.name;
+            split.r=slot.base.x; split.g=slot.base.y; split.b=slot.base.z;
+            split.metallic=slot.metal; split.roughness=slot.rough;
+            for f in 0..m.tcount() {
+                if (lib.ids.Get(f)!=sid) { continue; }
+                let k=3*f;
+                for n in 0..3 {
+                    let p=m.pt(m.tris.Get(k+n));
+                    split.add_vert(p.x,p.y,p.z);
+                    if (m.has_uv) { split.add_corner_uv(m.uvu.Get(k+n),m.uvv.Get(k+n)); }
+                }
+                split.add_tri(split.vcount()-3,split.vcount()-2,split.vcount()-1);
+            }
+            out.Push(split);
+        }
+    }
+    if (out.Len()==0) { return "no faces to export"; }
+    let extras=r#""material_slots":true,"per_face_slots":true,"unit_scale":"#+ToString(unit_scale);
+    if (!fmt.write_glb_space(out,path,unit_scale,extras,false,Bytes.New(0),"","","")) { return "glb export failed"; }
+    return "";
+}

@@ -1,5 +1,7 @@
 # Agent Guide
 
+Start with [project status](project-flow.md) for a .vproject. Discovery is read-only; --check explicitly verifies source and linked motion. The MCP tools project_status, views_inspect and views_compare do not publish assets. Use one selected argv, never run the entire action list. Existing models can be measured without fitting a new one.
+
 How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 
 ## 1. The closed loop
@@ -9,7 +11,7 @@ How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 2. **Verify** headless:
 
    ```powershell
-   vbuilder verify part.vbuilder --json
+   vbuilder-cli verify part.vbuilder --json
    ```
 
    `verify` runs built-in checks (finite coords, degenerate tris, watertight, positive volume,
@@ -17,7 +19,7 @@ How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 3. **Evaluate and inspect** the report:
 
    ```powershell
-   vbuilder eval part.vbuilder --json
+   vbuilder-cli eval part.vbuilder --json
    ```
 
    Read `parts` diagnostics and `warnings`. Without `--scene`, the target is `s.last`; with
@@ -25,7 +27,7 @@ How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 4. **Render** a preview:
 
    ```powershell
-   vbuilder eval part.vbuilder --render build/preview.png --view quad
+   vbuilder-cli eval part.vbuilder --render build/preview.png --view quad
    ```
 
    `quad` renders a 2×2 grid of front / right / top / iso views. Use `--view iso` for a single
@@ -33,8 +35,8 @@ How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 5. **Bisect** on any failure:
 
    ```powershell
-   vbuilder trace part.vbuilder --dump-dir build/trace
-   vbuilder trace part.vbuilder --until-stage 2
+   vbuilder-cli trace part.vbuilder --dump-dir build/trace
+   vbuilder-cli trace part.vbuilder --until-stage 2
    ```
 
    Find the first stage where `boundary_edges` jumps > 0, `watertight` turns false, or volume
@@ -42,7 +44,7 @@ How an AI agent (or a human) drives vbuilder in a tight, verifiable loop.
 6. **Fix** the geometry, re-run `verify`, then **final export**:
 
    ```powershell
-   vbuilder eval part.vbuilder --out assets/model.glb
+   vbuilder-cli eval part.vbuilder --out assets/model.glb
    ```
 
 ## 2. Reading human text lines
@@ -100,8 +102,8 @@ check min_volume=1000
 ```
 
 ```powershell
-vbuilder eval plate.vbuilder --set width=80 --set height=12 --out build/plate-80.glb
-vbuilder eval plate.vbuilder --set width=100 --set height=16 --out build/plate-100.glb
+vbuilder-cli eval plate.vbuilder --set width=80 --set height=12 --out build/plate-80.glb
+vbuilder-cli eval plate.vbuilder --set width=100 --set height=16 --out build/plate-100.glb
 ```
 
 `--set name=value` replaces the RHS of the first matching top-level `let` line while preserving
@@ -115,7 +117,7 @@ The MCP server speaks newline-delimited JSON-RPC 2.0 over stdio. Relative file p
 calls resolve against the server working directory (`cwd`); set the client `cwd` or use absolute
 paths.
 
-Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary path.
+Replace `/abs/path/to/vbuilder/build/bin/vbuilder-cli` with the real absolute binary path.
 
 ### Claude Code (`.mcp.json`)
 
@@ -123,7 +125,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
 {
   "mcpServers": {
     "vbuilder": {
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -136,7 +138,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
 {
   "mcpServers": {
     "vbuilder": {
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -149,7 +151,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
 {
   "mcpServers": {
     "vbuilder": {
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -163,7 +165,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
   "mcp": {
     "vbuilder": {
       "type": "stdio",
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -189,16 +191,16 @@ result shapes are in [docs/mcp.md](mcp.md).
 BlackEngine (`https://github.com/neko233-com/BlackEngine`) auto-pulls this public repository
 as sibling `../vbuilder` through `ensure-vbuilder.ps1`, which runs `wang get .` and a native
 `wang build-bin src/main.wang --backend native --no-plugins -o build/bin`, then smoke-runs bare
-`vbuilder spec` (must exit 0 fast).
+`vbuilder-cli spec` (must exit 0 fast).
 
 Typical invocation from a BlackEngine project or script:
 
 ```powershell
 # Export a GLB with PBR material, Z-up -> Y-up conversion and unit_scale
-../vbuilder/build/bin/vbuilder eval part.vbuilder --out assets/model.glb
+../vbuilder/build/bin/vbuilder-cli eval part.vbuilder --out assets/model.glb
 
 # Render a preview alongside the model
-../vbuilder/build/bin/vbuilder eval part.vbuilder --out assets/model.glb --render build/preview.png --view iso
+../vbuilder/build/bin/vbuilder-cli eval part.vbuilder --out assets/model.glb --render build/preview.png --view iso
 ```
 
 GLB output embeds PBR color/metallic/roughness and `asset.extras.unit_scale`, so models import
@@ -224,7 +226,7 @@ revision-checked precise edit protocol:
 
 1. Read the structured outline via MCP `scene_state({path})` (or inspect the script's
    `let` / `part` / `check` lines) and the shared revision via `session_status({path})`.
-2. Apply minimal semantic edits via MCP `patch` or `vbuilder patch <file> --apply <patch.json>`:
+2. Apply minimal semantic edits via MCP `patch` or `vbuilder-cli patch <file> --apply <patch.json>`:
    `set_let`, `set_stage`, `insert_stage`, `remove_stage`, `insert_part`, `remove_part`,
    `set_check`, `replace_line`, etc. Include `base_rev` (or `base_sha256`) and `actor`.
    Use `dry_run: true` to inspect the exact line diff first.
@@ -239,9 +241,9 @@ clobbering them. See [docs/plugins.md](plugins.md).
 ## 10. Plugins from CLI or MCP
 
 ```powershell
-vbuilder plugin list --json
-vbuilder plugin grant parametric_box_wang script:eval --json
-vbuilder plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
+vbuilder-cli plugin list --json
+vbuilder-cli plugin grant parametric_box_wang script:eval --json
+vbuilder-cli plugin call parametric_box_wang --args '{"width":80,"depth":50,"height":12}' --json
 ```
 
 Native `.wang` plugins (`runtime: "wang"`) hot-reload on every call and hot-unload via

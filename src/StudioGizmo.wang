@@ -1,0 +1,549 @@
+// Transactional transform handles. Project once against the rest scene, then
+// preview a transient mesh. A release emits one pipeline edit, Esc emits none.
+// Axis space (world/local/view), plane constraints, pivot modes, numeric entry
+// and snap targets are pure state shared by StudioUi and headless tests.
+import "Core.wang" as core;
+import "Viewport.wang" as vp;
+import "JsonGuard.wang" as guard;
+
+pub fn center(m: core.Mesh) -> core.V3 {
+    var x0 = 1e30; var y0 = 1e30; var z0 = 1e30;
+    var x1 = -1e30; var y1 = -1e30; var z1 = -1e30;
+    for i in 0..m.vcount() {
+        let p = m.pt(i);
+        x0 = Math.Min(x0,p.x); y0 = Math.Min(y0,p.y); z0 = Math.Min(z0,p.z);
+        x1 = Math.Max(x1,p.x); y1 = Math.Max(y1,p.y); z1 = Math.Max(z1,p.z);
+    }
+    return core.v3((x0+x1)*0.5,(y0+y1)*0.5,(z0+z1)*0.5);
+}
+
+pub fn components(axis: string, value: float64, other: float64) -> core.V3 {
+    if (axis == "x") { return core.v3(value,other,other); }
+    if (axis == "y") { return core.v3(other,value,other); }
+    if (axis == "z") { return core.v3(other,other,value); }
+    return core.v3(value,value,value);
+}
+
+fn axis_index(axis:string) -> int32 {
+    if (axis=="x") { return 0; }
+    if (axis=="y") { return 1; }
+    if (axis=="z") { return 2; }
+    return -1;
+}
+
+fn unit(v:core.V3) -> core.V3 {
+    let len=core.vLen(v);
+    if (len<1e-12) { return core.v3(0,0,0); }
+    return core.vMul(v,1.0/len);
+}
+
+// Convert an axis-angle rotation (degrees) into the XYZ Euler angles used by
+// core.vRotEuler / pipeline rotate(rx=,ry=,rz=). R = Rz * Ry * Rx.
+pub fn axis_angle_euler(axis:core.V3, degrees:float64) -> core.V3 {
+    let a=unit(axis);
+    if (a.x==0 && a.y==0 && a.z==0) { return core.v3(0,0,0); }
+    let rad=degrees*core.deg2rad();
+    let c=Math.Cos(rad); let s=Math.Sin(rad); let t=1.0-c;
+    // Matrix entries as row*3+col.
+    let r00=t*a.x*a.x+c;
+    let r10=t*a.x*a.y+s*a.z;
+    let r20=t*a.x*a.z-s*a.y;
+    let r01=t*a.x*a.y-s*a.z;
+    let r11=t*a.y*a.y+c;
+    let r21=t*a.y*a.z+s*a.x;
+    let r02=t*a.x*a.z+s*a.y;
+    let r12=t*a.y*a.z-s*a.x;
+    let r22=t*a.z*a.z+c;
+    var sy=-r20;
+    if (sy>1.0) { sy=1.0; }
+    if (sy<-1.0) { sy=-1.0; }
+    let ry=Math.Atan2(sy,Math.Sqrt(Math.Max(0.0,1.0-sy*sy)))/core.deg2rad();
+    let cy=Math.Sqrt(r00*r00+r10*r10);
+    if (cy>1e-9) {
+        let rx=Math.Atan2(r21,r22)/core.deg2rad();
+        let rz=Math.Atan2(r10,r00)/core.deg2rad();
+        return core.v3(rx,ry,rz);
+    }
+    let rx=Math.Atan2(-r12,r11)/core.deg2rad();
+    return core.v3(rx,ry,0);
+}
+
+// Rotate helper matching core.vRotEuler order exactly for canonical axes.
+pub fn rotate_about(p:core.V3, pivot:core.V3, axis:core.V3, degrees:float64) -> core.V3 {
+    let q=core.vSub(p,pivot);
+    let e=axis_angle_euler(axis,degrees);
+    let r=core.vRotEuler(q,e.x,e.y,e.z);
+    return core.vAdd(r,pivot);
+}
+
+// Scale along an arbitrary unit axis by factor (world XYZ canonical axes keep
+// the exact Ops.scale semantics through components()).
+pub fn scale_about(p:core.V3, pivot:core.V3, axis:core.V3, factor:float64) -> core.V3 {
+    let q=core.vSub(p,pivot);
+    let d=core.vDot(q,axis);
+    let s=core.vAdd(q,core.vMul(axis,d*(factor-1.0)));
+    return core.vAdd(s,pivot);
+}
+
+pub class Handle {
+    axis: string; x: int64; y: int64; ux: float64; uy: float64; pixels: float64;
+}
+
+pub class Manipulator {
+    weights:List<float64>;
+    handles: List<Handle>; cx: int64; cy: int64; start_x: int64; start_y: int64;
+    active: int32; selected: int32; amount: float64; pivot: core.V3; mode: string;
+    axis_space: string; plane: string; pivot_mode: string; snap_target: string;
+    cursor: core.V3; local_rot: core.V3;
+    targets: List<int32>; target_centers: List<core.V3>; target_pivots: List<core.V3>;
+    basis_x: core.V3; basis_y: core.V3; basis_z: core.V3;
+    snap_points: List<core.V3>;
+    numeric_text: string; numeric_value: float64; numeric_error: string;
+
+    pub fn set_axis_space(space:string) -> string {
+        if (space!="world" && space!="local" && space!="view") { return "axis space must be world, local or view"; }
+        self.axis_space=space; return "";
+    }
+    pub fn set_plane(plane:string) -> string {
+        var p=plane.ToLower();
+        if (p=="none" || p=="") { p=""; }
+        if (p!="" && p!="xy" && p!="xz" && p!="yz") { return "plane must be none, xy, xz or yz"; }
+        self.plane=p; return "";
+    }
+    pub fn set_pivot_mode(mode:string) -> string {
+        if (mode!="median" && mode!="individual" && mode!="cursor") { return "pivot must be median, individual or cursor"; }
+        self.pivot_mode=mode; return "";
+    }
+    pub fn set_snap_target(target:string) -> string {
+        if (target!="grid" && target!="increment" && target!="vertex" && target!="edge" && target!="face" && target!="cursor") {
+            return "snap target must be grid, increment, vertex, edge, face or cursor";
+        }
+        self.snap_target=target; return "";
+    }
+    pub fn set_cursor(p:core.V3) { self.cursor=core.v3(p.x,p.y,p.z); }
+    pub fn set_local_rotation(rx:float64,ry:float64,rz:float64) { self.local_rot=core.v3(rx,ry,rz); }
+    pub fn clear_targets() { self.targets.Clear(); }
+    pub fn add_target(index:int32) {
+        if (!self.targets.Contains(index)) { self.targets.Push(index); }
+    }
+    pub fn set_numeric(text:string) -> bool {
+        let t=text.Trim();
+        self.numeric_text=t; self.numeric_error="";
+        if (t=="") { self.numeric_error="numeric value is empty"; return false; }
+        if (!guard.valid(t)) { self.numeric_error="numeric value must be a finite number"; return false; }
+        let parsed=Json.Parse(t);
+        let ty=Json.Type(parsed);
+        if (ty!="int" && ty!="float") { self.numeric_error="numeric value must be a number"; return false; }
+        let v=Json.AsF64(parsed);
+        if (!(Math.Abs(v)<=1000000000.0)) { self.numeric_error="numeric value is out of range"; return false; }
+        self.numeric_value=v; return true;
+    }
+    pub fn clear_numeric() { self.numeric_text=""; self.numeric_value=0.0; self.numeric_error=""; }
+
+    fn update_basis(view:vp.View) {
+        if (self.axis_space=="local") {
+            self.basis_x=unit(core.vRotEuler(core.v3(1,0,0),self.local_rot.x,self.local_rot.y,self.local_rot.z));
+            self.basis_y=unit(core.vRotEuler(core.v3(0,1,0),self.local_rot.x,self.local_rot.y,self.local_rot.z));
+            self.basis_z=unit(core.vRotEuler(core.v3(0,0,1),self.local_rot.x,self.local_rot.y,self.local_rot.z));
+            return;
+        }
+        if (self.axis_space=="view") {
+            let a=view.yaw*core.deg2rad();
+            let b=view.pitch*core.deg2rad();
+            let right=unit(core.v3(Math.Cos(a),Math.Sin(a),0));
+            let up=unit(core.v3(-Math.Sin(a)*Math.Sin(b),Math.Cos(a)*Math.Sin(b),Math.Cos(b)));
+            let fwd=unit(core.vCross(right,up));
+            self.basis_x=right; self.basis_y=up; self.basis_z=fwd;
+            return;
+        }
+        self.basis_x=core.v3(1,0,0); self.basis_y=core.v3(0,1,0); self.basis_z=core.v3(0,0,1);
+    }
+
+    pub fn sync_basis(view:vp.View) { self.update_basis(view); }
+
+    pub fn plane_allows_axis(axis:string) -> bool { return self.plane_allows(axis); }
+
+    fn constrain_vector(v:core.V3) -> core.V3 {
+        var x=v.x; var y=v.y; var z=v.z;
+        if (self.plane=="xy") { z=0.0; }
+        else if (self.plane=="xz") { y=0.0; }
+        else if (self.plane=="yz") { x=0.0; }
+        return unit(core.v3(x,y,z));
+    }
+
+    pub fn axis_vector(axis:string) -> core.V3 {
+        if (axis=="x") { return core.v3(self.basis_x.x,self.basis_x.y,self.basis_x.z); }
+        if (axis=="y") { return core.v3(self.basis_y.x,self.basis_y.y,self.basis_y.z); }
+        if (axis=="z") { return core.v3(self.basis_z.x,self.basis_z.y,self.basis_z.z); }
+        return core.v3(0,0,0);
+    }
+
+    fn plane_allows(axis:string) -> bool {
+        if (self.plane=="") { return true; }
+        return self.plane.Contains(axis);
+    }
+
+    fn weighted_center(m:core.Mesh, fallback:core.V3) -> core.V3 {
+        if (self.weights.Len()!=0 && self.weights.Len()==m.vcount()) {
+            let sum=core.v3(0,0,0); var n=0;
+            for i in 0..m.vcount() {
+                if (self.weights.Get(i)!=1) { continue; }
+                sum.x+=m.x.Get(i); sum.y+=m.y.Get(i); sum.z+=m.z.Get(i); n+=1;
+            }
+            if (n>0) { return core.vMul(sum,1.0/n as float64); }
+        }
+        return core.v3(fallback.x,fallback.y,fallback.z);
+    }
+
+    fn collect_snap_points(parts:List<core.Mesh>) {
+        self.snap_points.Clear();
+        let target=self.snap_target;
+        if (target!="vertex" && target!="edge" && target!="face") { return; }
+        for pi in 0..parts.Len() {
+            let m=parts.Get(pi);
+            if (target=="vertex") {
+                for i in 0..m.vcount() {
+                    if (self.snap_points.Len()>=4096) { return; }
+                    self.snap_points.Push(m.pt(i));
+                }
+            } else if (target=="edge") {
+                let seen:Map<string,bool> = Map.New();
+                for t in 0..m.tcount() {
+                    for k in 0..3 {
+                        let a=m.tris.Get(3*t+k); let b=m.tris.Get(3*t+(k+1)%3);
+                        var key=ToString(a)+":"+ToString(b);
+                        if (b<a) { key=ToString(b)+":"+ToString(a); }
+                        if (seen.Has(key)) { continue; }
+                        seen.Set(key,true);
+                        if (self.snap_points.Len()>=4096) { return; }
+                        self.snap_points.Push(core.vLerp(m.pt(a),m.pt(b),0.5));
+                    }
+                }
+            } else {
+                for t in 0..m.tcount() {
+                    if (self.snap_points.Len()>=4096) { return; }
+                    let a=m.pt(m.tris.Get(3*t)); let b=m.pt(m.tris.Get(3*t+1)); let c=m.pt(m.tris.Get(3*t+2));
+                    self.snap_points.Push(core.vMul(core.vAdd(a,core.vAdd(b,c)),1.0/3.0));
+                }
+            }
+        }
+    }
+
+    pub fn prepare(parts: List<core.Mesh>, view: vp.View, mode: string, w: int64, h: int64, top: int64) {
+        if (self.active >= 0) { return; }
+        self.handles.Clear(); self.mode = mode; self.selected = view.selected;
+        self.target_centers.Clear(); self.target_pivots.Clear();
+        if (mode == "select" || self.selected < 0 || self.selected >= parts.Len()) { return; }
+        let tlist:List<int32> = List.New();
+        if (self.targets.Len()>0) {
+            for i in 0..self.targets.Len() {
+                let idx=self.targets.Get(i);
+                if (idx>=0 && idx<parts.Len() && !tlist.Contains(idx)) { tlist.Push(idx); }
+            }
+        }
+        if (tlist.Len()==0) { tlist.Push(self.selected); }
+        for i in 0..tlist.Len() {
+            let m=parts.Get(tlist.Get(i));
+            var c=center(m);
+            if (tlist.Get(i)==self.selected) { c=self.weighted_center(m,c); }
+            self.target_centers.Push(c);
+        }
+        if (self.weights.Len()!=0) {
+            if (self.weights.Len()!=parts.Get(self.selected).vcount()) { return; }
+            let sel_center=self.weighted_center(parts.Get(self.selected),self.target_centers.Get(0));
+            var count_ones=0;
+            for i in 0..self.weights.Len() { if (self.weights.Get(i)==1) { count_ones+=1; } }
+            if (count_ones==0) { return; }
+            // Keep weighted-selection center for single target median/individual.
+            self.target_centers.Set(0,sel_center);
+        }
+        if (self.pivot_mode=="cursor") {
+            self.pivot=core.v3(self.cursor.x,self.cursor.y,self.cursor.z);
+            for i in 0..self.target_centers.Len() { self.target_pivots.Push(core.v3(self.pivot.x,self.pivot.y,self.pivot.z)); }
+        } else if (self.pivot_mode=="individual") {
+            let c0=self.target_centers.Get(0);
+            self.pivot=core.v3(c0.x,c0.y,c0.z);
+            for i in 0..self.target_centers.Len() {
+                let c=self.target_centers.Get(i);
+                self.target_pivots.Push(core.v3(c.x,c.y,c.z));
+            }
+        } else {
+            let sum=core.v3(0,0,0);
+            for i in 0..self.target_centers.Len() { let c=self.target_centers.Get(i); sum.x+=c.x; sum.y+=c.y; sum.z+=c.z; }
+            self.pivot=core.vMul(sum,1.0/self.target_centers.Len() as float64);
+            for i in 0..self.target_centers.Len() { self.target_pivots.Push(core.v3(self.pivot.x,self.pivot.y,self.pivot.z)); }
+        }
+        self.update_basis(view);
+        var step = 0.0;
+        if (tlist.Len()==1) {
+            let m=parts.Get(self.selected);
+            step=Math.Max(core.vLen(core.vSub(m.pt(0),self.pivot))*0.001,0.000001);
+        } else {
+            for i in 0..parts.Len() { step=Math.Max(step,core.vLen(core.vSub(parts.Get(i).pt(0),self.pivot))*0.001); }
+            if (step<0.000001) { step=0.000001; }
+        }
+        let axes = ["x","y","z"];
+        let points: List<core.V3> = List.New();
+        points.Push(core.vMul(self.pivot,1.0));
+        for i in 0..3 { points.Push(core.vAdd(self.pivot,core.vMul(self.axis_vector(axes.Get(i)),step))); }
+        let pos = vp.project_overlay(parts,view,w as int32,h as int32,points);
+        self.cx = Math.Round(pos.Get(0).x) as int64; self.cy = top+Math.Round(pos.Get(0).y) as int64;
+        if (self.cx < 10 || self.cx > w-10 || self.cy < top+10 || self.cy > top+h-10) { return; }
+        for i in 0..3 {
+            let d = core.vSub(pos.Get(i+1),pos.Get(0));
+            let len = Math.Sqrt(d.x*d.x+d.y*d.y);
+            if (len < 1e-8 || len < 0.08*core.vLen(d)) { continue; }
+            let x = self.cx+Math.Round(85.0*d.x/len) as int64;
+            let y = self.cy+Math.Round(85.0*d.y/len) as int64;
+            if (x < 15 || x > w-15 || y < top+15 || y > top+h-15) { continue; }
+            self.handles.Push(new Handle { axis: axes.Get(i), x: x, y: y, ux: d.x/len, uy: d.y/len, pixels: len/step });
+        }
+        self.collect_snap_points(parts);
+    }
+
+    pub fn begin(mx: int64, my: int64) -> bool {
+        for i in 0..self.handles.Len() {
+            let a = self.handles.Get(i);
+            if (Math.Abs((mx-a.x) as float64) > 14 || Math.Abs((my-a.y) as float64) > 14) { continue; }
+            self.active = i; self.start_x = mx; self.start_y = my; self.amount = 0;
+            if (self.mode == "scale") { self.amount = 1; }
+            return true;
+        }
+        return false;
+    }
+
+    fn snap_move_amount(axis:string, value:float64) -> float64 {
+        let target=self.snap_target;
+        let axis_v=self.axis_vector(axis);
+        if (target=="cursor") {
+            return core.vDot(core.vSub(self.cursor,self.pivot),axis_v);
+        }
+        if (target=="vertex" || target=="edge" || target=="face") {
+            if (self.snap_points.Len()==0) { return value; }
+            var best=value; var best_d=1e300;
+            for i in 0..self.snap_points.Len() {
+                let dv=core.vSub(self.snap_points.Get(i),self.pivot);
+                let cand=core.vDot(dv,axis_v);
+                let dist=Math.Abs(cand-value);
+                if (dist<best_d) { best_d=dist; best=cand; }
+            }
+            return best;
+        }
+        return value;
+    }
+
+    pub fn drag(mx: int64, my: int64, snap: bool, precise: bool, increment: float64) {
+        let a = self.handles.Get(self.active);
+        var distance = a.ux*((mx-self.start_x) as float64)+a.uy*((my-self.start_y) as float64);
+        if (precise) { distance *= 0.1; }
+        var amount = distance/a.pixels; var step = increment;
+        if (self.mode == "rotate") { amount = distance; step = 15; }
+        if (self.mode == "scale") { amount = 1.0+distance/100.0; step = 0.1; }
+        if (snap) {
+            if (self.mode=="move" && (self.snap_target=="vertex" || self.snap_target=="edge" || self.snap_target=="face" || self.snap_target=="cursor")) {
+                amount=self.snap_move_amount(a.axis,amount);
+            } else {
+                amount = step*Math.Round(amount/step);
+            }
+        }
+        if (self.mode != "scale" && !self.plane_allows(a.axis)) { amount=0; }
+        if (self.mode == "scale") {
+            if (!self.plane_allows(a.axis)) { amount=1; }
+            amount = Math.Max(0.01,amount);
+        }
+        self.amount = Math.Round(amount*1000000.0)/1000000.0;
+    }
+
+    pub fn preview(parts: List<core.Mesh>) -> List<core.Mesh> {
+        let posed: List<core.Mesh> = List.New();
+        let axis = self.handles.Get(self.active).axis;
+        let raw_axis = self.axis_vector(axis);
+        let axis_v = self.constrain_vector(raw_axis);
+        var effective = self.amount;
+        if (!self.plane_allows(axis) && self.mode!="scale") { effective=0; }
+        let v = components(axis,effective,0);
+        let scale = components(axis,effective,1);
+        let targets:List<int32> = List.New();
+        if (self.targets.Len()>0) {
+            for i in 0..self.targets.Len() { if (self.targets.Get(i)>=0 && self.targets.Get(i)<parts.Len()) { targets.Push(self.targets.Get(i)); } }
+        }
+        if (targets.Len()==0) { targets.Push(self.selected); }
+        let world_axis = self.axis_space=="world";
+        let rot_euler = axis_angle_euler(axis_v,effective);
+        let unit_axis = unit(axis_v);
+        for i in 0..parts.Len() {
+            let m = parts.Get(i).clone();
+            if (targets.Contains(i)) {
+                var ti=0;
+                for k in 0..targets.Len() { if (targets.Get(k)==i) { ti=k; } }
+                var piv=core.v3(self.pivot.x,self.pivot.y,self.pivot.z);
+                if (ti<self.target_pivots.Len()) { let tp=self.target_pivots.Get(ti); piv=core.v3(tp.x,tp.y,tp.z); }
+                if (self.weights.Len()==m.vcount() && i==self.selected) { piv=self.weighted_center(parts.Get(i),self.pivot); }
+                for j in 0..m.vcount() {
+                    var p = core.vSub(m.pt(j),piv);
+                    if (self.mode == "move") {
+                        if (world_axis) { p = core.vAdd(p,v); }
+                        else { p = core.vAdd(p,core.vMul(axis_v,effective)); }
+                    }
+                    if (self.mode == "rotate") {
+                        if (world_axis) { p = core.vRotEuler(p,v.x,v.y,v.z); }
+                        else { p = core.vRotEuler(p,rot_euler.x,rot_euler.y,rot_euler.z); }
+                    }
+                    if (self.mode == "scale") {
+                        if (world_axis) { p = core.v3(p.x*scale.x,p.y*scale.y,p.z*scale.z); }
+                        else { p = core.vSub(scale_about(core.vAdd(p,piv),piv,unit_axis,effective),piv); }
+                    }
+                    var weight=1.0;
+                    if (self.weights.Len()==m.vcount() && i==self.selected) { weight=self.weights.Get(j); }
+                    if (weight>0) { m.set_pt(j,core.vLerp(m.pt(j),core.vAdd(p,piv),weight)); }
+                }
+            }
+            posed.Push(m);
+        }
+        return posed;
+    }
+}
+
+// ---------- bone pick and on-bone rotation gizmo ----------
+
+// 2D distance from a point to a segment in local view pixels.
+pub fn segment_distance(px:float64,py:float64,ax:float64,ay:float64,bx:float64,by:float64) -> float64 {
+    let dx=bx-ax; let dy=by-ay;
+    let denom=dx*dx+dy*dy;
+    var t=0.0;
+    if (denom>1e-12) { t=((px-ax)*dx+(py-ay)*dy)/denom; }
+    if (t<0.0) { t=0.0; }
+    if (t>1.0) { t=1.0; }
+    let qx=ax+dx*t; let qy=ay+dy*t;
+    return Math.Sqrt((px-qx)*(px-qx)+(py-qy)*(py-qy));
+}
+
+// points is a flat [head0,tail0,head1,tail1,...] screen list; returns the
+// nearest segment index within radius, or -1.
+pub fn pick_bone_screen(mx:int64,my:int64,points:List<core.V3>,radius:float64) -> int32 {
+    let px=mx as float64; let py=my as float64;
+    var best=radius; var found=-1;
+    let count=points.Len()/2;
+    for i in 0..count {
+        let a=points.Get(2*i); let b=points.Get(2*i+1);
+        let d=segment_distance(px,py,a.x,a.y,b.x,b.y);
+        if (d<=best) { best=d; found=i; }
+    }
+    return found;
+}
+
+// Nearest screen point within radius, or -1 (IK target/pole and joint handles).
+pub fn pick_points_screen(mx:int64,my:int64,points:List<core.V3>,radius:float64) -> int32 {
+    let px=mx as float64; let py=my as float64;
+    var best=radius; var found=-1;
+    for i in 0..points.Len() {
+        let p=points.Get(i); let d=Math.Sqrt((px-p.x)*(px-p.x)+(py-p.y)*(py-p.y));
+        if (d<=best) { best=d; found=i; }
+    }
+    return found;
+}
+
+// On-bone rotation gadget. Axes are supplied as three screen direction vectors
+// already chosen by the caller for local (bone frame/roll) or world space.
+pub class BoneRotationGizmo {
+    handles: List<Handle>;
+    cx: int64; cy: int64; start_x: int64; start_y: int64;
+    active: int32; amount: float64; axis_space: string; axis: string;
+    bone: string; bone_id: string; visible: bool; error: string;
+
+    pub fn prepare_screen(bone_name:string, id:string, center_x:int64, center_y:int64, axes:List<core.V3>) -> string {
+        self.handles.Clear();
+        self.cx=center_x; self.cy=center_y; self.active=-1; self.amount=0.0; self.axis="";
+        self.bone=bone_name; self.bone_id=id; self.error=""; self.visible=false;
+        if (axes.Len()!=3) { self.error="rotation gizmo requires x, y and z axis vectors"; return self.error; }
+        let labels=["x","y","z"];
+        for i in 0..3 {
+            let d=axes.Get(i);
+            let len=Math.Sqrt(d.x*d.x+d.y*d.y);
+            if (len<1e-8) { continue; }
+            let ux=d.x/len; let uy=d.y/len;
+            let hx=self.cx+Math.Round(68.0*ux) as int64;
+            let hy=self.cy+Math.Round(68.0*uy) as int64;
+            self.handles.Push(new Handle { axis:labels.Get(i), x:hx, y:hy, ux:ux, uy:uy, pixels:len });
+        }
+        self.visible=self.handles.Len()>0;
+        return "";
+    }
+
+    pub fn begin(mx:int64,my:int64) -> bool {
+        for i in 0..self.handles.Len() {
+            let h=self.handles.Get(i);
+            if (Math.Abs((mx-h.x) as float64)>14.0 || Math.Abs((my-h.y) as float64)>14.0) { continue; }
+            self.active=i; self.start_x=mx; self.start_y=my; self.amount=0.0; self.axis=h.axis;
+            return true;
+        }
+        return false;
+    }
+
+    pub fn drag(mx:int64,my:int64,snap:bool) -> float64 {
+        if (self.active<0 || self.active>=self.handles.Len()) { return 0.0; }
+        let h=self.handles.Get(self.active);
+        let dx=(mx-self.start_x) as float64; let dy=(my-self.start_y) as float64;
+        var deg=(dx*(-h.uy)+dy*h.ux)*0.5;
+        if (snap) { deg=5.0*Math.Round(deg/5.0); }
+        deg=Math.Round(deg*1000000.0)/1000000.0;
+        self.amount=deg; self.axis=h.axis;
+        return deg;
+    }
+
+    pub fn finish() -> float64 {
+        let value=self.amount; self.active=-1; return value;
+    }
+
+    pub fn cancel() { self.active=-1; self.amount=0.0; }
+
+    pub fn clear() {
+        self.handles.Clear(); self.active=-1; self.amount=0.0; self.axis="";
+        self.bone=""; self.bone_id=""; self.visible=false; self.error="";
+    }
+
+    pub fn set_space(space:string) -> string {
+        if (space!="local" && space!="world") { self.error="axis space must be local or world"; return self.error; }
+        self.axis_space=space; self.error=""; return "";
+    }
+
+    pub fn state_json() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.studio.bone-rotation-gizmo/1"));
+        Json.Set(out,"visible",Json.FromBool(self.visible));
+        Json.Set(out,"bone",Json.FromString(self.bone));
+        Json.Set(out,"bone_id",Json.FromString(self.bone_id));
+        Json.Set(out,"axis_space",Json.FromString(self.axis_space));
+        Json.Set(out,"axis",Json.FromString(self.axis));
+        Json.Set(out,"active",Json.FromI64(self.active as int64));
+        Json.Set(out,"amount",Json.FromF64(self.amount));
+        let c=Json.Array(); Json.Push(c,Json.FromI64(self.cx as int64)); Json.Push(c,Json.FromI64(self.cy as int64));
+        Json.Set(out,"center",c);
+        let rows=Json.Array();
+        for i in 0..self.handles.Len() {
+            let h=self.handles.Get(i);
+            let row=Json.Object();
+            Json.Set(row,"axis",Json.FromString(h.axis)); Json.Set(row,"x",Json.FromI64(h.x as int64)); Json.Set(row,"y",Json.FromI64(h.y as int64));
+            Json.Push(rows,row);
+        }
+        Json.Set(out,"handles",rows);
+        Json.Set(out,"handle_count",Json.FromI64(self.handles.Len() as int64));
+        Json.Set(out,"error",Json.FromString(self.error));
+        return out;
+    }
+}
+
+pub fn rotation_gizmo() -> BoneRotationGizmo {
+    return new BoneRotationGizmo { handles:List.New(), cx:0, cy:0, start_x:0, start_y:0, active:-1, amount:0.0,
+        axis_space:"local", axis:"", bone:"", bone_id:"", visible:false, error:"" };
+}
+
+pub fn create() -> Manipulator {
+    return new Manipulator { weights:List.New(), handles: List.New(), cx: 0, cy: 0, start_x: 0, start_y: 0,
+        active: -1, selected: -1, amount: 0, pivot: core.v3(0,0,0), mode: "select",
+        axis_space:"world", plane:"", pivot_mode:"median", snap_target:"grid",
+        cursor:core.v3(0,0,0), local_rot:core.v3(0,0,0),
+        targets:List.New(), target_centers:List.New(), target_pivots:List.New(),
+        basis_x:core.v3(1,0,0), basis_y:core.v3(0,1,0), basis_z:core.v3(0,0,1),
+        snap_points:List.New(), numeric_text:"", numeric_value:0.0, numeric_error:"" };
+}

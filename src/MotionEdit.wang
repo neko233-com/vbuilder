@@ -1,0 +1,757 @@
+// Non-destructive edits to authored tracks, not a second playback format.
+import "AgentDoc.wang" as doc;
+import "Timeline.wang" as timeline;
+import "EditJson.wang" as j;
+import "Anim.wang" as anim;
+
+pub fn known(name:string) -> bool {
+    return name=="anim.retime" || name=="anim.unwrap" || name=="anim.reduce" ||
+        name=="anim.interpolation" || name=="anim.strip_state" || name=="anim.mirror" ||
+        name=="anim.root_motion" || name=="anim.window" || name=="anim.seam";
+}
+
+fn encode(k:anim.Key,frame:int32,fps:int32,translate:bool) -> json {
+    let a=Json.Array();
+    Json.Push(a,Json.FromF64(doc.frame_time(frame,fps)));
+    Json.Push(a,Json.FromF64(k.rx)); Json.Push(a,Json.FromF64(k.ry)); Json.Push(a,Json.FromF64(k.rz));
+    if (translate) {
+        Json.Push(a,Json.FromF64(k.tx)); Json.Push(a,Json.FromF64(k.ty)); Json.Push(a,Json.FromF64(k.tz));
+    }
+    return a;
+}
+
+fn nearest(a:float64,b:float64) -> float64 {
+    if (Math.Abs(b-a)<=180) { return b; }
+    return b-360*Math.Floor((b-a+180)/360);
+}
+
+fn flags(d:doc.Document,data:json,op:json) -> string {
+    let bad=j.fields(op,"op index muted solo locked"); if (bad!="") { return bad; }
+    let idx=j.get_int(op,"index",-1);
+    if (idx<0 || idx>=d.seq.strips.Len()) { return "unknown strip"; }
+    if (d.seq.strips.Get(idx).locked && (j.fields(op,"op index locked")!="" || j.flag(op,"locked"))) {
+        return "unlock strip first";
+    }
+    let rows=Json.Array(); let src=Json.Get(data,"strips");
+    for i in 0..Json.Len(src) {
+        let row=j.row(src,i);
+        if (i==idx) {
+            let keys=["muted","solo","locked"];
+            for k in 0..keys.Len() {
+                let name=keys.Get(k);
+                if (Json.Has(op,name)) {
+                    if (Json.Type(Json.Get(op,name))!="bool") { return "expected boolean "+name; }
+                    Json.Set(row,name,Json.Get(op,name));
+                }
+            }
+        }
+        Json.Push(rows,row);
+    }
+    Json.Set(data,"strips",rows); return "";
+}
+
+fn window(d:doc.Document,data:json,op:json) -> string {
+    let bad=j.fields(op,"op name start end"); if (bad!="") { return bad; }
+    let name=j.text(op,"name"); let a=j.get_int(op,"start",-1); let b=j.get_int(op,"end",-1);
+    if (!j.label(name) || a<0 || b<=a || b>d.frames()) { return "expected a named window within the take"; }
+    let rows=Json.Array(); let src=Json.Get(data,"markers");
+    var i=0;
+    for f in 0..d.frames()+1 {
+        while (i<Json.Len(src) && Math.Round(d.seq.markers.Get(i).time*d.fps() as float64)==f as float64) {
+            let id=d.seq.markers.Get(i).name;
+            if (id==name+":start" || id==name+":end") { return "window marker already exists"; }
+            Json.Push(rows,j.row(src,i)); i+=1;
+        }
+        if (f==a || f==b) {
+            var suffix=":start"; if (f==b) { suffix=":end"; }
+            let row=Json.Object(); Json.Set(row,"name",Json.FromString(name+suffix));
+            Json.Set(row,"time",Json.FromF64(doc.frame_time(f,d.fps()))); Json.Push(rows,row);
+        }
+    }
+    Json.Set(data,"markers",rows); return "";
+}
+
+fn retime(d:doc.Document,track:timeline.Curve,row:json,op:json) -> string {
+    let a=j.get_int(op,"start",-1); let b=j.get_int(op,"end",-1);
+    let offset=j.get_int(op,"offset",0); var scale=1.0;
+    if (a<0 || a>b || b>d.frames()) { return "invalid source interval"; }
+    if (Json.Has(op,"offset") && !j.integer(Json.Get(op,"offset"),-3600,3600)) { return "invalid offset"; }
+    if (Json.Has(op,"scale")) {
+        if (!j.number(Json.Get(op,"scale"))) { return "expected positive time scale"; }
+        scale=Json.AsF64(Json.Get(op,"scale")); if (scale<=0 || scale>3600) { return "invalid time scale"; }
+    }
+    if (Json.Has(op,"copy") && Json.Type(Json.Get(op,"copy"))!="bool") { return "expected boolean copy"; }
+    let slots:List<int32> = List.New();
+    for i in 0..d.frames()+1 { slots.Push(-1); }
+    var hits=0;
+    for i in 0..track.keys.Len() {
+        let f=track.keys.Get(i).u as int32;
+        let selected=f>=a && f<=b;
+        if (!selected || j.flag(op,"copy")) {
+            if (slots.Get(f)>=0) { return "key collision on "+track.id; }
+            slots.Set(f,i);
+        }
+        if (selected) {
+            let t=a+offset+Math.Round((f-a) as float64*scale) as int32;
+            if (t<0 || t>d.frames() || slots.Get(t)>=0) { return "key collision or out of range on "+track.id; }
+            slots.Set(t,i); hits+=1;
+        }
+    }
+    if (hits==0) { return "no keys in range on "+track.id; }
+    let keys=Json.Array();
+    for f in 0..slots.Len() {
+        if (slots.Get(f)>=0) { Json.Push(keys,encode(track.keys.Get(slots.Get(f)),f,d.fps(),track.translate)); }
+    }
+    Json.Set(row,"keys",keys); return "";
+}
+
+fn deviation(a:anim.Key,b:anim.Key) -> float64 {
+    let x=Math.Max(Math.Abs(a.rx-b.rx),Math.Abs(a.tx-b.tx));
+    let y=Math.Max(Math.Abs(a.ry-b.ry),Math.Abs(a.ty-b.ty));
+    let z=Math.Max(Math.Abs(a.rz-b.rz),Math.Abs(a.tz-b.tz));
+    return Math.Max(x,Math.Max(y,z));
+}
+
+// Bound the component-wise error at all authored knots. On a linear
+// segment this also bounds every sample between them. Keep marker times
+// as explicit keys even when there was no key on that frame originally.
+fn reduce(d:doc.Document,c:timeline.Curve,row:json,op:json) -> string {
+    if (c.curve!="linear" || !j.number(Json.Get(op,"tolerance"))) { return "reduce requires linear tracks and tolerance"; }
+    let eps=Json.AsF64(Json.Get(op,"tolerance")); if (eps<0) { return "negative tolerance"; }
+    let a=c.keys.Get(0).u as int32; let b=c.keys.Get(c.keys.Len()-1).u as int32;
+    let keep:List<bool> = List.New(); let sample:List<anim.Key> = List.New();
+    for f in 0..b+1 { keep.Push(f==a || f==b); sample.Push(timeline.layer_key(c,f as float64)); }
+    for i in 0..d.seq.markers.Len() {
+        let f=Math.Round(d.seq.markers.Get(i).time*d.fps() as float64) as int32;
+        if (f>a && f<b) { keep.Set(f,true); }
+    }
+    let protected=Json.Get(op,"protect");
+    if (Json.Has(op,"protect") && Json.Type(protected)!="array") { return "expected frame list"; }
+    for i in 0..Json.Len(protected) {
+        let f=j.get_int(protected,j.at(i),-1);
+        if (f<a || f>b) { return "protected frame outside track"; }
+        keep.Set(f,true);
+    }
+    var left=a; let temp=anim.rot_key(0,0,0,0);
+    while (left<b) {
+        var right=left+1;
+        while (!keep.Get(right)) { right+=1; }
+        var peak=eps; var at=-1;
+        for f in left+1..right {
+            temp.interpolate(sample.Get(left),sample.Get(right),(f-left) as float64/(right-left) as float64);
+            let error=deviation(temp,sample.Get(f));
+            if (error>peak) { peak=error; at=f; }
+        }
+        if (at>=0) { keep.Set(at,true); } else { left=right; }
+    }
+    let keys=Json.Array();
+    for f in a..b+1 { if (keep.Get(f)) { Json.Push(keys,encode(sample.Get(f),f,d.fps(),c.translate)); } }
+    Json.Set(row,"keys",keys); return "";
+}
+
+fn change(d:doc.Document,c:timeline.Curve,row:json,op:json,name:string) -> string {
+    if (name=="anim.retime") { return retime(d,c,row,op); }
+    if (name=="anim.reduce") { return reduce(d,c,row,op); }
+    if (name=="anim.interpolation") {
+        if (j.text(op,"curve")=="") { return "expected curve"; }
+        Json.Set(row,"curve",Json.Get(op,"curve")); return "";
+    }
+    let mode=j.text(op,"mode"); let axis=j.text(op,"axis");
+    if (name=="anim.mirror") {
+        if (axis!="x" && axis!="y" && axis!="z") { return "expected mirror axis x, y or z"; }
+        let pairs=Json.Get(op,"pairs"); var mapped=c.bone;
+        if (Json.Type(pairs)!="array") { return "expected pairs of joint names"; }
+        let seen:List<string> = List.New();
+        for i in 0..Json.Len(pairs) {
+            let p=j.row(pairs,i); let u=j.text(p,"[0]"); let v=j.text(p,"[1]");
+            if (Json.Type(p)!="array" || Json.Len(p)!=2 || u==v || d.r.index_of(u)<0 || d.r.index_of(v)<0 ||
+                seen.Contains(u) || seen.Contains(v)) { return "invalid or repeated mirror pair"; }
+            seen.Push(u); seen.Push(v);
+            if (c.bone==u) { mapped=v; } else if (c.bone==v) { mapped=u; }
+        }
+        Json.Set(row,"bone",Json.FromString(mapped));
+    }
+    if (name=="anim.seam") { return seam_repair_track(d,c,row,op); }
+    if (name=="anim.root_motion") {
+        if (d.r.bones.Get(d.r.index_of(c.bone)).parent>=0 || !c.translate || (mode!="in_place" && mode!="horizontal" && mode!="full")) {
+            return "expected a translated root track and in_place, horizontal or full";
+        }
+    }
+    let keys=Json.Array(); let prior=anim.rot_key(0,0,0,0);
+    let a=c.keys.Get(0); let b=c.keys.Get(c.keys.Len()-1);
+    if (name=="anim.seam" && c.keys.Len()<2) { return "seam requires two or more keys"; }
+    for i in 0..c.keys.Len() {
+        let orig=c.keys.Get(i); let k=anim.rot_key(0,0,0,0); k.set_from(orig);
+        if (name=="anim.unwrap" && i>0) {
+            k.rx=nearest(prior.rx,k.rx); k.ry=nearest(prior.ry,k.ry); k.rz=nearest(prior.rz,k.rz);
+        }
+        if (name=="anim.mirror") {
+            if (axis=="x") { k.tx=-k.tx; k.ry=-k.ry; k.rz=-k.rz; }
+            if (axis=="y") { k.ty=-k.ty; k.rx=-k.rx; k.rz=-k.rz; }
+            if (axis=="z") { k.tz=-k.tz; k.rx=-k.rx; k.ry=-k.ry; }
+        }
+        if (name=="anim.root_motion") {
+            if (mode=="in_place") { k.tx=a.tx; k.ty=a.ty; }
+            else if (mode=="horizontal") { k.tz=a.tz; }
+        }
+        prior.set_from(k); Json.Push(keys,encode(k,k.u as int32,d.fps(),c.translate));
+    }
+    Json.Set(row,"keys",keys); return "";
+}
+
+pub fn apply(d:doc.Document,data:json,op:json) -> string {
+    let name=j.text(op,"op");
+    if (name=="anim.strip_state") { return flags(d,data,op); }
+    if (name=="anim.window") { return window(d,data,op); }
+    var fields="op tracks";
+    if (name=="anim.retime") { fields+=" start end scale offset copy"; }
+    if (name=="anim.interpolation") { fields+=" curve"; }
+    if (name=="anim.reduce") { fields+=" tolerance protect"; }
+    if (name=="anim.mirror") { fields+=" pairs axis"; }
+    if (name=="anim.root_motion") { fields+=" mode"; }
+    if (name=="anim.seam") { fields+=" contacts preserve velocity"; }
+    let bad=j.fields(op,fields); if (bad!="") { return bad; }
+    if (name=="anim.seam") {
+        if (Json.Has(op,"contacts") && Json.Has(op,"preserve")) { return "use contacts or preserve, not both"; }
+        var list="";
+        if (Json.Has(op,"contacts")) { list="contacts"; }
+        else if (Json.Has(op,"preserve")) { list="preserve"; }
+        if (list!="") {
+            let arr=Json.Get(op,list);
+            if (Json.Type(arr)!="array" || Json.Len(arr)>256) { return "contacts must be a frame array of at most 256 entries"; }
+            for i in 0..Json.Len(arr) {
+                let item=j.row(arr,i);
+                if (Json.Type(item)!="int") { return "contact frame must be an integer"; }
+                let fv=Json.AsI64(item);
+                if (fv<0 || fv>d.frames() as int64) { return "contact frame outside take"; }
+            }
+        }
+        if (Json.Has(op,"velocity") && Json.Type(Json.Get(op,"velocity"))!="bool") {
+            return "velocity must be boolean";
+        }
+    }
+    let ids=Json.Get(op,"tracks"); let requested:List<string> = List.New();
+    if (Json.Type(ids)!="array" || Json.Len(ids)==0) { return "expected nonempty track IDs"; }
+    for i in 0..Json.Len(ids) {
+        let id=j.text(ids,j.at(i)); if (id=="" || requested.Contains(id)) { return "duplicate or missing track ID"; }
+        requested.Push(id);
+    }
+    let src=Json.Get(data,"tracks"); let rows=Json.Array(); var hits=0;
+    for i in 0..d.seq.tracks.Len() {
+        let t=d.seq.tracks.Get(i); let row=j.row(src,i);
+        if (requested.Contains(t.id)) {
+            let error=change(d,t,row,op,name); if (error!="") { return error; }
+            hits+=1;
+        }
+        Json.Push(rows,row);
+    }
+    if (hits!=requested.Len()) { return "unknown track ID"; }
+    Json.Set(data,"tracks",rows); return "";
+}
+
+// ---------- loop seam detection and repair (N05) ----------
+
+fn seam_contact_frames(d:doc.Document, op:json) -> List<int32> {
+    let out:List<int32> = List.New();
+    var arr=Json.Array();
+    if (Json.Has(op,"contacts")) { arr=Json.Get(op,"contacts"); }
+    else if (Json.Has(op,"preserve")) { arr=Json.Get(op,"preserve"); }
+    for i in 0..Json.Len(arr) {
+        let f=Json.AsI64(j.row(arr,i)) as int32;
+        if (!out.Contains(f)) { out.Push(f); }
+    }
+    return out;
+}
+
+fn seam_channel_rotation(ch:int32) -> bool { return ch<3; }
+
+fn seam_pose_error(prev:float64, next:float64, ch:int32) -> float64 {
+    if (ch<3) { return nearest(prev,next)-next; }
+    return prev-next;
+}
+
+fn seam_delta(prev:float64, next:float64, ch:int32) -> float64 {
+    if (ch<3) { return nearest(prev,next)-prev; }
+    return next-prev;
+}
+
+fn seam_h10(t:float64) -> float64 { return t*(t-1.0)*(t-1.0); }
+
+class SeamData {
+    rx:List<float64>; ry:List<float64>; rz:List<float64>;
+    tx:List<float64>; ty:List<float64>; tz:List<float64>;
+    fn push(ch:int32, value:float64) {
+        if (ch==0) { self.rx.Push(value); }
+        else if (ch==1) { self.ry.Push(value); }
+        else if (ch==2) { self.rz.Push(value); }
+        else if (ch==3) { self.tx.Push(value); }
+        else if (ch==4) { self.ty.Push(value); }
+        else { self.tz.Push(value); }
+    }
+    fn get(ch:int32, index:int32) -> float64 {
+        if (ch==0) { return self.rx.Get(index); }
+        if (ch==1) { return self.ry.Get(index); }
+        if (ch==2) { return self.rz.Get(index); }
+        if (ch==3) { return self.tx.Get(index); }
+        if (ch==4) { return self.ty.Get(index); }
+        return self.tz.Get(index);
+    }
+    fn set(ch:int32, index:int32, value:float64) {
+        if (ch==0) { self.rx.Set(index,value); }
+        else if (ch==1) { self.ry.Set(index,value); }
+        else if (ch==2) { self.rz.Set(index,value); }
+        else if (ch==3) { self.tx.Set(index,value); }
+        else if (ch==4) { self.ty.Set(index,value); }
+        else { self.tz.Set(index,value); }
+    }
+}
+
+fn seam_repair_track(d:doc.Document,c:timeline.Curve,row:json,op:json) -> string {
+    if (c.keys.Len()<2) { return "seam requires two or more keys"; }
+    let contacts=seam_contact_frames(d,op);
+    let first_f=c.keys.Get(0).u as int32;
+    let last_f=c.keys.Get(c.keys.Len()-1).u as int32;
+    let frames:List<int32> = List.New();
+    for i in 0..c.keys.Len() { frames.Push(c.keys.Get(i).u as int32); }
+    for i in 0..contacts.Len() {
+        let f=contacts.Get(i);
+        if (f>=first_f && f<=last_f && !frames.Contains(f)) {
+            frames.Push(f);
+        }
+    }
+    // insertion sort frames ascending
+    for a in 1..frames.Len() {
+        let cur=frames.Get(a); var b=a-1;
+        while (b>=0 && frames.Get(b)>cur) { frames.Set(b+1,frames.Get(b)); b-=1; }
+        frames.Set(b+1,cur);
+    }
+    let n=frames.Len();
+    let prot:List<bool> = List.New();
+    let vals=new SeamData { rx:List.New(), ry:List.New(), rz:List.New(), tx:List.New(), ty:List.New(), tz:List.New() };
+    for i in 0..n {
+        let f=frames.Get(i);
+        let k=timeline.layer_key(c,f as float64);
+        prot.Push(contacts.Contains(f));
+        vals.push(0,k.rx); vals.push(1,k.ry); vals.push(2,k.rz);
+        vals.push(3,k.tx); vals.push(4,k.ty); vals.push(5,k.tz);
+    }
+    // Close the pose offset first, preserving pinned contact endpoints.
+    for ch in 0..6 {
+        let gap=seam_pose_error(vals.get(ch,n-1),vals.get(ch,0),ch);
+        if (Math.Abs(gap)<=1e-9) { continue; }
+        if (prot.Get(0) && prot.Get(n-1)) {
+            return "contact frames pin both seam endpoints with different poses on "+c.bone;
+        }
+        if (!prot.Get(n-1)) {
+            var target=vals.get(ch,0);
+            if (ch<3) { target=nearest(vals.get(ch,n-1),vals.get(ch,0)); }
+            vals.set(ch,n-1,target);
+        } else {
+            var target=vals.get(ch,n-1);
+            if (ch<3) { target=nearest(vals.get(ch,0),vals.get(ch,n-1)); }
+            vals.set(ch,0,target);
+        }
+    }
+    // Match boundary velocities with a zero-endpoint cubic correction.
+    var do_velocity=true;
+    if (Json.Has(op,"velocity") && Json.Type(Json.Get(op,"velocity"))=="bool" && !Json.AsBool(Json.Get(op,"velocity"))) {
+        do_velocity=false;
+    }
+    if (do_velocity && n>=3) {
+        let span=frames.Get(n-1) as float64 - frames.Get(0) as float64;
+        if (span>1e-9) {
+            let t1=(frames.Get(1) as float64 - frames.Get(0) as float64)/span;
+            let tL=(frames.Get(n-2) as float64 - frames.Get(0) as float64)/span;
+            let first_free=!prot.Get(1);
+            let last_free=!prot.Get(n-2);
+            for ch in 0..6 {
+                let v0=vals.get(ch,0);
+                let dv1=seam_delta(v0,vals.get(ch,1),ch);
+                let s0=dv1/t1;
+                let dvN=seam_delta(vals.get(ch,n-2),vals.get(ch,n-1),ch);
+                let sN=dvN/(1.0-tL);
+                let diff=sN-s0;
+                if (Math.Abs(diff)<=1e-10) { continue; }
+                if (!first_free && !last_free) { continue; }
+                if (t1<=1e-9 || t1>=1.0-1e-9 || tL<=1e-9 || tL>=1.0-1e-9) { continue; }
+                let h1=seam_h10(t1);
+                let hL=seam_h10(tL);
+                if (h1<=1e-12 || hL<=1e-12) { continue; }
+                var denom=0.0;
+                var apply_at_first=false; var apply_at_last=false;
+                if (first_free && last_free) {
+                    denom=h1/t1+hL/(1.0-tL); apply_at_first=true; apply_at_last=true;
+                } else if (first_free) {
+                    denom=h1/t1; apply_at_first=true;
+                } else {
+                    denom=hL/(1.0-tL); apply_at_last=true;
+                }
+                let d0=diff/denom;
+                for i in 1..n-1 {
+                    if (prot.Get(i)) { continue; }
+                    if (i==1 && !apply_at_first && !last_free) { continue; }
+                    let ti=(frames.Get(i) as float64 - frames.Get(0) as float64)/span;
+                    var add=d0*seam_h10(ti);
+                    if (apply_at_first && !apply_at_last) {
+                        if (i!=1) { add=0.0; }
+                    } else if (!apply_at_first && apply_at_last) {
+                        if (i!=n-2) { add=0.0; }
+                    } else {
+                        // preserve protected boundary-neighbour already skipped above
+                    }
+                    if (Math.Abs(add)>1e-12) { vals.set(ch,i,vals.get(ch,i)+add); }
+                }
+            }
+        }
+    }
+    let keys=Json.Array();
+    for i in 0..n {
+        let k=anim.key(frames.Get(i) as float64,vals.get(0,i),vals.get(1,i),vals.get(2,i),
+            vals.get(3,i),vals.get(4,i),vals.get(5,i));
+        Json.Push(keys,encode(k,frames.Get(i),d.fps(),c.translate));
+    }
+    Json.Set(row,"keys",keys);
+    return "";
+}
+
+fn seam_metrics_track(c:timeline.Curve) -> json {
+    let out=Json.Object();
+    Json.Set(out,"id",Json.FromString(c.id));
+    Json.Set(out,"bone",Json.FromString(c.bone));
+    Json.Set(out,"keys",Json.FromI64(c.keys.Len() as int64));
+    if (c.keys.Len()<2) {
+        Json.Set(out,"pose_gap",Json.FromF64(0));
+        Json.Set(out,"velocity_gap",Json.FromF64(0));
+        return out;
+    }
+    let a=c.keys.Get(0); let b=c.keys.Get(c.keys.Len()-1);
+    let a1=c.keys.Get(1); let b1=c.keys.Get(c.keys.Len()-2);
+    var pose_gap=0.0; var velocity_gap=0.0;
+    var pose_gap_ch=Json.Array(); var vel_ch=Json.Array();
+    for ch in 0..6 {
+        var va=0.0; var vb=0.0; var va1=0.0; var vb1=0.0;
+        if (ch==0) { va=a.rx; vb=b.rx; va1=a1.rx; vb1=b1.rx; }
+        else if (ch==1) { va=a.ry; vb=b.ry; va1=a1.ry; vb1=b1.ry; }
+        else if (ch==2) { va=a.rz; vb=b.rz; va1=a1.rz; vb1=b1.rz; }
+        else if (ch==3) { va=a.tx; vb=b.tx; va1=a1.tx; vb1=b1.tx; }
+        else if (ch==4) { va=a.ty; vb=b.ty; va1=a1.ty; vb1=b1.ty; }
+        else { va=a.tz; vb=b.tz; va1=a1.tz; vb1=b1.tz; }
+        let gap=Math.Abs(seam_pose_error(vb,va,ch));
+        pose_gap=Math.Max(pose_gap,gap);
+        Json.Push(pose_gap_ch,Json.FromF64(gap));
+        let du0=Math.Max(1e-9,c.keys.Get(1).u-a.u);
+        let du1=Math.Max(1e-9,b.u-b1.u);
+        let s0=seam_delta(va,va1,ch)/du0;
+        let s1=seam_delta(vb1,vb,ch)/du1;
+        let vg=Math.Abs(s1-s0);
+        velocity_gap=Math.Max(velocity_gap,vg);
+        Json.Push(vel_ch,Json.FromF64(vg));
+    }
+    Json.Set(out,"first_frame",Json.FromI64(a.u as int64));
+    Json.Set(out,"last_frame",Json.FromI64(b.u as int64));
+    Json.Set(out,"pose_gap",Json.FromF64(pose_gap));
+    Json.Set(out,"velocity_gap",Json.FromF64(velocity_gap));
+    Json.Set(out,"pose_gap_channels",pose_gap_ch);
+    Json.Set(out,"velocity_gap_channels",vel_ch);
+    return out;
+}
+
+pub fn seam_report(d:doc.Document, op:json) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    if (!d.animated()) { Json.Set(out,"error",Json.FromString("create a timeline first")); return out; }
+    let bad=j.fields(op,"op tracks contacts preserve"); if (bad!="") { Json.Set(out,"error",Json.FromString(bad)); return out; }
+    let requested:List<string> = List.New();
+    if (Json.Has(op,"tracks")) {
+        let arr=Json.Get(op,"tracks");
+        if (Json.Type(arr)!="array" || Json.Len(arr)==0) { Json.Set(out,"error",Json.FromString("expected nonempty track IDs")); return out; }
+        for i in 0..Json.Len(arr) {
+            let id=j.text(arr,j.at(i));
+            if (id=="" || requested.Contains(id)) { Json.Set(out,"error",Json.FromString("duplicate or missing track ID")); return out; }
+            requested.Push(id);
+        }
+    }
+    let contacts=seam_contact_frames(d,op);
+    let tracks=Json.Array();
+    var max_pose=0.0; var max_vel=0.0; var hits=0;
+    for i in 0..d.seq.tracks.Len() {
+        let c=d.seq.tracks.Get(i);
+        if (requested.Len()>0 && !requested.Contains(c.id)) { continue; }
+        let row=seam_metrics_track(c);
+        Json.Set(row,"contact_frames_in_range",Json.FromBool(false));
+        let first_f=c.keys.Get(0).u as int32; let last_f=c.keys.Get(c.keys.Len()-1).u as int32;
+        var pinned=0;
+        for k in 0..contacts.Len() {
+            let f=contacts.Get(k);
+            if (f>=first_f && f<=last_f) { pinned+=1; }
+        }
+        Json.Set(row,"protected_contact_frames",Json.FromI64(pinned as int64));
+        max_pose=Math.Max(max_pose,Json.AsF64(Json.Get(row,"pose_gap")));
+        max_vel=Math.Max(max_vel,Json.AsF64(Json.Get(row,"velocity_gap")));
+        Json.Push(tracks,row); hits+=1;
+    }
+    if (requested.Len()>0 && hits!=requested.Len()) { Json.Set(out,"error",Json.FromString("unknown track ID")); return out; }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"schema",Json.FromString("vbuilder.seam.report/1"));
+    Json.Set(out,"tracks",tracks);
+    Json.Set(out,"max_pose_gap",Json.FromF64(max_pose));
+    Json.Set(out,"max_velocity_gap",Json.FromF64(max_vel));
+    Json.Set(out,"has_discontinuity",Json.FromBool(max_pose>1e-6 || max_vel>1e-6));
+    let cf=Json.Array();
+    for i in 0..contacts.Len() { Json.Push(cf,j.idx(contacts.Get(i))); }
+    Json.Set(out,"contacts",cf);
+    return out;
+}
+
+// ---------- root motion conversion, extraction and reinjection ----------
+
+fn root_find_index(d:doc.Document, requested:string) -> int32 {
+    if (requested!="") {
+        for i in 0..d.seq.tracks.Len() { if (d.seq.tracks.Get(i).id==requested) { return i; } }
+        return -1;
+    }
+    for i in 0..d.seq.tracks.Len() {
+        let c=d.seq.tracks.Get(i);
+        let bi=d.r.index_of(c.bone);
+        if (bi>=0 && d.r.bones.Get(bi).parent<0 && c.translate) { return i; }
+    }
+    return -1;
+}
+
+fn root_row_index(rows:json, id:string) -> int32 {
+    for i in 0..Json.Len(rows) {
+        if (j.text(j.row(rows,i),"id")==id) { return i; }
+    }
+    return -1;
+}
+
+fn root_curves(c:timeline.Curve, fps:int32) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.root-motion.report/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"track",Json.FromString(c.id));
+    Json.Set(out,"bone",Json.FromString(c.bone));
+    Json.Set(out,"fps",j.idx(fps));
+    let n=c.keys.Len();
+    let start_f=c.keys.Get(0).u as int32;
+    let end_f=c.keys.Get(n-1).u as int32;
+    Json.Set(out,"start_frame",j.idx(start_f));
+    Json.Set(out,"end_frame",j.idx(end_f));
+    let turns=Json.Array(); let speeds=Json.Array(); let cumulative=Json.Array(); let displacement=Json.Array();
+    let k0=timeline.layer_key(c,start_f as float64);
+    let first_tx=k0.tx; let first_ty=k0.ty; let first_tz=k0.tz;
+    var prev_tx=first_tx; var prev_ty=first_ty; var prev_tz=first_tz;
+    var prev_yaw=k0.rz; var yaw_total=0.0; var total_distance=0.0; var max_speed=0.0;
+    let last_tx0=first_tx; let last_ty0=first_ty; let last_tz0=first_tz;
+    var final_tx=first_tx; var final_ty=first_ty; var final_tz=first_tz;
+    Json.Push(turns,Json.FromF64(0.0)); Json.Push(speeds,Json.FromF64(0.0)); Json.Push(cumulative,Json.FromF64(0.0));
+    let d0=Json.Array(); Json.Push(d0,Json.FromF64(0.0)); Json.Push(d0,Json.FromF64(0.0)); Json.Push(d0,Json.FromF64(0.0));
+    Json.Push(displacement,d0);
+    for f in start_f+1..end_f+1 {
+        let k=timeline.layer_key(c,f as float64);
+        let ktx=k.tx; let kty=k.ty; let ktz=k.tz;
+        let new_yaw=nearest(prev_yaw,k.rz);
+        yaw_total+=new_yaw-prev_yaw; prev_yaw=new_yaw;
+        let dx=ktx-prev_tx; let dy=kty-prev_ty;
+        let dist=Math.Sqrt(dx*dx+dy*dy);
+        let speed=dist*fps as float64;
+        total_distance+=dist; max_speed=Math.Max(max_speed,speed);
+        prev_tx=ktx; prev_ty=kty; prev_tz=ktz;
+        Json.Push(turns,Json.FromF64(yaw_total));
+        Json.Push(speeds,Json.FromF64(speed));
+        Json.Push(cumulative,Json.FromF64(total_distance));
+        let row=Json.Array();
+        Json.Push(row,Json.FromF64(ktx-first_tx)); Json.Push(row,Json.FromF64(kty-first_ty)); Json.Push(row,Json.FromF64(ktz-first_tz));
+        Json.Push(displacement,row);
+        final_tx=ktx; final_ty=kty; final_tz=ktz;
+    }
+    let frames=end_f-start_f+1;
+    let net=Json.Array();
+    Json.Push(net,Json.FromF64(final_tx-first_tx)); Json.Push(net,Json.FromF64(final_ty-first_ty)); Json.Push(net,Json.FromF64(final_tz-first_tz));
+    Json.Set(out,"frame_count",j.idx(frames));
+    Json.Set(out,"turn",turns);
+    Json.Set(out,"speed",speeds);
+    Json.Set(out,"cumulative",cumulative);
+    Json.Set(out,"displacement",displacement);
+    Json.Set(out,"max_speed",Json.FromF64(max_speed));
+    var avg=0.0;
+    if (frames>1) { avg=total_distance/((frames-1) as float64/fps as float64); }
+    Json.Set(out,"average_speed",Json.FromF64(avg));
+    Json.Set(out,"total_distance",Json.FromF64(total_distance));
+    Json.Set(out,"total_turn",Json.FromF64(yaw_total));
+    Json.Set(out,"net_displacement",net);
+    return out;
+}
+
+pub fn root_motion_report(d:doc.Document, op:json) -> json {
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(false));
+    if (!d.animated()) { Json.Set(out,"error",Json.FromString("create a timeline first")); return out; }
+    let bad=j.fields(op,"op track"); if (bad!="") { Json.Set(out,"error",Json.FromString(bad)); return out; }
+    let idx=root_find_index(d,j.text(op,"track"));
+    if (idx<0) { Json.Set(out,"error",Json.FromString("expected a translated root track")); return out; }
+    return root_curves(d.seq.tracks.Get(idx),d.fps());
+}
+
+pub fn root_motion_extract(d:doc.Document, op:json) -> json {
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(false));
+    if (!d.animated()) { Json.Set(out,"error",Json.FromString("create a timeline first")); return out; }
+    let bad=j.fields(op,"op track mode"); if (bad!="") { Json.Set(out,"error",Json.FromString(bad)); return out; }
+    var mode="in_place";
+    if (Json.Has(op,"mode")) { mode=j.text(op,"mode"); }
+    if (mode!="in_place" && mode!="horizontal" && mode!="full") {
+        Json.Set(out,"error",Json.FromString("mode must be in_place, horizontal or full")); return out;
+    }
+    let idx=root_find_index(d,j.text(op,"track"));
+    if (idx<0) { Json.Set(out,"error",Json.FromString("expected a translated root track")); return out; }
+    let c=d.seq.tracks.Get(idx);
+    let bi=d.r.index_of(c.bone);
+    if (bi<0 || d.r.bones.Get(bi).parent>=0 || !c.translate) {
+        Json.Set(out,"error",Json.FromString("expected a translated root track")); return out;
+    }
+    let data=Json.Parse(d.take_text);
+    let rows=Json.Get(data,"tracks");
+    let ri=root_row_index(rows,c.id);
+    if (ri<0) { Json.Set(out,"error",Json.FromString("root track missing from timeline JSON")); return out; }
+    let row=j.row(rows,ri);
+    let first=c.keys.Get(0);
+    let motion=Json.Object();
+    Json.Set(motion,"schema",Json.FromString("vbuilder.root-motion/1"));
+    Json.Set(motion,"track",Json.FromString(c.id));
+    Json.Set(motion,"bone",Json.FromString(c.bone));
+    Json.Set(motion,"fps",j.idx(d.fps()));
+    Json.Set(motion,"mode",Json.FromString(mode));
+    let base=Json.Object();
+    Json.Set(base,"rx",Json.FromF64(first.rx)); Json.Set(base,"ry",Json.FromF64(first.ry)); Json.Set(base,"rz",Json.FromF64(first.rz));
+    Json.Set(base,"tx",Json.FromF64(first.tx)); Json.Set(base,"ty",Json.FromF64(first.ty)); Json.Set(base,"tz",Json.FromF64(first.tz));
+    Json.Set(motion,"baseline",base);
+    let mkeys=Json.Array();
+    let new_keys=Json.Array();
+    for i in 0..c.keys.Len() {
+        let k=c.keys.Get(i);
+        let mk=Json.Object();
+        Json.Set(mk,"frame",j.idx(k.u as int32));
+        Json.Set(mk,"rx",Json.FromF64(k.rx)); Json.Set(mk,"ry",Json.FromF64(k.ry)); Json.Set(mk,"rz",Json.FromF64(k.rz));
+        Json.Set(mk,"tx",Json.FromF64(k.tx)); Json.Set(mk,"ty",Json.FromF64(k.ty)); Json.Set(mk,"tz",Json.FromF64(k.tz));
+        Json.Push(mkeys,mk);
+        var tx=k.tx; var ty=k.ty; var tz=k.tz;
+        if (mode=="in_place") { tx=first.tx; ty=first.ty; }
+        else if (mode=="horizontal") { tz=first.tz; }
+        let nk=anim.key(k.u,k.rx,k.ry,k.rz,tx,ty,tz);
+        Json.Push(new_keys,encode(nk,k.u as int32,d.fps(),true));
+    }
+    Json.Set(motion,"keys",mkeys);
+    let new_rows=Json.Array();
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (i==ri) { Json.Set(r,"keys",new_keys); }
+        Json.Push(new_rows,Json.Parse(Json.Stringify(r)));
+    }
+    Json.Set(data,"tracks",new_rows);
+    let report=root_curves(c,d.fps());
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"timeline",data);
+    Json.Set(out,"motion",motion);
+    Json.Set(out,"report",report);
+    return out;
+}
+
+pub fn root_motion_reinject(d:doc.Document, motion:json, op:json) -> json {
+    let out=Json.Object(); Json.Set(out,"ok",Json.FromBool(false));
+    if (!d.animated()) { Json.Set(out,"error",Json.FromString("create a timeline first")); return out; }
+    let bad=j.fields(op,"op track"); if (bad!="") { Json.Set(out,"error",Json.FromString(bad)); return out; }
+    let me=j.fields(motion,"schema track bone fps mode baseline keys");
+    if (me!="") { Json.Set(out,"error",Json.FromString("motion: "+me)); return out; }
+    if (Json.Type(motion)!="object" || j.text(motion,"schema")!="vbuilder.root-motion/1") {
+        Json.Set(out,"error",Json.FromString("expected schema vbuilder.root-motion/1")); return out;
+    }
+    let mkeys=Json.Get(motion,"keys");
+    if (Json.Type(mkeys)!="array" || Json.Len(mkeys)==0 || Json.Len(mkeys)>3601) {
+        Json.Set(out,"error",Json.FromString("motion keys must contain 1..3601 entries")); return out;
+    }
+    var track_id=j.text(op,"track");
+    if (track_id=="") { track_id=j.text(motion,"track"); }
+    var ti=-1;
+    if (track_id!="") { ti=root_find_index(d,track_id); }
+    else { ti=root_find_index(d,""); }
+    if (ti<0) { Json.Set(out,"error",Json.FromString("unknown translated root track")); return out; }
+    let c=d.seq.tracks.Get(ti);
+    if (!c.translate) { Json.Set(out,"error",Json.FromString("reinject requires a translated root track")); return out; }
+    let bi=d.r.index_of(c.bone);
+    if (bi<0 || d.r.bones.Get(bi).parent>=0) { Json.Set(out,"error",Json.FromString("reinject expects a translated root track")); return out; }
+    let data=Json.Parse(d.take_text);
+    let rows=Json.Get(data,"tracks");
+    let ri=root_row_index(rows,c.id);
+    if (ri<0) { Json.Set(out,"error",Json.FromString("root track missing from timeline JSON")); return out; }
+    let target=j.row(rows,ri);
+    let target_keys=Json.Get(target,"keys");
+    // union of target key frames and motion frames
+    let frames:List<int32> = List.New();
+    for i in 0..Json.Len(target_keys) {
+        let row=j.row(target_keys,i);
+        let f=Math.Round(Json.AsF64(j.row(row,0))*d.fps() as float64) as int32;
+        if (!frames.Contains(f)) { frames.Push(f); }
+    }
+    let mframes:List<int32> = List.New();
+    for i in 0..Json.Len(mkeys) {
+        let mk=j.row(mkeys,i);
+        if (Json.Type(mk)!="object") { Json.Set(out,"error",Json.FromString("invalid motion key")); return out; }
+        let f=j.get_int(mk,"frame",-1);
+        if (f<0 || f>d.frames()) { Json.Set(out,"error",Json.FromString("motion frame outside take")); return out; }
+        if (mframes.Contains(f)) { Json.Set(out,"error",Json.FromString("duplicate motion key frame")); return out; }
+        mframes.Push(f);
+        if (!frames.Contains(f)) { frames.Push(f); }
+    }
+    for a in 1..frames.Len() {
+        let cur=frames.Get(a); var b=a-1;
+        while (b>=0 && frames.Get(b)>cur) { frames.Set(b+1,frames.Get(b)); b-=1; }
+        frames.Set(b+1,cur);
+    }
+    let new_keys=Json.Array();
+    let curve_keys:List<anim.Key> = List.New();
+    for i in 0..frames.Len() {
+        let f=frames.Get(i);
+        var rx=0.0; var ry=0.0; var rz=0.0; var tx=0.0; var ty=0.0; var tz=0.0;
+        var found=false;
+        for k in 0..Json.Len(mkeys) {
+            let mk=j.row(mkeys,k);
+            if (j.get_int(mk,"frame",-1)==f) {
+                rx=Json.AsF64(Json.Get(mk,"rx")); ry=Json.AsF64(Json.Get(mk,"ry")); rz=Json.AsF64(Json.Get(mk,"rz"));
+                tx=Json.AsF64(Json.Get(mk,"tx")); ty=Json.AsF64(Json.Get(mk,"ty")); tz=Json.AsF64(Json.Get(mk,"tz"));
+                found=true;
+            }
+        }
+        if (!found) {
+            for k in 0..Json.Len(target_keys) {
+                let row=j.row(target_keys,k);
+                let rf=Math.Round(Json.AsF64(j.row(row,0))*d.fps() as float64) as int32;
+                if (rf==f) {
+                    rx=Json.AsF64(j.row(row,1)); ry=Json.AsF64(j.row(row,2)); rz=Json.AsF64(j.row(row,3));
+                    if (Json.Len(row)>=7) {
+                        tx=Json.AsF64(j.row(row,4)); ty=Json.AsF64(j.row(row,5)); tz=Json.AsF64(j.row(row,6));
+                    }
+                }
+            }
+        }
+        let k=anim.key(f as float64,rx,ry,rz,tx,ty,tz);
+        curve_keys.Push(k);
+        Json.Push(new_keys,encode(k,f,d.fps(),true));
+    }
+    let new_rows=Json.Array();
+    for i in 0..Json.Len(rows) {
+        let r=j.row(rows,i);
+        if (i==ri) { Json.Set(r,"keys",new_keys); }
+        Json.Push(new_rows,Json.Parse(Json.Stringify(r)));
+    }
+    Json.Set(data,"tracks",new_rows);
+    let curve=new timeline.Curve { id:c.id, bone:c.bone, mode:c.mode, curve:c.curve, translate:true, keys:curve_keys };
+    let report=root_curves(curve,d.fps());
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"timeline",data);
+    Json.Set(out,"applied_keys",j.idx(Json.Len(new_keys)));
+    Json.Set(out,"report",report);
+    return out;
+}

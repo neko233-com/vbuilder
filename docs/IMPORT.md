@@ -1,20 +1,22 @@
 # Bring your own character (import pipeline)
 
-vbuilder does not need you to model inside it to use its animation library. Any skinned
-glTF/GLB — a Mixamo download, a Blender export, a DCC-authored rig — can be imported,
-stamped with the built-in clip library, validated and previewed from the CLI.
+vbuilder does not need you to model inside it to use its animation library. The
+`anim check` / `anim inject` / `anim preview` loop below reads binary `.glb` characters — a Mixamo
+download, a Blender export, a DCC-authored rig — and stamps them with the built-in clip library.
+Editable `.glb` or `.gltf` + explicit external `.bin` skin intake into a native project is a
+separate path documented in [skin-import.md](skin-import.md) and [gltf-scene.md](gltf-scene.md).
 
 Three commands make up the loop:
 
 ```powershell
 # 1. what is in this file? (skin shape, joint naming coverage, weights, clip coverage)
-vbuilder anim check hero.glb --require-core --json
+vbuilder-cli anim check hero.glb --require-core --json
 
 # 2. retarget the built-in library onto its skeleton, keep mesh + skin untouched
-vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json
+vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
 
 # 3. look at the result without a DCC (CPU LBS + the built-in rasterizer)
-vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --view iso --size 900x1200 --render walk.png
+vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --view iso --size 900x1200 --render walk.png
 ```
 
 ## What `inject` does
@@ -76,17 +78,29 @@ missing node or accessor fails instead of producing a silently broken GLB.
 
 ## Limits (honest)
 
-- **No IK, no constraints, no curve editor.** Clips are procedural and stamped by sampling; there is
-  no solver that plants feet on uneven ground.
+- **Clip-library scope.** The built-in clips are procedural keyframes stamped by sampling; this pipeline
+  does not bake IK into clips and has no solver for uneven terrain. IK and constraints are available in
+  editable timelines and Agent edits: two-bone/chain IK, pose constraints, single-plane `anim.ground`
+  contact and spring secondary motion ([ik.md](ik.md), [pose-constraints.md](pose-constraints.md)).
+  Curve/Bezier-handle editing, dope-sheet summaries and onion frames are provided by the
+  [CurveEdit](curve-edit.md) data kernel, without a full desktop graph editor UI.
 - **Rest rotations in the imported hierarchy are ignored** when deriving joint pivots (translations
   only). Non-trivial rest rotations therefore shift pivots slightly; the emitted animation itself is
   still authored in the joint's local space.
 - **Joint-side detection is name-based.** A skeleton with mirrored names (both arms called `arm`)
   cannot be split into left/right.
-- **UVs and textures pass through untouched but are not generated or edited.** No UV unwrap, no
-  texture baking. Materials keep the source `baseColorFactor` only in preview.
-- **No morph targets / blend shapes / blend trees.** One clip = one animation.
-- **glTF 2.0 binary (`.glb`) only.** No `.gltf` + external `.bin`, no FBX, no USD.
+- **UV/texture scope for this pipeline.** `anim check/inject/preview` pass source UVs and textures through
+  untouched and never sample textures in the preview renderer. vbuilder can author/unwrap UVs via
+  `uv()` and the Agent `uv.*` seams/islands/packing/lightmap tools ([uv-tools.md](uv-tools.md)); there is
+  no desktop 2D UV editor and no texture baking.
+- **Morph scope.** `anim inject` neither creates nor edits morph targets; editable projects support
+  corrective shape animation through the Morph module ([morph.md](morph.md)). Blend trees are out of
+  scope for this pipeline.
+- **Format scope.** `anim check`, `anim inject` and `anim preview` read binary `.glb` only. Editable
+  `.glb` / `.gltf` skin intake with explicit `--buffers` for external `.bin` is available through
+  `project import` / `agent import` ([skin-import.md](skin-import.md), [gltf-scene.md](gltf-scene.md));
+  static FBX/DAE/USDA/OBJ/STL/PLY mesh intake is covered in [assets.md](assets.md), and skeletal FBX 7.4
+  ASCII export in [fbx-skel.md](fbx-skel.md) (no skeletal FBX import or USD scene pipeline).
 
 ## Preview renderer path
 

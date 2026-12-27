@@ -1,0 +1,366 @@
+// One optimistic edit transaction for mesh, rig, skin and motion. No operation
+// touches disk. Only a validated, replayable candidate reaches publication.
+import "FaceAttributes.wang" as faces;
+import "SurfaceBind.wang" as proxy;
+import "SceneEdit.wang" as scene;
+import "ModelTools.wang" as model;
+import "AgentConform.wang" as conform;
+import "AgentSeparate.wang" as separate;
+import "ComponentSets.wang" as sets;
+import "UvLayers.wang" as layers;
+import "TextureTools.wang" as textures;
+import "AgentDoc.wang" as doc;
+import "AgentMesh.wang" as mesh;
+import "SurfaceMap.wang" as surfaces;
+import "AgentMorph.wang" as shape;
+import "Core.wang" as core;
+import "AgentTopology.wang" as topology;
+import "AgentSkin.wang" as skin;
+import "AgentRig.wang" as skeleton;
+import "AgentMotion.wang" as motion;
+import "AgentDiff.wang" as diff;
+import "AgentCheck.wang" as qa;
+import "AgentPublish.wang" as publish;
+import "Timeline.wang" as timeline;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+
+fn add_dependency(rows:json,kind:string,field:string,resource:string,sha:string) {
+    let row=Json.Object();
+    Json.Set(row,"kind",Json.FromString(kind));
+    Json.Set(row,"field",Json.FromString(field));
+    Json.Set(row,"resource",Json.FromString(resource));
+    Json.Set(row,"sha256",Json.FromString(sha));
+    Json.Set(row,"required",Json.FromBool(true));
+    Json.Push(rows,row);
+}
+
+fn linked_sha(path:string) -> string {
+    if (path=="") { return ""; }
+    let r=files.read_text_record(path);
+    if (!r.ok) { return ""; }
+    return Crypto.Sha256(r.data);
+}
+
+fn dependency_list(before:doc.Document,plan_sha:string) -> json {
+    let rows=Json.Array();
+    add_dependency(rows,"revision","base_sha256",before.path,before.revision);
+    add_dependency(rows,"source","source_sha256",before.links.entry,Crypto.Sha256(before.source));
+    if (before.project_text!="") { add_dependency(rows,"manifest","manifest_sha256",before.path,Crypto.Sha256(before.project_text)); }
+    if (before.bind_text!="") { add_dependency(rows,"binding","binding_sha256",before.links.binding,Crypto.Sha256(before.bind_text)); }
+    if (before.take_text!="") { add_dependency(rows,"timeline","timeline_sha256",before.links.timeline,Crypto.Sha256(before.take_text)); }
+    if (before.links.review!="") { add_dependency(rows,"review","review_sha256",before.links.review,linked_sha(before.links.review)); }
+    if (before.links.views!="") { add_dependency(rows,"views","views_sha256",before.links.views,linked_sha(before.links.views)); }
+    add_dependency(rows,"plan","plan_sha256","inline",plan_sha);
+    return rows;
+}
+
+fn same_key(a:anim.Key,b:anim.Key) -> bool {
+    return Math.Abs(a.u-b.u)<1e-12 && Math.Abs(a.rx-b.rx)<1e-8 && Math.Abs(a.ry-b.ry)<1e-8 &&
+        Math.Abs(a.rz-b.rz)<1e-8 && Math.Abs(a.tx-b.tx)<1e-9 && Math.Abs(a.ty-b.ty)<1e-9 && Math.Abs(a.tz-b.tz)<1e-9;
+}
+
+fn track_index(c:anim.Clip,name:string) -> int32 {
+    for i in 0..c.tracks.Len() { if (c.tracks.Get(i).bone==name) { return i; } }
+    return -1;
+}
+
+fn changed_keys(before:doc.Document,after:doc.Document) -> int32 {
+    if (!before.animated() && !after.animated()) { return 0; }
+    let names:List<string> = List.New();
+    if (before.animated()) {
+        for i in 0..before.seq.clip.tracks.Len() {
+            let n=before.seq.clip.tracks.Get(i).bone; if (!names.Contains(n)) { names.Push(n); }
+        }
+    }
+    if (after.animated()) {
+        for i in 0..after.seq.clip.tracks.Len() {
+            let n=after.seq.clip.tracks.Get(i).bone; if (!names.Contains(n)) { names.Push(n); }
+        }
+    }
+    var changed=0;
+    for i in 0..names.Len() {
+        let name=names.Get(i);
+        var a=-1; if (before.animated()) { a=track_index(before.seq.clip,name); }
+        var b=-1; if (after.animated()) { b=track_index(after.seq.clip,name); }
+        var ac=0; if (a>=0) { ac=before.seq.clip.tracks.Get(a).keys.Len(); }
+        var bc=0; if (b>=0) { bc=after.seq.clip.tracks.Get(b).keys.Len(); }
+        var count=ac; if (bc>count) { count=bc; }
+        for k in 0..count {
+            var ka=anim.key(0,0,0,0,0,0,0); if (k<ac) { ka=before.seq.clip.tracks.Get(a).keys.Get(k); }
+            var kb=anim.key(0,0,0,0,0,0,0); if (k<bc) { kb=after.seq.clip.tracks.Get(b).keys.Get(k); }
+            if (!same_key(ka,kb)) { changed+=1; }
+        }
+    }
+    return changed;
+}
+
+fn impact_count(data:json,key:string) -> json {
+    if (Json.Has(data,key)) { return Json.Get(data,key); }
+    return j.idx(0);
+}
+
+fn impact_summary(before:doc.Document,after:doc.Document,data:json,metadata:bool,step_count:int32) -> json {
+    let out=Json.Object();
+    let keys=["parts","vertices","faces","uv","weights","locks","bones","animated_bones","frames","materials","flips","shapes","shape_deltas","animated_shapes"];
+    for i in 0..keys.Len() {
+        let key=keys.Get(i); Json.Set(out,key,impact_count(data,key));
+    }
+    var distance=0.0; if (Json.Has(data,"max_distance") && j.number(Json.Get(data,"max_distance"))) { distance=Json.AsF64(Json.Get(data,"max_distance")); }
+    Json.Set(out,"max_distance",Json.FromF64(distance));
+    Json.Set(out,"keys",j.idx(changed_keys(before,after)));
+    Json.Set(out,"steps",j.idx(step_count));
+    Json.Set(out,"metadata_changed",Json.FromBool(metadata));
+    return out;
+}
+
+fn budget_row(caps:json,remaining:json,exceeded:json,limits:json,used:json,cap_key:string,used_key:string) {
+    if (!Json.Has(limits,cap_key)) { return; }
+    let cap=Json.Get(limits,cap_key);
+    Json.Set(caps,cap_key,cap);
+    if (cap_key=="max_distance") {
+        if (j.number(cap)) {
+            let rem=Json.AsF64(cap)-Json.AsF64(Json.Get(used,"max_distance"));
+            Json.Set(remaining,cap_key,Json.FromF64(rem));
+            if (rem<0) { Json.Push(exceeded,Json.FromString(cap_key)); }
+        }
+    } else if (Json.Type(cap)=="int") {
+        let rem=j.get_int(limits,cap_key,0)-j.get_int(used,used_key,0);
+        Json.Set(remaining,cap_key,j.idx(rem));
+        if (rem<0) { Json.Push(exceeded,Json.FromString(cap_key)); }
+    }
+}
+
+fn budget_summary(limits:json,impact:json) -> json {
+    let out=Json.Object(); let used=Json.Parse(Json.Stringify(impact));
+    let caps=Json.Object(); let remaining=Json.Object(); let exceeded=Json.Array();
+    budget_row(caps,remaining,exceeded,limits,used,"max_parts","parts");
+    budget_row(caps,remaining,exceeded,limits,used,"max_vertices","vertices");
+    budget_row(caps,remaining,exceeded,limits,used,"max_faces","faces");
+    budget_row(caps,remaining,exceeded,limits,used,"max_uv","uv");
+    budget_row(caps,remaining,exceeded,limits,used,"max_weights","weights");
+    budget_row(caps,remaining,exceeded,limits,used,"max_locks","locks");
+    budget_row(caps,remaining,exceeded,limits,used,"max_bones","bones");
+    budget_row(caps,remaining,exceeded,limits,used,"max_animated_bones","animated_bones");
+    budget_row(caps,remaining,exceeded,limits,used,"max_frames","frames");
+    budget_row(caps,remaining,exceeded,limits,used,"max_materials","materials");
+    budget_row(caps,remaining,exceeded,limits,used,"max_flips","flips");
+    budget_row(caps,remaining,exceeded,limits,used,"max_distance","max_distance");
+    budget_row(caps,remaining,exceeded,limits,used,"max_shapes","shapes");
+    budget_row(caps,remaining,exceeded,limits,used,"max_shape_deltas","shape_deltas");
+    budget_row(caps,remaining,exceeded,limits,used,"max_animated_shapes","animated_shapes");
+    Json.Set(out,"limits",caps); Json.Set(out,"used",used);
+    Json.Set(out,"remaining",remaining); Json.Set(out,"exceeded",exceeded);
+    Json.Set(out,"within",Json.FromBool(Json.Len(exceeded)==0));
+    return out;
+}
+
+pub class Transaction {
+    after:doc.Document; receipt_hash:string;
+    report:json;
+    steps:json;
+    code:string; error:string;
+
+    fn compile_take() -> string {
+        if (self.after.take_text!="") {
+            self.after.seq=timeline.compile(self.after.take_text,self.after.r);
+            if (!self.after.seq.ok) { return self.after.seq.error; }
+        }
+        return "";
+    }
+
+    fn step(op:json,receipt:json) -> string {
+        let name=j.text(op,"op");
+        if (name.StartsWith("scene.")) { return scene.edit(self.after,op,receipt); }
+        if (name.StartsWith("model.")) { return model.edit(self.after,op,receipt); }
+        if (name.StartsWith("rig.") || name.StartsWith("bone.")) {
+            let e=skeleton.edit(self.after,op); Json.Set(receipt,"detail",e.receipt);
+            if (e.error!="") { return e.error; }
+            self.after.r=e.r; self.after.take_text=e.take;
+            return self.compile_take();
+        }
+        if (name.StartsWith("anim.")) {
+            let e=motion.edit(self.after,op);
+            if (e.error!="") { return e.error; }
+            self.after.take_text=Json.Stringify(e.data)+"\n";
+            return self.compile_take();
+        }
+        let part=j.text(op,"part");
+        let index=j.part_index(self.after.parts,part);
+        if (index<0) { return "expected an existing part: "+part; }
+        let m=self.after.parts.Get(index);
+        let bad=sets.expand(self.after,m,op); if (bad!="") { return bad; }
+        if (name.StartsWith("selection.")) { return sets.edit(self.after,index,op); }
+        if (proxy.known(name)) {
+            return proxy.edit(self.after,index,op,receipt);
+        }
+        if (faces.known(name)) { return faces.edit(self.after,index,op,receipt); }
+        if (textures.known(name)) { return textures.edit(self.after,index,op); }
+        if (layers.known(name)) { return layers.edit(self.after,index,op); }
+        if (name=="mesh.separate") {
+            let e=separate.edit(self.after,index,op); if (e.error!="") { return e.error; }
+            self.after.parts.Set(index,e.kept.mesh); self.after.parts.Push(e.moved.mesh);
+            if (self.after.bound()) {
+                self.after.r.skins.Set(index,e.kept.skin); self.after.r.skins.Push(e.moved.skin); self.after.r.shapes=e.shapes;
+            }
+            self.after.take_text=e.take; Json.Set(receipt,"detail",e.receipt); return self.compile_take();
+        }
+        if (name=="uv.density" && !Json.Has(op,"unit_scale")) { Json.Set(op,"unit_scale",Json.FromF64(core.unit_scale(self.after.unit))); }
+        if (name=="mesh.project" || name=="mesh.conform") {
+            let e=conform.edit(self.after,index,op); if (e.error!="") { return e.error; }
+            self.after.parts.Set(index,e.mesh); Json.Set(receipt,"detail",e.receipt); return "";
+        }
+        if (name=="mesh.wrap" || name=="uv.transfer") {
+            let e=surfaces.edit(self.after,index,op);
+            Json.Set(receipt,"detail",e.data);
+            if (e.error!="") { return e.error; }
+            self.after.parts.Set(index,e.mesh); return "";
+        }
+        if (name.StartsWith("shape.")) {
+            let e=shape.edit(self.after,index,op); Json.Set(receipt,"detail",e.receipt); if (e.error!="") { return e.error; }
+            if (e.modify) {
+                if (e.remove) {
+                    let kept=Json.Array();
+                    for i in 0..self.after.r.shapes.items.Len() {
+                        if (i!=e.at) { Json.Push(kept,self.after.r.shapes.items.Get(i).record()); }
+                    }
+                    let reason=self.after.r.shapes.load(kept,self.after.parts,self.after.r.names());
+                    if (reason!="") { return reason; }
+                } else {
+                    if (e.at>=0) { self.after.r.shapes.items.Set(e.at,e.item); }
+                    else { self.after.r.shapes.items.Push(e.item); }
+                    if (e.other.name!="") { self.after.r.shapes.items.Push(e.other); }
+                }
+            }
+            if (self.after.r.shapes.items.Len()>512) { return "shape target limit exceeded"; }
+            self.after.take_text=e.take;
+            return self.compile_take();
+        }
+        if (name.StartsWith("skin.")) {
+            let e=skin.edit(self.after,index,op); Json.Set(receipt,"detail",e.receipt);
+            if (e.error!="") { return e.error; }
+            self.after.r.skins.Set(index,e.skin);
+            return "";
+        }
+        if (topology.known(name)) {
+            let e=topology.edit(m,self.after.r,op);
+            if (e.error!="") { return e.error; }
+            e.remap_shapes(self.after.r);
+            if (name=="mesh.split_edge" || name=="mesh.collapse_edge") {
+                let a=j.get_int(op,"edge[0]",-1); let b=j.get_int(op,"edge[1]",-1);
+                var factor=0.5; if (Json.Has(op,"factor")) { factor=Json.AsF64(Json.Get(op,"factor")); }
+                for k in 0..self.after.r.shapes.items.Len() {
+                    let t=self.after.r.shapes.items.Get(k); if (t.part!=part) { continue; }
+                    if (name=="mesh.split_edge") { t.split_edge(a,b,m.vcount(),factor); }
+                    else { t.collapse(a,m.vcount()-1); }
+                }
+            }
+            self.after.parts.Set(index,e.mesh);
+            if (e.bound) { self.after.r.skins.Set(index,e.skin); }
+            Json.Set(receipt,"detail",e.receipt);
+            return "";
+        }
+        var mats:List<List<float64>> = List.New();
+        var rows:List<rig.Weight> = List.New();
+        if (name=="mesh.pose_set") {
+            let f=j.get_int(op,"frame",-1);
+            if (f<0 || f>self.after.frames() || !self.after.bound()) { return "expected valid frame and authored binding"; }
+            mats=anim.palette(self.after.r,self.after.worlds(f));
+            rows=self.after.vertex_weights(index);
+        }
+        let e=mesh.edit(m,op,mats,rows);
+        if (e.error!="") { return e.error; }
+        if (name=="mesh.pose_set" && self.after.r.shapes.items.Len()!=0) {
+            let sample=self.after.player(j.get_int(op,"frame",-1));
+            let ids=Json.Get(op,"vertices"); let pre=core.v3(0,0,0);
+            for k in 0..Json.Len(ids) {
+                let id=j.get_int(ids,j.at(k),-1); sample.rest_point(self.after.r,m,id,-1,pre);
+                e.mesh.set_pt(id,core.vSub(e.mesh.pt(id),core.vSub(pre,m.pt(id))));
+            }
+        }
+        self.after.parts.Set(index,e.mesh); return "";
+    }
+
+    pub fn run(before:doc.Document,plan:json,dry:bool,output:string,allow_open:bool) -> string {
+        self.code="E_PLAN";
+        Json.Set(self.report,"dry_run",Json.FromBool(dry));
+        let why=j.fields(plan,"schema base_sha256 ops protect limits checks");
+        if (why!="") { return why; }
+        if (j.text(plan,"schema")!="vbuilder.agent-edit/1") { return "expected vbuilder.agent-edit/1"; }
+        let ops=Json.Get(plan,"ops");
+        if (Json.Type(ops)!="array" || Json.Len(ops)<1 || Json.Len(ops)>1024) { return "expected 1..1024 ops"; }
+        if (!dry && output=="") { return "specify --dry-run or a new output .vproject"; }
+        self.code="E_STALE";
+        if (j.text(plan,"base_sha256")!=before.revision) { return "base_sha256 mismatch; inspect and rebase"; }
+        self.after=doc.read(before.path);
+        if (self.after.error!="" || self.after.revision!=before.revision) { return "input changed while loading"; }
+        let hash=Crypto.Sha256(Json.Stringify(plan));
+        Json.Set(self.report,"plan_sha256",Json.FromString(hash));
+        if (self.receipt_hash!="" && self.receipt_hash!=hash) { return "plan differs from preview"; }
+        self.code="E_OPERATION";
+        for i in 0..Json.Len(ops) {
+            let op=j.row(ops,i); let name=j.text(op,"op");
+            let receipt=Json.Object(); Json.Set(receipt,"op",Json.FromString(name));
+            Json.Set(receipt,"index",j.idx(i));
+            let reason=self.step(Json.Parse(Json.Stringify(op)),receipt);
+            Json.Set(receipt,"ok",Json.FromBool(reason==""));
+            Json.Push(self.steps,receipt);
+            if (reason!="") { return "ops"+j.at(i)+" "+name+": "+reason; }
+        }
+        self.code="E_REPLAY";
+        let proxy_error=proxy.validate(self.after); if (proxy_error!="") { return proxy_error; }
+        let face_error=faces.validate(self.after); if (face_error!="") { return face_error; }
+        let rig_error=skeleton.validate(self.after); if (rig_error!="") { return rig_error; }
+        let material_error=textures.validate(self.after); if (material_error!="") { return material_error; }
+        let uv_error=layers.validate(self.after); if (uv_error!="") { return uv_error; }
+        let replay=self.after.replay(before); if (replay!="") { return replay; }
+        let rebuilt=self.after.rebuild(); if (rebuilt!="") { return rebuilt; }
+        var guard=Json.Object(); var limits=Json.Object();
+        if (Json.Has(plan,"protect")) { guard=Json.Parse(Json.Stringify(Json.Get(plan,"protect"))); }
+        if (Json.Has(plan,"limits")) { limits=Json.Get(plan,"limits"); }
+        self.code="E_SCOPE";
+        if (Json.Type(guard)!="object") { return "expected protect object"; }
+        let locked=sets.protect(before,guard); if (locked!="") { return locked; }
+        let stale=sets.protect(self.after,Json.Object()); if (stale!="") { return stale; }
+        let change=diff.compare(before,self.after,guard,limits);
+        Json.Set(self.report,"changes",change.data);
+        let metadata=Json.Stringify(before.links.doc)!=Json.Stringify(self.after.links.doc);
+        Json.Set(self.report,"metadata_changed",Json.FromBool(metadata));
+        let impact=impact_summary(before,self.after,change.data,metadata,Json.Len(self.steps));
+        Json.Set(self.report,"dependencies",dependency_list(before,hash));
+        Json.Set(self.report,"impact",impact);
+        Json.Set(self.report,"budget",budget_summary(limits,impact));
+        if (change.error!="") { return change.error; }
+        if (!metadata && change.parts==0 && change.bones==0 && self.after.take_text==before.take_text && self.after.bound()==before.bound()) {
+            return "no effective changes";
+        }
+        self.code="E_TOPOLOGY";
+        let topo=self.after.topology(allow_open); if (topo!="") { return topo; }
+        self.code="E_ASSERT";
+        if (Json.Has(plan,"checks")) {
+            let checks=qa.evaluate(before,self.after,Json.Get(plan,"checks"));
+            Json.Set(self.report,"checks",checks.records); if (checks.error!="") { return checks.error; }
+        }
+        if (output!="") {
+            let b=publish.bundle(); b.retry=self.receipt_hash!="" && !dry;
+            let message=b.stage(before,self.after,hash,output);
+            if (message!="") { self.code=b.code; return message; }
+            if (!dry) {
+                let failure=b.publish(before); if (failure!="") { self.code=b.code; return failure; }
+            }
+            Json.Set(self.report,"output",b.report);
+        }
+        self.code=""; return "";
+    }
+}
+
+pub fn apply(before:doc.Document,plan:json,dry:bool,output:string,allow_open:bool) -> Transaction {
+    return apply_pinned(before,plan,dry,output,allow_open,"");
+}
+pub fn apply_pinned(before:doc.Document,plan:json,dry:bool,output:string,allow_open:bool,expected:string) -> Transaction {
+    let t=new Transaction {after:doc.empty(),receipt_hash:expected,report:Json.Object(),steps:Json.Array(),code:"",error:""};
+    t.error=t.run(before,plan,dry,output,allow_open);
+    Json.Set(t.report,"steps",t.steps); return t;
+}

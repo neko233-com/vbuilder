@@ -1,0 +1,234 @@
+// Editor transport for the same clips, rig and weights used by headless GLB baking.
+// Rest meshes never change. Rebind only after a successful edit or document change.
+import "Core.wang" as core;
+import "Anim.wang" as anim;
+import "Timeline.wang" as tl;
+import "TakeEdit.wang" as take;
+import "StudioPacks.wang" as packs;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "SkinStreams.wang" as streams;
+import "GlbRig.wang" as writer;
+import "BvhMotion.wang" as bvh;
+import "GlbSkin.wang" as skin;
+import "Diagnostics.wang" as diag;
+import "FsUtil.wang" as files;
+
+pub class Transport {
+    playing: bool; last: int64; time: float64; speed: float64;
+    clips: List<anim.Clip>; active: int32; skeleton: rig.Rig;
+    weights: List<List<rig.Weight>>; bound: int64; failed_bind:int64;
+    track: int32; show_rig: bool;
+    document: take.Take; slot:int32;
+    buffer:List<core.Mesh>; playback:List<anim.Sampler>; point:core.V3;
+
+    pub fn bind(parts: List<core.Mesh>, generation: int64) {
+        self.bind_with(parts,generation,packs.store(packs.home()));
+    }
+
+    pub fn bind_with(parts: List<core.Mesh>, generation: int64, store: packs.Store) {
+        if (self.bound == generation) { return; }
+        self.bound = generation;
+        self.time = 0.0; self.playing = false; self.last = 0; self.track = 0;
+        var height = 0.0;
+        for i in 0..parts.Len() {
+            let m = parts.Get(i);
+            for j in 0..m.vcount() { height = Math.Max(height,m.z.Get(j)); }
+        }
+        self.skeleton = rig.fitted(parts,"humanoid",Math.Max(height,0.001));
+        self.collect(parts,store);
+    }
+
+    pub fn bind_project(parts:List<core.Mesh>,generation:int64,store:packs.Store,path:string,unit:string) -> string {
+        if (path=="") { self.bind_with(parts,generation,store); return ""; }
+        if (self.bound==generation) { return ""; }
+        let b=binding.load(path,parts,unit);
+        self.playing=false; self.bound = -1;
+        if (b.error!="") { self.failed_bind=generation; return "E_BINDING: "+b.error; }
+        self.skeleton=b.r;
+        self.time=0; self.last=0; self.track=0;
+        self.bound=generation; self.failed_bind = -1;
+        self.collect(parts,store);
+        return "";
+    }
+
+    fn collect(parts:List<core.Mesh>,store:packs.Store) {
+        self.weights.Clear(); self.buffer.Clear(); self.playback.Clear();
+        for i in 0..parts.Len() {
+            let m = parts.Get(i);
+            let bone = rig.part_bone(self.skeleton,m.name,m);
+            self.weights.Push(rig.bind_weights(self.skeleton,m,bone));
+        }
+        self.refresh_library(store);
+    }
+
+    pub fn refresh_library(store: packs.Store) {
+        let reopen=self.on_timeline();
+        let current = self.clips.Get(self.active).name;
+        let lib = anim.library_for(store);
+        self.clips.Clear();
+        self.active = 0; self.track = 0; self.last = 0; self.playing = false;
+        if (self.skeleton.kind=="custom") { self.clips.Push(anim.rest_clip(self.skeleton)); }
+        for i in 0..lib.Len() {
+            let clip=anim.retarget(lib.Get(i),self.skeleton);
+            if (clip.tracks.Len()==0) { continue; }
+            if (lib.Get(i).name == current) { self.active = self.clips.Len(); }
+            self.clips.Push(clip);
+        }
+        self.slot=-1;
+        if (self.document.seq.ok) {
+            let next=tl.compile_with(self.document.text,self.skeleton,store);
+            if (next.ok) {
+                self.document.seq=next; self.present(reopen);
+            } else { self.document.notice=next.error; }
+        }
+        if (self.clips.Get(self.active).name != current) { self.time = 0; }
+        self.seek(self.time);
+    }
+
+    pub fn on_timeline() -> bool { return self.slot>=0 && self.active==self.slot; }
+
+    pub fn fps() -> int32 {
+        if (self.on_timeline()) { return self.document.seq.fps; }
+        return 30;
+    }
+
+    pub fn frame_number() -> int32 {
+        return Math.Round(self.time*(self.fps() as float64)) as int32;
+    }
+
+    pub fn go(frame:int32) {
+        self.seek((frame as float64)/(self.fps() as float64));
+    }
+
+    // One derived clip slot; never retarget compiled sequence keys twice.
+    pub fn present(activate:bool) {
+        let doc=self.document;
+        if (!doc.seq.ok) { return; }
+        let copy=anim.time_scale(doc.seq.clip,1.0);
+        if (self.slot<0) {
+            self.slot=self.clips.Len(); self.clips.Push(copy);
+        } else { self.clips.Set(self.slot,copy); }
+        if (activate) {
+            self.active=self.slot;
+            if (self.track>=copy.tracks.Len()) { self.track=0; }
+            self.seek(self.time);
+        }
+    }
+
+    pub fn choose(index: int32) {
+        self.active = (index+self.clips.Len())%self.clips.Len();
+        self.time = 0; self.last = 0; self.track = 0;
+    }
+
+    pub fn joint() -> string { return self.clips.Get(self.active).tracks.Get(self.track).bone; }
+
+    pub fn rotation() -> string {
+        let k = anim.sample(self.clips.Get(self.active),self.joint(),self.time);
+        return "X  "+ToString(Math.Round(k.rx) as int64)+"     Y  "+ToString(Math.Round(k.ry) as int64)
+            +"     Z  "+ToString(Math.Round(k.rz) as int64)+"    deg";
+    }
+
+    pub fn segments() -> List<core.V3> {
+        let pairs: List<core.V3> = List.New();
+        let world = anim.pose_worlds(self.skeleton,self.clips.Get(self.active),self.time);
+        for i in 0..self.skeleton.count() {
+            let b = self.skeleton.bones.Get(i);
+            let mat = anim.mat_at(world,i);
+            pairs.Push(rig.mat_apply(mat,core.v3(0,0,0)));
+            pairs.Push(rig.mat_apply(mat,core.vSub(b.tail,b.head)));
+        }
+        return pairs;
+    }
+
+    pub fn seek(seconds: float64) {
+        self.time = Math.Max(0.0,Math.Min(seconds,self.clips.Get(self.active).duration));
+        self.playing = false;
+    }
+
+    pub fn toggle() {
+        if (self.time >= self.clips.Get(self.active).duration) { self.time = 0; }
+        self.playing = !self.playing; self.last = 0;
+    }
+
+    pub fn tick(now: int64) -> bool {
+        if (!self.playing) { return false; }
+        if (self.last == 0) { self.last = now; return true; }
+        if (now-self.last < 33) { return false; }
+        self.time += ((now-self.last) as float64)*0.001*self.speed;
+        self.last = now;
+        let c = self.clips.Get(self.active);
+        if (self.time >= c.duration) {
+            if (c.loop) { self.time -= Math.Floor(self.time/c.duration)*c.duration; }
+            else { self.time = c.duration; self.playing = false; }
+        }
+        return true;
+    }
+
+    // Retained viewport buffers. Call sample() instead when the caller
+    // needs an immutable snapshot across transport ticks.
+    pub fn update_preview(parts:List<core.Mesh>) {
+        if (parts.Len()!=self.weights.Len()) { self.buffer.Clear(); return; }
+        let clip=self.clips.Get(self.active);
+        if (self.playback.Len()==0 || !self.playback.Get(0).matches(clip)) {
+            self.playback.Clear(); self.playback.Push(anim.sampler(self.skeleton,clip));
+        }
+        let player=self.playback.Get(0);
+        player.tick(self.skeleton,clip,self.time);
+        for i in 0..parts.Len() {
+            let m=parts.Get(i); let weights=self.weights.Get(i);
+            if (self.buffer.Len()<=i) { self.buffer.Push(m.clone()); }
+            player.pose_into(self.skeleton,m,weights,self.buffer.Get(i));
+        }
+    }
+
+    pub fn sample(parts: List<core.Mesh>) -> List<core.Mesh> {
+        let result: List<core.Mesh> = List.New();
+        let c=self.clips.Get(self.active); let player=anim.sampler(self.skeleton,c);
+        player.tick(self.skeleton,c,self.time);
+        for i in 0..parts.Len() {
+            let m=parts.Get(i); let out=m.clone(); player.pose_into(self.skeleton,m,self.weights.Get(i),out);
+            result.Push(out);
+        }
+        return result;
+    }
+
+    pub fn bake(parts: List<core.Mesh>, scale: float64, path: string) -> string {
+        return self.bake_set(parts,scale,path,false);
+    }
+
+    pub fn bake_set(parts: List<core.Mesh>, scale: float64, path: string, single: bool) -> string {
+        if (parts.Len() == 0 || self.weights.Len() != parts.Len()) { return "No bound character"; }
+        let ext = files.ext_lower(path);
+        if (ext == ".bvh" && single) {
+            if (!bvh.write_at(self.skeleton,self.clips.Get(self.active),path,scale,self.fps())) { return "Bake failed: "+path; }
+            return "Exported: "+path;
+        }
+        if (ext != ".glb" && ext != ".gltf") { return "Unsupported animation format"; }
+        for i in 0..parts.Len() {
+            let d = diag.diagnose(parts.Get(i));
+            if (!d.watertight) { return "Open mesh: " + d.name; }
+        }
+        files.ensure_parent(path);
+        let clips: List<anim.Clip> = List.New();
+        var expected = self.clips.Len();
+        if (single) {
+            expected = 1;
+            clips.Push(anim.time_scale(self.clips.Get(self.active),1.0));
+            if (!writer.write(parts,self.skeleton,clips,path,scale)) { return "Bake failed: "+path; }
+        } else if (!writer.write(parts,self.skeleton,self.clips,path,scale)) { return "Bake failed: "+path; }
+        if (ext == ".gltf") { return "Exported: "+path+" + BIN"; }
+        let report = skin.check(path,!single && self.skeleton.kind!="custom");
+        if (!report.ok || report.bad_weights != 0 || report.bad_quats != 0 || report.missing.Len() > 0
+            || report.joints != self.skeleton.count() || report.anims != expected || report.verts_checked != streams.vertex_count(parts,self.skeleton)) {
+            return "GLB validation failed: " + report.err;
+        }
+        return "Verified " + ToString(report.joints) + " joints / " + ToString(report.anims) + " clips   " + path;
+    }
+}
+
+pub fn create() -> Transport {
+    return new Transport { playing: false, last: 0, time: 0, speed: 1, clips: anim.library(), active: 1,
+        skeleton: rig.humanoid(1800.0), weights: List.New(), bound: -1, failed_bind:-1, track: 0, show_rig: false, document:take.create(), slot:-1,
+        buffer:List.New(),playback:List.New(),point:core.v3(0,0,0) };
+}

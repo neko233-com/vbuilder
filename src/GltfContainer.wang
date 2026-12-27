@@ -1,0 +1,148 @@
+// Convert external or embedded JSON glTF into the same checked GLB path.
+// URIs are data, not filesystem authority. Only a path explicitly supplied by
+// the caller can open a .bin. Rebase views within each original buffer first.
+import binary;
+import utf8;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "MovieFile.wang" as file;
+import "GltfFile.wang" as gltf;
+import "JsonGuard.wang" as guard;
+
+fn sextet(c:int32) -> int32 {
+    if (c>=65 && c<=90) { return c-65; }
+    if (c>=97 && c<=122) { return c-97+26; }
+    if (c>=48 && c<=57) { return c-48+52; }
+    if (c==43) { return 62; }
+    if (c==47) { return 63; }
+    return -1;
+}
+
+pub fn decode_uri(uri:string,n:int32) -> bytes {
+    var prefix="data:application/gltf-buffer;base64,";
+    if (!uri.StartsWith(prefix)) { prefix="data:application/octet-stream;base64,"; }
+    if (!uri.StartsWith(prefix) || n<=0 || n>33554432) { return Bytes.New(0); }
+    let start=prefix.Len(); let data=uri.AsBytes();
+    if (data.Len()-start!=((n+2)/3)*4) { return Bytes.New(0); }
+    let out=Bytes.New(n);
+    var k=0;
+    while (k<n) {
+        let i=start+(k/3)*4;
+        let a=sextet(data[i] as int32); let b=sextet(data[i+1] as int32);
+        let c=sextet(data[i+2] as int32); let d=sextet(data[i+3] as int32);
+        if (a<0 || b<0) { return Bytes.New(0); }
+        out[k]=a*4+b/16;
+        if (k+1<n) {
+            if (c<0) { return Bytes.New(0); }
+            out[k+1]=(b%16)*16+c/4;
+        } else if (data[i+2]!=61 || b%16!=0) { return Bytes.New(0); }
+        if (k+2<n) {
+            if (d<0) { return Bytes.New(0); }
+            out[k+2]=(c%4)*64+d;
+        } else if (data[i+3]!=61 || (k+1<n && c%4!=0)) { return Bytes.New(0); }
+        k+=3;
+    }
+    return out;
+}
+
+pub class Package {
+    data:bytes; digest:string; paths:List<string>; hashes:List<string>;
+    external:json; error:string;
+
+    fn read(path:string,max_bytes:int32,required:int32) -> bytes {
+        let f=file.stream();
+        if (!f.open(path,false)) { self.error="cannot open local glTF input"; return Bytes.New(0); }
+        if (f.size<1 || f.size>max_bytes || (required>0 && f.size!=required)) {
+            f.close(); self.error="invalid input length or exceeds file budget"; return Bytes.New(0);
+        }
+        let hash=f.digest();
+        if (hash=="") { f.close(); self.error="cannot fingerprint input"; return Bytes.New(0); }
+        let data=f.read_at(0,f.size as int32);
+        let same=f.digest()==hash; f.close();
+        if (data.Len()==0 || !same) { self.error="input changed while reading"; return Bytes.New(0); }
+        self.paths.Push(path); self.hashes.Push(hash); return data;
+    }
+
+    fn merge(model:json,paths:json) -> string {
+        let buffers=Json.Get(model,"buffers"); let views=Json.Get(model,"bufferViews");
+        if (Json.Type(buffers)!="array" || Json.Len(buffers)<1 || Json.Len(buffers)>128 ||
+            Json.Type(views)!="array" || Json.Len(views)<1 || Json.Len(views)>131072) { return "invalid glTF buffers or views"; }
+        let offsets:List<int32> = List.New(); let sizes:List<int32> = List.New();
+        var length=0; var count=0;
+        for i in 0..Json.Len(buffers) {
+            let row=j.row(buffers,i); let size=j.get_int(row,"byteLength",-1); let uri=j.text(row,"uri");
+            if (size<=0 || size>536870912-length || uri=="") { return "invalid glTF buffer size or missing URI"; }
+            offsets.Push(length); sizes.Push(size); length+=(size+3)/4*4;
+            if (!uri.StartsWith("data:")) {
+                let normalized=files.normalize_sep(uri);
+                if (normalized.Contains(":") || normalized.StartsWith("/") || normalized.Split("/").Contains("..") ||
+                    files.ext_lower(normalized)!=".bin" || !j.label(normalized)) { return "only inline data or explicitly supplied relative .bin URIs"; }
+                Json.Push(self.external,Json.FromString(uri)); count+=1;
+            }
+        }
+        if (count!=Json.Len(paths)) { return "supply --buffers as explicit local .bin paths in external buffer order: "+Json.Stringify(self.external); }
+        let rebased=Json.Array();
+        for i in 0..Json.Len(views) {
+            let view=j.row(views,i); let index=j.get_int(view,"buffer",-1); let size=j.get_int(view,"byteLength",-1);
+            var from=0; if (Json.Has(view,"byteOffset")) { from=j.get_int(view,"byteOffset",-1); }
+            if (index<0 || index>=sizes.Len() || size<1 || from<0 || from>sizes.Get(index)-size) {
+                return "view exceeds its original glTF buffer: "+ToString(i);
+            }
+            let result=Json.Parse(Json.Stringify(view));
+            Json.Set(result,"buffer",j.idx(0)); Json.Set(result,"byteOffset",j.idx(offsets.Get(index)+from)); Json.Push(rebased,result);
+        }
+        let bin=Bytes.New(length); var p=0;
+        for i in 0..Json.Len(buffers) {
+            let uri=j.text(j.row(buffers,i),"uri"); let n=sizes.Get(i);
+            if (uri.StartsWith("data:")) {
+                let src=decode_uri(uri,n); if (src.Len()!=n) { return "invalid or incorrectly padded buffer data URI"; }
+                binary.copy(bin,offsets.Get(i),src,0,n);
+            } else {
+                let path=j.text(paths,j.at(p)); p+=1;
+                if (path=="" || files.ext_lower(path)!=".bin" ||
+                    files.normalize_sep(path).Split("/").Last()!=files.normalize_sep(uri).Split("/").Last()) {
+                    return "provided .bin basename must match URI "+uri;
+                }
+                let src=self.read(path,n,n); if (self.error!="") { return uri+": "+self.error; }
+                binary.copy(bin,offsets.Get(i),src,0,n);
+            }
+        }
+        let out=Json.Parse(Json.Stringify(model)); let merged=Json.Array();
+        let body=Json.Object(); Json.Set(body,"byteLength",j.idx(length)); Json.Push(merged,body);
+        Json.Set(out,"bufferViews",rebased); Json.Set(out,"buffers",merged);
+        let json_text=Json.Stringify(out);
+        if (json_text.AsBytes().Len()+length>536870870) { return "merged GLB exceeds 512 MiB"; }
+        self.data=gltf.pack(json_text,bin); return "";
+    }
+
+    pub fn load(path:string,q:json) -> string {
+        let glb=files.ext_lower(path)==".glb"; var max_bytes=33554432;
+        if (glb) { max_bytes=536870912; }
+        var paths=Json.Array();
+        if (Json.Has(q,"buffers")) {
+            paths=Json.Get(q,"buffers");
+            if (glb || Json.Type(paths)!="array") { return "--buffers is an array for external .gltf only"; }
+        }
+        let data=self.read(path,max_bytes,0);
+        if (self.error!="") { return self.error; }
+        if (glb) { self.data=data; }
+        else {
+            if (!utf8.valid(data)) { return "glTF requires UTF-8"; }
+            let text=data.AsString();
+            if (!guard.valid(text)) { return "invalid glTF JSON"; }
+            let model=Json.Parse(text);
+            let bad=self.merge(model,paths); if (bad!="") { return bad; }
+        }
+        self.digest=self.hashes.Get(0);
+        if (self.hashes.Len()>1) {
+            var key="vbuilder.gltf-buffers/1:";
+            for i in 0..self.hashes.Len() { key+=self.hashes.Get(i); }
+            self.digest=Crypto.Sha256(key);
+        }
+        return "";
+    }
+}
+
+pub fn empty() -> Package {
+    return new Package {data:Bytes.New(0),digest:"",paths:List.New(),hashes:List.New(),external:Json.Array(),error:""};
+}

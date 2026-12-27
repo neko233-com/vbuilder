@@ -1,52 +1,82 @@
 # vbuilder
 
-**Pure-Wang, pure-AOT parametric 3D modeling CLI** with an LSP server, MCP stdio server and
-project workflow, driven by **`vbuilder-pipe`** (`.vbuilder` files). Written 100% in Wang.
+A native **game-asset editor** and independent **headless tool** written in Wang. Open
+`vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
+Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
+four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
-AI agents and developers write small scripts, verify watertightness before any file is
-written, trace pipeline stages to bisect geometry bugs, and export GLB / OBJ / STL / PLY
-plus zero-GPU PNG previews. A single self-contained native binary runs with **no Python,
-no C runtime toolchain, and no shared-library plugin dependency**.
+[Surface mapping and numeric QA](docs/surface.md): transfer skin, shape offsets and UVs between
+different meshes. Check unedited vertices, deformation and clearance over a take without rendering.
 
-- **Release & verified platforms**: **Windows (x86_64)** and **macOS (arm64)** only (v0.2.0+).
-  No Linux binaries are shipped and Linux is neither cross-compiled nor validated here.
-- **Default packaging is pure AOT** (`plugins off`, Go `CGO_ENABLED=0`-style cross compilation:
-  macOS cross-compiles a standalone Windows `.exe` with zero MSVC/sysroot dependency).
-  Hybrid AOT (`-Plugins`) and the Wang source interpreter are available for hot-reload or
-  interpreter experiments, never required for normal modeling.
-- **CLI first, GUI deferred**: `fmt`, `symbols` and `lsp --stdio` ship in the main binary plus a
-  zero-npm VS Code extension (`vbuilder-0.3.0.vsix`). The native `wang-gui` Metal (macOS) / DX12
-  (Windows) 3D editor can still be built explicitly with `-WithGui`, but is not the focus now.
-- **Previews**: orthographic Z-buffer rasterizer with 45° crease-angle corner normals (crisp
-  CAD faces, smooth bores), Gouraud shading and specular highlights.
+[Edit an existing GLB or glTF](docs/skin-import.md): `vbuilder-cli agent import asset.glb --dry-run --json`.
+Recover a single skin, motion and shape keys, compare every sampled vertex, then write a new project.
+
+[Shape correctives](docs/morph.md): repair a posed vertex without changing the base mesh.
+Split, mirror, transfer, key or drive sparse targets from local joint channels; inspect the sampled result.
+
+[Film and MP4](docs/film.md): `vbuilder-cli film check|sample|audit` measures shots, cameras, attached
+props and projected landmarks. Inspect a single `film frame` before `film render`. Resumable reels,
+exact fractional frame rates, and silent AVC MP4 without Blender or an external encoder.
+
+Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Metal).
+
+**Tools first.** Character production is paused. The existing art below is a regression fixture, not an approved visual target. Always [review one view against an independent reference](docs/art-review.md) before making other shots or animation batches.
+
+- **[Open Blender projects](docs/blend.md)**: `vbuilder scene.blend` or `vbuilder-cli inspect scene.blend --json`. Uncompressed `.blend` / `.blend1` originals stay read-only. Choose **Import all / Import one** or run `vbuilder-cli project import scene.blend -o Props.vproject --json` for a portable editable static scene, including material groups and optional scene/collection/object filters. No Blender or `bpy`; no rig or animation migration.
+- **[Project workflow](docs/project-flow.md)**: `project compose` links planned or existing assets without scaffolding a model. `project status FILE.vproject --json` reports references, scene, review, timeline, export state and optional actions. Add `--check` for verification. CLI and read-only MCP share the same project.
+- **[Images → editable profiles](docs/views.md)**: `vbuilder-cli views inspect front.png --json`. Use one image, a triptych or calibrated PNGs. `sheet` marks inferred outlines; `build` writes named UV-mapped `profile_loft` shells; `compare` measures the actual mesh (`--focus face` for a named close-up); `texture` projects visible colours to a new static GLB. Drafts only, not identity reconstruction or rigging.
+- **Reference / Wipe / Ghost**: align an external PNG without changing geometry. `vbuilder-cli review measure|check` checks annotated proportions and a separate review decision.
+- **Local editing**: [region probe/apply](docs/region.md) replays a `sculpt_region` brush with connected islands, symmetry, inflation, smoothing and unchanged-vertex checks.
+- **Animation**: [timeline check/sample/key/bake/render](docs/timeline.md), masked strips, transitions, markers, [two-bone IK](docs/ik.md), undoable local key layers, GLB/glTF/BVH and single-frame-first preview. **Delivery**: [audit budgets and compare frames](docs/delivery.md).
+- Headless editor checks without model generation: `pwsh -NoProfile -File scripts/test-editor-core.ps1`.
+
+![Lune: GLB readback, idle portrait and walk](demo/screenshots/lune.png)
+
+**Lune / Star Atlas** is the permanent full-size demo. [Animated GLB](demo/models/lune.glb) · [Editable scene](examples/characters/lune.vbuilder) · [Character guide](docs/lune.md) · [Modeling skill](skills/anime-character/SKILL.md).
+74 UV-mapped layers, 56,420 triangles, 25 joints, 128 baked clips. Use `--preset chibi` only to open the optional miniature.
+
+![Native layout](demo/screenshots/studio.png)
+
+```powershell
+# PowerShell 7; set WANG_EXE to a verified Wang release compiler if needed
+pwsh -NoProfile -File ./scripts/build.ps1
+./build/bin/vbuilder
+./build/bin/vbuilder --anim run --time 0.33 --bones
+./build/bin/vbuilder-cli init build/props/props.vproject
+./build/bin/vbuilder build/props/props.vproject
+./build/bin/vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json
+```
+
+[Motion workspace screenshot](demo/screenshots/motion.png) · [Example project](examples/game.vproject)
+
+- **First launch**: Simplified Chinese by default. Press Tab for English, then 1–7 and Enter
+  to choose vbuilder, Blender, Maya, 3ds Max, Cinema 4D, Unity or Unreal shortcuts.
+  Settings (Ctrl+,) lets you switch or install/remove JSON language, keymap and motion packs.
+  These are common-action profiles, not full DCC keymaps. [Controls & live reload](docs/cli.md#settings-and-data-packs)
+- **Layout**: select, search, duplicate and modify named objects. Drag an axis to preview a
+  transform; Ctrl snaps, Shift fine-tunes, Esc cancels. Release commits a single undoable edit.
+- **Motion**: load Lune, filter **128 procedural clips**, click to play, scrub the timeline
+  or step individual frames. Bake the selection (GLB, glTF + BIN, motion-only BVH) or all to GLB.
+- **Game**: BlackEngine, Unity, UE5, Godot and glTF presets with manifests. Static export also
+  supports ASCII FBX, DAE, USDA, OBJ, STL and PLY. [Format limits](docs/cli.md#game-interchange)
+- **Script** edits declarative `.vbuilder` scenes. **Auto Save is on** after 1.2 s of inactivity.
+  Invalid edits and disk conflicts go to `build/recovery/`, not over a good source.
+  `.vproject` files are JSON data, not programs. Only run **trusted** `.wang` generators or add-ons.
+- Use `-CliOnly` for a headless build. No external DCC or scripting runtime is needed for ordinary
+  editing and export. See the [desktop and CLI manual](docs/cli.md#7-desktop-editor).
+
+[Axis drag](demo/screenshots/handles.png) · [First run](demo/screenshots/preferences.png) · [JSON examples](examples/studio/)
 
 ## Showcase
 
 Rendered directly by the built-in zero-GPU software rasterizer. Source scripts are in
 `examples/`, prebuilt GLB files and more renders are in [`demo/`](demo/README.md).
 
-| Anime character (`anime_character.vbuilder`, 45 parts) | Terrain blockout (`level_blockout.vbuilder`, 40 parts) |
+| [Lune](examples/characters/lune.vbuilder) · Motion | Terrain blockout |
 |---|---|
-| ![Anime character front](demo/screenshots/anime-front.jpg) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
+| ![Lune in Motion](demo/screenshots/motion.png) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
 
-| Anime character (iso) | Clean-hole bracket (`bracket.vbuilder`) |
-|---|---|
-| ![Anime character iso](demo/screenshots/anime-iso.jpg) | ![Bracket iso](demo/screenshots/bracket-iso.jpg) |
-
-| Armoured champion, rigged + 20 clips (`hero_champion.vbuilder`, 34 parts) | Same champion mid `attack` (CPU skinning) |
-|---|---|
-| ![Hero champion iso](demo/screenshots/hero-champion-iso.jpg) | ![Hero champion attack](demo/screenshots/hero-champion-attack.jpg) |
-
-| Beastfolk scout on the `animal_humanoid` rig (`beastfolk_scout.vbuilder`) |
-|---|
-| ![Beastfolk scout iso](demo/screenshots/beastfolk-scout-iso.jpg) |
-
-More previews: [anime iso](demo/screenshots/anime-iso.jpg) · [level top](demo/screenshots/level-top.jpg)
-Prebuilt GLBs: [`anime-character.glb`](demo/models/anime-character.glb) (3.06 MB) ·
-[`level-blockout.glb`](demo/models/level-blockout.glb) (0.91 MB) ·
-[`bracket.glb`](demo/models/bracket.glb) · [`gear-spur.glb`](demo/models/gear-spur.glb) ·
-[`hero-champion.glb`](demo/models/hero-champion.glb) (1.79 MB, skinned + 20 animations) ·
-[`beastfolk-scout.glb`](demo/models/beastfolk-scout.glb) (1.06 MB, skinned + 20 animations).
+The earlier blockouts remain [regression fixtures](demo/README.md), not alternate lead characters.
 
 ## Character rigs and animation (v0.3.0)
 
@@ -56,11 +86,11 @@ and a beastfolk rig, and the exporter writes real `JOINTS_0` / `WEIGHTS_0` / `in
 plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/ANIMATION.md)**.
 
 ```powershell
-& .\build\bin\vbuilder anim names                                   # 20 clips
-& .\build\bin\vbuilder anim spec                                    # naming spec + per-clip intent
-& .\build\bin\vbuilder anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
-& .\build\bin\vbuilder anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png
-& .\build\bin\vbuilder anim retarget --anim walk,attack --from humanoid --to animal_humanoid --json
+& .\build\bin\vbuilder-cli anim names                                   # 128 built-in clips
+& .\build\bin\vbuilder-cli anim spec                                    # naming spec + per-clip intent
+& .\build\bin\vbuilder-cli anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
+& .\build\bin\vbuilder-cli anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png
+& .\build\bin\vbuilder-cli anim retarget --anim walk,attack --from humanoid --to animal_humanoid --json
 ```
 
 **Naming rule (default template, non-abbreviated):** lowercase ASCII, full words, underscore
@@ -80,7 +110,7 @@ separated — `attack_heavy`, `turn_left`, `idle_combat`, `onhit`, `dodge_roll`.
 | Binding | automatic part→bone routing by name keywords + chain restriction + side restriction + rigid weapons/armour |
 | Animator utilities | `mirror`, `time_scale`, `blend`, `retarget`, `sample`, `pose_worlds` / `skin_part` |
 | Retarget | `walk` 8→12 tracks on the beastfolk rig, `attack` 6→10, `death` 9→13; extras derived as damped secondary motion |
-| Export | skinned GLB, 42 meshes / 1 skin / 20 animations for the champion, 14,204 triangles, 1.79 MB |
+| Archived demo export | skinned GLB, 42 meshes / 1 skin / 20 animations for the champion, 14,204 triangles, 1.79 MB |
 
 Honest limit: the champion is a sculpted-primitives hero (14 k triangles, PBR colours), not a
 hand-painted 30 k-triangle production asset. The pipeline — rig, weights, clips, retarget, skinning,
@@ -90,13 +120,13 @@ expected to be replaced by an imported mesh while the same clips keep working.
 ## Bring your own character (v0.4.0)
 
 The animation library is not tied to meshes authored in vbuilder. Import any skinned glTF/GLB
-(Mixamo, Blender, another DCC), retarget all 20 clips onto its skeleton, validate it, and look at
+(Mixamo, Blender, another DCC), retarget all 128 built-in clips onto its skeleton, validate it, and look at
 frames without opening a modeling tool. Full spec: **[docs/IMPORT.md](docs/IMPORT.md)**.
 
 ```powershell
-& .\build\bin\vbuilder anim check hero.glb --require-core --json          # joints, weights, quats, clip coverage
-& .\build\bin\vbuilder anim inject hero.glb -o hero-rigged.glb --anim all --json   # 20 clips onto its rig
-& .\build\bin\vbuilder anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
+& .\build\bin\vbuilder-cli anim check hero.glb --require-core --json          # joints, weights, quats, clip coverage
+& .\build\bin\vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json   # 128 built-in clips onto its rig
+& .\build\bin\vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render walk.png
 ```
 
 | Step | What actually happens |
@@ -110,41 +140,25 @@ frames without opening a modeling tool. Full spec: **[docs/IMPORT.md](docs/IMPOR
 | ![Hero bind pose](demo/screenshots/hero-bind-pose.jpg) | ![Hero imported walk](demo/screenshots/hero-imported-walk.jpg) |
 
 Fixtures in `demo/models/mixamo-named-hero.glb` rename every joint to Mixamo spelling; the matrix
-asserts 21/21 mapped joints, 20 clips injected, 438 channels, `badQuaternions: 0`.
+asserts 21/21 mapped joints, 128 clips injected, `badQuaternions: 0`.
 
-Honest limit: no IK, no constraints, no curve editor, no UV unwrap / texture baking, no morph
-targets, no FBX or `.gltf` + external buffers. Rest rotations in the imported hierarchy are ignored
+Import limits: no general constraint stack, full curve editor, texture baker or morph targets.
+Animated FBX and external-buffer glTF input are not supported here. Rest rotations in the imported hierarchy are ignored
 when deriving pivots; side detection is name-based.
-
-## Downloads (Release `v0.4.0`)
-
-Get prebuilt pure-AOT binaries from [GitHub Releases](https://github.com/neko233-com/vbuilder/releases/tag/v0.3.0):
-
-| File | Contents |
-|---|---|
-| `vbuilder-v0.3.0-windows-x64.zip` | Standalone `vbuilder.exe` for Windows x64 (static PE) |
-| `vbuilder-v0.3.0-macos-arm64.zip` | Standalone `vbuilder` binary for Apple Silicon (macOS arm64) |
-| `vbuilder-0.3.0.vsix` | VS Code extension (highlighting, completion, hover, outline, LSP) |
-| `vbuilder-v0.3.0-showcase.zip` | Curated showcase GLB models (incl. skinned characters) + rendered JPG previews |
-| `SHA256SUMS` | SHA-256 checksums for all release archives |
-
-Verify downloads: `shasum -a 256 -c SHA256SUMS` (macOS) or
-`Get-FileHash -Algorithm SHA256` (Windows). On macOS, if Gatekeeper quarantines the downloaded
-binary, remove quarantine with `xattr -d com.apple.quarantine ./vbuilder`.
 
 ## Positioning
 
 | Dimension | vbuilder | Bob ([`Bndrwe/bob`](https://github.com/Bndrwe/bob), reference) | Blender (reference) |
 |---|---|---|---|
-| Script language | Original `vbuilder-pipe` with explicit `|>` and `check` assertions | Bob / Sculta pipe-script language | Python / `bpy` |
+| Script language | Original `vbuilder-pipe` with explicit `|>` and `check` assertions | Bob / Sculta pipe-script language | In-process API |
 | Runtime & binary | Pure Wang **pure AOT** single binary (1.08 MB Win exe); no interpreter / plugin runtime | `v1.1.1` release is also a single native binary (~1.16 MB); official release asset is **Linux x86_64 only** | Full Blender install with bundled Python |
 | Target release platforms | **Windows x86_64 + macOS arm64** | `v1.1.1` publishes `bob-linux-x86_64` only | Cross-platform DCC |
 | Debugging | Per-stage `trace`, deterministic `mesh_hash`, `--until-stage` bisection, `check` gate before export | `trace` / JSON eval reports | Scene outliner, modifiers, Python console |
 | Built-in validation | `verify` + strict pre-export topology gate (boundary/non-manifold edges, finite coords, positive volume) | Watertight / topology diagnostics | Geometry check add-ons, manual review |
 | Project engineering | `project init / check / build` (`vbuilder.project/1`), external model manifest + SHA-256 fetcher | `bench/` task scripts | `.blend` projects, asset browser |
 | Editor tooling | Built-in `fmt`, `symbols`, `lsp --stdio` + VS Code `.vsix` | Script files + CLI | Native full DCC UI |
-| Export formats | GLB (PBR, skinned + animated), OBJ, STL, PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs, textures |
-| Character pipeline | Built-in 20-clip library, retargeting to **foreign** skeletons (`anim inject`), skinned+animated GLB export, CPU LBS preview of any imported GLB, `anim check` conformance gate | none — static CSG only | Full armature/IK/constraint stack, NLA, shape keys |
+| Export formats | GLB/glTF (PBR, skinned + animated), BVH motion, static FBX/DAE/USDA/OBJ/STL/PLY; PNG preview | GLB, OBJ, STL; PNG path-traced render | Wide mesh/format suite, animations, UVs, textures |
+| Character pipeline | 128 built-in clips, retargeting to **foreign** skeletons (`anim inject`), skinned+animated GLB export, CPU LBS preview of any imported GLB, `anim check` conformance gate | none — static CSG only | Full armature/IK/constraint stack, NLA, shape keys |
 | Preview renderer | Zero-GPU CPU Z-buffer Gouraud + specular rasterizer (crease-angle normals) | CPU path tracer with BVH + ACES (`--spp`) | Cycles / EEVEE / Workbench |
 | Agent interface | MCP stdio server (`spec`, `eval`, `render`, `inspect`, `verify`, `trace`) | CLI / JSON output | Operator / Python automation |
 
@@ -166,10 +180,10 @@ stress and format-specific models live in GitHub Releases of
 pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 
 # Scaffold and maintain your own model project (pure Wang):
-./build/bin/vbuilder project init my-prop --name MyProp --json
-./build/bin/vbuilder project check my-prop --json
-./build/bin/vbuilder project check my-prop --include-external --external-dir .cache/assets --json
-./build/bin/vbuilder project build my-prop --out my-prop/dist --json
+./build/bin/vbuilder-cli project init my-prop --name MyProp --json
+./build/bin/vbuilder-cli project check my-prop --json
+./build/bin/vbuilder-cli project check my-prop --include-external --external-dir .cache/assets --json
+./build/bin/vbuilder-cli project build my-prop --out my-prop/dist --json
 ```
 
 `scripts/fetch-assets.ps1` supports `-Only`, `-VerifyOnly` (detects tampered cache), `-Offline`,
@@ -229,15 +243,15 @@ Diagnostics.wang  (topology: boundary / non-manifold edges, loops,
 
 ## Quickstart
 
-Prerequisites: Wang compiler `main >= 6592d46a` (provides `Io.ReadChunk` for LSP and updated freestanding Win64 `.obj`; default lookup `../wang/target/release/wang[.exe]` or `-WangExe` / `WANG_EXE`) and pwsh 7.
+Prerequisites: PowerShell 7 and a current Wang release compiler (tested: main `277ad10a`). Pin it with `-WangExe` or `WANG_EXE`. See [platforms](docs/platforms.md).
 Cross-platform build, Win64 cross-compilation and per-OS verification notes: [docs/platforms.md](docs/platforms.md).
 
 ```powershell
-# Build headless CLI -> build/bin/vbuilder
+# Build the editor and headless CLI
 pwsh -NoProfile -File ./scripts/build.ps1
 
 # Bare spec is the headless smoke test: exits 0 fast, never opens a window
-./build/bin/vbuilder spec
+./build/bin/vbuilder-cli spec
 ```
 
 Create `bracket.vbuilder`:
@@ -264,13 +278,13 @@ Run the loop:
 
 ```powershell
 # 1. Validate invariants (built-in checks + every script check)
-./build/bin/vbuilder verify bracket.vbuilder --json
+./build/bin/vbuilder-cli verify bracket.vbuilder --json
 
 # 2. Evaluate and write a model + PNG preview
-./build/bin/vbuilder eval bracket.vbuilder --out build/bracket.glb --render build/bracket.png --view iso
+./build/bin/vbuilder-cli eval bracket.vbuilder --out build/bracket.glb --render build/bracket.png --view iso
 
 # 3. Bisect a broken part with stage trace
-./build/bin/vbuilder trace bracket.vbuilder --dump-dir build/trace
+./build/bin/vbuilder-cli trace bracket.vbuilder --dump-dir build/trace
 
 # 4. Run the same CLI in source interpreter mode (zero native build)
 wang run src/main.wang -- verify bracket.vbuilder --json
@@ -314,9 +328,10 @@ Complete runnable scripts live in [`examples/`](examples/):
 ## BlackEngine integration
 
 BlackEngine (`https://github.com/neko233-com/BlackEngine`) auto-pulls this public repository
-as sibling `../vbuilder` through `ensure-vbuilder.ps1`, builds the native binary, and
-smoke-runs bare `vbuilder spec`. Scripts export GLB with PBR materials, Z-up→Y-up conversion
-and `unit_scale`, so models import cleanly into BlackEngine, Blender, Unity, Unreal and Godot.
+as sibling `../vbuilder`. A direct engine build of `src/main.wang` retains the package name
+`vbuilder` for its legacy `spec` smoke; builds through this repository's script use
+`vbuilder-cli` for that entry. The [native engine check](docs/game-assets.md#native-blackengine-handoff-check)
+verifies GLB structure and sampled character deformation without changing the engine checkout.
 
 ## Honest limits and unverified notes
 
@@ -324,9 +339,7 @@ and `unit_scale`, so models import cleanly into BlackEngine, Blender, Unity, Unr
   vertex-normal shading plus a Blinn-Phong-style specular term and a gradient backdrop. It is
   **not** a raytracer or path tracer. There is no transparency / refraction; the `glass`
   material preset is a tinted shading preset only.
-- No `bevel`, `shell`, `subsurf`, `loft`, or `smooth` modifier exists; scripts referencing
-  them fail loudly. Unsupported export formats (e.g. 3MF) and unknown flags (e.g. `--spp`)
-  exit with usage error instead of being silently ignored.
+- Motion supports layered strips and two-bone IK, not a full graph editor or arbitrary constraint stack. Validate asset budgets, physics, LODs and shading in your game.
 - BSP CSG works by plane splitting on each mesh. Exact coplanar touching faces can produce
   sliver triangles; overlap boolean unions by a small epsilon or use `join` for separate
   shells. See `docs/architecture.md`.
@@ -342,21 +355,31 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 
 ## Extended agent + game-asset toolchain (this branch)
 
-- **Plugins (OpenIDEA-inspired)**: native `.wang` hot-reload plugins by default + optional pure-Wang WASM v1 sandbox; capability risk + consent ledger (`.vbuilder/grants.json`), git/HTTP install with provenance (`vbuilder plugin install <url>`, `update`, `uninstall`, `sources`). See [docs/plugins.md](docs/plugins.md).
-- **Precise agent edits + human coexistence**: `vbuilder scene_state` / `patch` / `session` CLI and MCP tools edit exact `let` / `part` / `stage` / `check` lines with `base_rev` CAS and NDJSON journal; GUI outline shows line numbers so humans and agents never clobber each other.
-- **Game coordinates & animated showcases**: `vbuilder spec coords`, `vbuilder export --target blackengine|unity|ue5`, `vbuilder asset human|tilekit|weapon`, `vbuilder compare blender`. Verified examples: `examples/characters/anime_heroine.vbuilder` + `anime_heroine.rig.json` (46 watertight parts, 23 joints, 3 glTF clips, 8 cloth-sim parts, 3 colliders) and `examples/levels/european_house.vbuilder` (76 watertight parts, 200 cm grid). See [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
+- **Plugins (OpenIDEA-inspired)**: native `.wang` hot-reload plugins by default + optional pure-Wang WASM v1 sandbox; capability risk + consent ledger (`.vbuilder/grants.json`), git/HTTP install with provenance (`vbuilder-cli plugin install <url>`, `update`, `uninstall`, `sources`). See [docs/plugins.md](docs/plugins.md).
+- **Precise agent edits + human coexistence**: `vbuilder-cli scene_state` / `patch` / `session` CLI and MCP tools edit exact `let` / `part` / `stage` / `check` lines with `base_rev` CAS and NDJSON journal; automatic saving checks the on-disk source before replacement.
+- **Game coordinates & animated showcases**: `vbuilder-cli spec coords`, `vbuilder-cli export --target blackengine|unity|ue5`, `vbuilder-cli asset human|tilekit|weapon`, `vbuilder-cli compare blender`. Current character: [Lune](docs/lune.md) and `examples/levels/european_house.vbuilder` (76 watertight parts, 200 cm grid). See [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
 
 ## v0.6.0 — Blender-grade modeling kit + add-ons (production)
 
 - **Blender-style operators** (`src/BlenderOps.wang`, strict watertight gate):
-  `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
+  `profile_loft`, `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
   `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
-- **Blender-style add-ons** (`vbuilder addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
+- **Blender-style add-ons** (`vbuilder-cli addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
   four bundled native `.wang` hot-reload add-ons in `examples/addons/` — `quick_hardsurface`,
   `blender_lod_chain`, `blender_character_sockets`, `blender_modifier_stack` — with category,
   properties panel, hotkey, `.vbuilder` templates and strict verification of generated scripts.
-- **Blender-inspired native GUI**: viewport view presets (Iso/Front/Top/Right), Grid/Wire overlays,
-  Outliner with line numbers, 6 Properties tabs (Obj/Mod/Ses/Plug/Comp/Game), line-numbered Script
-  Editor, session rev + CAS journal and one-click game export.
+- **Desktop**: Layout, Motion, Script, Focus. Select a named object to locate its script declaration.
 - Docs: [docs/addons.md](docs/addons.md), [docs/blender-comparison.md](docs/blender-comparison.md),
   [docs/cli.md](docs/cli.md), [docs/spec.md](docs/spec.md).
+
+## Editing and project planning
+
+Use `project import model.glb --static -o build/model.vproject` for a static copy, or open an OBJ/GLB in Studio and choose **Import all → Edit mesh**. For animated assets use [skin import](docs/skin-import.md) instead. [Agent tools](docs/agent.md) cover component selections, protected sets, topology, [UV layers](docs/uv-tools.md), [texture authoring](docs/texture-tools.md) and [timeline edits](docs/timeline.md).
+
+Preview output conflicts with `project build FILE.vproject --dry-run --json`. [Project flow](docs/project-flow.md) covers active assets, versioned delivery and history. [CLI options](docs/cli.md) include static budgets, local queries and portable controls. [Unified development plan](PLAN.md) distinguishes targets from verified support.
+
+### Editing and delivery tools
+
+Start with the [CLI workflow](docs/cli.md#planning-history-and-direct-editing). Use `project import --static` for editable OBJ/GLB/glTF snapshots; JSON glTF needs explicit BIN paths. [Assets](docs/assets.md) lists references. [Agent](docs/agent.md) covers scene operations, measurement, [rig editing](docs/rig-edit.md), [pose baking](docs/pose-constraints.md) and static export. [Studio](docs/studio.md) has command search, per-preset bindings and a pipeline stack. [View fusion](docs/view-tools.md), [offline viewport](docs/viewport.md), geometry diagnostics and [delivery](docs/delivery.md) do not certify an engine import. [Extension inspection](docs/extensions.md) and [reproduction packs](docs/repro.md) are opt-in.
+
+For tracked builds, use `project build P --job ID` and `project progress OUT_DIR ID`. [Cancellation and continuation](docs/project-flow.md) apply at source boundaries. [Proxy binding](docs/surface-bind.md), [face attributes](docs/face-attributes.md) and [geometry diagnostics](docs/geometry.md) have distinct topology requirements.

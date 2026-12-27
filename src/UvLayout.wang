@@ -1,0 +1,367 @@
+// Deterministic shelf packing with a common scale for movable islands.
+// Locked rectangles remain in place and are treated as obstacles.
+import "Core.wang" as core;
+import "UvAnalysis.wang" as uv;
+import "EditJson.wang" as j;
+import "ComponentGraph.wang" as graph;
+
+class Rect {
+    left:float64; bottom:float64; right:float64; top:float64;
+    x:float64; y:float64; width:float64; height:float64;
+    angle:int32; fixed:bool; factor:float64; mate:int32;
+}
+
+fn angle_swaps(a:int32) -> bool { return a==90 || a==270; }
+
+pub class Packing {
+    boxes:List<Rect>; order:List<int32>; locked:List<int32>; pad:float64; scale:float64;
+    angles:List<int32>; mirror_pairs:List<int32>;
+    target_density:bool; resolution:int32; pixels_per_metre:float64; unit_scale:float64;
+    margin:float64; utilization:float64;
+
+    fn place(scale:float64) -> bool {
+        self.scale=scale;
+        var x=self.pad; var y=self.pad; var high=self.pad;
+        for n in 0..self.order.Len() {
+            let b=self.boxes.Get(self.order.Get(n));
+            if (b.fixed) { continue; }
+            let k=scale*b.factor;
+            let w=b.width*k; let h=b.height*k;
+            if (w+2*self.pad>1 || h+2*self.pad>1) { return false; }
+            while (true) {
+                if (x+w+self.pad>1) { x=self.pad; y=high+self.pad; high=y; }
+                if (y+h+self.pad>1) { return false; }
+                var hit=false;
+                for i in 0..self.locked.Len() {
+                    let r=self.boxes.Get(self.locked.Get(i));
+                    if (!r.fixed || x+w+self.pad<=r.left || x>=r.right+self.pad ||
+                        y+h+self.pad<=r.bottom || y>=r.top+self.pad) { continue; }
+                    x=r.right+self.pad; hit=true;
+                    if (r.top>high) { high=r.top; }
+                    break;
+                }
+                if (!hit) { break; }
+            }
+            b.x=x; b.y=y;
+            if (b.mate>=0) {
+                let mate=self.boxes.Get(b.mate);
+                mate.x=x; mate.y=y; mate.angle=b.angle;
+            }
+            if (y+h>high) { high=y+h; }
+            x+=w+self.pad;
+        }
+        return true;
+    }
+
+    pub fn run(m:core.Mesh,a:uv.Atlas,q:json) -> string {
+        self.boxes.Clear(); self.order.Clear(); self.locked.Clear();
+        self.angles.Clear(); self.mirror_pairs.Clear();
+        self.pad=0.01; self.margin=0.0;
+        if (Json.Has(q,"padding")) {
+            let p=Json.Get(q,"padding");
+            if (!j.number(p) || Json.AsF64(p)<0 || Json.AsF64(p)>0.25) { return "expected padding 0..0.25"; }
+            self.pad=Json.AsF64(p);
+        }
+        if (Json.Has(q,"margin")) {
+            let p=Json.Get(q,"margin");
+            if (!j.number(p) || Json.AsF64(p)<0 || Json.AsF64(p)>0.25) { return "expected margin 0..0.25"; }
+            self.margin=Json.AsF64(p);
+            if (self.margin>self.pad) { self.pad=self.margin; }
+        }
+        if (Json.Has(q,"rotate") && Json.Has(q,"angles")) { return "use rotate or angles, not both"; }
+        if (Json.Has(q,"rotate") && Json.Type(Json.Get(q,"rotate"))!="bool") { return "rotate must be boolean"; }
+        if (Json.Has(q,"angles")) {
+            let ranks=Json.Get(q,"angles");
+            if (Json.Type(ranks)!="array" || Json.Len(ranks)<1 || Json.Len(ranks)>4) {
+                return "expected 1..4 rotation angles from 0,90,180,270";
+            }
+            for i in 0..Json.Len(ranks) {
+                let item=j.row(ranks,i);
+                if (!j.integer(item,0,270)) { return "expected rotation angles 0, 90, 180 or 270"; }
+                let small=Json.AsI64(item) as int32;
+                if (small!=0 && small!=90 && small!=180 && small!=270) { return "expected rotation angles 0, 90, 180 or 270"; }
+                if (self.angles.Contains(small)) { return "duplicate rotation angle"; }
+                self.angles.Push(small);
+            }
+            for i in 1..self.angles.Len() {
+                let key=self.angles.Get(i); var k=i;
+                while (k>0 && self.angles.Get(k-1)>key) { self.angles.Set(k,self.angles.Get(k-1)); k-=1; }
+                self.angles.Set(k,key);
+            }
+        } else if (j.flag(q,"rotate")) {
+            self.angles.Push(0); self.angles.Push(90);
+        } else {
+            self.angles.Push(0);
+        }
+        self.resolution=0; self.pixels_per_metre=0; self.unit_scale=1.0; self.target_density=false;
+        if (Json.Has(q,"resolution")) {
+            if (!j.integer(Json.Get(q,"resolution"),1,65536)) { return "expected resolution 1..65536"; }
+            self.resolution=j.get_int(q,"resolution",0);
+        }
+        if (Json.Has(q,"pixels_per_metre")) {
+            let density=Json.Get(q,"pixels_per_metre");
+            if (!j.number(density) || Json.AsF64(density)<=0) { return "expected positive pixels_per_metre"; }
+            if (self.resolution<1) { return "density target packing requires resolution"; }
+            self.pixels_per_metre=Json.AsF64(density);
+            self.target_density=true;
+        }
+        if (Json.Has(q,"unit_scale")) {
+            let unit=Json.Get(q,"unit_scale");
+            if (!j.number(unit) || Json.AsF64(unit)<=0) { return "expected positive unit_scale"; }
+            self.unit_scale=Json.AsF64(unit);
+        }
+        if (a.faces.Len()==0 || a.faces.Len()>4096) { return "pack requires 1..4096 islands"; }
+        let fixed:List<bool> = List.New();
+        for i in 0..a.faces.Len() { fixed.Push(false); }
+        if (Json.Has(q,"lock")) {
+            let locks=Json.Get(q,"lock");
+            if (Json.Type(locks)!="array") { return "expected lock island IDs"; }
+            for n in 0..Json.Len(locks) {
+                let item=j.row(locks,n);
+                if (!j.integer(item,0,a.faces.Len()-1)) { return "unknown or duplicate locked island"; }
+                let id=Json.AsI64(item) as int32;
+                if (fixed.Get(id)) { return "unknown or duplicate locked island"; }
+                fixed.Set(id,true);
+                self.locked.Push(id);
+            }
+        }
+        let host:List<int32> = List.New(); let mate:List<int32> = List.New();
+        for i in 0..a.faces.Len() { host.Push(-1); mate.Push(-1); }
+        if (Json.Has(q,"mirror")) {
+            let pairs=Json.Get(q,"mirror");
+            if (Json.Type(pairs)!="array") { return "expected mirror island pairs"; }
+            if (Json.Len(pairs)*2>a.faces.Len()) { return "too many mirror island pairs"; }
+            for n in 0..Json.Len(pairs) {
+                let row=j.row(pairs,n);
+                if (Json.Type(row)!="array" || Json.Len(row)!=2) { return "expected mirror island pair [a,b]"; }
+                let first=j.row(row,0); let second=j.row(row,1);
+                if (!j.integer(first,0,a.faces.Len()-1) || !j.integer(second,0,a.faces.Len()-1)) {
+                    return "unknown mirror island ID";
+                }
+                let ai=Json.AsI64(first) as int32; let bi=Json.AsI64(second) as int32;
+                if (ai==bi || host.Get(ai)>=0 || mate.Get(ai)>=0 || host.Get(bi)>=0 || mate.Get(bi)>=0) {
+                    return "mirror pair islands must be distinct and used once";
+                }
+                if (fixed.Get(ai)!=fixed.Get(bi)) { return "mirror pair must be both locked or both movable"; }
+                mate.Set(ai,bi); host.Set(bi,ai);
+                self.mirror_pairs.Push(ai); self.mirror_pairs.Push(bi);
+            }
+        }
+        var movable=false;
+        for i in 0..a.faces.Len() {
+            let r=new Rect {left:1e300,right:-1e300,bottom:1e300,top:-1e300,x:0,y:0,width:0,height:0,
+                angle:0,fixed:fixed.Get(i),factor:1.0,mate:mate.Get(i)};
+            let faces=a.faces.Get(i);
+            for k in 0..faces.Len() {
+                for n in 0..3 {
+                    let c=3*faces.Get(k)+n; let x=m.uvu.Get(c); let y=m.uvv.Get(c);
+                    r.left=Math.Min(r.left,x); r.right=Math.Max(r.right,x);
+                    r.bottom=Math.Min(r.bottom,y); r.top=Math.Max(r.top,y);
+                }
+            }
+            let raw_w=r.right-r.left; let raw_h=r.top-r.bottom;
+            if (raw_w<1e-15 || raw_h<1e-15) { return "flat island cannot be packed"; }
+            if (!r.fixed) {
+                let first=self.angles.Get(0);
+                var best=first; var best_w=raw_w; var best_h=raw_h;
+                if (angle_swaps(first)) { best_w=raw_h; best_h=raw_w; }
+                for k in 1..self.angles.Len() {
+                    let ang=self.angles.Get(k);
+                    var oh=raw_h; var ow=raw_w;
+                    if (angle_swaps(ang)) { oh=raw_w; ow=raw_h; }
+                    if (oh<best_h-1e-15) { best=ang; best_h=oh; best_w=ow; }
+                }
+                r.angle=best; r.width=best_w; r.height=best_h;
+                if (self.target_density) {
+                    var uv_area=0.0; var surf=0.0;
+                    for n in 0..faces.Len() {
+                        let f=faces.Get(n);
+                        uv_area+=Math.Abs(uv.signed(m,f));
+                        surf+=uv.area(m,f);
+                    }
+                    if (uv_area<1e-18 || surf<1e-18) { return "flat island cannot be packed"; }
+                    r.factor=Math.Sqrt(surf/uv_area)*self.pixels_per_metre*self.unit_scale/self.resolution as float64;
+                    if (r.factor<=0 || r.factor>1e9) { return "invalid target density scale"; }
+                }
+                movable=true;
+            } else {
+                r.angle=0; r.width=raw_w; r.height=raw_h;
+            }
+            self.boxes.Push(r);
+            if (host.Get(i)<0) {
+                var k=self.order.Len();
+                self.order.Push(i);
+                while (k>0 && self.boxes.Get(self.order.Get(k-1)).height<r.height) {
+                    self.order.Set(k,self.order.Get(k-1)); k-=1;
+                }
+                self.order.Set(k,i);
+            }
+        }
+        for n in 0..self.mirror_pairs.Len()/2 {
+            let ai=self.mirror_pairs.Get(2*n); let bi=self.mirror_pairs.Get(2*n+1);
+            let x=self.boxes.Get(ai); let y=self.boxes.Get(bi);
+            if (Math.Abs(x.width-y.width)>1e-9 || Math.Abs(x.height-y.height)>1e-9) {
+                return "mirror pair requires matching island bounds";
+            }
+            if (self.target_density && Math.Abs(x.factor-y.factor)>1e-9*Math.Max(1.0,Math.Abs(x.factor))) {
+                return "mirror pair requires matching target density";
+            }
+        }
+        if (!movable) { return "all islands are locked"; }
+        if (self.target_density) {
+            if (!self.place(1.0)) {
+                return "islands do not fit at target density with requested padding, margin and locks";
+            }
+        } else {
+            var span=0.0;
+            for i in 0..self.boxes.Len() {
+                let r=self.boxes.Get(i);
+                if (!r.fixed) { span=Math.Max(span,Math.Max(r.width,r.height)); }
+            }
+            if (span<=0) { return "all islands are locked"; }
+            var lo=0.0; var hi=1.0/span;
+            for pass in 0..32 {
+                let mid=(lo+hi)*0.5;
+                if (self.place(mid)) { lo=mid; } else { hi=mid; }
+            }
+            if (lo<=0 || !self.place(lo)) { return "cannot pack with requested padding and locked islands"; }
+        }
+        var used=0.0;
+        for i in 0..self.boxes.Len() {
+            let r=self.boxes.Get(i);
+            if (r.fixed) { used+=r.width*r.height; }
+            else { let k=self.scale*r.factor; used+=r.width*r.height*k*k; }
+        }
+        self.utilization=used;
+        return "";
+    }
+}
+
+pub fn packing() -> Packing {
+    return new Packing {boxes:List.New(),order:List.New(),locked:List.New(),pad:0.01,scale:0,
+        angles:List.New(),mirror_pairs:List.New(),target_density:false,resolution:0,pixels_per_metre:0,
+        unit_scale:1.0,margin:0.0,utilization:0.0};
+}
+
+pub class Layout {
+    mesh:core.Mesh;
+
+    // Unfold along a spanning tree. Each new triangle uses its real edge
+    // lengths; rejoining cycles keeps the first UV for shared corner groups.
+    pub fn unfold(a:uv.Atlas,g:graph.Graph,q:json) -> string {
+        let m=self.mesh;
+        m.uvu.Clear(); m.uvv.Clear();
+        let known:List<bool> = List.New(); let seen:List<bool> = List.New();
+        for i in 0..m.tris.Len() { m.add_corner_uv(0,0); known.Push(false); }
+        for i in 0..m.tcount() { seen.Push(false); }
+        let queue:List<int32> = List.New();
+        for n in 0..a.faces.Len() {
+            let start=3*a.faces.Get(n).Get(0);
+            let p=m.pt(m.tris.Get(start)); let r=m.pt(m.tris.Get(start+1));
+            self.assign(a,start,0,0); self.assign(a,start+1,core.vLen(core.vSub(r,p)),0);
+            known.Set(a.root.Get(start),true); known.Set(a.root.Get(start+1),true);
+            queue.Clear(); queue.Push(start); seen.Set(start/3,true);
+            var at=0;
+            while (at<queue.Len()) {
+                let u=queue.Get(at); at+=1;
+                let v=uv.next(u); let w=uv.next(v);
+                let du=m.uvu.Get(v)-m.uvu.Get(u); let dv=m.uvv.Get(v)-m.uvv.Get(u);
+                let d=core.vSub(m.pt(m.tris.Get(v)),m.pt(m.tris.Get(u)));
+                let t=core.vSub(m.pt(m.tris.Get(w)),m.pt(m.tris.Get(u)));
+                let len=core.vLen(d)*Math.Sqrt(du*du+dv*dv);
+                if (len<1e-20 || core.vLen(core.vCross(d,t))<1e-18) { return "degenerate face in UV unfold"; }
+                if (!known.Get(a.root.Get(w))) {
+                    let x=core.vDot(d,t)/len; let y=core.vLen(core.vCross(d,t))/len;
+                    self.assign(a,w,m.uvu.Get(u)+du*x-dv*y,m.uvv.Get(u)+dv*x+du*y);
+                    known.Set(a.root.Get(w),true);
+                }
+                for k in 0..3 {
+                    let f=u/3; let e=g.sides.Get(3*f+k);
+                    if (a.seam.Get(e)) { continue; }
+                    let row=g.faces.Get(e); var h=row.Get(0); if (h==f) { h=row.Get(1); }
+                    if (seen.Get(h)) { continue; }
+                    for i in 0..3 { if (g.sides.Get(3*h+i)==e) { queue.Push(3*h+i); } }
+                    seen.Set(h,true);
+                }
+            }
+        }
+        for f in 0..m.tcount() {
+            if (uv.signed(m,f)<=1e-15) { return "unfold folds over itself; add seams near face "+ToString(f); }
+        }
+        return self.pack(a,q);
+    }
+
+    pub fn stitch(a:uv.Atlas) {
+        for i in 0..a.corners.Len() {
+            let row=a.corners.Get(i); if (row.Len()<2) { continue; }
+            var u=0.0; var v=0.0;
+            for n in 0..row.Len() { u+=self.mesh.uvu.Get(row.Get(n)); v+=self.mesh.uvv.Get(row.Get(n)); }
+            self.assign(a,i,u/row.Len() as float64,v/row.Len() as float64);
+        }
+    }
+
+    pub fn split(a:uv.Atlas,g:graph.Graph,q:json) -> string {
+        let offset=Json.Get(q,"offset");
+        if (!j.vector(offset,2)) { return "seam requires nonzero UV offset"; }
+        let du=Json.AsF64(j.row(offset,0)); let dv=Json.AsF64(j.row(offset,1));
+        if (du==0 && dv==0) { return "seam requires nonzero UV offset"; }
+        let side=j.get_int(q,"face",-1);
+        if (side<0 || side>=self.mesh.tcount()) { return "seam requires a face on the moving island"; }
+        let island=a.island.Get(side);
+        for e in 0..g.a.Len() {
+            if (!g.blocked.Get(e)) { continue; }
+            let row=g.faces.Get(e);
+            if (row.Len()!=2 || (a.island.Get(row.Get(0))==island)==(a.island.Get(row.Get(1))==island)) {
+                return "seam does not separate the chosen island; supply the entire cut";
+            }
+        }
+        for c in 0..self.mesh.tris.Len() {
+            if (a.island.Get(c/3)!=island) { continue; }
+            self.mesh.uvu.Set(c,self.mesh.uvu.Get(c)+du); self.mesh.uvv.Set(c,self.mesh.uvv.Get(c)+dv);
+        }
+        return "";
+    }
+
+    pub fn straighten(a:uv.Atlas,q:json) -> string {
+        let rails=Json.Get(q,"rails"); let box=Json.Get(q,"box");
+        if (Json.Type(rails)!="array" || Json.Len(rails)<2 || !j.vector(box,4)) { return "expected corner rails and UV box [u,v,width,height]"; }
+        let u=Json.AsF64(j.row(box,0)); let v=Json.AsF64(j.row(box,1));
+        let w=Json.AsF64(j.row(box,2)); let h=Json.AsF64(j.row(box,3));
+        if (w<=0 || h<=0) { return "expected positive width and height"; }
+        let used:Map<int32,bool> = Map.New();
+        var island = -1;
+        for i in 0..Json.Len(rails) {
+            let row=j.row(rails,i);
+            if (Json.Type(row)!="array" || Json.Len(row)!=2) { return "expected corner ID pairs"; }
+            for k in 0..2 {
+                let id=j.get_int(row,j.at(k),-1);
+                if (id<0 || id>=a.root.Len() || used.Has(a.root.Get(id))) { return "unknown or repeated UV point"; }
+                if (island<0) { island=a.island.Get(id/3); }
+                if (island!=a.island.Get(id/3)) { return "rails cross multiple UV islands"; }
+                used.Set(a.root.Get(id),true);
+                let count=Json.Len(rails)-1;
+                self.assign(a,id,u+w*i as float64/count as float64,v+h*k as float64);
+            }
+        }
+        return "";
+    }
+    fn assign(a:uv.Atlas,c:int32,x:float64,y:float64) {
+        let list=a.corners.Get(a.root.Get(c));
+        for i in 0..list.Len() { self.mesh.uvu.Set(list.Get(i),x); self.mesh.uvv.Set(list.Get(i),y); }
+    }
+
+    pub fn pack(a:uv.Atlas,q:json) -> string {
+        let p=packing(); let why=p.run(self.mesh,a,q); if (why!="") { return why; }
+        for c in 0..self.mesh.tris.Len() {
+            let b=p.boxes.Get(a.island.Get(c/3)); if (b.fixed) { continue; }
+            let k=p.scale*b.factor;
+            let lx=self.mesh.uvu.Get(c)-b.left; let ly=self.mesh.uvv.Get(c)-b.bottom;
+            var x=lx; var y=ly;
+            if (b.angle==90) { x=b.width-ly; y=lx; }
+            else if (b.angle==180) { x=b.width-lx; y=b.height-ly; }
+            else if (b.angle==270) { x=ly; y=b.height-lx; }
+            self.mesh.uvu.Set(c,b.x+x*k); self.mesh.uvv.Set(c,b.y+y*k);
+        }
+        return "";
+    }
+}

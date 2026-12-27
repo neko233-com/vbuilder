@@ -1,5 +1,107 @@
 # vbuilder-pipe Language Design
 
+## Animation offsets do not rewrite script geometry
+
+[Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the
+default envelope and passive piecewise joint drivers scale it. Resolve the
+offsets *before* linear skinning. Inverse pose tools subtract other offsets
+to isolate one correction. A sparse correction never silently becomes a
+base-mesh change. GLB delivers sampled weights, not the authoring expressions.
+
+## Separate clocks and output identity
+
+A [film sheet](film.md) sequences projects rather than adding state or file I/O to the pipe
+evaluator. A source take has sample endpoints; a movie has picture counts. Every time mapping
+derives from the integer output frame, not incremental floating-point playback. Output projections,
+pose queries and cached rendering share the same transforms. A reel depends on shot-local inputs,
+while publication separately checks whole-film identity and first-frame evidence.
+
+## Guarded corrections and authored binding
+
+[Agent transactions](agent.md) preserve procedural source. Exact corrections append a pure
+`mesh_patch` operator, checking its upstream fingerprint before using any vertex IDs. A separate
+`vbuilder.binding/1` data document pins rest geometry and stores named joints, locks and four-slot
+weights. Mesh, bind and take are staged together and replayed before a new manifest becomes visible.
+No GUI, Python host, Blender installation or executable script is needed.
+
+## Guard interpolation support separately from the source
+
+A [correspondence](surface.md) can change within an ordered edit plan after
+the initial revision check. A second digest binds original IDs and projection
+data before a surface transfer. The ambiguity policy distinguishes geometric,
+UV and normal continuity. Motion checks work on the final deformed positions.
+
+## Reverse skinning is a host operation
+
+A [skinned glTF input](skin-import.md) does not become an opaque loader in
+a pipe expression. Transform the sampled inverse-bind products into native
+parent-relative keys. Reopen geometry as inert snapshots. Validate the
+recompiled skin against every original packed vertex before publishing;
+never merge by proximity or execute a file-defined URI. The game handoff
+is a lossy authoring boundary, not a backup of the original graph.
+
+## Blender input is data, not a program
+
+Desktop Open, CLI inspect/convert and MCP inspect share a read-only [Blender mesh importer](blend.md).
+It resolves file-local block identifiers using the project's DNA. It never executes embedded scripts,
+drivers or add-ons, opens referenced libraries or adds an implicit input to the pipe evaluator.
+A Blender file is not a `.vproject` manifest, a `.vbuilder` source or a trusted `.wang` generator.
+An explicit `project import` bakes transforms and unit conversion once. Its `mesh_snapshot(sha256)`
+expressions resolve only content-addressed VBM1 records in the same text. A content record
+cannot read files or supply script syntax. Names are validated independently of geometry.
+The short part declarations remain patchable even when the model data is large. Geometry
+records are deduplicated; edits are normal pipeline stages on independent decoded meshes.
+
+## Project composition vs execution
+
+[The project control plane](project-flow.md) links existing files or planned slots without forcing starter geometry. The manifest is data, not an executable recipe. Status discovery and MCP do not implicitly run a generator, approve a review or launch a batch. Model verification is explicit. Link validation is shared with the desktop.
+
+## Images are inputs to tools, not hidden dependencies of scripts
+
+[views](views.md) converts referenced PNGs into explicit `profile_loft` sections and optional front-depth pins. The evaluator never decodes a reference, loads a network model or executes image metadata. Each split silhouette run becomes a named, independently editable shell. Generated source can be replayed offline after the reference directory moves. It retains an input fingerprint, not image data. The UV projection command is separate and explicit.
+
+Profile vertices trace CCW ellipses in increasing Z. A pin has nonnegative weight `max(0,1-(dx²+dz²)/r²)²`; the weighted sum of target-Y offsets is divided by the greater of one and total weight. Preserve a 2.5% minimum distance to the mid-plane. This is a surface adjustment, not an exact interpolation guarantee. Fit controls and held-out measurements are distinct. Reprojection checks candidate triangles at the reference scale, not the source profiles. A named focus window reprojects triangles again at local resolution. It does not upscale the global preview or substitute source colour for depth.
+
+## Editable geometry, motion and first-frame review
+
+`sculpt_region` is pure value-in/value-out geometry. Compute the mask, source normals and one-ring differences before changing positions; the result keeps the original triangle and corner UV layout. The region CLI checks the entire scene after replay rather than trusting the brush. A source hash and an edit budget bound the write. See [region](region.md).
+
+Time is not a mutable global in the mesh evaluator. A [timeline](timeline.md) compiles author-space clips, masks, key layers and [two-bone IK](ik.md) at integer frame boundaries. The editor and CLI share the take transaction; `timeline key` compares all compiled local channels and rejects spill. Baked interpolation between authored frames can differ from Euler interpolation.
+
+`review` is an independent [visual direction gate](art-review.md), not a variant of `delivery compare`. An optional project-relative `artReview` binds a human decision to source and image fingerprints. Rendering a single PNG does not require a successful review. Sequence output must be explicit. Neither the reference texture nor the annotations enter a game mesh.
+
+## Character patterns
+
+`atelier(layer)` is a mesh expression, not a file loader. It accepts one whitelisted
+Lune layer ID (see [the canonical scene](../examples/characters/lune.vbuilder)).
+Full-size and miniature collections are cached separately per evaluation; results are
+cloned before pipeline edits. The Wang pattern definitions do not execute user code.
+Keep the part IDs and mm scene unit to opt into the same fitted rig in GUI and CLI.
+Weights precede material batching, and the vertex index keeps UV and hard-normal splits.
+See the [delivery contract](lune.md).
+
+## Studio data and executable boundaries
+
+The mesh grammar does not depend on UI language, keyboard layout or motion IDs. Desktop
+and CLI share StudioPacks for JSON validation, key resolution and fallback. English UI
+labels are stable message IDs. `studio template` exports a dictionary, bindings or joint
+curves; no executable hooks are taken from packs. The editor keeps the last valid snapshot
+while files are being edited. Explicit removal unloads it. Only a trusted Wang program or
+add-on can run code. Drag previews operate on a temporary mesh, then emit one reproducible
+pipeline change on release. See [contracts](spec.md#studio-data-contracts).
+
+## Programs, projects and scenes
+
+Use **Wang** for executable automation. A trusted `.wang` generator can import
+[`WangScene.wang`](../src/WangScene.wang) to construct named parts and materials and
+write a scene to stdout. Try `vbuilder-cli run examples/studio_camera.wang -o build/camera.glb`.
+The desktop equivalent is `vbuilder --run examples/studio_camera.wang`. No Python bridge or
+external DCC is involved. Add-ons keep their separate Wang plugin contract.
+
+A `.vproject` is a data-only project manifest; a `.vbuilder` is a deterministic scene description.
+Opening a manifest does not import or execute arbitrary programs. This keeps evaluation, geometry
+checks, editing and headless builds on the same versioned grammar.
+
 ## 1. Purpose and ownership
 
 `vbuilder-pipe` is the self-maintained scripting language of vbuilder. It is owned and
@@ -9,7 +111,7 @@ versioned by vbuilder:
 - `language_version: "0.1"`
 - canonical file extension: **`.vbuilder`** (`.vb` is accepted as an input alias by some
   commands)
-- `vbuilder spec --json` reports `"schema":"vbuilder.spec/1"`, `"language":"vbuilder-pipe"`,
+- `vbuilder-cli spec --json` reports `"schema":"vbuilder.spec/1"`, `"language":"vbuilder-pipe"`,
   `"language_version":"0.1"`, `"extension":".vbuilder"`, `"version":"0.4.0"`
 
 The language is an original grammar. It is **not compatible** with Bob-Pipe or Sculta-Pipe.
@@ -197,12 +299,16 @@ Except `extrude` (local Z spans `0..height`), round/box primitives are centered 
 
 ### 4.4 Export and report units
 
-- `.glb` converts Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by `unit_scale`
+- `.glb` and `.gltf` convert Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by `unit_scale`
   (overridable with `--export-scale`). It embeds PBR material color/metallic/roughness and
   `asset.extras.unit_scale`.
 - `.obj`, `.stl`, `.ply` keep Z-up coordinates and multiply positions by `unit_scale` (a
   `units("mm")` part therefore exports real-world meters by default; pass `--export-scale 1`
   to preserve numeric millimeter values in STL).
+- Static FBX ASCII, DAE and USDA use the same Y-up basis. In contrast to eval/convert,
+  game export uses the selected engine's native space for OBJ/STL/PLY. It reads units
+  from the evaluated scene unless explicitly overridden. Animation export separates
+  skinned glTF/GLB from single-clip BVH motion data.
 - Report metrics (`volume`, `area`, `bbox_min`, `bbox_max`) are in **script units**:
   `volume` in `unit³`, `area` in `unit²`.
 
@@ -283,3 +389,11 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 - The renderer is a zero-GPU pure-Wang shaded software rasterizer (orthographic Z-up, Gouraud
   vertex-normal shading + Blinn-Phong-style specular, Z-buffer, non-black gradient backdrop).
   It is not a raytracer or path tracer.
+
+## Authoring data versus pipe operations
+
+Static GLB/glTF/OBJ intake shares the existing guarded snapshot reader. Component edits store lossless per-part patches; a separated or newly generated part uses another snapshot. Neither a project link nor a plan operation changes the pipe grammar. Component IDs are indexed, not spatially welded. Saved selections and UV layers belong to the active source and record its topology signature. Project revision history and output plans live outside the script. See [Agent protocol](agent.md), [project flow](project-flow.md), [track editing](timeline.md) and [static budgets](delivery.md).
+
+Scene parenting is authoring metadata: scene edits transform rest vertices and pivots together, without adding implicit evaluation to the pipe. Imported node-local matrices are provenance. Face pairings and shading normals are separate from the authoritative triangle list. The editor's disabled modifier lines are comments, not alternate grammar. Reference fusion, offline view analysis, asset indexing, geometry diagnostics, delivery and extension preflight use independent command schemas. See [command contracts](cli.md#planning-history-and-direct-editing).
+
+Job IDs are operational, not script inputs: a canceled batch may be continued only against its original plan. A scene locator belongs to a part; it is not a triangle or a new primitive. Static proxy samples (`surfaceBindings`) and `faceAttributes` carry topology fingerprints. View registration groups annotated points without giving generated views evidence weight.

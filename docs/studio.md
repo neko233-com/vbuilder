@@ -1,0 +1,221 @@
+# 工作区、动作与扩展
+
+`vbuilder` 是原生编辑器，`vbuilder-cli` 是独立无窗口入口。两者共享 Wang 的键位解析、动作采样和文件写出实现。普通编辑和导出不需要 Blender、Python 或外部转换器。
+
+## 固定演示角色
+
+默认进入[露弥 · 星图](lune.md)，可从“物体”面板切换全身、肖像、背面或预览待机。若当前已选中部件，先点视口空白处。打开 Q 版是显式切换，不改变下次默认角色。露弥使用专用关节位置，不受通用人形身高参数影响。
+
+## 参考与动作编排
+
+**Reference** 打开独立 PNG，支持 Wipe、Ghost、Only、Off、Shift 拖动和 Shift 滚轮。先做[单帧评审](art-review.md)，未通过不继续。Motion 的 **Timeline** 打开工程内或自选时间轴，**New take** 从动作库新建独立文件。片段叠加、自动关键帧、撤销重做、热加载、引擎检查机位见[时间轴](timeline.md)；手脚目标见[双骨 IK](ik.md)。
+
+## 第一次使用
+
+首次正常启动会出现操作习惯选择器。默认简体中文，Tab 或语言两侧的箭头切换至 English。用 1–7 选择键位，Enter 确认。之后点击 Settings（设置）或按 Ctrl+, 重新选择；已配置时 Esc 放弃未应用的选择。安装或删除文件是独立操作，不受取消设置影响。桌面启动参数只影响此次会话，除非在设置中确认。
+
+```powershell
+./build/bin/vbuilder --lang en --preferences
+./build/bin/vbuilder --lang en --keymap blender --preset camera --tool move --select 'Focus ring'
+./build/bin/vbuilder --lang en --keymap maya --anim sprint_left --time 0.13 --bones
+```
+
+| 预设 ID | 名称 | 移动 / 旋转 / 缩放 | 适配 | 常用操作 |
+|---|---|---|---|---|
+| vbuilder | vbuilder | W / E / R | F | G 网格，Z 着色 |
+| blender | Blender | G / R / S | 小键盘 . | 中键绕转，Shift+中键平移，Shift+D 复制，F3 搜索 |
+| maya | Maya | W / E / R | F | 4–7 切换着色，Space 专注，Ctrl+Space 播放 |
+| max | 3ds Max | W / E / R | Z | T 顶视，F 前视，F4 着色 |
+| cinema | Cinema 4D | E / R / T | S | 9 选择，I 隔离 |
+| unity | Unity | W / E / R | F | Ctrl+P 播放，Shift+1–4 着色 |
+| unreal | Unreal | W / E / R | F | G 着色，F11 专注，Ctrl+P 播放 |
+
+这些是常用操作的兼容子集，不是其他软件的完整输入模拟。预设以外的指令以 `studio resolve` 返回的 bindings 为准。移动、旋转、缩放可拖动选中物体的 X/Y/Z 彩色手柄，Ctrl 吸附，Shift 微调，松开提交为一条可撤销的场景编辑；Esc 或右键取消拖动。键盘也可选 X/Y/Z，再用左右箭头调整；缩放工具初始为等比缩放。摄像机操作不修改工程。对导入网格只读；源场景需要能定位到对应的命名 part。
+
+## 动作与导出
+
+- Motion → Load starter character 加载角色，或绑定当前站立的 Z-up 人形。点击动作直接播放，All 切换分类，Filter clips 按名称筛选，滚轮翻页。点击 x 清空筛选。Space 暂停，左右箭头步进，B 显示骨架，拖动时间轴定位，关节切换器显示角度和轨道键。播放快捷键依预设而变。
+- 内置 128 段程序化动作：20 核心、32 移动（8 套步态 × 4 方向）、32 战斗（16 对左右镜像）、24 社交和 20 交互。不是 128 段独立动捕；自动绑定采用命名和比例启发式，未包含 IK、足底锁定或生产级曲线编辑器。
+- 点击 Bake clip 左边的格式按钮循环 GLB、glTF、BVH，烘焙当前片段。Bake all GLB 烘焙全部并回读检查关节、权重、四元数和动作数。GLB/glTF 包含网格、蒙皮和动画，BVH 只含单段骨架动作（Y-up、厘米、接近 30 fps，循环不重复最后一帧）。CLI 的 `--height` 以毫米计，默认 1800，绑定前换算为场景单位。
+- Layout → Game 选择引擎、类型、枢轴和格式，导出文件与资产清单。GLB、glTF 是首选交换格式。glTF 的 JSON 和 .bin 必须一起交付；非 URI 安全字节和波浪号编码为 `~HH`，使用返回值 written 获取实际文件名。
+- 静态 FBX 7.4 ASCII、DAE 1.4.1 和 USDA 是几何交换子集（Y-up、米，网格、基础色、已有 UV），不包含纹理打包、完整 PBR 或 DCC 工程数据。带骨骼、蒙皮和单段动作的 FBX 7.4 ASCII 由 `anim bake ... --anim CLIP -o out.fbx` 写出，见[骨骼 FBX](fbx-skel.md)。OBJ、STL、PLY 在游戏导出中使用目标原生坐标，普通 eval/convert 保留 Z-up。侧车 .rig.json 只可用于 GLB/glTF。不假设所有引擎接受同一种 FBX 方言，接入前请在目标版本实测。
+- 默认自动保存开。工程、程序和场景分别是 .vproject、.wang、.vbuilder；不要运行不可信的可执行扩展。
+
+## JSON 扩展
+
+默认目录：Windows 为 `%LOCALAPPDATA%/vbuilder`，macOS 为 `$HOME/.vbuilder`，也可指定 `VBUILDER_HOME`。每个扩展是独立 UTF-8 JSON 文件。内置资源不可删除。ID 为 1–48 个 ASCII 字母、数字、下划线或短横线；文件名为 `ID.json`。设置中的 Install JSON 接受文件路径，依据 schema 识别类型并以文件名作为 ID；切换扩展后点两次删除按钮确认移除。也可以直接编辑对应目录中的文件。
+
+| 目录 | schema | 数据 |
+|---|---|---|
+| locales | vbuilder.locale/1 | name、strings。键为英文界面消息 ID，点号改下划线，未提供的消息回退英文。程序日志、用户对象名和动作 ID 不翻译。 |
+| keymaps | vbuilder.keymap/1 | name、base（内置 ID）、bindings。键为动作 ID；值例如 G、Shift+D、Ctrl+Shift+S、Num1、F3。空值解绑。覆盖项占用已有组合时解除旧绑定，同一文件内重复组合无效。 |
+| motions | vbuilder.motion/1 | name、duration（秒）、loop、tracks。键为标准人形骨名，值为按时间严格递增的 2–1024 行 [u,rx,ry,rz] 或 [u,rx,ry,rz,tx,ty,tz]。u 必须从 0 至 1；局部欧拉角单位为度，平移以 1800 mm 参考骨架为基准。运行时 ID 为 custom_ID。 |
+
+编辑器每约 0.9 秒扫描一次。外部写入无效修订时保留上次有效版本并提示，修好后生效；从磁盘删除立即在下次扫描卸载。使用中的语言、键位缺失时分别回退 English 与 vbuilder；移除当前动作后暂停并回到首段。启动参数 `--no-reload` 关闭文件监听，截图模式不监听。热加载仅针对数据包，不会执行其中的指令或代码。
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+& $cli studio list --lang en --json
+& $cli studio resolve --lang en --keymap blender --key G --label Layout --json
+& $cli studio template locale --lang en | Set-Content -Encoding utf8 build/my-en.json
+& $cli studio template keymap --keymap maya --lang en | Set-Content -Encoding utf8 build/my-map.json
+& $cli studio template motion --lang en | Set-Content -Encoding utf8 build/nod.json
+& $cli studio install locale en-studio examples/studio/en-studio.json
+& $cli studio install keymap artist examples/studio/artist.json
+& $cli studio install motion greet examples/studio/greet.json
+& $cli studio use --lang en-studio --keymap artist
+& $cli studio check --json
+& $cli anim pose examples/characters/human_180.vbuilder --anim custom_greet --time 0.56 --render build/greet.png --json
+& $cli studio remove motion greet
+```
+
+`list`、`resolve` 和 `check` 不写配置；`use` 才将选择写入 preferences.json。安装不会覆盖同名扩展，修改请编辑已安装的 JSON。`check` 在有失效扩展时返回非零。验证建议隔离 VBUILDER_HOME，直接运行 `pwsh -NoProfile -File scripts/test-studio-cli.ps1`。
+
+## Static edit mode and portable settings
+
+Open an OBJ or GLB, choose **Import all** or **Import one**, then name a new `.vproject`. The source is not the save target. The static route imports supported triangles and first-layer UVs, not animation, hierarchy or external textures. Use [skin import](skin-import.md) for a rigged asset. A project with a declared but missing entry opens empty; add an object or supply the missing source. Saving the first object will not replace an entry created meanwhile.
+
+In Layout select the part, then **Edit mesh**. Cycle vertex → edge → face. Click or drag a box/lasso; Shift adds, Ctrl subtracts. Visible mode samples the displayed depth, X-ray ignores it. Area selection uses projected component centers. **Soft** uses the current step as surface distance. The selected core is orange and soft neighbors are blue/teal. Move, Rotate or Scale with axis handles or the transform panel. Face mode also offers Extrude (normal distance = step), Inset and Delete. **Object** exits. Each accepted change is a script revision with undo/redo. Use [Agent edits](agent.md) for protected or rigged data and for named sets.
+
+`studio audit locale FILE` returns missing message keys, unknown keys, placeholder mismatches and English fallback. Missing translations alone do not invalidate a partial pack. `studio audit keymap FILE` lists inherited shortcuts displaced by overrides and collisions within a pack. Neither command installs a file. Redirect `studio workspace` to a JSON file to share the language, keymap and resolved chords without local paths. `studio restore FILE` saves those preferences only if matching packs and bindings are already available. This also carries validated layouts and custom command definitions, and does not install extensions.
+
+## Command search and modifier stack
+
+**Ctrl+Shift+P** opens Commands. Search action IDs, current chords or documentation paths, navigate with arrows and press Enter. Empty searches put six recently chosen actions first. Unavailable commands show why. Rebind captures the next supported chord; Esc cancels. Conflicting assignments are refused, not stolen. Restore key removes the override for this preset. Personal changes persist per keymap in preferences; `studio workspace` includes only the effective active profile and its filtered `overrides`.
+
+**桌面工具面板（DesktopPanels）**：命令搜索除了键位动作，还会通过 `DesktopPanels` 与 `OperationRegistry.search` 追加 16 个工具面板（`delivery.model`、`assets.capabilities/import/reimport`、`geometry.holes/retopo/branch/rebuild`、`anim.face-presets/face-eval/autokey/remap`、`views.repair`、`viewport.quad/cache`、`studio.props`）。输入工具名、分类或文档路径即可筛选；选中后打开紧凑的 **Tools** 面板，展示操作元数据、文档、示例、可用性、字段与解析后的 `vbuilder-cli` 命令。面板支持 Resolve（Enter）、Copy（Ctrl+C，写入复制字段并给出提示）、Back（Backspace，返回命令搜索）与 Close（Esc，关闭活动面板）；Back/Close 都会维护打开列表与活动面板回退。桌面 UI 不直接执行 CLI，只暴露解析后的命令和复制/提示语义。字段校验、安全路径规则、WorkspaceLayout 映射和全部 API 见[桌面工具面板](desktop-panels.md)。
+
+**Layout → Modify → Stack** operates on standalone pipeline continuation lines. Use arrows to choose a stage, move it up/down, toggle or remove it. Disabled lines use a `#@off ` comment and are inert to the pipe interpreter. Inline expressions, checks and guarded mesh patches are not reordered. Select X/Y/Z for a linear array or radial for a ring, adjust count and spacing/radius in model units, then Array. Use Transform → Step to change the increment.
+
+For a Boolean, select the target, click union/cut/intersect, then click a different object in the viewport or outliner. Esc cancels. The cutter is snapshotted; its source remains independent and visible. Each accepted operation forms one undo step. Use Agent plans for linked rigs, protected selections or authoring layers. Stack toggles affect both viewport and export.
+
+Use [studio audit labels](studio-labels.md) on an explicitly chosen Wang source file to obtain a localized-text template with source locations. No new language pack is installed.
+
+## 可停靠布局与便携配置
+
+`DesktopPanels` 通过 `workspace_panel`/`dock_side` 与 `dock_map()` 将每个工具面板映射到 `WorkspaceLayout` 已有面板 ID（`inspector`、`timeline`、`uv_tools`、`viewport`），不改写布局树；映射和校验见[桌面工具面板](desktop-panels.md)。
+
+`studio layout` 与 `WorkspaceLayout` 用同一份 `vbuilder.layouts/1` 分割树描述面板停靠、合并为标签、隐藏与复位。内置 `modeling`、`uv`、`rig`、`animation` 四套布局，每个面板最多出现一次，分割比例限制在 0.05..0.95、嵌套不超过 32 层。
+
+**桌面接入（VB-091）**：`StudioUi` 持有 `layouts` 文档（默认 `WorkspaceLayout.defaults()`）与 `workspace_preset`，并实际消费布局树：
+- `apply_workspace("modeling"|"uv"|"rig"|"animation")` 调用 `WorkspaceLayout.select_layout`；`animation` 切到 Motion 工作区，其余切到 Layout。UV 工作区在侧栏和主区域绘制 UV 面板/网格并使用 `uv_tools`/`material_editor` 可见性；Rig 工作区绘制 `rig_panel`/`outliner`/`inspector` 入口和骨架关节数；Layout 只有可见的 `outliner`/`inspector` 才绘制，隐藏后对应区域让位；Motion 只有可见的 `timeline` 才绘制时间轴。
+- `panel_dock(panel,target,side,ratio)`、`panel_merge(panel,target)`、`panel_hide(panel,visible)`、`layout_reset(which)` 分别调用 `WorkspaceLayout.dock/merge_tabs/hide/reset`，失败时写入 `outliner_notice`/`notice` 且不破坏当前布局；`layout_snapshot()` 返回当前预设、校验结果、可见面板列表和活动布局树。
+- `motion_open("graph"|"dope_sheet"|"take"|"onion")` 会按活动布局面板可见性门控：未在当前布局停靠或已隐藏的 Graph/Dope Sheet 面板不能打开（可先切换 `animation` 预设或调用 `panel_dock`）；`hide timeline` 禁止打开 Take 面板。
+- `GuiApp` 新增 `--workspace modeling|uv|rig|animation` 与 `--ui-scale N` 参数，窗口默认尺寸来自 tokens.layout，清屏颜色来自 tokens.colors.canvas，截图 JSON 追加 `workspace_preset` 与 `ui_scale` 字段；原有 `--tab`、`--capture`、Layout/Motion 报告字段保持兼容。
+- 诚实边界：桌面窗口采用简化侧栏/主页映射消费布局树（并非逐分割线可拖拽的任意停靠窗格）；内置布局文档与 CLI `studio layout` 共享同一校验规则，完整分割渲染仍保留给后续窗口布局器。
+
+```powershell
+vbuilder-cli studio layout show-defaults --json
+vbuilder-cli studio layout dock --panel graph --target viewport --side right --ratio 0.3 --json
+vbuilder-cli studio layout merge --panel console --target timeline --json
+vbuilder-cli studio layout hide --panel console --json
+vbuilder-cli studio layout select --layout uv --json
+vbuilder-cli studio layout reset --layout uv --json
+```
+
+`studio workspace` 现在同时包含有效语言/键位与 `layouts`，以及非空的 `customCommands`。`customCommands` 规则见[统一操作注册表](operations.md)：只引用已注册操作、只带相对且不含认证信息的受限参数。`studio restore` 先验证布局与自定义命令，再一次性写偏好；任何一项无效（包括重复面板、循环或未知面板）都返回非零且不改写现有 `preferences.json`。偏好文件不存在对应字段时保持空布局/空命令，不推断本机路径。
+
+## 多选属性 CLI（`studio props`）
+
+`src/StudioCli.wang` 通过 `MultiProps.wang` 暴露只读的多选属性探测与全有或全无事务入口，不打开窗口、不读写 `VBUILDER_HOME`，也不会改写输入的 `STATE.json`：
+
+```powershell
+vbuilder-cli studio props probe STATE.json SELECTION.json PROPERTIES.json [UNITS.json] [--json]
+vbuilder-cli studio props apply STATE.json REQUEST.json [--json]
+```
+
+- `probe`：`STATE.json` 为 `vbuilder.multi-props/1` 状态；`SELECTION.json` 是行 ID 数组；`PROPERTIES.json` 是属性名数组或 `null`（按选区合法属性集合）；可选 `UNITS.json` 为 `{"length":"mm|cm|m","angle":"deg|rad"}`，省略时使用 `m` / `deg`。
+- `apply`：`REQUEST.json` 必须是对象，只允许 `selection`（行 ID 数组）、`ops`（事务操作数组）和可选 `units`（与探测相同的单位对象；校验并规范化后原样回显在结果顶层 `units`，不改变各操作自带的 `unit` 与规范状态/回执单位）。请求文件格式错误、未知字段或 `ops`/选区校验失败时整笔回滚，`report.state` 为输入状态副本且回执为空。
+- `--json` 可放在子命令后任意位置，只影响输出格式（单行紧凑 JSON；省略时为缩进 JSON）。未知选项、重复 `--json`、缺少/多余位置参数返回 `E_USAGE` 并非零退出（2）。
+- 每个输入文件限制 4 MiB；不存在、目录、不可读或超限返回 `E_INPUT`（退出码 1），非 JSON / 空文件 / 语法错误返回 `E_JSON`（退出码 1）。`MultiProps` 校验、探测或事务拒绝返回 `E_PROPS`（退出码 1）。
+- 结果 JSON 固定包含 `schema`（`vbuilder.studio.props/1`）、`ok`、`code`、`errors`（字符串数组）、`error`（首条错误或空串）、`operation`（`probe` / `apply`）与确定的 `report`。`report` 直接是 `MultiProps.probe` 或 `MultiProps.apply` 的结果（成功时 `ok:true`，`probe` 含 `mixed` / `mixed_count` / `properties` / `units`，`apply` 含规范化 `state` 与 `receipt`）；顶层还带 `units`。CLI 层失败时 `report` 也返回确定性的失败形状。对同一输入重复调用得到逐字节相同的 JSON。
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+& $cli studio props probe build/state.json build/selection.json build/properties.json build/units.json --json
+& $cli studio props apply build/state.json build/request.json
+```
+
+测试见 `tests/studio_props_cli.test.wang`；字段和事务规则见 [多选属性编辑](multi-props.md)。
+
+## 快捷键冲突编辑器与按上下文查重（VB-098）
+
+`StudioPacks` 与 `OperationRegistry` 共享 `document` / `file` / `layout` / `motion` / `full` 五个上下文（按 `file`、`selection`、`motion` 标志判断动作是否激活）。`studio audit keymap FILE` 现在除原有 `conflicts` 外还返回：
+
+- 每条冲突的 `contexts`：冲突双方同时可用的上下文；
+- 顶层 `contexts`：逐个上下文的冲突明细与计数。
+
+编辑数据与解析 API（模块 `StudioAudit` / `StudioPacks`）：
+
+- `keymap_editor(prefs)` → `vbuilder.keymap.editor/1`：可编辑动作行（`base_key`、`current`、`overridden`、`requires`、`contexts`）、当前冲突、逐上下文冲突、`context_defs` 与活动预设的 `delta`；
+- `context_conflicts(prefs, context)` → `vbuilder.keymap.context/1`：指定上下文的激活动作与冲突；未知上下文返回 `E_USAGE`；
+- `keymap_delta(prefs)` → `vbuilder.keymap.delta/1`：只导出当前预设的基准/当前覆盖差量，不带本机路径；
+- `Preferences.rebind_in(id, key, context)`：先在该上下文内查重（冲突返回 `Shortcut in use in <context>: <other>`），若其他上下文仍冲突则报出具体上下文（如 `Shortcut in use in full: play`），成功才保存单项覆盖；`Preferences.rebind(id, key)` 保持原全局拒绝语义，`choose` 切换预设后个人覆盖仍按预设恢复。
+
+例如覆盖 `{"move":"Space"}` 与预设 `play` 只在 `full` 上下文冲突，在 `document/file/layout/motion` 中不冲突；`StudioAudit.keymap` 与 `keymap_editor` 的 `contexts` 会直接标出该差异。桌面命令搜索框当前的 Rebind/Restore key 仍使用原全局拒绝逻辑；冲突编辑器数据与按上下文 API 已可由 CLI/MCP/测试读取，但尚未替换 `StudioUi` 中全部旧对话框按钮（诚实残留）。
+
+## 设计规范与英文标签适配（DesignTokens，VB-092）
+
+新建 `src/DesignTokens.wang`（schema `vbuilder.design.tokens/1`）集中管理深色规范数据：
+
+- `colors`：画布/面板/表面/边框/分隔/强调色（`accent`、`accent_strong`、`accent_hover`、`accent_teal`）、活动/选中/禁用/焦点环/语义色（success/warning/danger）与文字层级；
+- `typography`：caption/label/body/title/heading/mono 六档字号、行高、字重、字体族与 tracking；
+- `spacing`：4px 基准间距、面板/对话框/按钮内边距、圆角与分隔线；
+- `states`：active/inactive/focus/disabled/selected/tab_active/tab_inactive/invalid 背景/前景/边框状态；
+- `blur`：遮罩底色、`overlay_alpha`、`scrim_alpha`、`blur_radius_px`、`shadow_blur_px` 等背景模糊参数（数据契约）；
+- `layout`：窗口最小/默认尺寸、命令行/按钮/标签/输入高度、命令面板列宽、`hint_max_lines` 与工具面板尺寸；
+- `scales`：`compact 0.875`、`normal 1.0`、`large 1.25`、`xlarge 1.5`、`huge 2.0`。
+
+数据函数：`tokens()`、`colors()`、`typography()`、`spacing()`、`states()`、`blur()`、`layout()`、`scales()`、`at_scale(scale)`。度量与验收函数：`text_width(text, size_px)`（确定性保守字符宽度模型）、`fit_report(text, role, width, max_lines, scale)`（按词换行、不截断、无单词溢出时 `ok=true`）、`pack_controls(labels, container_width, scale)`（自动增宽并换行，返回重叠/截断计数）、`audit_labels(labels, scale)`（在命令提示列按字体缩放检查全部英文标签）、`contrast_report()`（WCAG 对比度检查：正文/强调 ≥4.5，禁用/焦点环 ≥3.0）。
+
+测试从 `StudioDefaults.chinese()` 提取全部 288 个英文消息键，在 0.875/1.0/1.25/1.5/2.0 多档缩放下验证全部标签无截断、无单词溢出；按钮/标签组按多档缩放打包验证零重叠；长句换行不超过 `hint_max_lines=4` 且行高预算一致；所有重点前景/背景对比度通过。
+
+**接入状态（本批已接线）**：`StudioUi` 创建时加载 `DesignTokens.at_scale(1.0)`，通过 `color_token()` 将 header/footer/panel/panel_alt/surface/accent/selection/warning/danger 等令牌实际用于标题栏、工具栏、侧栏、标签页、按钮、场景树和新增面板的绘制；`ui_scale_set(scale)`（`GuiApp --ui-scale N`，范围 0.5..4.0）重建缩放的排版/间距/布局视图，侧栏宽度、footer 高度和 viewport header 由缩放后的 `layout` 令牌驱动。`design_snapshot()` 暴露实际应用的 scale、颜色、侧栏/页脚尺寸与 label 字号。诚实边界：字号令牌驱动新面板与状态数据，但既有按钮/文字仍按原像素网格绘制（未做逐像素字体渲染）；模糊/遮罩令牌仍为数据字段，原生窗口未执行实时背景模糊；缩放后部分固定像素按钮宽度没有全部按排版角色重排。
+
+## 过时能力说明更正（VB-050）
+
+本节补充修正上文旧段落中已过时的能力描述：
+
+- **IK 与约束**：上文“未包含 IK/足底锁定”只适用于 128 段内置程序化动作库本身。时间轴与 Agent 编辑已支持双骨 IK、`anim.chain_ik`、姿势约束、单平面 `anim.ground` 与弹簧次级运动（见 [双骨 IK](ik.md)、[姿势与约束](pose-constraints.md)）；没有的是完整桌面 IK 操纵器控件（本批只补齐曲线/动作条/洋葱皮面板状态与简化绘制）。
+- **曲线编辑**：`CurveEdit` 已提供有理帧率、step/linear/cubic Bezier/Hermite 采样、自动手柄、关键帧增删/移动/减键、dope-sheet 摘要、轨迹采样与 onion frames 数据内核（见 [curve-edit](curve-edit.md)）；桌面已接入 Dope Sheet / Graph Editor 交互状态（见下节），但尚未实现完整像素级贝塞尔切线拖拽画布。
+- **UV**：脚本 `uv(padding)` 与 Agent `uv.set/transform/unwrap/seam/stitch/straighten/relax/density/pack/layer_*` 工具已支持岛、接缝、密度、打包与光照层（见 [uv-tools](uv-tools.md)）；没有的是桌面二维 UV 编辑窗口。
+- **FBX / glTF 交换**：`anim bake -o out.fbx` 已写出骨骼 FBX 7.4 ASCII 子集（见 [fbx-skel](fbx-skel.md)）；静态 FBX/DAE/USDA/OBJ/STL/PLY 网格可通过 `assets import` 导入，可编辑 GLB/glTF（含显式外置 BIN/图片侧车）通过 `project import`/`agent import` 导入（见 [skin-import](skin-import.md)、[gltf-scene](gltf-scene.md)）；仍不提供骨骼 FBX 导入或通用 USD 场景管线。
+- **形态键**：可编辑工程支持校正形态键（见 [morph](morph.md)），但内置动作库与 `anim inject` 不生成/混合形态键或混合树。
+
+## 桌面交互面板状态（VB-093/095/099/163/164/166/168/090）
+
+本批在 `StudioUi` / `StudioGizmo` / `StudioComponents` / `DesktopPanels` 中补齐可由 API 驱动、可被 GUI 绘制消费的状态机，全部通过 `tests/desktop_ui_advanced.test.wang` 与既有 `studio.test.wang` 验收：
+
+- **场景树批量管理（VB-093）**：`StudioUi` 用 `SceneDoc` 维护与 `st.parts` 同步的对象文档（对象 ID `p<i>` 稳定映射零件索引，默认 collection `Scene`），多选 API 为 `outliner_select/toggle/range/clear/select_collection`，支持滚轮 `outliner_scroll` 和 `outliner_ensure_selected_visible` 保持按对象 ID 的选区不丢失；`outliner_set_parent`、`outliner_set_collection` 在提交前用 `SceneEdit.edit(scene.object)` 校验父子、循环与冻结，失败回滚快照；`outliner_batch_rename` 用 `SceneDoc.rename` 批量改场景树显示名，`outliner_set_frozen`/`outliner_set_collection_frozen` 同步对象/集合锁状态并绘制锁定标记。诚实边界：场景树改名和父级是桌面出稿别名/关系层，不回写 `.vbuilder` 脚本的 `part` 标识符；批量变换提交走脚本续写而不是直接改写输入脚本的拓扑。
+- **精确变换（VB-095）**：`StudioGizmo.Manipulator` 增加 `axis_space(world|local|view)`、`plane(none|xy|xz|yz)`、`pivot_mode(median|individual|cursor)`、`snap_target(grid|increment|vertex|edge|face|cursor)`、3D 光标、数值输入（`numeric_enter/numeric_commit`）和多目标列表；`StudioUi` 提供同名 setter 与 `gizmo_state()`，local 轴支持 `set_local_rotation`，view 轴由相机 yaw/pitch 基向量计算，平面约束投影各轴向量并阻止法向轴，individual 枢轴逐件绕自身中心、median/cursor 共用中点/3D 光标；场景树多选（含 `outliner_select_collection` 选中整集合）驱动 `Manipulator.targets`，一次提交在 `EditorState` 中合并为单条撤销记录。吸附切换在拖动中生效：vertex/edge/face 从场景几何收集锚点投影，cursor 吸附 3D 光标，grid/increment 保持步长吸附。单物体默认世界轴变换继续走原 `EditorState.transform` 路径，拖动预览/提交一致性由测试覆盖。
+- **统一任务/错误面板（VB-099）**：`DesktopPanels.TaskCenter`（`DesktopPanels.task_center()`）统一登记本地任务、BuildJobs 作业、ProjectRecovery 残留与 PluginTask 任务：`track_build` 只读 `BuildJobs.control("progress")`，`scan_recovery` 调用 `ProjectRecovery.scan`，`scan_plugins` 调用 `PluginTask.list_tasks`；`cancel` 分别写入 BuildJobs 取消协议或 `PluginTask.request_cancel`；`recover` 调用 `PluginTask.recover` 或 `ProjectRecovery.cleanup`（构建续跑明确提示改用 project plan）。`StudioUi` 通过 `open_tasks/close_tasks/task_snapshot/task_select/task_cancel/task_recover/task_jump/task_copy` 暴露非阻塞状态，`task_jump` 按失败部件名/路径片段定位并跳转到当前场景零件，`task_copy` 生成 `vbuilder.desktop.tasks.diagnostics/1` 结构化 JSON 到剪贴板字段；`task_sync_draft` 将 EditorState 恢复草稿登记为可恢复条目。诚实边界：TaskCenter 不自行启动后台线程/子进程，进度来自文件协议轮询；BuildJobs 续跑仍需计划参数所以面板只给出提示。
+- **Dope Sheet / Graph Editor / Take / Onion（VB-163/164/166/168）**：`StudioUi` 新增 `panel_view` 与曲线/洋葱状态：
+  - `motion_curve_load(json)` 接受合法曲线；`motion_curve_from_take()` 从当前 timeline track 或活动 clip 生成曲线数据；`motion_dope_sheet()` 消费 `CurveEdit.dope_sheet_summary` 与 `CurveEdit.graph_panel(panel=dope_sheet)`；`motion_graph_panel()` 返回 `vbuilder.graph-panel/1`；`motion_toggle_group` 折叠组，`motion_box_select` 框选写入 view selection，`motion_select_key` 选择键，`motion_move_selected` / `motion_set_interp_selected` / 通用 `motion_edit_ops` 调用 `CurveEdit.edit_curve`，`motion_curve_undo/redo` 维护 64 步曲线撤销栈。
+  - Take 面板直接消费 `TakeEdit.Take.panel_json()`（`motion_take_panel`）；`motion_take_select` 切换动作条，`motion_take_edit(op,p0,p1)` 调用 `TakeEdit.strip_edit` 支持 mute/solo/lock/split/slice/crop/crossfade 等，`motion_take_undo/redo` 复用 `Take.edit`。
+  - 洋葱皮 `motion_onion_set(enabled,before,after)` 同时生成 CurveEdit `onion_frames` 与绑定骨架选中关节的世界空间前后帧位置（`vbuilder.onion-panel/1`）；`onion_on` 为真且 Motion 就绪时 `StudioUi.draw` 在视口叠加半透明色标记（before=accent_soft，after=warning），不动默认捕获与旧测试。
+  - 打开这些面板（`motion_open`）受活动 WorkspaceLayout 面板可见性约束；面板以统一 sheet 绘制（标题、通道/动作条/帧列表、Undo/Redo/Close 按钮），Esc 或 Close 关闭，Ctrl+Z/Ctrl+Y 在面板内撤销重做。诚实边界：像素绘制是简化的文本/进度/列表式面板，不是完整可鼠标拖拽的关键帧/切线画布；交互选择/编辑/撤销通过已测试的 StudioUi API 与按钮 hook 完成，完整拖拽画布保留为后续工作。
+- **Agent/桌面区域选择语义适配（VB-090）**：`StudioComponents` 新增统一适配 API：`normalize_region`（`vbuilder.selection.region/1` 校验）、`local_selection`（复用 AgentSelect/LocalEdit 球面欧氏 falloff，与 RegionCli 一致）、`geodesic_selection`（复用 ComponentSelect 表面测地 falloff，`Mode.refresh` 的软选区走同一实现）、`equivalence_report`（逐顶点比较权重，报告 `equivalent`、`max_weight_delta`、双方语义名与显式映射说明）以及 `unified_selection(policy=local|geodesic|require_equivalent)`。测试在同一盒体角点上验证 core=0/半径 2.5 时两种语义等价、core=0.4 时明确不等价且 `require_equivalent` 拒绝，并验证 RegionCli probe/apply --dry-run 的选中顶点数与局部重放（移动/未变顶点数、未写源文件）与适配器一致。`LocalEdit.wang`/`RegionCli.wang` 未修改。
+
+验证命令：
+
+```powershell
+$w = './build/wang-toolchain/release/wang.exe'
+& $w check src/StudioUi.wang
+& $w check src/GuiApp.wang   # 需要 WANG_HOME=build/wang-home 或先构建 GUI 依赖缓存
+& $w test tests/desktop_ui_advanced.test.wang --native
+& $w test tests/studio.test.wang --native
+& $w test tests/desktop_panels.test.wang --native
+```
+
+自动核对脚本：`pwsh -NoProfile -File ./scripts/check-capability-docs.ps1 -Cli ./build/bin/vbuilder-cli.exe`。它检查 `help`/`spec cli`/`studio ops`/`compare blender`/`DesktopPanels` 与文档/测试证据的一致性，并扫描能力文档中过时措辞；详见 [统一操作注册表](operations.md#能力文档事实核对vb-050)。
+
+## 桌面骨架/姿势/IK 与动作混合面板（VB-141 / K01 / K03 / VB-178 / VB-179）
+
+Rig 工作区与动作预览新增以下无窗口、可测试的状态入口（实现位于 `RigEditor`、`StudioGizmo`、`StudioUi`，文档细节见 [骨架编辑](rig-edit.md)、[双骨 IK](ik.md)、[动作混合](motion-blend.md)）：
+
+- **骨架编辑模式**：`rig_edit_begin` 进入编辑，`rig_edit_handles` 返回投影后的骨骼手柄，`rig_edit_pick` 在视口按线段拾取；`rig_edit_create/extrude/extrude_next/insert/split/rename/reparent/mirror/mirror_pairs` 以稳定骨骼 ID 编辑骨链，`rig_edit_snapshot` 返回 `vbuilder.rig-edit/1`；`draw` 叠加骨骼/选中/镜像对高亮。镜像骨链按 `Binding.frame` 铰链反射与手性翻转规则计算目标 roll。
+- **姿势模式（K01）**：`pose_begin` 进入姿势；`pose_handles` 返回投影骨骼手柄和 `vbuilder.studio.bone-rotation-gizmo/1` 局部/世界轴旋转 gizmo 状态；`pose_pick` 拾取骨骼，`pose_set_space("local"|"world")` / `pose_set_axis("x"|"y"|"z")` 选择旋转轴空间，`pose_rotate`、`pose_drag_screen`、`pose_gizmo_begin/drag/commit` 编辑姿势，`pose_clear_bone` / `pose_clear` 清除姿势；`pose_commit` 通过 `PoseConstraints` 的 `anim.pose` 将当前姿势层写入已打开的时间轴。姿势模式下指针可直接拾取并拖动骨骼或操作 on-bone 旋转 gizmo。
+- **IK 手柄（K03）**：`ik_begin`、`ik_create/ik_create_default/ik_delete/ik_select/ik_move/ik_move_to/ik_pick/ik_drag_screen/ik_set_weight` 管理手/脚目标与肘/膝极向手柄；`ik_rows` 生成时间轴 `ik` 行，`ik_apply_timeline` 重编译写入，`ik_match_ik()` 经 `PoseConstraints.anim.match_ik` 从 FK 匹配目标/极向，`ik_match_fk`/`ik_bake_fk` 烘焙为 FK 轨道。
+- **MotionBlend 面板（VB-178/VB-179）**：`motion_blend_load/load_file` 装载文档；`motion_blend_set_*` 调整状态/参数/触发/混合空间/时间/帧；`motion_blend_panel` 返回状态机单步、混合采样、事件拖动把手、交互同步与 `adaptation` 导出数据；`motion_blend_step/sample/export` 推进/采样/导出；`motion_event_select/edit/set_range/preview` 拖改事件区间；`motion_interaction_sync/edit/snap/contact_offset` 调整交互帧偏移、空间偏移、接触偏移并应用建议。`anim blend-preview/state-step/blend-export/event-track/interaction-sync` 提供对应 CLI 子命令。
+
+边界：这些入口在无窗口逻辑中验证状态转换、投影坐标、求解结果与数据结构；桌面窗口仍通过现有绘制列表显示叠加层，不包含任意屏幕深度反投影画骨、时间轴像素级事件拖拽控件或编辑器外自动发布。

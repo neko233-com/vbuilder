@@ -1,0 +1,325 @@
+// Non-linear editorial timeline. All cut points are integers on one rational
+// output clock. No frame buffers, duplicated assets or pose arrays per frame.
+import "AgentDoc.wang" as doc;
+import "AgentPublish.wang" as publish;
+import "ArtReview.wang" as review;
+import "EditJson.wang" as j;
+import "FilmTrack.wang" as track;
+import "StudioPacks.wang" as packs;
+import "FsUtil.wang" as files;
+import "ProjectFile.wang" as project;
+import "Rig.wang" as rig;
+
+pub fn version() -> string { return "vbuilder.film.renderer/1"; }
+fn num(q:json,k:string,optional:int32) -> int32 {
+    if (!Json.Has(q,k)) { return optional; }
+    return j.get_int(q,k,-1);
+}
+fn flag(q:json,k:string) -> bool { return Json.Type(Json.Get(q,k))=="bool" && Json.AsBool(Json.Get(q,k)); }
+fn source_path(path:string) -> bool {
+    let p=files.normalize_sep(path);
+    if (p.StartsWith("/") || p.Contains(":") || !j.label(p)) { return false; }
+    let elems=p.Split("/");
+    for i in 0..elems.Len() {
+        let segment=elems.Get(i);
+        if (segment=="" || segment=="." || segment==".." || segment.Trim()!=segment || segment.EndsWith(".")) { return false; }
+    }
+    return project.is_manifest(p) || files.ext_lower(p)==".vbuilder";
+}
+
+pub class Asset {
+    id:string; source:string; d:doc.Document; weights:List<List<rig.Weight>>; allow_open:bool;
+    pub fn prepare() {
+        if (!self.d.animated() || self.weights.Len()>0) { return; }
+        for i in 0..self.d.parts.Len() { self.weights.Push(self.d.vertex_weights(i)); }
+    }
+}
+
+pub class Actor {
+    id:string; asset:int32; parent:int32; socket:int32; first:int32; last:int32;
+    source_in:int32; source_out:int32; speed:float64; play:string;
+    parts:List<int32>; position:track.Lane; rotation:track.Lane; scale:track.Lane;
+
+    pub fn visible(frame:int32) -> bool { return frame>=self.first && frame<=self.last; }
+
+    // Endpoints are inclusive for a held/pingpong take. A loop deliberately
+    // excludes the trailing duplicate endpoint; never accumulate elapsed time.
+    pub fn at(frame:int32,src_fps:int32,num:int32,den:int32) -> float64 {
+        let span=(self.source_out-self.source_in) as float64;
+        var distance=(frame-self.first) as float64*den as float64*src_fps as float64*Math.Abs(self.speed)/num as float64;
+        if (span<=0) { return self.source_in as float64; }
+        if (self.play=="loop") { distance-=Math.Floor(distance/span)*span; }
+        else if (self.play=="pingpong") {
+            distance-=Math.Floor(distance/(span*2))*(span*2);
+            if (distance>span) { distance=2*span-distance; }
+        } else { distance=Math.Min(span,Math.Max(0,distance)); }
+        if (self.speed<0) { return self.source_out as float64-distance; }
+        return self.source_in as float64+distance;
+    }
+
+    fn read_channels(q:json,frames:int32,a:Asset) -> string {
+        let mode=track.curve(q);
+        if (mode=="") { return "expected linear, smooth or hold curve"; }
+        self.first=num(q,"start",0); self.last=num(q,"end",frames-1);
+        self.source_in=num(q,"source_in",0); self.source_out=num(q,"source_out",a.d.frames());
+        if (self.first<0 || self.last<self.first || self.last>=frames) { return "actor window must lie within shot"; }
+        if (self.source_in<0 || self.source_out<self.source_in || self.source_out>a.d.frames()) {
+            return "source window must lie within take [0,"+ToString(a.d.frames())+"]";
+        }
+        if (Json.Has(q,"speed")) {
+            let s=Json.Get(q,"speed");
+            if (!j.number(s) || Math.Abs(Json.AsF64(s))>128) { return "speed must be -128..128"; }
+            self.speed=Json.AsF64(s);
+        }
+        if (Json.Has(q,"play")) {
+            self.play=j.text(q,"play");
+            if (self.play!="hold" && self.play!="loop" && self.play!="pingpong") { return "expected hold, loop or pingpong"; }
+        }
+        if (Json.Has(q,"parts")) {
+            let names=Json.Get(q,"parts");
+            if (Json.Type(names)!="array" || Json.Len(names)<1 || Json.Len(names)>a.d.parts.Len()) { return "expected non-empty parts selection"; }
+            for i in 0..Json.Len(names) {
+                let idx=j.part_index(a.d.parts,j.text(names,j.at(i)));
+                if (idx<0 || self.parts.Contains(idx)) { return "unknown or repeated part "+j.at(i); }
+                self.parts.Push(idx);
+            }
+        } else {
+            for i in 0..a.d.parts.Len() { self.parts.Push(i); }
+        }
+        var why=self.position.parse(q,"position",3,frames,-1000000,1000000,mode);
+        if (why=="") { why=self.rotation.parse(q,"rotation",3,frames,-360000,360000,mode); }
+        if (why=="") { why=self.scale.parse(q,"scale",1,frames,0.00001,100000,mode); }
+        return why;
+    }
+}
+
+pub class Shot {
+    id:string; start:int32; frames:int32; dissolve:int32; fade_in:int32; fade_out:int32;
+    camera:track.Camera; actors:List<Actor>; revision:string;
+    pub fn end() -> int32 { return self.start+self.frames; }
+    pub fn index(id:string) -> int32 {
+        for i in 0..self.actors.Len() { if (self.actors.Get(i).id==id) { return i; } }
+        return -1;
+    }
+    pub fn gain(frame:int32) -> float64 {
+        if (frame<self.fade_in) { return frame as float64/self.fade_in as float64; }
+        if (frame>=self.frames-self.fade_out) { return (self.frames-1-frame) as float64/self.fade_out as float64; }
+        return 1;
+    }
+    pub fn opacity(frame:int32) -> float64 {
+        if (frame<self.dissolve) { return (frame+1) as float64/(self.dissolve+1) as float64; }
+        return 1;
+    }
+
+    fn add_actor(q:json,assets:List<Asset>) -> string {
+        let bad=j.fields(q,"id asset parent bone start end source_in source_out speed play position rotation scale curve parts");
+        if (bad!="") { return bad; }
+        let name=j.text(q,"id");
+        if (!packs.safe_id(name) || self.index(name)>=0) { return "invalid or duplicate actor id: "+name; }
+        var ix = -1;
+        for k in 0..assets.Len() { if (assets.Get(k).id==j.text(q,"asset")) { ix=k; } }
+        if (ix<0) { return "unknown asset: "+j.text(q,"asset"); }
+        let a=new Actor {id:name,asset:ix,parent:-1,socket:-1,first:0,last:0,source_in:0,source_out:0,speed:1,play:"hold",
+            parts:List.New(),position:track.lane(),rotation:track.lane(),scale:track.lane()};
+        let why=a.read_channels(q,self.frames,assets.Get(ix));
+        if (why!="") { return why; }
+        if (Json.Has(q,"parent") || Json.Has(q,"bone")) {
+            a.parent=self.index(j.text(q,"parent"));
+            if (a.parent<0) { return "parent must be an earlier actor in this shot"; }
+            let parent=self.actors.Get(a.parent);
+            if (a.first<parent.first || a.last>parent.last) { return "actor outlives parent"; }
+            if (Json.Has(q,"bone")) {
+                let other=assets.Get(parent.asset).d;
+                a.socket=other.r.index_of(j.text(q,"bone"));
+                if (!other.has_pose() || a.socket<0) { return "missing parent bone: "+j.text(q,"bone"); }
+            }
+        }
+        self.actors.Push(a);
+        return "";
+    }
+
+    fn parse(q:json,assets:List<Asset>) -> string {
+        let bad=j.fields(q,"id frames actors camera dissolve fade_in fade_out");
+        if (bad!="") { return bad; }
+        self.frames=num(q,"frames",-1); self.dissolve=num(q,"dissolve",0);
+        self.fade_in=num(q,"fade_in",0); self.fade_out=num(q,"fade_out",0);
+        if (self.frames<1 || self.frames>5000000 || self.dissolve<0 || self.dissolve>=self.frames ||
+            self.fade_in<0 || self.fade_in>=self.frames || self.fade_out<0 || self.fade_out>=self.frames ||
+            self.fade_in+self.fade_out>=self.frames) { return "invalid shot count, fade or dissolve"; }
+        if (Json.Has(q,"camera")) {
+            let why=self.camera.parse(Json.Get(q,"camera"),self.frames);
+            if (why!="") { return "camera: "+why; }
+        }
+        let actors=Json.Get(q,"actors");
+        if (Json.Type(actors)!="array" || Json.Len(actors)<1 || Json.Len(actors)>128) { return "expected 1..128 actors"; }
+        var digest=Crypto.Sha256(Json.Stringify(q));
+        var full=false;
+        for i in 0..Json.Len(actors) {
+            let why=self.add_actor(j.row(actors,i),assets);
+            if (why!="") { return "actors"+j.at(i)+": "+why; }
+            let actor=self.actors.Get(i);
+            if (actor.first==0 && actor.last==self.frames-1) { full=true; }
+            digest+=assets.Get(actor.asset).d.revision;
+        }
+        if (!full) {
+            var first=0;
+            while (first<self.frames) {
+                var next=first;
+                for i in 0..self.actors.Len() {
+                    let a=self.actors.Get(i);
+                    if (a.first<=first && a.last>=next) { next=a.last+1; }
+                }
+                if (next==first) { return "empty stage at local frame "+ToString(first); }
+                first=next;
+            }
+        }
+        self.revision=Crypto.Sha256(digest); return "";
+    }
+}
+
+pub class Film {
+    path:string; name:string; width:int32; height:int32; num:int32; den:int32;
+    bitrate:int32; samples:int32; reel_frames:int32; frames:int32;
+    assets:List<Asset>; shots:List<Shot>; markers:json; error:string; code:string; revision:string;
+
+    pub fn duration() -> float64 { return self.frames as float64*self.den as float64/self.num as float64; }
+    pub fn settings() -> string {
+        return version()+":"+ToString(self.width)+"x"+ToString(self.height)+":"+ToString(self.num)+"/"+ToString(self.den)
+            +":"+ToString(self.bitrate)+":"+ToString(self.samples);
+    }
+    pub fn locate(frame:int32) -> int32 {
+        if (frame<0 || frame>=self.frames || self.shots.Len()==0) { return -1; }
+        var lo=0; var hi=self.shots.Len();
+        while (hi-lo>1) {
+            let mid=(hi+lo)/2;
+            if (self.shots.Get(mid).start<=frame) { lo=mid; } else { hi=mid; }
+        }
+        return lo;
+    }
+    pub fn gate() -> string {
+        for i in 0..self.assets.Len() {
+            let a=self.assets.Get(i);
+            let err=review.gate(a.d.links.review,a.d.source);
+            if (err!="") { return a.id+": "+err; }
+        }
+        return "";
+    }
+
+    fn add_asset(q:json) -> string {
+        let bad=j.fields(q,"id source expect_source allow_open"); if (bad!="") { return bad; }
+        let id=j.text(q,"id"); let src=j.text(q,"source");
+        if (!packs.safe_id(id) || !source_path(src)) { return "expected safe asset id and relative .vproject or .vbuilder"; }
+        for k in 0..self.assets.Len() { if (self.assets.Get(k).id==id) { return "duplicate asset id: "+id; } }
+        if (Json.Has(q,"allow_open") && Json.Type(Json.Get(q,"allow_open"))!="bool") { return "allow_open must be boolean"; }
+        let d=doc.read(publish.parent(self.path)+"/"+src);
+        if (d.error!="") { self.code=d.code; return d.error; }
+        if (Json.Has(q,"expect_source") && j.text(q,"expect_source")!=d.revision) {
+            self.code="E_REVISION"; return "stale asset: "+id+"; current revision "+d.revision;
+        }
+        let open=flag(q,"allow_open");
+        let error=d.topology(open);
+        if (error!="") { self.code="E_TOPOLOGY"; return id+": "+error; }
+        self.assets.Push(new Asset {id:id,source:src,d:d,weights:List.New(),allow_open:open});
+        return "";
+    }
+
+    fn parse(data:string) -> string {
+        self.code="E_FILM";
+        if (data.Len()>16777216 || !j.object(data)) { return "expected a film object up to 16 MiB"; }
+        let q=Json.Parse(data);
+        let bad=j.fields(q,"schema name size fps bitrate_kbps samples reel_frames assets shots markers");
+        if (bad!="") { return bad; }
+        if (j.text(q,"schema")!="vbuilder.film/1") { return "expected vbuilder.film/1"; }
+        self.name=j.text(q,"name"); if (!j.label(self.name)) { return "expected a film name"; }
+        let size=Json.Get(q,"size");
+        self.width=num(size,"[0]",-1); self.height=num(size,"[1]",-1);
+        self.samples=num(q,"samples",1); self.bitrate=num(q,"bitrate_kbps",8000);
+        self.reel_frames=num(q,"reel_frames",120);
+        if ((self.samples!=1 && self.samples!=2) || Json.Type(size)!="array" || Json.Len(size)!=2 ||
+            self.width<16 || self.height<16 || self.width>4096/self.samples || self.height>4096/self.samples ||
+            self.width%2!=0 || self.height%2!=0) { return "expected even size [w,h], each 16..4096 after 1x or 2x sampling"; }
+        let rate=Json.Get(q,"fps");
+        if (Json.Type(rate)=="array" && Json.Len(rate)==2) {
+            self.num=num(rate,"[0]",-1); self.den=num(rate,"[1]",-1);
+        } else { self.num=num(q,"fps",-1); self.den=1; }
+        if (self.den<1 || self.den>1001 || self.num<self.den || self.num>120000 || self.num>120*self.den) { return "expected 1..120 fps or [numerator,denominator]"; }
+        if (self.bitrate<64 || self.bitrate>200000 || self.reel_frames<1 || self.reel_frames>3600) { return "expected bitrate_kbps 64..200000 and reel_frames 1..3600"; }
+        let assets=Json.Get(q,"assets"); let cuts=Json.Get(q,"shots");
+        if (Json.Type(assets)!="array" || Json.Len(assets)<1 || Json.Len(assets)>256 || Json.Type(cuts)!="array" ||
+            Json.Len(cuts)<1 || Json.Len(cuts)>10000) { return "expected 1..256 assets and 1..10000 shots"; }
+        var pins="";
+        for i in 0..Json.Len(assets) {
+            let why=self.add_asset(j.row(assets,i)); if (why!="") { return "assets"+j.at(i)+": "+why; }
+            pins+=self.assets.Get(i).d.revision;
+        }
+        let names:Map<string,string> = Map.New();
+        var count=0;
+        for i in 0..Json.Len(cuts) {
+            let row=j.row(cuts,i); let name=j.text(row,"id");
+            if (!packs.safe_id(name) || names.Has(name)) { return "invalid or duplicate shot id: "+name; }
+            names.Set(name,name);
+            let s=new Shot {id:name,start:0,frames:0,dissolve:0,fade_in:0,fade_out:0,camera:track.camera(),actors:List.New(),revision:""};
+            let why=s.parse(row,self.assets); if (why!="") { return "shot "+name+": "+why; }
+            if (i==0 && s.dissolve>0) { return "first shot cannot dissolve from a preceding shot"; }
+            if (i>0) {
+                let prior=self.shots.Get(i-1);
+                if (s.dissolve>=prior.frames-prior.dissolve && s.dissolve>0) { return "overlapping dissolves: "+name; }
+                count+=(prior.frames-s.dissolve+self.reel_frames-1)/self.reel_frames;
+            }
+            s.start=self.frames-s.dissolve;
+            self.frames=s.end();
+            if (self.frames>5000000) { return "film exceeds 5000000 frames"; }
+            self.shots.Push(s);
+        }
+        count+=(self.shots.Last().frames+self.reel_frames-1)/self.reel_frames;
+        if (count>100000) { return "film exceeds 100000 reels; increase reel_frames"; }
+        if (Json.Has(q,"markers")) {
+            self.markers=Json.Get(q,"markers");
+            if (Json.Type(self.markers)!="array" || Json.Len(self.markers)>10000) { return "expected up to 10000 markers"; }
+            var last=0;
+            for i in 0..Json.Len(self.markers) {
+                let m=j.row(self.markers,i); let f=num(m,"frame",-1);
+                if (j.fields(m,"name frame")!="" || !j.label(j.text(m,"name")) || f<last || f>=self.frames) { return "invalid or unsorted marker "+j.at(i); }
+                last=f;
+            }
+        }
+        self.revision=Crypto.Sha256(version()+":"+Crypto.Sha256(data)+pins); self.code="";
+        return "";
+    }
+}
+
+pub fn empty(path:string) -> Film {
+    return new Film {path:path,name:"",width:0,height:0,num:24,den:1,bitrate:8000,samples:1,reel_frames:120,frames:0,
+        assets:List.New(),shots:List.New(),markers:Json.Array(),error:"",code:"",revision:""};
+}
+pub fn parse(path:string,data:string) -> Film {
+    let f=empty(path); f.error=f.parse(data); return f;
+}
+
+// Default take-to-film conversion. Source duration is measured in intervals;
+// a 24 fps, one second take yields 24 images, not a second plus one frame.
+pub fn recipe(d:doc.Document) -> json {
+    let q=Json.Parse(r#"{"schema":"vbuilder.film/1","name":"Take","size":[1280,720],"fps":24,"reel_frames":120,"assets":[{"id":"scene"}],"shots":[{"id":"main","frames":120,"actors":[{"id":"model","asset":"scene"}]}]}"#);
+    let file=files.normalize_sep(d.path).Split("/").Last();
+    let a=Json.Get(q,"assets[0]"); Json.Set(a,"source",Json.FromString(file));
+    Json.Set(a,"expect_source",Json.FromString(d.revision));
+    let assets=Json.Array(); Json.Push(assets,a); Json.Set(q,"assets",assets);
+    if (d.animated()) {
+        Json.Set(q,"fps",j.idx(d.fps()));
+        let shot=Json.Get(q,"shots[0]"); Json.Set(shot,"frames",j.idx(d.frames()));
+        let list=Json.Array(); Json.Push(list,shot); Json.Set(q,"shots",list);
+    }
+    return q;
+}
+pub fn read(path:string) -> Film {
+    let failed=empty(path); failed.code="E_READ";
+    if (project.is_manifest(path) || files.ext_lower(path)==".vbuilder") {
+        let d=doc.read(path);
+        if (d.error!="") { failed.error=d.error; failed.code=d.code; return failed; }
+        return parse(path,Json.Pretty(recipe(d))+"\n");
+    }
+    if (!path.ToLower().EndsWith(".film.json")) { failed.code="E_USAGE"; failed.error="expected .film.json, .vproject or .vbuilder"; return failed; }
+    let rec=files.read_text_record(path);
+    if (!rec.ok) { failed.error="cannot read "+path; return failed; }
+    return parse(path,rec.data);
+}

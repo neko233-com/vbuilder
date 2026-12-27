@@ -1,0 +1,1641 @@
+// Constraint baking adds bounded replace layers to an existing timeline.
+// Timeline.compile remains the only playback/validation implementation.
+import "Core.wang" as v;
+import "AgentDoc.wang" as doc;
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "PoseMath.wang" as pose;
+import "StudioPacks.wang" as packs;
+
+pub fn known(name:string) -> bool {
+    return name=="anim.limit" || name=="anim.copy_transform" || name=="anim.aim" ||
+        name=="anim.space" || name=="anim.pose" || name=="anim.clear_pose" ||
+        name=="anim.match_ik" || name=="anim.match_fk" || name=="anim.chain_ik" || name=="anim.ground" || name=="anim.spring";
+}
+
+fn point(m:List<float64>) -> v.V3 { return v.v3(m.Get(12),m.Get(13),m.Get(14)); }
+fn rotation(k:anim.Key) -> v.V3 { return v.v3(k.rx,k.ry,k.rz); }
+fn translation(k:anim.Key) -> v.V3 { return v.v3(k.tx,k.ty,k.tz); }
+fn axis(m:List<float64>,k:int32) -> v.V3 { return v.v3(m.Get(4*k),m.Get(4*k+1),m.Get(4*k+2)); }
+fn relative(a:List<float64>,b:List<float64>) -> List<float64> {
+    let m=rig.matrix(); m.relative(a,b); return m.m;
+}
+fn cp(p:v.V3) -> v.V3 { return v.v3(p.x,p.y,p.z); }
+fn cp_mat(m:List<float64>) -> List<float64> { let out:List<float64> = List.New(); for k in 0..16 { out.Push(m.Get(k)); } return out; }
+fn parent(r:rig.Rig,world:List<float64>,i:int32) -> List<float64> {
+    let p=r.bones.Get(i).parent; if (p<0) { return rig.mat_identity(); }
+    return anim.mat_at(world,p);
+}
+fn rest(r:rig.Rig,i:int32) -> v.V3 {
+    let b=r.bones.Get(i); if (b.parent<0) { return v.v3(b.head.x,b.head.y,b.head.z); }
+    return v.vSub(b.head,r.bones.Get(b.parent).head);
+}
+fn frame_axes(x:v.V3,y:v.V3,z:v.V3,p:v.V3) -> List<float64> {
+    let m=rig.matrix();
+    m.set_rigid(x.x,x.y,x.z,y.x,y.y,y.z,z.x,z.y,z.z,p.x,p.y,p.z);
+    return m.m;
+}
+fn basis(direction:v.V3,up:v.V3) -> List<float64> {
+    let x=v.vNorm(direction); let y=v.vNorm(v.vCross(up,x)); let z=v.vCross(x,y);
+    return frame_axes(x,y,z,v.v3(0,0,0));
+}
+fn turn(p:v.V3,axis:v.V3,c:float64,s:float64) -> v.V3 {
+    return v.vAdd(v.vAdd(v.vMul(p,c),v.vMul(v.vCross(axis,p),s)),v.vMul(axis,v.vDot(axis,p)*(1-c)));
+}
+fn swing(m:List<float64>,src:v.V3,dst:v.V3) -> List<float64> {
+    let a=v.vNorm(src); let b=v.vNorm(dst); let normal=v.vCross(a,b);
+    let c=v.vDot(a,b); let s=v.vLen(normal); var n=v.vNorm(normal);
+    if (s<1e-12) {
+        n=v.vNorm(v.vCross(a,v.v3(1,0,0)));
+        if (v.vLen(n)<0.5) { n=v.vNorm(v.vCross(a,v.v3(0,1,0))); }
+    }
+    return frame_axes(turn(axis(m,0),n,c,s),turn(axis(m,1),n,c,s),turn(axis(m,2),n,c,s),point(m));
+}
+
+fn encoded(f:int32,fps:int32,base:anim.Key,r:v.V3,t:v.V3,w:float64) -> json {
+    let row=Json.Array(); Json.Push(row,Json.FromF64(doc.frame_time(f,fps)));
+    let a=v.vLerp(rotation(base),r,w); let b=v.vLerp(translation(base),t,w);
+    Json.Push(row,Json.FromF64(a.x)); Json.Push(row,Json.FromF64(a.y)); Json.Push(row,Json.FromF64(a.z));
+    Json.Push(row,Json.FromF64(b.x)); Json.Push(row,Json.FromF64(b.y)); Json.Push(row,Json.FromF64(b.z));
+    return row;
+}
+
+fn world_key(r:rig.Rig,id:int32,f:int32,fps:int32,base:anim.Key,p:List<float64>,world:List<float64>,w:float64) -> json {
+    let local=relative(p,world); let rot=rotation(base); pose.euler(local,rot);
+    return encoded(f,fps,base,rot,v.vSub(point(local),rest(r,id)),w);
+}
+
+fn layer(rows:json,id:string,bone:string,keys:json) -> string {
+    if (!packs.safe_id(id)) { return "constraint layer needs a valid fresh id (including any numeric suffix)"; }
+    for i in 0..Json.Len(rows) { if (j.text(j.row(rows,i),"id")==id) { return "duplicate track: "+id; } }
+    let row=Json.Object(); Json.Set(row,"id",Json.FromString(id)); Json.Set(row,"bone",Json.FromString(bone));
+    Json.Set(row,"mode",Json.FromString("replace")); Json.Set(row,"curve",Json.FromString("linear"));
+    Json.Set(row,"keys",keys); Json.Push(rows,row); return "";
+}
+
+fn match_ik(d:doc.Document,data:json,op:json) -> string {
+    let bad=j.fields(op,"op root mid end frame"); if (bad!="") { return bad; }
+    let f=j.get_int(op,"frame",-1);
+    if (f<0 || f>d.frames() || (d.seq.clip.loop && f==d.frames())) { return "invalid IK match frame"; }
+    let a=d.r.index_of(j.text(op,"root")); let b=d.r.index_of(j.text(op,"mid")); let c=d.r.index_of(j.text(op,"end"));
+    if (a<0 || b<0 || c<0 || d.r.bones.Get(b).parent!=a || d.r.bones.Get(c).parent!=b) { return "expected a direct chain"; }
+    let world=d.worlds(f); let pole=point(anim.mat_at(world,b)); let target=point(anim.mat_at(world,c));
+    let row=Json.Object(); Json.Set(row,"root",Json.Get(op,"root")); Json.Set(row,"mid",Json.Get(op,"mid"));
+    Json.Set(row,"end",Json.Get(op,"end")); Json.Set(row,"pole",j.xyz(pole));
+    let key=Json.Array(); Json.Push(key,Json.FromF64(doc.frame_time(f,d.fps())));
+    Json.Push(key,Json.FromF64(target.x)); Json.Push(key,Json.FromF64(target.y)); Json.Push(key,Json.FromF64(target.z)); Json.Push(key,j.idx(1));
+    let keys=Json.Array(); Json.Push(keys,key); Json.Set(row,"keys",keys);
+    let old=Json.Get(data,"ik"); let rows=Json.Array();
+    for i in 0..Json.Len(old) {
+        if (j.text(j.row(old,i),"root")==j.text(op,"root")) { return "IK root already active"; }
+        Json.Push(rows,j.row(old,i));
+    }
+    Json.Push(rows,row); Json.Set(data,"ik",rows); return "";
+}
+
+fn match_fk(d:doc.Document,data:json,op:json,rows:json) -> string {
+    let bad=j.fields(op,"op root id"); if (bad!="") { return bad; }
+    let root=j.text(op,"root"); let old=Json.Get(data,"ik"); let keep=Json.Array(); var found=false;
+    for i in 0..Json.Len(old) {
+        let chain=j.row(old,i);
+        if (j.text(chain,"root")!=root) { Json.Push(keep,chain); continue; }
+        found=true;
+        let names=["root","mid","end"]; let range=Json.Get(chain,"keys");
+        let start=Math.Round(Json.AsF64(j.row(j.row(range,0),0))*d.fps() as float64) as int32;
+        let end=Math.Round(Json.AsF64(j.row(j.row(range,Json.Len(range)-1),0))*d.fps() as float64) as int32;
+        for k in 0..3 {
+            let name=j.text(chain,names.Get(k)); let idx=d.r.index_of(name);
+            if (idx<0) { return "unknown IK bone"; }
+            let keys=Json.Array();
+            for f in start..end+1 {
+                let key=d.seq.clip.tracks.Get(idx).keys.Get(f);
+                Json.Push(keys,encoded(f,d.fps(),key,rotation(key),translation(key),1));
+            }
+            let err=layer(rows,j.text(op,"id")+"_"+ToString(k),name,keys); if (err!="") { return err; }
+        }
+    }
+    if (!found) { return "unknown IK root"; }
+    Json.Set(data,"ik",keep); return "";
+}
+
+fn clamp(x:float64,a:float64,b:float64) -> float64 { return Math.Max(a,Math.Min(b,x)); }
+
+fn single(d:doc.Document,op:json,rows:json,name:string,start:int32,end:int32,weight:float64) -> string {
+    var fields="op id bone start end weight";
+    if (name=="anim.limit") { fields+=" min max"; }
+    else if (name=="anim.copy_transform") { fields+=" source space channels"; }
+    else if (name=="anim.space") { fields+=" source"; }
+    else if (name=="anim.aim") { fields+=" source target forward up local_up"; }
+    else { return "unknown constraint"; }
+    let bad=j.fields(op,fields); if (bad!="") { return bad; }
+    let id=d.r.index_of(j.text(op,"bone")); if (id<0) { return "unknown target bone"; }
+    let src=d.r.index_of(j.text(op,"source"));
+    let local=j.text(op,"space")=="local";
+    var lower=v.v3(0,0,0); var upper=v.v3(0,0,0);
+    var direction=v.v3(0,0,0); var up=v.v3(0,0,1); var bind=rig.mat_identity();
+    let channels=Json.Get(op,"channels"); var offset=rig.mat_identity();
+    if (name=="anim.limit") {
+        if (!j.vector(Json.Get(op,"min"),3) || !j.vector(Json.Get(op,"max"),3)) { return "expected XYZ angle limits"; }
+        lower=j.point(Json.Get(op,"min")); upper=j.point(Json.Get(op,"max"));
+        if (lower.x>upper.x || lower.y>upper.y || lower.z>upper.z) { return "inverted joint limits"; }
+    } else {
+        if (name!="anim.aim" || Json.Has(op,"source")) {
+            if (src<0 || src==id) { return "choose another source bone"; }
+            if (!local) {
+                var ancestor=src;
+                while (ancestor>=0) {
+                    if (ancestor==id) { return "world constraint would follow a descendant"; }
+                    ancestor=d.r.bones.Get(ancestor).parent;
+                }
+            }
+        }
+        if (name=="anim.copy_transform") {
+            if (!local && j.text(op,"space")!="world") { return "space must be local or world"; }
+            if (Json.Has(op,"channels")) {
+                if (Json.Type(channels)!="array" || Json.Len(channels)<1 || Json.Len(channels)>6) { return "expected 1..6 channels"; }
+                let allowed=["rx","ry","rz","tx","ty","tz"]; let seen:List<string> = List.New();
+                for i in 0..Json.Len(channels) {
+                    let key=j.text(channels,j.at(i)); if (!allowed.Contains(key) || seen.Contains(key)) { return "unknown or duplicate channel"; }
+                    seen.Push(key);
+                }
+            }
+        }
+        if (name=="anim.aim") {
+            if (Json.Has(op,"source")==Json.Has(op,"target")) { return "choose target XYZ or source bone"; }
+            if (src<0) {
+                if (!j.vector(Json.Get(op,"target"),3)) { return "invalid aim target"; }
+                direction=j.point(Json.Get(op,"target"));
+            }
+            if (!j.vector(Json.Get(op,"forward"),3) || !j.vector(Json.Get(op,"up"),3) || !j.vector(Json.Get(op,"local_up"),3)) {
+                return "supply local forward, local_up and world up";
+            }
+            up=j.point(Json.Get(op,"up")); let axes=basis(j.point(Json.Get(op,"forward")),j.point(Json.Get(op,"local_up")));
+            if (!pose.rigid(axes,1e-6)) { return "collinear local aim axes"; }
+            bind=relative(axes,rig.mat_identity());
+        }
+        if (name=="anim.space") {
+            let world=d.worlds(start);
+            offset=relative(anim.mat_at(world,src),anim.mat_at(world,id));
+        }
+    }
+    let keys=Json.Array();
+    for f in start..end+1 {
+        let base=d.seq.clip.tracks.Get(id).keys.Get(f);
+        var r=rotation(base); var t=translation(base);
+        if (name=="anim.limit") {
+            r.set(clamp(r.x,lower.x,upper.x),clamp(r.y,lower.y,upper.y),clamp(r.z,lower.z,upper.z));
+        } else if (name=="anim.copy_transform" && local) {
+            let k=d.seq.clip.tracks.Get(src).keys.Get(f); r=rotation(k); t=translation(k);
+        } else {
+            let world=d.worlds(f); let old=anim.mat_at(world,id); let pm=parent(d.r,world,id);
+            var target=rig.mat_identity();
+            if (name=="anim.aim") {
+                if (src>=0) { direction=point(anim.mat_at(world,src)); }
+                let look=basis(v.vSub(direction,point(old)),up);
+                if (!pose.rigid(look,1e-6)) { return "singular aim at frame "+ToString(f); }
+                target=rig.mat_mul(look,bind);
+                for i in 12..15 { target.Set(i,old.Get(i)); }
+            } else { target=rig.mat_mul(anim.mat_at(world,src),offset); }
+            let desired=relative(pm,target);
+            pose.euler(desired,r); t=v.vSub(point(desired),rest(d.r,id));
+        }
+        if (Json.Has(op,"channels")) {
+            let a=rotation(base); let b=translation(base);
+            for i in 0..Json.Len(channels) {
+                let key=j.text(channels,j.at(i));
+                if (key=="rx") { a.x=r.x; } if (key=="ry") { a.y=r.y; } if (key=="rz") { a.z=r.z; }
+                if (key=="tx") { b.x=t.x; } if (key=="ty") { b.y=t.y; } if (key=="tz") { b.z=t.z; }
+            }
+            r=a; t=b;
+        }
+        if (name!="anim.limit") { r.set(pose.near(base.rx,r.x),pose.near(base.ry,r.y),pose.near(base.rz,r.z)); }
+        Json.Push(keys,encoded(f,d.fps(),base,r,t,weight));
+    }
+    return layer(rows,j.text(op,"id"),j.text(op,"bone"),keys);
+}
+
+fn pose_layers(d:doc.Document,op:json,rows:json,start:int32,end:int32,w:float64,clear:bool) -> string {
+    var fields="op id start end weight bones";
+    if (!clear) { fields+=" from mirror"; }
+    let bad=j.fields(op,fields); if (bad!="") { return bad; }
+    let bones=Json.Get(op,"bones"); let from=j.get_int(op,"from",-1); let axis=j.text(op,"mirror");
+    if (Json.Type(bones)!="array" || Json.Len(bones)<1 || Json.Len(bones)>d.r.count()) { return "expected a nonempty bone list"; }
+    if (Json.Has(op,"mirror") && axis!="x" && axis!="y" && axis!="z") { return "mirror must be x, y or z"; }
+    if (!clear && Json.Has(op,"from") && (from<0 || from>d.frames())) { return "invalid source frame"; }
+    let seen:List<string> = List.New();
+    for i in 0..Json.Len(bones) {
+        let item=j.row(bones,i); var bone=j.text(bones,j.at(i)); var source=bone;
+        var r=v.v3(0,0,0); var t=v.v3(0,0,0);
+        if (Json.Type(item)=="object" && !clear) {
+            bone=j.text(item,"bone");
+            if (from>=0) {
+                let why=j.fields(item,"bone source"); if (why!="") { return why; }
+                source=j.text(item,"source");
+            } else {
+                let why=j.fields(item,"bone rotation translation"); if (why!="") { return why; }
+                if (!j.vector(Json.Get(item,"rotation"),3)) { return "supply rotation for "+bone; }
+                r=j.point(Json.Get(item,"rotation"));
+                if (Json.Has(item,"translation")) {
+                    if (!j.vector(Json.Get(item,"translation"),3)) { return "expected translation XYZ"; }
+                    t=j.point(Json.Get(item,"translation"));
+                }
+            }
+        } else if (!clear && from<0) { return "supply from or explicit pose records"; }
+        let id=d.r.index_of(bone);
+        if (id<0 || seen.Contains(bone)) { return "unknown or duplicate pose bone: "+bone; }
+        seen.Push(bone);
+        if (from>=0) {
+            let src=d.r.index_of(source); if (src<0) { return "unknown pose source"; }
+            let sample=d.seq.clip.tracks.Get(src).keys.Get(from); r=rotation(sample); t=translation(sample);
+        }
+        if (axis=="x") { t.x=-t.x; r.y=-r.y; r.z=-r.z; }
+        if (axis=="y") { t.y=-t.y; r.x=-r.x; r.z=-r.z; }
+        if (axis=="z") { t.z=-t.z; r.x=-r.x; r.y=-r.y; }
+        let keys=Json.Array();
+        for f in start..end+1 {
+            let base=d.seq.clip.tracks.Get(id).keys.Get(f);
+            let rot=v.v3(pose.near(base.rx,r.x),pose.near(base.ry,r.y),pose.near(base.rz,r.z));
+            Json.Push(keys,encoded(f,d.fps(),base,rot,t,w));
+        }
+        let reason=layer(rows,j.text(op,"id")+"_"+ToString(i),bone,keys); if (reason!="") { return reason; }
+    }
+    return "";
+}
+
+fn inv_rot_dir(m:List<float64>, d:v.V3) -> v.V3 {
+    let x=m.Get(0)*d.x+m.Get(1)*d.y+m.Get(2)*d.z;
+    let y=m.Get(4)*d.x+m.Get(5)*d.y+m.Get(6)*d.z;
+    let z=m.Get(8)*d.x+m.Get(9)*d.y+m.Get(10)*d.z;
+    return v.v3(x,y,z);
+}
+
+fn cone_dir(dir:v.V3, axis:v.V3, max_deg:float64) -> v.V3 {
+    let a=v.vNorm(axis);
+    let d=v.vNorm(dir);
+    if (v.vLen(a)<0.5 || v.vLen(d)<0.5) { return cp(dir); }
+    var c=v.vDot(a,d);
+    if (c>1.0) { c=1.0; }
+    if (c<-1.0) { c=-1.0; }
+    let angle=Math.Atan2(Math.Sqrt(Math.Max(0.0,1.0-c*c)),c);
+    let limit=max_deg*v.deg2rad();
+    if (angle<=limit+1e-12) { return d; }
+    var perp=v.vSub(d,v.vMul(a,c));
+    if (v.vLen(perp)<1e-9) {
+        perp=v.vCross(a,v.v3(1,0,0));
+        if (v.vLen(perp)<0.5) { perp=v.vCross(a,v.v3(0,1,0)); }
+    }
+    perp=v.vNorm(perp);
+    return v.vNorm(v.vAdd(v.vMul(a,Math.Cos(limit)),v.vMul(perp,Math.Sin(limit))));
+}
+
+// FABRIK in model coordinates. Orient each old world-space bone by the
+// shortest swing between its previous and solved segments. Recover local
+// angles relative to the already-solved parent; bind lengths do not change.
+// Optional joint angle/direction limits are projected during each forward
+// pass and the final residual is kept for numeric reporting.
+class Chain {
+    ids:List<int32>; samples:List<json>; iterations:int32; tolerance:float64;
+    path:List<v.V3>; lengths:List<float64>; pole:v.V3;
+    limits_min:List<v.V3>; limits_max:List<v.V3>; has_angle:List<bool>;
+    dir_axes:List<v.V3>; dir_max:List<float64>; has_dir:List<bool>;
+    any_limits:bool; last_residual:float64; last_iterations:int32; max_residual:float64;
+    residual_frames:List<int32>; residual_values:List<float64>;
+    allow_unreachable:bool; report_mode:bool; ground_mode:bool;
+    slip_values:List<float64>; penetration_values:List<float64>; frame_residuals:List<float64>;
+    contact_flags:List<bool>; unreachable_frames:List<int32>;
+    contact_starts:List<int32>; contact_ends:List<int32>; contact_heights:List<float64>;
+    hip_enabled:bool; hip_id:int32; hip_deltas:List<v.V3>; hip_local_deltas:List<v.V3>; hip_applied:List<bool>;
+    hip_keys:List<json>;
+    have_profile:bool; profile_from:List<float64>; profile_to:List<float64>; profile_height:List<float64>;
+    profile_axis:int32; ground_start:int32; ground_end:int32;
+
+    fn solve(target:v.V3) -> string {
+        let n=self.path.Len()-1;
+        let anchor=self.path.Get(0); let goal=v.vSub(target,anchor); let distance=v.vLen(goal);
+        var total=0.0; var longest=0.0;
+        for i in 0..n { total+=self.lengths.Get(i); longest=Math.Max(longest,self.lengths.Get(i)); }
+        self.last_iterations=0;
+        self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+        if (distance>total+self.tolerance || distance<2*longest-total-self.tolerance) {
+            self.last_residual=Math.Max(0,Math.Max(distance-total,2*longest-total-distance));
+            return "target outside chain reach";
+        }
+        if (Math.Abs(distance-total)<=self.tolerance && distance>1e-12) {
+            let dir=v.vNorm(goal);
+            for i in 0..n { self.path.Set(i+1,v.vAdd(self.path.Get(i),v.vMul(dir,self.lengths.Get(i)))); }
+            self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+            return "";
+        }
+        if (v.vLen(v.vSub(self.path.Get(n),target))<=self.tolerance) {
+            self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+            return "";
+        }
+        // Break a collinear singularity toward the explicit pole.
+        var dir=v.vNorm(goal);
+        if (distance<1e-12) { dir=v.vNorm(v.vSub(self.path.Get(1),anchor)); }
+        let hint=v.vSub(self.pole,anchor);
+        let side=v.vNorm(v.vSub(hint,v.vMul(dir,v.vDot(dir,hint))));
+        var straight=true;
+        for i in 1..n {
+            if (v.vLen(v.vCross(v.vSub(self.path.Get(i),anchor),dir))>1e-8*total) { straight=false; }
+        }
+        if (straight) {
+            if (v.vLen(side)<0.5) { return "collinear chain needs an off-axis pole"; }
+            for i in 1..n {
+                let amount=0.2*total*Math.Sin(v.pi()*i as float64/n as float64);
+                self.path.Set(i,v.vAdd(self.path.Get(i),v.vMul(side,amount)));
+            }
+        }
+        for step in 0..self.iterations {
+            self.path.Set(n,v.v3(target.x,target.y,target.z));
+            for k in 0..n {
+                let i=n-1-k; let origin=self.path.Get(i+1);
+                var direction=v.vNorm(v.vSub(self.path.Get(i),origin));
+                if (v.vLen(direction)<0.5) { direction=v.vMul(dir,-1); }
+                self.path.Set(i,v.vAdd(origin,v.vMul(direction,self.lengths.Get(i))));
+            }
+            self.path.Set(0,v.v3(anchor.x,anchor.y,anchor.z));
+            for i in 0..n {
+                let origin=self.path.Get(i);
+                var direction=v.vNorm(v.vSub(self.path.Get(i+1),origin));
+                if (v.vLen(direction)<0.5) { direction=v.v3(dir.x,dir.y,dir.z); }
+                self.path.Set(i+1,v.vAdd(origin,v.vMul(direction,self.lengths.Get(i))));
+            }
+            self.last_iterations=step+1;
+            self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+            if (self.last_residual<=self.tolerance) { return ""; }
+        }
+        self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+        return "chain solver did not converge";
+    }
+
+    // Constrained FABRIK: each forward pass aligns every joint's child segment
+    // toward the solved path, clamps the resulting local Euler angles, projects
+    // direction limits onto a cone and rebuilds the actual forward kinematics.
+    fn solve_limited(target:v.V3, r:rig.Rig, world:List<float64>) -> string {
+        let m=self.path.Len();
+        let n=m-1;
+        let anchor=self.path.Get(0);
+        let goal=v.vSub(target,anchor);
+        let distance=v.vLen(goal);
+        var total=0.0; var longest=0.0;
+        for i in 0..n { total+=self.lengths.Get(i); longest=Math.Max(longest,self.lengths.Get(i)); }
+        self.last_iterations=0;
+        self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+        if (distance>total+self.tolerance || distance<2*longest-total-self.tolerance) {
+            self.last_residual=Math.Max(0,Math.Max(distance-total,2*longest-total-distance));
+            return "target outside chain reach";
+        }
+        var dir=v.vNorm(goal);
+        if (distance<1e-12) { dir=v.vNorm(v.vSub(self.path.Get(1),anchor)); }
+        let parent0=parent(r,world,self.ids.Get(0));
+        let orig:List<List<float64>> = List.New();
+        for i in 0..m { orig.Push(anim.mat_at(world,self.ids.Get(i))); }
+        let offsets:List<v.V3> = List.New();
+        let local0=relative(parent0,orig.Get(0));
+        let start_local=point(local0);
+        for i in 0..n {
+            let rel=relative(orig.Get(i),orig.Get(i+1));
+            offsets.Push(point(rel));
+        }
+        let hint=v.vSub(self.pole,anchor);
+        let side=v.vNorm(v.vSub(hint,v.vMul(dir,v.vDot(dir,hint))));
+        var straight=true;
+        for i in 1..n {
+            if (v.vLen(v.vCross(v.vSub(self.path.Get(i),anchor),dir))>1e-8*total) { straight=false; }
+        }
+        if (straight) {
+            if (v.vLen(side)<0.5) { return "collinear chain needs an off-axis pole"; }
+            for i in 1..n {
+                let amount=0.2*total*Math.Sin(v.pi()*i as float64/n as float64);
+                self.path.Set(i,v.vAdd(self.path.Get(i),v.vMul(side,amount)));
+            }
+        }
+        for step in 0..self.iterations {
+            self.path.Set(n,v.v3(target.x,target.y,target.z));
+            for k in 0..n {
+                let i=n-1-k; let origin=self.path.Get(i+1);
+                var back=v.vNorm(v.vSub(self.path.Get(i),origin));
+                if (v.vLen(back)<0.5) { back=v.vMul(cp(dir),-1); }
+                self.path.Set(i,v.vAdd(origin,v.vMul(back,self.lengths.Get(i))));
+            }
+            self.path.Set(0,v.v3(anchor.x,anchor.y,anchor.z));
+            var pm=parent(r,world,self.ids.Get(0));
+            for i in 0..m {
+                var desired=cp_mat(orig.Get(i));
+                if (i<n) {
+                    var segment=v.vNorm(v.vSub(self.path.Get(i+1),self.path.Get(i)));
+                    if (v.vLen(segment)<0.5) { segment=cp(dir); }
+                    if (self.has_dir.Get(i)) {
+                        segment=cone_dir(segment,self.dir_axes.Get(i),self.dir_max.Get(i));
+                    }
+                    let before=v.vSub(point(orig.Get(i+1)),point(orig.Get(i)));
+                    desired=swing(cp_mat(orig.Get(i)),before,cp(segment));
+                }
+                let local=relative(pm,desired);
+                var e=v.v3(0,0,0);
+                pose.euler(local,e);
+                if (self.has_angle.Get(i)) {
+                    let lo=self.limits_min.Get(i); let hi=self.limits_max.Get(i);
+                    e.set(clamp(e.x,lo.x,hi.x),clamp(e.y,lo.y,hi.y),clamp(e.z,lo.z,hi.z));
+                }
+                var local_t=cp(start_local);
+                if (i>0) { local_t=cp(offsets.Get(i-1)); }
+                let world_i=rig.mat_mul(pm,rig.mat_rot_t(e.x,e.y,e.z,local_t));
+                let wi_point=point(world_i);
+                self.path.Set(i,wi_point);
+                if (i<n) {
+                    let next=v.vAdd(point(world_i),rig.mat_apply_dir(world_i,offsets.Get(i)));
+                    self.path.Set(i+1,next);
+                }
+                pm=world_i;
+            }
+            self.last_iterations=step+1;
+            self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+            if (self.last_residual<=self.tolerance) { return ""; }
+        }
+        self.last_residual=v.vLen(v.vSub(self.path.Get(n),target));
+        return "chain solver did not converge under joint limits";
+    }
+
+    fn bake(d:doc.Document,op:json,rows:json,start:int32,end:int32,weight:float64,ground:bool) -> string {
+        var keys="op id chain pole start end weight iterations tolerance limits";
+        if (ground) { keys+=" point normal contact speed sole profile profile_axis hip_compensation hip_bone allow_unreachable"; }
+        else { keys+=" target source"; }
+        let why=j.fields(op,keys); if (why!="") { return why; }
+        self.ground_mode=ground;
+        let names=Json.Get(op,"chain"); let n=Json.Len(names);
+        if (Json.Type(names)!="array" || n<3 || n>32 || !j.vector(Json.Get(op,"pole"),3)) { return "expected chain of 3..32 joints and pole XYZ"; }
+        self.pole=j.point(Json.Get(op,"pole"));
+        for i in 0..n {
+            let id=d.r.index_of(j.text(names,j.at(i)));
+            if (id<0 || (i>0 && d.r.bones.Get(id).parent!=self.ids.Get(i-1))) { return "expected direct joint chain"; }
+            self.ids.Push(id); self.samples.Push(Json.Array());
+        }
+        for i in 0..n {
+            self.limits_min.Push(v.v3(0,0,0)); self.limits_max.Push(v.v3(0,0,0)); self.has_angle.Push(false);
+            self.dir_axes.Push(v.v3(0,0,1)); self.dir_max.Push(180.0); self.has_dir.Push(false);
+        }
+        if (Json.Has(op,"limits")) {
+            let limits=Json.Get(op,"limits");
+            if (Json.Type(limits)!="array" || Json.Len(limits)!=n) { return "limits must have one entry per chain joint"; }
+            for i in 0..n {
+                let item=j.row(limits,i);
+                if (Json.Type(item)!="object") { return "expected joint limit object"; }
+                let le=j.fields(item,"bone min max direction max_angle"); if (le!="") { return le; }
+                if (Json.Has(item,"bone") && j.text(item,"bone")!=j.text(names,j.at(i))) { return "limit bone mismatch"; }
+                let has_min=Json.Has(item,"min"); let has_max=Json.Has(item,"max");
+                if (has_min!=has_max) { return "joint angle limit needs both min and max"; }
+                if (has_min) {
+                    if (!j.vector(Json.Get(item,"min"),3) || !j.vector(Json.Get(item,"max"),3)) { return "expected XYZ angle limits"; }
+                    let lo=j.point(Json.Get(item,"min")); let hi=j.point(Json.Get(item,"max"));
+                    if (lo.x>hi.x || lo.y>hi.y || lo.z>hi.z) { return "inverted joint limits"; }
+                    self.limits_min.Set(i,lo); self.limits_max.Set(i,hi); self.has_angle.Set(i,true); self.any_limits=true;
+                }
+                let has_dir=Json.Has(item,"direction"); let has_angle=Json.Has(item,"max_angle");
+                if (has_dir!=has_angle) { return "direction limit needs direction and max_angle"; }
+                if (has_dir) {
+                    if (!j.vector(Json.Get(item,"direction"),3) || !j.number(Json.Get(item,"max_angle"))) {
+                        return "expected direction XYZ and numeric max_angle";
+                    }
+                    let axis=j.point(Json.Get(item,"direction"));
+                    let deg=Json.AsF64(Json.Get(item,"max_angle"));
+                    if (v.vLen(axis)<1e-9 || deg<0 || deg>180) { return "invalid direction limit"; }
+                    if (i==n-1) { return "direction limit applies to a joint with a child segment"; }
+                    self.dir_axes.Set(i,v.vNorm(axis)); self.dir_max.Set(i,deg); self.has_dir.Set(i,true); self.any_limits=true;
+                }
+            }
+        }
+        if (Json.Has(op,"iterations")) {
+            self.iterations=j.get_int(op,"iterations",0);
+            if (self.iterations<1 || self.iterations>128) { return "expected iterations 1..128"; }
+        }
+        if (!j.number(Json.Get(op,"tolerance"))) { return "expected positive positional tolerance"; }
+        self.tolerance=Json.AsF64(Json.Get(op,"tolerance")); if (self.tolerance<=0) { return "tolerance must be positive"; }
+        var target=v.v3(0,0,0); var normal=v.v3(0,0,1); var point_on_plane=v.v3(0,0,0); var sole=v.v3(0,0,1);
+        var speed=0.0; var contact=0.0; var planted=false; var hits=0; var contacts_seen=0; var last=v.v3(0,0,0);
+        var lock_point=v.v3(0,0,0); var lock_plane=v.v3(0,0,0); var lock_height=0.0; var planted_valid=false;
+        self.ground_start=start; self.ground_end=end;
+        let source=d.r.index_of(j.text(op,"source"));
+        if (ground) {
+            if (!j.vector(Json.Get(op,"point"),3) || !j.vector(Json.Get(op,"normal"),3) || !j.vector(Json.Get(op,"sole"),3) ||
+                !j.number(Json.Get(op,"contact")) || !j.number(Json.Get(op,"speed"))) { return "expected plane point, normal, local sole axis, contact and speed"; }
+            point_on_plane=j.point(Json.Get(op,"point")); normal=v.vNorm(j.point(Json.Get(op,"normal"))); sole=v.vNorm(j.point(Json.Get(op,"sole")));
+            speed=Json.AsF64(Json.Get(op,"speed")); contact=Json.AsF64(Json.Get(op,"contact"));
+            if (contact<0 || speed<0 || v.vLen(normal)<0.5 || v.vLen(sole)<0.5) { return "invalid contact parameters"; }
+            if (Json.Has(op,"profile")) {
+                let prof=Json.Get(op,"profile");
+                if (Json.Type(prof)!="array" || Json.Len(prof)<1 || Json.Len(prof)>64) { return "profile must contain 1..64 segments"; }
+                var prev_to=-1e300; var first=true;
+                for k in 0..Json.Len(prof) {
+                    let seg=j.row(prof,k);
+                    if (Json.Type(seg)!="object") { return "expected profile segment object"; }
+                    let se=j.fields(seg,"from to height"); if (se!="") { return se; }
+                    if (!j.number(Json.Get(seg,"from")) || !j.number(Json.Get(seg,"to")) || !j.number(Json.Get(seg,"height"))) {
+                        return "expected numeric profile from, to and height";
+                    }
+                    let from=Json.AsF64(Json.Get(seg,"from")); let to=Json.AsF64(Json.Get(seg,"to")); let h=Json.AsF64(Json.Get(seg,"height"));
+                    if (to<=from) { return "profile segment requires from < to"; }
+                    if (!first && from<prev_to-1e-9) { return "profile segments must be sorted and non-overlapping"; }
+                    self.profile_from.Push(from); self.profile_to.Push(to); self.profile_height.Push(h);
+                    prev_to=to; first=false;
+                }
+                self.have_profile=true;
+            }
+            if (Json.Has(op,"profile_axis")) {
+                let ax=j.text(op,"profile_axis");
+                if (ax=="x") { self.profile_axis=0; }
+                else if (ax=="y") { self.profile_axis=1; }
+                else if (ax=="z") { self.profile_axis=2; }
+                else { return "profile_axis must be x, y or z"; }
+            }
+            if (Json.Has(op,"hip_compensation") && Json.Type(Json.Get(op,"hip_compensation"))!="bool") {
+                return "hip_compensation must be boolean";
+            }
+            self.hip_enabled=j.flag(op,"hip_compensation");
+            if (self.hip_enabled) {
+                if (Json.Has(op,"hip_bone")) {
+                    let hb=j.text(op,"hip_bone"); self.hip_id=d.r.index_of(hb);
+                    if (self.hip_id<0) { return "unknown hip bone"; }
+                } else {
+                    self.hip_id=d.r.bones.Get(self.ids.Get(0)).parent;
+                    if (self.hip_id<0) { return "no parent bone for hip compensation"; }
+                }
+                var anc=d.r.bones.Get(self.ids.Get(0)).parent; var found=false;
+                while (anc>=0) {
+                    if (anc==self.hip_id) { found=true; }
+                    anc=d.r.bones.Get(anc).parent;
+                }
+                if (!found) { return "hip compensation bone must be an ancestor of the chain root"; }
+                for i in 0..n { if (self.ids.Get(i)==self.hip_id) { return "hip bone cannot be inside the chain"; } }
+            }
+            if (Json.Has(op,"allow_unreachable") && Json.Type(Json.Get(op,"allow_unreachable"))!="bool") {
+                return "allow_unreachable must be boolean";
+            }
+            self.allow_unreachable=j.flag(op,"allow_unreachable");
+        } else if (Json.Has(op,"source")) {
+            if (source<0 || Json.Has(op,"target")) { return "choose source bone or target XYZ"; }
+            var p=source;
+            while (p>=0) {
+                if (p==self.ids.Get(0)) { return "target cannot be driven by this chain"; }
+                p=d.r.bones.Get(p).parent;
+            }
+        } else {
+            if (!j.vector(Json.Get(op,"target"),3)) { return "expected target XYZ"; }
+            target=j.point(Json.Get(op,"target"));
+        }
+        for f in start..end+1 {
+            let world=d.worlds(f);
+            self.path.Clear(); self.lengths.Clear();
+            for i in 0..n {
+                let p=point(anim.mat_at(world,self.ids.Get(i))); self.path.Push(p);
+                if (i==0) { continue; }
+                let size=v.vLen(v.vSub(p,self.path.Get(i-1))); if (size<=1e-9) { return "zero-length chain segment"; }
+                self.lengths.Push(size);
+            }
+            if (source>=0) { target=point(anim.mat_at(world,source)); }
+            var active=true; var new_plant=false;
+            var ground_h=0.0; var frame_plane=cp(point_on_plane);
+            if (ground) {
+                let p=self.path.Get(n-1);
+                var coordinate=p.x;
+                if (self.profile_axis==1) { coordinate=p.y; }
+                else if (self.profile_axis==2) { coordinate=p.z; }
+                if (self.have_profile) {
+                    for k in 0..self.profile_from.Len() {
+                        if (coordinate>=self.profile_from.Get(k) && coordinate<self.profile_to.Get(k)) {
+                            ground_h=self.profile_height.Get(k);
+                        }
+                    }
+                }
+                frame_plane=v.vAdd(cp(point_on_plane),v.vMul(normal,ground_h));
+                let height=v.vDot(v.vSub(p,frame_plane),normal);
+                var velocity=v.vLen(v.vSub(p,last))*d.fps() as float64;
+                if (f==start) {
+                    velocity=0;
+                    if (f<end) {
+                        let next=point(anim.mat_at(d.worlds(f+1),self.ids.Get(n-1)));
+                        velocity=v.vLen(v.vSub(p,next))*d.fps() as float64;
+                    }
+                }
+                active=Math.Abs(height)<=contact && velocity<=speed;
+                if (active && planted && Math.Abs(ground_h-lock_height)>1e-6) { planted=false; }
+                if (active && !planted) {
+                    target=v.vSub(p,v.vMul(normal,height));
+                    lock_point=cp(target); lock_plane=cp(frame_plane); lock_height=ground_h; planted_valid=true; new_plant=true;
+                }
+                planted=active; last=p;
+            }
+            let fi=f-start;
+            self.hip_deltas.Push(v.v3(0,0,0)); self.hip_local_deltas.Push(v.v3(0,0,0)); self.hip_applied.Push(false);
+            var frame_unreachable=false; var solved=false; var residual=0.0;
+            if (active) {
+                contacts_seen+=1;
+                if (ground && self.hip_enabled) {
+                    let anchor=self.path.Get(0);
+                    var total=0.0; var longest=0.0;
+                    for i in 0..self.lengths.Len() {
+                        let size=self.lengths.Get(i); total+=size; longest=Math.Max(longest,size);
+                    }
+                    let min_reach=Math.Max(0.0,2*longest-total);
+                    let goal=v.vSub(cp(target),anchor); let dist=v.vLen(goal);
+                    var shift=0.0; var dirv=v.vNorm(goal);
+                    if (v.vLen(dirv)>0.5) {
+                        if (dist>total-self.tolerance || dist<min_reach+self.tolerance) {
+                            var margin=Math.Max(self.tolerance*4.0,total*0.02);
+                            var lo=min_reach+margin; var hi=total-margin;
+                            if (hi<lo) { margin=self.tolerance*2.0; lo=min_reach+margin; hi=Math.Max(lo,total-margin); }
+                            if (hi<lo) { hi=lo; }
+                            let desired=Math.Max(lo,Math.Min(hi,dist));
+                            shift=dist-desired;
+                        }
+                        if (Math.Abs(shift)>1e-9) {
+                            let delta=v.vMul(dirv,shift);
+                            let hip_parent=d.r.bones.Get(self.hip_id).parent;
+                            var pworld=rig.mat_identity();
+                            if (hip_parent>=0) { pworld=anim.mat_at(world,hip_parent); }
+                            let local_delta=inv_rot_dir(pworld,delta);
+                            self.hip_deltas.Set(fi,cp(delta)); self.hip_local_deltas.Set(fi,cp(local_delta)); self.hip_applied.Set(fi,true);
+                            for i in 0..n {
+                                let pp=self.path.Get(i); self.path.Set(i,v.vAdd(pp,delta));
+                            }
+                        }
+                    }
+                }
+                var error="";
+                let solve_target=cp(target);
+                if (self.any_limits) { error=self.solve_limited(solve_target,d.r,world); }
+                else { error=self.solve(solve_target); }
+                residual=self.last_residual;
+                self.residual_frames.Push(f); self.residual_values.Push(residual);
+                self.max_residual=Math.Max(self.max_residual,residual);
+                if (error!="" || residual>self.tolerance) {
+                    frame_unreachable=true;
+                    self.unreachable_frames.Push(f);
+                    if (ground && (self.allow_unreachable || self.report_mode)) {
+                        error="";
+                    } else {
+                        if (error=="") { error="chain solver residual exceeds tolerance"; }
+                        return error+" at frame "+ToString(f);
+                    }
+                } else {
+                    solved=true; hits+=1;
+                }
+            }
+            if (ground) {
+                if (active) {
+                    var new_contact=new_plant;
+                    if (self.contact_flags.Len()>0 && self.contact_flags.Get(self.contact_flags.Len()-1)) { if (!new_plant) { new_contact=false; } }
+                    if (new_contact) {
+                        self.contact_starts.Push(f); self.contact_ends.Push(f); self.contact_heights.Push(lock_height);
+                    } else {
+                        self.contact_ends.Set(self.contact_ends.Len()-1,f);
+                    }
+                    self.contact_flags.Push(true);
+                } else {
+                    self.contact_flags.Push(false);
+                }
+            }
+            var pm=parent(d.r,world,self.ids.Get(0));
+            var pm_actual=parent(d.r,world,self.ids.Get(0));
+            var actual_end=point(pm_actual);
+            for i in 0..n {
+                let id=self.ids.Get(i); let base=d.seq.clip.tracks.Get(id).keys.Get(f);
+                if (!active || !solved) {
+                    Json.Push(self.samples.Get(i),encoded(f,d.fps(),base,rotation(base),translation(base),1));
+                    continue;
+                }
+                let old=anim.mat_at(world,id); var adjusted=anim.mat_at(world,id);
+                if (i+1<n) {
+                    let before=v.vSub(point(anim.mat_at(world,self.ids.Get(i+1))),point(old));
+                    let after=v.vSub(self.path.Get(i+1),self.path.Get(i));
+                    adjusted=swing(old,before,after);
+                } else if (ground) { adjusted=swing(old,rig.mat_apply_dir(old,sole),normal); }
+                let r=rotation(base); pose.euler(relative(pm,adjusted),r);
+                Json.Push(self.samples.Get(i),encoded(f,d.fps(),base,r,translation(base),weight));
+                let local_t=v.vAdd(rest(d.r,id),translation(base));
+                pm_actual=rig.mat_mul(pm_actual,rig.mat_rot_t(r.x,r.y,r.z,local_t));
+                if (i==n-1) { actual_end=point(pm_actual); }
+                pm=adjusted;
+            }
+            var slip=0.0; var penetration=0.0;
+            if (ground) {
+                if (active) {
+                    if (solved) {
+                        let diff=v.vSub(actual_end,lock_point);
+                        let along=v.vSub(diff,v.vMul(normal,v.vDot(diff,normal)));
+                        slip=v.vLen(along);
+                        penetration=Math.Max(0.0,-v.vDot(diff,normal));
+                    } else {
+                        slip=0.0;
+                        let h=v.vDot(v.vSub(self.path.Get(n-1),frame_plane),normal);
+                        penetration=Math.Max(0.0,-h);
+                    }
+                } else {
+                    let h=v.vDot(v.vSub(self.path.Get(n-1),frame_plane),normal);
+                    penetration=Math.Max(0.0,-h);
+                }
+                self.slip_values.Push(slip); self.penetration_values.Push(penetration);
+            }
+            self.frame_residuals.Push(residual);
+        }
+        if (ground && contacts_seen==0) { return "no detected contact frames"; }
+        if (!ground && hits==0) { return "no detected contact frames"; }
+        for i in 0..n {
+            let why=layer(rows,j.text(op,"id")+"_"+ToString(i),j.text(names,j.at(i)),self.samples.Get(i)); if (why!="") { return why; }
+        }
+        if (ground && self.hip_enabled) {
+            var any_hip=false;
+            for i in 0..self.hip_applied.Len() { if (self.hip_applied.Get(i)) { any_hip=true; } }
+            if (any_hip) {
+                let keys=Json.Array();
+                for f in start..end+1 {
+                    let fi=f-start; let base=d.seq.clip.tracks.Get(self.hip_id).keys.Get(f);
+                    let rot=rotation(base); let t=v.vAdd(translation(base),self.hip_local_deltas.Get(fi));
+                    Json.Push(keys,encoded(f,d.fps(),base,rot,t,1));
+                }
+                let hip_name=d.r.bones.Get(self.hip_id).name;
+                let why=layer(rows,j.text(op,"id")+"_hip",hip_name,keys); if (why!="") { return why; }
+            }
+        }
+        return "";
+    }
+}
+
+fn chain_new(iterations:int32) -> Chain {
+    return new Chain {
+        ids:List.New(), samples:List.New(), iterations:iterations, tolerance:0, path:List.New(),
+        lengths:List.New(), pole:v.v3(0,0,0),
+        limits_min:List.New(), limits_max:List.New(), has_angle:List.New(),
+        dir_axes:List.New(), dir_max:List.New(), has_dir:List.New(),
+        any_limits:false, last_residual:0, last_iterations:0, max_residual:0,
+        residual_frames:List.New(), residual_values:List.New(),
+        allow_unreachable:false, report_mode:false, ground_mode:false,
+        slip_values:List.New(), penetration_values:List.New(), frame_residuals:List.New(),
+        contact_flags:List.New(), unreachable_frames:List.New(),
+        contact_starts:List.New(), contact_ends:List.New(), contact_heights:List.New(),
+        hip_enabled:false, hip_id:-1, hip_deltas:List.New(), hip_local_deltas:List.New(),
+        hip_applied:List.New(), hip_keys:List.New(),
+        have_profile:false, profile_from:List.New(), profile_to:List.New(), profile_height:List.New(),
+        profile_axis:1, ground_start:0, ground_end:0
+    };
+}
+
+fn report_error(message:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(message));
+    return out;
+}
+
+fn report_range(d:doc.Document,op:json) -> int32 {
+    let start=j.get_int(op,"start",-1); let end=j.get_int(op,"end",-1);
+    if (start<0 || end<start || end>d.frames() || (d.seq.clip.loop && end==d.frames())) { return -1; }
+    return start*100000+end;
+}
+
+fn report_weight(op:json) -> float64 {
+    if (!Json.Has(op,"weight")) { return 1.0; }
+    if (!j.number(Json.Get(op,"weight"))) { return -2.0; }
+    let w=Json.AsF64(Json.Get(op,"weight"));
+    if (w<=0 || w>1) { return -2.0; }
+    return w;
+}
+
+fn residual_rows(chain:Chain) -> json {
+    let rows=Json.Array();
+    for i in 0..chain.residual_frames.Len() {
+        let row=Json.Object();
+        Json.Set(row,"frame",j.idx(chain.residual_frames.Get(i)));
+        Json.Set(row,"residual",Json.FromF64(chain.residual_values.Get(i)));
+        Json.Push(rows,row);
+    }
+    return rows;
+}
+
+// Solve a chain IK op and return the numeric residual report. The timeline is
+// not mutated; the same solver and validation as anim.chain_ik are used.
+pub fn chain_ik_report(d:doc.Document,op:json) -> json {
+    if (!d.animated()) { return report_error("create a timeline first"); }
+    if (j.text(op,"op")!="anim.chain_ik") { return report_error("expected anim.chain_ik"); }
+    let range=report_range(d,op);
+    if (range<0) { return report_error("expected inclusive frame range; loop endpoint aliases frame zero"); }
+    let start=j.get_int(op,"start",-1); let end=j.get_int(op,"end",-1);
+    let weight=report_weight(op);
+    if (weight<0) { return report_error("weight must be in (0,1]"); }
+    let chain=chain_new(48);
+    let rows=Json.Array();
+    let reason=chain.bake(d,op,rows,start,end,weight,false);
+    let out=Json.Object();
+    if (reason!="") {
+        Json.Set(out,"ok",Json.FromBool(false));
+        Json.Set(out,"error",Json.FromString(reason));
+        Json.Set(out,"residual",Json.FromF64(chain.max_residual));
+        Json.Set(out,"residuals",residual_rows(chain));
+        return out;
+    }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"schema",Json.FromString("vbuilder.chain-ik.report/1"));
+    Json.Set(out,"residual",Json.FromF64(chain.max_residual));
+    Json.Set(out,"max_residual",Json.FromF64(chain.max_residual));
+    Json.Set(out,"residuals",residual_rows(chain));
+    Json.Set(out,"frames",j.idx(chain.residual_frames.Len()));
+    Json.Set(out,"iterations",j.idx(chain.iterations));
+    Json.Set(out,"joints",j.idx(chain.ids.Len()));
+    Json.Set(out,"layers",j.idx(Json.Len(rows)));
+    return out;
+}
+
+// Analyze ground contact without mutating a timeline. Reports per-frame slip,
+// penetration and residual plus unreachable frames, contact intervals, detected
+// step risers from the optional profile and hip compensation offsets.
+pub fn ground_report(d:doc.Document,op:json) -> json {
+    if (!d.animated()) { return report_error("create a timeline first"); }
+    if (j.text(op,"op")!="anim.ground") { return report_error("expected anim.ground"); }
+    let range=report_range(d,op);
+    if (range<0) { return report_error("expected inclusive frame range; loop endpoint aliases frame zero"); }
+    let start=j.get_int(op,"start",-1); let end=j.get_int(op,"end",-1);
+    let weight=report_weight(op);
+    if (weight<0) { return report_error("weight must be in (0,1]"); }
+    let chain=chain_new(48);
+    chain.report_mode=true;
+    let rows=Json.Array();
+    let reason=chain.bake(d,op,rows,start,end,weight,true);
+    if (reason!="") { return report_error(reason); }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.ground.report/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    let frames=Json.Array();
+    var slip_max=0.0; var penetration_max=0.0; var contact_frames=0;
+    for i in 0..chain.slip_values.Len() {
+        let fr=start+i; let slip=chain.slip_values.Get(i); let pen=chain.penetration_values.Get(i);
+        slip_max=Math.Max(slip_max,slip); penetration_max=Math.Max(penetration_max,pen);
+        var unreachable=false;
+        for k in 0..chain.unreachable_frames.Len() {
+            if (chain.unreachable_frames.Get(k)==fr) { unreachable=true; }
+        }
+        let row=Json.Object();
+        Json.Set(row,"frame",j.idx(fr));
+        Json.Set(row,"contact",Json.FromBool(chain.contact_flags.Get(i)));
+        if (chain.contact_flags.Get(i)) { contact_frames+=1; }
+        Json.Set(row,"slip",Json.FromF64(slip));
+        Json.Set(row,"penetration",Json.FromF64(pen));
+        Json.Set(row,"residual",Json.FromF64(chain.frame_residuals.Get(i)));
+        Json.Set(row,"unreachable",Json.FromBool(unreachable));
+        if (chain.hip_enabled) { Json.Set(row,"hip_offset",j.xyz(chain.hip_deltas.Get(i))); }
+        Json.Push(frames,row);
+    }
+    Json.Set(out,"frames",frames);
+    Json.Set(out,"frame_count",j.idx(chain.slip_values.Len()));
+    Json.Set(out,"slip_max",Json.FromF64(slip_max));
+    Json.Set(out,"penetration_max",Json.FromF64(penetration_max));
+    Json.Set(out,"residual_max",Json.FromF64(chain.max_residual));
+    Json.Set(out,"contact_frames",j.idx(contact_frames));
+    let unreachable=Json.Array();
+    for i in 0..chain.unreachable_frames.Len() { Json.Push(unreachable,j.idx(chain.unreachable_frames.Get(i))); }
+    Json.Set(out,"unreachable_frames",unreachable);
+    Json.Set(out,"unreachable_count",j.idx(chain.unreachable_frames.Len()));
+    let intervals=Json.Array();
+    for i in 0..chain.contact_starts.Len() {
+        let row=Json.Object();
+        Json.Set(row,"start_frame",j.idx(chain.contact_starts.Get(i)));
+        Json.Set(row,"end_frame",j.idx(chain.contact_ends.Get(i)));
+        Json.Set(row,"height",Json.FromF64(chain.contact_heights.Get(i)));
+        Json.Push(intervals,row);
+    }
+    Json.Set(out,"contact_intervals",intervals);
+    var axis="y";
+    if (chain.profile_axis==0) { axis="x"; }
+    else if (chain.profile_axis==2) { axis="z"; }
+    Json.Set(out,"profile_axis",Json.FromString(axis));
+    let profile=Json.Array();
+    for i in 0..chain.profile_from.Len() {
+        let row=Json.Object();
+        Json.Set(row,"from",Json.FromF64(chain.profile_from.Get(i)));
+        Json.Set(row,"to",Json.FromF64(chain.profile_to.Get(i)));
+        Json.Set(row,"height",Json.FromF64(chain.profile_height.Get(i)));
+        Json.Push(profile,row);
+    }
+    Json.Set(out,"profile",profile);
+    let steps=Json.Array();
+    for i in 1..chain.profile_from.Len() {
+        let before=chain.profile_height.Get(i-1); let after=chain.profile_height.Get(i);
+        if (Math.Abs(after-before)>1e-9) {
+            let row=Json.Object();
+            Json.Set(row,"at",Json.FromF64(chain.profile_from.Get(i)));
+            Json.Set(row,"from_height",Json.FromF64(before));
+            Json.Set(row,"to_height",Json.FromF64(after));
+            Json.Set(row,"rise",Json.FromF64(after-before));
+            Json.Push(steps,row);
+        }
+    }
+    Json.Set(out,"steps",steps);
+    Json.Set(out,"step_count",j.idx(Json.Len(steps)));
+    let hip=Json.Object();
+    Json.Set(hip,"enabled",Json.FromBool(chain.hip_enabled));
+    var hip_bone="";
+    if (chain.hip_enabled && chain.hip_id>=0) { hip_bone=d.r.bones.Get(chain.hip_id).name; }
+    Json.Set(hip,"bone",Json.FromString(hip_bone));
+    let applied=Json.Array(); var max_offset=0.0;
+    for i in 0..chain.hip_applied.Len() {
+        if (chain.hip_applied.Get(i)) {
+            Json.Push(applied,j.idx(start+i));
+            max_offset=Math.Max(max_offset,v.vLen(chain.hip_deltas.Get(i)));
+        }
+    }
+    Json.Set(hip,"applied_frames",applied);
+    Json.Set(hip,"applied_count",j.idx(Json.Len(applied)));
+    Json.Set(hip,"max_offset",Json.FromF64(max_offset));
+    Json.Set(out,"hip_compensation",hip);
+    return out;
+}
+
+pub fn apply(d:doc.Document,data:json,op:json) -> string {
+    if (!d.animated()) { return "create a timeline first"; }
+    let name=j.text(op,"op");
+    if (name=="anim.match_ik") { return match_ik(d,data,op); }
+    if (!packs.safe_id(j.text(op,"id"))) { return "provide a fresh constraint layer id"; }
+    let old=Json.Get(data,"tracks"); let rows=Json.Array();
+    for i in 0..Json.Len(old) { Json.Push(rows,j.row(old,i)); }
+    if (name=="anim.match_fk") {
+        let err=match_fk(d,data,op,rows); if (err!="") { return err; }
+        Json.Set(data,"tracks",rows); return "";
+    }
+    if (Json.Len(Json.Get(data,"ik"))>0) { return "match live IK to FK first to avoid applying constraints twice"; }
+    let start=j.get_int(op,"start",-1); let end=j.get_int(op,"end",-1);
+    if (start<0 || end<start || end>d.frames() || (d.seq.clip.loop && end==d.frames())) { return "expected inclusive frame range; loop endpoint aliases frame zero"; }
+    var weight=1.0;
+    if (Json.Has(op,"weight")) {
+        if (!j.number(Json.Get(op,"weight"))) { return "expected numeric weight"; }
+        weight=Json.AsF64(Json.Get(op,"weight")); if (weight<=0 || weight>1) { return "weight must be in (0,1]"; }
+    }
+    var reason="";
+    if (name=="anim.spring") {
+        let solver=new Spring {ids:List.New(),samples:List.New(),previous:List.New(),current:List.New(),
+            centers:List.New(),radii:List.New(),sources:List.New()};
+        reason=solver.bake(d,op,rows,start,end,weight);
+    }
+    else if (name=="anim.pose" || name=="anim.clear_pose") { reason=pose_layers(d,op,rows,start,end,weight,name=="anim.clear_pose"); }
+    else if (name=="anim.chain_ik" || name=="anim.ground") {
+        let chain=chain_new(48);
+        reason=chain.bake(d,op,rows,start,end,weight,name=="anim.ground");
+    } else { reason=single(d,op,rows,name,start,end,weight); }
+    if (reason!="") { return reason; }
+    Json.Set(data,"tracks",rows); return "";
+}
+
+class Spring {
+    ids:List<int32>; samples:List<json>; previous:List<v.V3>; current:List<v.V3>;
+    centers:List<v.V3>; radii:List<float64>; sources:List<int32>;
+
+    // Project onto the intersection circle of the bone-length sphere and
+    // obstacle, not an unconstrained push that would stretch the chain.
+    fn collide(origin:v.V3,p:v.V3,r:float64,world:List<float64>) -> string {
+        let centers:List<v.V3> = List.New();
+        for k in 0..self.centers.Len() {
+            let c=self.centers.Get(k); let source=self.sources.Get(k);
+            if (source>=0) { centers.Push(rig.mat_apply(anim.mat_at(world,source),c)); }
+            else { centers.Push(v.v3(c.x,c.y,c.z)); }
+        }
+        for pass in 0..4 {
+            var hit=false;
+            for k in 0..centers.Len() {
+                let c=centers.Get(k); let radius=self.radii.Get(k);
+                if (v.vLen(v.vSub(c,p))>=radius-1e-9) { continue; }
+                let dir=v.vSub(c,origin); let d=v.vLen(dir);
+                if (d<1e-12 || d+r<radius) { return "collider contains the joint's entire reach"; }
+                let n=v.vMul(dir,1/d); let delta=v.vSub(p,origin);
+                var tangent=v.vNorm(v.vSub(delta,v.vMul(n,v.vDot(delta,n))));
+                if (v.vLen(tangent)<0.5) { tangent=v.vNorm(v.vCross(n,v.v3(1,0,0))); }
+                if (v.vLen(tangent)<0.5) { tangent=v.vNorm(v.vCross(n,v.v3(0,1,0))); }
+                let axial=(r*r+d*d-radius*radius)/(2*d);
+                let side=Math.Sqrt(Math.Max(0,r*r-axial*axial));
+                let q=v.vAdd(origin,v.vAdd(v.vMul(n,axial),v.vMul(tangent,side)));
+                p.set(q.x,q.y,q.z); hit=true;
+            }
+            if (!hit) { return ""; }
+        }
+        for k in 0..centers.Len() {
+            if (v.vLen(v.vSub(centers.Get(k),p))<self.radii.Get(k)-1e-8) { return "overlapping colliders did not converge"; }
+        }
+        return "";
+    }
+
+    fn bake(d:doc.Document,op:json,rows:json,start:int32,end:int32,w:float64) -> string {
+        let why=j.fields(op,"op id start end weight chain damping stiffness gravity substeps colliders"); if (why!="") { return why; }
+        let names=Json.Get(op,"chain"); let n=Json.Len(names);
+        if (Json.Type(names)!="array" || n<2 || n>32 || !j.vector(Json.Get(op,"gravity"),3) ||
+            !j.number(Json.Get(op,"damping")) || !j.number(Json.Get(op,"stiffness"))) {
+            return "expected 2..32 joints, gravity XYZ, damping and stiffness";
+        }
+        let steps=j.get_int(op,"substeps",0); let fps=d.fps();
+        let damping=Json.AsF64(Json.Get(op,"damping")); let stiffness=Json.AsF64(Json.Get(op,"stiffness"));
+        if (steps<1 || steps>16 || stiffness<0 || stiffness>1 || damping<0 || damping>1) { return "substeps 1..16, damping and stiffness in [0,1]"; }
+        let dt=1.0/(fps as float64*steps as float64);
+        let acceleration=v.vMul(j.point(Json.Get(op,"gravity")),dt*dt);
+        let initial=d.worlds(start);
+        for i in 0..n {
+            let id=d.r.index_of(j.text(names,j.at(i)));
+            if (id<0 || (i>0 && d.r.bones.Get(id).parent!=self.ids.Get(i-1))) { return "expected a direct joint chain"; }
+            self.ids.Push(id); self.samples.Push(Json.Array());
+            self.previous.Push(point(anim.mat_at(initial,id))); self.current.Push(point(anim.mat_at(initial,id)));
+        }
+        let spheres=Json.Get(op,"colliders");
+        if (Json.Has(op,"colliders") && (Json.Type(spheres)!="array" || Json.Len(spheres)>32)) { return "expected up to 32 sphere colliders"; }
+        if (Json.Len(spheres)>0 && (end-start+1)>8000000/(n*steps*Json.Len(spheres))) { return "spring collision budget exceeded"; }
+        for k in 0..Json.Len(spheres) {
+            let sphere=j.row(spheres,k);
+            if (j.fields(sphere,"bone center radius")!="" || !j.vector(Json.Get(sphere,"center"),3) ||
+                !j.number(Json.Get(sphere,"radius")) || Json.AsF64(Json.Get(sphere,"radius"))<=0) { return "invalid spring collider"; }
+            var id = -1;
+            if (Json.Has(sphere,"bone")) {
+                id=d.r.index_of(j.text(sphere,"bone")); if (id<0) { return "unknown collider bone"; }
+                var p=id;
+                while (p>=0) {
+                    if (p==self.ids.Get(0)) { return "collider cannot be driven by the spring"; }
+                    p=d.r.bones.Get(p).parent;
+                }
+            }
+            self.sources.Push(id); self.centers.Push(j.point(Json.Get(sphere,"center"))); self.radii.Push(Json.AsF64(Json.Get(sphere,"radius")));
+        }
+        for f in start..end+1 {
+            let world=d.worlds(f); let root=point(anim.mat_at(world,self.ids.Get(0)));
+            let old_root=self.current.Get(0);
+            if (f>start) {
+                for step in 1..steps+1 {
+                    self.current.Set(0,v.vLerp(old_root,root,step as float64/steps as float64));
+                    for i in 1..n {
+                        let anchor=self.current.Get(i-1); let p=self.current.Get(i);
+                        let segment=v.vSub(point(anim.mat_at(world,self.ids.Get(i))),point(anim.mat_at(world,self.ids.Get(i-1))));
+                        let length=v.vLen(segment);
+                        if (length<1e-10) { return "zero spring segment"; }
+                        let velocity=v.vMul(v.vSub(p,self.previous.Get(i)),1-damping);
+                        let free=v.vAdd(p,v.vAdd(velocity,acceleration));
+                        let goal=v.vLerp(free,v.vAdd(anchor,segment),stiffness);
+                        var direction=v.vNorm(v.vSub(goal,anchor)); if (v.vLen(direction)<0.5) { direction=v.vNorm(segment); }
+                        let q=v.vAdd(anchor,v.vMul(direction,length));
+                        if (self.centers.Len()>0) {
+                            let reason=self.collide(anchor,q,length,world);
+                            if (reason!="") { return reason+" at frame "+ToString(f); }
+                        }
+                        self.previous.Set(i,v.v3(p.x,p.y,p.z)); self.current.Set(i,q);
+                    }
+                }
+            }
+            var pm=parent(d.r,world,self.ids.Get(0));
+            for i in 0..n {
+                let id=self.ids.Get(i); let base=d.seq.clip.tracks.Get(id).keys.Get(f);
+                let original=anim.mat_at(world,id); var result=anim.mat_at(world,id);
+                if (i+1<n) {
+                    let before=v.vSub(point(anim.mat_at(world,self.ids.Get(i+1))),point(original));
+                    let after=v.vSub(self.current.Get(i+1),self.current.Get(i));
+                    if (v.vLen(before)<1e-10 || v.vLen(after)<1e-10) { return "collapsed spring segment"; }
+                    result=swing(original,before,after);
+                }
+                let angle=rotation(base); pose.euler(relative(pm,result),angle);
+                Json.Push(self.samples.Get(i),encoded(f,fps,base,angle,translation(base),w));
+                pm=result;
+            }
+        }
+        for i in 0..n {
+            let reason=layer(rows,j.text(op,"id")+"_"+ToString(i),j.text(names,j.at(i)),self.samples.Get(i)); if (reason!="") { return reason; }
+        }
+        return "";
+    }
+}
+
+// ---------- runtime constraint graph evaluation ----------
+
+fn graph_error(message:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(message));
+    return out;
+}
+
+fn pose_channel(pose:json, bone:string, name:string) -> float64 {
+    if (Json.Type(pose)!="object" || !Json.Has(pose,bone)) { return 0.0; }
+    let ch=Json.Get(pose,bone);
+    if (Json.Type(ch)!="object" || !Json.Has(ch,name)) { return 0.0; }
+    let raw=Json.Get(ch,name);
+    if (!j.number(raw)) { return 0.0; }
+    return Json.AsF64(raw);
+}
+
+fn rig_rest_worlds(r:rig.Rig) -> List<float64> {
+    let out:List<float64> = List.New();
+    for i in 0..r.count() {
+        let b=r.bones.Get(i);
+        let local=rig.mat_rot_t(0,0,0,rest(r,i));
+        if (b.parent>=0) {
+            let world=rig.mat_mul(anim.mat_at(out,b.parent),local);
+            for k in 0..16 { out.Push(world.Get(k)); }
+        } else {
+            for k in 0..16 { out.Push(local.Get(k)); }
+        }
+    }
+    return out;
+}
+
+fn worlds_from_lists(r:rig.Rig, rx:List<float64>, ry:List<float64>, rz:List<float64>,
+    tx:List<float64>, ty:List<float64>, tz:List<float64>) -> List<float64> {
+    let out:List<float64> = List.New();
+    for i in 0..r.count() {
+        let b=r.bones.Get(i);
+        let t=v.vAdd(rest(r,i),v.v3(tx.Get(i),ty.Get(i),tz.Get(i)));
+        let local=rig.mat_rot_t(rx.Get(i),ry.Get(i),rz.Get(i),t);
+        if (b.parent>=0) {
+            let world=rig.mat_mul(anim.mat_at(out,b.parent),local);
+            for k in 0..16 { out.Push(world.Get(k)); }
+        } else {
+            for k in 0..16 { out.Push(local.Get(k)); }
+        }
+    }
+    return out;
+}
+
+fn graph_descendant(r:rig.Rig, target:int32, source:int32) -> bool {
+    var p=source;
+    while (p>=0) {
+        if (p==target) { return true; }
+        p=r.bones.Get(p).parent;
+    }
+    return false;
+}
+
+fn valid_channel_list(arr:json) -> bool {
+    if (Json.Type(arr)!="array" || Json.Len(arr)<1 || Json.Len(arr)>6) { return false; }
+    let allowed=["rx","ry","rz","tx","ty","tz"];
+    let seen:List<string> = List.New();
+    for k in 0..Json.Len(arr) {
+        let item=j.row(arr,k);
+        if (Json.Type(item)!="string") { return false; }
+        let key=Json.AsString(item);
+        if (!allowed.Contains(key) || seen.Contains(key)) { return false; }
+        seen.Push(key);
+    }
+    return true;
+}
+
+fn graph_has_channel(node:json, key:string, fallback:bool) -> bool {
+    if (!Json.Has(node,"channels")) { return fallback; }
+    let arr=Json.Get(node,"channels");
+    for k in 0..Json.Len(arr) {
+        if (Json.AsString(j.row(arr,k))==key) { return true; }
+    }
+    return false;
+}
+
+fn graph_writes_rotation(node:json, kind:string) -> bool {
+    if (kind=="limit") { return Json.Has(node,"min"); }
+    if (kind=="aim") { return true; }
+    if (kind=="space" || kind=="parent") { return true; }
+    if (kind=="copy") { return graph_has_channel(node,"rx",true) || graph_has_channel(node,"ry",true) || graph_has_channel(node,"rz",true); }
+    if (kind=="follow") { return graph_has_channel(node,"rx",true) || graph_has_channel(node,"ry",true) || graph_has_channel(node,"rz",true); }
+    return false;
+}
+
+fn graph_writes_translation(node:json, kind:string) -> bool {
+    if (kind=="limit") { return Json.Has(node,"min_translation"); }
+    if (kind=="aim") { return false; }
+    if (kind=="space" || kind=="parent") { return true; }
+    if (kind=="copy") { return graph_has_channel(node,"tx",true) || graph_has_channel(node,"ty",true) || graph_has_channel(node,"tz",true); }
+    if (kind=="follow") { return graph_has_channel(node,"tx",false) || graph_has_channel(node,"ty",false) || graph_has_channel(node,"tz",false); }
+    return false;
+}
+
+fn graph_issue_node(conflicts:json, id:string, bone:string, order:int32, reason:string) {
+    let row=Json.Object();
+    Json.Set(row,"controller",Json.FromString(id));
+    Json.Set(row,"bone",Json.FromString(bone));
+    Json.Set(row,"order",j.idx(order));
+    Json.Set(row,"reason",Json.FromString(reason));
+    Json.Push(conflicts,row);
+}
+
+fn graph_dependency_cycle(count:int32, node_ok:List<bool>, node_enabled:List<bool>, node_bones:List<int32>,
+    node_source:List<int32>, from:int32, goal:int32, n:List<int32>) -> bool {
+    let visited:List<bool> = List.New();
+    for i in 0..n.Len() { visited.Push(false); }
+    let stack:List<int32> = List.New();
+    stack.Push(from);
+    while (stack.Len()>0) {
+        let cur=stack.Pop();
+        for k in 0..count {
+            if (!node_ok.Get(k) || !node_enabled.Get(k) || node_source.Get(k)<0) { continue; }
+            if (node_bones.Get(k)!=cur) { continue; }
+            let next=node_source.Get(k);
+            if (next==goal) { return true; }
+            for bi in 0..n.Len() {
+                if (n.Get(bi)==next && !visited.Get(bi)) {
+                    visited.Set(bi,true); stack.Push(next);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fn graph_validate(r:rig.Rig, graph:json) -> string {
+    let empty=Json.Object();
+    let res=evaluate_graph(r,empty,graph);
+    if (!Json.AsBool(Json.Get(res,"ok"))) { return Json.AsString(Json.Get(res,"error")); }
+    let conflicts=Json.Get(res,"conflicts");
+    if (Json.Len(conflicts)>0) {
+        let row=j.row(conflicts,0);
+        return "controller "+j.text(row,"controller")+": "+j.text(row,"reason");
+    }
+    return "";
+}
+
+// Evaluate a runtime constraint graph over a local pose snapshot. Nodes are
+// sorted by order (then declaration order); every controller has a localized
+// status and conflict entries name the responsible controller id.
+pub fn evaluate_graph(r:rig.Rig, pose_data:json, graph:json) -> json {
+    if (Json.Type(pose_data)!="object") { return graph_error("pose must be an object"); }
+    if (Json.Type(graph)!="object") { return graph_error("graph must be an object"); }
+    let bad=j.fields(graph,"schema nodes");
+    if (bad!="") { return graph_error(bad); }
+    if (!Json.Has(graph,"schema") || Json.Type(Json.Get(graph,"schema"))!="string" ||
+        Json.AsString(Json.Get(graph,"schema"))!="vbuilder.constraint-graph/1") {
+        return graph_error("expected schema vbuilder.constraint-graph/1");
+    }
+    if (!Json.Has(graph,"nodes") || Json.Type(Json.Get(graph,"nodes"))!="array" || Json.Len(Json.Get(graph,"nodes"))>256) {
+        return graph_error("nodes must be an array of at most 256 controllers");
+    }
+    let nodes=Json.Get(graph,"nodes");
+    let count=Json.Len(nodes);
+    let conflicts=Json.Array();
+    let ids:List<string> = List.New();
+    let kinds:List<string> = List.New();
+    let bone_ids:List<int32> = List.New();
+    let bone_names:List<string> = List.New();
+    let orders:List<int32> = List.New();
+    let weights:List<float64> = List.New();
+    let enabled:List<bool> = List.New();
+    let node_ok:List<bool> = List.New();
+    let reasons:List<string> = List.New();
+    let sources:List<int32> = List.New();
+    let spaces:List<string> = List.New();
+    let lower:List<v.V3> = List.New();
+    let upper:List<v.V3> = List.New();
+    let tlower:List<v.V3> = List.New();
+    let tupper:List<v.V3> = List.New();
+    let has_rot:List<bool> = List.New();
+    let has_trans:List<bool> = List.New();
+    let aim_source:List<bool> = List.New();
+    let aim_targets:List<v.V3> = List.New();
+    let aim_up:List<v.V3> = List.New();
+    let aim_bind:List<List<float64>> = List.New();
+    let offsets:List<List<float64>> = List.New();
+    let seen_ids:List<string> = List.New();
+    let rest_worlds=rig_rest_worlds(r);
+
+    for i in 0..count {
+        let item=j.row(nodes,i);
+        let fallback="nodes["+ToString(i)+"]";
+        let cid_text=j.text(item,"id");
+        var cid=fallback;
+        if (cid_text!="") { cid=cid_text; }
+        let kind=j.text(item,"type");
+        let bone_text=j.text(item,"bone");
+        var order=0; var w=1.0; var on=true;
+        if (Json.Type(item)=="object") {
+            if (Json.Has(item,"order") && j.integer(Json.Get(item,"order"),-1000,1000)) { order=j.get_int(item,"order",0); }
+            if (Json.Has(item,"weight") && j.number(Json.Get(item,"weight"))) { w=Json.AsF64(Json.Get(item,"weight")); }
+            if (Json.Has(item,"enabled") && Json.Type(Json.Get(item,"enabled"))=="bool") { on=Json.AsBool(Json.Get(item,"enabled")); }
+        }
+        ids.Push(cid); kinds.Push(kind); bone_names.Push(bone_text);
+        orders.Push(order); weights.Push(w); enabled.Push(on);
+        node_ok.Push(true); reasons.Push(""); sources.Push(-1); spaces.Push("local");
+        lower.Push(v.v3(0,0,0)); upper.Push(v.v3(0,0,0)); tlower.Push(v.v3(0,0,0)); tupper.Push(v.v3(0,0,0));
+        has_rot.Push(false); has_trans.Push(false); aim_source.Push(false); aim_targets.Push(v.v3(0,0,0));
+        aim_up.Push(v.v3(0,0,1)); aim_bind.Push(rig.mat_identity()); offsets.Push(rig.mat_identity());
+        var ok=true; var why="";
+        if (Json.Type(item)!="object") { ok=false; why="expected a controller object"; }
+        if (ok && (cid_text=="" || !packs.safe_id(cid_text))) { ok=false; why="id must be a valid controller name"; }
+        if (ok && seen_ids.Contains(cid_text)) { ok=false; why="duplicate controller id: "+cid_text; }
+        if (ok) { seen_ids.Push(cid_text); }
+        if (ok && kind!="parent" && kind!="follow" && kind!="aim" && kind!="limit" && kind!="copy" && kind!="space") {
+            ok=false; why="unknown node type: "+kind;
+        }
+        if (ok) {
+            var fields="id type bone order weight enabled";
+            if (kind=="limit") { fields+=" min max min_translation max_translation"; }
+            else if (kind=="copy") { fields+=" source space channels"; }
+            else if (kind=="aim") { fields+=" source target forward up local_up"; }
+            else if (kind=="space" || kind=="parent") { fields+=" source"; }
+            else if (kind=="follow") { fields+=" source channels"; }
+            let fe=j.fields(item,fields);
+            if (fe!="") { ok=false; why=fe; }
+        }
+        let bi=r.index_of(bone_text);
+        if (ok && bi<0) { ok=false; why="unknown target bone: "+bone_text; }
+        if (ok && Json.Has(item,"order") && !j.integer(Json.Get(item,"order"),-1000,1000)) { ok=false; why="order must be an integer from -1000 to 1000"; }
+        if (ok && Json.Has(item,"weight") && (!j.number(Json.Get(item,"weight")) || w<0.0 || w>1.0)) { ok=false; why="weight must be in [0,1]"; }
+        if (ok && Json.Has(item,"enabled") && Json.Type(Json.Get(item,"enabled"))!="bool") { ok=false; why="enabled must be boolean"; }
+        if (ok && kind=="limit") {
+            let has_min=Json.Has(item,"min"); let has_max=Json.Has(item,"max");
+            if (has_min!=has_max) { ok=false; why="rotation limit needs both min and max"; }
+            if (ok && has_min) {
+                if (!j.vector(Json.Get(item,"min"),3) || !j.vector(Json.Get(item,"max"),3)) { ok=false; why="expected XYZ angle limits"; }
+                else {
+                    let lo=j.point(Json.Get(item,"min")); let hi=j.point(Json.Get(item,"max"));
+                    if (lo.x>hi.x || lo.y>hi.y || lo.z>hi.z) { ok=false; why="inverted joint limits"; }
+                    else { lower.Set(i,lo); upper.Set(i,hi); has_rot.Set(i,true); }
+                }
+            }
+            let has_tmin=Json.Has(item,"min_translation"); let has_tmax=Json.Has(item,"max_translation");
+            if (ok && has_tmin!=has_tmax) { ok=false; why="translation limit needs both min_translation and max_translation"; }
+            if (ok && has_tmin) {
+                if (!j.vector(Json.Get(item,"min_translation"),3) || !j.vector(Json.Get(item,"max_translation"),3)) { ok=false; why="expected XYZ translation limits"; }
+                else {
+                    let lo=j.point(Json.Get(item,"min_translation")); let hi=j.point(Json.Get(item,"max_translation"));
+                    if (lo.x>hi.x || lo.y>hi.y || lo.z>hi.z) { ok=false; why="inverted translation limits"; }
+                    else { tlower.Set(i,lo); tupper.Set(i,hi); has_trans.Set(i,true); }
+                }
+            }
+            if (ok && !has_rot.Get(i) && !has_trans.Get(i)) { ok=false; why="limit requires rotation or translation bounds"; }
+        }
+        if (ok && (kind=="copy" || kind=="space" || kind=="parent" || kind=="aim" || kind=="follow")) {
+            let has_src=Json.Has(item,"source");
+            if (kind=="aim") {
+                if (has_src==Json.Has(item,"target")) { ok=false; why="choose aim target XYZ or source bone"; }
+            } else if (!has_src) { ok=false; why="source bone is required"; }
+            if (ok && has_src) {
+                let st=j.text(item,"source"); let si=r.index_of(st);
+                if (si<0 || si==bi) { ok=false; why="choose another source bone"; }
+                else {
+                    var local=true;
+                    if (kind=="copy") {
+                        let sp=j.text(item,"space"); if (sp=="world") { local=false; }
+                        else if (sp!="" && sp!="local") { ok=false; why="space must be local or world"; }
+                        spaces.Set(i,sp);
+                    } else if (kind=="aim") {
+                        local=false; aim_source.Set(i,true);
+                    }
+                    if (ok && !local && graph_descendant(r,bi,si)) { ok=false; why="world constraint would follow a descendant"; }
+                    if (ok) { sources.Set(i,si); }
+                }
+            }
+            if (ok && kind=="copy") {
+                if (Json.Has(item,"channels") && !valid_channel_list(Json.Get(item,"channels"))) { ok=false; why="expected 1..6 unique channels"; }
+            }
+            if (ok && kind=="follow") {
+                if (Json.Has(item,"channels") && !valid_channel_list(Json.Get(item,"channels"))) { ok=false; why="expected 1..6 unique channels"; }
+            }
+            if (ok && kind=="aim") {
+                if (!has_src) {
+                    if (!j.vector(Json.Get(item,"target"),3)) { ok=false; why="invalid aim target"; }
+                    else { aim_targets.Set(i,j.point(Json.Get(item,"target"))); }
+                }
+                if (ok) {
+                    if (!j.vector(Json.Get(item,"forward"),3) || !j.vector(Json.Get(item,"up"),3) || !j.vector(Json.Get(item,"local_up"),3)) {
+                        ok=false; why="supply local forward, local_up and world up";
+                    } else {
+                        aim_up.Set(i,j.point(Json.Get(item,"up")));
+                        let axes=basis(j.point(Json.Get(item,"forward")),j.point(Json.Get(item,"local_up")));
+                        if (!pose.rigid(axes,1e-6)) { ok=false; why="collinear local aim axes"; }
+                        else {
+                            let bind=relative(axes,rig.mat_identity());
+                            aim_bind.Set(i,bind);
+                        }
+                    }
+                }
+            }
+            if (ok && (kind=="parent" || kind=="space")) {
+                var offset=rig.mat_identity();
+                if (kind=="parent") {
+                    let si=sources.Get(i);
+                    offset=relative(anim.mat_at(rest_worlds,si),anim.mat_at(rest_worlds,bi));
+                }
+                offsets.Set(i,offset);
+            }
+        }
+        if (!ok) {
+            node_ok.Set(i,false); reasons.Set(i,why);
+            graph_issue_node(conflicts,cid,bone_text,order,why);
+        }
+        bone_ids.Push(bi);
+    }
+
+    // Order tie conflicts on the same bone and overlapping channel group.
+    let conflicted:List<bool> = List.New();
+    for i in 0..count { conflicted.Push(false); }
+    for i in 0..count {
+        if (!node_ok.Get(i) || !enabled.Get(i)) { continue; }
+        for k in i+1..count {
+            if (!node_ok.Get(k) || !enabled.Get(k)) { continue; }
+            if (bone_ids.Get(i)!=bone_ids.Get(k) || orders.Get(i)!=orders.Get(k)) { continue; }
+            let same_rot=graph_writes_rotation(j.row(nodes,i),kinds.Get(i)) && graph_writes_rotation(j.row(nodes,k),kinds.Get(k));
+            let same_trans=graph_writes_translation(j.row(nodes,i),kinds.Get(i)) && graph_writes_translation(j.row(nodes,k),kinds.Get(k));
+            if (same_rot || same_trans) {
+                conflicted.Set(i,true); conflicted.Set(k,true);
+                let why="same order writes overlapping channels on "+bone_names.Get(i);
+                graph_issue_node(conflicts,ids.Get(i),bone_names.Get(i),orders.Get(i),"order tie with "+ids.Get(k)+": "+why);
+                graph_issue_node(conflicts,ids.Get(k),bone_names.Get(k),orders.Get(k),"order tie with "+ids.Get(i)+": "+why);
+            }
+        }
+    }
+
+    // Dependency cycles across source/target edges are localized and skipped.
+    let cycle_skip:List<bool> = List.New();
+    for i in 0..count { cycle_skip.Push(false); }
+    for i in 0..count {
+        if (!node_ok.Get(i) || !enabled.Get(i) || sources.Get(i)<0) { continue; }
+        if (graph_dependency_cycle(count,node_ok,enabled,bone_ids,sources,sources.Get(i),bone_ids.Get(i),bone_ids)) {
+            cycle_skip.Set(i,true);
+            graph_issue_node(conflicts,ids.Get(i),bone_names.Get(i),orders.Get(i),"dependency cycle on controller "+ids.Get(i));
+        }
+    }
+
+    // Sort controller indices by order, stable by declaration.
+    let order_list:List<int32> = List.New();
+    for i in 0..count { order_list.Push(i); }
+    for a in 1..count {
+        let cur=order_list.Get(a); var b=a-1;
+        while (b>=0 && orders.Get(order_list.Get(b))>orders.Get(cur)) {
+            order_list.Set(b+1,order_list.Get(b)); b-=1;
+        }
+        order_list.Set(b+1,cur);
+    }
+
+    let rx:List<float64> = List.New();
+    let ry:List<float64> = List.New();
+    let rz:List<float64> = List.New();
+    let tx:List<float64> = List.New();
+    let ty:List<float64> = List.New();
+    let tz:List<float64> = List.New();
+    for i in 0..r.count() {
+        let name=r.bones.Get(i).name;
+        rx.Push(pose_channel(pose_data,name,"rx")); ry.Push(pose_channel(pose_data,name,"ry"));
+        rz.Push(pose_channel(pose_data,name,"rz")); tx.Push(pose_channel(pose_data,name,"tx"));
+        ty.Push(pose_channel(pose_data,name,"ty")); tz.Push(pose_channel(pose_data,name,"tz"));
+    }
+    let base_worlds=worlds_from_lists(r,rx,ry,rz,tx,ty,tz);
+    let controllers=Json.Array();
+    var applied=0;
+    for oi in 0..count {
+        let i=order_list.Get(oi);
+        let row=Json.Object();
+        Json.Set(row,"id",Json.FromString(ids.Get(i)));
+        Json.Set(row,"type",Json.FromString(kinds.Get(i)));
+        Json.Set(row,"bone",Json.FromString(bone_names.Get(i)));
+        Json.Set(row,"order",j.idx(orders.Get(i)));
+        Json.Set(row,"weight",Json.FromF64(weights.Get(i)));
+        Json.Set(row,"enabled",Json.FromBool(enabled.Get(i)));
+        Json.Set(row,"conflict",Json.FromBool(conflicted.Get(i)));
+        if (!node_ok.Get(i)) {
+            Json.Set(row,"status",Json.FromString("error"));
+            Json.Set(row,"reason",Json.FromString(reasons.Get(i)));
+        } else if (!enabled.Get(i)) {
+            Json.Set(row,"status",Json.FromString("disabled"));
+        } else if (cycle_skip.Get(i)) {
+            Json.Set(row,"status",Json.FromString("conflict"));
+            Json.Set(row,"reason",Json.FromString("dependency cycle"));
+        } else {
+            let b=bone_ids.Get(i);
+            let w=weights.Get(i);
+            let kind=kinds.Get(i);
+            let item=j.row(nodes,i);
+            var drx=rx.Get(b); var dry=ry.Get(b); var drz=rz.Get(b);
+            var dtx=tx.Get(b); var dty=ty.Get(b); var dtz=tz.Get(b);
+            var failed=false; var fail_why="";
+            if (w>0.0) {
+                if (kind=="limit") {
+                    if (has_rot.Get(i)) {
+                        let lo=lower.Get(i); let hi=upper.Get(i);
+                        drx=clamp(drx,lo.x,hi.x); dry=clamp(dry,lo.y,hi.y); drz=clamp(drz,lo.z,hi.z);
+                    }
+                    if (has_trans.Get(i)) {
+                        let lo=tlower.Get(i); let hi=tupper.Get(i);
+                        dtx=clamp(dtx,lo.x,hi.x); dty=clamp(dty,lo.y,hi.y); dtz=clamp(dtz,lo.z,hi.z);
+                    }
+                } else if (kind=="follow") {
+                    let si=sources.Get(i);
+                    if (graph_has_channel(item,"rx",true)) { drx=pose.near(rx.Get(b),rx.Get(si)); }
+                    if (graph_has_channel(item,"ry",true)) { dry=pose.near(ry.Get(b),ry.Get(si)); }
+                    if (graph_has_channel(item,"rz",true)) { drz=pose.near(rz.Get(b),rz.Get(si)); }
+                    if (graph_has_channel(item,"tx",false)) { dtx=tx.Get(si); }
+                    if (graph_has_channel(item,"ty",false)) { dty=ty.Get(si); }
+                    if (graph_has_channel(item,"tz",false)) { dtz=tz.Get(si); }
+                } else {
+                    let world=worlds_from_lists(r,rx,ry,rz,tx,ty,tz);
+                    let old=anim.mat_at(world,b);
+                    let parent_index=r.bones.Get(b).parent;
+                    var pm=rig.mat_identity();
+                    if (parent_index>=0) { pm=anim.mat_at(world,parent_index); }
+                    let si=sources.Get(i);
+                    if (kind=="copy" && spaces.Get(i)!="world") {
+                        if (graph_has_channel(item,"rx",true)) { drx=pose.near(rx.Get(b),rx.Get(si)); }
+                        if (graph_has_channel(item,"ry",true)) { dry=pose.near(ry.Get(b),ry.Get(si)); }
+                        if (graph_has_channel(item,"rz",true)) { drz=pose.near(rz.Get(b),rz.Get(si)); }
+                        if (graph_has_channel(item,"tx",true)) { dtx=tx.Get(si); }
+                        if (graph_has_channel(item,"ty",true)) { dty=ty.Get(si); }
+                        if (graph_has_channel(item,"tz",true)) { dtz=tz.Get(si); }
+                    } else {
+                        var target=rig.mat_identity();
+                        var is_aim=false;
+                        if (kind=="aim") {
+                            var direction=aim_targets.Get(i);
+                            if (aim_source.Get(i)) { direction=point(anim.mat_at(world,si)); }
+                            let look=basis(v.vSub(direction,point(old)),aim_up.Get(i));
+                            if (!pose.rigid(look,1e-6)) {
+                                failed=true; fail_why="singular aim at controller "+ids.Get(i);
+                            } else {
+                                target=rig.mat_mul(look,aim_bind.Get(i));
+                                for kk in 12..15 { target.Set(kk,old.Get(kk)); }
+                                is_aim=true;
+                            }
+                        } else if (kind=="space") {
+                            let offset=relative(anim.mat_at(base_worlds,si),anim.mat_at(base_worlds,b));
+                            target=rig.mat_mul(anim.mat_at(world,si),offset);
+                        } else if (kind=="parent") {
+                            target=rig.mat_mul(anim.mat_at(world,si),offsets.Get(i));
+                        } else {
+                            target=anim.mat_at(world,si);
+                        }
+                        if (!failed) {
+                            let desired=relative(pm,target);
+                            var e=v.v3(0,0,0); pose.euler(desired,e);
+                            let dt=v.vSub(point(desired),rest(r,b));
+                            if (kind=="copy") {
+                                if (graph_has_channel(item,"rx",true)) { drx=pose.near(rx.Get(b),e.x); }
+                                if (graph_has_channel(item,"ry",true)) { dry=pose.near(ry.Get(b),e.y); }
+                                if (graph_has_channel(item,"rz",true)) { drz=pose.near(rz.Get(b),e.z); }
+                                if (graph_has_channel(item,"tx",true)) { dtx=dt.x; }
+                                if (graph_has_channel(item,"ty",true)) { dty=dt.y; }
+                                if (graph_has_channel(item,"tz",true)) { dtz=dt.z; }
+                            } else {
+                                drx=pose.near(rx.Get(b),e.x); dry=pose.near(ry.Get(b),e.y); drz=pose.near(rz.Get(b),e.z);
+                                dtx=dt.x; dty=dt.y; dtz=dt.z;
+                            }
+                        }
+                    }
+                }
+            }
+            if (failed) {
+                Json.Set(row,"status",Json.FromString("error"));
+                Json.Set(row,"reason",Json.FromString(fail_why));
+                graph_issue_node(conflicts,ids.Get(i),bone_names.Get(i),orders.Get(i),fail_why);
+            } else {
+                if (w>=1.0-1e-12) {
+                    rx.Set(b,drx); ry.Set(b,dry); rz.Set(b,drz);
+                    tx.Set(b,dtx); ty.Set(b,dty); tz.Set(b,dtz);
+                } else if (w>0.0) {
+                    if (kind=="limit") {
+                        rx.Set(b,rx.Get(b)+(drx-rx.Get(b))*w); ry.Set(b,ry.Get(b)+(dry-ry.Get(b))*w); rz.Set(b,rz.Get(b)+(drz-rz.Get(b))*w);
+                    } else {
+                        let ar=rx.Get(b)+(pose.near(rx.Get(b),drx)-rx.Get(b))*w;
+                        let br=ry.Get(b)+(pose.near(ry.Get(b),dry)-ry.Get(b))*w;
+                        let cr=rz.Get(b)+(pose.near(rz.Get(b),drz)-rz.Get(b))*w;
+                        rx.Set(b,ar); ry.Set(b,br); rz.Set(b,cr);
+                    }
+                    tx.Set(b,tx.Get(b)+(dtx-tx.Get(b))*w); ty.Set(b,ty.Get(b)+(dty-ty.Get(b))*w); tz.Set(b,tz.Get(b)+(dtz-tz.Get(b))*w);
+                }
+                Json.Set(row,"status",Json.FromString("applied"));
+                applied+=1;
+            }
+        }
+        Json.Push(controllers,row);
+    }
+
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.constraint-graph.result/1"));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    let out_pose=Json.Object();
+    let chans=["rx","ry","rz","tx","ty","tz"];
+    for i in 0..r.count() {
+        let ch=Json.Object();
+        Json.Set(ch,"rx",Json.FromF64(rx.Get(i))); Json.Set(ch,"ry",Json.FromF64(ry.Get(i))); Json.Set(ch,"rz",Json.FromF64(rz.Get(i)));
+        Json.Set(ch,"tx",Json.FromF64(tx.Get(i))); Json.Set(ch,"ty",Json.FromF64(ty.Get(i))); Json.Set(ch,"tz",Json.FromF64(tz.Get(i)));
+        Json.Set(out_pose,r.bones.Get(i).name,ch);
+    }
+    Json.Set(out,"pose",out_pose);
+    Json.Set(out,"controllers",controllers);
+    Json.Set(out,"applied",j.idx(applied));
+    Json.Set(out,"conflicts",conflicts);
+    return out;
+}
+
+pub fn evaluate_doc_graph(d:doc.Document, graph:json, frame:int32) -> json {
+    if (!d.animated()) { return graph_error("create a timeline first"); }
+    if (frame<0 || frame>d.frames()) { return graph_error("frame outside take"); }
+    let pose=Json.Object();
+    let t=doc.frame_time(frame,d.fps());
+    for i in 0..d.r.count() {
+        let bone=d.r.bones.Get(i).name;
+        let k=anim.sample(d.seq.clip,bone,t);
+        let ch=Json.Object();
+        Json.Set(ch,"rx",Json.FromF64(k.rx)); Json.Set(ch,"ry",Json.FromF64(k.ry)); Json.Set(ch,"rz",Json.FromF64(k.rz));
+        Json.Set(ch,"tx",Json.FromF64(k.tx)); Json.Set(ch,"ty",Json.FromF64(k.ty)); Json.Set(ch,"tz",Json.FromF64(k.tz));
+        Json.Set(pose,bone,ch);
+    }
+    let out=evaluate_graph(d.r,pose,graph);
+    Json.Set(out,"frame",j.idx(frame));
+    return out;
+}

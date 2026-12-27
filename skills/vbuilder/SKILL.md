@@ -1,34 +1,83 @@
 ---
 name: vbuilder
-description: Build, debug and verify parametric 3D models in pure-Wang vbuilder using the vbuilder-pipe language (.vbuilder files with explicit |> pipelines and check assertions), inspect geometry/topology, trace pipeline stages, render PNG previews and export GLB/OBJ/STL/PLY via vbuilder CLI or MCP.
+description: Build, debug and verify parametric 3D models in pure-Wang vbuilder using the vbuilder-pipe language (.vbuilder files with explicit |> pipelines and check assertions), inspect geometry/topology, trace pipeline stages, render PNG previews and export GLB/glTF, static FBX/DAE/USDA/OBJ/STL/PLY or BVH motion via vbuilder CLI or MCP.
 ---
 
 # vbuilder skill
 
+## Tool-first mode and visual stop rule
+
+- For [films](../../docs/film.md), use `film check` → `sample` → `audit`, then `frame --frame 0` only. The preview receipt is not an approval. Stop for independent review before `film reel|render|assemble` with the exact film digest and preview. Use `film verify --against` plus the published SHA-256; do not claim decoding from index checks. MCP `film` is read-only. Use non-character QA fixtures during the art hold.
+- [Surface fitting](../../docs/surface.md): use `agent map` before `mesh.wrap`, `uv.transfer` or skin/shape transfer. Pin `surface.expect_sha256`; do not resolve disconnected ties automatically. Verify `unchanged_surface`, `strain` and `clearance` over inclusive frame ranges, using explicit units and tolerances. These numerical checks require no visual output.
+- [GLB / glTF intake](../../docs/skin-import.md): `agent import ASSET --dry-run --json` (or read-only MCP) before `--expect-source SHA -o NEW.vproject`. Check joint and part maps, inferred tails, source IDs, clip index, pose errors and open surfaces. Require caller-approved explicit `--buffers` paths for .bin and consent to `--drop-appearance`. Do not assume complete scene import or retained live drivers. Output `agent bake` to new .glb or .gltf.
+- [Morph retakes](../../docs/morph.md): `shape.correct` with fresh name, frame, original vertex IDs and absolute posed positions isolates one frame; `shape.pose_set` changes an active target, `mesh.pose_set` changes rest geometry. Protect other shapes and frames, assert `unchanged_vertex` across neighbouring ranges. Compare effective weights with `agent sample`, check decoded deltas via `agent bake` and bound `--max-morph-targets` / `--max-morph-bytes` in delivery.
+- Prefer [agent](../../docs/agent.md) for cross-domain repairs: inspect the full revision, probe original IDs, sample the pose, plan small `vbuilder.agent-edit/1` operations with limits, protect and numeric checks. Dry-run, inspect the diff, then publish a **new** .vproject. Never bypass stale hashes, binding locks or first-frame review. Use `mesh.pose_set` or `skin.solve` for measured targets; verify game GLB with `agent bake` only after required review. The MCP `agent` tool is read-only/dry-run.
+
+- The current character is on hold. Do not model, generate new views or run character regressions until the user resumes that work. For core changes use `pwsh -NoProfile -File scripts/build.ps1 -SkipTests`, `scripts/test-editor-core.ps1` and targeted non-rendering Wang checks.
+- On resumption, identify one independent target, match the camera, and inspect **one** image before continuing. [First-frame procedure](../../docs/art-review.md). Check silhouette, proportions, face, garment construction and shading with Wipe/Ghost. Never self-sign an approval. Stop at mismatch, rejection, missing evidence or stale input. Do not use the model's own GLB as its target. No automated `--sequence`, `-ReviewedFixture` or bulk baking.
+- Use [region](../../docs/region.md) probe → dry-run → new-file apply, with both hashes and a selection budget. Use `sculpt_region` for connected/mirrored moves, scaling, inflation or smoothing. Check untouched vertices, other parts and UVs. Use [timeline](../../docs/timeline.md) sample → key --dry-run → new take for isolated joint corrections. `E_SPILL` means inspect dependencies, not silently widen the budget. [IK](../../docs/ik.md) solves after key layers. Only after visual approval use [delivery](../../docs/delivery.md) audit/compare. Technical parity is not a likeness judgment.
+
+## Blender projects (original read-only, native static copy editable)
+- For `.blend` or `.blend1`, run `vbuilder-cli inspect FILE.blend --json` first (or MCP inspect). Read `blend` and `W_BLEND_STATIC`: no rigs, evaluated modifiers, actions, node shaders, external resources or visibility filtering. Never execute embedded code or call Blender/bpy. Request an uncompressed copy on a compression error.
+- For editing: `project import FILE.blend --dry-run --json`, inspect `mapping`, `open_surfaces`, `repair_required`, select via `--scene`, `--collection` and repeatable `--object`, then `project import FILE.blend -o NEW.vproject --expect-source SHA256 --json`. Use the returned entry for region/patch edits, not the original. Keep `#@vmesh1` records intact. Run project check and build --no-render. Opt in to `--allow-open` only for intended open surfaces.
+- Convert only to a separate path: `vbuilder-cli convert FILE.blend -o build/extract.glb --json`. Use `--no-strict` only for intentionally open surfaces. Do not confuse direct preview with import, or an editable static copy with Blender rig/animation parity. See [scope](../../docs/blend.md).
+
+## Project workflow first
+
+- Use [project status](../../docs/project-flow.md) or MCP `project_status` before editing. Distinguish discovery, explicit `--check`, optional review and actual exports. Do not run the action list automatically. `project compose NEW.vproject --entry SCENE [--views JOB --timeline TAKE --review REVIEW] --dry-run` plans links without generating templates. Paths inside the manifest are relative.
+- `referenceViews` is optional. `views inspect P.vproject` and `views compare P.vproject` use the linked inputs; the latter reads the project's active entry, no refitting. MCP `views_inspect` and `views_compare` cannot write files.
+
+## Reference tools (only when production is requested)
+
+- Read [views](../../docs/views.md). Start headless with `views inspect INPUT --json`. Record source, crop, frame, and fingerprint. A generated view must be tagged `source: generated` in the manifest, not scored as an observation. Do not infer hidden geometry as fact.
+- For a new subject: one optional `views sheet`, then `views build --dry-run` on the **same inputs** with `--expect`; only publish a new scene on request. For an existing scene start with `views compare INPUT --model SCENE`; no refitting, no write by default. Compare named windows and unfitted holdouts. Use `--focus PART` to measure a front crop or get one depth-relief PNG instead of an overview. Check clipping, gaps, mask hits and unobserved regions before interpreting IoU. For local work, copy a hit's `probe` into the region recipe, query with the reported `source_sha256`, then add the intended delta explicitly. Re-measure. Do not use GitHub findings as mandatory edits.
+- `views texture ... --dry-run` measures atlas coverage. Explicit `-o NEW.glb` produces a static projection draft only, not a skinned deliverable. Stop at the first incorrect view.
+
+## Character work
+
+- Keep **Lune** as the full-size official hero. Read [anime-character](../anime-character/SKILL.md) and [the handoff contract](../../docs/lune.md) before changing its style or rig.
+- `atelier("lune_head_porcelain")` is a closed mm layer. Preserve pattern IDs in [the source](../../examples/characters/lune.vbuilder); no external file lookup is permitted. Never replace Lune with the optional `--preset chibi`.
+- Verify with `vbuilder-cli verify examples/characters/lune.vbuilder --scene --json`. Use `anim bake` rather than static `eval` to export the skin and motions.
+
 ## Binary lookup
 
-- Prefer `build/bin/vbuilder` in the repo. From BlackEngine it is `../vbuilder/build/bin/vbuilder`.
-- Platforms: **Windows (x86_64) and macOS (arm64) only** (v0.2.0+). Release zip contains a single pure AOT binary (~0.38 MB zip; ~1 MB Win exe). Do not build, cross-compile or test Linux targets. Ubuntu 24.04 LTS is only the floor if someone self-builds on Linux.
-- Build if missing: `pwsh -NoProfile -File ./scripts/build.ps1` (CLI is **pure AOT by default** — zero plugins, no C runtime/toolchain dependency, Go `CGO_ENABLED=0`-style cross-compile). `-Plugins` builds optional Hybrid AOT for plugin experiments; `-WithGui` builds optional deferred Metal/DX12 GUI (`wang-gui`).
-- Editor subcommands: `vbuilder fmt <file|-> [--check|--write]`, `vbuilder symbols <file|-> [--json]`, `vbuilder lsp --stdio`.
+- For automation, prefer `build/bin/vbuilder-cli` in the repo. Never start the desktop for headless calls.
+- PowerShell 7: `pwsh -NoProfile -File ./scripts/build.ps1` builds native `vbuilder` (desktop) and `vbuilder-cli`. Use `-CliOnly` for just the headless tool. Windows x64 and macOS arm64 only.
+- `vbuilder path.vproject` opens the first scene/model. Auto Save defaults on (1.2 s); don't use a shared live file for tests. Capture via `vbuilder --lang en --keymap vbuilder --anim walk --time 0.28 --capture build/walk.bmp --json`.
+- Explicit, trusted Wang automation only: `vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json` or `vbuilder --run examples/studio_camera.wang`. Never execute arbitrary code while inspecting projects. `.vproject` is JSON, not code.
+- Editor subcommands: `vbuilder-cli fmt <file|-> [--check|--write]`, `vbuilder-cli symbols <file|-> [--json]`, `vbuilder-cli lsp --stdio`.
 - Project workflow (`project` or `init` shortcut):
-  - `vbuilder project init <dir> [--name N] [--force] --json` -> scaffolds `vbuilder.project/1` (`vbuilder.project.json`, `models/prop.vbuilder`, `scenes/main.vbuilder`, `assets/external.json`, `scripts/fetch-assets.ps1`, etc.).
-  - `vbuilder project check <dir> [--include-external] [--external-dir DIR] --json` -> batch `verify` + external model audit (`min_faces`, `require_watertight`).
-  - `vbuilder project build <dir> [--out DIR] [--no-render] [--size WxH] --json` -> batch GLB export + round-trip `inspect` + PNG previews.
+  - `vbuilder-cli project init <dir|file.vproject> [--name N] [--force] --json` -> scaffolds `vbuilder.project/1` (`project.vproject`, `models/prop.vbuilder`, `scenes/main.vbuilder`, `assets/external.json`, `scripts/fetch-assets.ps1`, etc.).
+  - `vbuilder-cli project check <dir|file.vproject> [--include-external] [--external-dir DIR] --json` -> batch `verify` + external model audit (`min_faces`, `require_watertight`).
+  - `vbuilder-cli project build <dir|file.vproject> [--out DIR] [--no-render] [--size WxH] --json` -> batch GLB export + round-trip `inspect` + PNG previews.
   - Fetch external test models (anime character GLB, level blockout GLB, highpoly stress GLB, level blockout OBJ, intentional open-sheet negative OBJ) with `pwsh scripts/fetch-assets.ps1 -Json` into `.cache/assets/` (cached by SHA-256, supports `-Only`, `-VerifyOnly`, `-Offline`, `-IncludeBundle`, `-Retries`; never commit binary models outside `demo/`).
-  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `anime-character.glb` / `level-blockout.glb` immediately without downloading external packs.
-- Always run `vbuilder spec` first for the machine spec; read `docs/spec.md` for the full
+  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `lune.glb` / `level-blockout.glb` immediately without downloading external packs.
+- Always run `vbuilder-cli spec` first for the machine spec; read `docs/spec.md` for the full
   reference.
+
+## Studio and handoff
+
+- Keep agent checks headless: `pwsh -NoProfile -File scripts/test-studio-cli.ps1` and
+  `pwsh -NoProfile -File scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder-cli -SkipGui -SkipGitFixture`.
+  Use desktop captures for English UX acceptance only. First interactive launch selects controls.
+- Isolate VBUILDER_HOME under build/ for tests. Inspect bindings with
+  `vbuilder-cli studio resolve --lang en --keymap blender --key G --json`.
+  `studio template locale|keymap|motion` exports JSON; never change a user's choices or
+  remove a pack without permission. See [pack contracts](../../docs/spec.md#studio-data-contracts).
+- `vbuilder-cli anim names --json` lists 128 built-ins and installed motion packs.
+  Prefer GLB or glTF + BIN for skinned characters; BVH takes one clip only.
+  For a static asset, try `vbuilder-cli export examples/bracket.vbuilder --target godot --out build/part.gltf --json`.
+  Deliver every path in written. Do not advertise a full FBX pipeline: ASCII mesh export only.
 
 ## Core loop
 
 1. Write a `.vbuilder` script.
-2. `vbuilder verify part.vbuilder --json` — built-in checks + every script `check`.
-3. `vbuilder eval part.vbuilder --json` — inspect `parts` and `warnings`.
-4. `vbuilder eval part.vbuilder --render build/preview.png --view quad` — preview.
-5. On failure: `vbuilder trace part.vbuilder --dump-dir build/trace`; bisect with
+2. `vbuilder-cli verify part.vbuilder --json` — built-in checks + every script `check`.
+3. `vbuilder-cli eval part.vbuilder --json` — inspect `parts` and `warnings`.
+4. `vbuilder-cli eval part.vbuilder --render build/preview.png --view quad` — preview.
+5. On failure: `vbuilder-cli trace part.vbuilder --dump-dir build/trace`; bisect with
    `--until-stage N`.
-6. Final export: `vbuilder eval part.vbuilder --out assets/model.glb`.
+6. Final export: `vbuilder-cli eval part.vbuilder --out assets/model.glb`.
 
 Multi-part assemblies: select all `part` parts with `--scene` (verify + eval + trace).
 
@@ -77,6 +126,7 @@ check max_tris=3000
 | `gear(teeth, module, height, bore=0)` | basic trapezoidal profile gear; verify before use |
 | `rounded_box(width, depth, height, radius, segments=2)` | alias `bevel_box`; beveled/rounded box |
 | `revolve(profile, segments=32)` | alias `lathe`; `profile=[(r,z), ...]` bottom→top around +Z |
+| `profile_loft(sections, segments=48, pins=[])` | increasing (Z, Xmin, Xmax, Ymin, Ymax); optional (X, Z, target Y, radius) front pins |
 | `sweep(profile, path)` | alias `tube`; closed 2D profile swept along 3D polyline |
 
 ### Operators (pipe stage or function call)
@@ -138,18 +188,29 @@ Queries: `volume(m)`, `area(m)`, `tris(m)`.
 - `docs/mcp.md` — MCP protocol and tool tables
 - `skills/vbuilder/scenes.md` — practical part recipes with verification commands
 
-### Blender-style add-ons (`vbuilder addon`)
+### Blender-style add-ons (`vbuilder-cli addon`)
 
 Bundled native `.wang` add-ons in `examples/addons/` with category/panel/hotkey metadata:
 `quick_hardsurface`, `blender_lod_chain`, `blender_character_sockets`, `blender_modifier_stack`.
 
 ```powershell
-vbuilder addon list --json
-vbuilder addon catalog --json
-vbuilder plugin grant quick_hardsurface script:eval,log   # consent is never auto-granted
-vbuilder addon run quick_hardsurface --args '{"width":80}' --json
+vbuilder-cli addon list --json
+vbuilder-cli addon catalog --json
+vbuilder-cli plugin grant quick_hardsurface script:eval,log   # consent is never auto-granted
+vbuilder-cli addon run quick_hardsurface --args '{"width":80}' --json
 ```
 
 MCP tools: `addon_list`, `addon_catalog`, `addon_info`, `addon_run` + add-on-contributed
 `mcpTools`. GUI **Plug** tab lists every add-on with its hotkey and runs it on click.
 See [docs/addons.md](../../docs/addons.md) and [docs/blender-comparison.md](../../docs/blender-comparison.md).
+
+## Editing copies and project revisions
+
+- Distinguish `project import MODEL.glb --static` / OBJ from skinned intake. Preserve originals. Inspect [component indices](../../docs/component-tools.md) before editing. Use [guarded plans](../../docs/agent.md) with `base_sha256` and `--expect-plan` from the preview. Do not bypass protected sets or assume topology IDs survive edits.
+- [Project workflow](../../docs/project-flow.md): respect `activeScene` and per-asset links. Use the same planning options on status/check/build; inspect `project build --dry-run` for collisions and use an independent outDir for subsets. Restore/merge to a new directory, not a live project. Use [static budget](../../docs/delivery.md) for estimated expansion, not as proof of external engine compatibility.
+
+## Discovery and local-only tools
+
+Use `agent spec` → `result.requests` for allowed query fields. [Scene measurement and edits](../../docs/agent.md#scene-editing-and-measurements) use world-space author units. Inspect `--rig` separately from `--part NAME --attributes JSON`. Static export is not an animated bake. For external glTF snapshots, use `project import --static --buffers JSON` with caller-selected BINs only. Prefer [asset lookup](../../docs/assets.md) to directory scans. [View fusion](../../docs/view-tools.md) requires the same fingerprint and settings for publication. [Viewport](../../docs/viewport.md), geometry and [delivery](../../docs/delivery.md) diagnostics are not visual approval. Use `studio extensions` for local preflight only. Never include source text, logs or version details in `studio repro` without an explicit selection.
+
+For cancellable exports use `project build ... --job ID`; query `project progress OUT_DIR ID`. Cancellation is a request, not a rollback claim. Only a canceled checkpoint with unchanged inputs can be continued under a fresh ID. Keep destructive model edits separate from [proxy following](../../docs/surface-bind.md) and [geometry diagnostics](../../docs/geometry.md).

@@ -1,0 +1,792 @@
+// vbuilder.binding/1 stores the bind pose in author units, with one explicit
+// row per original vertex (not per UV split / exported vertex). It is NOT the
+// legacy per-object GameAnim motion file. No imported code or plugin execution.
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "EditJson.wang" as j;
+import "SkinWeights.wang" as weights;
+import "SkinBuffer.wang" as buffer;
+import "MeshSnapshot.wang" as snap;
+import "FsUtil.wang" as files;
+import binary;
+import binary_float;
+import "Morph.wang" as morph;
+
+// Material and corner UV edits don't change a bind. Positions, winding, vertex
+// order and index order do. Authored edits update this digest transactionally.
+pub fn geometry(m:core.Mesh) -> string {
+    let size=8+24*(m.vcount() as int64)+4*(m.tris.Len() as int64);
+    if (size>268435456) { return ""; }
+    let b=Bytes.New(size as int32);
+    binary.write_le(b,0,4,m.vcount() as int64); binary.write_le(b,4,4,m.tcount() as int64);
+    var p=8;
+    for i in 0..m.vcount() {
+        binary_float.write_float64_le(b,p,m.x.Get(i));
+        binary_float.write_float64_le(b,p+8,m.y.Get(i));
+        binary_float.write_float64_le(b,p+16,m.z.Get(i));
+        p+=24;
+    }
+    for i in 0..m.tris.Len() { binary.write_le(b,p,4,m.tris.Get(i) as int64); p+=4; }
+    return Crypto.Sha256Hex(snap.hex_bytes(b));
+}
+
+pub fn parent_name(r:rig.Rig,b:rig.Bone) -> string {
+    if (b.parent<0) { return ""; }
+    return r.bones.Get(b.parent).name;
+}
+
+pub fn bones(r:rig.Rig) -> json {
+    let rows=Json.Array();
+    for i in 0..r.count() {
+        let b=r.bones.Get(i); let row=Json.Object();
+        Json.Set(row,"name",Json.FromString(b.name));
+        if (b.parent>=0) { Json.Set(row,"parent",Json.FromString(parent_name(r,b))); }
+        Json.Set(row,"head",j.xyz(b.head)); Json.Set(row,"tail",j.xyz(b.tail));
+        Json.Push(rows,row);
+    }
+    return rows;
+}
+
+pub fn document(r:rig.Rig,parts:List<core.Mesh>,unit:string) -> json {
+    let doc=Json.Object(); let skins=Json.Array();
+    Json.Set(doc,"schema",Json.FromString("vbuilder.binding/1"));
+    Json.Set(doc,"unit",Json.FromString(unit));
+    Json.Set(doc,"kind",Json.FromString(r.kind));
+    Json.Set(doc,"bones",bones(r));
+    for i in 0..parts.Len() {
+        let m=parts.Get(i); let s=r.skins.Get(i);
+        let item=Json.Object(); let rows=Json.Array(); let locks=Json.Array();
+        Json.Set(item,"part",Json.FromString(m.name));
+        Json.Set(item,"geometry_sha256",Json.FromString(geometry(m)));
+        var bone = -1;
+        if (s.weights.Len()>0) { bone=s.weights.Get(0).a; }
+        for k in 0..s.weights.Len() {
+            let w=s.weights.Get(k);
+            if (w.a!=bone || w.wa!=1 || w.wb>0 || w.wc>0 || w.wd>0) { bone = -1; }
+            if (s.locks.Get(k)) { Json.Push(locks,j.idx(k)); }
+        }
+        if (bone>=0) {
+            Json.Set(item,"rigid",Json.FromString(r.bones.Get(bone).name));
+        } else if (s.weights.Len()>=32 && buffer.uniform(s)) {
+            Json.Set(item,"uniform",weights.encode(r,s.weights.Get(0)));
+        } else if (s.weights.Len()>=4096 && s.weights.Len()<=1600000) {
+            Json.Set(item,"packed",buffer.encode(r,s));
+        } else {
+            for k in 0..s.weights.Len() { Json.Push(rows,weights.encode(r,s.weights.Get(k))); }
+            Json.Set(item,"rows",rows);
+        }
+        if (Json.Len(locks)>0) { Json.Set(item,"locked",locks); }
+        Json.Push(skins,item);
+    }
+    Json.Set(doc,"skins",skins);
+    if (r.shapes.items.Len()>0) { Json.Set(doc,"shapes",r.shapes.record()); }
+    return doc;
+}
+
+pub fn rest_error(r:rig.Rig) -> string {
+    if (r.count()<1 || r.count()>1024) { return "expected 1..1024 bones"; }
+    for i in 0..r.count() {
+        let b=r.bones.Get(i);
+        if (!j.label(b.name) || r.index_of(b.name)!=i) { return "invalid or duplicate bone: "+b.name; }
+        if ((i==0 && b.parent != -1) || (i>0 && (b.parent<0 || b.parent>=i))) {
+            return b.name+": expected one root and parents before children";
+        }
+        if (core.vLen(core.vSub(b.head,b.tail))<1e-8) { return "zero-length bone: "+b.name; }
+    }
+    return "";
+}
+
+pub fn extent(r:rig.Rig) -> float64 {
+    var size=1e-6;
+    if (r.count()==0) { return size; }
+    let p=r.bones.Get(0).head;
+    for i in 0..r.count() {
+        let b=r.bones.Get(i);
+        size=Math.Max(size,core.vLen(core.vSub(b.head,p)));
+        size=Math.Max(size,core.vLen(core.vSub(b.tail,p)));
+    }
+    return size;
+}
+
+pub class Result {
+    r:rig.Rig;
+    error:string;
+
+    pub fn skeleton(rows:json,kind:string) -> string {
+        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>1024) { return "expected 1..1024 bones"; }
+        if (kind!="custom" && !rig.known_kind(kind)) { return "unknown binding kind: "+kind; }
+        self.r.kind=kind;
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i); let prefix="bones"+j.at(i)+": ";
+            let err=j.fields(row,"name parent head tail");
+            if (err!="") { return prefix+err; }
+            let name=j.text(row,"name"); let parent=j.text(row,"parent");
+            if (Json.Has(row,"parent") && Json.Type(Json.Get(row,"parent"))!="string") { return prefix+"expected parent name"; }
+            let a=Json.Get(row,"head"); let b=Json.Get(row,"tail");
+            if (!j.vector(a,3) || !j.vector(b,3)) { return prefix+"expected head and tail XYZ"; }
+            let p=self.r.index_of(parent);
+            if ((i==0 && parent!="") || (i>0 && p<0)) { return prefix+"expected one root and parent declared first: "+parent; }
+            self.r.bones.Push(new rig.Bone { name:name,parent:p,head:j.point(a),tail:j.point(b) });
+        }
+        self.r.height=extent(self.r);
+        return rest_error(self.r);
+    }
+
+    fn add_skin(row:json,m:core.Mesh) -> string {
+        let err=j.fields(row,"part geometry_sha256 rigid uniform packed rows locked");
+        if (err!="") { return err; }
+        let sha=j.text(row,"geometry_sha256");
+        if (sha=="" || sha!=geometry(m)) { return "stale geometry_sha256; refuse to guess vertex correspondence"; }
+        let s=rig.skin(m.name);
+        let options=["rigid","uniform","packed","rows"]; var modes=0;
+        for i in 0..options.Len() { if (Json.Has(row,options.Get(i))) { modes+=1; } }
+        if (modes!=1) { return "expected exactly one of rigid, uniform, rows or packed"; }
+        if (Json.Has(row,"rigid")) {
+            let b=self.r.index_of(j.text(row,"rigid"));
+            if (b<0) { return "unknown rigid bone"; }
+            for k in 0..m.vcount() { s.append(rig.one(b),false); }
+        } else if (Json.Has(row,"uniform")) {
+            let uniform=Json.Get(row,"uniform"); let bad=weights.invalid(self.r,uniform);
+            if (bad!="") { return bad; }
+            let w=weights.decode(self.r,uniform);
+            for k in 0..m.vcount() { s.append(w,false); }
+        } else if (Json.Has(row,"packed")) {
+            let why=buffer.decode(self.r,s,Json.Get(row,"packed"),m.vcount()); if (why!="") { return why; }
+        } else {
+            let rows=Json.Get(row,"rows");
+            if (Json.Type(rows)!="array" || Json.Len(rows)!=m.vcount()) { return "expected one row per vertex"; }
+            for k in 0..m.vcount() {
+                let w=j.row(rows,k); let error=weights.invalid(self.r,w);
+                if (error!="") { return "rows"+j.at(k)+": "+error; }
+                s.append(weights.decode(self.r,w),false);
+            }
+        }
+        if (Json.Has(row,"locked")) {
+            let locks=Json.Get(row,"locked");
+            if (Json.Type(locks)!="array") { return "expected locked vertex IDs"; }
+            for i in 0..Json.Len(locks) {
+                let k=j.get_int(locks,j.at(i),-1);
+                if (k<0 || k>=m.vcount() || s.locks.Get(k)) { return "invalid or duplicate locked vertex ID"; }
+                s.locks.Set(k,true);
+            }
+        }
+        self.r.skins.Push(s); return "";
+    }
+
+    pub fn parse(doc:json,parts:List<core.Mesh>,unit:string) -> string {
+        let err=j.fields(doc,"schema unit kind bones skins shapes");
+        if (err!="") { return err; }
+        if (j.text(doc,"schema")!="vbuilder.binding/1") { return "expected vbuilder.binding/1"; }
+        if (j.text(doc,"unit")!=unit) { return "binding unit mismatch; expected "+unit; }
+        let bad=j.distinct(parts);
+        if (bad!="") { return bad; }
+        let msg=self.skeleton(Json.Get(doc,"bones"),j.text(doc,"kind"));
+        if (msg!="") { return msg; }
+        let skins=Json.Get(doc,"skins");
+        if (Json.Type(skins)!="array" || Json.Len(skins)!=parts.Len()) { return "expected one skin per part"; }
+        for i in 0..parts.Len() {
+            let m=parts.Get(i); var index = -1;
+            for k in 0..Json.Len(skins) { if (j.text(j.row(skins,k),"part")==m.name) { index=k; break; } }
+            if (index<0) { return "missing skin: "+m.name; }
+            let error=self.add_skin(j.row(skins,index),m);
+            if (error!="") { return m.name+": "+error; }
+        }
+        if (Json.Has(doc,"shapes")) { return self.r.shapes.load(Json.Get(doc,"shapes"),parts,self.r.names()); }
+        return "";
+    }
+
+    pub fn start(parts:List<core.Mesh>,method:string,bone:string,slots:int32) -> string {
+        if (self.r.count()==0 || self.r.skins.Len()!=0) { return "expected an unbound rig"; }
+        let named=j.distinct(parts);
+        if (named!="") { return named; }
+        if (slots<1 || slots>4) { return "slots must be 1..4"; }
+        let b=self.r.index_of(bone);
+        if (method=="rigid") {
+            if (b<0) { return "unknown rigid bone: "+bone; }
+        } else if (method!="nearest" || bone!="") { return "use nearest or rigid with a bone"; }
+        for i in 0..parts.Len() {
+            let m=parts.Get(i); let s=rig.skin(m.name);
+            for k in 0..m.vcount() {
+                if (method=="rigid") { s.append(rig.one(b),false); }
+                else { s.append(weights.nearest(self.r,m.pt(k),slots),false); }
+            }
+            self.r.skins.Push(s);
+        }
+        return "";
+    }
+}
+
+pub fn empty() -> Result {
+    let r=new rig.Rig {kind:"custom",height:0,bones:List.New(),skins:List.New(),shapes:morph.library()};
+    return new Result {r:r,error:""};
+}
+
+pub fn parse(text:string,parts:List<core.Mesh>,unit:string) -> Result {
+    let result=empty();
+    if (!j.object(text)) { result.error="malformed binding JSON"; return result; }
+    result.error=result.parse(Json.Parse(text),parts,unit);
+    return result;
+}
+
+pub fn load(path:string,parts:List<core.Mesh>,unit:string) -> Result {
+    let rec=files.read_text_record(path);
+    if (!rec.ok) { let bad=empty(); bad.error="cannot read binding: "+path; return bad; }
+    return parse(rec.data,parts,unit);
+}
+
+
+// ---------- bind pose editing, bone axes and inverse-bind recalculation ----------
+
+fn mat_zero16() -> List<float64> {
+    let m:List<float64> = List.New();
+    for i in 0..16 { m.Push(0.0); }
+    return m;
+}
+
+fn mat_identity16() -> List<float64> {
+    let m=mat_zero16();
+    m.Set(0,1.0); m.Set(5,1.0); m.Set(10,1.0); m.Set(15,1.0);
+    return m;
+}
+
+// Full 4x4 inverse in column-major layout. Non-uniform scale is handled by
+// pivoting; translation-only shortcuts or transposes are not used. Returns an
+// empty list when the matrix is singular.
+pub fn mat_inv4(m:List<float64>) -> List<float64> {
+    if (m.Len()!=16) { return List.New(); }
+    let a:List<float64> = List.New(); let b:List<float64> = List.New();
+    for i in 0..16 { a.Push(0.0); b.Push(0.0); }
+    for row in 0..4 {
+        for col in 0..4 { a.Set(4*row+col,m.Get(4*col+row)); }
+        b.Set(4*row+row,1.0);
+    }
+    for col in 0..4 {
+        var pivot=col; var best=Math.Abs(a.Get(4*col+col));
+        for row in col+1..4 {
+            let v=Math.Abs(a.Get(4*row+col));
+            if (v>best) { best=v; pivot=row; }
+        }
+        if (!(best>1e-14)) { return List.New(); }
+        if (pivot!=col) {
+            for k in 0..4 {
+                let va=a.Get(4*col+k); a.Set(4*col+k,a.Get(4*pivot+k)); a.Set(4*pivot+k,va);
+                let vb=b.Get(4*col+k); b.Set(4*col+k,b.Get(4*pivot+k)); b.Set(4*pivot+k,vb);
+            }
+        }
+        let pv=a.Get(4*col+col);
+        for k in 0..4 { a.Set(4*col+k,a.Get(4*col+k)/pv); b.Set(4*col+k,b.Get(4*col+k)/pv); }
+        for row in 0..4 {
+            if (row==col) { continue; }
+            let f=a.Get(4*row+col);
+            if (f==0) { continue; }
+            for k in 0..4 {
+                a.Set(4*row+k,a.Get(4*row+k)-f*a.Get(4*col+k));
+                b.Set(4*row+k,b.Get(4*row+k)-f*b.Get(4*col+k));
+            }
+        }
+    }
+    let out=mat_zero16();
+    for row in 0..4 {
+        for col in 0..4 { out.Set(4*col+row,b.Get(4*row+col)); }
+    }
+    return out;
+}
+
+pub fn mat_copy(src:List<float64>) -> List<float64> {
+    let out=mat_zero16();
+    for i in 0..16 { out.Set(i,src.Get(i)); }
+    return out;
+}
+
+pub fn mat_finite(m:List<float64>) -> bool {
+    if (m.Len()!=16) { return false; }
+    for i in 0..16 {
+        let v=m.Get(i);
+        if (!(v==v) || Math.Abs(v)>1e12) { return false; }
+    }
+    return true;
+}
+
+// Bone local frame: Y follows head->tail, X/Z are right-handed and roll rotates
+// about Y. This is the shared convention for display, mirrored chains and
+// bend-axis correction.
+pub class BoneFrame {
+    x:core.V3; y:core.V3; z:core.V3; roll:float64;
+}
+
+pub fn frame(r:rig.Rig,index:int32,roll:float64) -> BoneFrame {
+    let b=r.bones.Get(index);
+    let y=core.vNorm(core.vSub(b.tail,b.head));
+    var ref=core.v3(0.0,0.0,1.0);
+    if (Math.Abs(y.z)>0.95) { ref=core.v3(0.0,1.0,0.0); }
+    let x0=core.vNorm(core.vCross(ref,y));
+    let z0=core.vCross(x0,y);
+    let d=core.deg2rad()*roll;
+    let c=Math.Cos(d); let s=Math.Sin(d);
+    let x=core.vAdd(core.vMul(x0,c),core.vMul(core.vCross(y,x0),s));
+    let z=core.vAdd(core.vMul(z0,c),core.vMul(core.vCross(y,z0),s));
+    return new BoneFrame {x:x,y:y,z:z,roll:roll};
+}
+
+pub fn frame_world(f:BoneFrame,origin:core.V3,sx:float64,sy:float64,sz:float64) -> List<float64> {
+    let m=rig.matrix();
+    m.set_rigid(f.x.x*sx,f.x.y*sx,f.x.z*sx, f.y.x*sy,f.y.y*sy,f.y.z*sy,
+        f.z.x*sz,f.z.y*sz,f.z.z*sz, origin.x,origin.y,origin.z);
+    return m.m;
+}
+
+fn mul4(a:List<float64>,b:List<float64>) -> List<float64> {
+    let out=mat_zero16();
+    for col in 0..4 {
+        for row in 0..4 {
+            var s=0.0;
+            for k in 0..4 { s+=a.Get(4*k+row)*b.Get(4*col+k); }
+            out.Set(4*col+row,s);
+        }
+    }
+    return out;
+}
+
+fn dup_rig(src:rig.Rig) -> rig.Rig {
+    let out=rig.from_bones(src.kind,src.height,src.bones);
+    out.kind=src.kind; out.height=src.height;
+    for i in 0..src.skins.Len() {
+        let old=src.skins.Get(i); let s=rig.skin(old.part);
+        for k in 0..old.weights.Len() { s.append(old.weights.Get(k),old.locks.Get(k)); }
+        out.skins.Push(s);
+    }
+    return out;
+}
+
+pub class RestPose {
+    r:rig.Rig;
+    names:List<string>;
+    local:List<List<float64>>;
+    world:List<List<float64>>;
+    inverse:List<List<float64>>;
+    rolls:List<float64>;
+    heads:List<core.V3>;
+    tails:List<core.V3>;
+    error:string;
+
+    pub fn count() -> int32 { return self.names.Len(); }
+
+    pub fn recalc() -> string {
+        let r=self.r;
+        if (self.names.Len()!=r.count() || self.local.Len()!=r.count()) { return "rest pose does not match rig bone count"; }
+        for i in 0..r.count() {
+            if (!mat_finite(self.local.Get(i))) { return "non-finite rest local matrix for "+self.names.Get(i); }
+        }
+        for i in 0..r.count() {
+            let p=r.bones.Get(i).parent;
+            var w=mat_zero16();
+            if (p<0) { w=mat_copy(self.local.Get(i)); }
+            else {
+                if (p>=i) { return "rest pose requires parents before children"; }
+                w=mul4(self.world.Get(p),self.local.Get(i));
+            }
+            self.world.Set(i,w);
+            let inv=mat_inv4(w);
+            if (inv.Len()==0) { return "singular bind matrix at "+self.names.Get(i); }
+            self.inverse.Set(i,inv);
+        }
+        self.error="";
+        return "";
+    }
+
+    pub fn axes(index:int32) -> json {
+        let out=Json.Object();
+        if (index<0 || index>=self.r.count()) { Json.Set(out,"error",Json.FromString("invalid bone index")); return out; }
+        let b=self.r.bones.Get(index);
+        let w=self.world.Get(index);
+        var x=core.vNorm(core.v3(w.Get(0),w.Get(1),w.Get(2)));
+        var y=core.vNorm(core.v3(w.Get(4),w.Get(5),w.Get(6)));
+        var z=core.vNorm(core.v3(w.Get(8),w.Get(9),w.Get(10)));
+        if (core.vLen(x)<0.5 || core.vLen(y)<0.5 || core.vLen(z)<0.5) {
+            let f=frame(self.r,index,self.rolls.Get(index));
+            x=f.x; y=f.y; z=f.z;
+        }
+        Json.Set(out,"bone",Json.FromString(b.name));
+        Json.Set(out,"roll",Json.FromF64(self.rolls.Get(index)));
+        Json.Set(out,"x",j.xyz(x)); Json.Set(out,"y",j.xyz(y)); Json.Set(out,"z",j.xyz(z));
+        Json.Set(out,"hinge",j.xyz(x));
+        return out;
+    }
+
+    pub fn set_roll(index:int32,degrees:float64) -> string {
+        if (index<0 || index>=self.r.count()) { return "invalid bone index"; }
+        if (!(degrees==degrees) || Math.Abs(degrees)>36000) { return "invalid roll angle"; }
+        let delta=degrees-self.rolls.Get(index);
+        if (Math.Abs(delta)>1e-12) {
+            let d=core.deg2rad()*delta;
+            let c=Math.Cos(d); let s=Math.Sin(d);
+            let ry=mat_identity16();
+            ry.Set(0,c); ry.Set(2,-s); ry.Set(8,s); ry.Set(10,c);
+            self.local.Set(index,mul4(self.local.Get(index),ry));
+            self.rolls.Set(index,degrees);
+        }
+        return self.recalc();
+    }
+
+    pub fn translate(index:int32,delta:core.V3,move_subtree:bool) -> string {
+        if (index<0 || index>=self.r.count() || self.names.Get(index)!=self.r.bones.Get(index).name) { return "invalid bone index"; }
+        if (!(delta.x==delta.x) || !(delta.y==delta.y) || !(delta.z==delta.z) ||
+            Math.Abs(delta.x)+Math.Abs(delta.y)+Math.Abs(delta.z)>1e9) { return "invalid translate delta"; }
+        let n=self.r.count();
+        let moved:List<bool> = List.New();
+        for i in 0..n { moved.Push(false); }
+        moved.Set(index,true);
+        if (move_subtree) {
+            for i in 0..n {
+                var p=self.r.bones.Get(i).parent; var hit=false;
+                while (p>=0) { if (p==index) { hit=true; break; } p=self.r.bones.Get(p).parent; }
+                if (hit) { moved.Set(i,true); }
+            }
+        }
+        let new_world:List<List<float64>> = List.New();
+        for i in 0..n {
+            let w=mat_copy(self.world.Get(i));
+            if (moved.Get(i)) {
+                w.Set(12,w.Get(12)+delta.x); w.Set(13,w.Get(13)+delta.y); w.Set(14,w.Get(14)+delta.z);
+            }
+            new_world.Push(w);
+        }
+        let new_local:List<List<float64>> = List.New();
+        for i in 0..n {
+            let w=new_world.Get(i); let p=self.r.bones.Get(i).parent;
+            var loc=mat_zero16();
+            if (p<0) { loc=mat_copy(w); }
+            else {
+                let invp=mat_inv4(new_world.Get(p));
+                if (invp.Len()==0) { return "singular parent bind matrix at "+self.r.bones.Get(p).name; }
+                loc=mul4(invp,w);
+            }
+            new_local.Push(loc);
+        }
+        let new_inv:List<List<float64>> = List.New();
+        for i in 0..n {
+            let inv=mat_inv4(new_world.Get(i));
+            if (inv.Len()==0) { return "singular bind matrix at "+self.r.bones.Get(i).name; }
+            new_inv.Push(inv);
+        }
+        for i in 0..n {
+            self.local.Set(i,new_local.Get(i)); self.world.Set(i,new_world.Get(i)); self.inverse.Set(i,new_inv.Get(i));
+            if (moved.Get(i)) {
+                let b=self.r.bones.Get(i);
+                let hx=b.head.x+delta.x; let hy=b.head.y+delta.y; let hz=b.head.z+delta.z;
+                let tx=b.tail.x+delta.x; let ty=b.tail.y+delta.y; let tz=b.tail.z+delta.z;
+                b.head=core.v3(hx,hy,hz); b.tail=core.v3(tx,ty,tz);
+                self.heads.Set(i,core.v3(hx,hy,hz)); self.tails.Set(i,core.v3(tx,ty,tz));
+            }
+        }
+        return "";
+    }
+
+    pub fn set_tail(index:int32,tail:core.V3) -> string {
+        if (index<0 || index>=self.r.count()) { return "invalid bone index"; }
+        let b=self.r.bones.Get(index);
+        if (core.vLen(core.vSub(tail,b.head))<1e-8) { return "zero-length bone tail"; }
+        b.tail=core.v3(tail.x,tail.y,tail.z); self.tails.Set(index,core.v3(tail.x,tail.y,tail.z));
+        return "";
+    }
+
+    pub fn reset(snapshot:RestPose) -> string {
+        if (snapshot.names.Len()!=self.r.count()) { return "snapshot bone count mismatch"; }
+        let next=dup_rig(self.r);
+        for i in 0..self.r.count() {
+            self.names.Set(i,snapshot.names.Get(i));
+            self.local.Set(i,mat_copy(snapshot.local.Get(i)));
+            self.world.Set(i,mat_copy(snapshot.world.Get(i)));
+            self.inverse.Set(i,mat_copy(snapshot.inverse.Get(i)));
+            self.rolls.Set(i,snapshot.rolls.Get(i));
+            let h=snapshot.heads.Get(i); let t=snapshot.tails.Get(i);
+            next.bones.Get(i).head=core.v3(h.x,h.y,h.z);
+            next.bones.Get(i).tail=core.v3(t.x,t.y,t.z);
+            self.heads.Set(i,core.v3(h.x,h.y,h.z));
+            self.tails.Set(i,core.v3(t.x,t.y,t.z));
+        }
+        self.r=next; self.error=""; return "";
+    }
+
+    pub fn alignment(tolerance:float64) -> json {
+        let out=Json.Object();
+        var max_skin=0.0; var max_origin=0.0; var max_local=0.0; var worst=""; var worst_kind="";
+        let r=self.r; let n=r.count();
+        if (self.names.Len()!=n) {
+            Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString("rest pose does not match rig bone count"));
+            Json.Set(out,"max_skin_error",Json.FromF64(0)); Json.Set(out,"max_origin_error",Json.FromF64(0));
+            Json.Set(out,"max_local_error",Json.FromF64(0)); Json.Set(out,"worst_bone",Json.FromString(""));
+            return out;
+        }
+        for i in 0..n {
+            let b=r.bones.Get(i); let w=self.world.Get(i); let inv=self.inverse.Get(i);
+            for col in 0..4 {
+                for row in 0..4 {
+                    var s=0.0;
+                    for k in 0..4 { s+=w.Get(4*k+row)*inv.Get(4*col+k); }
+                    var expected=0.0; if (row==col) { expected=1.0; }
+                    let e=Math.Abs(s-expected);
+                    if (e>max_skin) { max_skin=e; worst=b.name; worst_kind="skin"; }
+                }
+            }
+            let ox=Math.Abs(w.Get(12)-b.head.x)+Math.Abs(w.Get(13)-b.head.y)+Math.Abs(w.Get(14)-b.head.z);
+            if (ox>max_origin) { max_origin=ox; worst=b.name; worst_kind="origin"; }
+            let p=b.parent;
+            if (p>=0) {
+                let prod=mul4(self.world.Get(p),self.local.Get(i));
+                for k in 0..16 {
+                    let e=Math.Abs(prod.Get(k)-w.Get(k));
+                    if (e>max_local) { max_local=e; worst=b.name; worst_kind="local"; }
+                }
+            }
+        }
+        let ok=max_skin<=tolerance && max_origin<=tolerance && max_local<=tolerance;
+        Json.Set(out,"ok",Json.FromBool(ok));
+        Json.Set(out,"max_skin_error",Json.FromF64(max_skin));
+        Json.Set(out,"max_origin_error",Json.FromF64(max_origin));
+        Json.Set(out,"max_local_error",Json.FromF64(max_local));
+        Json.Set(out,"worst_bone",Json.FromString(worst));
+        Json.Set(out,"worst_kind",Json.FromString(worst_kind));
+        Json.Set(out,"tolerance",Json.FromF64(tolerance));
+        Json.Set(out,"error",Json.FromString(""));
+        return out;
+    }
+
+    pub fn vertex_error(parts:List<core.Mesh>) -> float64 {
+        let mats:List<List<float64>> = List.New();
+        for i in 0..self.r.count() { mats.Push(mul4(self.world.Get(i),self.inverse.Get(i))); }
+        var peak=0.0;
+        for p in 0..parts.Len() {
+            let mesh=parts.Get(p); let si=self.r.skin_index(mesh.name);
+            if (si<0) { continue; }
+            let skin=self.r.skins.Get(si);
+            for v in 0..mesh.vcount() {
+                if (v>=skin.weights.Len()) { continue; }
+                let point=mesh.pt(v); let res=rig.blend_point(mats,skin.weights.Get(v),point);
+                peak=Math.Max(peak,core.vLen(core.vSub(res,point)));
+            }
+        }
+        return peak;
+    }
+
+    pub fn rig_copy() -> rig.Rig { return dup_rig(self.r); }
+
+    pub fn to_json() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.rest-pose/1"));
+        let rows=Json.Array();
+        for i in 0..self.names.Len() {
+            let row=Json.Object();
+            Json.Set(row,"name",Json.FromString(self.names.Get(i)));
+            let localArr=Json.Array(); for k in 0..16 { Json.Push(localArr,Json.FromF64(self.local.Get(i).Get(k))); }
+            Json.Set(row,"local",localArr);
+            let invArr=Json.Array(); for k in 0..16 { Json.Push(invArr,Json.FromF64(self.inverse.Get(i).Get(k))); }
+            Json.Set(row,"inverse_bind",invArr);
+            Json.Set(row,"roll",Json.FromF64(self.rolls.Get(i)));
+            Json.Set(row,"head",j.xyz(self.heads.Get(i))); Json.Set(row,"tail",j.xyz(self.tails.Get(i)));
+            Json.Push(rows,row);
+        }
+        Json.Set(out,"bones",rows);
+        return out;
+    }
+
+    fn side_of(name:string) -> string {
+        let n=name.ToLower();
+        if (n.StartsWith("left_") || n.EndsWith(".l") || n.EndsWith("_l")) { return "left"; }
+        if (n.StartsWith("right_") || n.EndsWith(".r") || n.EndsWith("_r")) { return "right"; }
+        return "";
+    }
+
+    // Correction rule for mirrored limbs: reflect the source hinge frame
+    // across the mirror plane, flip handedness once, then solve target roll.
+    pub fn mirror_rolls(pairs:json,axis:string,origin:float64) -> string {
+        if (axis!="x" && axis!="y" && axis!="z") { return "mirror roll axis must be x, y or z"; }
+        if (Json.Type(pairs)!="array" || Json.Len(pairs)<1 || Json.Len(pairs)>512) { return "expected 1..512 mirror bone pairs"; }
+        let ids:List<int32> = List.New(); let angles:List<float64> = List.New();
+        let seen:List<int32> = List.New();
+        for i in 0..Json.Len(pairs) {
+            let pair=j.row(pairs,i);
+            if (Json.Type(pair)!="array" || Json.Len(pair)!=2) { return "mirror pair must contain source and target names"; }
+            let a=j.text(pair,"[0]"); let b=j.text(pair,"[1]");
+            let si=self.r.index_of(a); let ti=self.r.index_of(b);
+            if (si<0 || ti<0 || si==ti) { return "unknown or identical mirror bone pair: "+a+"/"+b; }
+            let sa=self.side_of(a); let sb=self.side_of(b);
+            if (sa!="" && sb!="" && sa==sb) { return "mirror pair has the same side: "+a+"/"+b; }
+            if (seen.Contains(ti)) { return "duplicate mirror roll target: "+b; }
+            seen.Push(ti);
+            let fs=frame(self.r,si,self.rolls.Get(si));
+            var rx=fs.x.x; var ry=fs.x.y; var rz=fs.x.z;
+            if (axis=="x") { rx=-rx; } else if (axis=="y") { ry=-ry; } else { rz=-rz; }
+            // Flip handedness once so the target frame stays right-handed.
+            let dx=-rx; let dy=-ry; let dz=-rz;
+            let zero=frame(self.r,ti,0.0);
+            let c=dx*zero.x.x+dy*zero.x.y+dz*zero.x.z;
+            let sd=-(dx*zero.z.x+dy*zero.z.y+dz*zero.z.z);
+            let deg=Math.Atan2(sd,c)*180.0/3.141592653589793;
+            ids.Push(ti); angles.Push(deg);
+        }
+        for i in 0..ids.Len() {
+            let why=self.set_roll(ids.Get(i),angles.Get(i));
+            if (why!="") { return why; }
+        }
+        return "";
+    }
+
+    pub fn axes_table() -> json {
+        let rows=Json.Array();
+        for i in 0..self.r.count() { Json.Push(rows,self.axes(i)); }
+        return rows;
+    }
+}
+
+pub fn rest_copy(pose:RestPose) -> RestPose {
+    let out=rest_empty(pose.r);
+    for i in 0..pose.names.Len() {
+        out.names.Set(i,pose.names.Get(i));
+        out.local.Set(i,mat_copy(pose.local.Get(i)));
+        out.world.Set(i,mat_copy(pose.world.Get(i)));
+        out.inverse.Set(i,mat_copy(pose.inverse.Get(i)));
+        out.rolls.Set(i,pose.rolls.Get(i));
+        let h=pose.heads.Get(i); let t=pose.tails.Get(i);
+        out.heads.Set(i,core.v3(h.x,h.y,h.z)); out.tails.Set(i,core.v3(t.x,t.y,t.z));
+    }
+    out.error=pose.error;
+    return out;
+}
+
+pub fn rest_apply_mirror(pose:RestPose,pairs:json,axis:string,origin:float64) -> RestPose {
+    let out=rest_copy(pose);
+    let why=out.mirror_rolls(pairs,axis,origin);
+    if (why!="") { out.error=why; }
+    return out;
+}
+
+fn rest_empty(r:rig.Rig) -> RestPose {
+    let owned=dup_rig(r);
+    let names:List<string> = List.New(); let local:List<List<float64>> = List.New();
+    let world:List<List<float64>> = List.New(); let inv:List<List<float64>> = List.New();
+    let rolls:List<float64> = List.New(); let heads:List<core.V3> = List.New(); let tails:List<core.V3> = List.New();
+    for i in 0..owned.count() {
+        let b=owned.bones.Get(i);
+        names.Push(b.name); local.Push(mat_identity16()); world.Push(mat_identity16());
+        inv.Push(mat_identity16()); rolls.Push(0.0);
+        heads.Push(core.v3(b.head.x,b.head.y,b.head.z)); tails.Push(core.v3(b.tail.x,b.tail.y,b.tail.z));
+    }
+    return new RestPose {r:owned,names:names,local:local,world:world,inverse:inv,rolls:rolls,heads:heads,tails:tails,error:""};
+}
+
+// Capture current rig bones as a bind pose with bone-aligned local axes and
+// full inverse-bind matrices.
+pub fn rest_capture(r:rig.Rig) -> RestPose {
+    let out=rest_empty(r);
+    for i in 0..out.r.count() {
+        let b=out.r.bones.Get(i); let f=frame(out.r,i,0.0);
+        let w=frame_world(f,b.head,1.0,1.0,1.0);
+        let p=b.parent;
+        var loc=mat_zero16();
+        if (p<0) { loc=mat_copy(w); }
+        else {
+            let invp=mat_inv4(out.world.Get(p));
+            if (invp.Len()==0) { out.error="singular parent bind matrix"; return out; }
+            loc=mul4(invp,w);
+        }
+        let inv=mat_inv4(w);
+        if (inv.Len()==0) { out.error="singular bind matrix"; return out; }
+        out.world.Set(i,w); out.local.Set(i,loc); out.inverse.Set(i,inv);
+        out.heads.Set(i,core.v3(b.head.x,b.head.y,b.head.z));
+        out.tails.Set(i,core.v3(b.tail.x,b.tail.y,b.tail.z));
+    }
+    out.error="";
+    return out;
+}
+
+// Construct a bind pose from explicit local matrices. Imported rotated,
+// pre-rotated and non-uniformly scaled bones keep their exact linear part.
+pub fn rest_from_locals(r:rig.Rig,locals:json) -> RestPose {
+    let out=rest_empty(r);
+    if (Json.Type(locals)!="array" || Json.Len(locals)!=out.r.count()) { out.error="expected one 16-value local matrix per bone"; return out; }
+    let lengths:List<float64> = List.New();
+    for i in 0..out.r.count() {
+        let b=out.r.bones.Get(i);
+        lengths.Push(core.vLen(core.vSub(b.tail,b.head)));
+        let v=j.row(locals,i);
+        if (!j.vector(v,16)) { out.error="local matrix "+ToString(i)+" must have 16 numbers"; return out; }
+        let m=mat_zero16();
+        for k in 0..16 { m.Set(k,Json.AsF64(j.row(v,k))); }
+        if (!mat_finite(m)) { out.error="non-finite local matrix for "+out.r.bones.Get(i).name; return out; }
+        out.local.Set(i,m);
+    }
+    out.error=out.recalc();
+    if (out.error!="") { return out; }
+    for i in 0..out.r.count() {
+        let w=out.world.Get(i); let b=out.r.bones.Get(i);
+        let hx=w.Get(12); let hy=w.Get(13); let hz=w.Get(14);
+        var yx=w.Get(4); var yy=w.Get(5); var yz=w.Get(6);
+        var yl=Math.Sqrt(yx*yx+yy*yy+yz*yz);
+        if (yl<1e-12) { yx=0.0; yy=0.0; yz=1.0; yl=1.0; }
+        var len=lengths.Get(i); if (len<1e-8) { len=0.05; }
+        b.head=core.v3(hx,hy,hz);
+        b.tail=core.v3(hx+yx/yl*len,hy+yy/yl*len,hz+yz/yl*len);
+        out.heads.Set(i,core.v3(hx,hy,hz)); out.tails.Set(i,core.v3(hx+yx/yl*len,hy+yy/yl*len,hz+yz/yl*len));
+    }
+    return out;
+}
+
+pub fn rest_from_json(r:rig.Rig,data:json) -> RestPose {
+    let out=rest_empty(r);
+    if (Json.Type(data)!="object") { out.error="expected rest pose object"; return out; }
+    let why=j.fields(data,"schema bones"); if (why!="") { out.error="rest pose: "+why; return out; }
+    if (Json.Has(data,"schema") && j.text(data,"schema")!="vbuilder.rest-pose/1") { out.error="expected vbuilder.rest-pose/1"; return out; }
+    let rows=Json.Get(data,"bones");
+    if (Json.Type(rows)!="array" || Json.Len(rows)!=out.r.count()) { out.error="expected one rest pose row per bone"; return out; }
+    let seen:List<bool> = List.New(); for i in 0..out.r.count() { seen.Push(false); }
+    let has_head:List<bool> = List.New(); let has_tail:List<bool> = List.New();
+    for i in 0..out.r.count() { has_head.Push(false); has_tail.Push(false); }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        let bad=j.fields(row,"name local inverse_bind roll head tail"); if (bad!="") { out.error="rest pose: "+bad; return out; }
+        let name=j.text(row,"name"); let id=out.r.index_of(name);
+        if (id<0 || seen.Get(id)) { out.error="unknown or duplicate rest pose bone: "+name; return out; }
+        let v=Json.Get(row,"local");
+        if (!j.vector(v,16)) { out.error="rest local matrix must have 16 numbers"; return out; }
+        let m=mat_zero16(); for k in 0..16 { m.Set(k,Json.AsF64(j.row(v,k))); }
+        if (!mat_finite(m)) { out.error="non-finite rest local matrix for "+name; return out; }
+        out.local.Set(id,m); seen.Set(id,true);
+        if (Json.Has(row,"roll")) {
+            if (!j.number(Json.Get(row,"roll"))) { out.error="rest roll must be numeric"; return out; }
+            out.rolls.Set(id,Json.AsF64(Json.Get(row,"roll")));
+        }
+        if (Json.Has(row,"head")) {
+            if (!j.vector(Json.Get(row,"head"),3)) { out.error="rest head must be XYZ"; return out; }
+            let h=j.point(Json.Get(row,"head")); out.heads.Set(id,core.v3(h.x,h.y,h.z)); has_head.Set(id,true);
+        }
+        if (Json.Has(row,"tail")) {
+            if (!j.vector(Json.Get(row,"tail"),3)) { out.error="rest tail must be XYZ"; return out; }
+            let t=j.point(Json.Get(row,"tail")); out.tails.Set(id,core.v3(t.x,t.y,t.z)); has_tail.Set(id,true);
+        }
+    }
+    for i in 0..out.r.count() { if (!seen.Get(i)) { out.error="missing rest pose bone: "+out.r.bones.Get(i).name; return out; } }
+    out.error=out.recalc();
+    if (out.error!="") { return out; }
+    for i in 0..out.r.count() {
+        let w=out.world.Get(i); let b=out.r.bones.Get(i);
+        let hx=w.Get(12); let hy=w.Get(13); let hz=w.Get(14);
+        if (has_head.Get(i)) {
+            let h=out.heads.Get(i);
+            if (core.vLen(core.vSub(core.v3(hx,hy,hz),h))>1e-6) { out.error="rest head disagrees with local matrix for "+b.name; return out; }
+        }
+        out.heads.Set(i,core.v3(hx,hy,hz));
+        if (!has_tail.Get(i)) {
+            var yx=w.Get(4); var yy=w.Get(5); var yz=w.Get(6);
+            let yl=Math.Sqrt(yx*yx+yy*yy+yz*yz);
+            if (yl<1e-12) { out.tails.Set(i,core.v3(hx,hy,hz+0.1)); }
+            else {
+                let len=core.vLen(core.vSub(b.tail,b.head)); var l=len; if (l<1e-8) { l=0.05; }
+                out.tails.Set(i,core.v3(hx+yx/yl*l,hy+yy/yl*l,hz+yz/yl*l));
+            }
+        }
+        b.head=core.v3(hx,hy,hz);
+        let t=out.tails.Get(i); b.tail=core.v3(t.x,t.y,t.z);
+    }
+    return out;
+}

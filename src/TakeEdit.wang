@@ -1,0 +1,538 @@
+// Editor transactions over the exact JSON consumed by "timeline bake".
+// The projected Clip is disposable: only a successfully compiled document can
+// replace the live take. Keep original bytes for undo and external-write checks.
+import "Timeline.wang" as tl;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+import "StudioPacks.wang" as packs;
+import "FsUtil.wang" as files;
+
+fn index(i:int32) -> string { return "["+ToString(i)+"]"; }
+fn seconds(frame:int32, fps:int32) -> float64 { return (frame as float64)/(fps as float64); }
+fn key(time:float64, x:float64, y:float64, z:float64) -> json {
+    let row=Json.Array();
+    Json.Push(row,Json.FromF64(time)); Json.Push(row,Json.FromF64(x));
+    Json.Push(row,Json.FromF64(y)); Json.Push(row,Json.FromF64(z));
+    return row;
+}
+fn item(name:string, start:float64, duration:float64) -> json {
+    let row=Json.Object();
+    Json.Set(row,"clip",Json.FromString(name)); Json.Set(row,"start",Json.FromF64(start));
+    Json.Set(row,"duration",Json.FromF64(duration));
+    return row;
+}
+fn pose_id(bone:string, frame:int32) -> string { return "vb_pose_"+bone+"_"+ToString(frame); }
+
+class Seg {
+    ok: bool;
+    error: string;
+    row: json;
+}
+
+fn make_segment(orig_row:json, strip:tl.Strip, new_start_frame:int32, new_dur_frames:int32,
+                 local_start_frames:int32, fps:int32) -> Seg {
+    let out=new Seg { ok:false, error:"", row:Json.Null() };
+    let fpsf=fps as float64;
+    let orig_dur_f=Math.Round(strip.duration*fpsf) as int32;
+    let span=strip.limit-strip.offset;
+    let local_sec=(local_start_frames as float64)/fpsf;
+    let new_dur_sec=(new_dur_frames as float64)/fpsf;
+    let consumed_start=local_sec*strip.speed;
+    let consumed_dur=new_dur_sec*strip.speed;
+    var new_offset=strip.offset;
+    var new_limit=strip.limit;
+    var new_repeat=strip.repeat;
+    if (strip.repeat) {
+        if (!(span>1e-9)) { out.error="repeating strip has an empty source span"; return out; }
+        var phase=consumed_start-Math.Floor(consumed_start/span+1e-10)*span;
+        if (phase<1e-9) { phase=0.0; }
+        if (phase>1e-9) {
+            if (consumed_dur<=span+1e-9 && phase+consumed_dur<=span+1e-9) {
+                new_repeat=false;
+                if (!strip.reverse) {
+                    new_offset=strip.offset+phase;
+                    new_limit=new_offset+consumed_dur;
+                } else {
+                    let start_t=strip.limit-phase;
+                    new_limit=start_t;
+                    new_offset=start_t-consumed_dur;
+                }
+            } else {
+                out.error="strip segment crosses a repeat wrap; split on a cycle boundary";
+                return out;
+            }
+        }
+    } else {
+        if (consumed_start+consumed_dur>span+1e-7) {
+            out.error="strip segment exceeds the trimmed source range";
+            return out;
+        }
+        if (!strip.reverse) {
+            new_offset=strip.offset+consumed_start;
+            new_limit=new_offset+consumed_dur;
+        } else {
+            let start_t=strip.limit-consumed_start;
+            new_limit=start_t;
+            new_offset=start_t-consumed_dur;
+        }
+    }
+    let orig_in_f=Math.Round(strip.fade_in*fpsf) as int32;
+    let orig_out_f=Math.Round(strip.fade_out*fpsf) as int32;
+    var new_in_f=orig_in_f-local_start_frames;
+    if (new_in_f<0) { new_in_f=0; }
+    if (new_in_f>new_dur_frames) { new_in_f=new_dur_frames; }
+    let tail_frames=orig_dur_f-(local_start_frames+new_dur_frames);
+    var new_out_f=orig_out_f-tail_frames;
+    if (new_out_f<0) { new_out_f=0; }
+    let room=new_dur_frames-new_in_f;
+    if (new_out_f>room) { new_out_f=room; }
+    if (new_out_f<0) { new_out_f=0; }
+    let row=clone_json(orig_row);
+    Json.Set(row,"start",Json.FromF64((new_start_frame as float64)/fpsf));
+    Json.Set(row,"duration",Json.FromF64(new_dur_sec));
+    Json.Set(row,"offset",Json.FromF64(new_offset));
+    Json.Set(row,"limit",Json.FromF64(new_limit));
+    Json.Set(row,"repeat",Json.FromBool(new_repeat));
+    Json.Set(row,"fadeIn",Json.FromF64((new_in_f as float64)/fpsf));
+    Json.Set(row,"fadeOut",Json.FromF64((new_out_f as float64)/fpsf));
+    Json.Set(row,"speed",Json.FromF64(strip.speed));
+    Json.Set(row,"reverse",Json.FromBool(strip.reverse));
+    Json.Set(row,"weight",Json.FromF64(strip.weight));
+    Json.Set(row,"muted",Json.FromBool(strip.muted));
+    Json.Set(row,"solo",Json.FromBool(strip.solo));
+    Json.Set(row,"locked",Json.FromBool(strip.locked));
+    out.ok=true;
+    out.row=row;
+    return out;
+}
+
+fn clone_json(v:json) -> json { return Json.Parse(Json.Stringify(v)); }
+
+fn whole_frames(v:float64) -> bool { return Math.Abs(v-Math.Round(v))<1e-7; }
+
+fn rows_replace_one(originals:json, sel:int32, replacement:json) -> json {
+    let rows=Json.Array();
+    for i in 0..Json.Len(originals) {
+        if (i==sel) { Json.Push(rows,replacement); }
+        else { Json.Push(rows,clone_json(Json.Get(originals,index(i)))); }
+    }
+    return rows;
+}
+
+fn rows_replace_two(originals:json, sel:int32, first:json, second:json, has_second:bool) -> json {
+    let rows=Json.Array();
+    for i in 0..Json.Len(originals) {
+        if (i==sel) {
+            Json.Push(rows,first);
+            if (has_second) { Json.Push(rows,second); }
+        } else { Json.Push(rows,clone_json(Json.Get(originals,index(i)))); }
+    }
+    return rows;
+}
+
+pub class Take {
+    seq:tl.Sequence; path:string; saved:string; text:string;
+    notice:string; last_attempt:string;
+    undo:List<string>; redo:List<string>;
+    selected:int32; step:int32; radius:int32;
+
+    pub fn pending() -> bool { return self.text!=self.saved; }
+    fn reject(reason:string) -> bool { self.notice=reason; return false; }
+
+    pub fn save_as(path:string) -> bool {
+        if (!self.seq.ok) { return self.reject("No timeline loaded"); }
+        return self.persist(path,self.text);
+    }
+
+    fn persist(path:string, text:string) -> bool {
+        if (!files.ends_with(path.ToLower(),".timeline.json")) {
+            return self.reject("Use a .timeline.json filename");
+        }
+        if (path!=self.path || self.saved=="") {
+            if (files.exists(path)) { return self.reject("File already exists"); }
+        } else {
+            let current=files.read_text_record(path);
+            if (!current.ok || current.data!=self.saved) { return self.reject("Timeline changed on disk. Save a copy."); }
+        }
+        files.ensure_parent(path);
+        let result=Sys.FsWriteTextAtomic(files.to_fs_path(path),text);
+        files.restore_cwd_root();
+        if (!Json.AsBool(Json.Get(result,"ok"))) { return self.reject("Could not write timeline"); }
+        self.path=path; self.saved=text; self.last_attempt=self.saved; self.notice="Timeline saved";
+        return true;
+    }
+
+    pub fn open(path:string, skeleton:rig.Rig, store:packs.Store) -> bool {
+        if (self.pending()) { return self.reject("Save this timeline before switching"); }
+        let rec=files.read_text_record(path);
+        if (!rec.ok) { return self.reject("Cannot open timeline"); }
+        let seq=tl.compile_with(rec.data,skeleton,store);
+        if (!seq.ok) { return self.reject(seq.error); }
+        self.path=path; self.text=rec.data; self.saved=rec.data; self.last_attempt=rec.data;
+        self.seq=seq; self.selected=0; self.undo.Clear(); self.redo.Clear();
+        self.notice="Timeline loaded"; return true;
+    }
+
+    pub fn poll(skeleton:rig.Rig, store:packs.Store) -> bool {
+        if (!self.seq.ok || self.path=="" || self.pending()) { return false; }
+        let rec=files.read_text_record(self.path);
+        if (!rec.ok) {
+            if (self.last_attempt=="#missing") { return false; }
+            self.last_attempt="#missing"; self.notice="Timeline removed. Keeping the last valid take."; return true;
+        }
+        if (rec.data==self.last_attempt) { return false; }
+        self.last_attempt=rec.data;
+        let seq=tl.compile_with(rec.data,skeleton,store);
+        if (!seq.ok) { self.notice="Keeping previous take: "+seq.error; return true; }
+        self.text=rec.data; self.saved=rec.data; self.seq=seq; self.undo.Clear(); self.redo.Clear();
+        self.clamp(); self.notice="Timeline reloaded"; return true;
+    }
+
+    pub fn start(path:string, clip:anim.Clip, skeleton:rig.Rig, store:packs.Store) -> bool {
+        if (self.pending()) { return self.reject("Save this timeline before switching"); }
+        if (!files.ends_with(path.ToLower(),".timeline.json") || files.exists(path)) {
+            return self.reject("Choose a new .timeline.json path");
+        }
+        let rows=Json.Array();
+        let duration=Math.Max(1.0,Math.Round(clip.duration*30))/30.0;
+        Json.Push(rows,item(clip.name,0,duration));
+        let doc=Json.Parse(r#"{"schema":"vbuilder.timeline/1","name":"take","fps":30,"loop":false}"#);
+        if (clip.name=="bind_pose" && skeleton.count()>0) {
+            let tracks=Json.Array(); let track=Json.Object(); let keys=Json.Array();
+            Json.Push(keys,key(0,0,0,0));
+            Json.Set(track,"keys",keys); Json.Set(track,"bone",Json.FromString(skeleton.bones.Get(0).name));
+            Json.Push(tracks,track); Json.Set(doc,"tracks",tracks);
+        } else { Json.Set(doc,"strips",rows); }
+        Json.Set(doc,"duration",Json.FromF64(duration));
+        let text=Json.Pretty(doc);
+        let seq=tl.compile_with(text,skeleton,store);
+        if (!seq.ok) { return self.reject(seq.error); }
+        if (!self.persist(path,text)) { return false; }
+        self.seq=seq; self.text=text;
+        self.undo.Clear(); self.redo.Clear(); self.selected=0; return true;
+    }
+
+    fn clamp() {
+        if (self.selected>=self.seq.strips.Len()) { self.selected=self.seq.strips.Len()-1; }
+        if (self.selected<0) { self.selected=0; }
+    }
+
+    fn revise(text:string, skeleton:rig.Rig, store:packs.Store, automatic:bool, op:string) -> bool {
+        let seq=tl.compile_with(text,skeleton,store);
+        if (!seq.ok) { return self.reject(seq.error); }
+        let old=self.text;
+        if (automatic && !self.persist(self.path,text)) { return false; }
+        if (!automatic) { self.notice="Timeline edited"; }
+        self.seq=seq; self.text=text;
+        if (op=="undo") { self.undo.Remove(self.undo.Len()-1); self.redo.Push(old); }
+        else {
+            if (op=="redo") { self.redo.Remove(self.redo.Len()-1); } else { self.redo.Clear(); }
+            if (self.undo.Len()>=32) { self.undo.Remove(0); }
+            self.undo.Push(old);
+        }
+        self.clamp(); return true;
+    }
+
+    // An edit is a bounded additive curve, not a destructive change to the
+    // source motion. Zero guard keys prevent motion leaking outside its span.
+    pub fn has_pose(bone:string, frame:int32) -> bool {
+        let id=pose_id(bone,frame);
+        for i in 0..self.seq.tracks.Len() { if (self.seq.tracks.Get(i).id==id) { return true; } }
+        return false;
+    }
+
+    fn pose(doc:json, bone:string, frame:int32, op:string, delta:float64) -> bool {
+        let seq=self.seq; let fps=seq.fps;
+        if (frame<0 || frame>seq.frames || (seq.clip.loop && frame==seq.frames)) {
+            return self.reject("Edit the first frame of a loop");
+        }
+        let id=pose_id(bone,frame);
+        let originals=Json.Get(doc,"tracks"); let tracks=Json.Array();
+        var x=0.0; var y=0.0; var z=0.0; var found=false;
+        var start=frame-self.radius; var end=frame+self.radius;
+        if (start<0) { start=0; }
+        if (end>seq.frames) { end=seq.frames; }
+        for i in 0..seq.tracks.Len() {
+            let row=seq.tracks.Get(i);
+            if (row.id!=id) { Json.Push(tracks,Json.Get(originals,index(i))); continue; }
+            if (row.bone!=bone || row.mode!="add" || row.translate || row.keys.Len()>3) {
+                return self.reject("Reserved pose id in use");
+            }
+            for k in 0..row.keys.Len() {
+                let p=row.keys.Get(k);
+                if (p.u==frame as float64) { x=p.rx; y=p.ry; z=p.rz; found=true; }
+                else if (p.rx!=0 || p.ry!=0 || p.rz!=0) { return self.reject("Unexpected guard key"); }
+            }
+            if (!found) { return self.reject("Reserved pose id in use"); }
+            start=row.keys.Get(0).u as int32; end=row.keys.Get(row.keys.Len()-1).u as int32;
+        }
+        if (op=="erase" && !found) { return self.reject("No local key on this frame"); }
+        if (op!="erase") {
+            if (op=="x") { x+=delta; }
+            if (op=="y") { y+=delta; }
+            if (op=="z") { z+=delta; }
+            let keys=Json.Array();
+            if (start<frame) { Json.Push(keys,key(seconds(start,fps),0,0,0)); }
+            Json.Push(keys,key(seconds(frame,fps),x,y,z));
+            if (end>frame) { Json.Push(keys,key(seconds(end,fps),0,0,0)); }
+            let row=Json.Parse(r#"{"mode":"add","curve":"smooth"}"#);
+            Json.Set(row,"keys",keys); Json.Set(row,"bone",Json.FromString(bone));
+            Json.Set(row,"id",Json.FromString(id)); Json.Push(tracks,row);
+        }
+        Json.Set(doc,"tracks",tracks); return true;
+    }
+
+    fn strip(doc:json, op:string, delta:float64, clip:anim.Clip) -> bool {
+        let fps=self.seq.fps; let strips=self.seq.strips;
+        if (self.selected>=strips.Len() && op!="append") { return self.reject("Select a strip"); }
+        if (self.selected>=0 && self.selected<strips.Len() && op!="append") {
+            if (strips.Get(self.selected).locked) { return self.reject("Strip is locked"); }
+        }
+        let originals=Json.Get(doc,"strips"); let rows=Json.Array();
+        for i in 0..strips.Len() {
+            let row=Json.Get(originals,index(i)); let cut=strips.Get(i);
+            if (self.selected==i) {
+                if (op=="remove") { continue; }
+                if (op=="reverse") { Json.Set(row,"reverse",Json.FromBool(!cut.reverse)); }
+                if (op=="speed") { Json.Set(row,"speed",Json.FromF64(cut.speed+delta)); }
+                if (op=="slip") { Json.Set(row,"start",Json.FromF64(cut.start+delta/(fps as float64))); }
+                if (op=="trim") { Json.Set(row,"duration",Json.FromF64(cut.duration+delta/(fps as float64))); }
+            }
+            Json.Push(rows,row);
+        }
+        if (op=="append") {
+            let end=self.seq.clip.duration;
+            let d=Math.Max(1.0,Math.Round(clip.duration*(fps as float64)))/(fps as float64);
+            Json.Push(rows,item(clip.name,end,d));
+            Json.Set(doc,"duration",Json.FromF64(end+d));
+        }
+        Json.Set(doc,"strips",rows); return true;
+    }
+
+    pub fn edit(op:string, delta:float64, bone:string, frame:int32, clip:anim.Clip,
+                skeleton:rig.Rig, store:packs.Store, automatic:bool) -> bool {
+        if (!self.seq.ok) { return self.reject("Open a timeline"); }
+        if (op=="undo" || op=="redo") {
+            var history=self.undo;
+            if (op=="redo") { history=self.redo; }
+            if (history.Len()==0) { return self.reject("No timeline history"); }
+            return self.revise(history.Get(history.Len()-1),skeleton,store,automatic,op);
+        }
+        if (op=="split") {
+            return self.strip_edit("split",frame as float64,0.0,skeleton,store,automatic);
+        }
+        if (op=="mute" || op=="solo" || op=="lock") {
+            var setting=0.0;
+            if (delta>0) { setting=1.0; }
+            if (delta<0) { setting=-1.0; }
+            return self.strip_edit(op,setting,0.0,skeleton,store,automatic);
+        }
+        let doc=Json.Parse(self.text);
+        if (op=="x" || op=="y" || op=="z" || op=="key" || op=="erase") {
+            if (!self.pose(doc,bone,frame,op,delta)) { return false; }
+        } else if (op=="append" || op=="reverse" || op=="slip" || op=="trim" || op=="speed" || op=="remove") {
+            if (!self.strip(doc,op,delta,clip)) { return false; }
+        } else { return self.reject("Unknown timeline edit"); }
+        if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+        if (op=="append") { self.selected=self.seq.strips.Len()-1; }
+        return true;
+    }
+
+    pub fn strip_edit(op:string, p0:float64, p1:float64,
+                      skeleton:rig.Rig, store:packs.Store, automatic:bool) -> bool {
+        if (!self.seq.ok) { return self.reject("Open a timeline"); }
+        let strips=self.seq.strips;
+        if (self.selected<0 || self.selected>=strips.Len()) { return self.reject("Select a strip"); }
+        let sel=self.selected;
+        let cut=strips.Get(sel);
+        let fps=self.seq.fps;
+        let fpsf=fps as float64;
+        if (cut.locked && op!="lock" && op!="mute" && op!="solo") { return self.reject("Strip is locked"); }
+        let doc=Json.Parse(self.text);
+        let originals=Json.Get(doc,"strips");
+        let orig_row=clone_json(Json.Get(originals,index(sel)));
+        let start_f=Math.Round(cut.start*fpsf) as int32;
+        let dur_f=Math.Round(cut.duration*fpsf) as int32;
+        let end_f=start_f+dur_f;
+        var rows=Json.Array();
+        if (op=="split") {
+            if (!whole_frames(p0)) { return self.reject("Split frame must be a whole timeline frame"); }
+            let cutf=Math.Round(p0) as int32;
+            if (cutf<=start_f || cutf>=end_f) { return self.reject("Split frame must be inside the selected strip"); }
+            let left=make_segment(orig_row,cut,start_f,cutf-start_f,0,fps);
+            if (!left.ok) { return self.reject(left.error); }
+            let right=make_segment(orig_row,cut,cutf,end_f-cutf,cutf-start_f,fps);
+            if (!right.ok) { return self.reject(right.error); }
+            rows=rows_replace_two(originals,sel,left.row,right.row,true);
+            Json.Set(doc,"strips",rows);
+            if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+            return true;
+        }
+        if (op=="slice") {
+            if (!whole_frames(p0) || !whole_frames(p1)) { return self.reject("Slice frames must be whole timeline frames"); }
+            let fromf=Math.Round(p0) as int32;
+            let tof=Math.Round(p1) as int32;
+            if (tof<=fromf) { return self.reject("Slice requires to > from"); }
+            if (tof<=start_f || fromf>=end_f) { return self.reject("Slice range does not overlap the selected strip"); }
+            var left_end=fromf;
+            if (left_end>end_f) { left_end=end_f; }
+            let left_dur=left_end-start_f;
+            var right_start=tof;
+            if (right_start<start_f) { right_start=start_f; }
+            let right_dur=end_f-right_start;
+            if (left_dur<=0 && right_dur<=0) { return self.reject("Slice would remove the entire strip; use remove"); }
+            var first_row=Json.Null();
+            var second_row=Json.Null();
+            var have_first=false; var have_second=false;
+            if (left_dur>0) {
+                let left=make_segment(orig_row,cut,start_f,left_dur,0,fps);
+                if (!left.ok) { return self.reject(left.error); }
+                first_row=left.row;
+                have_first=true;
+            }
+            if (right_dur>0) {
+                let right=make_segment(orig_row,cut,right_start,right_dur,right_start-start_f,fps);
+                if (!right.ok) { return self.reject(right.error); }
+                if (!have_first) { first_row=right.row; have_first=true; }
+                else { second_row=right.row; have_second=true; }
+            }
+            rows=rows_replace_two(originals,sel,first_row,second_row,have_second);
+            Json.Set(doc,"strips",rows);
+            if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+            return true;
+        }
+        if (op=="crop") {
+            if (!whole_frames(p0) || !whole_frames(p1)) { return self.reject("Crop frames must be whole timeline frames"); }
+            let fromf=Math.Round(p0) as int32;
+            let tof=Math.Round(p1) as int32;
+            if (tof<=fromf) { return self.reject("Crop requires end > start"); }
+            var new_start=start_f;
+            if (fromf>new_start) { new_start=fromf; }
+            var new_end=end_f;
+            if (tof<new_end) { new_end=tof; }
+            if (new_end<=new_start) { return self.reject("Crop range does not overlap the selected strip"); }
+            let seg=make_segment(orig_row,cut,new_start,new_end-new_start,new_start-start_f,fps);
+            if (!seg.ok) { return self.reject(seg.error); }
+            rows=rows_replace_one(originals,sel,seg.row);
+            Json.Set(doc,"strips",rows);
+            if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+            return true;
+        }
+        if (op=="crossfade") {
+            if (p0<0.0 && p1<0.0) { return self.reject("Crossfade requires fadeIn or fadeOut frames"); }
+            var in_f=Math.Round(cut.fade_in*fpsf) as int32;
+            var out_f=Math.Round(cut.fade_out*fpsf) as int32;
+            if (p0>=0.0) {
+                if (!whole_frames(p0)) { return self.reject("Crossfade fadeIn must be whole frames"); }
+                in_f=Math.Round(p0) as int32;
+            }
+            if (p1>=0.0) {
+                if (!whole_frames(p1)) { return self.reject("Crossfade fadeOut must be whole frames"); }
+                out_f=Math.Round(p1) as int32;
+            }
+            if (in_f<0 || out_f<0 || in_f+out_f>dur_f) { return self.reject("fadeIn + fadeOut must fit within duration"); }
+            let row=clone_json(orig_row);
+            Json.Set(row,"fadeIn",Json.FromF64((in_f as float64)/fpsf));
+            Json.Set(row,"fadeOut",Json.FromF64((out_f as float64)/fpsf));
+            rows=rows_replace_one(originals,sel,row);
+            Json.Set(doc,"strips",rows);
+            if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+            return true;
+        }
+        if (op=="mute" || op=="solo" || op=="lock") {
+            var cur=false;
+            if (op=="mute") { cur=cut.muted; }
+            else if (op=="solo") { cur=cut.solo; }
+            else { cur=cut.locked; }
+            var next=cur;
+            if (p0>0.0) { next=true; }
+            else if (p0<0.0) { next=false; }
+            else { next=!cur; }
+            var field=op;
+            if (op=="mute") { field="muted"; }
+            if (op=="lock") { field="locked"; }
+            let row=clone_json(orig_row);
+            Json.Set(row,field,Json.FromBool(next));
+            rows=rows_replace_one(originals,sel,row);
+            Json.Set(doc,"strips",rows);
+            if (!self.revise(Json.Pretty(doc),skeleton,store,automatic,"edit")) { return false; }
+            return true;
+        }
+        return self.reject("Unknown strip edit");
+    }
+
+    pub fn panel_json() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.take-panel/1"));
+        Json.Set(out,"ok",Json.FromBool(self.seq.ok));
+        Json.Set(out,"path",Json.FromString(self.path));
+        Json.Set(out,"pending",Json.FromBool(self.pending()));
+        Json.Set(out,"notice",Json.FromString(self.notice));
+        Json.Set(out,"fps",Json.FromI64(self.seq.fps as int64));
+        Json.Set(out,"frames",Json.FromI64(self.seq.frames as int64));
+        Json.Set(out,"selected",Json.FromI64(self.selected as int64));
+        Json.Set(out,"undo_count",Json.FromI64(self.undo.Len() as int64));
+        Json.Set(out,"redo_count",Json.FromI64(self.redo.Len() as int64));
+        Json.Set(out,"step",Json.FromI64(self.step as int64));
+        Json.Set(out,"radius",Json.FromI64(self.radius as int64));
+        let fpsf=self.seq.fps as float64;
+        let strips=Json.Array();
+        var sel_locked=false;
+        for i in 0..self.seq.strips.Len() {
+            let s=self.seq.strips.Get(i);
+            let start_f=Math.Round(s.start*fpsf) as int32;
+            let dur_f=Math.Round(s.duration*fpsf) as int32;
+            let fade_in_f=Math.Round(s.fade_in*fpsf) as int32;
+            let fade_out_f=Math.Round(s.fade_out*fpsf) as int32;
+            if (i==self.selected && s.locked) { sel_locked=true; }
+            let row=Json.Object();
+            Json.Set(row,"index",Json.FromI64(i as int64));
+            Json.Set(row,"clip",Json.FromString(s.name));
+            Json.Set(row,"start",Json.FromF64(s.start));
+            Json.Set(row,"duration",Json.FromF64(s.duration));
+            Json.Set(row,"start_frame",Json.FromI64(start_f as int64));
+            Json.Set(row,"duration_frames",Json.FromI64(dur_f as int64));
+            Json.Set(row,"end_frame",Json.FromI64((start_f+dur_f) as int64));
+            Json.Set(row,"offset",Json.FromF64(s.offset));
+            Json.Set(row,"limit",Json.FromF64(s.limit));
+            Json.Set(row,"speed",Json.FromF64(s.speed));
+            Json.Set(row,"reverse",Json.FromBool(s.reverse));
+            Json.Set(row,"repeat",Json.FromBool(s.repeat));
+            Json.Set(row,"weight",Json.FromF64(s.weight));
+            Json.Set(row,"fade_in",Json.FromF64(s.fade_in));
+            Json.Set(row,"fade_out",Json.FromF64(s.fade_out));
+            Json.Set(row,"fade_in_frames",Json.FromI64(fade_in_f as int64));
+            Json.Set(row,"fade_out_frames",Json.FromI64(fade_out_f as int64));
+            Json.Set(row,"muted",Json.FromBool(s.muted));
+            Json.Set(row,"solo",Json.FromBool(s.solo));
+            Json.Set(row,"locked",Json.FromBool(s.locked));
+            let mask=Json.Array();
+            for k in 0..s.mask.Len() { Json.Push(mask,Json.FromString(s.mask.Get(k))); }
+            Json.Set(row,"mask",mask);
+            Json.Set(row,"selected",Json.FromBool(i==self.selected));
+            let controls=Json.Object();
+            Json.Set(controls,"editable",Json.FromBool(!s.locked));
+            Json.Set(controls,"can_edit",Json.FromBool(!s.locked));
+            Json.Set(controls,"can_split",Json.FromBool(dur_f>=2));
+            Json.Set(controls,"can_slice",Json.FromBool(dur_f>=2));
+            Json.Set(controls,"can_crop",Json.FromBool(true));
+            Json.Set(controls,"can_crossfade",Json.FromBool(dur_f>=1));
+            Json.Set(controls,"drag_crop",Json.FromBool(!s.locked));
+            Json.Set(controls,"drag_fade",Json.FromBool(!s.locked));
+            Json.Set(controls,"can_toggle_mute",Json.FromBool(true));
+            Json.Set(controls,"can_toggle_solo",Json.FromBool(true));
+            Json.Set(controls,"can_unlock",Json.FromBool(true));
+            Json.Set(row,"controls",controls);
+            Json.Push(strips,row);
+        }
+        Json.Set(out,"strips",strips);
+        Json.Set(out,"strip_count",Json.FromI64(self.seq.strips.Len() as int64));
+        Json.Set(out,"selected_locked",Json.FromBool(sel_locked));
+        return out;
+    }
+}
+
+pub fn create() -> Take {
+    return new Take { seq:tl.empty(),path:"",saved:"",text:"",notice:"",last_attempt:"",
+        undo:List.New(),redo:List.New(),selected:0,step:5,radius:8 };
+}

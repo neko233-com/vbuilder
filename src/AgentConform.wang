@@ -1,0 +1,108 @@
+// Bind detailed surfaces to matching before/after proxy topology, or cast
+// explicit bounded rays. Both operations leave destination buffers indexed.
+import "Core.wang" as core;
+import "AgentDoc.wang" as doc;
+import "AgentSelect.wang" as sel;
+import "EditJson.wang" as j;
+import "SurfaceMap.wang" as surface;
+import "Bvh.wang" as bvh;
+
+fn coord(v:core.V3,k:int32) -> float64 {
+    if (k==0) { return v.x; } if (k==1) { return v.y; } return v.z;
+}
+
+fn intersects(t:bvh.BvhT,node:int32,p:core.V3,axis:core.V3,max_depth:float64) -> bool {
+    var start=0.0; var end=max_depth;
+    for k in 0..3 {
+        let lo=t.bounds.Get(node*6+k)-coord(p,k); let hi=t.bounds.Get(node*6+3+k)-coord(p,k);
+        let d=coord(axis,k);
+        if (Math.Abs(d)<1e-15) {
+            if (lo>0 || hi<0) { return false; }
+        } else {
+            start=Math.Max(start,Math.Min(lo/d,hi/d)); end=Math.Min(end,Math.Max(lo/d,hi/d));
+            if (start>end) { return false; }
+        }
+    }
+    return true;
+}
+
+pub class Edit {
+    mesh:core.Mesh; receipt:json; error:string;
+
+    fn project(src:core.Mesh,s:sel.Selection,op:json) -> string {
+        if (!j.vector(Json.Get(op,"direction"),3) || !j.number(Json.Get(op,"limit"))) { return "provide direction XYZ and ray limit"; }
+        let axis=core.vNorm(j.point(Json.Get(op,"direction"))); let limit=Json.AsF64(Json.Get(op,"limit"));
+        if (core.vLen(axis)<0.5 || limit<=0 || src.tcount()==0) { return "expected a nonzero ray, positive limit and nonempty surface"; }
+        var offset=0.0;
+        if (Json.Has(op,"offset")) {
+            if (!j.number(Json.Get(op,"offset"))) { return "offset must be numeric"; }
+            offset=Json.AsF64(Json.Get(op,"offset"));
+        }
+        let tree=bvh.build(src); let stack:List<int32> = List.New(); var peak=0.0;
+        if (tree.node_count==0) { return "empty ray index"; }
+        for i in 0..s.ids.Len() {
+            let id=s.ids.Get(i); let p=self.mesh.pt(id); var best=limit; var hit=false;
+            stack.Push(0);
+            while (stack.Len()>0) {
+                let node=stack.Pop();
+                if (!intersects(tree,node,p,axis,best)) { continue; }
+                let count=tree.count.Get(node);
+                if (count==0) { stack.Push(tree.left.Get(node)); stack.Push(tree.right.Get(node)); continue; }
+                for k in 0..count {
+                    let f=tree.order.Get(tree.first.Get(node)+k);
+                    let a=src.pt(src.tris.Get(3*f)); let u=core.vSub(src.pt(src.tris.Get(3*f+1)),a);
+                    let v=core.vSub(src.pt(src.tris.Get(3*f+2)),a); let h=core.vCross(axis,v);
+                    let det=core.vDot(u,h);
+                    if (Math.Abs(det)<=1e-14*core.vLen(u)*core.vLen(v)) { continue; }
+                    let point=core.vSub(p,a); let q=core.vCross(point,u);
+                    let x=core.vDot(point,h)/det; let y=core.vDot(q,axis)/det; let d=core.vDot(q,v)/det;
+                    if (x< -1e-10 || y< -1e-10 || x+y>1.0000000001 || d<0 || d>best) { continue; }
+                    best=d; hit=true;
+                }
+            }
+            if (!hit) { return "projection missed vertex "+ToString(id); }
+            peak=Math.Max(peak,best);
+            self.mesh.set_pt(id,core.vAdd(p,core.vMul(axis,(best-offset)*s.amount.Get(id))));
+        }
+        Json.Set(self.receipt,"max_distance",Json.FromF64(peak));
+        Json.Set(self.receipt,"matched",j.idx(s.ids.Len())); return "";
+    }
+
+    fn apply(d:doc.Document,index:int32,op:json) -> string {
+        let project=j.text(op,"op")=="mesh.project";
+        var keys="op part source vertices all range region component";
+        if (project) { keys+=" direction limit offset"; } else { keys+=" deformed surface"; }
+        let bad=j.fields(op,keys); if (bad!="") { return bad; }
+        let from=j.part_index(d.parts,j.text(op,"source"));
+        if (from<0 || from==index) { return "choose another source part"; }
+        let s=sel.vertices(self.mesh,op); if (s.error!="") { return s.error; }
+        let src=d.parts.Get(from);
+        if (project) { return self.project(src,s,op); }
+        let to=j.part_index(d.parts,j.text(op,"deformed"));
+        if (to<0 || to==from || to==index) { return "choose a separate deformed proxy"; }
+        let moved=d.parts.Get(to);
+        if (src.vcount()!=moved.vcount() || src.tcount()!=moved.tcount()) { return "proxy counts differ"; }
+        for i in 0..src.tris.Len() { if (src.tris.Get(i)!=moved.tris.Get(i)) { return "proxy triangle order differs"; } }
+        let map=surface.build(src,self.mesh,s,op,"position");
+        self.receipt=map.data; if (map.error!="") { return map.error; }
+        for i in 0..s.ids.Len() {
+            let id=s.ids.Get(i); let f=map.faces.Get(i); let p=self.mesh.pt(id);
+            let q=core.v3(map.interpolate(src.x,i,src),map.interpolate(src.y,i,src),map.interpolate(src.z,i,src));
+            let next=core.v3(map.interpolate(moved.x,i,moved),map.interpolate(moved.y,i,moved),map.interpolate(moved.z,i,moved));
+            let a=src.tris.Get(3*f); let b=src.tris.Get(3*f+1);
+            let x=core.vNorm(core.vSub(src.pt(b),src.pt(a))); let z=src.fnormal(f); let y=core.vCross(z,x);
+            let u=core.vNorm(core.vSub(moved.pt(b),moved.pt(a))); let w=moved.fnormal(f); let v=core.vCross(w,u);
+            if (core.vLen(y)<0.5 || core.vLen(v)<0.5) { return "collapsed proxy face"; }
+            let delta=core.vSub(p,q);
+            let tangents=core.vAdd(core.vMul(u,core.vDot(delta,x)),core.vMul(v,core.vDot(delta,y)));
+            let target=core.vAdd(next,core.vAdd(tangents,core.vMul(w,core.vDot(delta,z))));
+            self.mesh.set_pt(id,core.vLerp(p,target,s.amount.Get(id)));
+        }
+        return "";
+    }
+}
+
+pub fn edit(d:doc.Document,index:int32,op:json) -> Edit {
+    let out=new Edit {mesh:d.parts.Get(index).clone(),receipt:Json.Object(),error:""};
+    out.error=out.apply(d,index,op); return out;
+}

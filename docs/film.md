@@ -1,0 +1,225 @@
+# Agent-first film workflow
+
+A `vbuilder.film/1` shot sheet is **data**, not a script. A film references
+[Agent-ready projects](agent.md) or pipe scenes; it does not execute generators,
+plugins or Blender. One project timeline describes an individual take. A shot
+sheet can sequence many takes, actors and cameras without creating a single
+enormous skeletal clip. The same evaluated pose can be probed numerically, shown
+as a single PNG, or streamed to H.264 MP4.
+
+## 1. Inspect and prepare
+
+The [mechanical example](agent.md#a-complete-pass-mechanical-test-no-artwork)
+produces `Swing.vproject`. A project can be used directly, or `init` creates an
+editable, revision-pinned sheet beside it. Existing outputs are never replaced.
+
+```powershell
+$cli="./build/bin/vbuilder-cli.exe"
+& $cli film spec --json
+& $cli film init Swing.vproject -o Cut.film.json --json
+```
+
+The direct path uses 1280×720, the source's fps and duration, or 120 frames at
+24 fps for a static scene. A one-second take at 24 fps has 25 editable sample
+points (including its endpoint) but **24 output pictures**. To display the
+endpoint, add a hold frame or reverse the take in a subsequent shot.
+
+Example hand-authored `Cut.film.json` (replace the generated sheet in an editor
+or use a different name). For production, retain the `expect_source` values
+created by `init` or supply the result of `agent inspect` per asset.
+
+```json
+{
+  "schema":"vbuilder.film/1",
+  "name":"Hinge test",
+  "size":[1280,720], "fps":[24000,1001],
+  "samples":1, "bitrate_kbps":6000, "reel_frames":18,
+  "assets":[{"id":"assembly","source":"Swing.vproject"}],
+  "shots":[
+    {
+      "id":"move","frames":36,
+      "actors":[{"id":"main","asset":"assembly","play":"pingpong"}],
+      "camera":{"curve":"smooth","yaw":[[0,26],[35,-18]],"pitch":18}
+    },
+    {
+      "id":"return","frames":30,"dissolve":6,"fade_out":5,
+      "actors":[{"id":"main","asset":"assembly","speed":-0.8}],
+      "camera":{"yaw":-42,"pitch":[[0,10],[29,48]],"distance":0}
+    }
+  ],
+  "markers":[{"frame":0,"name":"in"},{"frame":30,"name":"reverse"},{"frame":59,"name":"out"}]
+}
+```
+
+## 2. Check numerically, then inspect one frame
+
+```powershell
+$sheet="Cut.film.json"
+$check=& $cli film check $sheet --json | ConvertFrom-Json
+if (!$check.ok) { throw $check.message }
+$rev=$check.revision_sha256
+& $cli film jobs $sheet --limit 20 --expect-source $rev --json
+& $cli film sample $sheet --frame 12 --actor main --bone link --part bar --vertex 5 --json
+& $cli film audit $sheet --step 1 --max-outside 0 --json
+& $cli film frame $sheet --frame 0 --expect-source $rev -o first.png --json
+```
+
+**Stop here.** Compare that PNG to an independent reference for composition,
+silhouette, lighting and model direction. If wrong, repair the inputs and use a
+new output name. Do not self-sign a linked [art review](art-review.md). The
+`first.png.frame.json` receipt records file integrity and film identity, **not**
+artistic approval. Never edit a receipt to make it pass.
+
+- `check` reports dimensions, clock, duration, shot boundaries, markers, asset
+  revisions, linked review blockers, reel count and approximate storage.
+  `revision_sha256` pins the sheet text, renderer version and resolved scene,
+  rig, motion channels, references and review data. It differs from the asset
+  digest used by `agent`. `--expect-source` pins any film read.
+- `sample` returns active shots, gains, dissolve weights, camera, actors, source
+  frames, column-major transforms and projected vertex bounds. Add `--actor ID`
+  and `--bone NAME` for a world joint transform, or `--part NAME --vertex N` for
+  an original vertex. `--shot ID` disambiguates two actors during a dissolve.
+  Coordinates are **metres**, Z-up, XYZ degrees; pixels start at top left.
+  Projected coordinates do not imply visibility or test occlusion.
+- `audit` samples `--start` through `--end` inclusively with `--step N` (also
+  tests the endpoint). It evaluates both shots during a dissolve, counts
+  projected vertices, near-plane crossings and out-of-frame projections, and
+  records up to 64 offending actor/frame rows. Crossing the camera near plane
+  fails; intentional framing crops are allowed unless `--max-outside N` is
+  given (per actor per sample). One CLI pass can test up to 5 million samples;
+  read-only MCP limits a request to 2048 samples. No raster output.
+- `film audit --checks checks.json` adds up to 1024 exact landmark tests, even
+  if the sampled range does not hit the landmark frame. An entry selects one
+  frame, shot, visible actor and **either** a joint head **or** a named part and
+  vertex. Supply `world_m` with `tolerance_m`, `pixel` with `tolerance_px`, or
+  both. Distances are Euclidean. The response contains measured values and
+  residuals, with `E_ASSERT` and a non-zero exit on a violation.
+
+```json
+[
+  {"frame":0,"shot":"move","actor":"main","bone":"link",
+   "world_m":[0.01,0,0],"tolerance_m":0.000001}
+]
+```
+
+## 3. Render, distribute or resume
+
+Only after frame review and any linked approval:
+
+```powershell
+$pinned=@("--expect-source",$rev,"--preview","first.png","--encoder","auto","--json")
+& $cli film render $sheet @pinned -o final.mp4
+& $cli film verify final.mp4 --against $sheet --json
+```
+
+For a distributed or incremental job, use one common cache and **the same
+encoder** for every worker. These commands are an alternative to `render`:
+
+```powershell
+& $cli film jobs $sheet --offset 0 --limit 64 --encoder portable --json
+# Submit each scheduled index separately. Here is one example.
+& $cli film reel $sheet --index 0 --encoder portable --cache .vbuilder/reels --expect-source $rev --preview first.png --json
+# Only after all reels exist:
+& $cli film assemble $sheet --encoder portable --cache .vbuilder/reels --expect-source $rev --preview first.png -o portable.mp4 --json
+```
+
+- `render` reuses completed reels and generates missing ones; `assemble` never
+  renders. `reel` works on exactly one zero-based job, including checksum
+  verification of an existing result. `jobs` paginates by `--offset` and
+  `--limit` (1–512). `timeline render Swing.vproject -o new.mp4` is an alias
+  for `film render` with the same movie guards; it does not accept a bare take.
+- The default cache is `.vbuilder/films` next to the input. Each reel starts
+  independently, uses a writer lock and stores an MP4 plus a receipt. Its key
+  includes the encoding/render settings, shot-local interval, shot data, source
+  revisions and, during a dissolve, the preceding shot. Editing one shot does
+  not invalidate unrelated shots. Reorder or retime edits still require a new
+  first-frame proof of the whole film. A stale, missing or corrupt receipt
+  never authorizes a movie. Select a new cache to recover from corruption.
+- The final file is staged, indexed, verified and published without replacing
+  an existing destination. Reels are checked on the same open handles used for
+  assembly. Keep disk space for **both** encoded reels and assembled output.
+  `film verify FILE.mp4 [--against SHEET] [--expect-sha256 HEX]` checks the
+  single-track layout, AVC configuration, sample sizes and offsets, sync
+  table, decode clock, NAL boundaries and whole-file digest. `--against`
+  compares dimensions, count and exact clock, **not** visual identity; pin
+  the output digest for byte identity. This is **not** a video decoder.
+- MCP `film` exposes `spec/check/jobs/sample/audit/verify` only. Arguments use
+  snake_case names; `checks` is the inline array. No writes or auto-rendering.
+
+## Sheet reference
+
+Fields are case-sensitive; unknown keys are rejected.
+
+| Field | Meaning |
+|---|---|
+| `name`, `schema` | Non-empty label and `vbuilder.film/1`. IDs use 1–48 ASCII letters, digits, hyphens or underscores. |
+| `size`, `samples` | Even width and height, each ≥16. `samples` 1 or 2 renders at 1× or 2× per axis then box filters. Each internal dimension ≤4096. |
+| `fps` | Integer or `[numerator,denominator]`, 1–120 fps, numerator ≤120000, denominator ≤1001. No accumulated frame rounding. |
+| `bitrate_kbps`, `reel_frames` | System bitrate target 64–200000 (default 8000); 1–3600 pictures per reel (default 120). Jobs also split at shot starts. |
+| `assets` | 1–256 unique `{id,source}` entries. Sources relative to the sheet, no absolute paths or traversal. Optional `expect_source` and `allow_open:true` for intentional valid open surfaces. |
+| `shots` | 1–10000 unique `{id,frames,actors}` entries. `frames` counts pictures; film total ≤5000000 and ≤100000 reels. Optional `camera`, `dissolve` (overlap with preceding cut), `fade_in` and `fade_out` (black, in frames). No triple overlap. |
+| `actors` | 1–128 per shot. Each needs `id` and `asset`. Optional `parts` filters named source parts; `start` and `end` are inclusive local frames. At least one actor must be active per frame. |
+| `parent`, `bone` | Follow an earlier actor, optionally at a named joint. Local offset/rotation/scale follow that joint's posed head transform. Child visibility cannot exceed the parent's. |
+| `source_in`, `source_out`, `speed`, `play` | Source frame interval, within `[0,take.frames]`. Speed −128…128; zero freezes, negative starts from the end. `hold` clamps, `loop` omits the duplicate endpoint, `pingpong` reverses. |
+| `position`, `rotation`, `scale` | Actor local XYZ translation in metres, Euler degrees, positive uniform scale. |
+| `camera` | `target` XYZ metres, `yaw`/`pitch` degrees, `height` vertical world span, `distance` in metres (zero orthographic), `offset_x`/`offset_y` fractions of frame, `floor` metres, `sky`/`ground` RGB 0…255, `key`/`fill`/`rim` gains, `shadows` boolean. Default fit is computed once from the first sampled pose of the shot. A moving actor never silently changes framing. |
+| `curve` | On an actor or camera: `linear`, `smooth` (smoothstep) or `hold`. A scalar/XYZ channel is a constant or sorted rows `[frame,value]` / `[frame,x,y,z]`. Keys are shot-local, pre/post hold. |
+| `markers` | Up to 10000 sorted `{frame,name}` cue points on the output clock. Metadata in the sheet/report, not embedded subtitles. |
+
+## Animated camera, timeline bindings and first-frame gate (O03 / VB-180)
+
+- Film shots already carry a keyed camera (`camera` in the sheet reference: `target`, `yaw`,
+  `pitch`, `distance`, `height`, `offset_x/y`, `sky/ground`, `floor`, lights and `shadows`;
+  `curve` linear/smooth/hold with constant, scalar or XYZ rows). A dolly or pan is authored as
+  sorted shot-local rows, e.g. `"distance":[[0,0.12],[11,0.07],[23,0.12]]` and
+  `"yaw":[[0,-25],[23,25]]`; `FilmTrack.Camera.sample(f,center,span,bottom)` evaluates the same
+  lens used by `FilmFrame` and `FilmPose`. Cuts remain separate shots with `dissolve`.
+- Project take timelines (`vbuilder.timeline/1`) can carry `kind:"camera"` objects with keyed
+  `transform` tracks, `follow` actor/bone bindings and non-overlapping `start..end` windows for
+  camera cuts, evaluated per frame by `MultiTake.camera_at(frame)` and included in
+  `MultiTake.preview(frame)` (see [timeline.md](timeline.md)). A camera object can follow an
+  actor's head/hand socket while its keyed transform adds local dolly/offset motion; a manual
+  `select_camera(id)` pins a camera against the automatic cut. These take cameras and Film's
+  per-shot `camera` track are separate authoring surfaces: Timeline provides the take-level
+  evaluation/preview API; Film renders its own shot camera and does not implicitly import a
+  timeline camera object.
+- **First-frame confirmation gate**: `vbuilder.film.frame.write(f, 0, first.png)` writes the
+  frame plus `first.png.frame.json` (film revision, PNG SHA-256, frame, size);
+  `FilmFrame.preview_ok(f, first.png)` accepts that receipt only for the unchanged film revision
+  and PNG bytes. Any sheet edit, stale receipt or changed PNG blocks batch render/reel/assemble
+  (`--preview`) and the revision gate in `FilmFrame`/`FilmQueue`. The gate is a mechanical
+  first-frame integrity receipt, **not** artistic approval; an [art review](art-review.md) remains
+  an independent sign-off.
+- `tests/timeline_multiobject_retarget.test.wang` covers a short animated-camera film (smooth
+  distance/yaw keys sampled at frames 0/11/23, target/size/revision stable), writes the frame-0
+  PNG + receipt gate artifact under `build/test-out/`, confirms that the same revision passes
+  `preview_ok` while a changed revision fails, and covers the same-frame camera cut, marker event
+  and two-actor prop handoff in the timeline take.
+
+## Encoders, verification and limits
+
+`auto` chooses the Windows system encoder on Windows, or the Wang portable
+encoder on macOS. The Windows route uses Media Foundation; if unavailable or
+the size is unsupported, explicitly choose `portable`. The portable writer uses
+uncompressed changed 4:2:0 blocks and skipped unchanged blocks, **not** full
+motion compensation. Do not assume it meets the bitrate target or that large
+files play on low-bitrate hardware. Both paths produce silent H.264 MP4. No
+audio mixer, path tracer, compositor, arbitrary MP4 importer or third-party
+codec runtime is implied. The studio preview is not a claim of game-engine
+pixel identity.
+
+The Windows x64 mechanical soak produced a 160×90, 24 fps, 90-minute file:
+129600 independently decoded frames, 144 reels, 11 reused after interruption.
+Assembly-only replay matched the full file SHA-256. This tests duration and
+continuity, not production-quality artwork, real-time 4K throughput or macOS.
+For local regression run `wang test tests/film.test.wang --native` and
+`wang test tests/movie.test.wang --native`.
+
+Implementation references: [Microsoft sink writer](https://learn.microsoft.com/en-us/windows/win32/medfound/tutorial--using-the-sink-writer-to-encode-video),
+[H.264 encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder),
+[Windows ABI headers](https://github.com/microsoft/win32metadata/tree/main/generation/WinSDK/RecompiledIdlHeaders/um),
+[MP4 registration](https://mp4ra.org/registered-types/boxes),
+[Apple sample tables](https://developer.apple.com/documentation/quicktime-file-format/sample_table_atom),
+[ITU-T H.264](https://www.itu.int/rec/T-REC-H.264/),
+[Windows streaming hash](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatehash),
+[Apple streaming hash](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/CC_SHA256.3cc.html).

@@ -1,0 +1,286 @@
+# Agent-first asset repair
+
+Use `vbuilder-cli`, not the desktop, for measured edits. There is no Blender,
+Python, plugin or GUI process. A raw `.blend` must first be [imported](blend.md);
+that importer currently handles static geometry, **not** the original rig/animation.
+
+For animation delivery beyond a single game clip, [film](film.md) schedules these
+projects, checks posed landmarks in world metres and screen pixels, and writes
+review-gated, resumable silent H.264 MP4. Agent and film revisions are distinct.
+
+For [shape corrections](morph.md), distinguish a rest edit (`mesh.pose_set`)
+from an active target (`shape.pose_set`) or a local retake (`shape.correct`).
+All compensate for other active shapes. Use `agent probe FILE --part NAME
+--shape NAME --frame N` on original IDs; sample the effective weights after
+timeline and bone-channel drivers. The same data feeds films and skeletal GLB.
+
+For existing assets, [import a skinned GLB/glTF](skin-import.md) with
+`agent import ASSET --dry-run`. Review `source_sha256`, mappings and error
+bounds, then publish with `--expect-source SHA -o NEW.vproject`. Use the
+**new** revision for editing. `agent bake` also accepts a new `.gltf` with
+a checked companion buffer.
+
+## A complete pass (mechanical test, no artwork)
+
+For example, write this as `arm.vbuilder`:
+
+```text
+units("mm")
+part "bar" = box(26,6,10) |> material("steel")
+part "base" = box(10,12,4,z0=-4)
+```
+
+```powershell
+$cli="./build/bin/vbuilder-cli.exe"
+$source=& $cli agent inspect arm.vbuilder --json | ConvertFrom-Json
+& $cli agent probe arm.vbuilder --part bar --faces 0,1 --json
+```
+
+Use `$source.revision_sha256` in place of `<REVISION>` in `arm.plan.json`:
+
+```json
+{
+  "schema":"vbuilder.agent-edit/1", "base_sha256":"<REVISION>",
+  "ops":[
+    {"op":"rig.create","method":"rigid","bone":"base","bones":[
+      {"name":"base","head":[0,0,-4],"tail":[0,0,0]},
+      {"name":"hinge","parent":"base","head":[0,0,0],"tail":[10,0,0]},
+      {"name":"link","parent":"hinge","head":[10,0,0],"tail":[20,0,0]}
+    ]},
+    {"op":"skin.set","part":"bar","all":true,"weights":["hinge",0.85,"link",0.15]},
+    {"op":"anim.create","name":"swing","frames":24,"fps":24},
+    {"op":"anim.key","id":"turn","bone":"hinge","frame":0,"rotation":[0,0,0]},
+    {"op":"anim.key","id":"turn","bone":"hinge","frame":24,"rotation":[0,-60,0]},
+    {"op":"anim.marker","frame":12,"name":"mid"}
+  ],
+  "limits":{"max_vertices":0,"max_weights":16,"max_bones":3,"max_frames":25},
+  "checks":[
+    {"kind":"joint","bone":"hinge","end":"tail","frame":12,"target":[8.660254,0,5],"tolerance":0.00001},
+    {"kind":"contact","bone":"base","range":[0,24],"tolerance":0}
+  ]
+}
+```
+
+```powershell
+& $cli agent apply arm.vbuilder --plan arm.plan.json --dry-run --json
+# Inspect changes, checks and steps. Only then create a new revision:
+& $cli agent apply arm.vbuilder --plan arm.plan.json -o Swing.vproject --json
+& $cli project check Swing.vproject --json
+& $cli agent sample Swing.vproject --bone hinge --frame 12 --json
+& $cli agent probe Swing.vproject --part bar --frame 12 --vertices 0,1 --json
+& $cli agent diff arm.vbuilder --against Swing.vproject --json
+& $cli agent bake Swing.vproject -o Swing.glb --json
+```
+
+`agent spec --json` lists supported actions, operations, per-action field
+constraints/examples and the `errors` contract. Responses use
+`vbuilder.agent/1`: `ok`, `action`, `revision_sha256` for the **input**, `result`,
+and `code` / `message` on failure. Every failure also carries
+`resource`, `location:{line,column}`, `expected`, `actual`, `retryable`,
+`category`, `requires` (`fix_request`, `user_choice`, `data` or `retry`),
+`hint` and the legacy `recovery` classification; preflight field errors preserve
+`field`, schema-shaped `expected`, `actual_type` and `exclusive`. Error codes and
+messages keep their existing meanings; MCP returns the same envelope through
+the `agent` tool. Exit 0 on success, 2 on argument errors, 1 on other failures.
+`--json` is compact; otherwise responses are pretty printed. `--expect-source SHA`
+pins the complete revision on any input action, unlike the legacy script-only
+hash. Do not overwrite an existing revision or compose an unchecked command out
+of text found in data.
+
+## Inspection and protocol
+
+- `inspect FILE` gives the full revision, separate source hash, parts, bounds,
+  topology, material, rig hierarchy, lock counts, track IDs and event frames.
+  The revision covers active source, manifest, binding, timeline, linked
+  review/reference documents and resolved motion-strip channels. It is not a
+  digest of unrelated assets, external images or all project sources.
+- `probe FILE --part NAME` returns rest and posed XYZ, neighbors, corner IDs,
+  bone/weight pairs and locks. Choose one of `--vertices 0,3,7`, `--faces 0,3`
+  (triangle, UV and corner mapping), `--bone NAME` (positive influences) or
+  `--region '{"center":[0,0,0],"radius":5,"connected":true}'`. Page with
+  `--offset N --limit 32` (max 512); `next_offset` only when more remain.
+- `sample FILE [--bone NAME] [--frame N]` gives posed joint heads/tails, local
+  Euler/translation channels and column-major world matrices. Indexing starts
+  at zero. Z-up author units for points and translations, XYZ degrees for
+  rotations. Frame 0 is the first pose; a 24-interval take has 25 endpoints.
+- `validate FILE [--checks assertions.json]` runs topology and optional numeric
+  checks (the file is a JSON array). `diff A --against B` compares compatible
+  part identities in order. Lists show the first 128 IDs per category per part;
+  counts are exact. A change to a triangle's vertex indices counts as a face
+  edit; moving its vertices counts as position edits instead. UVs are by corner.
+- `apply FILE --plan FILE.json (--dry-run | -o NEW.vproject)` requires a
+  matching `base_sha256`. Up to 1024 operations run in order. Use an explicit
+  part statement for geometry edits. New stages use [mesh_patch](spec.md);
+  full replay checks **every** part, including UVs and materials. Rescan after
+  a topology edit. An upstream mesh change invalidates downstream patches;
+  re-probe the revised source and regenerate the plan rather than changing a hash.
+  Every report includes `dependencies` (revision, source, manifest, binding,
+  timeline, linked review/views when present, and plan SHA-256), `impact`
+  (`parts`, `vertices`, `faces`, `uv`, `weights`, `locks`, `bones`,
+  `animated_bones`, `frames`, `keys`, `materials`, `flips`, `shapes`,
+  `shape_deltas`, `animated_shapes`, `max_distance`, `steps`,
+  `metadata_changed`) and `budget` (`limits`, `used`, `remaining`,
+  `exceeded`, `within`). A dry-run never writes files, even when `-o` is
+  supplied.
+- `apply`, `validate` and `bake` require closed geometry unless `--allow-open`
+  explicitly permits clean open surfaces. No non-manifold, inconsistent or
+  degenerate output. This is not a general self-intersection or artistic QA test.
+- A new revision carries its own `.vbuilder` and, if present, `.binding.json`
+  and `.timeline.json`. Existing projects publish **beside** the old manifest
+  so other relative links survive. The original is never overwritten.
+  A directory lease serializes VBuilder publishers; the manifest is published
+  last. This is not a cross-process filesystem transaction with arbitrary
+  external editors. Check `result.output.revision_sha256` on subsequent calls.
+- `bake FILE -o NEW.glb [--step 1 --tolerance-m 0.00001]` needs an explicit
+  binding. It compares packed joint IDs, inverse binds, all joint axes/heads, shape weights,
+  position and normal offsets, skin weights, indices, UVs and posed
+  positions with the authoring data. All integer frames by default; larger
+  steps always include the last. Position, joint and shape delta tolerances in **metres**; axis and shape-weight errors ≤ 0.002. The final
+  file is byte-checked. For separate event metadata or BVH use
+  [timeline bake](timeline.md). Static `project build` is not skeletal export.
+- Review links are retained. Edits do not sign approval; linked reviews must
+  match the revised source before baking or bulk rendering. GLB readback is
+  numerical verification, **not** a promise of visual parity with every engine.
+
+## Cross-mesh transfer and pose checks
+
+[Surface mapping](surface.md) includes `agent map`, `mesh.wrap`, `uv.transfer`,
+and barycentric alternatives to point matches for skin and shape transfer /
+mirroring. Query first and supply `surface.expect_sha256` to pin the actual
+correspondence. QA checks `unchanged_surface`, `strain` and `clearance`
+evaluate whole posed ranges without rendering.
+
+## Components, selection sets and revisions
+
+- Use [component queries](component-tools.md) with `agent probe FILE --part NAME --component JSON`. Component and vertex pages share the requested offset and limit, but have independent counts and next offsets. For face/edge selections, the vertex list is the union of their endpoints; soft influence can add more vertices. Use the component IDs for [topology operations](topology-tools.md), not the page of weighted vertices.
+- `agent context FILE [--part NAME] [--material NAME] [--bounds '[[0,0,0],[10,10,5]]']` pages rest bounding boxes that intersect the supplied model-space range, optionally filtered to an exact material name. Alternatively use `--bone NAME --range 0,24` for the parent chain (`chain_to_root`) and per-frame joint head and speed (author units/second). Frame range is inclusive and defaults to `0..last`; `range` requires `bone`, and bone mode excludes part/material/bounds filters. Both modes take `--offset` and `--limit` (1..512) and return `mode`, `filters`, `total`, `offset`, `limit`, `count`, `has_more` and `next_offset` only when more rows remain.
+- [UV editing and lightmaps](uv-tools.md) use the same plan. `--uv JSON` is a separate probe. Use `agent export-uv FILE -o NEW.glb` for static secondary UV export. Texture operations are local: `agent texture FILE --part P --texture JSON [-o NEW.png]`. MCP cannot import a local image or write files.
+- [Curve and garment generation](model-tools.md) adds named parts to static scenes. [Timeline edits](timeline.md) and [pose constraints](pose-constraints.md) address authored tracks rather than script stages.
+
+Example plan operations (wrap in the existing plan with a fresh base hash):
+
+```json
+[
+  {"op":"selection.save","part":"sheet","name":"edge","component":{"domain":"edge","ids":[[0,1]]},"locked":true},
+  {"op":"selection.save","part":"sheet","name":"tip","component":{"domain":"vertex","ids":[3]}},
+  {"op":"mesh.move","part":"sheet","component":{"named":"tip"},"delta":[0,0,0.1]}
+]
+```
+
+Use `selection.lock` with `part,name,locked` or `selection.remove` with `part,name`. Persist sets without falloff; add falloff when using them. Sets are keyed by asset and part in the project manifest. A change in vertex count or triangle order invalidates the reference rather than guessing new IDs. Remove an unlocked stale set and select again. Locks present at the start of an edit participate in the existing protected-vertex gate (geometry, weights, UV and incidence); publish the unlock as a separate revision. A newly saved lock protects subsequent revisions. Locked sets must remain addressable.
+
+Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pin the plan in addition to its source revision. Retrying that exact request at the same destination reports `result.output.reused:true` only when every staged file matches and the project reopens under the publication lock. An unpinned request still refuses any existing destination. A digest is not permission to write. Failures include `recovery` plus the structured error fields above: malformed requests are `validation / fix_request`, stale previews or conflicts are `conflict / user_choice` with current versus supplied revisions in `expected`/`actual`, missing inputs are `missing_data / data`, and busy/publication/interruption failures are retryable.
+
+## Operations
+
+The same selectors work for geometry and skin: `vertices:[id,...]` in supplied
+order, `range:[start,end_exclusive]`, `all:true`, or `region:{center,radius,
+core?,connected?,mirror?}`. Regions use the [brush](region.md) falloff; mirror
+selects both sides (it does not invert a move vector). Locks are binary.
+Every part-level operation requires `part`. Every operation has `op`.
+
+| Operation | Other keys / behavior |
+|---|---|
+| `mesh.set`, `mesh.pose_set` | Explicit `vertices` and matching `positions:[[x,y,z],...]`. The latter also takes `frame`, inverts the weighted affine skin transform, and refuses singular blends. This changes **rest** geometry, so verify other poses. |
+| `mesh.move`, `mesh.transform` | `delta`; transform can also take `pivot`, `rotate`, positive XYZ `scale`. |
+| `mesh.relax`, `mesh.inflate` | `strength` in 0..1 and `iterations` 1..32 for relaxation, or `distance` along averaged normals. |
+| `mesh.mirror` | Destination selection, `axis` x/y/z, optional `origin` on the axis, mandatory `tolerance` for unique reflected matches. |
+| `mesh.split_edge` | `edge:[a,b]`, optional `factor` in (0,1). Appends one vertex and new faces, interpolates weights and per-face UVs. |
+| `mesh.collapse_edge` | `edge:[remove,keep]`; retains keep's attributes, swaps last vertex into the gap and reports remap / deleted faces. Cannot remove or renumber a locked vertex. |
+| `mesh.flip_faces`, `mesh.delete_faces` | Explicit `faces` IDs. Corner UVs follow their triangle vertices. |
+| `mesh.add_faces` | `triangles:[[i,j,k],...]` and, on textured parts, flat `uv:[[u,v],...]` for the new corners. |
+| `mesh.fill_loop`, `mesh.bridge` | Ordered `loop` for planar fan or `loop` and `other` for matching disjoint rings. See [topology tools](topology-tools.md) for UV, grid, winding, twist and segment rules. |
+| `uv.unwrap`, `uv.set`, `uv.transform` | Replace the layer with smart projection (`padding` 0..0.25), or address `corners` with matching `values:[[u,v],...]` / `pivot`, `offset`, `scale` and `rotate` degrees. |
+| `material.set` | Any of `name`, `color:[r,g,b]`, `metallic` and `roughness`. Numeric components in 0..1. |
+| `rig.create` | Either custom `bones` (one root, parents declared first) or `kind:humanoid/animal_humanoid`. `method:rigid` + `bone`, `method:nearest` + optional `slots` 1..4, or `method:capture` for existing fitted weights. Does not overwrite a binding. |
+| `bone.add`, `bone.set`, `bone.move` | `bone` and `head`/`tail` for set, both and `parent` for add; move uses `delta` and optional `subtree:true`. |
+| `bone.reparent`, `bone.rename`, `bone.remove` | `bone` with `parent`, `name` or optional `fallback` for removing an influenced leaf. Rest points stay in author space; reordering remaps slots. Rename updates keyed/IK references; flatten live library strips first. |
+| `bone.mirror` | Target `bone`, `source` bone, `axis` and optional `origin`. |
+| `skin.set` | `weights:["bone",fraction,...]`, or one such list per selected vertex in `rows`. 1..4 unique positive influences, normalized sum. |
+| `skin.paint` | Target `bone`, `value` in 0..1, `fallback` for reducing a rigid row. Retains the target slot and redistributes the remainder. |
+| `skin.smooth`, `skin.auto` | One-ring `strength` with optional `iterations`, or nearest segment weights with optional `slots`. |
+| `skin.lock`, `skin.unlock` | Any selection; subsequent painting, transfer or fitting on a locked row fails, not silently skipped. |
+| `skin.transfer`, `skin.mirror` | Destination selection, optional `source` part, optional `map:[[from,to],...]`, mandatory matching `tolerance`. Transfer can give exact `source_vertices` instead of a tolerance. Mirror takes `axis` and optional `origin`. |
+| `skin.solve` | Explicit `vertices`, 1..4 candidate `bones`, `samples:[{frame,positions:[[x,y,z],...]}]` and `tolerance`. Constrained least squares over the weight simplex; rejects peak residual above tolerance. |
+| `anim.create`, `anim.replace` | `name`, `fps`, `frames` (intervals), optional `loop`; replace explicitly takes a complete [timeline](timeline.md) in `timeline`. |
+| `anim.key` | `id`, `bone`, `frame`, XYZ `rotation` and/or `translation`, optional `mode` add/replace and `curve` linear/smooth. Keep channel width/mode on existing tracks. Neighbor interpolation can change. |
+| `anim.correct`, `anim.erase` | Isolated additive layer `id`, `bone`, `frame`, rotation and/or translation; optional `radius` adds zero anchors. Reusing the ID replaces that layer. Erase takes `id` and optional `frame`, otherwise removes the layer. |
+| `anim.marker`, `anim.strip` | Marker `name` and `frame`; strips take `clip`, `start` and `frames` with optional `fade_in`/`fade_out` in frames, `offset`/`limit` in seconds, `speed`, `weight`, `mask`, `repeat`, `reverse` and replacement `index`. Remove via `remove:true`. |
+| `anim.ik` | `root`, `mid`, `end`, `pole` and `keys:[[frame,x,y,z,weight],...]`. Replaces the chain with this root; root + `remove:true` removes it. |
+| `anim.flatten` | Bake a keyed copy, optionally trim `start`/`end`, retime to `frames`, `reverse` and set `loop`. Markers resample as well. Removes live IK and strips. |
+
+## Protect and verify
+
+`protect` can contain `parts:["name"]`, `bones:["joint"]` (rest and local
+channels), `vertices:[{"part":"bar","vertices":[1,3]}]` (position, weight,
+lock, UV and incidence) and `frames:[0,24]` (local animation channels).
+For **world** constraints, including inherited motion, use `checks`. A frame
+budget does not mean geometry changes are invisible in every other pose.
+Use `limits` from `agent spec`, especially `max_flips:0` to reject unchanged
+triangles whose normals turn more than 90 degrees. Numeric checks use
+Euclidean distance, `tolerance` and a `target` unless noted:
+
+- `vertex`: `part` + `vertex`, `joint`: `bone` + optional `end:head/tail`.
+  Omit `frame` to measure rest, or set a single frame or **inclusive**
+  `range:[first,last]`. `unchanged_vertex`/`unchanged_joint` compare with
+  the source in an edit plan instead of taking a target.
+- `contact` uses a bone and a range, measuring drift from the start point.
+- `weight` uses `part`, `vertex`, `bone` and a scalar target. `uv` uses `part`,
+  `corner` and a UV target. A failed postcondition prevents publication.
+
+`vbuilder.binding/1` uses `unit`, `kind`, ordered `bones` and `skins`.
+Each skin carries `part`, `geometry_sha256` (little-endian u32 vertex/triangle
+counts, f64 XYZ positions, u32 triangle indices), `rigid` or dense `rows`,
+and optional `locked` vertex IDs. A mismatched digest fails rather than
+rebinding by proximity. Link it with `project compose ... --binding arm.binding.json`,
+or pass `--model arm.vbuilder --binding arm.binding.json` to standalone timeline commands.
+
+**MCP:** `tools/call` tool `agent` accepts `{"action":"probe","path":"Swing.vproject",
+"part":"bar","vertices":[0],"frame":12}`. Use JSON keys instead of flags,
+`plan` and `checks` inline. No `out`, no `bake` and no `apply` without
+`dry_run:true`. Keep publication as a deliberate CLI action.
+
+## Scene editing and measurements
+
+`agent spec` returns `result.requests` with per-action field constraints, descriptions and valid request `examples` (including material and bone/range context queries), plus the `errors` field/category contract; `studio operations` exposes the same per-action fields, required names, exclusive selectors, write effects and MCP availability. Field errors preserve `field`, schema `expected`, `actual_type` and `exclusive` while adding `resource`, `location`, `actual`, `category`, `retryable`, `requires` and `hint`. Geometry-specific validation still occurs against the selected revision. A failed plan reports its zero-based step, not an approval to apply a successful prefix.
+
+```json
+[
+  {"op":"scene.object","part":"base","pivot":[0,0,0],"collection":"assembly"},
+  {"op":"scene.object","part":"cap","parent":"base"},
+  {"op":"scene.transform","collection":"assembly","rotate":[0,0,90],"delta":[1,0,0]},
+  {"op":"scene.snap","parts":["cap"],"from":{"part":"cap","anchor":"center"},"to":[10,0,0]}
+]
+```
+
+Use this array as `ops`, not as the full plan. Objects are declared per active source in `sceneObjects`. Parent changes preserve world positions. An empty parent detaches; cycles fail. `frozen:true` blocks scene transforms, including inherited movement, not arbitrary mesh edits (use `protect.parts` for that). Select by `parts` or `collection`, not both. A selected descendant moves once. Positive XYZ scale, XYZ degrees and translation are applied in that order around the first selected pivot or an explicit point. `scene.align` and `scene.distribute` use `axis:x|y|z` and bounding-box `anchor:min|center|max`. Alignment matches the first target, distribution keeps both endpoints in selection order. Movement is baked into unbound world-space meshes; it is not a live transform track.
+
+```powershell
+vbuilder-cli agent measure scene.vproject --points '[{"part":"base","vertex":0},{"part":"cap","edge":[0,1]},[1,2,3]]' --json
+```
+
+Each point is XYZ or a part plus vertex ID, edge midpoint, face centroid or bounding-box anchor. Two points report delta, model-unit distance and metres. Three add the angle at the second point in degrees. Zero-length angle arms fail.
+
+`probe --rig JSON` is independent of part selection; see [joint IDs, controls and binding suggestions](rig-edit.md). [Constraint baking](pose-constraints.md) includes `anim.spring`. `probe --part NAME --attributes JSON` pages paired triangles and corner normals. Use `face.pair|auto_pair|diagonal|normals|override|clear` to edit those records. `export-static` emits rest meshes, corner normals and available UV layers; `export-uv` additionally requires a saved lightmap. Neither includes animation or texture painting. Part protection covers saved selections, UV layers, material slots, face metadata and scene records, not just moved vertices.
+
+Use `scene.locator` with `part`, `name` and a `position` point (or `remove:true`). Each part stores up to 256 named, non-rendering points. Changes to the owning object via scene transforms carry its points along. Reference them as `{"part":"base","locator":"socket"}` in measurements, pivots, snaps and offline camera eye/target. These are rest points, not weighted bone sockets. `scene.object` supports `hidden` and `pickable` in the offline viewport; hiding never excludes an asset from export.
+
+See [face attributes](face-attributes.md) for quad pairing and shading. For a static mesh proxy use `mesh.bind_surface` with `source`, `surface` and a selection, explicitly request `mesh.follow_surface` after deforming the proxy, or remove the relationship using `mesh.unbind_surface`. The `surfaceBindings` metadata is project data, not a runtime modifier.
+
+## Unified operation discovery and recovery entry points
+
+- `vbuilder-cli studio ops [query] [--id ID] [--parity] [--context JSON] --json` and the read-only MCP `operations` tool search one registry covering CLI commands, keymap/menu actions, Agent actions and MCP tools. Entries include effect, channels, contexts, required/exclusive fields and examples; invalid agent fields are rejected before a model is opened. See [operations](operations.md).
+- Read-only MCP tools `project_recover` and `project_sync_status` expose the same recovery scan and lease status as the CLI without deleting or claiming anything. Writes stay in explicit CLI commands.
+- After an interrupted run, scan with `project recover`; continue only `canceled` build jobs with `--continue-from`, and re-open history/materialization work into fresh destinations. Do not treat a lone pending marker or staging directory as a committed delivery.
+
+## Topology, diagnostics and protected-set preflight updates
+
+- `mesh.inset_faces` now accepts `distance` (positive fixed inset distance, clamped before crossing the center) as well as `factor`, with `individual:true` per-triangle inset.
+- `mesh.slide` accepts `distance` as fixed signed rail distance as well as `factor`; they are mutually exclusive and the distance must be shorter than each rail edge.
+- `mesh.knife` validates the entire explicit path before editing and supports `through:true` to split coincident disconnected layers (`cut_vertices`/`layers` receipt). `AgentTopology.bisect_preflight(mesh, op)` returns exact affected counts, ID ranges and coordinate bounds before `mesh.bisect`.
+- `mesh.bridge` accepts unequal loop counts with explicit `resample:"arc"|"index"` (up to 4096 points per loop when resampling), plus `start`, `twist` and `segments`; the receipt records those values and source/target counts.
+- `mesh.dissolve` accepts `edge:[a,b]` with an `angle` limit (retriangulating a convex coplanar/near-coplanar quad and rejecting non-manifold/seam/concave cases) alongside vertex-fan dissolve. `mesh.separate` accepts `material:"name"` using the base material plus `materialSlots` face assignments, remaps slot face lists/signatures and returns capped source-element mapping receipts (`source_faces`, `source_vertices`, `face_map`, `vertex_map` with exact counts).
+- `mesh.symmetry` accepts arbitrary `point`/`normal` (or legacy `axis`/`origin`), clamps near-plane and cross-plane vertices to the plane by default (`clamp:false` restores rejection), drops fully coplanar faces and reports `on_plane_vertices/clamped_vertices/removed_plane_faces/mirrored_faces`; it remains one-shot, not live symmetric editing.
+- `ComponentSelect` feature selectors add face `thin` (`ratio`) and `backface` (`direction`, optional `degrees` default 90); normal selectors add `invert:true` after add/subtract and before grow/shrink. `Diagnostics` exposes `closed`, `sheet`, `cloth-single-sided` and `collision-proxy` profiles via `check_profile`, with `audit_faces` duplicate/thin counts.
+- `ComponentSets.preflight(doc, part_index, op)` reports explicit counts before a locked edit: `candidate_vertices`, `locked_sets`, `locked_vertices`, `stale_locked_sets`, `touched_sets`, `touched_locked_vertices` (IDs capped at 128), `blocking` and per-set `sets[]` rows. `selection.lock`/`selection.remove` remain in the same manifest; unlock before remove, and stale locked sets block before mutation.
+- GUI/Studio buttons for invert, knife through or bisect preflight remain outside this data-layer change until wired by the desktop-owned files.

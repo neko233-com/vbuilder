@@ -1,0 +1,340 @@
+// Sample an orthographic visual hull on a padded lattice and polygonize
+// with a conforming six-tetrahedron decomposition. Crossing edges share
+// vertex IDs, even where separate silhouettes branch and rejoin.
+import "ViewSource.wang" as src;
+import "Core.wang" as c;
+import "Diagnostics.wang" as diag;
+import "MeshSnapshot.wang" as snap;
+import "Script.wang" as script;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "DeliveryFrames.wang" as frames;
+import "ProjectFile.wang" as project;
+import png;
+
+fn covered(v:src.View,x:float64,z:float64) -> bool {
+    let u=v.column(x); let y=v.row(z);
+    if (!v.crop.contains(u,y)) { return false; }
+    return v.at(Math.Floor(u) as int32,Math.Floor(y) as int32);
+}
+class Extra {
+    view:src.View; x:float64; y:float64;
+}
+
+pub class Hull {
+    mesh:c.Mesh; inside:bytes; n:int32; step:float64; start:c.V3;
+    vertex:Map<int64,int32>; occupied:int32; report:json; script_text:string;
+    extra:List<Extra>; depth:png.Decoded; near:float64; far:float64; digest:string;
+    observed_voxels:int32; inferred_voxels:int32;
+    depth_direction:string; depth_scale:float64; depth_valid:int32; depth_invalid:int32;
+    depth_conflicts:int32; depth_inside:int32; depth_fallback:bool; depth_on_conflict:string;
+    normal:png.Decoded; normal_ok:bool; normal_valid:int32; normal_invalid:int32;
+    normal_conflicts:int32; normal_compared:int32; normal_fallback:bool; normal_scale:float64;
+    fn depth_surface(raw:int32) -> float64 {
+        return self.near+(self.far-self.near)*(raw as float64/255.0)*self.depth_scale;
+    }
+    fn point(i:int32) -> c.V3 {
+        let x=i%self.n; let y=(i/self.n)%self.n; let z=i/(self.n*self.n);
+        return c.v3(self.start.x+self.step*x as float64,self.start.y+self.step*y as float64,self.start.z+self.step*z as float64);
+    }
+    fn crossing(i:int32,k:int32) -> int32 {
+        let key=diag.edge_id(i,k,self.inside.Len());
+        if (self.vertex.Has(key)) { return self.vertex.Get(key); }
+        let p=c.vLerp(self.point(i),self.point(k),0.5);
+        let v=self.mesh.add_vert(p.x,p.y,p.z); self.vertex.Set(key,v); return v;
+    }
+    fn emit(a:int32,b:int32,h:int32,dir:c.V3) {
+        let p=self.mesh.pt(a);
+        let n=c.vCross(c.vSub(self.mesh.pt(b),p),c.vSub(self.mesh.pt(h),p));
+        if (c.vDot(n,dir)>0) { self.mesh.add_tri(a,b,h); }
+        else { self.mesh.add_tri(a,h,b); }
+    }
+    fn tetra(a:int32,b:int32,h:int32,k:int32) {
+        if (self.inside[a]==self.inside[b] && self.inside[b]==self.inside[h] && self.inside[h]==self.inside[k]) { return; }
+        let ids=[a,b,h,k]; let inner:List<int32> = List.New(); let outer:List<int32> = List.New();
+        for i in 0..4 {
+            let v=ids.Get(i); if (self.inside[v]!=0) { inner.Push(v); } else { outer.Push(v); }
+        }
+        let dir=c.vSub(self.point(outer.Get(0)),self.point(inner.Get(0)));
+        let p=self.crossing(inner.Get(0),outer.Get(0));
+        if (inner.Len()==1) {
+            self.emit(p,self.crossing(inner.Get(0),outer.Get(1)),self.crossing(inner.Get(0),outer.Get(2)),dir);
+        } else if (inner.Len()==3) {
+            self.emit(p,self.crossing(inner.Get(1),outer.Get(0)),self.crossing(inner.Get(2),outer.Get(0)),dir);
+        } else {
+            let q=self.crossing(inner.Get(0),outer.Get(1)); let r=self.crossing(inner.Get(1),outer.Get(1));
+            let s=self.crossing(inner.Get(1),outer.Get(0));
+            self.emit(p,q,r,dir); self.emit(p,r,s,dir);
+        }
+    }
+    pub fn polygonize() -> string {
+        let n=self.n; let layer=n*n; let end=n-1;
+        for z in 0..end {
+            for y in 0..end {
+                for x in 0..end {
+                    let i=z*layer+y*n+x; let top=i+layer; let corner=top+n+1;
+                    self.tetra(i,i+1,i+n+1,corner);
+                    self.tetra(i,i+n+1,i+n,corner);
+                    self.tetra(i,i+n,top+n,corner);
+                    self.tetra(i,top+n,top,corner);
+                    self.tetra(i,top,top+1,corner);
+                    self.tetra(i,top+1,i+1,corner);
+                    if (self.mesh.tcount()>200000) { return "hull exceeds 200000 triangles; lower --grid"; }
+                }
+            }
+        }
+        return "";
+    }
+    fn extra_views(d:src.Sources,root:string,q:json) -> string {
+        if (j.fields(q,"angles depth normals")!="") { return "expected angles, depth and/or normals"; }
+        let angles=Json.Get(q,"angles");
+        if (Json.Has(q,"angles") && (Json.Type(angles)!="array" || Json.Len(angles)>8)) { return "expected up to eight extra silhouettes"; }
+        for k in 0..Json.Len(angles) {
+            let row=j.row(angles,k);
+            if (j.fields(row,"yaw view")!="" || !j.number(Json.Get(row,"yaw"))) { return "expected yaw and view"; }
+            let theta=Json.AsF64(Json.Get(row,"yaw"))*c.deg2rad();
+            let desc=Json.Get(row,"view"); let file=j.text(desc,"file");
+            if (!project.relative_path(file) || files.ext_lower(file)!=".png") { return "expected relative angle PNG"; }
+            let v=src.blank("angle",d.height);
+            let why=v.from_png(files.read_bytes(root+"/"+file),desc); if (why!="") { return why; }
+            self.digest+=v.digest;
+            self.extra.Push(new Extra {view:v,x:Math.Cos(theta),y:Math.Sin(theta)});
+        }
+        if (Json.Has(q,"depth")) {
+            let desc=Json.Get(q,"depth"); let file=j.text(desc,"file");
+            if (j.fields(desc,"file near_mm far_mm direction scale on_conflict")!="" || !project.relative_path(file) || files.ext_lower(file)!=".png" ||
+                !j.number(Json.Get(desc,"near_mm")) || !j.number(Json.Get(desc,"far_mm"))) { return "expected relative depth PNG and near_mm, far_mm"; }
+            self.near=Json.AsF64(Json.Get(desc,"near_mm")); self.far=Json.AsF64(Json.Get(desc,"far_mm"));
+            if (self.near>=self.far) { return "invalid depth range"; }
+            self.depth_direction="front";
+            if (Json.Has(desc,"direction")) {
+                if (Json.Type(Json.Get(desc,"direction"))!="string") { return "depth direction must be front or back"; }
+                self.depth_direction=j.text(desc,"direction");
+                if (self.depth_direction!="front" && self.depth_direction!="back") { return "depth direction must be front or back"; }
+            }
+            self.depth_scale=1.0;
+            if (Json.Has(desc,"scale")) {
+                if (!j.number(Json.Get(desc,"scale")) || Json.AsF64(Json.Get(desc,"scale"))<=0 || Json.AsF64(Json.Get(desc,"scale"))>1000) {
+                    return "depth scale must be positive and at most 1000";
+                }
+                self.depth_scale=Json.AsF64(Json.Get(desc,"scale"));
+            }
+            self.depth_on_conflict="fallback";
+            if (Json.Has(desc,"on_conflict")) {
+                if (Json.Type(Json.Get(desc,"on_conflict"))!="string") { return "depth on_conflict must be fallback or error"; }
+                self.depth_on_conflict=j.text(desc,"on_conflict");
+                if (self.depth_on_conflict!="fallback" && self.depth_on_conflict!="error") { return "depth on_conflict must be fallback or error"; }
+            }
+            let bytes_in=files.read_bytes(root+"/"+file);
+            self.depth=frames.decode(bytes_in);
+            let dw=d.front.crop.r-d.front.crop.l; let dh=d.front.crop.b-d.front.crop.t;
+            if (!self.depth.ok || self.depth.width!=dw || self.depth.height!=dh) {
+                return "depth PNG must match front crop";
+            }
+            self.digest+=frames.signature(bytes_in);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let idx=4*(y*dw+x);
+                    if (self.depth.data[idx+3]>=128) {
+                        self.depth_valid+=1;
+                        let px=d.front.crop.l+x; let py=d.front.crop.t+y;
+                        if (d.front.at(px,py)) {
+                            self.depth_inside+=1;
+                            let surface=self.depth_surface(self.depth.data[idx] as int32);
+                            let sy1=d.side.horizontal(d.side.bounds.l as float64); let sy2=d.side.horizontal(d.side.bounds.r as float64);
+                            let lo=Math.Min(sy1,sy2); let hi=Math.Max(sy1,sy2); let tol=d.height*0.02;
+                            if (surface<lo-tol || surface>hi+tol) { self.depth_conflicts+=1; }
+                        }
+                    } else { self.depth_invalid+=1; }
+                }
+            }
+            if (self.depth_valid==0) { return "depth image has no valid pixels"; }
+            if (self.depth_inside==0) { return "depth image does not overlap the front silhouette"; }
+            if (self.depth_conflicts*4>self.depth_inside) {
+                if (self.depth_on_conflict=="error") { return "depth data conflicts with silhouettes"; }
+                self.depth_fallback=true;
+            }
+        }
+        if (Json.Has(q,"normals")) {
+            let desc=Json.Get(q,"normals");
+            let file=j.text(desc,"file");
+            if (j.fields(desc,"file scale")!="" || !project.relative_path(file) || files.ext_lower(file)!=".png") {
+                return "expected relative normals PNG and optional scale";
+            }
+            let dw=d.front.crop.r-d.front.crop.l; let dh=d.front.crop.b-d.front.crop.t;
+            self.normal_scale=1.0;
+            if (Json.Has(desc,"scale")) {
+                if (!j.number(Json.Get(desc,"scale")) || Json.AsF64(Json.Get(desc,"scale"))<=0 || Json.AsF64(Json.Get(desc,"scale"))>1000) {
+                    return "normals scale must be positive and at most 1000";
+                }
+                self.normal_scale=Json.AsF64(Json.Get(desc,"scale"));
+            }
+            let bytes_in=files.read_bytes(root+"/"+file);
+            self.normal=frames.decode(bytes_in);
+            if (!self.normal.ok || self.normal.width!=dw || self.normal.height!=dh) {
+                return "normals PNG must match front crop";
+            }
+            self.digest+=frames.signature(bytes_in);
+            for i in 0..dw*dh {
+                let idx=4*i;
+                let r=self.normal.data[idx] as int32; let g=self.normal.data[idx+1] as int32; let b=self.normal.data[idx+2] as int32;
+                let dr=(r-128) as float64; let dg=(g-128) as float64; let db=(b-128) as float64;
+                if (self.normal.data[idx+3]>=128 && dr*dr+dg*dg+db*db>0.5) { self.normal_valid+=1; }
+                else { self.normal_invalid+=1; }
+            }
+            if (self.normal_valid==0) { return "normals image has no valid pixels"; }
+            self.normal_ok=true;
+            if (self.depth.ok && !self.depth_fallback) {
+                let spacing=d.front.px;
+                for y in 1..dh-1 {
+                    for x in 1..dw-1 {
+                        let px=d.front.crop.l+x; let py=d.front.crop.t+y;
+                        if (!d.front.at(px,py)) { continue; }
+                        let idx=4*(y*dw+x);
+                        if (self.depth.data[idx+3]<128 || self.normal.data[idx+3]<128) { continue; }
+                        let nidx=4*(y*dw+x-1); let nidx2=4*(y*dw+x+1);
+                        let nidx3=4*((y-1)*dw+x); let nidx4=4*((y+1)*dw+x);
+                        if (self.depth.data[nidx+3]<128 || self.depth.data[nidx2+3]<128 || self.depth.data[nidx3+3]<128 || self.depth.data[nidx4+3]<128) { continue; }
+                        let fx0=self.depth_surface(self.depth.data[nidx] as int32); let fx1=self.depth_surface(self.depth.data[nidx2] as int32);
+                        let fz0=self.depth_surface(self.depth.data[nidx3] as int32); let fz1=self.depth_surface(self.depth.data[nidx4] as int32);
+                        let gx=(fx1-fx0)/(2.0*spacing); let gz=(fz1-fz0)/(2.0*spacing);
+                        let nx0=gx; let ny0=-1.0; let nz0=gz; let nl=Math.Sqrt(nx0*nx0+ny0*ny0+nz0*nz0);
+                        let nx=nx0/nl; let ny=ny0/nl; let nz=nz0/nl;
+                        let nr=((self.normal.data[idx] as int32-128) as float64/127.0)*self.normal_scale;
+                        let ng=((self.normal.data[idx+1] as int32-128) as float64/127.0)*self.normal_scale;
+                        let nb=(self.normal.data[idx+2] as int32-128) as float64/127.0;
+                        let pl=Math.Sqrt(nr*nr+ng*ng+nb*nb);
+                        if (pl<1e-6) { continue; }
+                        let dot=(nx*nr+ny*ng+nz*nb)/pl;
+                        self.normal_compared+=1;
+                        if (dot<0.0) { self.normal_conflicts+=1; }
+                    }
+                }
+                if (self.normal_compared>0 && self.normal_conflicts*2>self.normal_compared) {
+                    if (self.depth_on_conflict=="error") { return "normals conflict with depth"; }
+                    self.normal_fallback=true; self.depth_fallback=true;
+                }
+            }
+        }
+        return "";
+    }
+    fn sample(d:src.Sources,p:c.V3) -> int32 {
+        if (!covered(d.front,p.x,p.z) || !covered(d.side,p.y,p.z)) { return 0; }
+        var kind:int32=1;
+        if (d.front.source!="observed" || d.side.source!="observed") { kind=2; }
+        if (d.back.source!="inferred") {
+            if (!covered(d.back,p.x,p.z)) { return 0; }
+            if (d.back.source!="observed") { kind=2; }
+        }
+        for i in 0..self.extra.Len() {
+            let e=self.extra.Get(i);
+            if (!covered(e.view,e.x*p.x+e.y*p.y,p.z)) { return 0; }
+            if (e.view.source!="observed") { kind=2; }
+        }
+        if (self.depth.ok && !self.depth_fallback) {
+            let x=Math.Floor(d.front.column(p.x)) as int32; let y=Math.Floor(d.front.row(p.z)) as int32;
+            let i=((y-d.front.crop.t)*self.depth.width+x-d.front.crop.l)*4;
+            if (self.depth.data[i+3]>=128) {
+                let surface=self.depth_surface(self.depth.data[i] as int32);
+                if (self.depth_direction=="front") {
+                    if (p.y<surface) { return 0; }
+                } else {
+                    if (p.y>surface) { return 0; }
+                }
+            }
+        }
+        return kind;
+    }
+    pub fn build(d:src.Sources,grid:int32,root:string,options:json) -> string {
+        if (d.side.source=="inferred") { return "volume fusion requires an explicit side silhouette"; }
+        if (grid<16 || grid>96) { return "expected grid 16..96"; }
+        let bad=self.extra_views(d,root,options); if (bad!="") { return bad; }
+        self.digest=Crypto.Sha256(d.version+":"+ToString(grid)+":"+Json.Stringify(options)+":"+self.digest);
+        let ax=d.front.horizontal(d.front.bounds.l as float64); let bx=d.front.horizontal(d.front.bounds.r as float64);
+        let ay=d.side.horizontal(d.side.bounds.l as float64); let by=d.side.horizontal(d.side.bounds.r as float64);
+        let low=d.front.vertical(d.front.bounds.b as float64); let high=d.front.vertical(d.front.bounds.t as float64);
+        self.step=Math.Max(high-low,Math.Max(Math.Abs(bx-ax),Math.Abs(by-ay)))/grid as float64;
+        self.n=grid+2; let n=self.n;
+        self.start=c.v3(Math.Min(ax,bx)-0.5*self.step,Math.Min(ay,by)-0.5*self.step,low-self.step*0.5);
+        self.inside=Bytes.New(n*n*n); let end=n-1;
+        for z in 1..end {
+            for y in 1..end {
+                for x in 1..end {
+                    let i=z*n*n+y*n+x;
+                    let kind=self.sample(d,self.point(i));
+                    if (kind!=0) {
+                        self.inside[i]=1; self.occupied+=1;
+                        if (kind==1) { self.observed_voxels+=1; } else { self.inferred_voxels+=1; }
+                    }
+                }
+            }
+        }
+        if (self.occupied==0) { return "empty visual hull; check orientation, scale and frame"; }
+        let why=self.polygonize(); if (why!="") { return why; }
+        let check=diag.diagnose(self.mesh);
+        if (!check.watertight || check.degenerate!=0 || check.signed_volume<=0 || !check.finite) { return "non-manifold or degenerate fusion"; }
+        let payload=snap.encode(self.mesh,1); if (payload=="") { return "cannot encode editable hull"; }
+        let sha=Crypto.Sha256Hex(payload);
+        let lines:List<string> = List.New();
+        lines.Push("# Visual hull draft. Not an observed surface. Inputs: "+self.digest);
+        lines.Push(r#"units("mm")"#);
+        lines.Push(r#"part "hull" = mesh_snapshot("#+files.json_quote(sha)+")");
+        lines.Push("#@vmesh1 "+sha+" "+payload);
+        self.script_text=snap.assemble(lines);
+        let replay=script.eval_script(self.script_text,true);
+        if (!replay.ok || replay.parts.Len()!=1 || diag.mesh_hash(replay.parts.Get(0))!=diag.mesh_hash(self.mesh)) {
+            return "hull script replay mismatch";
+        }
+        Json.Set(self.report,"grid",j.idx(grid)); Json.Set(self.report,"spacing_mm",Json.FromF64(self.step));
+        Json.Set(self.report,"occupied",j.idx(self.occupied)); Json.Set(self.report,"vertices",j.idx(self.mesh.vcount()));
+        Json.Set(self.report,"triangles",j.idx(self.mesh.tcount())); Json.Set(self.report,"components",j.idx(check.components));
+        Json.Set(self.report,"extra_angles",j.idx(self.extra.Len())); Json.Set(self.report,"depth",Json.FromBool(self.depth.ok));
+        Json.Set(self.report,"volume_mm3",Json.FromF64(check.signed_volume)); Json.Set(self.report,"fingerprint",Json.FromString(self.digest));
+        Json.Set(self.report,"source_sha256",Json.FromString(Crypto.Sha256(self.script_text)));
+        Json.Set(self.report,"front",d.front.report()); Json.Set(self.report,"side",d.side.report()); Json.Set(self.report,"back",d.back.report());
+        Json.Set(self.report,"observed_voxels",j.idx(self.observed_voxels));
+        Json.Set(self.report,"inferred_voxels",j.idx(self.inferred_voxels));
+        var observed_fraction=0.0; if (self.occupied>0) { observed_fraction=(self.observed_voxels as float64)/(self.occupied as float64); }
+        let regions=Json.Object();
+        Json.Set(regions,"observed_voxels",j.idx(self.observed_voxels)); Json.Set(regions,"inferred_voxels",j.idx(self.inferred_voxels));
+        Json.Set(regions,"observed_fraction",Json.FromF64(observed_fraction));
+        Json.Set(regions,"front_observed",Json.FromBool(d.front.source=="observed"));
+        Json.Set(regions,"side_observed",Json.FromBool(d.side.source=="observed"));
+        Json.Set(regions,"back_used",Json.FromBool(d.back.source!="inferred"));
+        Json.Set(regions,"extra_angles",j.idx(self.extra.Len()));
+        Json.Set(regions,"depth_used",Json.FromBool(self.depth.ok && !self.depth_fallback));
+        Json.Set(regions,"normals_used",Json.FromBool(self.normal_ok && !self.normal_fallback));
+        Json.Set(self.report,"regions",regions);
+        let dep=Json.Object(); Json.Set(dep,"present",Json.FromBool(self.depth.ok));
+        if (self.depth.ok) {
+            Json.Set(dep,"valid_pixels",j.idx(self.depth_valid)); Json.Set(dep,"invalid_pixels",j.idx(self.depth_invalid));
+            Json.Set(dep,"near_mm",Json.FromF64(self.near)); Json.Set(dep,"far_mm",Json.FromF64(self.far));
+            Json.Set(dep,"direction",Json.FromString(self.depth_direction)); Json.Set(dep,"scale",Json.FromF64(self.depth_scale));
+            Json.Set(dep,"conflicts",j.idx(self.depth_conflicts)); Json.Set(dep,"inside_pixels",j.idx(self.depth_inside));
+            Json.Set(dep,"fallback",Json.FromBool(self.depth_fallback));
+            var fbmode=""; if (self.depth_fallback) { fbmode="silhouette"; }
+            Json.Set(dep,"fallback_mode",Json.FromString(fbmode));
+        }
+        Json.Set(self.report,"depth_input",dep);
+        let nor=Json.Object(); Json.Set(nor,"present",Json.FromBool(self.normal_ok));
+        if (self.normal_ok) {
+            Json.Set(nor,"valid_pixels",j.idx(self.normal_valid)); Json.Set(nor,"invalid_pixels",j.idx(self.normal_invalid));
+            Json.Set(nor,"scale",Json.FromF64(self.normal_scale)); Json.Set(nor,"conflicts",j.idx(self.normal_conflicts));
+            Json.Set(nor,"compared",j.idx(self.normal_compared)); Json.Set(nor,"fallback",Json.FromBool(self.normal_fallback));
+        }
+        Json.Set(self.report,"normals_input",nor);
+        if (self.depth_fallback || self.normal_fallback) { Json.Set(self.report,"auxiliary_fallback",Json.FromString("silhouette")); }
+        return "";
+    }
+}
+
+pub fn hull() -> Hull {
+    return new Hull {mesh:c.new_mesh("hull"),inside:Bytes.New(0),n:0,step:0,start:c.v3(0,0,0),vertex:Map.New(),
+        occupied:0,report:Json.Object(),script_text:"",extra:List.New(),near:0,far:0,digest:"",
+        observed_voxels:0,inferred_voxels:0,depth_direction:"front",depth_scale:1.0,depth_valid:0,depth_invalid:0,
+        depth_conflicts:0,depth_inside:0,depth_fallback:false,depth_on_conflict:"fallback",
+        normal:new png.Decoded {ok:false,code:"",width:0,height:0,data:Bytes.New(0)},
+        normal_ok:false,normal_valid:0,normal_invalid:0,normal_conflicts:0,normal_compared:0,
+        normal_fallback:false,normal_scale:1.0,
+        depth:new png.Decoded {ok:false,code:"",width:0,height:0,data:Bytes.New(0)}};
+}

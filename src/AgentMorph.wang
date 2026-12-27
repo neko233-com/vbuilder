@@ -1,0 +1,426 @@
+// Non-destructive sparse shape editing; a posed solve compensates all other
+// active shapes before inverting the actual four-slot skin map.
+import "Core.wang" as core;
+import "Morph.wang" as morph;
+import "EditJson.wang" as j;
+import "AgentSelect.wang" as sel;
+import "AgentDoc.wang" as doc;
+import "SurfaceMap.wang" as surface;
+import "AgentMesh.wang" as mesh;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+
+fn pair(f:int32,w:float64) -> json {
+    let out=Json.Array(); Json.Push(out,j.idx(f)); Json.Push(out,Json.FromF64(w)); return out;
+}
+
+fn insert(keys:json,frame:int32,w:float64,remove:bool) -> json {
+    let out=Json.Array(); var pending=!remove;
+    for i in 0..Json.Len(keys) {
+        let key=j.row(keys,i); let f=j.get_int(key,"[0]",-1);
+        if (pending && f>=frame) { Json.Push(out,pair(frame,w)); pending=false; }
+        if (f!=frame) { Json.Push(out,key); }
+    }
+    if (pending) { Json.Push(out,pair(frame,w)); }
+    return out;
+}
+
+fn component(p:core.V3,axis:string) -> float64 {
+    if (axis=="x") { return p.x; }
+    if (axis=="y") { return p.y; }
+    return p.z;
+}
+
+fn valid_axis(axis:string) -> bool { return axis=="x" || axis=="y" || axis=="z"; }
+
+fn curve_row(part:string,name:string,keys:json,mode:string) -> json {
+    let row=Json.Object();
+    Json.Set(row,"part",Json.FromString(part)); Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"keys",keys); Json.Set(row,"curve",Json.FromString(mode)); return row;
+}
+
+pub class Edit {
+    item:morph.Target; other:morph.Target; at:int32; remove:bool; modify:bool;
+    receipt:json; take:string; error:string;
+
+    fn track(d:doc.Document,op:json,action:string) -> string {
+        let part=self.item.part; let name=j.text(op,"name");
+        let key=action=="shape.key"; let clear=action=="shape.erase";
+        let local=action=="shape.correct";
+        if (!d.animated()) {
+            if (key || clear || local) { return "expected an editable timeline"; }
+            return "";
+        }
+        let src=Json.Parse(d.take_text);
+        let old=Json.Get(src,"shapes"); let rows=Json.Array();
+        var index = -1;
+        for i in 0..Json.Len(old) {
+            let row=j.row(old,i);
+            if (j.text(row,"name")==name && j.text(row,"part")==part) { index=i; }
+            else { Json.Push(rows,row); }
+        }
+        if (index<0 && clear) { return "shape has no animation track"; }
+        if (index<0 && !key && !local) { return ""; }
+        var keys=Json.Array(); var mode="linear";
+        if (index>=0) {
+            let existing=j.row(old,index); keys=Json.Get(existing,"keys");
+            if (j.text(existing,"curve")=="smooth") { mode="smooth"; }
+        }
+        if (Json.Has(op,"curve")) {
+            mode=j.text(op,"curve");
+            if (mode!="linear" && mode!="smooth") { return "expected linear or smooth"; }
+        }
+        if (key && Json.Has(op,"keys")) {
+            if (Json.Has(op,"frame") || Json.Has(op,"value")) { return "use keys or a frame and value"; }
+            keys=Json.Get(op,"keys");
+            if (Json.Type(keys)!="array" || Json.Len(keys)==0) { return "keys must not be empty; use shape.erase"; }
+        } else if (clear && !Json.Has(op,"frame")) { keys=Json.Array(); }
+        else if (key || clear || local) {
+            let f=j.get_int(op,"frame",-1);
+            if (f<0 || f>d.frames() || (d.seq.clip.loop && f==d.frames() && !clear)) {
+                return "invalid frame (loop endpoint aliases frame zero)";
+            }
+            if (local) {
+                var radius=1;
+                if (Json.Has(op,"radius")) { radius=j.get_int(op,"radius",-1); }
+                if (radius<1 || radius>d.frames()) { return "invalid correction radius"; }
+                var start=f-radius; if (start<0) { start=0; }
+                var end=f+radius; if (end>d.frames()) { end=d.frames(); }
+                if (f>0) { Json.Push(keys,pair(start,0)); }
+                Json.Push(keys,pair(f,1));
+                if (f<end) { Json.Push(keys,pair(end,0)); }
+                if (d.seq.clip.loop && f==0) {
+                    if (d.frames()<=radius) { return "loop correction needs space for a zero anchor"; }
+                    if (d.frames()-radius>end) { Json.Push(keys,pair(d.frames()-radius,0)); }
+                    Json.Push(keys,pair(d.frames(),1));
+                }
+            } else {
+                let w=Json.Get(op,"value"); var amount=0.0;
+                if (key) {
+                    if (!j.number(w)) { return "expected a numeric shape weight"; }
+                    amount=Json.AsF64(w);
+                }
+                let count=Json.Len(keys); keys=insert(keys,f,amount,clear);
+                if (clear && count==Json.Len(keys)) { return "no shape key at frame"; }
+            }
+        }
+        if (!self.remove && Json.Len(keys)>0) {
+            Json.Push(rows,curve_row(part,self.item.name,keys,mode));
+            if (self.other.name!="") { Json.Push(rows,curve_row(part,self.other.name,keys,mode)); }
+        }
+        Json.Set(src,"shapes",rows); self.take=Json.Stringify(src)+"\n"; return "";
+    }
+
+    fn split(src:morph.Target,m:core.Mesh,op:json,d:doc.Document) -> string {
+        let neg=j.text(op,"negative"); let pos=j.text(op,"positive"); let axis=j.text(op,"axis");
+        if (!j.label(neg) || !j.label(pos) || neg==pos || !valid_axis(axis)) { return "expected two new names and axis"; }
+        if (d.r.shapes.find(m.name,neg)>=0 || d.r.shapes.find(m.name,pos)>=0) { return "split target name exists"; }
+        var origin=0.0; var width=0.0;
+        if (Json.Has(op,"origin")) {
+            if (!j.number(Json.Get(op,"origin"))) { return "invalid origin"; }
+            origin=Json.AsF64(Json.Get(op,"origin"));
+        }
+        if (Json.Has(op,"width")) {
+            if (!j.number(Json.Get(op,"width"))) { return "invalid width"; }
+            width=Json.AsF64(Json.Get(op,"width")); if (width<0) { return "negative width"; }
+        }
+        self.item.name=neg; self.other=morph.target(m.name,pos);
+        self.item.copy_mask(src); self.other.copy_mask(src);
+        let reason=self.other.config(src.header(),d.r.names()); if (reason!="") { return reason; }
+        for k in 0..src.ids.Len() {
+            let id=src.ids.Get(k); let q=src.offsets.Get(k);
+            let distance=component(m.pt(id),axis)-origin;
+            var w=0.5;
+            if (width>0) { w=Math.Max(0,Math.Min(1,0.5+distance/width)); }
+            else if (distance<0) { w=0; } else if (distance>0) { w=1; }
+            if (w<1) { self.item.add(id,q.x*(1-w),q.y*(1-w),q.z*(1-w)); }
+            if (w>0) { self.other.add(id,q.x*w,q.y*w,q.z*w); }
+        }
+        return self.track(d,op,"shape.split");
+    }
+
+    fn solve(d:doc.Document,p:int32,op:json,s:sel.Selection,correct:bool) -> string {
+        let m=d.parts.Get(p); let f=j.get_int(op,"frame",-1);
+        if (f<0 || f>d.frames()) { return "invalid frame"; }
+        let positions=Json.Get(op,"positions");
+        if (Json.Type(positions)!="array" || Json.Len(positions)!=s.ids.Len()) { return "expected a position per vertex"; }
+        let player=d.player(f); let palette=anim.palette(d.r,d.worlds(f));
+        var amount=1.0;
+        if (!correct) {
+            amount=player.values.Get(self.at);
+            if (Math.Abs(amount)<1e-8) { return "target is inactive at the requested frame"; }
+        }
+        let solver=new mesh.Edit {mesh:m.clone(),error:""};
+        let pre=core.v3(0,0,0); var peak=0.0;
+        for i in 0..s.ids.Len() {
+            let id=s.ids.Get(i); let q=j.row(positions,i); if (!j.vector(q,3)) { return "expected XYZ at "+j.at(i); }
+            let w=d.r.skins.Get(p).weights.Get(id); let target=j.point(q);
+            let why=solver.in_pose(id,target,palette,w); if (why!="") { return why; }
+            player.rest_point(d.r,m,id,self.at,pre);
+            let offset=core.vMul(core.vSub(solver.mesh.pt(id),pre),1/amount);
+            if (core.vLen(offset)>1e-14) { self.item.add(id,offset.x,offset.y,offset.z); }
+            let expected=rig.blend_point(palette,w,core.vAdd(pre,core.vMul(offset,amount)));
+            peak=Math.Max(peak,core.vLen(core.vSub(expected,target)));
+        }
+        Json.Set(self.receipt,"weight",Json.FromF64(amount));
+        Json.Set(self.receipt,"max_residual",Json.FromF64(peak));
+        if (!(peak<=1e-6)) { return "posed target solve exceeds tolerance"; }
+        if (correct) { return self.track(d,op,"shape.correct"); }
+        return "";
+    }
+
+    fn transfer(d:doc.Document,m:core.Mesh,op:json,s:sel.Selection,mirror:bool) -> string {
+        var part=m.name;
+        if (Json.Has(op,"source_part")) { part=j.text(op,"source_part"); }
+        let index=d.r.shapes.find(part,j.text(op,"source"));
+        if (index<0) { return "expected an existing source shape"; }
+        let src=d.r.shapes.items.Get(index); let base=d.parts.Get(j.part_index(d.parts,part));
+        if (Json.Has(op,"inherit") && Json.Type(Json.Get(op,"inherit"))!="bool") { return "expected boolean inherit"; }
+        if (j.flag(op,"inherit")) {
+            if (self.at>=0) { return "inherit requires a new target name"; }
+            let bad=self.item.config(src.header(),d.r.names()); if (bad!="") { return bad; }
+            let track=d.seq.clip.shapes.find(part,src.name);
+            if (track>=0) {
+                let curve=d.seq.clip.shapes.items.Get(track).curve;
+                let data=Json.Parse(d.take_text); let rows=Json.Get(data,"shapes");
+                var kind="linear"; if (curve.smooth) { kind="smooth"; }
+                Json.Push(rows,curve_row(m.name,self.item.name,Json.Get(curve.record(true),"keys"),kind));
+                Json.Set(data,"shapes",rows); self.take=Json.Stringify(data)+"\n";
+            }
+        }
+        var origin=0.0; let axis=j.text(op,"axis");
+        if (mirror && !valid_axis(axis)) { return "expected mirror axis x, y or z"; }
+        if (Json.Has(op,"origin")) {
+            if (!j.number(Json.Get(op,"origin"))) { return "invalid origin"; }
+            origin=Json.AsF64(Json.Get(op,"origin"));
+        }
+        if (Json.Has(op,"surface")) {
+            let hits=surface.build(base,m,s,op,"");
+            Json.Set(self.receipt,"surface",hits.data); if (hits.error!="") { return hits.error; }
+            for i in 0..s.ids.Len() {
+                let id=s.ids.Get(i); let a=s.amount.Get(id);
+                var x=0.0; var y=0.0; var z=0.0;
+                for k in 0..3 {
+                    let slot=src.slot(base.tris.Get(3*hits.faces.Get(i)+k)); if (slot<0) { continue; }
+                    let v=src.offsets.Get(slot); let w=hits.amount(i,k)*a;
+                    x+=w*v.x; y+=w*v.y; z+=w*v.z;
+                }
+                if (mirror) {
+                    if (axis=="x") { x=-x; } else if (axis=="y") { y=-y; } else { z=-z; }
+                }
+                if (a<1 && self.at>=0) {
+                    let v=d.r.shapes.items.Get(self.at).delta(id);
+                    x+=v.x*(1-a); y+=v.y*(1-a); z+=v.z*(1-a);
+                }
+                if (x!=0 || y!=0 || z!=0) { self.item.add(id,x,y,z); }
+            }
+            return "";
+        }
+        let by_id=Json.Has(op,"source_vertices"); let ids=Json.Get(op,"source_vertices");
+        let limit=Json.Get(op,"tolerance"); var tol=0.0;
+        if (by_id) {
+            if (Json.Has(op,"tolerance") || Json.Type(ids)!="array" || Json.Len(ids)!=s.ids.Len()) { return "specify a corresponding source ID per destination instead of tolerance"; }
+        } else {
+            if (!j.number(limit) || Json.AsF64(limit)<0) { return "expected a nonnegative distance tolerance"; }
+            tol=Json.AsF64(limit);
+        }
+        var peak=0.0; var queries=s.ids.Len(); if (by_id) { queries=0; }
+        let tree=sel.locator(base,queries);
+        for i in 0..s.ids.Len() {
+            let id=s.ids.Get(i); var pos=m.pt(id);
+            if (mirror) { pos=sel.reflect(pos,axis,origin); }
+            var other = -1;
+            if (by_id) { other=j.get_int(ids,j.at(i),-1); } else { other=tree.find(base,pos,tol); }
+            if (other<0 || other>=base.vcount()) { return "unmatched or ambiguous vertex "+ToString(id); }
+            peak=Math.Max(peak,core.vLen(core.vSub(pos,base.pt(other))));
+            var v=src.delta(other);
+            if (mirror) { v=sel.reflect(v,axis,0); }
+            let a=s.amount.Get(id);
+            if (a<1 && self.at>=0) { v=core.vLerp(d.r.shapes.items.Get(self.at).delta(id),v,a); }
+            else { v=core.vMul(v,a); }
+            if (core.vLen(v)>0) { self.item.add(id,v.x,v.y,v.z); }
+        }
+        Json.Set(self.receipt,"max_distance",Json.FromF64(peak)); return "";
+    }
+
+    fn set_delta(op:json,s:sel.Selection,lib:morph.Library) -> string {
+        let values=Json.Get(op,"deltas");
+        if (Json.Has(op,"deltas")==Json.Has(op,"delta")) { return "choose delta or deltas"; }
+        let many=Json.Has(op,"deltas");
+        if (many && (Json.Type(values)!="array" || Json.Len(values)!=s.ids.Len())) { return "expected one XYZ delta per selected vertex"; }
+        for k in 0..s.ids.Len() {
+            let id=s.ids.Get(k); var q=Json.Get(op,"delta"); if (many) { q=j.row(values,k); }
+            if (!j.vector(q,3)) { return "invalid delta"+j.at(k); }
+            let a=s.amount.Get(id); var v=core.vMul(j.point(q),a);
+            if (self.at>=0 && a<1) { v=core.vAdd(v,core.vMul(lib.items.Get(self.at).delta(id),1-a)); }
+            if (core.vLen(v)>0) { self.item.add(id,v.x,v.y,v.z); }
+        }
+        return "";
+    }
+
+    // Each source is read from the immutable pre-edit library, including
+    // when the destination itself participates in the combination.
+    fn mix_shapes(lib:morph.Library,s:sel.Selection,action:string,op:json) -> string {
+        let ids:List<int32> = List.New(); let gains:List<float64> = List.New();
+        let part=self.item.part;
+        if (action=="shape.combine") {
+            let inputs=Json.Get(op,"sources");
+            if (Json.Type(inputs)!="array" || Json.Len(inputs)<1 || Json.Len(inputs)>64) { return "expected 1..64 weighted sources"; }
+            for i in 0..Json.Len(inputs) {
+                let row=j.row(inputs,i); let bad=j.fields(row,"name weight"); if (bad!="") { return bad; }
+                let id=lib.find(part,j.text(row,"name")); let w=Json.Get(row,"weight");
+                if (id<0 || ids.Contains(id) || !j.number(w) || Math.Abs(Json.AsF64(w))>4) { return "invalid or repeated weighted source"; }
+                ids.Push(id); gains.Push(Json.AsF64(w));
+            }
+        } else if (action=="shape.clear") {
+            if (Json.Has(op,"backup")) {
+                let name=j.text(op,"backup");
+                if (!j.label(name) || lib.find(part,name)>=0) { return "expected unused backup name"; }
+                self.other=morph.target(part,name);
+                let old=lib.items.Get(self.at);
+                for i in 0..old.ids.Len() {
+                    let p=old.offsets.Get(i); self.other.add(old.ids.Get(i),p.x,p.y,p.z);
+                }
+            }
+        } else {
+            let id=lib.find(part,j.text(op,"source"));
+            if (id<0 || id==self.at) { return "expected a separate source shape on this part"; }
+            ids.Push(id); gains.Push(1.0);
+        }
+        for i in 0..s.ids.Len() {
+            let id=s.ids.Get(i); let alpha=s.amount.Get(id); var p=core.v3(0,0,0);
+            if (self.at>=0 && alpha<1) { p=core.vMul(lib.items.Get(self.at).delta(id),1-alpha); }
+            for k in 0..ids.Len() {
+                let item=lib.items.Get(ids.Get(k)); let slot=item.slot(id); if (slot<0) { continue; }
+                p=core.vAdd(p,core.vMul(item.offsets.Get(slot),alpha*gains.Get(k)));
+            }
+            if (!(Math.Abs(p.x)<=1e9 && Math.Abs(p.y)<=1e9 && Math.Abs(p.z)<=1e9)) { return "combined delta out of range"; }
+            if (p.x!=0 || p.y!=0 || p.z!=0) { self.item.add(id,p.x,p.y,p.z); }
+        }
+        return "";
+    }
+
+    pub fn apply(d:doc.Document,p:int32,op:json) -> string {
+        if (!d.bound()) { return "shapes need an authored binding"; }
+        let action=j.text(op,"op"); let m=d.parts.Get(p);
+        let name=j.text(op,"name"); if (!j.label(name)) { return "expected a shape name"; }
+        self.at=d.r.shapes.find(m.name,name); self.item=morph.target(m.name,name);
+        let exists=self.at>=0; let selector=" vertices all range region component";
+        var fields="op part name";
+        if (action=="shape.set") { fields+=selector+" delta deltas default drivers weight_range mask"; }
+        else if (action=="shape.copy" || action=="shape.restore") { fields+=selector+" source default drivers weight_range mask"; }
+        else if (action=="shape.combine") { fields+=selector+" sources weight_range mask"; }
+        else if (action=="shape.clear") { fields+=selector+" backup weight_range mask"; }
+        else if (action=="shape.configure") { fields+=" default drivers weight_range mask"; }
+        else if (action=="shape.mirror") { fields+=selector+" source source_part axis origin tolerance surface inherit weight_range mask"; }
+        else if (action=="shape.transfer") { fields+=selector+" source source_part tolerance source_vertices surface inherit weight_range mask"; }
+        else if (action=="shape.split") { fields+=" negative positive axis origin width"; }
+        else if (action=="shape.rename") { fields+=" to"; }
+        else if (action=="shape.remove") { self.remove=true; }
+        else if (action=="shape.reindex") { fields+=" map"; }
+        else if (action=="shape.correct") { fields+=" vertices positions frame radius curve"; }
+        else if (action=="shape.pose_set") { fields+=" vertices positions frame"; }
+        else if (action=="shape.key") { fields+=" keys frame value curve"; }
+        else if (action=="shape.erase") { fields+=" frame"; }
+        else { return "unknown shape operation: "+action; }
+        let bad=j.fields(op,fields); if (bad!="") { return bad; }
+        if (!exists && action!="shape.set" && action!="shape.correct" && action!="shape.mirror" && action!="shape.transfer" &&
+            action!="shape.copy" && action!="shape.combine") { return "unknown shape: "+name; }
+        if (exists && action=="shape.copy") { return "copy requires an unused target name; use restore to update an existing shape"; }
+        if (exists && action=="shape.correct") { return "use a fresh correction name or shape.pose_set"; }
+        if (action=="shape.key" || action=="shape.erase") { self.modify=false; return self.track(d,op,action); }
+        if (self.remove) { return self.track(d,op,action); }
+        let bones=d.r.names();
+        if (action=="shape.reindex") {
+            if (!exists) { return "unknown shape: "+name; }
+            if (!Json.Has(op,"map")) { return "shape.reindex requires map"; }
+            let old=d.r.shapes.items.Get(self.at);
+            let why0=self.item.config(old.header(),bones);
+            if (why0!="") { return why0; }
+            self.item.copy_mask(old);
+            for i in 0..old.ids.Len() {
+                let v=old.offsets.Get(i); self.item.add(old.ids.Get(i),v.x,v.y,v.z);
+            }
+            let err=self.item.remap_ids(Json.Get(op,"map"),m.vcount());
+            let notice=Json.Object();
+            Json.Set(notice,"part",Json.FromString(m.name)); Json.Set(notice,"name",Json.FromString(name));
+            Json.Set(notice,"action",Json.FromString("reindex"));
+            if (err=="") {
+                Json.Set(notice,"ok",Json.FromBool(true)); Json.Set(notice,"status",Json.FromString("remapped"));
+                Json.Set(notice,"reason",Json.FromString(""));
+            } else {
+                Json.Set(notice,"ok",Json.FromBool(false)); Json.Set(notice,"status",Json.FromString("invalidated"));
+                Json.Set(notice,"reason",Json.FromString(err));
+            }
+            Json.Set(self.receipt,"topology",notice);
+            return err;
+        }
+        if (exists) {
+            let why=self.item.config(d.r.shapes.items.Get(self.at).header(),bones);
+            if (why!="") { return why; }
+            self.item.copy_mask(d.r.shapes.items.Get(self.at));
+        }
+        if (action=="shape.copy" && Json.Has(op,"source")) {
+            let srcid=d.r.shapes.find(m.name,j.text(op,"source"));
+            if (srcid>=0) {
+                let src=d.r.shapes.items.Get(srcid);
+                if (!Json.Has(op,"default") && !Json.Has(op,"drivers") && !Json.Has(op,"weight_range")) {
+                    let sc=self.item.config(src.header(),bones); if (sc!="") { return sc; }
+                }
+                if (!Json.Has(op,"mask")) { self.item.copy_mask(src); }
+            }
+        }
+        let config=self.item.config(op,bones); if (config!="") { return config; }
+        if (Json.Has(op,"mask")) {
+            let mask_err=self.item.set_mask(Json.Get(op,"mask"),m);
+            if (mask_err!="") { return mask_err; }
+        }
+        let drv_err=morph.validate_candidate(d.r.shapes,self.item,self.at);
+        if (drv_err!="") { return drv_err; }
+        if (action=="shape.split") { return self.split(d.r.shapes.items.Get(self.at),m,op,d); }
+        let rename=action=="shape.rename"; let metadata=rename || action=="shape.configure";
+        var s=sel.empty(m.vcount());
+        if (!metadata) { s=sel.vertices(m,op); if (s.error!="") { return s.error; } }
+        if (exists) {
+            let old=d.r.shapes.items.Get(self.at);
+            for i in 0..old.ids.Len() {
+                let id=old.ids.Get(i); if (s.active.Get(id)) { continue; }
+                let v=old.offsets.Get(i); self.item.add(id,v.x,v.y,v.z);
+            }
+        }
+        if (rename) {
+            let next=j.text(op,"to");
+            if (!j.label(next) || d.r.shapes.find(m.name,next)>=0) { return "invalid or duplicate new name"; }
+            for i in 0..d.r.shapes.items.Len() {
+                if (i==self.at) { continue; }
+                let other=d.r.shapes.items.Get(i);
+                for k in 0..other.drivers.Len() {
+                    let dr=other.drivers.Get(k);
+                    if (dr.kind=="shape" && dr.part==m.name && dr.target==name) {
+                        return "shape is referenced by a driver; update those drivers first";
+                    }
+                }
+            }
+            self.item.name=next; return self.track(d,op,action);
+        }
+        if (metadata) {
+            if (!Json.Has(op,"default") && !Json.Has(op,"drivers") && !Json.Has(op,"weight_range") && !Json.Has(op,"mask")) {
+                return "supply default, drivers, weight_range and/or mask";
+            }
+            return "";
+        }
+        Json.Set(self.receipt,"selected",j.idx(s.ids.Len()));
+        if (action=="shape.set") { return self.set_delta(op,s,d.r.shapes); }
+        if (action=="shape.copy" || action=="shape.combine" || action=="shape.restore" || action=="shape.clear") {
+            return self.mix_shapes(d.r.shapes,s,action,op);
+        }
+        if (action=="shape.transfer" || action=="shape.mirror") { return self.transfer(d,m,op,s,action=="shape.mirror"); }
+        return self.solve(d,p,op,s,action=="shape.correct");
+    }
+}
+
+pub fn edit(d:doc.Document,p:int32,op:json) -> Edit {
+    let out=new Edit {item:morph.target("",""),other:morph.target("",""),at:-1,remove:false,modify:true,
+        receipt:Json.Object(),take:d.take_text,error:""};
+    out.error=out.apply(d,p,op); return out;
+}

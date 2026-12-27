@@ -5,7 +5,7 @@
 .DESCRIPTION
   Runs against a compiled vbuilder binary (-Binary) OR through Wang's source interpreter
   (-WangExe + -InterpEntry, invoking `wang run <entry> -- <cliArgs>`).
-  Copies the CLI binary into an isolated directory without vbuilder-gui so the E_GUI_NOT_FOUND
+  Copies the CLI binary into an isolated directory without vbuilder so the E_GUI_NOT_FOUND
   contract is deterministic, and performs all file IO inside -WorkDir (under caller CWD).
 #>
 [CmdletBinding()]
@@ -17,10 +17,14 @@ param(
     [string]$WorkDir = "",
     [string]$Label = "default",
     [int]$TimeoutSec = 120,
+    [switch]$WithGui, # optional visual acceptance only
+    [switch]$SkipGui,
+    [switch]$SkipGitFixture, # for checkouts that prohibit even disposable test commits
     [switch]$KeepWorkDir
 )
 
 $ErrorActionPreference = 'Stop'
+$SkipGui = $SkipGui -or !$WithGui
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # Resolve all caller-supplied relative paths before changing location.
@@ -33,7 +37,11 @@ if ([string]::IsNullOrEmpty($WorkDir)) {
     $WorkDir = Join-Path (Get-Location).Path ("build/cli-matrix/" + $Label + "-" + (Get-Date -Format 'yyyyMMddHHmmss'))
 }
 $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
-if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
+$buildRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../build'))
+$relative = [IO.Path]::GetRelativePath($buildRoot, $WorkDir)
+if ([IO.Path]::IsPathRooted($relative) -or $relative -match '^(\.\.?)([/\\]|$)' -or (Test-Path -LiteralPath $WorkDir)) {
+    throw 'Use a fresh matrix working directory below build/. Existing files will not be removed.'
+}
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 $workRoot = $WorkDir
 Set-Location $workRoot
@@ -53,7 +61,7 @@ $interpMode = -not [string]::IsNullOrEmpty($InterpEntry)
 
 $isoDir = Join-Path $workRoot 'isolated'
 New-Item -ItemType Directory -Force -Path $isoDir | Out-Null
-$isoExe = Join-Path $isoDir ('vbuilder' + $(if ($isWin) { '.exe' } else { '' }))
+$isoExe = Join-Path $isoDir ('vbuilder-cli' + $(if ($isWin) { '.exe' } else { '' }))
 
 if (-not $interpMode) {
     if ([string]::IsNullOrEmpty($Binary) -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
@@ -107,6 +115,10 @@ function Invoke-C {
         $psi.ArgumentList.Add('--')
     } else {
         $psi.FileName = $(if ($Exe -ne '') { $Exe } else { $isoExe })
+    }
+    $psi.Environment['VBUILDER_HOME'] = Join-Path $workRoot 'studio-settings'
+    if ($Exe -and $Exe -eq $guiBin) {
+        foreach ($a in '--lang','en','--keymap','vbuilder') { $psi.ArgumentList.Add($a) }
     }
     foreach ($a in $ClArgs) { $psi.ArgumentList.Add($a) }
     $psi.WorkingDirectory = $(if ([string]::IsNullOrEmpty($Cwd)) { $workRoot } else { $Cwd })
@@ -195,6 +207,7 @@ Add-Check 'spec cli text mentions flags' ($r.out -match '--json' -or $r.out -mat
 $r = Invoke-C @('spec', '--json')
 $j = Parse-JsonSafe $r.out
 Add-Check 'spec --json schema' ($r.rc -eq 0 -and $null -ne $j -and $j.ok -eq $true -and $j.schema -eq 'vbuilder.spec/1') $r.out
+Add-Check 'spec desktop/headless and source formats' ($j.desktop_executable -eq 'vbuilder' -and $j.headless_executable -eq 'vbuilder-cli' -and $j.project_extension -eq '.vproject' -and $j.automation_extension -eq '.wang') $r.out
 foreach ($topic in @('core', 'materials', 'scene', 'cli', 'all')) {
     $r = Invoke-C @('spec', '--topic', $topic, '--json')
     $j = Parse-JsonSafe $r.out
@@ -479,12 +492,12 @@ $r = Invoke-C @('anim', 'names')
 Add-Check 'anim names rc0' ($r.rc -eq 0) $r.out
 $r = Invoke-C @('anim', 'names', '--json')
 $jNames = Parse-JsonSafe $r.out
-Add-Check 'anim names json 20 clips' ($r.rc -eq 0 -and $null -ne $jNames -and $jNames.clips.Count -eq 20) "rc=$($r.rc) clips=$(if ($null -ne $jNames) { $jNames.clips.Count } else { 'null' })"
+Add-Check 'anim names json 128 clips' ($r.rc -eq 0 -and $null -ne $jNames -and $jNames.clips.Count -eq 128) "rc=$($r.rc) clips=$(if ($null -ne $jNames) { $jNames.clips.Count } else { 'null' })"
 Add-Check 'anim names has required core clips' ($null -ne $jNames -and @($jNames.clips | Where-Object { $_.name -in @('idle','walk','run','attack','onhit','death') }).Count -eq 6) $r.out
 Add-Check 'anim names full-word naming rule' ($null -ne $jNames -and [string]$jNames.naming -like '*full words*') $r.out
 $r = Invoke-C @('anim', 'spec', '--json')
 $jSpec = Parse-JsonSafe $r.out
-Add-Check 'anim spec json ok + 20 rows' ($r.rc -eq 0 -and $null -ne $jSpec -and $jSpec.ok -eq $true -and $jSpec.clips.Count -eq 20) "rc=$($r.rc)"
+Add-Check 'anim spec json ok + 128 rows' ($r.rc -eq 0 -and $null -ne $jSpec -and $jSpec.ok -eq $true -and $jSpec.clips.Count -eq 128) "rc=$($r.rc)"
 Add-Check 'anim spec marks 6 required clips' ($null -ne $jSpec -and @($jSpec.clips | Where-Object { $_.required -eq $true }).Count -eq 6) $r.out
 $r = Invoke-C @('rig', 'info', '--rig', 'humanoid', '--json')
 $jRig = Parse-JsonSafe $r.out
@@ -504,7 +517,7 @@ Add-Check 'anim bake hero skinned glb' $bakeOk "rc=$($r.rc) out=$($r.out)"
 if ($bakeOk) {
     $bytes = [System.IO.File]::ReadAllBytes($heroGlb)
     $glbText = [System.Text.Encoding]::UTF8.GetString($bytes, 20, [BitConverter]::ToInt32($bytes, 12))
-    Add-Check 'baked glb has skin + 20 animations + JOINTS_0' ($glbText.Contains('"skins"') -and ([regex]::Matches($glbText, '"name":"(idle|walk|run|attack|onhit|death)"').Count -eq 6) -and $glbText.Contains('JOINTS_0')) "glb=$($bytes.Length)B"
+    Add-Check 'baked glb has skin + 128 animations + JOINTS_0' ($glbText.Contains('"skins"') -and ([regex]::Matches($glbText, '"name":"(idle|walk|run|attack|onhit|death)"').Count -eq 6) -and $glbText.Contains('JOINTS_0')) "glb=$($bytes.Length)B"
 }
 $r = Invoke-C @('anim', 'pose', 'examples/hero_champion.vbuilder', '--anim', 'attack', '--time', '0.44', '--view', 'iso', '--size', '320x400', '--render', 'out/pose_attack.png') -TimeoutOverrideSec ([Math]::Max($TimeoutSec, 300))
 Add-Check 'anim pose renders png' ($r.rc -eq 0 -and (Test-Path -LiteralPath (Join-Path $workRoot 'out/pose_attack.png'))) "rc=$($r.rc)"
@@ -523,10 +536,10 @@ Add-Check 'check maps mixamo-style joint names 21/21' ($r.rc -eq 0 -and $null -n
 $r = Invoke-C @('anim', 'inject', $mixamoGlbSrc, '-o', 'out/injected.glb', '--json')
 $jInj = Parse-JsonSafe $r.out
 $injPath = Join-Path $workRoot 'out/injected.glb'
-Add-Check 'inject 20 clips onto foreign rig' ($r.rc -eq 0 -and $null -ne $jInj -and [int]$jInj.clips -eq 20 -and [int]$jInj.channels -gt 400 -and (Test-Path -LiteralPath $injPath)) "rc=$($r.rc) out=$($r.out)"
+Add-Check 'inject 128 clips onto foreign rig' ($r.rc -eq 0 -and $null -ne $jInj -and [int]$jInj.clips -eq 128 -and [int]$jInj.channels -gt 400 -and (Test-Path -LiteralPath $injPath)) "rc=$($r.rc) out=$($r.out)"
 $r = Invoke-C @('anim', 'check', 'out/injected.glb', '--require-core', '--json')
 $jInjChk = Parse-JsonSafe $r.out
-Add-Check 'injected glb passes check' ($r.rc -eq 0 -and $null -ne $jInjChk -and [int]$jInjChk.clips -eq 20 -and [int]$jInjChk.badQuaternions -eq 0 -and @($jInjChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
+Add-Check 'injected glb passes check' ($r.rc -eq 0 -and $null -ne $jInjChk -and [int]$jInjChk.clips -eq 128 -and [int]$jInjChk.badQuaternions -eq 0 -and @($jInjChk.missingRequired).Count -eq 0) "rc=$($r.rc) out=$($r.out)"
 $r = Invoke-C @('anim', 'preview', 'out/injected.glb', '--anim', 'walk', '--time', '0.3', '--view', 'iso', '--size', '320x400', '--render', 'out/preview_walk.png', '--json')
 $prevPath = Join-Path $workRoot 'out/preview_walk.png'
 Add-Check 'preview renders injected walk frame' ($r.rc -eq 0 -and (Test-Path -LiteralPath $prevPath) -and ((Get-Item -LiteralPath $prevPath).Length -gt 2000)) "rc=$($r.rc)"
@@ -538,15 +551,19 @@ Add-Check 'check missing file rc1' ($r.rc -eq 1) "rc=$($r.rc)"
 Write-Host "=== [11/16] plugins / precise patch / remote install / game assets / showcases ==="
 $repoRootForPlugins = Split-Path -Parent $PSScriptRoot
 $env:VB_VBUILDER_ROOT = $repoRootForPlugins
-$guiBin = Join-Path $isoDir ('vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
-$repoGui = Join-Path $repoRootForPlugins ('build/bin/vbuilder-gui' + $(if ($isWin) { '.exe' } else { '' }))
-if (-not $interpMode -and (Test-Path -LiteralPath $repoGui)) {
+$guiBin = Join-Path $isoDir ('vbuilder' + $(if ($isWin) { '.exe' } else { '' }))
+$repoGui = if ($interpMode) { "" } else { Join-Path (Split-Path -Parent $resolvedBinary) ('vbuilder' + $(if ($isWin) { '.exe' } else { '' })) }
+if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $repoGui)) {
     Copy-Item -LiteralPath $repoGui -Destination $guiBin -Force
     if (-not $isWin) { & chmod +x $guiBin }
 }
-$candidateWang = Join-Path (Join-Path $repoRootForPlugins '..') 'wang/target/debug/wang'
-if (-not (Test-Path -LiteralPath $candidateWang)) { $candidateWang = Join-Path (Join-Path $repoRootForPlugins '..') 'wang/target/release/wang' }
-if (Test-Path -LiteralPath $candidateWang) { $env:VB_WANG_EXE = (Resolve-Path -LiteralPath $candidateWang).Path }
+if ($WangExe) { $env:VB_WANG_EXE = $WangExe }
+$generator = Join-Path $localExamples 'studio_camera.wang'
+$generatedGlb = Join-Path $workRoot 'generator.glb'
+$generate = Invoke-C @('run',$generator,'-o',$generatedGlb,'--json') -TimeoutOverrideSec 60
+Add-Check 'trusted .wang scene generation and export' ($generate.rc -eq 0 -and (Test-Path -LiteralPath $generatedGlb) -and (Parse-JsonSafe $generate.out).ok) $generate.out
+$notWang = Invoke-C @('run','examples/bracket.vbuilder','--json')
+Add-Check 'generator rejects data files' ($notWang.rc -ne 0 -and $notWang.out.Contains('E_WANG')) $notWang.out
 Write-Host "=== [12/16] native .wang + WASM plugins, precise patch, session coexistence ==="
 
 $pList = Invoke-C @('plugin','list','--json')
@@ -619,6 +636,9 @@ Add-Check 'MCP scene_state / plugin_list / session_status succeed' ($mcpAgentOk 
 
 # ---------------------------------------------------------------------------
 Write-Host "=== [13/16] git/HTTP remote plugin install, Blender comparison, GUI inspector ==="
+if ($SkipGitFixture) {
+    Write-Host '  SKIP: four local Git fixture checks (requires a disposable commit)'
+} else {
 $remoteSrc = Join-Path $workRoot 'remote-plugin-src'
 New-Item -ItemType Directory -Force -Path (Join-Path $remoteSrc 'src') | Out-Null
 Copy-Item -LiteralPath (Join-Path $localExamples 'plugins/parametric_box_wang/plugin.json') -Destination (Join-Path $remoteSrc 'plugin.json')
@@ -643,6 +663,7 @@ $rSrc = Invoke-C @('plugin','sources','--json')
 Add-Check 'plugin sources records git commit' ($rSrc.out.Contains('remote_box_plugin') -and $rSrc.out.Contains('"commit"')) $rSrc.out
 $rGitUpd = Invoke-C @('plugin','update','remote_box_plugin','--json')
 Add-Check 'git plugin update works' ($rGitUpd.rc -eq 0) $rGitUpd.out
+}
 
 $httpPort = 18931 + (Get-Random -Minimum 0 -Maximum 200)
 $srvFile = Join-Path $workRoot 'http-srv.ps1'
@@ -655,7 +676,9 @@ $srvCmd = @"
 while(`$l.IsListening){`$c=`$l.GetContext();`$c.Response.ContentType='application/json';`$c.Response.OutputStream.Write(`$b,0,`$b.Length);`$c.Response.Close()}
 "@
 [System.IO.File]::WriteAllText($srvFile, $srvCmd, $utf8NoBom)
-$srvProc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile','-File',$srvFile) -PassThru -RedirectStandardOutput (Join-Path $workRoot 'http-srv.out') -RedirectStandardError (Join-Path $workRoot 'http-srv.err')
+$srvOptions = @{}
+if ($IsWindows) { $srvOptions.WindowStyle = 'Hidden' }
+$srvProc = Start-Process @srvOptions -FilePath 'pwsh' -ArgumentList @('-NoProfile','-File',("`"$srvFile`"")) -PassThru -RedirectStandardOutput (Join-Path $workRoot 'http-srv.out') -RedirectStandardError (Join-Path $workRoot 'http-srv.err')
 $ready = $false
 for ($try = 0; $try -lt 30; $try++) {
     try {
@@ -688,10 +711,20 @@ $rSpecB = Invoke-C @('spec','blender')
 Add-Check 'spec blender topic' ($rSpecB.rc -eq 0 -and $rSpecB.out.Contains('Blender capability vs vbuilder')) $rSpecB.out
 
 # GUI inspector smoke capture (optional when GUI binary was built).
-if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
+if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $cap = Join-Path $workRoot 'gui-inspector.bmp'
     $gRes = Invoke-C @('examples/bracket.vbuilder','--capture',$cap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI inspector tab capture' ($gRes.rc -eq 0 -and (Test-Path -LiteralPath $cap) -and (Get-Item -LiteralPath $cap).Length -gt 10000) $gRes.out
+    $shot = Invoke-C @('--capture',$cap,'--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $report = Parse-JsonSafe $shot.out
+    Add-Check 'desktop default Layout and Studio shading' ($shot.rc -eq 0 -and $report.workspace -eq 'Layout' -and $report.shading -eq 'studio' -and $report.parts -gt 20) $shot.out
+    $shot = Invoke-C @('examples/game.vproject','--anim','walk','--time','0.28','--bones','--ortho','--no-grid','--shading','wire','--capture',$cap,'--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $report = Parse-JsonSafe $shot.out
+    Add-Check 'desktop .vproject, skeletal pose, projection, wire and grid flags' ($shot.rc -eq 0 -and $report.workspace -eq 'Motion' -and $report.clip -eq 'walk' -and $report.time -eq 0.28 -and $report.bones -and !$report.perspective -and !$report.grid -and $report.shading -eq 'wire') $shot.out
+    $generated = Invoke-C @('--run',$generator,'--select','Focus ring','--capture',$cap,'--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    Add-Check 'desktop explicit Wang generator' ($generated.rc -eq 0 -and (Parse-JsonSafe $generated.out).parts -eq 33) $generated.out
+    $invalidPart = Invoke-C @('--select','NoSuchMesh','--capture',$cap,'--json') -Exe $guiBin
+    Add-Check 'desktop rejects unknown part' ($invalidPart.rc -eq 1 -and $invalidPart.out.Contains('Unknown part')) $invalidPart.out
 }
 
 # ---------------------------------------------------------------------------
@@ -729,9 +762,9 @@ if (Test-Path -LiteralPath $beInspect -PathType Leaf) {
     Add-Check 'BlackEngine GltfInspect accepts vbuilder GLB' ($beRes.rc -eq 0 -and $beObj.ok -eq $true -and $beObj.triangles -eq 1660) $beRes.out
 }
 
-if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
+if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $gcap = Join-Path $workRoot 'gui-game.bmp'
-    $gGame = Invoke-C @('examples/characters/human_180.vbuilder','--capture',$gcap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
+    $gGame = Invoke-C @('examples/characters/human_180.vbuilder','--tab','5','--capture',$gcap,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI Game asset export tab capture' ($gGame.rc -eq 0 -and (Test-Path -LiteralPath $gcap) -and (Get-Item -LiteralPath $gcap).Length -gt 10000) $gGame.out
 }
 
@@ -763,7 +796,7 @@ $houseGlb = Join-Path $workRoot 'european_house_ue5.glb'
 $rHouE = Invoke-C @('export',$house,'--target','ue5','--profile','level_tile','--pivot','origin','--out',$houseGlb,'--json')
 Add-Check 'European house UE5 level-design export' ($rHouE.rc -eq 0 -and (Parse-JsonSafe $rHouE.out).ok -eq $true -and (Test-Path -LiteralPath ($houseGlb + '.asset.json'))) $rHouE.out
 
-if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
+if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     $capH = Join-Path $workRoot 'heroine-gui.bmp'
     $gH = Invoke-C @($heroine,'--capture',$capH,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
     Add-Check 'GUI anime heroine capture' ($gH.rc -eq 0 -and (Test-Path -LiteralPath $capH)) $gH.out
@@ -842,7 +875,7 @@ $rMcpAddon = Invoke-C @('mcp') -StdinText (($mcpAddonReqs -join "`n") + "`n") -T
 $mcpALines = @($rMcpAddon.out -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 Add-Check 'MCP addon_* tools respond without error' ($rMcpAddon.rc -eq 0 -and $mcpALines.Count -eq 4 -and ($mcpALines | Where-Object { $_.Contains('"isError":true') }).Count -eq 0) $rMcpAddon.out
 
-if (-not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
+if (!$SkipGui -and -not $interpMode -and (Test-Path -LiteralPath $guiBin)) {
     foreach ($t in @(1,2,3,4,5)) {
         $capT = Join-Path $workRoot ("gui-tab" + $t + ".bmp")
         $rT = Invoke-C @('examples/bracket.vbuilder','--tab',("$t"),'--capture',$capT,'--capture-delay','4','--json') -TimeoutOverrideSec 60 -Exe $guiBin
@@ -872,7 +905,9 @@ if (-not $KeepWorkDir -and $ok) {
     # Process/compiler handles on Windows can release a fraction of a second after exit; retry briefly.
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         try {
-            Remove-Item -Recurse -Force $workRoot -ErrorAction Stop
+            $actual = (Resolve-Path -LiteralPath $workRoot).Path
+            if ($actual -ne $WorkDir -or (Get-Item -LiteralPath $actual).LinkType) { throw 'Unexpected matrix directory' }
+            Remove-Item -LiteralPath $actual -Recurse -Force -ErrorAction Stop
             break
         } catch {
             Start-Sleep -Milliseconds 250

@@ -1,0 +1,942 @@
+// Pose-space correctives and composite drive conflict diagnostics.
+// Correctives combine multi-joint relative-pose curves with spatial masks and
+// gains while reporting driver, manual and final weights separately. The
+// conflict report audits body, expression, attachment and secondary sources
+// per joint/property for duplicate drives, cyclic dependencies and export loss.
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "Morph.wang" as morph;
+
+pub fn corrective_schema() -> string { return "vbuilder.corrective-set/1"; }
+pub fn composite_schema() -> string { return "vbuilder.composite-scene/1"; }
+pub fn report_schema() -> string { return "vbuilder.composite-conflicts/1"; }
+
+fn channel_ok(s:string) -> bool {
+    return s=="rx" || s=="ry" || s=="rz" || s=="tx" || s=="ty" || s=="tz";
+}
+
+fn curve_ok(s:string) -> bool { return s=="linear" || s=="smooth" || s=="step"; }
+
+fn clampf(x:float64,lo:float64,hi:float64) -> float64 {
+    if (x<lo) { return lo; }
+    if (x>hi) { return hi; }
+    return x;
+}
+
+fn array_pair(v:json) -> bool {
+    if (!j.vector(v,2)) { return false; }
+    return Json.AsF64(j.row(v,0)) < Json.AsF64(j.row(v,1));
+}
+
+fn validate_keys(keys:json) -> string {
+    if (Json.Type(keys)!="array" || Json.Len(keys)<2 || Json.Len(keys)>512) {
+        return "keys must contain 2..512 [relative,gain] pairs";
+    }
+    for i in 0..Json.Len(keys) {
+        let row=j.row(keys,i);
+        if (!j.vector(row,2)) { return "keys"+j.at(i)+": expected [relative,gain]"; }
+        let x=Json.AsF64(j.row(row,0)); let g=Json.AsF64(j.row(row,1));
+        if (i>0 && x<=Json.AsF64(j.row(j.row(keys,i-1),0))) { return "keys must strictly increase"; }
+        if (g<0 || g>1) { return "keys"+j.at(i)+": gain must be in 0..1"; }
+    }
+    return "";
+}
+
+fn validate_mask(mask:json) -> string {
+    let kind=Json.Type(mask);
+    if (kind=="null") { return ""; }
+    if (kind=="array") {
+        if (Json.Len(mask)>100000) { return "mask has too many vertices"; }
+        let seen:List<int32> = List.New();
+        for i in 0..Json.Len(mask) {
+            let v=j.row(mask,i);
+            if (!j.integer(v,0,100000000)) { return "invalid mask vertex at "+j.at(i); }
+            let id=Json.AsI64(v) as int32;
+            if (seen.Contains(id)) { return "duplicate mask vertex "+ToString(id); }
+            seen.Push(id);
+        }
+        return "";
+    }
+    if (kind!="object") { return "mask must be an array, object or null"; }
+    let bad=j.fields(mask,"vertices weights region center radius");
+    if (bad!="") { return "mask: "+bad; }
+    if (Json.Has(mask,"region")) {
+        if (Json.Has(mask,"vertices") || Json.Has(mask,"weights") || Json.Has(mask,"center") || Json.Has(mask,"radius")) {
+            return "mask: use either region or vertices";
+        }
+        let reg=Json.Get(mask,"region");
+        let rb=j.fields(reg,"center radius");
+        if (rb!="") { return "mask.region: "+rb; }
+        if (!Json.Has(reg,"center") || !j.vector(Json.Get(reg,"center"),3)) { return "mask.region: center must be XYZ"; }
+        if (!Json.Has(reg,"radius") || !j.number(Json.Get(reg,"radius")) || Json.AsF64(Json.Get(reg,"radius"))<=0) {
+            return "mask.region: radius must be positive";
+        }
+        return "";
+    }
+    if (Json.Has(mask,"center") || Json.Has(mask,"radius")) {
+        if (Json.Has(mask,"vertices") || Json.Has(mask,"weights")) { return "mask: use either region or vertices"; }
+        if (!Json.Has(mask,"center") || !j.vector(Json.Get(mask,"center"),3)) { return "mask: center must be XYZ"; }
+        if (!Json.Has(mask,"radius") || !j.number(Json.Get(mask,"radius")) || Json.AsF64(Json.Get(mask,"radius"))<=0) {
+            return "mask: radius must be positive";
+        }
+        return "";
+    }
+    if (!Json.Has(mask,"vertices")) { return "mask: expected vertices or region"; }
+    let verts=Json.Get(mask,"vertices");
+    if (Json.Type(verts)!="array") { return "mask.vertices must be an array"; }
+    if (Json.Len(verts)>100000) { return "mask has too many vertices"; }
+    var weights=Json.Array();
+    if (Json.Has(mask,"weights")) {
+        weights=Json.Get(mask,"weights");
+        if (Json.Type(weights)!="array" || Json.Len(weights)!=Json.Len(verts)) { return "mask.weights must match mask.vertices"; }
+    }
+    let seen:List<int32> = List.New();
+    for i in 0..Json.Len(verts) {
+        let v=j.row(verts,i);
+        if (!j.integer(v,0,100000000)) { return "invalid mask vertex at "+j.at(i); }
+        let id=Json.AsI64(v) as int32;
+        if (seen.Contains(id)) { return "duplicate mask vertex "+ToString(id); }
+        seen.Push(id);
+        if (Json.Has(mask,"weights")) {
+            let w=j.row(weights,i);
+            if (!j.number(w) || Json.AsF64(w)<0 || Json.AsF64(w)>1) { return "mask weight at "+j.at(i)+" must be in 0..1"; }
+        }
+    }
+    return "";
+}
+
+fn validate_driver(driver:json,where:string) -> string {
+    if (Json.Type(driver)!="object") { return where+": expected an object"; }
+    let bad=j.fields(driver,"joint channel reference range keys curve");
+    if (bad!="") { return where+": "+bad; }
+    if (!Json.Has(driver,"joint") || Json.Type(Json.Get(driver,"joint"))!="string" || !j.label(j.text(driver,"joint"))) {
+        return where+": joint must be a nonempty label";
+    }
+    if (!Json.Has(driver,"channel") || Json.Type(Json.Get(driver,"channel"))!="string" || !channel_ok(j.text(driver,"channel"))) {
+        return where+": channel must be rx, ry, rz, tx, ty or tz";
+    }
+    if (Json.Has(driver,"reference") && !j.number(Json.Get(driver,"reference"))) {
+        return where+": reference must be a number";
+    }
+    if (Json.Has(driver,"range") && !array_pair(Json.Get(driver,"range"))) {
+        return where+": range must be an ordered [min,max] pair";
+    }
+    if (Json.Has(driver,"curve") && !curve_ok(j.text(driver,"curve"))) {
+        return where+": curve must be linear, smooth or step";
+    }
+    let has_keys=Json.Has(driver,"keys");
+    if (!has_keys && !Json.Has(driver,"range")) { return where+": supply keys or range"; }
+    if (has_keys) {
+        let ke=validate_keys(Json.Get(driver,"keys"));
+        if (ke!="") { return where+": "+ke; }
+    }
+    return "";
+}
+
+fn validate_corrective(row:json,index:int32) -> string {
+    let where="correctives"+j.at(index);
+    if (Json.Type(row)!="object") { return where+": expected an object"; }
+    let bad=j.fields(row,"part shape mode gain range default drivers mask");
+    if (bad!="") { return where+": "+bad; }
+    if (!Json.Has(row,"part") || !j.label(j.text(row,"part"))) { return where+": part must be a label"; }
+    if (!Json.Has(row,"shape") || !j.label(j.text(row,"shape"))) { return where+": shape must be a label"; }
+    if (Json.Has(row,"mode") && j.text(row,"mode")!="multiply" && j.text(row,"mode")!="add") {
+        return where+": mode must be multiply or add";
+    }
+    if (Json.Has(row,"gain")) {
+        if (!j.number(Json.Get(row,"gain")) || Math.Abs(Json.AsF64(Json.Get(row,"gain")))>4) {
+            return where+": gain must be a number in -4..4";
+        }
+    }
+    var lo=-4.0; var hi=4.0;
+    if (Json.Has(row,"range")) {
+        if (!array_pair(Json.Get(row,"range"))) { return where+": range must be an ordered [min,max] pair"; }
+        lo=Json.AsF64(j.row(Json.Get(row,"range"),0)); hi=Json.AsF64(j.row(Json.Get(row,"range"),1));
+        if (lo < -4.0 || hi > 4.0) { return where+": range must stay within -4..4"; }
+    }
+    if (Json.Has(row,"default")) {
+        if (!j.number(Json.Get(row,"default"))) { return where+": default must be a number"; }
+        let d=Json.AsF64(Json.Get(row,"default"));
+        if (d<lo || d>hi) { return where+": default must be within range"; }
+    }
+    if (Json.Has(row,"mask")) {
+        let me=validate_mask(Json.Get(row,"mask"));
+        if (me!="") { return where+": "+me; }
+    }
+    if (Json.Has(row,"drivers")) {
+        let drivers=Json.Get(row,"drivers");
+        if (Json.Type(drivers)!="array" || Json.Len(drivers)>32) { return where+": drivers must be an array of up to 32 entries"; }
+        let seen:List<string> = List.New();
+        for i in 0..Json.Len(drivers) {
+            let de=validate_driver(j.row(drivers,i),where+".drivers"+j.at(i));
+            if (de!="") { return de; }
+            let dr=j.row(drivers,i);
+            let key=j.text(dr,"joint")+"/"+j.text(dr,"channel");
+            if (seen.Contains(key)) { return where+": duplicate driver joint/channel: "+key; }
+            seen.Push(key);
+        }
+    }
+    return "";
+}
+
+pub fn validate(def:json) -> string {
+    if (Json.Type(def)!="object") { return "corrective set must be an object"; }
+    let bad=j.fields(def,"schema correctives");
+    if (bad!="") { return bad; }
+    if (j.text(def,"schema")!="vbuilder.corrective-set/1") { return "expected schema vbuilder.corrective-set/1"; }
+    if (!Json.Has(def,"correctives")) { return "correctives is required"; }
+    let rows=Json.Get(def,"correctives");
+    if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>256) { return "correctives must contain 1..256 entries"; }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        let why=validate_corrective(row,i);
+        if (why!="") { return why; }
+    }
+    return "";
+}
+
+fn sample_keys(keys:json,input:float64,curve:string) -> float64 {
+    let last=Json.Len(keys)-1;
+    if (input<=Json.AsF64(j.row(j.row(keys,0),0))) { return Json.AsF64(j.row(j.row(keys,0),1)); }
+    if (input>=Json.AsF64(j.row(j.row(keys,last),0))) { return Json.AsF64(j.row(j.row(keys,last),1)); }
+    var a=0; var b=last;
+    while (b-a>1) {
+        let mid=(a+b)/2;
+        if (Json.AsF64(j.row(j.row(keys,mid),0))<=input) { a=mid; } else { b=mid; }
+    }
+    let xa=Json.AsF64(j.row(j.row(keys,a),0)); let xb=Json.AsF64(j.row(j.row(keys,b),0));
+    let ya=Json.AsF64(j.row(j.row(keys,a),1)); let yb=Json.AsF64(j.row(j.row(keys,b),1));
+    if (curve=="step") { return ya; }
+    var t=(input-xa)/(xb-xa);
+    if (curve=="smooth") { t=t*t*(3-2*t); }
+    return ya+(yb-ya)*t;
+}
+
+fn driver_gain(driver:json,relative:float64) -> float64 {
+    var curve="linear";
+    if (Json.Has(driver,"curve")) { curve=j.text(driver,"curve"); }
+    if (Json.Has(driver,"keys")) { return sample_keys(Json.Get(driver,"keys"),relative,curve); }
+    let range=Json.Get(driver,"range");
+    let lo=Json.AsF64(j.row(range,0)); let hi=Json.AsF64(j.row(range,1));
+    if (relative<=lo) { return 0; }
+    if (relative>=hi) { return 1; }
+    if (curve=="step") { return 0; }
+    var t=(relative-lo)/(hi-lo);
+    if (curve=="smooth") { t=t*t*(3-2*t); }
+    return t;
+}
+
+class Lookup { value:float64; error:string; }
+
+fn read_pose(pose:json,joint:string,channel:string) -> Lookup {
+    let out=new Lookup {value:0.0,error:""};
+    if (Json.Has(pose,joint)) {
+        let node=Json.Get(pose,joint);
+        if (Json.Type(node)=="object") {
+            if (Json.Has(node,channel)) {
+                let v=Json.Get(node,channel);
+                if (!j.number(v)) { out.error="pose value for "+joint+"/"+channel+" must be a number"; return out; }
+                out.value=Json.AsF64(v);
+            }
+            return out;
+        }
+    }
+    let flat=joint+"/"+channel;
+    if (Json.Has(pose,flat)) {
+        let v=Json.Get(pose,flat);
+        if (!j.number(v)) { out.error="pose value for "+flat+" must be a number"; return out; }
+        out.value=Json.AsF64(v);
+        return out;
+    }
+    let dotted=joint+"."+channel;
+    if (Json.Has(pose,dotted)) {
+        let v=Json.Get(pose,dotted);
+        if (!j.number(v)) { out.error="pose value for "+dotted+" must be a number"; return out; }
+        out.value=Json.AsF64(v);
+        return out;
+    }
+    return out;
+}
+
+fn validate_pose(pose:json) -> string {
+    if (Json.Type(pose)!="object") { return "pose must be an object"; }
+    let keys=Json.Keys(pose);
+    for i in 0..keys.Len() {
+        let k=keys.Get(i); let v=Json.Get(pose,k);
+        if (Json.Type(v)=="object") {
+            let sub=Json.Keys(v);
+            for n in 0..sub.Len() {
+                let c=sub.Get(n);
+                if (!channel_ok(c)) { return "pose."+k+": unknown channel "+c; }
+                if (!j.number(Json.Get(v,c))) { return "pose."+k+"."+c+" must be a number"; }
+            }
+        } else if (Json.Type(v)!="int" && Json.Type(v)!="float") {
+            return "pose."+k+" must be a number or joint object";
+        }
+    }
+    return "";
+}
+
+fn eval_fail(msg:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(msg));
+    Json.Set(out,"correctives",Json.Array());
+    Json.Set(out,"shape_weights",Json.Array());
+    return out;
+}
+
+pub fn evaluate(def:json,pose:json,manual:json) -> json {
+    let verr=validate(def);
+    if (verr!="") { return eval_fail(verr); }
+    let perr=validate_pose(pose);
+    if (perr!="") { return eval_fail(perr); }
+    if (Json.Type(manual)!="object") { return eval_fail("manual must be an object keyed by part/shape"); }
+    let rows=Json.Get(def,"correctives");
+    let known:List<string> = List.New();
+    for i in 0..Json.Len(rows) {
+        known.Push(j.text(j.row(rows,i),"part")+"/"+j.text(j.row(rows,i),"shape"));
+    }
+    let mkeys=Json.Keys(manual);
+    for i in 0..mkeys.Len() {
+        let key=mkeys.Get(i);
+        if (!known.Contains(key)) { return eval_fail("unknown manual target: "+key); }
+        if (!j.number(Json.Get(manual,key))) { return eval_fail("manual value for "+key+" must be a number"); }
+    }
+    let out_rows=Json.Array(); let weight_rows=Json.Array();
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        let part=j.text(row,"part"); let shape=j.text(row,"shape");
+        var mode="multiply"; if (Json.Has(row,"mode")) { mode=j.text(row,"mode"); }
+        var gain=1.0; if (Json.Has(row,"gain")) { gain=Json.AsF64(Json.Get(row,"gain")); }
+        var lo=-4.0; var hi=4.0;
+        if (Json.Has(row,"range")) {
+            lo=Json.AsF64(j.row(Json.Get(row,"range"),0)); hi=Json.AsF64(j.row(Json.Get(row,"range"),1));
+        }
+        let key=part+"/"+shape;
+        var manual_value=0.0;
+        if (Json.Has(row,"default")) { manual_value=Json.AsF64(Json.Get(row,"default")); }
+        if (Json.Has(manual,key)) { manual_value=Json.AsF64(Json.Get(manual,key)); }
+        var driver=1.0;
+        let joint_rows=Json.Array();
+        if (Json.Has(row,"drivers")) {
+            let drivers=Json.Get(row,"drivers");
+            for k in 0..Json.Len(drivers) {
+                let d=j.row(drivers,k);
+                let joint=j.text(d,"joint"); let channel=j.text(d,"channel");
+                let look=read_pose(pose,joint,channel);
+                if (look.error!="") { return eval_fail(look.error); }
+                var ref=0.0; if (Json.Has(d,"reference")) { ref=Json.AsF64(Json.Get(d,"reference")); }
+                let relative=look.value-ref;
+                let g=driver_gain(d,relative);
+                driver=driver*g;
+                let jr=Json.Object();
+                Json.Set(jr,"joint",Json.FromString(joint));
+                Json.Set(jr,"channel",Json.FromString(channel));
+                Json.Set(jr,"value",Json.FromF64(look.value));
+                Json.Set(jr,"reference",Json.FromF64(ref));
+                Json.Set(jr,"relative",Json.FromF64(relative));
+                Json.Set(jr,"gain",Json.FromF64(g));
+                Json.Push(joint_rows,jr);
+            }
+        }
+        var raw=manual_value*driver;
+        if (mode=="add") { raw=manual_value+driver; }
+        raw=raw*gain;
+        let final=clampf(raw,lo,hi);
+        let cr=Json.Object();
+        Json.Set(cr,"part",Json.FromString(part));
+        Json.Set(cr,"shape",Json.FromString(shape));
+        Json.Set(cr,"mode",Json.FromString(mode));
+        Json.Set(cr,"gain",Json.FromF64(gain));
+        let rr=Json.Array(); Json.Push(rr,Json.FromF64(lo)); Json.Push(rr,Json.FromF64(hi));
+        Json.Set(cr,"range",rr);
+        Json.Set(cr,"driver",Json.FromF64(driver));
+        Json.Set(cr,"manual",Json.FromF64(manual_value));
+        Json.Set(cr,"final",Json.FromF64(final));
+        Json.Set(cr,"raw",Json.FromF64(raw));
+        Json.Set(cr,"joints",joint_rows);
+        if (Json.Has(row,"mask")) { Json.Set(cr,"mask",Json.Get(row,"mask")); }
+        else { Json.Set(cr,"mask",Json.Parse("null")); }
+        Json.Push(out_rows,cr);
+        let wr=Json.Object();
+        Json.Set(wr,"part",Json.FromString(part));
+        Json.Set(wr,"shape",Json.FromString(shape));
+        Json.Set(wr,"driver",Json.FromF64(driver));
+        Json.Set(wr,"manual",Json.FromF64(manual_value));
+        Json.Set(wr,"final",Json.FromF64(final));
+        Json.Push(weight_rows,wr);
+    }
+    let out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"correctives",out_rows);
+    Json.Set(out,"shape_weights",weight_rows);
+    return out;
+}
+
+fn mask_factor(mask:json,mesh:core.Mesh,id:int32) -> float64 {
+    let kind=Json.Type(mask);
+    if (kind=="null") { return 1; }
+    if (kind=="array") {
+        for i in 0..Json.Len(mask) {
+            if (Json.AsI64(j.row(mask,i)) as int32==id) { return 1; }
+        }
+        return 0;
+    }
+    if (kind!="object") { return 1; }
+    if (Json.Has(mask,"region")) {
+        let reg=Json.Get(mask,"region");
+        let center=j.point(Json.Get(reg,"center"));
+        let radius=Json.AsF64(Json.Get(reg,"radius"));
+        let p=mesh.pt(id);
+        if (core.vLen(core.vSub(p,center))<=radius+1e-12) { return 1; }
+        return 0;
+    }
+    if (Json.Has(mask,"center")) {
+        let center=j.point(Json.Get(mask,"center"));
+        let radius=Json.AsF64(Json.Get(mask,"radius"));
+        let p=mesh.pt(id);
+        if (core.vLen(core.vSub(p,center))<=radius+1e-12) { return 1; }
+        return 0;
+    }
+    if (Json.Has(mask,"vertices")) {
+        let verts=Json.Get(mask,"vertices");
+        for i in 0..Json.Len(verts) {
+            if (Json.AsI64(j.row(verts,i)) as int32==id) {
+                if (!Json.Has(mask,"weights")) { return 1; }
+                return Json.AsF64(j.row(Json.Get(mask,"weights"),i));
+            }
+        }
+        return 0;
+    }
+    return 1;
+}
+
+class Accum {
+    part:string; id:int32; x:float64; y:float64; z:float64;
+}
+
+pub fn apply_deltas(def:json,pose:json,manual:json,lib:morph.Library,mesh:core.Mesh) -> json {
+    let result=evaluate(def,pose,manual);
+    if (!j.flag(result,"ok")) {
+        Json.Set(result,"deltas",Json.Array());
+        return result;
+    }
+    let rows=Json.Get(def,"correctives");
+    let corrections=Json.Get(result,"correctives");
+    let acc:List<Accum> = List.New();
+    for i in 0..Json.Len(rows) {
+        let cdef=j.row(rows,i); let cr=j.row(corrections,i);
+        let part=j.text(cdef,"part"); let shape=j.text(cdef,"shape");
+        let final=Json.AsF64(Json.Get(cr,"final"));
+        let target_index=lib.find(part,shape);
+        if (target_index<0) { return eval_fail("unknown shape target: "+part+"/"+shape); }
+        let target=lib.items.Get(target_index);
+        var mask=Json.Parse("null"); var has_mask=false;
+        if (Json.Has(cdef,"mask")) { mask=Json.Get(cdef,"mask"); has_mask=true; }
+        for k in 0..target.ids.Len() {
+            let id=target.ids.Get(k);
+            var factor=1.0; if (has_mask) { factor=mask_factor(mask,mesh,id); }
+            if (factor==0 || final==0) { continue; }
+            let v=target.offsets.Get(k); let f=final*factor;
+            var found=-1;
+            for n in 0..acc.Len() {
+                if (acc.Get(n).part==part && acc.Get(n).id==id) { found=n; break; }
+            }
+            if (found<0) {
+                acc.Push(new Accum {part:part,id:id,x:v.x*f,y:v.y*f,z:v.z*f});
+            } else {
+                let a=acc.Get(found);
+                a.x=a.x+v.x*f; a.y=a.y+v.y*f; a.z=a.z+v.z*f;
+            }
+        }
+    }
+    let deltas=Json.Array();
+    for i in 0..acc.Len() {
+        let a=acc.Get(i);
+        if (a.x==0 && a.y==0 && a.z==0) { continue; }
+        let row=Json.Object();
+        Json.Set(row,"part",Json.FromString(a.part));
+        Json.Set(row,"vertex",j.idx(a.id));
+        Json.Set(row,"x",Json.FromF64(a.x));
+        Json.Set(row,"y",Json.FromF64(a.y));
+        Json.Set(row,"z",Json.FromF64(a.z));
+        Json.Push(deltas,row);
+    }
+    Json.Set(result,"deltas",deltas);
+    return result;
+}
+
+// ---------- composite drive conflict report ----------
+
+class DriveRow {
+    id:string; origin:string; joint:string; property:string; mode:string;
+    depends:List<string>; live:bool; procedural:bool; constraint:string;
+    cycle:bool; active:bool; source:string;
+}
+
+class SceneLoad {
+    rows:List<DriveRow>; error:string;
+    format:string; bake:bool; supported:List<string>;
+}
+
+fn default_supported() -> List<string> {
+    let out:List<string> = List.New();
+    let names=["rx","ry","rz","tx","ty","tz","weight"];
+    for i in 0..names.Len() { out.Push(names.Get(i)); }
+    return out;
+}
+
+class RowParse { row:DriveRow; error:string; }
+
+fn parse_row(row:json,origin:string,where:string,rows:List<DriveRow>) -> RowParse {
+    let out=new RowParse {row:new DriveRow {id:"",origin:"",joint:"",property:"",mode:"replace",depends:List.New(),live:false,procedural:false,constraint:"",cycle:false,active:true,source:""},error:""};
+    if (Json.Type(row)!="object") { out.error=where+": expected an object"; return out; }
+    let bad=j.fields(row,"id joint property mode source depends_on live procedural constraint cycle active");
+    if (bad!="") { out.error=where+": "+bad; return out; }
+    if (!Json.Has(row,"id") || Json.Type(Json.Get(row,"id"))!="string" || !j.label(j.text(row,"id")) || j.text(row,"id").Len()>64) {
+        out.error=where+": id must be a 1..64 character label"; return out;
+    }
+    let id=j.text(row,"id");
+    for i in 0..rows.Len() { if (rows.Get(i).id==id) { out.error=where+": duplicate drive id: "+id; return out; } }
+    if (!Json.Has(row,"joint") || !j.label(j.text(row,"joint"))) { out.error=where+": joint must be a label"; return out; }
+    if (!Json.Has(row,"property") || !j.label(j.text(row,"property")) || j.text(row,"property").Len()>64) {
+        out.error=where+": property must be a label"; return out;
+    }
+    var mode="replace";
+    if (Json.Has(row,"mode")) {
+        if (Json.Type(Json.Get(row,"mode"))!="string") { out.error=where+": mode must be a string"; return out; }
+        mode=j.text(row,"mode");
+        if (mode!="replace" && mode!="add" && mode!="multiply") { out.error=where+": mode must be replace, add or multiply"; return out; }
+    }
+    let flags=["live","procedural","cycle","active"];
+    for i in 0..flags.Len() {
+        let f=flags.Get(i);
+        if (Json.Has(row,f) && Json.Type(Json.Get(row,f))!="bool") { out.error=where+": "+f+" must be boolean"; return out; }
+    }
+    var source=""; if (Json.Has(row,"source")) { source=j.text(row,"source"); }
+    var constraint="";
+    if (Json.Has(row,"constraint")) {
+        if (Json.Type(Json.Get(row,"constraint"))!="string" || !j.label(j.text(row,"constraint"))) {
+            out.error=where+": constraint must be a label"; return out;
+        }
+        constraint=j.text(row,"constraint");
+    }
+    let deps:List<string> = List.New();
+    if (Json.Has(row,"depends_on")) {
+        let arr=Json.Get(row,"depends_on");
+        if (Json.Type(arr)!="array" || Json.Len(arr)>64) { out.error=where+": depends_on must be an array of up to 64 references"; return out; }
+        for i in 0..Json.Len(arr) {
+            let d=j.row(arr,i);
+            if (Json.Type(d)!="string" || !j.label(Json.AsString(d))) { out.error=where+": depends_on entries must be labels"; return out; }
+            let name=Json.AsString(d);
+            if (deps.Contains(name)) { out.error=where+": duplicate dependency: "+name; return out; }
+            deps.Push(name);
+        }
+    }
+    var active=true; if (Json.Has(row,"active")) { active=Json.AsBool(Json.Get(row,"active")); }
+    out.row=new DriveRow {id:id,origin:origin,joint:j.text(row,"joint"),property:j.text(row,"property"),
+        mode:mode,depends:deps,live:j.flag(row,"live"),procedural:j.flag(row,"procedural"),
+        constraint:constraint,cycle:j.flag(row,"cycle"),active:active,source:source};
+    return out;
+}
+
+pub fn validate_scene(scene:json) -> string {
+    if (Json.Type(scene)!="object") { return "composite scene must be an object"; }
+    let bad=j.fields(scene,"schema body expressions attachments secondary export");
+    if (bad!="") { return bad; }
+    if (j.text(scene,"schema")!="vbuilder.composite-scene/1") { return "expected schema vbuilder.composite-scene/1"; }
+    if (Json.Has(scene,"export")) {
+        let ex=Json.Get(scene,"export");
+        if (Json.Type(ex)!="object") { return "export must be an object"; }
+        let eb=j.fields(ex,"format bake supported_properties");
+        if (eb!="") { return "export: "+eb; }
+        if (Json.Has(ex,"format") && (Json.Type(Json.Get(ex,"format"))!="string" || !j.label(j.text(ex,"format")))) {
+            return "export.format must be a label";
+        }
+        if (Json.Has(ex,"bake") && Json.Type(Json.Get(ex,"bake"))!="bool") { return "export.bake must be boolean"; }
+        if (Json.Has(ex,"supported_properties")) {
+            let sp=Json.Get(ex,"supported_properties");
+            if (Json.Type(sp)!="array" || Json.Len(sp)>64) { return "export.supported_properties must be an array of up to 64 labels"; }
+            let seen:List<string> = List.New();
+            for i in 0..Json.Len(sp) {
+                let p=j.row(sp,i);
+                if (Json.Type(p)!="string" || !j.label(Json.AsString(p))) { return "export.supported_properties entries must be labels"; }
+                if (seen.Contains(Json.AsString(p))) { return "duplicate supported property: "+Json.AsString(p); }
+                seen.Push(Json.AsString(p));
+            }
+        }
+    }
+    let cats=["body","expressions","attachments","secondary"];
+    let origins=["body","expression","attachment","secondary"];
+    for c in 0..4 {
+        let field=cats.Get(c);
+        if (!Json.Has(scene,field)) { continue; }
+        let arr=Json.Get(scene,field);
+        if (Json.Type(arr)!="array" || Json.Len(arr)>2048) { return field+" must be an array of up to 2048 drives"; }
+        for i in 0..Json.Len(arr) {
+            let row=j.row(arr,i);
+            let where=field+j.at(i);
+            // Reuse the same structural checks before a temporary load.
+            if (Json.Type(row)!="object") { return where+": expected an object"; }
+            let bad=j.fields(row,"id joint property mode source depends_on live procedural constraint cycle active");
+            if (bad!="") { return where+": "+bad; }
+            if (!Json.Has(row,"id") || Json.Type(Json.Get(row,"id"))!="string" || !j.label(j.text(row,"id")) || j.text(row,"id").Len()>64) {
+                return where+": id must be a 1..64 character label";
+            }
+            if (!Json.Has(row,"joint") || !j.label(j.text(row,"joint"))) { return where+": joint must be a label"; }
+            if (!Json.Has(row,"property") || !j.label(j.text(row,"property")) || j.text(row,"property").Len()>64) {
+                return where+": property must be a label";
+            }
+            if (Json.Has(row,"mode") && j.text(row,"mode")!="replace" && j.text(row,"mode")!="add" && j.text(row,"mode")!="multiply") {
+                return where+": mode must be replace, add or multiply";
+            }
+            let flags=["live","procedural","cycle","active"];
+            for f in 0..flags.Len() {
+                let name=flags.Get(f);
+                if (Json.Has(row,name) && Json.Type(Json.Get(row,name))!="bool") { return where+": "+name+" must be boolean"; }
+            }
+            if (Json.Has(row,"depends_on")) {
+                let deps=Json.Get(row,"depends_on");
+                if (Json.Type(deps)!="array" || Json.Len(deps)>64) { return where+": depends_on must be an array of up to 64 references"; }
+                for k in 0..Json.Len(deps) {
+                    let d=j.row(deps,k);
+                    if (Json.Type(d)!="string" || !j.label(Json.AsString(d))) { return where+": depends_on entries must be labels"; }
+                }
+            }
+            if (Json.Has(row,"constraint") && (Json.Type(Json.Get(row,"constraint"))!="string" || !j.label(j.text(row,"constraint")))) {
+                return where+": constraint must be a label";
+            }
+            if (Json.Has(row,"source") && Json.Type(Json.Get(row,"source"))!="string") { return where+": source must be a string"; }
+        }
+    }
+    return "";
+}
+
+fn load_scene(scene:json) -> SceneLoad {
+    let out=new SceneLoad {rows:List.New(),error:"",format:"gltf",bake:true,supported:default_supported()};
+    let why=validate_scene(scene);
+    if (why!="") { out.error=why; return out; }
+    if (Json.Has(scene,"export")) {
+        let ex=Json.Get(scene,"export");
+        if (Json.Has(ex,"format")) { out.format=j.text(ex,"format"); }
+        if (Json.Has(ex,"bake")) { out.bake=Json.AsBool(Json.Get(ex,"bake")); }
+        if (Json.Has(ex,"supported_properties")) {
+            out.supported.Clear();
+            let sp=Json.Get(ex,"supported_properties");
+            for i in 0..Json.Len(sp) { out.supported.Push(Json.AsString(j.row(sp,i))); }
+        }
+    }
+    let cats=["body","expressions","attachments","secondary"];
+    let origins=["body","expression","attachment","secondary"];
+    for c in 0..4 {
+        let field=cats.Get(c);
+        if (!Json.Has(scene,field)) { continue; }
+        let arr=Json.Get(scene,field);
+        for i in 0..Json.Len(arr) {
+            let parsed=parse_row(j.row(arr,i),origins.Get(c),field+j.at(i),out.rows);
+            if (parsed.error!="") { out.error=parsed.error; return out; }
+            out.rows.Push(parsed.row);
+        }
+    }
+    return out;
+}
+
+class Finding { kind:string; severity:string; joint:string; property:string; source:string; }
+
+fn finding_json(kind:string,severity:string,joint:string,property:string,source:string) -> json {
+    let row=Json.Object();
+    Json.Set(row,"kind",Json.FromString(kind));
+    Json.Set(row,"severity",Json.FromString(severity));
+    Json.Set(row,"joint",Json.FromString(joint));
+    Json.Set(row,"property",Json.FromString(property));
+    Json.Set(row,"source",Json.FromString(source));
+    return row;
+}
+
+class Report {
+    findings:json; count:int32;
+    pub fn add(row:json) { Json.Push(self.findings,row); self.count+=1; }
+}
+
+fn conflict_fail(msg:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.composite-conflicts/1"));
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(msg));
+    Json.Set(out,"findings",Json.Array());
+    Json.Set(out,"by_joint_property",Json.Array());
+    let counts=Json.Object();
+    Json.Set(counts,"duplicate_drive",j.idx(0)); Json.Set(counts,"cycle",j.idx(0));
+    Json.Set(counts,"export_loss",j.idx(0)); Json.Set(counts,"unique_cycles",j.idx(0));
+    Json.Set(counts,"errors",j.idx(0)); Json.Set(counts,"warnings",j.idx(0));
+    Json.Set(out,"counts",counts);
+    return out;
+}
+
+fn resolve_dep(rows:List<DriveRow>,dep:string) -> List<int32> {
+    let out:List<int32> = List.New();
+    for i in 0..rows.Len() {
+        let r=rows.Get(i);
+        if (!r.active) { continue; }
+        if (r.id==dep || r.source==dep || r.joint+"/"+r.property==dep) { out.Push(i); }
+    }
+    if (out.Len()==0) {
+        for i in 0..rows.Len() {
+            let r=rows.Get(i);
+            if (r.active && r.joint==dep) { out.Push(i); }
+        }
+    }
+    return out;
+}
+
+class Graph {
+    from:List<int32>; to:List<int32>; state:List<int32>; stack:List<int32>;
+    keys:List<string>; paths:List<List<int32>>;
+    pub fn init(n:int32) { for i in 0..n { self.state.Push(0); } }
+    pub fn add_edge(a:int32,b:int32) {
+        for i in 0..self.from.Len() {
+            if (self.from.Get(i)==a && self.to.Get(i)==b) { return; }
+        }
+        self.from.Push(a); self.to.Push(b);
+    }
+    pub fn cycle_key(path:List<int32>,rows:List<DriveRow>) -> string {
+        var start=0;
+        for i in 1..path.Len() {
+            if (rows.Get(path.Get(i)).id < rows.Get(path.Get(start)).id) { start=i; }
+        }
+        var key="";
+        for k in 0..path.Len() {
+            let idx=path.Get((start+k)%path.Len());
+            if (k>0) { key=key+"->"; }
+            key=key+rows.Get(idx).id;
+        }
+        return key;
+    }
+    pub fn rotated(path:List<int32>,rows:List<DriveRow>) -> List<int32> {
+        let out:List<int32> = List.New();
+        var start=0;
+        for i in 1..path.Len() {
+            if (rows.Get(path.Get(i)).id < rows.Get(path.Get(start)).id) { start=i; }
+        }
+        for k in 0..path.Len() { out.Push(path.Get((start+k)%path.Len())); }
+        return out;
+    }
+    pub fn dfs(v:int32,rows:List<DriveRow>) {
+        self.state.Set(v,1); self.stack.Push(v);
+        for e in 0..self.from.Len() {
+            if (self.from.Get(e)!=v) { continue; }
+            let w=self.to.Get(e);
+            if (self.state.Get(w)==0) { self.dfs(w,rows); }
+            else if (self.state.Get(w)==1) {
+                var pos=0;
+                for k in 0..self.stack.Len() { if (self.stack.Get(k)==w) { pos=k; break; } }
+                let path:List<int32> = List.New();
+                for k in pos..self.stack.Len() { path.Push(self.stack.Get(k)); }
+                let key=self.cycle_key(path,rows);
+                if (!self.keys.Contains(key)) {
+                    self.keys.Push(key);
+                    self.paths.Push(self.rotated(path,rows));
+                }
+            }
+        }
+        self.stack.Pop();
+        self.state.Set(v,2);
+    }
+}
+
+fn join_strings(items:List<string>,sep:string) -> string {
+    var out="";
+    for i in 0..items.Len() {
+        if (i>0) { out=out+sep; }
+        out=out+items.Get(i);
+    }
+    return out;
+}
+
+class PairGroup {
+    joint:string; property:string; duplicate:bool; cycle:bool; loss:bool;
+    kinds:List<string>; sources:List<string>;
+}
+
+pub fn conflicts(scene:json) -> json {
+    let loaded=load_scene(scene);
+    if (loaded.error!="") { return conflict_fail(loaded.error); }
+    let rows=loaded.rows;
+    let report=new Report {findings:Json.Array(),count:0};
+    var dup_count=0; var cyc_count=0; var loss_count=0; var errors=0; var warnings=0;
+
+    // Duplicate drives grouped by joint/property.
+    let group_map:Map<string,int32> = Map.New();
+    let group_keys:List<string> = List.New();
+    let groups:List<List<int32>> = List.New();
+    for i in 0..rows.Len() {
+        let r=rows.Get(i); if (!r.active) { continue; }
+        let key=r.joint+"/"+r.property;
+        var gi=-1;
+        if (group_map.Has(key)) { gi=group_map.Get(key); }
+        else {
+            gi=groups.Len(); group_map.Set(key,gi); group_keys.Push(key);
+            groups.Push(List.New());
+        }
+        groups.Get(gi).Push(i);
+    }
+    let dup_of:List<int32> = List.New();
+    for i in 0..rows.Len() { dup_of.Push(-1); }
+    for g in 0..groups.Len() {
+        let members=groups.Get(g);
+        if (members.Len()<2) { continue; }
+        let first=rows.Get(members.Get(0));
+        let sources=Json.Array(); let cats=Json.Array(); let modes:List<string> = List.New();
+        var has_replace=false; var same_mode=true;
+        for m in 0..members.Len() {
+            let idx=members.Get(m); let r=rows.Get(idx);
+            dup_of.Set(idx,g);
+            Json.Push(sources,Json.FromString(r.id));
+            Json.Push(cats,Json.FromString(r.origin));
+            if (!modes.Contains(r.mode)) { modes.Push(r.mode); }
+            if (r.mode=="replace") { has_replace=true; }
+            if (r.mode!=first.mode) { same_mode=false; }
+        }
+        var severity="warning";
+        if (has_replace || !same_mode) { severity="error"; errors+=1; } else { warnings+=1; }
+        let f=finding_json("duplicate_drive",severity,first.joint,first.property,first.id);
+        Json.Set(f,"sources",sources);
+        Json.Set(f,"categories",cats);
+        let ml=Json.Array(); for k in 0..modes.Len() { Json.Push(ml,Json.FromString(modes.Get(k))); }
+        Json.Set(f,"modes",ml);
+        Json.Set(f,"message",Json.FromString("duplicate drive on "+first.joint+"/"+first.property+" from "+ToString(members.Len())+" sources"));
+        report.add(f); dup_count+=1;
+    }
+
+    // Dependency graph and cycle detection.
+    let graph=new Graph {from:List.New(),to:List.New(),state:List.New(),stack:List.New(),keys:List.New(),paths:List.New()};
+    graph.init(rows.Len());
+    for i in 0..rows.Len() {
+        let r=rows.Get(i); if (!r.active) { continue; }
+        for d in 0..r.depends.Len() {
+            let targets=resolve_dep(rows,r.depends.Get(d));
+            for t in 0..targets.Len() { graph.add_edge(i,targets.Get(t)); }
+        }
+    }
+    for i in 0..rows.Len() {
+        if (rows.Get(i).active && graph.state.Get(i)==0) { graph.dfs(i,rows); }
+    }
+    let in_cycle:List<bool> = List.New();
+    for i in 0..rows.Len() { in_cycle.Push(false); }
+    for c in 0..graph.paths.Len() {
+        let path=graph.paths.Get(c);
+        let ids=Json.Array(); let jps=Json.Array();
+        for k in 0..path.Len() {
+            let r=rows.Get(path.Get(k));
+            in_cycle.Set(path.Get(k),true);
+            Json.Push(ids,Json.FromString(r.id));
+            let jp=Json.Object();
+            Json.Set(jp,"id",Json.FromString(r.id));
+            Json.Set(jp,"joint",Json.FromString(r.joint));
+            Json.Set(jp,"property",Json.FromString(r.property));
+            Json.Set(jp,"category",Json.FromString(r.origin));
+            Json.Push(jps,jp);
+        }
+        for k in 0..path.Len() {
+            let idx=path.Get(k); let r=rows.Get(idx);
+            let f=finding_json("cycle","error",r.joint,r.property,r.id);
+            Json.Set(f,"sources",Json.Parse(Json.Stringify(ids)));
+            Json.Set(f,"path",Json.Parse(Json.Stringify(ids)));
+            Json.Set(f,"nodes",Json.Parse(Json.Stringify(jps)));
+            Json.Set(f,"message",Json.FromString("cyclic dependency involving "+ToString(path.Len())+" drives"));
+            report.add(f); cyc_count+=1; errors+=1;
+        }
+    }
+
+    // Export loss per drive / joint+property.
+    for i in 0..rows.Len() {
+        let r=rows.Get(i); if (!r.active) { continue; }
+        let reasons:List<string> = List.New();
+        var hard=false;
+        if (!loaded.supported.Contains(r.property)) {
+            reasons.Push("property "+r.property+" is not exported by "+loaded.format); hard=true;
+        }
+        if (r.live) { reasons.Push("live constraint/driver is not exported; bake before export"); }
+        if (r.procedural) { reasons.Push("procedural secondary motion is not exported as runtime instructions"); }
+        if (r.constraint!="") { reasons.Push("constraint "+r.constraint+" is not exported as runtime instructions"); }
+        if (r.mode=="multiply") { reasons.Push("multiply blend mode cannot be exported directly"); hard=true; }
+        if (r.mode=="add" && !loaded.bake) { reasons.Push("additive layer requires baking before export"); }
+        if (r.cycle || in_cycle.Get(i)) { reasons.Push("cyclic dependency cannot be baked for export"); hard=true; }
+        if (dup_of.Get(i)>=0 && !loaded.bake) { reasons.Push("multiple drives on "+r.joint+"/"+r.property+" require baking"); }
+        if (reasons.Len()==0) { continue; }
+        var severity="warning"; if (hard) { severity="error"; errors+=1; } else { warnings+=1; }
+        let f=finding_json("export_loss",severity,r.joint,r.property,r.id);
+        let src=Json.Array(); Json.Push(src,Json.FromString(r.id));
+        Json.Set(f,"sources",src);
+        Json.Set(f,"category",Json.FromString(r.origin));
+        Json.Set(f,"format",Json.FromString(loaded.format));
+        let rr=Json.Array(); for k in 0..reasons.Len() { Json.Push(rr,Json.FromString(reasons.Get(k))); }
+        Json.Set(f,"reasons",rr);
+        Json.Set(f,"message",Json.FromString(join_strings(reasons,"; ")));
+        report.add(f); loss_count+=1;
+    }
+
+    // Aggregate by joint/property.
+    let pairs:List<PairGroup> = List.New();
+    let findings=report.findings;
+    for i in 0..Json.Len(findings) {
+        let f=j.row(findings,i);
+        let joint=j.text(f,"joint"); let property=j.text(f,"property"); let kind=j.text(f,"kind");
+        var idx=-1;
+        for k in 0..pairs.Len() {
+            if (pairs.Get(k).joint==joint && pairs.Get(k).property==property) { idx=k; break; }
+        }
+        if (idx<0) {
+            pairs.Push(new PairGroup {joint:joint,property:property,duplicate:false,cycle:false,loss:false,
+                kinds:List.New(),sources:List.New()});
+            idx=pairs.Len()-1;
+        }
+        let group=pairs.Get(idx);
+        if (kind=="duplicate_drive") { group.duplicate=true; }
+        if (kind=="cycle") { group.cycle=true; }
+        if (kind=="export_loss") { group.loss=true; }
+        if (!group.kinds.Contains(kind)) { group.kinds.Push(kind); }
+        let sources=Json.Get(f,"sources");
+        for k in 0..Json.Len(sources) {
+            let s=Json.AsString(j.row(sources,k));
+            if (!group.sources.Contains(s)) { group.sources.Push(s); }
+        }
+    }
+    let pair_rows=Json.Array();
+    for i in 0..pairs.Len() {
+        let g=pairs.Get(i);
+        let row=Json.Object();
+        Json.Set(row,"joint",Json.FromString(g.joint));
+        Json.Set(row,"property",Json.FromString(g.property));
+        Json.Set(row,"duplicate_drive",Json.FromBool(g.duplicate));
+        Json.Set(row,"cycle",Json.FromBool(g.cycle));
+        Json.Set(row,"export_loss",Json.FromBool(g.loss));
+        let kinds=Json.Array(); for k in 0..g.kinds.Len() { Json.Push(kinds,Json.FromString(g.kinds.Get(k))); }
+        Json.Set(row,"kinds",kinds);
+        let src=Json.Array(); for k in 0..g.sources.Len() { Json.Push(src,Json.FromString(g.sources.Get(k))); }
+        Json.Set(row,"sources",src);
+        Json.Push(pair_rows,row);
+    }
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.composite-conflicts/1"));
+    Json.Set(out,"ok",Json.FromBool(errors==0));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"format",Json.FromString(loaded.format));
+    Json.Set(out,"bake",Json.FromBool(loaded.bake));
+    var active_count=0;
+    for i in 0..rows.Len() { if (rows.Get(i).active) { active_count+=1; } }
+    Json.Set(out,"drives",j.idx(active_count));
+    let counts=Json.Object();
+    Json.Set(counts,"duplicate_drive",j.idx(dup_count));
+    Json.Set(counts,"cycle",j.idx(cyc_count));
+    Json.Set(counts,"export_loss",j.idx(loss_count));
+    Json.Set(counts,"unique_cycles",j.idx(graph.paths.Len()));
+    Json.Set(counts,"errors",j.idx(errors));
+    Json.Set(counts,"warnings",j.idx(warnings));
+    Json.Set(out,"counts",counts);
+    Json.Set(out,"findings",findings);
+    Json.Set(out,"by_joint_property",pair_rows);
+    return out;
+}

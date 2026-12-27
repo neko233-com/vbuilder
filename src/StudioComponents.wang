@@ -1,0 +1,374 @@
+// Component hits use the same projection, ID plane and depth as the viewport.
+// Keep the selected primitives distinct from their (possibly soft) vertices.
+import "Viewport.wang" as vp;
+import "Core.wang" as core;
+import "ComponentGraph.wang" as graph;
+import "AgentSelect.wang" as sel;
+import "EditJson.wang" as j;
+import "StudioGizmo.wang" as gizmo;
+
+pub class Mode {
+    domain:string; index:int32; lasso:bool; through:bool; radius:float64;
+    dragging:bool; path:List<core.V3>; chosen:List<bool>; weights:sel.Selection;
+    ids:json; plus:bool; minus:bool;
+
+    pub fn clear() {
+        self.dragging=false; self.chosen.Clear(); self.path.Clear();
+        self.ids=Json.Array(); self.weights=sel.empty(0);
+    }
+
+    pub fn enter(kind:string,part:int32) {
+        self.clear(); self.domain=kind; self.index=part; self.radius=0;
+    }
+
+    pub fn active(part:int32) -> bool { return self.domain!="" && self.index==part && part>=0; }
+
+    pub fn component() -> json {
+        let q=Json.Object(); Json.Set(q,"domain",Json.FromString(self.domain)); Json.Set(q,"ids",self.ids);
+        if (self.radius>0) {
+            let falloff=Json.Object(); Json.Set(falloff,"radius",Json.FromF64(self.radius)); Json.Set(q,"falloff",falloff);
+        }
+        return q;
+    }
+
+    pub fn refresh(m:core.Mesh) {
+        self.weights=sel.empty(0);
+        if (Json.Len(self.ids)==0) { return; }
+        if (self.radius>0) {
+            self.weights=geodesic_selection(m,self.ids,self.radius,"smooth");
+            return;
+        }
+        let q=Json.Object(); Json.Set(q,"component",self.component());
+        self.weights=sel.vertices(m,q);
+    }
+
+    pub fn transform(kind:string,axis:string,amount:float64) -> json {
+        let op=Json.Parse(r#"{"op":"mesh.transform","pivot":"selection"}"#);
+        Json.Set(op,"component",self.component());
+        var key=kind; if (kind=="move") { key="delta"; }
+        var other=0.0; if (kind=="scale") { other=1.0; }
+        Json.Set(op,key,j.xyz(gizmo.components(axis,amount,other)));
+        return op;
+    }
+
+    pub fn begin(x:int64,y:int64,add:bool,subtract:bool) {
+        self.path.Clear(); self.dragging=true; self.plus=add; self.minus=subtract;
+        self.path.Push(core.v3(x as float64,y as float64,0));
+    }
+    pub fn drag(x:int64,y:int64) {
+        let p=core.v3(x as float64,y as float64,0); let n=self.path.Len();
+        if (n<2) { self.path.Push(p); return; }
+        if (self.lasso && n<2048 && core.vLen(core.vSub(self.path.Get(n-2),p))>3) { self.path.Push(p); }
+        else { self.path.Set(n-1,p); }
+    }
+
+    fn contains(p:core.V3) -> bool {
+        let first=self.path.Get(0); let n=self.path.Len(); let end=self.path.Get(n-1);
+        if (!self.lasso || n<3) {
+            return (p.x-first.x)*(p.x-end.x)<=0 && (p.y-first.y)*(p.y-end.y)<=0;
+        }
+        var inside=false; var prev=n-1;
+        for i in 0..n {
+            let a=self.path.Get(prev); let b=self.path.Get(i);
+            if ((a.y>p.y)!=(b.y>p.y) && p.x<a.x+(p.y-a.y)*(b.x-a.x)/(b.y-a.y)) { inside=!inside; }
+            prev=i;
+        }
+        return inside;
+    }
+
+    fn visible(canvas:vp.Frame,p:core.V3,w:int32,h:int32) -> bool {
+        if (self.through) { return true; }
+        let ratio=canvas.w as float64/w as float64;
+        let x=Math.Floor(p.x*ratio) as int32;
+        let y=Math.Floor(p.y*canvas.h as float64/h as float64) as int32;
+        for j in 0..3 {
+            for k in 0..3 {
+                let px=x+k-1; let py=y+j-1;
+                if (canvas.pick(px,py)!=self.index) { continue; }
+                let depth=Ptr.LoadF64(Ptr.Add(canvas.depth,(py*canvas.w+px)*8));
+                if (p.z*ratio+1.5>=depth) { return true; }
+            }
+        }
+        return false;
+    }
+
+    pub fn finish(parts:List<core.Mesh>,view:vp.View,w:int32,h:int32,canvas:vp.Frame) {
+        self.dragging=false;
+        if (!self.active(view.selected) || self.index>=parts.Len() || self.path.Len()==0) { return; }
+        let m=parts.Get(self.index); let g=graph.graph(m); let count=g.count(m,self.domain);
+        if ((!self.plus && !self.minus) || self.chosen.Len()!=count) {
+            self.chosen.Clear(); for i in 0..count { self.chosen.Push(false); }
+        }
+        let points:List<core.V3> = List.New();
+        for i in 0..m.vcount() { points.Push(m.pt(i)); }
+        let pts=vp.project_overlay(parts,view,w,h,points);
+        let start=self.path.Get(0);
+        let click=self.path.Len()<=2 && core.vLen(core.vSub(start,self.path.Get(self.path.Len()-1)))<4;
+        var best=-1; var depth=-1e30; var distance=100.0;
+        for i in 0..count {
+            var p=core.v3(0,0,0);
+            if (self.domain=="vertex") { p=pts.Get(i); }
+            if (self.domain=="edge") {
+                let a=pts.Get(g.a.Get(i)); let b=pts.Get(g.b.Get(i));
+                var t=0.5;
+                if (click) {
+                    let x=b.x-a.x; let y=b.y-a.y;
+                    t=Math.Max(0.0,Math.Min(1.0,((start.x-a.x)*x+(start.y-a.y)*y)/Math.Max(1e-12,x*x+y*y)));
+                }
+                p=core.vLerp(a,b,t);
+            }
+            if (self.domain=="face") {
+                let a=pts.Get(m.tris.Get(3*i)); let b=pts.Get(m.tris.Get(3*i+1)); let c=pts.Get(m.tris.Get(3*i+2));
+                if (click) {
+                    let ab=core.vSub(b,a); let ac=core.vSub(c,a); let q=core.vSub(start,a);
+                    let det=ab.x*ac.y-ab.y*ac.x;
+                    if (Math.Abs(det)<1e-10) { continue; }
+                    let s=(q.x*ac.y-q.y*ac.x)/det; let t=(ab.x*q.y-ab.y*q.x)/det;
+                    if (s<0 || t<0 || s+t>1) { continue; }
+                    p.set(start.x,start.y,a.z+s*ab.z+t*ac.z);
+                } else { p=core.vMul(core.vAdd(a,core.vAdd(b,c)),1.0/3.0); }
+            }
+            if (click) {
+                let x=p.x-start.x; let y=p.y-start.y; let dist=x*x+y*y;
+                if (dist>distance || (dist==distance && depth>=p.z) || !self.visible(canvas,p,w,h)) { continue; }
+                distance=dist; depth=p.z; best=i;
+            } else if (self.contains(p) && self.visible(canvas,p,w,h)) { self.chosen.Set(i,!self.minus); }
+        }
+        if (best>=0) { self.chosen.Set(best,!self.minus); }
+        self.ids=Json.Array();
+        for i in 0..count {
+            if (!self.chosen.Get(i)) { continue; }
+            if (self.domain=="edge") { Json.Push(self.ids,g.record(i)); }
+            else { Json.Push(self.ids,j.idx(i)); }
+        }
+        self.refresh(m);
+    }
+}
+
+pub fn create() -> Mode {
+    return new Mode {domain:"",index:-1,lasso:false,through:false,radius:0,dragging:false,path:List.New(),
+        chosen:List.New(),weights:sel.empty(0),ids:Json.Array(),plus:false,minus:false};
+}
+
+// ---------- Shared agent/desktop selection adapter (VB-090) ----------
+// RegionCli/LocalEdit and AgentSelect.region use spherical Euclidean falloff;
+// StudioComponents falloff uses ComponentSelect geodesic graph distances.
+// This adapter exposes both semantics through explicit, inspectable queries and
+// an equivalence report instead of silently conflating them.
+
+pub fn normalize_region(spec_src:json) -> json {
+    let out=Json.Object();
+    if (Json.Type(spec_src)!="object") {
+        Json.Set(out,"error",Json.FromString("region spec must be an object"));
+        return out;
+    }
+    let bad=j.fields(spec_src,"schema center radius core connected mirror");
+    if (bad!="") { Json.Set(out,"error",Json.FromString("region: "+bad)); return out; }
+    var schema="vbuilder.selection.region/1";
+    if (Json.Has(spec_src,"schema")) {
+        if (j.text(spec_src,"schema")!=schema) {
+            Json.Set(out,"error",Json.FromString("expected "+schema));
+            return out;
+        }
+    }
+    if (!Json.Has(spec_src,"center") || !j.vector(Json.Get(spec_src,"center"),3)) {
+        Json.Set(out,"error",Json.FromString("region center must be three numbers"));
+        return out;
+    }
+    if (!Json.Has(spec_src,"radius") || !j.number(Json.Get(spec_src,"radius")) || Json.AsF64(Json.Get(spec_src,"radius"))<=0) {
+        Json.Set(out,"error",Json.FromString("region radius must be positive"));
+        return out;
+    }
+    var core=0.0;
+    if (Json.Has(spec_src,"core")) {
+        if (!j.number(Json.Get(spec_src,"core"))) { Json.Set(out,"error",Json.FromString("region core must be numeric")); return out; }
+        core=Json.AsF64(Json.Get(spec_src,"core"));
+    }
+    if (core<0.0 || core>1.0) { Json.Set(out,"error",Json.FromString("region core must be in 0..1")); return out; }
+    var connected=false;
+    if (Json.Has(spec_src,"connected")) {
+        if (Json.Type(Json.Get(spec_src,"connected"))!="bool") { Json.Set(out,"error",Json.FromString("region connected must be boolean")); return out; }
+        connected=Json.AsBool(Json.Get(spec_src,"connected"));
+    }
+    var mirror="none";
+    if (Json.Has(spec_src,"mirror")) {
+        if (Json.Type(Json.Get(spec_src,"mirror"))!="string") { Json.Set(out,"error",Json.FromString("region mirror must be a string")); return out; }
+        mirror=Json.AsString(Json.Get(spec_src,"mirror"));
+    }
+    if (mirror!="none" && mirror!="x" && mirror!="y" && mirror!="z") {
+        Json.Set(out,"error",Json.FromString("region mirror must be none, x, y or z"));
+        return out;
+    }
+    Json.Set(out,"schema",Json.FromString(schema));
+    Json.Set(out,"center",Json.Get(spec_src,"center"));
+    Json.Set(out,"radius",Json.Get(spec_src,"radius"));
+    Json.Set(out,"core",Json.FromF64(core));
+    Json.Set(out,"connected",Json.FromBool(connected));
+    Json.Set(out,"mirror",Json.FromString(mirror));
+    Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+fn region_query(spec_src:json) -> json {
+    let norm=normalize_region(spec_src);
+    let q=Json.Object();
+    if (j.text(norm,"error")!="") { Json.Set(q,"error",Json.Get(norm,"error")); return q; }
+    Json.Set(q,"center",Json.Get(norm,"center"));
+    Json.Set(q,"radius",Json.Get(norm,"radius"));
+    Json.Set(q,"core",Json.Get(norm,"core"));
+    Json.Set(q,"connected",Json.Get(norm,"connected"));
+    Json.Set(q,"mirror",Json.Get(norm,"mirror"));
+    return q;
+}
+
+// Spherical Euclidean selection exactly as used by RegionCli/AgentSelect.
+pub fn local_selection(m:core.Mesh, spec_src:json) -> sel.Selection {
+    let q=region_query(spec_src);
+    if (j.text(q,"error")!="") {
+        let bad=sel.empty(m.vcount()); bad.error=j.text(q,"error"); return bad;
+    }
+    let op=Json.Object(); Json.Set(op,"region",q);
+    return sel.vertices(m,op);
+}
+
+// Geodesic graph falloff selection exactly as used by StudioComponents.
+pub fn geodesic_selection(m:core.Mesh, seed_ids:json, radius:float64, curve_name:string) -> sel.Selection {
+    let bad=sel.empty(m.vcount());
+    if (Json.Type(seed_ids)!="array" || Json.Len(seed_ids)<1) { bad.error="geodesic falloff requires nonempty seed ids"; return bad; }
+    if (!(radius>0.0)) { bad.error="geodesic falloff radius must be positive"; return bad; }
+    if (curve_name!="smooth" && curve_name!="linear" && curve_name!="sharp") { bad.error="falloff curve must be smooth, linear or sharp"; return bad; }
+    let falloff=Json.Object();
+    Json.Set(falloff,"radius",Json.FromF64(radius));
+    Json.Set(falloff,"curve",Json.FromString(curve_name));
+    let comp=Json.Object();
+    Json.Set(comp,"domain",Json.FromString("vertex"));
+    Json.Set(comp,"ids",seed_ids);
+    Json.Set(comp,"falloff",falloff);
+    let op=Json.Object(); Json.Set(op,"component",comp);
+    return sel.vertices(m,op);
+}
+
+fn weight_at(s:sel.Selection, i:int32) -> float64 {
+    if (i<0 || i>=s.amount.Len()) { return 0.0; }
+    return s.amount.Get(i);
+}
+
+pub fn selection_ids(s:sel.Selection) -> json {
+    let out=Json.Array();
+    for i in 0..s.ids.Len() { Json.Push(out,j.idx(s.ids.Get(i))); }
+    return out;
+}
+
+fn selection_weights_json(s:sel.Selection) -> json {
+    let rows=Json.Array();
+    for i in 0..s.amount.Len() {
+        if (s.amount.Get(i)<=0) { continue; }
+        let row=Json.Array();
+        Json.Push(row,j.idx(i));
+        Json.Push(row,Json.FromF64(s.amount.Get(i)));
+        Json.Push(rows,row);
+    }
+    return rows;
+}
+
+// Explicit equivalence mapping between spherical (RegionCli/LocalEdit) and
+// geodesic (StudioComponents) semantics. It is true only when every vertex
+// weight matches; differences are reported per-slot rather than hidden.
+pub fn equivalence_report(m:core.Mesh, spec_src:json, seed_ids:json, curve_name:string) -> json {
+    let norm=normalize_region(spec_src);
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.selection.equivalence/1"));
+    if (j.text(norm,"error")!="") {
+        Json.Set(out,"ok",Json.FromBool(false));
+        Json.Set(out,"error",Json.Get(norm,"error"));
+        return out;
+    }
+    let local=local_selection(m,spec_src);
+    if (local.error!="") {
+        Json.Set(out,"ok",Json.FromBool(false));
+        Json.Set(out,"error",Json.FromString("local: "+local.error));
+        return out;
+    }
+    let geo=geodesic_selection(m,seed_ids,Json.AsF64(Json.Get(norm,"radius")),curve_name);
+    if (geo.error!="") {
+        Json.Set(out,"ok",Json.FromBool(false));
+        Json.Set(out,"error",Json.FromString("geodesic: "+geo.error));
+        return out;
+    }
+    var max_delta=0.0; var max_vertex=-1;
+    var local_only=0; var geo_only=0; var common=0;
+    for i in 0..m.vcount() {
+        let a=weight_at(local,i); let b=weight_at(geo,i);
+        let d=Math.Abs(a-b);
+        if (d>max_delta) { max_delta=d; max_vertex=i; }
+        if (a>0 && b>0) { common+=1; }
+        if (a>0 && b<=0) { local_only+=1; }
+        if (b>0 && a<=0) { geo_only+=1; }
+    }
+    let equivalent=max_delta<=1e-9 && local_only==0 && geo_only==0;
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"equivalent",Json.FromBool(equivalent));
+    Json.Set(out,"radius",Json.Get(norm,"radius"));
+    Json.Set(out,"core",Json.Get(norm,"core"));
+    Json.Set(out,"curve",Json.FromString(curve_name));
+    Json.Set(out,"local_semantics",Json.FromString("spherical_euclidean_smoothstep_core"));
+    Json.Set(out,"geodesic_semantics",Json.FromString("surface_graph_smoothstep"));
+    Json.Set(out,"local_count",j.idx(local.ids.Len()));
+    Json.Set(out,"geodesic_count",j.idx(geo.ids.Len()));
+    Json.Set(out,"common_count",j.idx(common));
+    Json.Set(out,"local_only",j.idx(local_only));
+    Json.Set(out,"geodesic_only",j.idx(geo_only));
+    Json.Set(out,"max_weight_delta",Json.FromF64(max_delta));
+    Json.Set(out,"max_delta_vertex",j.idx(max_vertex));
+    Json.Set(out,"local_ids",selection_ids(local));
+    Json.Set(out,"geodesic_ids",selection_ids(geo));
+    Json.Set(out,"local_weights",selection_weights_json(local));
+    Json.Set(out,"geodesic_weights",selection_weights_json(geo));
+    Json.Set(out,"mapping",Json.FromString("local brush(center,radius,core) <-> spherical Euclidean; geodesic falloff(seeds,radius,curve) <-> surface graph distances; equal only when both weights agree"));
+    return out;
+}
+
+// Reconcile both semantics with an explicit policy:
+// local (RegionCli), geodesic (StudioComponents), require_equivalent.
+pub fn unified_selection(m:core.Mesh, spec_src:json, seed_ids:json, curve_name:string, policy:string) -> json {
+    let out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.selection.unified/1"));
+    Json.Set(out,"policy",Json.FromString(policy));
+    let norm=normalize_region(spec_src);
+    if (j.text(norm,"error")!="") {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.Get(norm,"error"));
+        return out;
+    }
+    var s:sel.Selection=sel.empty(m.vcount());
+    var semantics="local";
+    if (policy=="local") {
+        s=local_selection(m,spec_src);
+        semantics="spherical";
+    } else if (policy=="geodesic") {
+        s=geodesic_selection(m,seed_ids,Json.AsF64(Json.Get(norm,"radius")),curve_name);
+        semantics="geodesic";
+    } else if (policy=="require_equivalent") {
+        let rep=equivalence_report(m,spec_src,seed_ids,curve_name);
+        if (!j.flag(rep,"ok") || !j.flag(rep,"equivalent")) {
+            Json.Set(out,"ok",Json.FromBool(false));
+            Json.Set(out,"error",Json.FromString("spherical and geodesic selections are not equivalent"));
+            Json.Set(out,"report",rep);
+            return out;
+        }
+        s=local_selection(m,spec_src);
+        semantics="equivalent";
+    } else {
+        Json.Set(out,"ok",Json.FromBool(false));
+        Json.Set(out,"error",Json.FromString("policy must be local, geodesic or require_equivalent"));
+        return out;
+    }
+    if (s.error!="") { Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(s.error)); return out; }
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"semantics",Json.FromString(semantics));
+    Json.Set(out,"ids",selection_ids(s));
+    Json.Set(out,"weights",selection_weights_json(s));
+    Json.Set(out,"count",j.idx(s.ids.Len()));
+    return out;
+}

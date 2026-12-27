@@ -1,0 +1,802 @@
+// Generic auto-key recording. Compare previous and new state snapshots of
+// arbitrary object, control, bone, shape and material rows, emit only the
+// channels that changed (plus explicitly forced channels), and merge those
+// key records into a deterministic timeline-style track set with undo.
+import "EditJson.wang" as j;
+
+pub fn empty_tracks() -> json {
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.autokey.tracks/1"));
+    Json.Set(doc, "tracks", Json.Array());
+    return doc;
+}
+
+fn clone_json(v: json) -> json {
+    return Json.Parse(Json.Stringify(v));
+}
+
+fn is_kind(kind: string) -> bool {
+    return kind == "bone" || kind == "shape" || kind == "object" || kind == "material"
+        || kind == "controller" || kind == "custom";
+}
+
+fn kind_rank(kind: string) -> int32 {
+    if (kind == "bone") { return 0; }
+    if (kind == "shape") { return 1; }
+    if (kind == "object") { return 2; }
+    if (kind == "material") { return 3; }
+    if (kind == "controller") { return 4; }
+    if (kind == "custom") { return 5; }
+    return 6;
+}
+
+fn ident_ok(s: string) -> bool {
+    let b = s.AsBytes();
+    let n = b.Len();
+    if (n < 1 || n > 64) { return false; }
+    if (b[n-1] == 46) { return false; }
+    for i in 0..n {
+        let c = b[i] as int32;
+        let lower = c >= 97 && c <= 122;
+        let upper = c >= 65 && c <= 90;
+        let digit = c >= 48 && c <= 57;
+        let under = c == 95;
+        let dot = c == 46;
+        if (i == 0) {
+            if (!(lower || upper || under)) { return false; }
+        } else {
+            if (!(lower || upper || digit || under || dot)) { return false; }
+        }
+    }
+    return true;
+}
+
+fn known_list(prop: string) -> bool {
+    let names = "rx ry rz tx ty tz weight sx sy sz location rotation scale metallic roughness opacity emissive_strength color emissive".Split(" ");
+    return names.Contains(prop);
+}
+
+fn property_name_error(kind: string, prop: string) -> string {
+    if (!is_kind(kind)) { return "unknown kind: " + kind; }
+    if (kind == "controller" || kind == "custom") {
+        if (!ident_ok(prop)) { return "malformed property name: " + prop; }
+        return "";
+    }
+    if (!known_list(prop)) { return "unknown property for " + kind + ": " + prop; }
+    if (kind == "bone") {
+        if (prop == "rx" || prop == "ry" || prop == "rz" || prop == "tx" || prop == "ty" || prop == "tz") { return ""; }
+        return "unknown property for bone: " + prop;
+    }
+    if (kind == "shape") {
+        if (prop == "weight") { return ""; }
+        return "unknown property for shape: " + prop;
+    }
+    if (kind == "object") {
+        if (prop == "tx" || prop == "ty" || prop == "tz" || prop == "rx" || prop == "ry" || prop == "rz"
+            || prop == "sx" || prop == "sy" || prop == "sz" || prop == "location" || prop == "rotation" || prop == "scale") {
+            return "";
+        }
+        return "unknown property for object: " + prop;
+    }
+    if (prop == "metallic" || prop == "roughness" || prop == "opacity" || prop == "emissive_strength"
+        || prop == "color" || prop == "emissive") { return ""; }
+    return "unknown property for material: " + prop;
+}
+
+fn is_vector_prop(kind: string, prop: string) -> bool {
+    if (kind == "object") {
+        return prop == "location" || prop == "rotation" || prop == "scale";
+    }
+    if (kind == "material") {
+        return prop == "color" || prop == "emissive";
+    }
+    return false;
+}
+
+fn scalar_ok(v: json) -> bool {
+    return j.number(v);
+}
+
+fn vector3_ok(v: json) -> bool {
+    if (Json.Type(v) != "array" || Json.Len(v) != 3) { return false; }
+    for i in 0..3 {
+        if (!j.number(j.row(v, i))) { return false; }
+    }
+    return true;
+}
+
+fn flex_value_ok(v: json) -> bool {
+    if (Json.Type(v) == "array") {
+        let n = Json.Len(v);
+        if (n < 1 || n > 4) { return false; }
+        for i in 0..n {
+            if (!j.number(j.row(v, i))) { return false; }
+        }
+        return true;
+    }
+    return scalar_ok(v);
+}
+
+fn value_shape(v: json) -> string {
+    if (Json.Type(v) == "array") { return "v" + ToString(Json.Len(v)); }
+    return "n";
+}
+
+fn value_error(kind: string, prop: string, v: json) -> string {
+    if (kind == "controller" || kind == "custom") {
+        if (!flex_value_ok(v)) { return "expected a finite number or vector of 1..4 finite numbers within +/-1e9"; }
+        return "";
+    }
+    if (is_vector_prop(kind, prop)) {
+        if (!vector3_ok(v)) { return "expected a vector of 3 finite numbers within +/-1e9"; }
+        return "";
+    }
+    if (!scalar_ok(v)) { return "expected a finite number within +/-1e9"; }
+    return "";
+}
+
+fn copy_number(n: json) -> json {
+    if (Json.Type(n) == "int") { return Json.FromI64(Json.AsI64(n)); }
+    return Json.FromF64(Json.AsF64(n));
+}
+
+fn copy_value(v: json) -> json {
+    if (Json.Type(v) == "array") {
+        let out = Json.Array();
+        for i in 0..Json.Len(v) { Json.Push(out, copy_number(j.row(v, i))); }
+        return out;
+    }
+    return copy_number(v);
+}
+
+fn text_cmp(a: string, b: string) -> int32 {
+    let x = a.AsBytes();
+    let y = b.AsBytes();
+    var n = x.Len();
+    if (y.Len() < n) { n = y.Len(); }
+    for i in 0..n {
+        let ca = x[i] as int32;
+        let cb = y[i] as int32;
+        if (ca < cb) { return -1; }
+        if (ca > cb) { return 1; }
+    }
+    if (x.Len() < y.Len()) { return -1; }
+    if (x.Len() > y.Len()) { return 1; }
+    return 0;
+}
+
+fn row_key(kind: string, id: string) -> string {
+    return kind + ":" + ToString(id.Len()) + ":" + id;
+}
+
+fn chan_key(kind: string, id: string, prop: string) -> string {
+    return kind + ":" + ToString(id.Len()) + ":" + id + ":" + prop;
+}
+
+fn validate_row(row: json, at: string) -> string {
+    let bad = j.fields(row, "id kind properties");
+    if (bad != "") { return at + ": " + bad; }
+    if (!Json.Has(row, "id") || Json.Type(Json.Get(row, "id")) != "string") { return at + ": missing string id"; }
+    let id = j.text(row, "id");
+    if (!j.label(id)) { return at + ": invalid id"; }
+    if (!Json.Has(row, "kind") || Json.Type(Json.Get(row, "kind")) != "string") { return at + ": missing string kind"; }
+    let kind = j.text(row, "kind");
+    if (!is_kind(kind)) { return at + ": unknown kind: " + kind; }
+    if (!Json.Has(row, "properties") || Json.Type(Json.Get(row, "properties")) != "object") {
+        return at + ": properties must be an object";
+    }
+    let props = Json.Get(row, "properties");
+    let names = Json.Keys(props);
+    for k in 0..names.Len() {
+        let prop = names.Get(k);
+        let perr = property_name_error(kind, prop);
+        if (perr != "") { return at + " (" + id + "): " + perr; }
+        let verr = value_error(kind, prop, Json.Get(props, prop));
+        if (verr != "") { return at + " (" + id + ")." + prop + ": " + verr; }
+    }
+    return "";
+}
+
+fn validate_snapshot_named(snap: json, name: string) -> string {
+    if (Json.Type(snap) != "array") { return name + ": expected an array of state rows"; }
+    if (Json.Len(snap) > 4096) { return name + ": too many state rows (max 4096)"; }
+    let seen: Map<string,bool> = Map.New();
+    for i in 0..Json.Len(snap) {
+        let row = j.row(snap, i);
+        let at = name + j.at(i);
+        let err = validate_row(row, at);
+        if (err != "") { return err; }
+        let rk = row_key(j.text(row, "kind"), j.text(row, "id"));
+        if (seen.Has(rk)) { return at + ": duplicate channel row: " + j.text(row, "kind") + ":" + j.text(row, "id"); }
+        seen.Set(rk, true);
+    }
+    return "";
+}
+
+pub fn validate_snapshot(snapshot: json) -> string {
+    return validate_snapshot_named(snapshot, "snapshot");
+}
+
+class Forced {
+    keys: List<string>;
+    error: string;
+}
+
+fn parse_forced(forced: json, next: json) -> Forced {
+    let out = new Forced { keys: List.New(), error: "" };
+    if (Json.Type(forced) == "null") { return out; }
+    if (Json.Type(forced) != "array") { out.error = "forced must be an array of channel selectors"; return out; }
+    if (Json.Len(forced) > 4096) { out.error = "forced: too many selectors (max 4096)"; return out; }
+    for i in 0..Json.Len(forced) {
+        let sel = j.row(forced, i);
+        let at = "forced" + j.at(i);
+        if (Json.Type(sel) != "object") { out.error = at + ": expected a selector object"; return out; }
+        let bad = j.fields(sel, "id kind property");
+        if (bad != "") { out.error = at + ": " + bad; return out; }
+        if (!Json.Has(sel, "id") || Json.Type(Json.Get(sel, "id")) != "string") { out.error = at + ": missing string id"; return out; }
+        if (!Json.Has(sel, "kind") || Json.Type(Json.Get(sel, "kind")) != "string") { out.error = at + ": missing string kind"; return out; }
+        if (!Json.Has(sel, "property") || Json.Type(Json.Get(sel, "property")) != "string") { out.error = at + ": missing string property"; return out; }
+        let id = j.text(sel, "id");
+        let kind = j.text(sel, "kind");
+        let prop = j.text(sel, "property");
+        if (!j.label(id)) { out.error = at + ": invalid id"; return out; }
+        if (!is_kind(kind)) { out.error = at + ": unknown kind: " + kind; return out; }
+        let perr = property_name_error(kind, prop);
+        if (perr != "") { out.error = at + ": " + perr; return out; }
+        let rk = row_key(kind, id);
+        var found = false;
+        for r in 0..Json.Len(next) {
+            let row = j.row(next, r);
+            if (row_key(j.text(row, "kind"), j.text(row, "id")) == rk && Json.Has(Json.Get(row, "properties"), prop)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) { out.error = at + ": unknown forced channel: " + kind + ":" + id + "." + prop; return out; }
+        out.keys.Push(chan_key(kind, id, prop));
+    }
+    return out;
+}
+
+fn value_equal(a: json, b: json) -> bool {
+    if (value_shape(a) != value_shape(b)) { return false; }
+    if (Json.Type(a) == "array") {
+        for i in 0..Json.Len(a) {
+            if (Json.AsF64(j.row(a, i)) != Json.AsF64(j.row(b, i))) { return false; }
+        }
+        return true;
+    }
+    return Json.AsF64(a) == Json.AsF64(b);
+}
+
+fn fail_report(frame: int32, error: string) -> json {
+    let out = Json.Object();
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "error", Json.FromString(error));
+    Json.Set(out, "frame", Json.FromI64(frame as int64));
+    Json.Set(out, "keys", Json.Array());
+    Json.Set(out, "changed", Json.FromI64(0));
+    Json.Set(out, "forced", Json.FromI64(0));
+    Json.Set(out, "no_change", Json.FromBool(false));
+    return out;
+}
+
+fn key_less(a: json, b: json) -> bool {
+    let ka = j.text(a, "kind");
+    let kb = j.text(b, "kind");
+    let ra = kind_rank(ka);
+    let rb = kind_rank(kb);
+    if (ra != rb) { return ra < rb; }
+    let c = text_cmp(j.text(a, "id"), j.text(b, "id"));
+    if (c != 0) { return c < 0; }
+    return text_cmp(j.text(a, "property"), j.text(b, "property")) < 0;
+}
+
+fn sort_keys(arr: json) {
+    let n = Json.Len(arr);
+    if (n < 2) { return; }
+    for i in 1..n {
+        let cur = j.row(arr, i);
+        var k = i - 1;
+        while (k >= 0 && key_less(cur, j.row(arr, k))) {
+            Json.Set(arr, j.at(k+1), j.row(arr, k));
+            k = k - 1;
+        }
+        Json.Set(arr, j.at(k+1), cur);
+    }
+}
+
+fn record_state(prev: json, next: json, frame: int32, forced: json) -> json {
+    if (frame < 0 || frame > 10000000) { return fail_report(frame, "frame must be within 0..10000000"); }
+    let perr = validate_snapshot_named(prev, "previous snapshot");
+    if (perr != "") { return fail_report(frame, perr); }
+    let nerr = validate_snapshot_named(next, "next snapshot");
+    if (nerr != "") { return fail_report(frame, nerr); }
+    let forcedResult = parse_forced(forced, next);
+    if (forcedResult.error != "") { return fail_report(frame, forcedResult.error); }
+    let forcedKeys = forcedResult.keys;
+    let prevMap: Map<string,int32> = Map.New();
+    for i in 0..Json.Len(prev) {
+        let r = j.row(prev, i);
+        prevMap.Set(row_key(j.text(r, "kind"), j.text(r, "id")), i);
+    }
+    let keys = Json.Array();
+    var changedCount = 0;
+    var forcedCount = 0;
+    for i in 0..Json.Len(next) {
+        let row = j.row(next, i);
+        let id = j.text(row, "id");
+        let kind = j.text(row, "kind");
+        let props = Json.Get(row, "properties");
+        let names = Json.Keys(props);
+        let rk = row_key(kind, id);
+        var pidx = -1;
+        if (prevMap.Has(rk)) { pidx = prevMap.Get(rk); }
+        var pprops = Json.Null();
+        if (pidx >= 0) { pprops = Json.Get(j.row(prev, pidx), "properties"); }
+        for k in 0..names.Len() {
+            let prop = names.Get(k);
+            let nv = Json.Get(props, prop);
+            var changed = true;
+            if (pidx >= 0 && Json.Has(pprops, prop)) {
+                let pv = Json.Get(pprops, prop);
+                if (value_shape(pv) != value_shape(nv)) {
+                    return fail_report(frame, "channel " + kind + ":" + id + "." + prop + ": value shape changed between snapshots");
+                }
+                changed = !value_equal(pv, nv);
+            }
+            let isForced = forcedKeys.Contains(chan_key(kind, id, prop));
+            if (changed || isForced) {
+                let rec = Json.Object();
+                Json.Set(rec, "id", Json.FromString(id));
+                Json.Set(rec, "kind", Json.FromString(kind));
+                Json.Set(rec, "property", Json.FromString(prop));
+                Json.Set(rec, "frame", Json.FromI64(frame as int64));
+                Json.Set(rec, "value", copy_value(nv));
+                Json.Set(rec, "forced", Json.FromBool(isForced));
+                Json.Push(keys, rec);
+                if (changed) { changedCount += 1; }
+                if (isForced) { forcedCount += 1; }
+            }
+        }
+    }
+    sort_keys(keys);
+    let out = Json.Object();
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "error", Json.FromString(""));
+    Json.Set(out, "frame", Json.FromI64(frame as int64));
+    Json.Set(out, "keys", keys);
+    Json.Set(out, "changed", Json.FromI64(changedCount as int64));
+    Json.Set(out, "forced", Json.FromI64(forcedCount as int64));
+    Json.Set(out, "no_change", Json.FromBool(Json.Len(keys) == 0));
+    return out;
+}
+
+pub fn record(prev: json, next: json, frame: int32, forced: json) -> json {
+    return record_state(prev, next, frame, forced);
+}
+
+class KeyRec {
+    frame: int32;
+    value: json;
+    forced: bool;
+}
+
+class TrackRec {
+    id: string;
+    kind: string;
+    property: string;
+    keys: List<KeyRec>;
+}
+
+class Incoming {
+    id: string;
+    kind: string;
+    property: string;
+    frame: int32;
+    value: json;
+    forced: bool;
+}
+
+class TrackLoad {
+    list: List<TrackRec>;
+    error: string;
+}
+
+fn load_tracks(tracks: json) -> TrackLoad {
+    let out = new TrackLoad { list: List.New(), error: "" };
+    if (Json.Type(tracks) != "object") { out.error = "tracks must be an object with schema vbuilder.autokey.tracks/1"; return out; }
+    let bad = j.fields(tracks, "schema tracks");
+    if (bad != "") { out.error = "tracks: " + bad; return out; }
+    if (!Json.Has(tracks, "schema") || j.text(tracks, "schema") != "vbuilder.autokey.tracks/1") {
+        out.error = "tracks: schema must be vbuilder.autokey.tracks/1"; return out;
+    }
+    if (!Json.Has(tracks, "tracks") || Json.Type(Json.Get(tracks, "tracks")) != "array") {
+        out.error = "tracks: missing tracks array"; return out;
+    }
+    let rows = Json.Get(tracks, "tracks");
+    if (Json.Len(rows) > 4096) { out.error = "tracks: too many tracks (max 4096)"; return out; }
+    let seenTrack: Map<string,bool> = Map.New();
+    for i in 0..Json.Len(rows) {
+        let row = j.row(rows, i);
+        let at = "tracks" + j.at(i);
+        if (Json.Type(row) != "object") { out.error = at + ": expected a track object"; return out; }
+        let ferr = j.fields(row, "id kind property keys");
+        if (ferr != "") { out.error = at + ": " + ferr; return out; }
+        if (!Json.Has(row, "id") || Json.Type(Json.Get(row, "id")) != "string") { out.error = at + ": missing string id"; return out; }
+        if (!Json.Has(row, "kind") || Json.Type(Json.Get(row, "kind")) != "string") { out.error = at + ": missing string kind"; return out; }
+        if (!Json.Has(row, "property") || Json.Type(Json.Get(row, "property")) != "string") { out.error = at + ": missing string property"; return out; }
+        let id = j.text(row, "id");
+        let kind = j.text(row, "kind");
+        let prop = j.text(row, "property");
+        if (!j.label(id)) { out.error = at + ": invalid id"; return out; }
+        if (!is_kind(kind)) { out.error = at + ": unknown kind: " + kind; return out; }
+        let perr = property_name_error(kind, prop);
+        if (perr != "") { out.error = at + ": " + perr; return out; }
+        let tk = chan_key(kind, id, prop);
+        if (seenTrack.Has(tk)) { out.error = at + ": duplicate track: " + kind + ":" + id + "." + prop; return out; }
+        seenTrack.Set(tk, true);
+        if (!Json.Has(row, "keys") || Json.Type(Json.Get(row, "keys")) != "array") { out.error = at + ": keys must be an array"; return out; }
+        let krows = Json.Get(row, "keys");
+        if (Json.Len(krows) < 1 || Json.Len(krows) > 1000000) { out.error = at + ": expected 1..1000000 keys"; return out; }
+        let recs: List<KeyRec> = List.New();
+        var prevFrame = -1;
+        var shape = "";
+        for k in 0..Json.Len(krows) {
+            let kr = j.row(krows, k);
+            let kat = at + ".keys" + j.at(k);
+            if (Json.Type(kr) != "object") { out.error = kat + ": expected a key object"; return out; }
+            let kbad = j.fields(kr, "frame value forced");
+            if (kbad != "") { out.error = kat + ": " + kbad; return out; }
+            if (!Json.Has(kr, "frame") || !j.integer(Json.Get(kr, "frame"), 0, 10000000)) {
+                out.error = kat + ": frame must be an integer within 0..10000000"; return out;
+            }
+            let fr = Json.AsI64(Json.Get(kr, "frame")) as int32;
+            if (fr <= prevFrame) { out.error = kat + ": keys must be strictly ascending by frame"; return out; }
+            prevFrame = fr;
+            if (!Json.Has(kr, "value")) { out.error = kat + ": missing value"; return out; }
+            let sval = Json.Get(kr, "value");
+            let verr = value_error(kind, prop, sval);
+            if (verr != "") { out.error = kat + ": " + verr; return out; }
+            let vs = value_shape(sval);
+            if (shape == "") { shape = vs; }
+            else if (shape != vs) { out.error = kat + ": value shape must match other keys in the track"; return out; }
+            var f = false;
+            if (Json.Has(kr, "forced")) {
+                if (Json.Type(Json.Get(kr, "forced")) != "bool") { out.error = kat + ": forced must be boolean"; return out; }
+                f = Json.AsBool(Json.Get(kr, "forced"));
+            }
+            recs.Push(new KeyRec { frame: fr, value: copy_value(sval), forced: f });
+        }
+        out.list.Push(new TrackRec { id: id, kind: kind, property: prop, keys: recs });
+    }
+    return out;
+}
+
+class KeyLoad {
+    list: List<Incoming>;
+    error: string;
+}
+
+fn load_incoming(keys: json) -> KeyLoad {
+    let out = new KeyLoad { list: List.New(), error: "" };
+    var arr = keys;
+    if (Json.Type(keys) == "object") {
+        if (!Json.Has(keys, "keys") || Json.Type(Json.Get(keys, "keys")) != "array") {
+            out.error = "keys report must contain a keys array"; return out;
+        }
+        arr = Json.Get(keys, "keys");
+    }
+    if (Json.Type(arr) != "array") { out.error = "keys must be an array of keyframe records or a record report"; return out; }
+    if (Json.Len(arr) > 4096) { out.error = "keys: too many keyframe records (max 4096)"; return out; }
+    for i in 0..Json.Len(arr) {
+        let row = j.row(arr, i);
+        let at = "keys" + j.at(i);
+        if (Json.Type(row) != "object") { out.error = at + ": expected a key record object"; return out; }
+        let bad = j.fields(row, "id kind property frame value forced");
+        if (bad != "") { out.error = at + ": " + bad; return out; }
+        if (!Json.Has(row, "id") || Json.Type(Json.Get(row, "id")) != "string") { out.error = at + ": missing string id"; return out; }
+        if (!Json.Has(row, "kind") || Json.Type(Json.Get(row, "kind")) != "string") { out.error = at + ": missing string kind"; return out; }
+        if (!Json.Has(row, "property") || Json.Type(Json.Get(row, "property")) != "string") { out.error = at + ": missing string property"; return out; }
+        let id = j.text(row, "id");
+        let kind = j.text(row, "kind");
+        let prop = j.text(row, "property");
+        if (!j.label(id)) { out.error = at + ": invalid id"; return out; }
+        if (!is_kind(kind)) { out.error = at + ": unknown kind: " + kind; return out; }
+        let perr = property_name_error(kind, prop);
+        if (perr != "") { out.error = at + ": " + perr; return out; }
+        if (!Json.Has(row, "frame") || !j.integer(Json.Get(row, "frame"), 0, 10000000)) {
+            out.error = at + ": frame must be an integer within 0..10000000"; return out;
+        }
+        let fr = Json.AsI64(Json.Get(row, "frame")) as int32;
+        if (!Json.Has(row, "value")) { out.error = at + ": missing value"; return out; }
+        let sval = Json.Get(row, "value");
+        let verr = value_error(kind, prop, sval);
+        if (verr != "") { out.error = at + ": " + verr; return out; }
+        var f = false;
+        if (Json.Has(row, "forced")) {
+            if (Json.Type(Json.Get(row, "forced")) != "bool") { out.error = at + ": forced must be boolean"; return out; }
+            f = Json.AsBool(Json.Get(row, "forced"));
+        }
+        out.list.Push(new Incoming { id: id, kind: kind, property: prop, frame: fr, value: copy_value(sval), forced: f });
+    }
+    return out;
+}
+
+fn find_track(tracks: List<TrackRec>, kind: string, id: string, prop: string) -> int32 {
+    for i in 0..tracks.Len() {
+        let t = tracks.Get(i);
+        if (t.kind == kind && t.id == id && t.property == prop) { return i; }
+    }
+    return -1;
+}
+
+fn track_row_less(a: json, b: json) -> bool {
+    let ra = kind_rank(j.text(a, "kind"));
+    let rb = kind_rank(j.text(b, "kind"));
+    if (ra != rb) { return ra < rb; }
+    let c = text_cmp(j.text(a, "id"), j.text(b, "id"));
+    if (c != 0) { return c < 0; }
+    return text_cmp(j.text(a, "property"), j.text(b, "property")) < 0;
+}
+
+fn sort_track_rows(arr: json) {
+    let n = Json.Len(arr);
+    if (n < 2) { return; }
+    for i in 1..n {
+        let cur = j.row(arr, i);
+        var k = i - 1;
+        while (k >= 0 && track_row_less(cur, j.row(arr, k))) {
+            Json.Set(arr, j.at(k+1), j.row(arr, k));
+            k = k - 1;
+        }
+        Json.Set(arr, j.at(k+1), cur);
+    }
+}
+
+fn fail_merge(error: string) -> json {
+    let out = Json.Object();
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "error", Json.FromString(error));
+    Json.Set(out, "tracks", empty_tracks());
+    Json.Set(out, "inserted", Json.FromI64(0));
+    Json.Set(out, "replaced", Json.FromI64(0));
+    Json.Set(out, "total", Json.FromI64(0));
+    Json.Set(out, "track_count", Json.FromI64(0));
+    return out;
+}
+
+fn encode_tracks(tracks: List<TrackRec>, inserted: int32, replaced: int32) -> json {
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("vbuilder.autokey.tracks/1"));
+    let arr = Json.Array();
+    var total = 0;
+    for i in 0..tracks.Len() {
+        let tr = tracks.Get(i);
+        let t = Json.Object();
+        Json.Set(t, "id", Json.FromString(tr.id));
+        Json.Set(t, "kind", Json.FromString(tr.kind));
+        Json.Set(t, "property", Json.FromString(tr.property));
+        let keys = Json.Array();
+        for k in 0..tr.keys.Len() {
+            let kr = tr.keys.Get(k);
+            let ko = Json.Object();
+            Json.Set(ko, "frame", Json.FromI64(kr.frame as int64));
+            Json.Set(ko, "value", copy_value(kr.value));
+            Json.Set(ko, "forced", Json.FromBool(kr.forced));
+            Json.Push(keys, ko);
+            total += 1;
+        }
+        Json.Set(t, "keys", keys);
+        Json.Push(arr, t);
+    }
+    sort_track_rows(arr);
+    Json.Set(doc, "tracks", arr);
+    let out = Json.Object();
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "error", Json.FromString(""));
+    Json.Set(out, "tracks", doc);
+    Json.Set(out, "inserted", Json.FromI64(inserted as int64));
+    Json.Set(out, "replaced", Json.FromI64(replaced as int64));
+    Json.Set(out, "total", Json.FromI64(total as int64));
+    Json.Set(out, "track_count", Json.FromI64(tracks.Len() as int64));
+    return out;
+}
+
+pub fn merge(tracks: json, keys: json) -> json {
+    let loaded = load_tracks(tracks);
+    if (loaded.error != "") { return fail_merge(loaded.error); }
+    let parsed: List<TrackRec> = loaded.list;
+    let kin = load_incoming(keys);
+    if (kin.error != "") { return fail_merge(kin.error); }
+    let incoming: List<Incoming> = kin.list;
+    var inserted = 0;
+    var replaced = 0;
+    for i in 0..incoming.Len() {
+        let inc = incoming.Get(i);
+        let ti = find_track(parsed, inc.kind, inc.id, inc.property);
+        if (ti < 0) {
+            let recs: List<KeyRec> = List.New();
+            recs.Push(new KeyRec { frame: inc.frame, value: copy_value(inc.value), forced: inc.forced });
+            parsed.Push(new TrackRec { id: inc.id, kind: inc.kind, property: inc.property, keys: recs });
+            inserted += 1;
+            continue;
+        }
+        let tr = parsed.Get(ti);
+        if (value_shape(tr.keys.Get(0).value) != value_shape(inc.value)) {
+            return fail_merge("channel " + inc.kind + ":" + inc.id + "." + inc.property + ": value shape mismatch with existing track");
+        }
+        var hit = -1;
+        for k in 0..tr.keys.Len() {
+            if (tr.keys.Get(k).frame == inc.frame) { hit = k; break; }
+        }
+        if (hit >= 0) {
+            let old = tr.keys.Get(hit);
+            tr.keys.Set(hit, new KeyRec { frame: inc.frame, value: copy_value(inc.value), forced: old.forced || inc.forced });
+            replaced += 1;
+            continue;
+        }
+        tr.keys.Push(new KeyRec { frame: inc.frame, value: copy_value(inc.value), forced: inc.forced });
+        var p = tr.keys.Len() - 1;
+        while (p > 0 && tr.keys.Get(p-1).frame > tr.keys.Get(p).frame) {
+            let a = tr.keys.Get(p-1);
+            let b = tr.keys.Get(p);
+            tr.keys.Set(p-1, b);
+            tr.keys.Set(p, a);
+            p = p - 1;
+        }
+        inserted += 1;
+    }
+    return encode_tracks(parsed, inserted, replaced);
+}
+
+fn serialize_state(tracks: json, prev: json, primed: bool) -> string {
+    let st = Json.Object();
+    Json.Set(st, "tracks", clone_json(tracks));
+    Json.Set(st, "prev", clone_json(prev));
+    Json.Set(st, "primed", Json.FromBool(primed));
+    return Json.Stringify(st);
+}
+
+fn key_count(tracks: json) -> int32 {
+    var total = 0;
+    let rows = Json.Get(tracks, "tracks");
+    if (Json.Type(rows) != "array") { return 0; }
+    for i in 0..Json.Len(rows) {
+        let ks = Json.Get(j.row(rows, i), "keys");
+        if (Json.Type(ks) == "array") { total += Json.Len(ks); }
+    }
+    return total;
+}
+
+fn track_count(tracks: json) -> int32 {
+    let rows = Json.Get(tracks, "tracks");
+    if (Json.Type(rows) != "array") { return 0; }
+    return Json.Len(rows);
+}
+
+pub class Session {
+    tracks: json;
+    prev: json;
+    primed: bool;
+    undo: List<string>;
+    error: string;
+    limit: int32;
+
+    fn push_undo() {
+        if (self.undo.Len() >= self.limit) { self.undo.Remove(0); }
+        self.undo.Push(serialize_state(self.tracks, self.prev, self.primed));
+    }
+
+    pub fn prime(snapshot: json) -> string {
+        let err = validate_snapshot_named(snapshot, "snapshot");
+        if (err != "") { self.error = err; return err; }
+        self.prev = clone_json(snapshot);
+        self.primed = true;
+        self.error = "";
+        return "";
+    }
+
+    pub fn record(next: json, frame: int32, forced: json) -> json {
+        if (!self.primed) {
+            let err = "session has no primed snapshot";
+            self.error = err;
+            return fail_report(frame, err);
+        }
+        let report = record_state(self.prev, next, frame, forced);
+        if (!j.flag(report, "ok")) {
+            self.error = j.text(report, "error");
+            return report;
+        }
+        if (j.flag(report, "no_change")) {
+            self.prev = clone_json(next);
+            self.error = "";
+            Json.Set(report, "tracks", clone_json(self.tracks));
+            Json.Set(report, "inserted", Json.FromI64(0));
+            Json.Set(report, "replaced", Json.FromI64(0));
+            return report;
+        }
+        let merged = merge(self.tracks, report);
+        if (!j.flag(merged, "ok")) {
+            let err = j.text(merged, "error");
+            self.error = err;
+            return fail_report(frame, err);
+        }
+        self.push_undo();
+        self.tracks = clone_json(Json.Get(merged, "tracks"));
+        self.prev = clone_json(next);
+        self.error = "";
+        Json.Set(report, "tracks", clone_json(self.tracks));
+        Json.Set(report, "inserted", Json.FromI64(j.get_int(merged, "inserted", 0) as int64));
+        Json.Set(report, "replaced", Json.FromI64(j.get_int(merged, "replaced", 0) as int64));
+        return report;
+    }
+
+    pub fn clear() -> json {
+        let ct = track_count(self.tracks);
+        let ck = key_count(self.tracks);
+        if (ct > 0 || ck > 0) { self.push_undo(); }
+        self.tracks = empty_tracks();
+        self.error = "";
+        let out = Json.Object();
+        Json.Set(out, "ok", Json.FromBool(true));
+        Json.Set(out, "error", Json.FromString(""));
+        Json.Set(out, "cleared_tracks", Json.FromI64(ct as int64));
+        Json.Set(out, "cleared_keys", Json.FromI64(ck as int64));
+        Json.Set(out, "tracks", clone_json(self.tracks));
+        Json.Set(out, "undo_depth", Json.FromI64(self.undo.Len() as int64));
+        return out;
+    }
+
+    pub fn undo() -> json {
+        if (self.undo.Len() == 0) {
+            let err = "nothing to undo";
+            self.error = err;
+            let out = fail_report(-1, err);
+            Json.Set(out, "tracks", clone_json(self.tracks));
+            Json.Set(out, "undo_depth", Json.FromI64(0));
+            return out;
+        }
+        let text = self.undo.Pop();
+        let st = Json.Parse(text);
+        self.tracks = clone_json(Json.Get(st, "tracks"));
+        self.prev = clone_json(Json.Get(st, "prev"));
+        self.primed = j.flag(st, "primed");
+        self.error = "";
+        let out = Json.Object();
+        Json.Set(out, "ok", Json.FromBool(true));
+        Json.Set(out, "error", Json.FromString(""));
+        Json.Set(out, "restored", Json.FromBool(true));
+        Json.Set(out, "tracks", clone_json(self.tracks));
+        Json.Set(out, "undo_depth", Json.FromI64(self.undo.Len() as int64));
+        return out;
+    }
+
+    pub fn can_undo() -> bool {
+        return self.undo.Len() > 0;
+    }
+
+    pub fn undo_depth() -> int32 {
+        return self.undo.Len();
+    }
+
+    pub fn reset() -> string {
+        self.tracks = empty_tracks();
+        self.prev = Json.Null();
+        self.primed = false;
+        self.undo.Clear();
+        self.error = "";
+        return "";
+    }
+}
+
+pub fn session() -> Session {
+    return new Session {
+        tracks: empty_tracks(),
+        prev: Json.Null(),
+        primed: false,
+        undo: List.New(),
+        error: "",
+        limit: 64
+    };
+}

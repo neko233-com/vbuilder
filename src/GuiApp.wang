@@ -1,870 +1,445 @@
-// vbuilder native 3D editor GUI: pure Wang on wang-gui native facade.
-// Backend: Metal on macOS, Direct3D 12 on Windows. Pure AOT (`--no-plugins`).
-// Also used for scripted capture verification via --capture OUT.bmp.
+// Desktop entry. All UI and rendering live in Wang; only window presentation,
+// native labels and framebuffer capture use wang-gui (DX12 / Metal).
 import gui;
 import os;
-import "Core.wang" as core;
-import "Script.wang" as script;
-import "Formats.wang" as fmt;
 import "FsUtil.wang" as fsutil;
-import "Render.wang" as rend;
-import "EditorLang.wang" as lang;
-import "Session.wang" as session;
-import "Addons.wang" as addons;
-import "ExportGame.wang" as gx;
-import "Diagnostics.wang" as diag;
+import "Viewport.wang" as vp;
+import "EngineFrame.wang" as engine;
+import "StudioUi.wang" as ui;
 
-pub fn preset_bracket() -> string {
-    return "# vbuilder-pipe bracket preset (.vbuilder, mm)\nunits(\"mm\")\nlet base = box(60, 40, 8)\nlet wall = box(60, 8, 32, at=(0, -16, 16))\nlet holes = union(cyl(4, 30, 24, at=(-20, 10, 0)), cyl(4, 30, 24, at=(20, 10, 0)))\npart \"bracket\" = union(base, wall) |> cut(holes) |> material(\"steel\", color=\"#5c8fdb\")\n";
-}
-
-pub fn preset_flange() -> string {
-    return "# vbuilder-pipe flange preset (.vbuilder, mm)\nunits(\"mm\")\npart \"flange\" = pipe(30, 14, 10, 48) |> material(\"brass\")\ncheck watertight\n";
-}
-
-pub fn preset_parts() -> string {
-    return "# vbuilder-pipe multi-part assembly preset (.vbuilder, mm)\nunits(\"mm\")\nlet w = pipe(18, 7, 10, 32) |> rotate(rx=90)\npart \"wheel_left\" = w |> translate(dx=-24) |> material(\"rubber\")\npart \"wheel_right\" = w |> translate(dx=24) |> material(\"rubber\")\npart \"axle\" = cyl(4, 70, 24) |> rotate(ry=90) |> material(\"steel\")\npart \"deck\" = box(76, 34, 6, z0=8) |> material(\"plastic\", color=\"#40b895\")\ncheck watertight\n";
-}
-
-fn preset_src(which: string) -> string {
-    if (which == "flange") { return preset_flange(); }
-    if (which == "parts") { return preset_parts(); }
-    return preset_bracket();
-}
-
-fn clamp_f(x: float64, lo: float64, hi: float64) -> float64 {
-    if (x < lo) { return lo; }
-    if (x > hi) { return hi; }
-    return x;
-}
-
-fn max_i(a: int32, b: int32) -> int32 { if (a > b) { return a; } return b; }
-fn min_i(a: int32, b: int32) -> int32 { if (a < b) { return a; } return b; }
-fn clamp_i(v: int32, lo: int32, hi: int32) -> int32 { return min_i(max_i(lo, v), hi); }
-
-fn in_rect(px: int64, py: int64, x: int64, y: int64, w: int64, h: int64) -> bool {
-    return px >= x && px < x + w && py >= y && py < y + h;
-}
-
-fn split_lines_keep_last(src: string) -> [string] {
-    return src.Split("\n");
-}
-
-pub class EditorState {
-    src: string;
-    source_path: string;
-    parts: List<core.Mesh>;
-    ok: bool;
-    status: string;
-    strict_mode: bool;
-    scene_mode: bool;
-    yaw: float64;
-    pitch: float64;
-    zoom: float64;
-    panx: float64;
-    pany: float64;
-    cursor_line: int32;
-    cursor_col: int32;
-    scroll_line: int32;
-    dirty: bool;
-    focus_code: bool;
-    active_tab: string;
-    unit_scale: float64;
-    tri_count: int32;
-    inspector_tab: int32;
-    show_grid: bool;
-    show_wire: bool;
-    session_rev: int64;
-    session_actor: string;
-    journal_rows: List<string>;
-    addon_rows: List<string>;
-    addon_ids: List<string>;
-    export_target: string;
-    export_profile: string;
-    export_pivot: string;
-
-    pub fn refresh_session() {
-        let doc = session.read_session(os.cwd());
-        if (Json.Has(doc, "rev")) { self.session_rev = Json.AsI64(Json.Get(doc, "rev")); }
-        if (Json.Has(doc, "actor")) { self.session_actor = Json.AsString(Json.Get(doc, "actor")); }
-        let j = session.read_journal(os.cwd(), 3);
-        self.journal_rows = List.New();
-        for i in 0..j.Len() {
-            let e = j.Get(i);
-            var rev = 0 as int64;
-            if (Json.Has(e, "rev")) { rev = Json.AsI64(Json.Get(e, "rev")); }
-            var actor = "";
-            if (Json.Has(e, "actor")) { actor = Json.AsString(Json.Get(e, "actor")); }
-            var op = "";
-            if (Json.Has(e, "op")) { op = Json.AsString(Json.Get(e, "op")); }
-            self.journal_rows.Push(actor + " r" + ToString(rev) + " " + op);
-        }
-    }
-
-    pub fn refresh_addons() {
-        let doc = Json.Parse(addons.addon_list_json(os.cwd(), ""));
-        let arr = Json.Get(doc, "addons");
-        self.addon_rows = List.New();
-        self.addon_ids = List.New();
-        for i in 0..Json.Len(arr) {
-            let e = Json.Get(arr, "[" + ToString(i) + "]");
-            let ba = Json.Get(e, "blenderAddon");
-            self.addon_ids.Push(Json.AsString(Json.Get(e, "id")));
-            self.addon_rows.Push(Json.AsString(Json.Get(ba, "category")) + " | " + Json.AsString(Json.Get(ba, "hotkey")));
-        }
-    }
-
-    pub fn run_addon_at(idx: int32) {
-        if (idx < 0 || idx >= self.addon_ids.Len()) { return; }
-        let id = self.addon_ids.Get(idx);
-        let res = Json.Parse(addons.addon_run_json(os.cwd(), id, r#"{}"#, ""));
-        if (Json.AsBool(Json.Get(res, "ok"))) {
-            let gen = Json.AsString(Json.Get(res, "result_json"));
-            if (gen != "") { self.set_source(gen, ""); self.status = "Addon applied: " + id; }
-            else { self.status = "Addon ok: " + id + " (no script payload)"; }
-        } else {
-            let err = Json.Get(res, "error");
-            var msg = Json.AsString(Json.Get(err, "message"));
-            if (msg == "") { msg = Json.AsString(Json.Get(res, "error")); }
-            self.status = "Addon " + id + ": " + msg;
-        }
-    }
-
-    pub fn export_game_ready() -> string {
-        var opts = gx.new_export_opts();
-        opts.target = self.export_target;
-        opts.profile = self.export_profile;
-        opts.pivot = self.export_pivot;
-        var out = "build/gui-export-" + self.export_target + ".glb";
-        if (self.source_path != "") {
-            let ext = fsutil.ext_lower(self.source_path);
-            out = self.source_path.Substr(0, self.source_path.Len() - ext.Len()) + "." + self.export_target + ".glb";
-        }
-        opts.out_glb = out;
-        opts.manifest_path = out.Substr(0, out.Len() - 4) + ".asset.json";
-        let r = gx.run_export(os.cwd(), self.src, opts);
-        if (r.ok) { return "Exported " + self.export_target + ": " + fsutil.abs_path(out); }
-        return "Export failed: " + r.code + " " + r.message;
-    }
-
-    pub fn set_source(text: string, path: string) {
-        self.src = text;
-        self.source_path = path;
-        self.cursor_line = 0;
-        self.cursor_col = 0;
-        self.scroll_line = 0;
-        self.dirty = true;
-        self.eval_current();
-    }
-
-    pub fn run_preset(which: string) {
-        self.active_tab = which;
-        self.set_source(preset_src(which), "");
-        self.status = "Preset loaded: " + which;
-    }
-
-    pub fn load_path(path: string) {
-        let ext = fsutil.ext_lower(path);
-        if (ext == ".vbuilder" || ext == ".vb") {
-            if (!fsutil.exists(path)) {
-                self.status = "File not found: " + path;
-                return;
-            }
-            self.set_source(fsutil.read_text(path), path);
-            self.status = "Opened: " + fsutil.abs_path(path);
-        } else {
-            let r = fmt.read_model(path);
-            if (!r.ok || r.parts.Len() == 0) {
-                self.status = "Model load failed: " + r.err;
-                return;
-            }
-            self.parts = r.parts;
-            self.unit_scale = r.unit_scale;
-            self.dirty = true;
-            var ts: int32 = 0;
-            for i in 0..self.parts.Len() { ts += self.parts.Get(i).tcount(); }
-            self.tri_count = ts;
-            self.status = "Loaded model: " + path;
-        }
-    }
-
-    pub fn eval_current() {
-        if (self.src.Trim() == "") {
-            self.status = "Empty script";
-            return;
-        }
-        let sc = script.eval_script(self.src, self.strict_mode);
-        if (!sc.ok) {
-            self.ok = false;
-            self.status = "E: " + sc.err;
-            return;
-        }
-        let sel = sc.selected_parts(self.scene_mode);
-        self.ok = true;
-        if (sel.Len() > 0) { self.parts = sel; }
-        self.unit_scale = core.unit_scale(sc.unit);
-        var ts: int32 = 0;
-        for i in 0..self.parts.Len() { ts += self.parts.Get(i).tcount(); }
-        self.tri_count = ts;
-        self.dirty = true;
-        self.status = "OK  parts=" + ToString(self.parts.Len() as int64) + "  tris=" + ToString(ts as int64)
-            + "  strict=" + ToString(self.strict_mode as int64) + "  scene=" + ToString(self.scene_mode as int64);
-    }
-
-    pub fn save_current() -> string {
-        var p = self.source_path;
-        if (p == "") { p = "build/editor-saved.vbuilder"; }
-        fsutil.write_text(p, self.src);
-        self.source_path = p;
-        return "Saved " + fsutil.abs_path(p);
-    }
-
-    pub fn export_glb() -> string {
-        var outPath = "build/vbuilder-export.glb";
-        if (self.source_path != "") {
-            let ext = fsutil.ext_lower(self.source_path);
-            outPath = self.source_path.Substr(0, self.source_path.Len() - ext.Len()) + ".glb";
-        } else {
-            outPath = "build/editor-" + self.active_tab + ".glb";
-        }
-        if (self.parts.Len() == 0) { return "Nothing to export (no parts)"; }
-        let ok = fmt.export_by_ext(self.parts, outPath, false, self.unit_scale);
-        if (ok) { return "Exported " + fsutil.abs_path(outPath); }
-        return "Export failed: " + outPath;
-    }
-
-    pub fn format_code() {
-        self.src = lang.format_source(self.src);
-        self.clamp_cursor();
-        self.dirty = true;
-        self.eval_current();
-        self.status = "Formatted + re-evaluated";
-    }
-
-    pub fn clamp_cursor() {
-        let lines = self.src.Split("\n");
-        if (lines.Len() == 0) { self.cursor_line = 0; self.cursor_col = 0; return; }
-        self.cursor_line = min_i(max_i(0, self.cursor_line), (lines.Len() as int32) - 1);
-        let ln = lines[self.cursor_line].Len() as int32;
-        self.cursor_col = min_i(max_i(0, self.cursor_col), ln);
-    }
-
-    pub fn ensure_visible(maxLines: int32) {
-        self.clamp_cursor();
-        if (self.cursor_line < self.scroll_line) { self.scroll_line = self.cursor_line; }
-        if (self.cursor_line >= self.scroll_line + maxLines) { self.scroll_line = self.cursor_line - maxLines + 1; }
-        if (self.scroll_line < 0) { self.scroll_line = 0; }
-    }
-
-    pub fn insert_at_cursor(text: string) {
-        let lines = self.src.Split("\n");
-        self.clamp_cursor();
-        let nl = self.src.Split("\n");
-        var newLines: List<string> = List.New();
-        for i in 0..nl.Len() {
-            if (i != self.cursor_line) {
-                newLines.Push(nl[i]);
-            } else {
-                let before = nl[i].Substr(0, self.cursor_col);
-                let after = nl[i].Substr(self.cursor_col, nl[i].Len() - self.cursor_col);
-                let addLs = text.Split("\n");
-                for j in 0..addLs.Len() {
-                    if (j == 0) { newLines.Push(before + addLs[0]); }
-                    else if (j == addLs.Len() - 1) { newLines.Push(addLs[j] + after); }
-                    else { newLines.Push(addLs[j]); }
-                }
-            }
-        }
-        self.src = self.join_lines(newLines);
-        self.cursor_col = self.cursor_col + text.Len();
-        self.dirty = true;
-    }
-
-    pub fn join_lines(ls: List<string>) -> string {
-        var out = "";
-        for i in 0..ls.Len() { if (i > 0) { out = out + "\n"; } out = out + ls.Get(i); }
-        return out;
-    }
-
-    pub fn backspace() {
-        self.clamp_cursor();
-        let lines = self.src.Split("\n");
-        var nl: List<string> = List.New();
-        if (self.cursor_col > 0) {
-            for i in 0..lines.Len() {
-                if (i == self.cursor_line) {
-                    let s = lines[i];
-                    nl.Push(s.Substr(0, self.cursor_col - 1) + s.Substr(self.cursor_col, s.Len() - self.cursor_col));
-                } else { nl.Push(lines[i]); }
-            }
-            self.cursor_col -= 1;
-        } else if (self.cursor_line > 0) {
-            var prevLen: int32 = 0;
-            for i in 0..lines.Len() {
-                if (i == self.cursor_line - 1) {
-                    prevLen = lines[i].Len() as int32;
-                    nl.Push(lines[i] + lines[self.cursor_line]);
-                } else if (i != self.cursor_line) {
-                    nl.Push(lines[i]);
-                }
-            }
-            self.cursor_line -= 1;
-            self.cursor_col = prevLen;
-        } else { return; }
-        self.src = self.join_lines(nl);
-        self.dirty = true;
-    }
-
-    pub fn handle_special_key(vk: int64, shift: bool) {
-        let lines = self.src.Split("\n");
-        if (vk == 8) { self.backspace(); }
-        else if (vk == 9) { self.insert_at_cursor("  "); }
-        else if (vk == 13) {
-            let cur = lines[self.cursor_line];
-            var indent = "";
-            for i in 0..cur.Len() { if (cur.Substr(i, 1) == " ") { indent = indent + " "; } else { break; } }
-            let before = cur.Substr(0, self.cursor_col);
-            let after = cur.Substr(self.cursor_col, cur.Len() - self.cursor_col);
-            var nl: List<string> = List.New();
-            for i in 0..lines.Len() {
-                if (i == self.cursor_line) { nl.Push(before); nl.Push(indent + after); }
-                else { nl.Push(lines[i]); }
-            }
-            self.src = self.join_lines(nl);
-            self.cursor_line += 1;
-            self.cursor_col = indent.Len() as int32;
-            self.dirty = true;
-        } else if (vk == 37) { self.cursor_col = max_i(0, self.cursor_col - 1); }
-        else if (vk == 39) { self.cursor_col += 1; }
-        else if (vk == 38) { self.cursor_line = max_i(0, self.cursor_line - 1); }
-        else if (vk == 40) { self.cursor_line += 1; }
-        else if (vk == 46) {
-            for i in 0..lines.Len() {
-                // Deletion handled via reconstruct below
-            }
-            if (self.cursor_col < (lines[self.cursor_line].Len() as int32)) {
-                var nl: List<string> = List.New();
-                for i in 0..lines.Len() {
-                    if (i == self.cursor_line) {
-                        let s = lines[i];
-                        nl.Push(s.Substr(0, self.cursor_col) + s.Substr(self.cursor_col + 1, s.Len() - self.cursor_col - 1));
-                    } else { nl.Push(lines[i]); }
-                }
-                self.src = self.join_lines(nl);
-                self.dirty = true;
-            }
-        }
-        self.clamp_cursor();
-        self.ensure_visible(26);
-    }
-}
-
-fn tw(s: string, maxW: int64) -> int64 {
-    var units: int64 = 0;
-    for i in 0..s.Len() {
-        let ch = s.Substr(i, 1);
-        if (ch.AsBytes().Len() > 1) { units += 2; } else { units += 1; }
-    }
-    var w = units * 10 + 24;
-    if (w > maxW) { w = maxW; }
-    if (w > 4000) { w = 4000; }
-    if (w < 16) { w = 16; }
-    return w;
-}
-
-fn draw_btn(w: int64) -> int64 { return w; }
-
-pub fn run_gui(args: List<string>) -> int32 {
-    var st = new EditorState {
-        src: "", source_path: "", parts: List.New(), ok: false, status: "Ready",
-        strict_mode: false, scene_mode: true, yaw: 35.0, pitch: 28.0, zoom: 1.0, panx: 0.0, pany: 0.0,
-        cursor_line: 0, cursor_col: 0, scroll_line: 0, dirty: true, focus_code: false, active_tab: "bracket",
-        unit_scale: 1.0, tri_count: 0, inspector_tab: 0, show_grid: true, show_wire: false,
-        session_rev: 0, session_actor: "", journal_rows: List.New(), addon_rows: List.New(), addon_ids: List.New(),
-        export_target: "blackengine", export_profile: "character", export_pivot: "floor"
-    };
-    var capture_path = "";
-    var capture_delay: int32 = 6 as int32;
-    var initial_path = "";
-    var initial_preset = "bracket";
-    var scene_flag = false;
-    var json_flag = false;
-    var yaw_arg = false;
-    var i = 0 as int32;
-    while (i < args.Len()) {
-        let a = args.Get(i);
-        if (a == "--capture" && i + 1 < args.Len()) { capture_path = args.Get(i + 1); i += 1; }
-        else if (a == "--capture-delay" && i + 1 < args.Len()) {
-            let cd = args.Get(i + 1).ToInt() as int32;
-            if (cd >= 1) { capture_delay = cd; }
-            i += 1;
-        }
-        else if (a == "--preset" && i + 1 < args.Len()) { initial_preset = args.Get(i + 1); i += 1; }
-        else if (a == "--scene") { scene_flag = true; }
-        else if (a == "--json") { json_flag = true; }
-        else if (a == "--no-reload") { }
-        else if (a == "--yaw" && i + 1 < args.Len()) { st.yaw = args.Get(i + 1).ToF64(); i += 1; }
-        else if (a == "--pitch" && i + 1 < args.Len()) { st.pitch = args.Get(i + 1).ToF64(); i += 1; }
-        else if (a == "--zoom" && i + 1 < args.Len()) { st.zoom = args.Get(i + 1).ToF64(); i += 1; }
-        else if (a == "--tab" && i + 1 < args.Len()) { st.inspector_tab = clamp_i(args.Get(i + 1).ToInt() as int32, 0, 5); i += 1; }
-        else if (!a.StartsWith("--") && initial_path == "") { initial_path = a; }
-        i += 1;
-    }
-
-    if (initial_path != "") { st.load_path(initial_path); }
-    else { st.run_preset(initial_preset); }
-    if (scene_flag) { st.scene_mode = true; st.eval_current(); }
-    st.refresh_session();
-    st.refresh_addons();
-    if (capture_path != "") { fsutil.ensure_parent(capture_path); }
-
-    let winW: int64 = 1280;
-    let winH: int64 = 840;
-    let w = gui.open_native_window("vbuilder Studio — Metal / DX12 Native Editor", winW, winH);
-
-    // Initial tiny placeholder texture (immediately replaced with full orbit render).
-    let initPtr = rend.render_orbit_bgra(List.New(), 680, 520, st.yaw, st.pitch, st.zoom, st.panx, st.pany);
-    var texImg = w.from_bgra(initPtr, 680, 520);
-    rend.free_bgra(initPtr);
-
-    var prevLbtn = false;
-    var lastMx: int64 = 0;
-    var lastMy: int64 = 0;
-    var frame: int32 = 0;
-    var capture_done = false;
-    var running = true;
-
-    // Palette
-    let cBg: int64 = 0x171a21;
-    let cPanel: int64 = 0x1f242e;
-    let cPanel2: int64 = 0x262d3a;
-    let cBorder: int64 = 0x343d4e;
-    let cText: int64 = 0xe6ebf4;
-    let cDim: int64 = 0x8f9cb0;
-    let cAccent: int64 = 0x4f8cff;
-    let cBtn: int64 = 0x2d3645;
-    let cBtnHot: int64 = 0x36445a;
-
-    while (running && !w.closed) {
-        w.poll();
-        if (w.closed) { break; }
-
-        let mx = w.x;
-        let my = w.y;
-        let vw = w.width;
-        let vh = w.height;
-        let leftW: int64 = 232;
-        let rightW: int64 = 424;
-        let codeX = vw - rightW;
-        let viewX = leftW + 8;
-        let viewY: int64 = 74;
-        let viewW = codeX - viewX - 8;
-        let viewH = vh - 160;
-        let edX = codeX + 10;
-        let edY: int64 = 248;
-        let edW = rightW - 20;
-        let edH = vh - 248 - 88;
-
-        // Mouse click rising edge
-        let clicked = w.lbtn && !prevLbtn;
-        prevLbtn = w.lbtn;
-
-        if (in_rect(mx, my, viewX, viewY, viewW, viewH)) {
-            if (w.lbtn && !w.rbtn) {
-                let dx = mx - lastMx; let dy = my - lastMy;
-                if (frame > 2) { st.yaw = st.yaw + (dx as float64) * 0.45; st.pitch = clamp_f(st.pitch - (dy as float64) * 0.35, -80.0, 80.0); st.dirty = true; }
-            }
-            if (w.rbtn) {
-                let dx = mx - lastMx; let dy = my - lastMy;
-                st.panx = st.panx + dx as float64; st.pany = st.pany + dy as float64; st.dirty = true;
-            }
-            if (w.wheel != 0) {
-                st.zoom = clamp_f(st.zoom * (1.0 + (w.wheel as float64) * 0.1), 0.15, 8.0);
-                st.dirty = true;
-            }
-            if (clicked) { st.focus_code = false; }
-        } else if (in_rect(mx, my, edX, edY + 24, edW, edH - 24)) {
-            if (w.wheel != 0) {
-                st.scroll_line = max_i(0, st.scroll_line - (w.wheel as int32) * 2);
-            }
-            if (clicked) {
-                st.focus_code = true;
-                let relY = my - (edY + 32);
-                let lineIdx = st.scroll_line + (relY / 22) as int32;
-                st.cursor_line = lineIdx;
-                let relX = mx - (edX + 44);
-                st.cursor_col = max_i(0, (relX / 9) as int32);
-                st.clamp_cursor();
-            }
-        } else if (clicked) {
-            st.focus_code = false;
-        }
-        lastMx = mx; lastMy = my;
-
-        // Left presets
-        if (clicked && in_rect(mx, my, 12, 92, 208, 34)) { st.run_preset("bracket"); }
-        if (clicked && in_rect(mx, my, 12, 134, 208, 34)) { st.run_preset("flange"); }
-        if (clicked && in_rect(mx, my, 12, 176, 208, 34)) { st.run_preset("parts"); }
-
-        // Left material swatches -> insert material snippet at cursor
-        let mats: List<string> = List.New();
-        mats.Push("steel"); mats.Push("aluminum"); mats.Push("brass"); mats.Push("copper");
-        mats.Push("plastic"); mats.Push("rubber"); mats.Push("gold"); mats.Push("ceramic");
-        for k in 0..8 {
-            let col = (k % 2) as int64; let row = (k / 2) as int64;
-            let bx = 12 + col * 106; let by = 262 + row * 36;
-            if (clicked && in_rect(mx, my, bx, by, 100, 30)) {
-                st.insert_at_cursor(" |> material(\"" + mats.Get(k) + "\")");
-                st.status = "Inserted material " + mats.Get(k);
-            }
-        }
-
-        // Left outline jump to symbol line
-        let syms = lang.symbols(st.src);
-        let maxSyms = min_i(syms.Len(), 8);
-        for k in 0..maxSyms {
-            let oy = 444 + (k as int64) * 28;
-            if (clicked && in_rect(mx, my, 12, oy, 208, 24)) {
-                st.cursor_line = (Json.AsI64(Json.Get(syms.Get(k), "line")) as int32) - 1;
-                st.cursor_col = 0;
-                st.ensure_visible(26);
-            }
-        }
-
-        // Viewport header: view presets + overlays
-        let vbtn: List<string> = List.New();
-        vbtn.Push("Iso"); vbtn.Push("Front"); vbtn.Push("Top"); vbtn.Push("Right");
-        vbtn.Push(r#"Grid:"# + ToString(st.show_grid as int64));
-        vbtn.Push(r#"Wire:"# + ToString(st.show_wire as int64));
-        for k in 0..vbtn.Len() {
-            let bx = viewX + 8 + (k as int64) * 64;
-            if (clicked && in_rect(mx, my, bx, 48, 58, 24)) {
-                st.focus_code = false;
-                if (k == 0) { st.yaw = 35.0; st.pitch = 28.0; st.dirty = true; }
-                else if (k == 1) { st.yaw = 0.0; st.pitch = 0.0; st.dirty = true; }
-                else if (k == 2) { st.yaw = 0.0; st.pitch = 79.0; st.dirty = true; }
-                else if (k == 3) { st.yaw = 90.0; st.pitch = 0.0; st.dirty = true; }
-                else if (k == 4) { st.show_grid = !st.show_grid; }
-                else { st.show_wire = !st.show_wire; }
-            }
-        }
-
-        // Right Properties tabs
-        let tabNames: List<string> = List.New();
-        tabNames.Push("Obj"); tabNames.Push("Mod"); tabNames.Push("Ses");
-        tabNames.Push("Plug"); tabNames.Push("Comp"); tabNames.Push("Game");
-        for k in 0..tabNames.Len() {
-            if (clicked && in_rect(mx, my, edX + (k as int64) * 68, 48, 64, 28)) {
-                st.inspector_tab = k as int32;
-                st.focus_code = false;
-            }
-        }
-
-        // Inspector body interactions
-        if (st.inspector_tab == 0) {
-            if (clicked && in_rect(mx, my, edX, 90, edW, 28)) { st.run_preset("bracket"); }
-            if (clicked && in_rect(mx, my, edX, 122, edW, 28)) { st.run_preset("flange"); }
-            if (clicked && in_rect(mx, my, edX, 154, edW, 28)) { st.run_preset("parts"); }
-        } else if (st.inspector_tab == 1) {
-            let mods: List<string> = List.New();
-            mods.Push(" |> bevel(amount=2, segments=2)");
-            mods.Push(" |> inset(amount=1.5)");
-            mods.Push(" |> subdivide(levels=1)");
-            mods.Push(" |> smooth(iterations=2, factor=0.35)");
-            mods.Push(" |> decimate(ratio=0.5)");
-            mods.Push(" |> hollow(thickness=1.0)");
-            mods.Push(" |> uv(padding=0.01)");
-            mods.Push(" |> recalc()");
-            for k in 0..mods.Len() {
-                let col = (k % 2) as int64; let row = (k / 2) as int64;
-                if (clicked && in_rect(mx, my, edX + col * 200, 90 + row * 34, 192, 28)) {
-                    st.insert_at_cursor(mods.Get(k));
-                    st.status = "Inserted " + mods.Get(k).Trim();
-                }
-            }
-        } else if (st.inspector_tab == 3) {
-            for k in 0..min_i(st.addon_ids.Len(), 7) {
-                if (clicked && in_rect(mx, my, edX, 90 + (k as int64) * 22, edW, 20)) {
-                    st.run_addon_at(k as int32);
-                    st.eval_current();
-                }
-            }
-        } else if (st.inspector_tab == 4) {
-            if (clicked && in_rect(mx, my, edX, 90, 190, 28)) { st.show_grid = !st.show_grid; }
-            if (clicked && in_rect(mx, my, edX + 200, 90, 190, 28)) { st.show_wire = !st.show_wire; }
-            if (clicked && in_rect(mx, my, edX, 124, 190, 28)) { st.strict_mode = !st.strict_mode; st.eval_current(); }
-            if (clicked && in_rect(mx, my, edX + 200, 124, 190, 28)) { st.scene_mode = !st.scene_mode; st.eval_current(); }
-            if (clicked && in_rect(mx, my, edX, 158, 390, 28)) { st.format_code(); }
-        } else if (st.inspector_tab == 5) {
-            let targets: List<string> = List.New();
-            targets.Push("blackengine"); targets.Push("unity"); targets.Push("ue5"); targets.Push("gltf");
-            let twid: List<int64> = List.New();
-            twid.Push(116); twid.Push(84); twid.Push(74); twid.Push(104);
-            var tpos: int64 = 0;
-            for k in 0..targets.Len() {
-                if (clicked && in_rect(mx, my, edX + tpos, 90, twid.Get(k), 26)) { st.export_target = targets.Get(k); }
-                tpos += twid.Get(k) + 6;
-            }
-            let profiles: List<string> = List.New();
-            profiles.Push("character"); profiles.Push("level_tile"); profiles.Push("generic");
-            for k in 0..profiles.Len() {
-                if (clicked && in_rect(mx, my, edX + (k as int64) * 130, 122, 126, 26)) { st.export_profile = profiles.Get(k); }
-            }
-            let pivots: List<string> = List.New();
-            pivots.Push("floor"); pivots.Push("center"); pivots.Push("origin");
-            for k in 0..pivots.Len() {
-                if (clicked && in_rect(mx, my, edX + (k as int64) * 130, 154, 126, 26)) { st.export_pivot = pivots.Get(k); }
-            }
-            if (clicked && in_rect(mx, my, edX, 190, edW, 32)) { st.status = st.export_game_ready(); }
-        }
-
-        // Bottom action buttons
-        let btnY = vh - 64;
-        if (clicked && in_rect(mx, my, 12, btnY, 104, 36)) { st.eval_current(); }
-        if (clicked && in_rect(mx, my, 124, btnY, 104, 36)) { st.strict_mode = !st.strict_mode; st.eval_current(); }
-        if (clicked && in_rect(mx, my, 236, btnY, 104, 36)) { st.scene_mode = !st.scene_mode; st.eval_current(); }
-        if (clicked && in_rect(mx, my, 348, btnY, 104, 36)) { st.format_code(); }
-        if (clicked && in_rect(mx, my, 460, btnY, 104, 36)) { st.status = st.save_current(); }
-        if (clicked && in_rect(mx, my, 572, btnY, 118, 36)) { st.status = st.export_glb(); }
-        if (clicked && in_rect(mx, my, 698, btnY, 118, 36)) {
-            if (st.source_path != "") { st.load_path(st.source_path); }
-            else { st.status = "Open via CLI: vbuilder gui <file.vbuilder|.glb>"; }
-        }
-
-        // Keyboard input (only when code editor focused, or Ctrl+S global save)
-        if (w.code == 27 && st.focus_code == false && frame > 1) { running = false; }
-        if (w.code == 116) { st.eval_current(); } // F5 re-eval
-        if (w.ctrl && (w.code == 83)) { st.status = st.save_current(); } // Ctrl/Cmd+S
-        if (w.ctrl && (w.code == 13)) { st.eval_current(); }
-        if (st.focus_code) {
-            if (w.input != "") {
-                // Filter out control bytes (e.g. \r or \n in input strings)
-                var clean = "";
-                for ci in 0..w.input.Len() {
-                    let ch = w.input.Substr(ci, 1);
-                    if (ch != "\n" && ch != "\r") { clean = clean + ch; }
-                }
-                if (clean != "") { st.insert_at_cursor(clean); st.ensure_visible(26); }
-            } else if (w.code == 8 || w.code == 9 || w.code == 13 || w.code == 46 || (w.code >= 37 && w.code <= 40)) {
-                if (w.code != 13 || w.ctrl == false) { st.handle_special_key(w.code, w.shift); }
-            }
-        }
-
-        // Re-render orbit texture BEFORE begin() (DX12 upload resets command list)
-        if (st.dirty) {
-            w.dispose_img(texImg);
-            let p = rend.render_orbit_bgra(st.parts, 680, 520, st.yaw, st.pitch, st.zoom, st.panx, st.pany);
-            texImg = w.from_bgra(p, 680, 520);
-            rend.free_bgra(p);
-            st.dirty = false;
-        }
-
-        w.begin(cBg);
-        // Top header bar
-        w.quad(0, 0, vw, 46, cPanel);
-        w.line(0, 46, vw, 46, 1, cBorder);
-        w.text("vbuilder Studio", 14, 12,  tw("vbuilder Studio", 190), cText, cPanel);
-        w.text("vbuilder-pipe  |  pure AOT native editor  |  " + w.device_name(), 214, 14, 600, cDim, cPanel);
-        w.text("Ctrl/Cmd+S Save  |  F5 / Ctrl+Enter Re-eval  |  Esc Quit", 860, 14,  tw("Ctrl/Cmd+S Save  |  F5 / Ctrl+Enter Re-eval  |  Esc Quit", 1800), cDim, cPanel);
-
-        // Left panel
-        w.quad(0, 47, leftW, vh - 47, cPanel);
-        w.quad(leftW, 47, 1, vh - 47, cBorder);
-        w.text("PRESETS", 12, 70,  tw("PRESETS", 200), cDim, cPanel);
-        var tab0Bg = cBtn;
-        if (st.active_tab == "bracket") { tab0Bg = cBtnHot; }
-        w.quad(12, 92, 208, 34, tab0Bg);
-        w.text("1. L-Bracket (steel)", 22, 102, tw("1. L-Bracket (steel)", 196), cText, tab0Bg);
-        w.quad(12, 134, 208, 34, cBtn);
-        w.text("2. Pipe Flange (brass)", 22, 144,  tw("2. Pipe Flange (brass)", 196), cText, cBtn);
-        w.quad(12, 176, 208, 34, cBtn);
-        w.text("3. Multi-part Assembly", 22, 186,  tw("3. Multi-part Assembly", 196), cText, cBtn);
-        w.text("MATERIALS (click inserts)", 12, 236,  tw("MATERIALS (click inserts)", 208), cDim, cPanel);
-        for k in 0..8 {
-            let col = (k % 2) as int64; let row = (k / 2) as int64;
-            let bx = 12 + col * 106; let by = 262 + row * 36;
-            w.quad(bx, by, 100, 30, cBtn2_or_btn());
-            w.text(mats.Get(k), bx + 8, by + 8, 88, cText, cBtn);
-        }
-        w.text("OUTLINE (click jump)", 12, 418,  tw("OUTLINE (click jump)", 200), cDim, cPanel);
-        for k in 0..maxSyms {
-            let oy = 444 + (k as int64) * 28;
-            let nm = Json.AsString(Json.Get(syms.Get(k), "name"));
-            let ln = ToString(Json.AsI64(Json.Get(syms.Get(k), "line")));
-            w.text(ln + "  " + nm, 14, oy + 5, 600, cText, cPanel);
-        }
-
-        // Center viewport frame + BGRA texture blit
-        w.quad(viewX - 2, viewY - 2, viewW + 4, viewH + 4, cBorder);
-        w.region(texImg, viewX, viewY, viewW, viewH, 0.0, 0.0, 1.0, 1.0);
-        w.quad(viewX, 48, viewW, 24, cPanel2);
-        for k in 0..vbtn.Len() {
-            let bx = viewX + 8 + (k as int64) * 64;
-            w.quad(bx, 48, 60, 24, cBtn);
-            w.text(vbtn.Get(k), bx + 4, 53, 56, cText, cBtn);
-        }
-        w.text("drag: orbit  |  wheel: zoom  |  R-drag: pan", viewX + 404, 53, 360, cDim, cPanel2);
-
-        // Right Properties + Script Editor panel
-        w.quad(codeX, 47, rightW, vh - 47, cPanel);
-        w.line(codeX, 47, codeX, vh, 1, cBorder);
-        for k in 0..tabNames.Len() {
-            let bx = edX + (k as int64) * 68;
-            var bg = cBtn;
-            if (st.inspector_tab == (k as int32)) { bg = cAccent; }
-            w.quad(bx, 48, 64, 28, bg);
-            w.text(tabNames.Get(k), bx + 9, 55, 54, cText, bg);
-        }
-        w.quad(edX, 82, edW, 154, cPanel2);
-        if (st.inspector_tab == 0) {
-            w.text("OBJECT / PRESETS", edX + 8, 84, 200, cDim, cPanel2);
-            let pl: List<string> = List.New();
-            pl.Push("L-Bracket (mm)"); pl.Push("Pipe Flange (mm)"); pl.Push("Multi-part Assembly");
-            for k in 0..3 {
-                w.quad(edX + 4, 90 + (k as int64) * 32, edW - 8, 28, cBtn);
-                w.text(pl.Get(k), edX + 12, 97 + (k as int64) * 32, 260, cText, cBtn);
-            }
-            w.text("Unit: " + ToString(st.unit_scale) + "   Strict: " + ToString(st.strict_mode as int64)
-                + "   Scene: " + ToString(st.scene_mode as int64), edX + 8, 198, edW - 16, cDim, cPanel2);
-        } else if (st.inspector_tab == 1) {
-            w.text("MODIFIER STACK (click inserts at cursor)", edX + 8, 84, 320, cDim, cPanel2);
-            let ml: List<string> = List.New();
-            ml.Push("Bevel"); ml.Push("Inset"); ml.Push("Subdivide"); ml.Push("Smooth");
-            ml.Push("Decimate"); ml.Push("Hollow"); ml.Push("Smart UV"); ml.Push("Recalc Normals");
-            for k in 0..ml.Len() {
-                let col = (k % 2) as int64; let row = (k / 2) as int64;
-                let bx = edX + col * 200; let by = 90 + row * 34;
-                w.quad(bx, by, 192, 28, cBtn);
-                w.text(ml.Get(k), bx + 8, by + 7, 176, cText, cBtn);
-            }
-        } else if (st.inspector_tab == 2) {
-            w.text("SESSION  rev=" + ToString(st.session_rev) + "  actor=" + st.session_actor, edX + 8, 86, edW - 16, cDim, cPanel2);
-            w.text("CAS journal (GUI <-> agent shared):", edX + 8, 112, edW - 16, cDim, cPanel2);
-            for k in 0..st.journal_rows.Len() {
-                w.text(st.journal_rows.Get(k), edX + 8, 134 + (k as int64) * 22, edW - 16, cText, cPanel2);
-            }
-        } else if (st.inspector_tab == 3) {
-            w.text("BLENDER-STYLE ADD-ONS (click to run)", edX + 8, 84, edW - 16, cDim, cPanel2);
-            for k in 0..min_i(st.addon_ids.Len(), 7) {
-                let by = 102 + (k as int64) * 20;
-                w.text(st.addon_ids.Get(k) + "  " + st.addon_rows.Get(k), edX + 8, by, edW - 16, cText, cPanel2);
-            }
-        } else if (st.inspector_tab == 4) {
-            w.text("VIEWPORT / SHADING", edX + 8, 84, edW - 16, cDim, cPanel2);
-            let cl: List<string> = List.New();
-            cl.Push("Grid: " + ToString(st.show_grid as int64));
-            cl.Push("Wire: " + ToString(st.show_wire as int64));
-            cl.Push("Strict: " + ToString(st.strict_mode as int64));
-            cl.Push("Scene: " + ToString(st.scene_mode as int64));
-            cl.Push("Format Script");
-            for k in 0..cl.Len() {
-                let col = (k % 2) as int64; let row = (k / 2) as int64;
-                let bx = edX + col * 200; let by = 90 + row * 34;
-                w.quad(bx, by, 190, 28, cBtn);
-                w.text(cl.Get(k), bx + 8, by + 7, 174, cText, cBtn);
-            }
-        } else {
-            w.text("GAME EXPORT TARGET", edX + 8, 84, edW - 16, cDim, cPanel2);
-            let tgl: List<string> = List.New();
-            tgl.Push("blackengine"); tgl.Push("unity"); tgl.Push("ue5"); tgl.Push("gltf");
-            let tglw: List<int64> = List.New();
-            tglw.Push(116); tglw.Push(84); tglw.Push(74); tglw.Push(104);
-            var tgx: int64 = 0;
-            for k in 0..4 {
-                let bx = edX + tgx;
-                var bg = cBtn;
-                if (st.export_target == tgl.Get(k)) { bg = cAccent; }
-                w.quad(bx, 90, tglw.Get(k), 26, bg);
-                w.text(tgl.Get(k), bx + 4, 96, tglw.Get(k) - 6, cText, bg);
-                tgx += tglw.Get(k) + 6;
-            }
-            let pf: List<string> = List.New();
-            pf.Push("character"); pf.Push("level_tile"); pf.Push("generic");
-            for k in 0..3 {
-                w.quad(edX + (k as int64) * 130, 122, 126, 26, cBtn);
-                w.text(pf.Get(k), edX + (k as int64) * 130 + 6, 128, 114, cText, cBtn);
-            }
-            let pv: List<string> = List.New();
-            pv.Push("floor"); pv.Push("center"); pv.Push("origin");
-            for k in 0..3 {
-                w.quad(edX + (k as int64) * 130, 154, 126, 26, cBtn);
-                w.text("pivot: " + pv.Get(k), edX + (k as int64) * 130 + 6, 160, 114, cText, cBtn);
-            }
-            w.quad(edX, 190, edW, 32, cAccent);
-            w.text("Export Game GLB + Manifest", edX + 12, 198, edW - 24, 0xffffff, cAccent);
-        }
-
-        w.text("SCRIPT EDITOR  (.vbuilder)", edX, 236, edW, cText, cPanel);
-        w.quad(edX, edY + 24, edW, edH - 24, cBg);
-        w.clip(edX, edY + 24, edW, edH - 24);
-        let lines = st.src.Split("\n");
-        st.ensure_visible(24);
-        let maxLines = min_i(max_i(0, (lines.Len() as int32) - st.scroll_line), max_i(1, (edH / 22) as int32 - 1));
-        for li in 0..maxLines {
-            let realIdx = st.scroll_line + li;
-            let ly = edY + 34 + (li as int64) * 22;
-            if (realIdx == st.cursor_line && st.focus_code) {
-                w.quad(edX, ly - 2, edW, 22, cPanel2);
-            }
-            let lstr = lines[realIdx];
-            var shown = lstr;
-            if (lstr.Len() > 92) { shown = lstr.Substr(0, 90) + ".."; }
-            var rowBg = cBg;
-            if (realIdx == st.cursor_line && st.focus_code) { rowBg = cPanel2; }
-            w.clip(edX, ly - 2, edW, 22);
-            let fullLn = ToString((realIdx + 1) as int64) + "  " + shown;
-            w.text(fullLn, edX + 4, ly + 2, tw(fullLn, edW - 8), cText, rowBg);
-        }
-        w.clip(edX, edY + 24, edW, edH - 24);
-        // Cursor bar
-        if (st.focus_code) {
-            let relLi = st.cursor_line - st.scroll_line;
-            let cx = edX + 30 + (st.cursor_col as int64) * 8;
-            let cy = edY + 36 + (relLi as int64) * 22;
-            w.quad(cx, cy, 2, 18, cAccent);
-        }
-        w.clip(0, 0, 0, 0);
-
-        // Bottom action bar + status
-        w.quad(0, btnY - 10, vw, 110, cPanel);
-        w.line(0, btnY - 10, vw, btnY - 10, 1, cBorder);
-        var strictLbl = "Strict: OFF";
-        if (st.strict_mode) { strictLbl = "Strict: ON"; }
-        var sceneLbl = "Last part";
-        if (st.scene_mode) { sceneLbl = "Scene: ON"; }
-        w.quad(12, btnY, 104, 36, cAccent); w.text("Re-eval", 36, btnY + 10,  tw("Re-eval", 80), 0xffffff, cAccent);
-        w.quad(124, btnY, 104, 36, cBtn); w.text(strictLbl, 132, btnY + 10, 96, cText, cBtn);
-        w.quad(236, btnY, 104, 36, cBtn); w.text(sceneLbl, 244, btnY + 10, 96, cText, cBtn);
-        w.quad(348, btnY, 104, 36, cBtn); w.text("Format", 374, btnY + 10,  tw("Format", 80), cText, cBtn);
-        w.quad(460, btnY, 104, 36, cBtn); w.text("Save", 492, btnY + 10,  tw("Save", 80), cText, cBtn);
-        w.quad(572, btnY, 118, 36, cBtn); w.text("Export GLB", 586, btnY + 10,  tw("Export GLB", 104), cText, cBtn);
-        w.quad(698, btnY, 118, 36, cBtn); w.text("Reload File", 712, btnY + 10,  tw("Reload File", 104), cText, cBtn);
-        w.text("Strict: " + ToString(st.strict_mode as int64) + "  Scene: " + ToString(st.scene_mode as int64) + "  Src: " + ToString(st.src.Len() as int64), 836, btnY + 10, 380, cDim, cPanel);
-
-        var stColor = cText;
-        if (!st.ok) { stColor = 0xff7b7b; }
-        var statusShort = st.status;
-        if (st.status.Len() > 140) { statusShort = st.status.Substr(0, 138) + ".."; }
-        w.text(statusShort, 12, vh - 22, tw(statusShort, vw - 24), stColor, cPanel);
-
-        w.end();
-
-        frame += 1;
-        if (capture_path != "" && frame >= capture_delay && !capture_done) {
-            capture_done = true;
-            let okCap = w.capture(capture_path);
-            if (json_flag) {
-                var okCapS = "false";
-                if (okCap) { okCapS = "true"; }
-                os.stdio_write("stdout", r#"{"schema":"vbuilder.gui.capture/1","ok":"# + okCapS + r#","path":"# + fsutil.json_quote(capture_path) + r#","parts":"# + ToString(st.parts.Len() as int64) + r#","tris":"# + ToString(st.tri_count as int64) + r#","backend":"# + fsutil.json_quote(w.device_name()) + "}" + "\n");
-            }
-            running = false;
-        }
-    }
-    w.dispose_img(texImg);
-    w.close();
-    if (capture_path != "" && !capture_done) { return 1; }
+fn usage() -> int32 {
+    os.stdio_write("stdout", r#"vbuilder [file.vproject|file.vbuilder|file.blend|file.blend1|model] [--preset camera|character|chibi|weapon|level|bracket|flange|parts]
+    [--tool select|move|rotate|scale] [--lang en|zh-CN|ID] [--keymap ID] [--preferences]
+    [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones]
+    [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
+    [--shading studio|material|solid|wire|blackengine] [--ortho] [--no-grid] [--no-reload] [--select NAME]
+    [--yaw N] [--pitch N] [--zoom N] [--tab 0..5] [--workspace modeling|uv|rig|animation] [--ui-scale N]
+    [--capture image.bmp] [--capture-delay N] [--json]
+    [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
+    [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--no-viewport-cache]
+Use vbuilder-cli for headless modeling, project commands, MCP and LSP.
+"#);
     return 0;
 }
 
-fn cBtn2_or_btn() -> int64 { return 0x2d3645; }
+fn quad_pane_ok(id:string) -> bool {
+    return id=="front" || id=="side" || id=="top" || id=="perspective";
+}
+
+fn fail(code: int32, reason: string, json: bool) -> int32 {
+    if (json) {
+        os.stdio_write("stdout", r#"{"schema":"vbuilder.gui.capture/1","ok":false,"error":"# + fsutil.json_quote(reason) + "}\n");
+    } else { os.stdio_write("stderr", reason + "\n"); }
+    return code;
+}
+
+pub fn run_gui(args: List<string>) -> int32 {
+    let studio = ui.create();
+    let st = studio.st;
+    let view = st.view;
+    let as_json = args.Contains("--json");
+    var lang = studio.prefs.lang; var keymap = studio.prefs.keymap;
+    var capture = ""; var delay: int64 = 3;
+    var tool = ""; var path = ""; var preset = "character"; var select_name = "";
+    var reference=""; var overlay="wipe";
+    var sequence=""; var clip_name = ""; var seconds = 0.0; var generator = "";
+    var workspace_name=""; var ui_scale=0.0;
+    var yaw = view.yaw; var pitch = view.pitch; var zoom = 1.0;
+    let quad_ops:List<string> = List.New();
+    var cache_on=true;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--help" || a == "-h") { return usage(); }
+        if (a == "--version") { os.stdio_write("stdout", "vbuilder 0.6.0\n"); return 0; }
+        if (a == "--scene" || a == "--preferences" || a == "--json" || a == "--no-reload") { i += 1; continue; }
+        if (a == "--quad") { quad_ops.Push("enable"); i += 1; continue; }
+        if (a == "--no-quad") { quad_ops.Push("disable"); i += 1; continue; }
+        if (a == "--quad-restore") { quad_ops.Push("restore"); i += 1; continue; }
+        if (a == "--no-viewport-cache") { cache_on=false; i += 1; continue; }
+        if (a == "--viewport-cache") { cache_on=true; i += 1; continue; }
+        if (a == "--ortho") { view.perspective = false; i += 1; continue; }
+        if (a == "--bones") { studio.transport.show_rig = true; i += 1; continue; }
+        if (a == "--no-grid") { view.grid = false; i += 1; continue; }
+        if (a.StartsWith("-")) {
+            if (i+1 >= args.Len()) { return fail(2,"Unknown or incomplete editor option: " + a,as_json); }
+            i += 1;
+            let arg = args.Get(i);
+            if (a == "--pane") {
+                if (!quad_pane_ok(arg)) { return fail(2,"Use --pane front|side|top|perspective",as_json); }
+                quad_ops.Push("pane:"+arg); i += 1; continue;
+            }
+            if (a == "--quad-maximize") {
+                if (!quad_pane_ok(arg)) { return fail(2,"Use --quad-maximize front|side|top|perspective",as_json); }
+                quad_ops.Push("maximize:"+arg); i += 1; continue;
+            }
+            if (a == "--quad-bookmark") {
+                if (arg.Trim()=="") { return fail(2,"Use --quad-bookmark NAME",as_json); }
+                quad_ops.Push("bookmark:"+arg); i += 1; continue;
+            }
+            if (a == "--quad-bookmark-restore") {
+                if (arg.Trim()=="") { return fail(2,"Use --quad-bookmark-restore NAME",as_json); }
+                quad_ops.Push("bookmark-restore:"+arg); i += 1; continue;
+            }
+            var handled=true;
+            if (a == "--lang") { lang = arg; }
+            else if (a == "--reference") { reference=arg; }
+            else if (a == "--overlay") { overlay=arg.ToLower(); }
+            else if (a == "--keymap") { keymap = arg; }
+            else if (a == "--capture") { capture = arg; }
+            else if (a == "--capture-delay") { delay = arg.ToInt() as int64; }
+            else if (a == "--tool") { tool = arg; }
+            else if (a == "--preset") { preset = arg; }
+            else if (a == "--run") { generator = arg; }
+            else if (a == "--anim") { clip_name = arg; }
+            else if (a == "--timeline") { sequence = arg; }
+            else if (a == "--time") { seconds = arg.ToF64(); }
+            else if (a == "--select") { select_name = arg; }
+            else if (a == "--yaw") { yaw = arg.ToF64(); }
+            else if (a == "--pitch") { pitch = Math.Max(-90.0,Math.Min(90.0,arg.ToF64())); }
+            else if (a == "--zoom") { zoom = Math.Max(0.1,Math.Min(12.0,arg.ToF64())); }
+            else if (a == "--tab") { st.inspector_tab = arg.ToInt() as int32; }
+            else if (a == "--workspace") { workspace_name = arg.ToLower(); }
+            else if (a == "--ui-scale") { ui_scale = arg.ToF64(); }
+            else if (a == "--shading") { view.mode = arg.ToLower(); }
+            else { handled=false; }
+            if (!handled) { return fail(2,"Unknown editor option " + a + ". Use vbuilder-cli for commands.",as_json); }
+            i += 1;
+            continue;
+        }
+        if (path == "") { path = a; i += 1; continue; }
+        return fail(2,"Pass a single document or use vbuilder-cli for commands.",as_json);
+    }
+    if (capture != "" && fsutil.ext_lower(capture) != ".bmp") { return fail(2,"Capture requires a .bmp path",as_json); }
+    if (ui_scale != 0.0 && !studio.ui_scale_set(ui_scale)) { return fail(2,"Use --ui-scale in 0.5..4.0",as_json); }
+    if (workspace_name != "" && workspace_name != "modeling" && workspace_name != "uv" && workspace_name != "rig" && workspace_name != "animation") {
+        return fail(2,"Unknown workspace: " + workspace_name,as_json);
+    }
+    if (!studio.prefs.choose(lang,keymap)) { return fail(2,"Unknown language or keymap. See vbuilder-cli studio list.",as_json); }
+    if (args.Contains("--preferences") || (!studio.prefs.configured && capture == "" && !args.Contains("--keymap"))) {
+        studio.settings();
+    }
+    if ((clip_name!="" && sequence!="") || (args.Contains("--timeline") && sequence=="")) {
+        return fail(2,"Choose either --timeline FILE or --anim CLIP",as_json);
+    }
+    if (tool != "") {
+        if ((tool != "move" && tool != "rotate" && tool != "scale" && tool != "select") || clip_name != "" || sequence!="") {
+            return fail(2,"Use --tool select|move|rotate|scale in Layout only",as_json);
+        }
+        studio.activate(tool);
+    }
+    if (clip_name != "" && !args.Contains("--preset") && path == "") { preset = "character"; }
+    if (seconds < 0 || ((args.Contains("--time") || studio.transport.show_rig) && clip_name == "" && sequence=="")) {
+        return fail(2,"Use --anim or --timeline with --bones or --time and specify nonnegative seconds",as_json);
+    }
+    if (preset != "camera" && preset != "bracket" && preset != "flange" && preset != "parts"
+        && preset != "character" && preset != "chibi" && preset != "weapon" && preset != "level") {
+        return fail(2,"Unknown starter scene: " + preset,as_json);
+    }
+    if (view.mode=="blackengine") {
+        if ((clip_name=="" && sequence=="") || studio.transport.show_rig || args.Contains("--zoom")
+            || args.Contains("--pitch") || args.Contains("--yaw") || select_name!="") {
+            return fail(2,"BlackEngine uses a fixed camera and --anim or --timeline without overlays.",as_json);
+        }
+        studio.game_view=true; view.mode="studio";
+    }
+    let live=engine.live();
+    if (view.mode != "studio" && view.mode != "material" && view.mode != "solid" && view.mode != "wire") {
+        return fail(2,"Unknown shading mode: " + view.mode,as_json);
+    }
+    if (st.inspector_tab < 0 || st.inspector_tab > 5 || delay < 1 || delay > 600) {
+        return fail(2,"Invalid --tab or --capture-delay",as_json);
+    }
+    if (args.Contains("--reference") || args.Contains("--overlay")) {
+        if (reference=="" || (overlay!="wipe" && overlay!="ghost" && overlay!="only" && overlay!="off")) {
+            return fail(2,"Use --reference file.png|file.views.json [--overlay wipe|ghost|only|off]",as_json);
+        }
+        if (!studio.overlay.open(reference)) { return fail(1,studio.overlay.error,as_json); }
+        if (overlay=="ghost") { studio.overlay.mode="Ghost"; }
+        if (overlay=="only") { studio.overlay.mode="Only"; }
+        if (overlay=="off") { studio.overlay.mode="Off"; }
+    }
+    if (generator != "") {
+        if (path != "" || args.Contains("--preset")) { return fail(2,"Use --run alone, without a file or --preset",as_json); }
+        st.run_wang(generator);
+    } else if (path != "") {
+        if (!fsutil.exists(path)) { return fail(1,"Cannot open " + path + ". For headless commands use vbuilder-cli.",as_json); }
+        st.load_path(path);
+    } else { st.run_preset(preset); }
+    if (!st.ok && (capture != "" || st.src == "")) { return fail(1,st.status,as_json); }
+    if (select_name != "") {
+        view.selected = -1;
+        for j in 0..st.parts.Len() { if (st.parts.Get(j).name == select_name) { st.select_part(j); break; } }
+        if (view.selected < 0) { return fail(1,"Unknown part: " + select_name,as_json); }
+        st.first_part = view.selected;
+    } else if (st.parts.Len() > 0 && st.export_profile != "character") { view.selected = 0; }
+    if (args.Contains("--yaw")) { view.yaw = yaw; }
+    if (args.Contains("--pitch")) { view.pitch = pitch; }
+    if (args.Contains("--zoom")) { view.zoom = zoom; }
+    if (sequence!="") {
+        if (!studio.timeline_action("open",sequence)) { return fail(1,st.status,as_json); }
+        let seq=studio.transport.document.seq;
+        if (seconds>seq.clip.duration) { return fail(2,"--time is after the end of the timeline",as_json); }
+        studio.transport.seek(seconds);
+    } else if (clip_name != "") {
+        if (!st.ok) { return fail(1,st.status,as_json); }
+        let t = studio.transport;
+        let why=t.bind_project(st.parts,st.generation,studio.prefs.packs,st.binding_path,st.unit);
+        if (why!="") { return fail(1,why,as_json); }
+        var index: int32 = -1;
+        for k in 0..t.clips.Len() { if (t.clips.Get(k).name == clip_name) { index = k; } }
+        if (index < 0) { return fail(2,"Unknown clip: " + clip_name,as_json); }
+        st.workspace = "Motion"; t.choose(index); t.seek(seconds);
+        if (select_name == "") { view.selected = -1; }
+    }
+    if (workspace_name != "" && !studio.apply_workspace(workspace_name)) {
+        return fail(2,"Push workspace failed: " + studio.notice,as_json);
+    }
+    if (st.inspector_tab == 2) { st.refresh_session(); }
+    if (st.inspector_tab == 3) { st.refresh_addons(); }
+    studio.set_cache_enabled(cache_on);
+    for qi in 0..quad_ops.Len() {
+        let op=quad_ops.Get(qi);
+        if (op=="enable") { studio.set_quad_enabled(true); }
+        else if (op=="disable") { studio.set_quad_enabled(false); }
+        else if (op=="restore") { if (!studio.quad_restore()) { return fail(2,studio.quad_notice,as_json); } }
+        else if (op.StartsWith("pane:")) {
+            if (!studio.quad_is_enabled()) { studio.set_quad_enabled(true); }
+            if (!studio.quad_set_active_pane(op.Substr(5,op.Len()-5))) { return fail(2,studio.quad_notice,as_json); }
+        } else if (op.StartsWith("maximize:")) {
+            if (!studio.quad_maximize(op.Substr(9,op.Len()-9))) { return fail(2,studio.quad_notice,as_json); }
+        } else if (op.StartsWith("bookmark-restore:")) {
+            if (!studio.quad_is_enabled()) { studio.set_quad_enabled(true); }
+            if (!studio.quad_restore_bookmark(op.Substr(17,op.Len()-17))) { return fail(1,studio.quad_notice,as_json); }
+        } else if (op.StartsWith("bookmark:")) {
+            if (!studio.quad_is_enabled()) { studio.set_quad_enabled(true); }
+            if (!studio.quad_save_bookmark(op.Substr(9,op.Len()-9))) { return fail(2,studio.quad_notice,as_json); }
+        }
+    }
+    if (capture != "") { fsutil.ensure_parent(capture); }
+
+    let w = gui.open_native_window("vbuilder",studio.window_width(),studio.window_height());
+    let device = w.device_name();
+    var canvas = vp.frame(16,16);
+    let scratch=vp.raster();
+    var texture = w.from_bgra(canvas.pixels,16,16);
+    var last_x: int64 = -1; var last_y: int64 = -1;
+    var start_x: int64 = 0; var start_y: int64 = 0;
+    var was_left = false; var was_right = false;
+    var dragging = false; var rotating = false; var panning = false;
+    var last_fast = false; var last_width: int64 = 0; var last_height: int64 = 0;
+    var frames: int64 = 0; var captured = false;
+    let watch = capture == "" && !args.Contains("--no-reload");
+    var last_check: int64 = 0;
+    while (!w.closed) {
+        w.poll();
+        if (w.closed) { break; }
+        if (w.width < 320 || w.height < 190) { Time.SleepMs(25); continue; }
+        studio.layout(w.width,w.height);
+        let mx = w.x; let my = w.y;
+        let clicked = (w.lbtn && !was_left) || w.code == 513;
+        let middle_orbit = studio.prefs.base == "blender" && w.mbtn && !w.shift;
+        let right = w.rbtn || w.mbtn;
+        let overlay=studio.overlay;
+        let aligning=studio.dialog=="" && overlay.pointer(mx,my-studio.view_y,studio.view_w,studio.view_h,clicked,w.lbtn,w.shift,w.wheel);
+        if (aligning) { st.dirty=true; }
+        let covered=overlay.visible() && (overlay.mode=="Only" || (overlay.mode=="Wipe" && mx<overlay.divider(studio.view_w)));
+        let in_view = !aligning && !covered && !studio.modal_open() && !studio.engine_view() && ui.inside(mx,my,0,studio.view_y,studio.view_w,studio.view_h)
+            && !(st.workspace == "Layout" && studio.view_w >= 460 && studio.view_h >= 314 && ui.inside(mx,my,13,studio.view_y+17,99,278))
+            && !studio.scrubbing && !ui.inside(mx,my,studio.view_w-126,studio.view_y+8,114,118);
+        var manipulating = aligning || studio.pointer(mx,my,clicked && in_view && !overlay.visible(),w.lbtn,w.ctrl,w.shift,w.code == 27 || right);
+        let mode=st.components;
+        if (mode.dragging && (right || w.code==27 || st.workspace!="Layout")) {
+            mode.dragging=false; manipulating=true;
+        } else if (!manipulating && st.workspace=="Layout" && mode.active(view.selected)) {
+            if (clicked && in_view && !overlay.visible()) {
+                mode.begin(mx,my-studio.view_y,w.shift,w.ctrl);
+            }
+            if (mode.dragging) {
+                mode.drag(mx,my-studio.view_y); manipulating=true;
+                if (!w.lbtn) {
+                    mode.finish(st.parts,view,studio.view_w as int32,studio.view_h as int32,canvas);
+                    st.status=mode.domain+" / "+ToString(Json.Len(mode.ids))+" selected   •   Shift adds   Ctrl subtracts";
+                    if (mode.weights.error!="") { st.status=mode.weights.error; }
+                }
+            }
+        }
+        if (clicked && in_view && !manipulating) {
+            if (studio.quad_enabled) {
+                if (studio.quad_activate_at(mx as float64,(my-studio.view_y) as float64)) { st.dirty=true; }
+            }
+            start_x = mx; start_y = my; dragging = true; rotating = false;
+        }
+        if (right && !was_right) { panning = in_view && !manipulating; }
+        if (right && was_right && panning) {
+            if (middle_orbit) {
+                view.yaw += ((mx-last_x) as float64)*0.45;
+                view.pitch = Math.Max(-90.0,Math.Min(90.0,view.pitch-((my-last_y) as float64)*0.35));
+            } else {
+                view.panx += (mx-last_x) as float64; view.pany += (my-last_y) as float64;
+            }
+            st.dirty = true;
+        }
+        if (dragging && w.lbtn && was_left) {
+            if (Math.Abs((mx-start_x) as float64)+Math.Abs((my-start_y) as float64) > 3.0) { rotating = true; }
+            if (rotating && (mx != last_x || my != last_y)) {
+                view.yaw += ((mx-last_x) as float64)*0.45;
+                view.pitch = Math.Max(-90.0, Math.Min(90.0,view.pitch-((my-last_y) as float64)*0.35));
+                st.dirty = true;
+            }
+        }
+        if (dragging && !w.lbtn) {
+            if (!rotating && in_view) {
+                let px = (mx*canvas.w/studio.view_w) as int32;
+                let py = ((my-studio.view_y)*canvas.h/studio.view_h) as int32;
+                studio.pick_object(canvas.pick(px,py));
+                if (view.selected >= 0) { st.first_part = view.selected - 4; }
+            }
+            dragging = false; rotating = false;
+        }
+        if (!right) { panning = false; }
+        if (w.wheel != 0 && in_view && !manipulating) {
+            if (studio.quad_enabled) {
+                let pane=studio.quad_active_pane();
+                let z=Math.Max(0.01,Math.Min(1000.0,studio.quad_zoom(pane)*Math.Pow(1.14,w.wheel as float64)));
+                if (studio.quad_set_zoom(pane,z)) { st.dirty=true; }
+            } else {
+                view.zoom = Math.Max(0.1,Math.Min(12.0,view.zoom*Math.Pow(1.14,w.wheel as float64)));
+                st.dirty = true;
+            }
+        }
+        if (!manipulating && (w.code != 0 || w.input != "")) {
+            var text = w.input;
+            if (w.ctrl && w.code == 86 && os.platform() == "windows" && (studio.dialog != "" || st.focus_code)) {
+                text = gui.paste().Replace("\r","");
+            }
+            studio.shortcut(w.code,w.ctrl,w.shift,text);
+        }
+        let now = os.monotonic_ms();
+        let saved = capture == "" && st.flush_changes(now,false);
+        if (watch && !manipulating && now-last_check >= 900) {
+            last_check = now;
+            if (studio.prefs.packs.refresh()) { studio.profiles_changed(); }
+            if (st.reload_if_clean()) { st.dirty = true; }
+            studio.poll_timeline();
+        }
+        if (studio.motion_ready() && studio.transport.tick(now)) { st.dirty = true; }
+        let changed = mx != last_x || my != last_y || was_left != w.lbtn || was_right != right;
+        was_left = w.lbtn; was_right = right; last_x = mx; last_y = my;
+        if (frames > 1 && capture == "" && !changed && !w.changed && w.code == 0 && w.wheel == 0 && w.input == ""
+            && !st.dirty && !saved && (!last_fast || studio.transport.playing) && last_width == studio.view_w && last_height == studio.view_h) {
+            Time.SleepMs(8); continue;
+        }
+        studio.cache_sync_if_stale();
+        studio.mx = mx; studio.my = my; studio.wheel = w.wheel; studio.held = w.lbtn; studio.shift_down = w.shift;
+        studio.draw(clicked && !manipulating,device);
+        let fast = studio.manip.active >= 0 || rotating || panning || (in_view && w.wheel != 0) || studio.scrubbing
+            || (studio.motion_ready() && studio.transport.playing);
+        // Cache static labels, but bound the lifetime of edited text and resized labels.
+        if (w.labels.Len() > 480) {
+            for k in 0..w.labels.Len() { w.dispose_img(w.labels.Get(k).img); }
+            w.labels.Clear();
+        }
+        if (st.dirty || last_fast != fast || studio.view_w != last_width || studio.view_h != last_height) {
+            // Up to four samples per display pixel when still. Bound memory on high-DPI displays.
+            var scale = 2.0;
+            if (fast) { scale = 0.5; }
+            if (studio.engine_view()) { scale=1; }
+            let max_dim = Math.Max(studio.view_w as float64,studio.view_h as float64);
+            scale = Math.Min(scale,2048.0/max_dim);
+            let rw = Math.Round((studio.view_w as float64)*scale) as int32;
+            let rh = Math.Round((studio.view_h as float64)*scale) as int32;
+            if (canvas.w != rw || canvas.h != rh) { canvas.close(); canvas = vp.frame(rw,rh); }
+            if (studio.manip.active >= 0) {
+                let preview=studio.manip.preview(st.parts);
+                if (!studio.quad_paint(canvas,preview,st.parts,view,scale,fast,scratch)) {
+                    canvas.paint_pose_reuse(preview,st.parts,view,scale,fast,scratch);
+                }
+            } else if (studio.engine_view()) {
+                let t=studio.transport;
+                if (!live.paint(canvas,st.parts,t.skeleton,t.clips.Get(t.active),t.time,st.unit_scale,st.generation,"blackengine")) {
+                    studio.game_view=false; st.status="Character outside engine camera";
+                    t.update_preview(st.parts); canvas.paint_pose_reuse(t.buffer,st.parts,view,scale,fast,scratch);
+                }
+            } else if (studio.motion_ready()) {
+                studio.transport.update_preview(st.parts);
+                if (!studio.quad_paint(canvas,studio.transport.buffer,st.parts,view,scale,fast,scratch)) {
+                    canvas.paint_pose_reuse(studio.transport.buffer,st.parts,view,scale,fast,scratch);
+                }
+            } else {
+                if (!studio.quad_paint(canvas,st.parts,st.parts,view,scale,fast,scratch)) {
+                    canvas.paint_pose_reuse(st.parts,st.parts,view,scale,fast,scratch);
+                }
+            }
+            studio.overlay.blend(canvas);
+            // DX12 uploads reset the command list: finish them before begin().
+            w.dispose_img(texture);
+            texture = w.from_bgra(canvas.pixels,canvas.w,canvas.h);
+            st.dirty = false; last_fast = fast; last_width = studio.view_w; last_height = studio.view_h;
+        }
+        w.begin(studio.color_token("canvas"));
+        w.region(texture,0,studio.view_y,studio.view_w,studio.view_h,0.0,0.0,1.0,1.0);
+        for k in 0..studio.ops.Len() {
+            let op = studio.ops.Get(k);
+            if (op.kind == "text") { w.text(op.s,op.x,op.y,op.w,op.fg,op.bg); }
+            else if (op.kind == "line") { w.line(op.x,op.y,op.w,op.h,op.bg,op.fg); }
+            else { w.quad(op.x,op.y,op.w,op.h,op.fg); }
+        }
+        w.end(); frames += 1;
+        if (capture != "" && frames >= delay) {
+            captured = w.capture(capture);
+            if (captured && as_json) {
+                let result = Json.Object();
+                Json.Set(result,"schema",Json.FromString("vbuilder.gui.capture/1"));
+                Json.Set(result,"ok",Json.FromBool(true));
+                Json.Set(result,"path",Json.FromString(capture));
+                Json.Set(result,"parts",Json.FromI64(st.parts.Len() as int64));
+                Json.Set(result,"tris",Json.FromI64(st.tri_count as int64));
+                Json.Set(result,"language",Json.FromString(studio.prefs.lang));
+                Json.Set(result,"keymap",Json.FromString(studio.prefs.keymap));
+                Json.Set(result,"preferences",Json.FromBool(studio.dialog == "Preferences"));
+                Json.Set(result,"backend",Json.FromString(device));
+                Json.Set(result,"tool",Json.FromString(studio.tool));
+                var shading=view.mode;
+                if (studio.engine_view()) { shading="blackengine"; }
+                Json.Set(result,"shading",Json.FromString(shading));
+                Json.Set(result,"grid",Json.FromBool(view.grid && !studio.engine_view()));
+                Json.Set(result,"perspective",Json.FromBool(view.perspective && !studio.engine_view()));
+                Json.Set(result,"workspace",Json.FromString(st.workspace));
+                Json.Set(result,"workspace_preset",Json.FromString(studio.workspace_preset));
+                Json.Set(result,"ui_scale",Json.FromF64(studio.ui_scale));
+                let qstate=studio.quad_state_json();
+                Json.Set(result,"quad",qstate);
+                Json.Set(result,"quad_enabled",Json.FromBool(studio.quad_is_enabled()));
+                Json.Set(result,"quad_layout",Json.Get(qstate,"layout"));
+                Json.Set(result,"quad_active_pane",Json.Get(qstate,"active_pane"));
+                Json.Set(result,"quad_maximized",Json.Get(qstate,"maximized"));
+                Json.Set(result,"quad_panes_visible",Json.Parse(Json.Stringify(Json.Get(qstate,"panes_visible"))));
+                Json.Set(result,"viewport_cache",studio.cache_stats_json());
+                if (studio.overlay.path!="") {
+                    Json.Set(result,"reference",Json.FromString(studio.overlay.path));
+                    Json.Set(result,"overlay",Json.FromString(studio.overlay.mode.ToLower()));
+                }
+                if (studio.motion_ready()) {
+                    Json.Set(result,"clip",Json.FromString(studio.transport.clips.Get(studio.transport.active).name));
+                    Json.Set(result,"time",Json.FromF64(studio.transport.time));
+                    Json.Set(result,"bones",Json.FromBool(studio.transport.show_rig && !studio.engine_view()));
+                    if (studio.transport.on_timeline()) {
+                        let take=studio.transport.document;
+                        Json.Set(result,"timeline",Json.FromString(take.path));
+                        Json.Set(result,"fps",Json.FromI64(take.seq.fps as int64));
+                        Json.Set(result,"frame",Json.FromI64(studio.transport.frame_number() as int64));
+                        Json.Set(result,"strips",Json.FromI64(take.seq.strips.Len() as int64));
+                        Json.Set(result,"markers",Json.FromI64(take.seq.markers.Len() as int64));
+                    }
+                }
+                os.stdio_write("stdout",Json.Stringify(result)+"\n");
+            }
+            break;
+        }
+    }
+    if (capture == "") { st.flush_changes(os.monotonic_ms(),true); }
+    w.dispose_img(texture); canvas.close(); w.close();
+    if (!captured && capture != "") { return fail(1,"Capture failed: " + capture,as_json); }
+    return 0;
+}

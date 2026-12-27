@@ -1,0 +1,308 @@
+// Headless, inert skinned-GLB/glTF intake. A preflight never creates files.
+// Publication requires an explicit digest from a previous inspection.
+import binary;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "AgentDoc.wang" as doc;
+import "AgentPublish.wang" as publish;
+import "GltfContainer.wang" as container;
+import "FsUtil.wang" as files;
+import "DeliveryAudit.wang" as audit;
+import "GltfParts.wang" as parts;
+import "GltfTake.wang" as take;
+import "Script.wang" as script;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "Timeline.wang" as timeline;
+import "MeshSnapshot.wang" as snapshot;
+
+pub class Job {
+    report:json; code:string; error:string; scene:parts.Scene; digest:string;
+    clip:int32; name:string; fps:int32; to_loop:bool; tolerance:float64; drop:bool;
+    mode:string; version:int32; versioned:string; clip_matches:int32;
+
+    fn options(q:json) -> string {
+        let modes=["take_only","rig_only","skeleton_only","mesh_only"];
+        for k in 0..modes.Len() {
+            let key=modes.Get(k);
+            if (!Json.Has(q,key)) { continue; }
+            let raw=Json.Get(q,key);
+            if (Json.Type(raw)!="bool") { return "--"+key.Replace("_","-")+" must be boolean"; }
+            if (!Json.AsBool(raw)) { continue; }
+            var picked="take";
+            if (key=="rig_only" || key=="skeleton_only") { picked="skeleton"; }
+            if (key=="mesh_only") { picked="mesh"; }
+            if (self.mode!="full" && self.mode!=picked) {
+                return "choose one of --take-only, --rig-only/--skeleton-only, --mesh-only";
+            }
+            self.mode=picked;
+        }
+        if (self.mode=="take" && j.flag(q,"bind_only")) { return "choose one of --take-only and --bind-only"; }
+        if (Json.Has(q,"unit") && !script.is_unit(j.text(q,"unit"))) { return "choose --unit m, cm or mm"; }
+        if (Json.Has(q,"fps")) {
+            self.fps=j.get_int(q,"fps",-1);
+            if (self.fps<1 || self.fps>120) { return "expected --fps 1..120"; }
+        }
+        if (Json.Has(q,"tolerance_m")) {
+            let v=Json.Get(q,"tolerance_m");
+            if (!j.number(v) || Json.AsF64(v)<0 || Json.AsF64(v)>1) { return "expected --tolerance-m in 0..1"; }
+            self.tolerance=Json.AsF64(v);
+        }
+        if (Json.Has(q,"drop_appearance")) { self.drop=j.flag(q,"drop_appearance"); }
+        let select=Json.Has(q,"clip"); let index=Json.Has(q,"clip_index");
+        if ((select && index) || ((select || index) && j.flag(q,"bind_only"))) {
+            return "choose one of --clip NAME, --clip-index N, --bind-only";
+        }
+        if (select && j.text(q,"clip")=="") { return "expected a clip name"; }
+        if (index && j.get_int(q,"clip_index",-1)<0) { return "expected a nonnegative clip index"; }
+        return "";
+    }
+
+    fn select_take(data:json,q:json) -> string {
+        let clips=Json.Get(data,"animations"); let names=Json.Array();
+        let versions=Json.Array(); let duplicate_names=Json.Array();
+        let bases:List<string> = List.New(); let taken:List<string> = List.New();
+        for i in 0..Json.Len(clips) {
+            let row=j.row(clips,i); let label=j.text(row,"name");
+            let base=take.versioned_name(label,1);
+            var version=1;
+            for k in 0..i { if (bases.Get(k)==base) { version+=1; } }
+            bases.Push(base);
+            var clip_name=take.versioned_name(label,version);
+            while (taken.Contains(clip_name)) {
+                version+=1;
+                clip_name=take.versioned_name(label,version);
+            }
+            taken.Push(clip_name);
+            Json.Push(names,Json.FromString(label));
+            let item=Json.Object();
+            Json.Set(item,"index",j.idx(i)); Json.Set(item,"name",Json.FromString(label));
+            Json.Set(item,"version",j.idx(version)); Json.Set(item,"clip",Json.FromString(clip_name));
+            Json.Push(versions,item);
+            if (version==2) { Json.Push(duplicate_names,Json.FromString(label)); }
+        }
+        Json.Set(self.report,"clips",names);
+        Json.Set(self.report,"clip_versions",versions);
+        if (Json.Len(duplicate_names)>0) { Json.Set(self.report,"duplicate_clips",duplicate_names); }
+        let index=j.get_int(q,"clip_index",-1); let name=j.text(q,"clip");
+        if (self.mode=="skeleton" || self.mode=="mesh") {
+            var unit="m";
+            let known=j.text(data,"asset.extras.vbuilder.schema")=="vbuilder.skin-map/1";
+            if (known) {
+                let source=Json.Get(data,"asset.extras.unit_scale");
+                if (j.number(source) && Json.AsF64(source)==0.001) { unit="mm"; }
+                if (j.number(source) && Json.AsF64(source)==0.01) { unit="cm"; }
+            }
+            if (Json.Has(q,"unit")) { unit=j.text(q,"unit"); }
+            self.scene.d.unit=unit;
+            Json.Set(self.report,"clip_index",j.idx(-1)); Json.Set(self.report,"unit",Json.FromString(unit));
+            Json.Set(self.report,"loop",Json.FromBool(false));
+            return "";
+        }
+        if (name!="" || index>=0) {
+            if (name!="") {
+                var first=-1; var matches=0;
+                for i in 0..Json.Len(clips) {
+                    if (j.text(j.row(clips,i),"name")==name) {
+                        if (first<0) { first=i; }
+                        matches+=1;
+                    }
+                }
+                if (matches<1) { return "missing clip; choose --clip-index N"; }
+                self.clip=first; self.clip_matches=matches;
+            } else {
+                if (index<0 || index>=Json.Len(clips)) { return "clip index outside animations"; }
+                self.clip=index; self.clip_matches=1;
+            }
+        } else if (!j.flag(q,"bind_only")) {
+            if (Json.Len(clips)>1) { return "multiple animations: choose --clip NAME or --clip-index N"; }
+            if (Json.Len(clips)==1) { self.clip=0; self.clip_matches=1; }
+        }
+        var unit="m";
+        let known=j.text(data,"asset.extras.vbuilder.schema")=="vbuilder.skin-map/1";
+        if (known) {
+            let source=Json.Get(data,"asset.extras.unit_scale");
+            if (j.number(source) && Json.AsF64(source)==0.001) { unit="mm"; }
+            if (j.number(source) && Json.AsF64(source)==0.01) { unit="cm"; }
+        }
+        if (Json.Has(q,"unit")) { unit=j.text(q,"unit"); }
+        self.scene.d.unit=unit;
+        if (self.clip>=0) {
+            let meta=j.row(clips,self.clip);
+            self.name=j.text(meta,"name");
+            let row_version=j.get_int(j.row(versions,self.clip),"version",1);
+            self.version=row_version;
+            self.versioned=take.versioned_name(self.name,row_version);
+            if (known) {
+                if (self.fps<1) { self.fps=j.get_int(meta,"extras.fps",30); }
+                self.to_loop=j.flag(meta,"extras.loop");
+            }
+        }
+        if (self.fps==0) { self.fps=30; }
+        Json.Set(self.report,"clip_index",j.idx(self.clip)); Json.Set(self.report,"unit",Json.FromString(unit));
+        Json.Set(self.report,"loop",Json.FromBool(self.to_loop));
+        if (self.clip>=0) {
+            Json.Set(self.report,"clip_name",Json.FromString(self.versioned));
+            Json.Set(self.report,"clip_version",j.idx(self.version));
+            Json.Set(self.report,"clip_matches",j.idx(self.clip_matches));
+        }
+        return "";
+    }
+
+    pub fn decode(bytes_in:bytes,q:json) -> string {
+        self.code="E_USAGE";
+        let invalid=self.options(q); if (invalid!="") { return invalid; }
+        self.code="E_GLB";
+        let a=audit.import_profile(bytes_in); if (a.errors.Len()>0) { return a.errors.Get(0); }
+        if (a.primitives>2048 || a.vertices>1600000 || a.triangles>4000000 || a.morph_bytes>134217728) {
+            return "scene exceeds the editable geometry budget; split the source";
+        }
+        let n=binary.read_le(bytes_in,12,4) as int32;
+        let data=Json.Parse(bytes_in.Slice(20,20+n).AsString()); let bin=bytes_in.Slice(28+n,bytes_in.Len());
+        if (Json.Has(data,"extensionsRequired") && (Json.Type(Json.Get(data,"extensionsRequired"))!="array" ||
+            Json.Len(Json.Get(data,"extensionsRequired"))!=0)) { return "GLB requires an unsupported extension"; }
+        self.code="E_CLIP";
+        let bad=self.select_take(data,q); if (bad!="") { return bad; }
+        let d=self.scene.d; let graph=self.scene.graph;
+        let select_take=self.mode=="full" || self.mode=="take";
+        var clip=-1;
+        if (select_take) { clip=self.clip; }
+        self.code="E_BINDING";
+        let err=graph.setup(data,bin,clip,core.unit_scale(d.unit)); if (err!="") { return err; }
+        Json.Set(self.report,"joint_map",graph.joint_map);
+        Json.Set(self.report,"synthetic_root",Json.FromBool(graph.synthetic));
+        Json.Set(self.report,"inferred_tails",Json.FromBool(graph.source_scale==0));
+        if (self.mode=="mesh") {
+            self.code="E_MESH"; a.rewind();
+            let reason=self.scene.geometry(data,a,bin,self.drop); if (reason!="") { return reason; }
+            let source_joints=d.r.count();
+            d.r=binding.empty().r; d.bind_text=""; d.take_text="";
+            Json.Set(self.report,"import_mode",Json.FromString("mesh_only"));
+            Json.Set(self.report,"parts",self.scene.mapping); Json.Set(self.report,"open_parts",self.scene.open);
+            Json.Set(self.report,"repair_parts",self.scene.repair);
+            Json.Set(self.report,"vertices",j.idx(self.scene.editable_vertices)); Json.Set(self.report,"packed_vertices",j.idx(a.vertices));
+            Json.Set(self.report,"triangles",j.idx(a.triangles)); Json.Set(self.report,"joints",j.idx(0));
+            Json.Set(self.report,"source_joints",j.idx(source_joints));
+            Json.Set(self.report,"shape_targets",j.idx(0));
+            Json.Set(self.report,"binding",Json.FromBool(false)); Json.Set(self.report,"take",Json.FromBool(false));
+            Json.Set(self.report,"normals",Json.FromString("regenerated"));
+            self.code=""; return "";
+        }
+        if (self.mode=="skeleton" || self.mode=="take") {
+            d.r=rig.from_bones(graph.r.kind,graph.r.height,graph.r.bones);
+            d.source="# split import: no mesh part in this artifact\n";
+            d.take_text="";
+            d.bind_text=Json.Stringify(binding.document(d.r,d.parts,d.unit))+"\n";
+            Json.Set(self.report,"parts",Json.Array());
+            Json.Set(self.report,"open_parts",Json.Array()); Json.Set(self.report,"repair_parts",Json.Array());
+            Json.Set(self.report,"vertices",j.idx(0)); Json.Set(self.report,"packed_vertices",j.idx(0));
+            Json.Set(self.report,"triangles",j.idx(0)); Json.Set(self.report,"joints",j.idx(d.r.count()));
+            Json.Set(self.report,"shape_targets",j.idx(d.r.shapes.items.Len()));
+            Json.Set(self.report,"binding",Json.FromBool(true));
+            if (self.mode=="skeleton") {
+                Json.Set(self.report,"import_mode",Json.FromString("skeleton_only"));
+                Json.Set(self.report,"take",Json.FromBool(false));
+                Json.Set(self.report,"normals",Json.FromString("regenerated"));
+                self.code=""; return "";
+            }
+            self.code="E_TIMELINE";
+            let conversion=take.create_versioned(self.fps,self.to_loop,self.name,self.version);
+            let failure=conversion.generate(self.scene,self.clip>=0); if (failure!="") { return failure; }
+            d.take_text=conversion.text;
+            if (d.take_text=="") { self.code="E_TIMELINE"; return "source has no animation take to import"; }
+            let seq=timeline.compile(d.take_text,d.r);
+            if (!seq.ok) { self.code="E_TIMELINE"; return seq.error; }
+            d.seq=seq;
+            let delta=conversion.compare(self.scene,self.tolerance);
+            Json.Set(self.report,"verification",conversion.report);
+            if (delta!="") { return delta; }
+            Json.Set(self.report,"import_mode",Json.FromString("take_only"));
+            Json.Set(self.report,"take",Json.FromBool(true));
+            Json.Set(self.report,"normals",Json.FromString("regenerated"));
+            self.code=""; return "";
+        }
+        self.code="E_MESH"; a.rewind();
+        let reason=self.scene.geometry(data,a,bin,self.drop); if (reason!="") { return reason; }
+        Json.Set(self.report,"parts",self.scene.mapping); Json.Set(self.report,"open_parts",self.scene.open);
+        Json.Set(self.report,"repair_parts",self.scene.repair);
+        Json.Set(self.report,"vertices",j.idx(self.scene.editable_vertices)); Json.Set(self.report,"packed_vertices",j.idx(a.vertices));
+        Json.Set(self.report,"triangles",j.idx(a.triangles)); Json.Set(self.report,"joints",j.idx(d.r.count()));
+        Json.Set(self.report,"shape_targets",j.idx(d.r.shapes.items.Len()));
+        Json.Set(self.report,"normals",Json.FromString("regenerated"));
+        self.code="E_TIMELINE";
+        let conversion=take.create_versioned(self.fps,self.to_loop,self.name,self.version);
+        let failure=conversion.generate(self.scene,self.clip>=0); if (failure!="") { return failure; }
+        d.take_text=conversion.text;
+        self.code="E_REPLAY";
+        let why=d.rebuild(); if (why!="") { return why; }
+        let delta=conversion.compare(self.scene,self.tolerance);
+        Json.Set(self.report,"verification",conversion.report);
+        if (delta!="") { return delta; }
+        Json.Set(self.report,"import_mode",Json.FromString("full"));
+        Json.Set(self.report,"binding",Json.FromBool(true)); Json.Set(self.report,"take",Json.FromBool(d.take_text!=""));
+        self.code=""; return "";
+    }
+
+    fn run(q:json) -> string {
+        let path=j.text(q,"path"); let out=j.text(q,"out"); let dry=j.flag(q,"dry_run");
+        let expected=j.text(q,"expect_source").ToLower();
+        self.code="E_USAGE";
+        if ((files.ext_lower(path)!=".glb" && files.ext_lower(path)!=".gltf") || (out=="" && !dry) || (dry && out!="")) {
+            return "expected a skinned .glb or .gltf and either --dry-run or --expect-source SHA -o NEW.vproject";
+        }
+        if ((!dry || Json.Has(q,"expect_source")) && expected.Len()!=64) { return "pass --expect-source with source_sha256 from a dry run"; }
+        self.code="E_READ";
+        let src=container.empty();
+        let issue=src.load(path,q);
+        Json.Set(self.report,"external_buffers",src.external);
+        if (issue!="") { return issue; }
+        self.digest=src.digest; Json.Set(self.report,"source_sha256",Json.FromString(self.digest));
+        Json.Set(self.report,"dry_run",Json.FromBool(dry));
+        if (expected!="" && expected!=self.digest) { self.code="E_STALE"; return "glTF differs from inspected source"; }
+        let why=self.decode(src.data,q); if (why!="") { return why; }
+        if (dry) { return ""; }
+        let info=Json.Object();
+        Json.Set(info,"schema",Json.FromString("vbuilder.glb.source/1"));
+        Json.Set(info,"file",Json.FromString(files.normalize_sep(path).Split("/").Last()));
+        Json.Set(info,"source_sha256",Json.FromString(self.digest));
+        Json.Set(info,"import_mode",Json.FromString(self.mode));
+        Json.Set(info,"clip_index",j.idx(self.clip)); Json.Set(info,"fps",j.idx(self.fps));
+        if (self.versioned!="") { Json.Set(info,"clip_name",Json.FromString(self.versioned)); }
+        Json.Set(info,"parts",self.scene.mapping); Json.Set(info,"joint_map",self.scene.graph.joint_map);
+        Json.Set(info,"inferred_tails",Json.FromBool(self.scene.graph.source_scale==0));
+        if (self.mode=="skeleton" || self.mode=="take") {
+            // A native project entry must contain at least one part. Split modes
+            // keep the imported geometry/take out of the report and decode scene,
+            // and publish only a tiny internal anchor so the skeleton binding and
+            // take can be reopened without touching any existing project.
+            let d=self.scene.d;
+            let anchor=core.new_mesh("rig_anchor");
+            anchor.add_vert(0,0,0); anchor.add_vert(0,0,0); anchor.add_vert(0,0,0);
+            anchor.tris.Push(0); anchor.tris.Push(1); anchor.tris.Push(2);
+            let payload=snapshot.encode(anchor,1.0);
+            let sha=Crypto.Sha256Hex(payload);
+            let src="# split import anchor\nunits(\""+d.unit+"\")\npart \"rig_anchor\" = mesh_snapshot(\""+sha+"\")\n#@vmesh1 "+sha+" "+payload+"\n";
+            let skin=rig.skin("rig_anchor");
+            for k in 0..3 { skin.append(rig.one(0),false); }
+            d.parts.Clear(); d.parts.Push(anchor);
+            d.r.skins.Clear(); d.r.skins.Push(skin);
+            d.source=src;
+            d.bind_text=Json.Stringify(binding.document(d.r,d.parts,d.unit))+"\n";
+        }
+        let batch=publish.bundle(); let initial=doc.empty();
+        batch.from_gltf(src.paths,src.hashes,info);
+        let conflict=batch.stage(initial,self.scene.d,"",out);
+        if (conflict!="") { self.code=batch.code; return conflict; }
+        let problem=batch.publish(initial); if (problem!="") { self.code=batch.code; return problem; }
+        Json.Set(self.report,"output",batch.report);
+        return "";
+    }
+}
+
+pub fn job() -> Job {
+    return new Job {report:Json.Object(),code:"",error:"",scene:parts.empty(),digest:"",clip:-1,name:"",
+        fps:0,to_loop:false,tolerance:0.00001,drop:false,mode:"full",version:1,versioned:"",clip_matches:0};
+}
+pub fn execute(q:json) -> Job {
+    let out=job(); out.error=out.run(q); return out;
+}

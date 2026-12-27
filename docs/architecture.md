@@ -1,6 +1,7 @@
 # Architecture
 
-vbuilder is a pure-Wang CLI-first toolchain. Headless workflows never import the GUI module. GUI work is currently deferred; the legacy `wang-gui` OpenGL entry (`src/gui.wang`) is kept only for compatibility, and any future GUI will be built on cross-platform `wang-gui` native GPU backends (Metal on macOS, Direct3D 12 on Windows).
+The default entry is a pure Wang desktop application. The separate headless entry shares
+the modeling and game-asset libraries but never imports the GUI. Neither binary requires a DCC.
 
 ## 1. Module map
 
@@ -16,9 +17,17 @@ vbuilder is a pure-Wang CLI-first toolchain. Headless workflows never import the
 | `src/Render.wang` | Zero-GPU orthographic Z-buffer Gouraud software rasterizer; Blinn-Phong-style specular; two-sided shading; gradient backdrop; view basis and 2×2 quad layout. |
 | `src/Engine.wang` | Headless `eval`, `inspect`, `convert` workflows; strict topology gate before any file write; report/error JSON; `--set` script override. |
 | `src/Mcp.wang` | Pure Wang MCP stdio server, NDJSON JSON-RPC 2.0. |
-| `src/GuiApp.wang` / `src/gui.wang` | Legacy OpenGL viewer (deferred maintenance); orbit camera, presets, 500 ms live reload. Future GUI uses `wang-gui` Metal/DX12 backends. |
+| `src/GuiApp.wang` / `src/gui.wang` | Native event loop, Metal/DX12 texture presentation and BMP readback. |
+| `src/StudioUi.wang` / `src/EditorState.wang` | Workspaces, undo/redo, selection, source edits, atomic saves and conflict drafts. |
+| `src/Viewport.wang` | Software orbit renderer, depth/part-ID planes, studio lighting, adaptive grid and shadows. |
+| `src/StudioMotion.wang` | Humanoid retargeting, CPU skinning, clip timeline and validated animated GLB export. |
+| `src/ProjectFile.wang` | Shared .vproject loader; relative data sources only. |
+| `src/WangRunner.wang` / `src/WangScene.wang` | Explicit generator execution and Wang scene construction API. |
 | `src/Rig.wang` | Procedural `humanoid` (21 bones) / `animal_humanoid` (27 bones) rigs, `make_bone`/`from_bones` constructors for imported skeletons, part→bone routing, chain/side-restricted skin weights, rigid-part binding, matrix helpers. |
-| `src/Anim.wang` | Built-in 20-clip library, key sampling, retargeting with derived secondary bones, `mirror` / `time_scale` / `blend`, CPU linear-blend skinning. |
+| `src/StudioPacks.wang` / `StudioCli.wang` | Data-only locale, input and motion packs; validation, hot reload and headless control. |
+| `src/StudioGizmo.wang` | Projected handles and rest-space transform preview; one undo operation on release. |
+| `src/GltfFile.wang` / `GameFormats.wang` / `BvhMotion.wang` | GLB and split glTF container, static ASCII FBX/COLLADA/USDA and motion-only BVH. |
+| `src/Anim.wang` | 128 built-ins, JSON motion extensions, key sampling, retargeting with derived secondary bones, `mirror` / `time_scale` / `blend`, CPU linear-blend skinning. |
 | `src/GlbRig.wang` | Skinned GLB writer: `JOINTS_0` / `WEIGHTS_0`, `inverseBindMatrices`, node hierarchy, one animation per clip. |
 | `src/JsonU.wang` | JSON string builder that keeps braces out of Wang interpolated strings. |
 | `src/GlbSkin.wang` | Import side: foreign joint-name → canonical bone mapping (Mixamo / Blender / generic), `anim inject` (retarget the built-in library onto an imported skeleton, append glTF animations without touching mesh/skin data), `anim check` conformance validator (channel bounds, weight sums, quaternion norms, required clip coverage). |
@@ -132,11 +141,10 @@ numbers rather than estimates.
 
 ## 9. Build and runtime boundaries
 
-- Headless binary: `build/bin/vbuilder`, entry `src/main.wang`, no GUI import.
-- GUI binary: `build/bin/vbuilder-gui` and `build/gui/vbuilder`, always built with pure AOT (`--no-plugins`) with
-  `scripts/build.ps1 -WithGui`.
-- Headless commands never launch the GUI; it starts only on explicit `vbuilder gui` or the
-  `run-gui.ps1` script.
+- Headless binary: `build/bin/vbuilder-cli`, entry `src/main.wang`, no GUI import.
+- Desktop: `build/bin/vbuilder`, entry `src/gui.wang`, pure AOT. Default build stages both
+  binaries separately. `-CliOnly` skips GUI dependencies and compilation.
+- Explicit `vbuilder-cli gui` is a launcher, not an alternate renderer.
 - Fresh checkout: `wang.lock` committed, `/build/` and `/.wang-tmp/` ignored; `wang get .` +
   native build leaves tracked status clean.
 
@@ -150,4 +158,4 @@ numbers rather than estimates.
 | `src/WasmEmit.wang` | Pure-Wang WASM binary emitter from `vbuilder.wasmir/1` JSON IR |
 | `src/Patch.wang` | Precise semantic script edits (let/part/stage/check/line locators), diff generation, structured scene outline |
 | `src/Session.wang` | Shared per-script revision + sha256 + append-only NDJSON journal; CAS conflict detection for GUI/human ↔ agent coexistence |
-| `src/GuiApp.wang` | GUI live reload (500 ms) now reports the session revision/actor so humans see agent edits |
+| `src/EditorState.wang` | Log tab refreshes session history; Auto Save detects on-disk divergence. |

@@ -1,16 +1,30 @@
-// `vbuilder anim ...` and `vbuilder rig ...`: canonical clip listing, skinned+animated
+// `vbuilder-cli anim ...` and `vbuilder-cli rig ...`: canonical clip listing, skinned+animated
 // GLB baking, single-frame pose rendering and rig-to-rig retarget reports.
 import "Core.wang" as core;
 import "Script.wang" as script;
 import "Rig.wang" as rig;
 import "Anim.wang" as anim;
 import "GlbRig.wang" as glbrig;
+import "BvhMotion.wang" as bvh;
+import "FbxSkel.wang" as fbx;
+import "Timeline.wang" as timeline;
+import "GltfFile.wang" as gltf;
 import "GlbSkin.wang" as glbskin;
 import "GlbPose.wang" as glbpose;
+import "EngineFrame.wang" as frame;
 import "Render.wang" as render;
 import "FsUtil.wang" as fsutil;
 import os;
+import "MotionRecipes.wang" as recipes;
 import "JsonU.wang" as jsonu;
+import "FaceControllers.wang" as face;
+import "AutoKey.wang" as autokey;
+import "TimeRemap.wang" as timeremap;
+import "JsonGuard.wang" as guard;
+import "BvhImport.wang" as bvhimport;
+import "AgentPublish.wang" as publish;
+import "CurveEdit.wang" as curve;
+import "MotionBlend.wang" as mb;
 
 fn jq(s: string) -> string { return jsonu.quote(s); }
 
@@ -48,14 +62,6 @@ fn usage(msg: string, hint: string, as_json: bool) {
     os.exit(2 as int64);
 }
 
-fn unit_scale_for(unit: string) -> float64 {
-    if (unit == "m") { return 1.0; }
-    if (unit == "cm") { return 0.01; }
-    if (unit == "in") { return 25.4; }
-    return 0.001;
-}
-
-
 fn category_of(n: string) -> string {
     if (n == "idle" || n == "idle_combat" || n == "talk" || n == "stun" || n == "block" || n == "crouch") { return "stance"; }
     if (n == "walk" || n == "run" || n == "jump" || n == "land" || n == "dodge_roll" || n == "turn_left" || n == "turn_right") { return "locomotion"; }
@@ -85,7 +91,7 @@ fn describe_of(n: string) -> string {
     if (n == "victory") { return "weapon raised, chest opens, hold at the end"; }
     if (n == "taunt") { return "weapon flourish with head shake"; }
     if (n == "talk") { return "dialogue loop with left hand gestures"; }
-    return "custom clip";
+    return n.Replace("_"," ");
 }
 
 fn is_required_clip(n: string) -> bool {
@@ -100,7 +106,9 @@ fn spec_json() -> string {
         let c = lib.Get(i);
         let f: List<string> = List.New();
         f.Push(jsonu.kv("name", jq(c.name)));
-        f.Push(jsonu.kv("category", jq(category_of(c.name))));
+        var category = category_of(c.name);
+        if (i >= 20) { category = recipes.category(i).ToLower(); }
+        f.Push(jsonu.kv("category", jq(category)));
         f.Push(jsonu.kv("duration", jsonu.num(c.duration)));
         f.Push(jsonu.kv("loop", jsonu.bool_str(c.loop)));
         f.Push(jsonu.kv("required", jsonu.bool_str(is_required_clip(c.name))));
@@ -122,6 +130,15 @@ fn clip_json(c: anim.Clip) -> string {
     f.Push(jsonu.kv("duration", ToString(c.duration)));
     f.Push(jsonu.kv("loop", jsonu.bool_str(c.loop)));
     f.Push(jsonu.kv("tracks", clip_names(c)));
+    f.Push(jsonu.kv("source", jq(c.source)));
+    f.Push(jsonu.kv("version", jq(c.version)));
+    let tagJson: List<string> = List.New();
+    for i in 0..c.tags.Len() { tagJson.Push(jq(c.tags.Get(i))); }
+    f.Push(jsonu.kv("tags", jsonu.arr(tagJson)));
+    f.Push(jsonu.kv("target_skeleton", jq(c.target)));
+    f.Push(jsonu.kv("loop_point", ToString(c.loop_point)));
+    f.Push(jsonu.kv("root_motion", jq(c.root_motion)));
+    f.Push(jsonu.kv("procedural", jsonu.bool_str(c.procedural)));
     return jsonu.obj(f);
 }
 
@@ -197,7 +214,8 @@ fn new_opts() -> AnimOpts {
     };
 }
 
-fn parse_common(o: AnimOpts, args: List<string>, as_json: bool) {
+fn parse_common(args: List<string>, as_json: bool) -> AnimOpts {
+    let o = new_opts();
     var i: int32 = 0;
     while (i < args.Len()) {
         let a = args.Get(i);
@@ -223,7 +241,7 @@ fn parse_common(o: AnimOpts, args: List<string>, as_json: bool) {
             o.render = args.Get(i + 1); i += 2;
         }
         else if (a == "--view") {
-            if (i + 1 >= args.Len()) { usage("missing value for --view", "iso|front|back|left|right|top|bottom|quad", as_json); }
+            if (i + 1 >= args.Len()) { usage("missing value for --view", "iso|front|back|left|right|top|bottom|quad|blackengine", as_json); }
             o.view = args.Get(i + 1); i += 2;
         }
         else if (a == "--time") {
@@ -257,12 +275,13 @@ fn parse_common(o: AnimOpts, args: List<string>, as_json: bool) {
         }
         else if (a == "--scene") { o.scene = true; i += 1; }
         else if (a == "--last") { o.scene = false; i += 1; }
-        else if (a.StartsWith("-")) { usage("unknown flag " + a, "run vbuilder help", as_json); }
+        else if (a.StartsWith("-")) { usage("unknown flag " + a, "run vbuilder-cli help", as_json); }
         else {
             if (o.script != "") { usage("unexpected extra argument " + a, "one script path", as_json); }
             o.script = a; i += 1;
         }
     }
+    return o;
 }
 
 fn rig_of(o: AnimOpts, as_json: bool) -> rig.Rig {
@@ -272,35 +291,38 @@ fn rig_of(o: AnimOpts, as_json: bool) -> rig.Rig {
 
 fn clips_for(o: AnimOpts, r: rig.Rig, as_json: bool) -> List<anim.Clip> {
     let out: List<anim.Clip> = List.New();
+    let lib = anim.library();
     if (o.anims == "all") {
-        let lib = anim.library();
         for i in 0..lib.Len() { out.Push(anim.retarget(lib.Get(i), r)); }
         return out;
     }
     let names = split_commas(o.anims);
     for i in 0..names.Len() {
         let nm = names.Get(i);
-        if (!anim.known(nm)) { usage("unknown animation " + nm, "run vbuilder anim names", as_json); }
-        out.Push(anim.retarget(anim.find(nm), r));
+        var found = false;
+        for j in 0..lib.Len() {
+            if (lib.Get(j).name == nm) { out.Push(anim.retarget(lib.Get(j),r)); found = true; break; }
+        }
+        if (!found) { usage("unknown animation "+nm,"run vbuilder-cli anim names",as_json); }
     }
     return out;
 }
 
 fn load_parts(o: AnimOpts, as_json: bool) -> core.Scene {
-    if (o.script == "") { usage("missing <file.vbuilder>", "vbuilder anim bake model.vbuilder --rig humanoid -o out.glb", as_json); }
+    if (o.script == "") { usage("missing <file.vbuilder>", "vbuilder-cli anim bake model.vbuilder --rig humanoid -o out.glb", as_json); }
     if (!fsutil.exists(o.script)) { fail("E_READ", "file not found: " + o.script, "pass an existing .vbuilder file", as_json); }
     let src = fsutil.read_text(o.script);
     let sc = script.eval_script(src, false);
-    if (!sc.ok) { fail("E_SCRIPT", "script failed: " + sc.err, "run vbuilder verify on the script first", as_json); }
+    if (!sc.ok) { fail("E_SCRIPT", "script failed: " + sc.err, "run vbuilder-cli verify on the script first", as_json); }
     return sc;
 }
 
 fn scene_parts(sc: core.Scene, want_scene: bool) -> List<core.Mesh> {
     let out: List<core.Mesh> = List.New();
     if (want_scene) {
-        for i in 0..sc.parts.Len() { out.Push(sc.parts.Get(i)); }
+        for i in 0..sc.parts.Len() { out.Push(sc.parts.Get(i).clone()); }
     }
-    if (out.Len() == 0 && sc.has_last) { out.Push(sc.last); }
+    if (out.Len() == 0 && sc.has_last) { out.Push(sc.last.clone()); }
     return out;
 }
 
@@ -316,7 +338,2242 @@ fn pose_parts(parts: List<core.Mesh>, r: rig.Rig, c: anim.Clip, t: float64) -> L
     return out;
 }
 
+pub class AnimToolOut {
+    ok: bool;
+    code: string;
+    message: string;
+    hint: string;
+    exit_code: int32;
+    report: json;
+    text: string;
+}
+
+fn tool_ok(report: json, text: string) -> AnimToolOut {
+    let owned = Json.Parse(Json.Stringify(report));
+    return new AnimToolOut {
+        ok: true, code: "", message: "", hint: "",
+        exit_code: 0 as int32, report: owned, text: text
+    };
+}
+
+fn tool_fail(code: string, message: string, hint: string, exit_code: int32) -> AnimToolOut {
+    return new AnimToolOut {
+        ok: false, code: code, message: message, hint: hint,
+        exit_code: exit_code, report: Json.Object(), text: ""
+    };
+}
+
+fn fail_exit(code: string) -> int32 {
+    if (code == "E_USAGE") { return 2 as int32; }
+    return 1 as int32;
+}
+
+pub fn error_report(code: string, message: string, hint: string) -> json {
+    let root = Json.Object();
+    Json.Set(root, "schema", Json.FromString("vbuilder.report/1"));
+    Json.Set(root, "ok", Json.FromBool(false));
+    Json.Set(root, "code", Json.FromString(code));
+    let errs = Json.Array();
+    Json.Push(errs, Json.FromString(message));
+    Json.Set(root, "errors", errs);
+    Json.Set(root, "message", Json.FromString(message));
+    Json.Set(root, "hint", Json.FromString(hint));
+    let err = Json.Object();
+    Json.Set(err, "code", Json.FromString(code));
+    Json.Set(err, "message", Json.FromString(message));
+    Json.Set(err, "hint", Json.FromString(hint));
+    Json.Set(root, "error", err);
+    return root;
+}
+
+fn ok_report(schema: string) -> json {
+    let root = Json.Object();
+    Json.Set(root, "schema", Json.FromString(schema));
+    Json.Set(root, "ok", Json.FromBool(true));
+    Json.Set(root, "code", Json.FromString(""));
+    Json.Set(root, "errors", Json.Array());
+    return root;
+}
+
+fn emit_tool(out: AnimToolOut, as_json: bool) -> void {
+    if (out.ok) {
+        if (as_json) {
+            os.stdio_write("stdout", Json.Stringify(out.report) + "\n");
+        } else {
+            os.stdio_write("stdout", out.text + "\n");
+        }
+        os.exit(0 as int64);
+    }
+    if (as_json) {
+        os.stdio_write("stdout", Json.Stringify(error_report(out.code, out.message, out.hint)) + "\n");
+    } else {
+        os.stdio_write("stderr", "[" + out.code + "]: " + out.message + "\nhint: " + out.hint + "\n");
+    }
+    os.exit(out.exit_code as int64);
+}
+
+class JsonDoc {
+    ok: bool;
+    code: string;
+    message: string;
+    doc: json;
+}
+
+fn read_json_doc(path: string, label: string) -> JsonDoc {
+    if (path == "") {
+        return new JsonDoc { ok: false, code: "E_USAGE", message: "missing " + label + " file path", doc: Json.Null() };
+    }
+    let rec = fsutil.read_text_record(path);
+    if (!rec.ok) {
+        return new JsonDoc { ok: false, code: "E_READ", message: "cannot read " + label + " file: " + path, doc: Json.Null() };
+    }
+    if (rec.data.Len() > 16777216) {
+        return new JsonDoc { ok: false, code: "E_INPUT", message: label + " file exceeds 16 MiB: " + path, doc: Json.Null() };
+    }
+    if (!guard.valid(rec.data)) {
+        return new JsonDoc { ok: false, code: "E_INPUT", message: "invalid JSON in " + label + " file: " + path, doc: Json.Null() };
+    }
+    return new JsonDoc { ok: true, code: "", message: "", doc: Json.Parse(rec.data) };
+}
+
+fn parse_flag_json(raw: string, label: string) -> JsonDoc {
+    let t = raw.Trim();
+    if (t == "") {
+        return new JsonDoc { ok: false, code: "E_INPUT", message: "empty JSON for " + label, doc: Json.Null() };
+    }
+    if (guard.valid(t)) {
+        return new JsonDoc { ok: true, code: "", message: "", doc: Json.Parse(t) };
+    }
+    if (fsutil.exists(raw)) {
+        let rec = fsutil.read_text_record(raw);
+        if (rec.ok && rec.data.Len() <= 16777216 && guard.valid(rec.data)) {
+            return new JsonDoc { ok: true, code: "", message: "", doc: Json.Parse(rec.data) };
+        }
+        return new JsonDoc { ok: false, code: "E_INPUT", message: "invalid JSON in " + label + " file: " + raw, doc: Json.Null() };
+    }
+    return new JsonDoc {
+        ok: false, code: "E_INPUT",
+        message: "invalid JSON for " + label + ": expected inline JSON or an existing JSON file path",
+        doc: Json.Null()
+    };
+}
+
+class IntParse {
+    ok: bool;
+    code: string;
+    value: int32;
+    message: string;
+}
+
+fn parse_frame_arg(raw: string) -> IntParse {
+    let t = raw.Trim();
+    if (!guard.valid(t)) {
+        return new IntParse { ok: false, code: "E_USAGE", value: 0, message: "--frame must be an integer" };
+    }
+    let v = Json.Parse(t);
+    if (Json.Type(v) != "int") {
+        return new IntParse { ok: false, code: "E_USAGE", value: 0, message: "--frame must be an integer" };
+    }
+    let n = Json.AsI64(v);
+    if (n < 0 || n > 10000000) {
+        return new IntParse { ok: false, code: "E_INPUT", value: 0, message: "frame must be within 0..10000000" };
+    }
+    return new IntParse { ok: true, code: "", value: n as int32, message: "" };
+}
+
+fn json_at(arr: json, i: int32) -> json {
+    return Json.Get(arr, "[" + ToString(i) + "]");
+}
+
+fn eval_face_presets(args: List<string>) -> AnimToolOut {
+    for i in 0..args.Len() {
+        let a = args.Get(i);
+        if (a == "--json") { continue; }
+        if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE", "unknown flag " + a, "usage: anim face-presets [--json]", 2 as int32);
+        }
+        return tool_fail("E_USAGE", "unexpected argument " + a, "usage: anim face-presets [--json]", 2 as int32);
+    }
+    let root = ok_report("vbuilder.face-presets/1");
+    let presets = face.presets();
+    let channels = face.channels();
+    Json.Set(root, "presets", presets);
+    Json.Set(root, "channels", channels);
+    var text = "face presets:";
+    for i in 0..Json.Len(presets) {
+        if (i > 0) { text = text + ","; }
+        let row = json_at(presets, i);
+        text = text + " " + Json.AsString(Json.Get(row, "name"));
+        let names = Json.Get(row, "channels");
+        if (Json.Len(names) > 0) {
+            text = text + "(";
+            for k in 0..Json.Len(names) {
+                if (k > 0) { text = text + ","; }
+                text = text + Json.AsString(json_at(names, k));
+            }
+            text = text + ")";
+        }
+    }
+    text = text + "\nchannels:";
+    for i in 0..Json.Len(channels) {
+        let c = json_at(channels, i);
+        text = text + "\n  " + Json.AsString(Json.Get(c, "name"))
+            + " group=" + Json.AsString(Json.Get(c, "group"))
+            + " range=" + Json.Stringify(Json.Get(c, "min")) + ".." + Json.Stringify(Json.Get(c, "max"))
+            + " default=" + Json.Stringify(Json.Get(c, "default"));
+    }
+    return tool_ok(root, text);
+}
+
+fn eval_face_eval(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    for i in 0..args.Len() {
+        let a = args.Get(i);
+        if (a == "--json") { continue; }
+        if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE", "unknown flag " + a, "usage: anim face-eval BINDING.json VALUES.json [--json]", 2 as int32);
+        }
+        pos.Push(a);
+    }
+    if (pos.Len() != 2) {
+        return tool_fail("E_USAGE", "face-eval requires BINDING.json and VALUES.json", "usage: anim face-eval BINDING.json VALUES.json [--json]", 2 as int32);
+    }
+    let bdoc = read_json_doc(pos.Get(0), "binding");
+    if (!bdoc.ok) {
+        return tool_fail(bdoc.code, bdoc.message, "pass a readable JSON face binding file", fail_exit(bdoc.code));
+    }
+    let vdoc = read_json_doc(pos.Get(1), "values");
+    if (!vdoc.ok) {
+        return tool_fail(vdoc.code, vdoc.message, "pass a readable JSON channel values file", fail_exit(vdoc.code));
+    }
+    let res = face.evaluate(bdoc.doc, vdoc.doc);
+    if (!Json.AsBool(Json.Get(res, "ok"))) {
+        let why = Json.AsString(Json.Get(res, "error"));
+        return tool_fail("E_INPUT", why, "provide a valid vbuilder.face-binding/1 and numeric channel values", 1 as int32);
+    }
+    let root = ok_report("vbuilder.face-eval/1");
+    Json.Set(root, "channels", Json.Get(res, "channels"));
+    Json.Set(root, "bones", Json.Get(res, "bones"));
+    Json.Set(root, "shapes", Json.Get(res, "shapes"));
+    let text = "face-eval ok: channels=" + ToString(Json.Keys(Json.Get(res, "channels")).Len() as int64)
+        + " bones=" + ToString(Json.Len(Json.Get(res, "bones")) as int64)
+        + " shapes=" + ToString(Json.Len(Json.Get(res, "shapes")) as int64);
+    return tool_ok(root, text);
+}
+
+fn eval_autokey(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var frame_raw = "";
+    var has_frame = false;
+    var forced_raw = "";
+    var has_forced = false;
+    var tracks_path = "";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { i += 1; }
+        else if (a == "--frame") {
+            if (i + 1 >= args.Len() || args.Get(i + 1).StartsWith("--")) {
+                return tool_fail("E_USAGE", "missing value for --frame", "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+            }
+            frame_raw = args.Get(i + 1); has_frame = true; i += 2;
+        }
+        else if (a.StartsWith("--frame=")) {
+            frame_raw = a.Substr(8, a.Len() - 8); has_frame = true; i += 1;
+        }
+        else if (a == "--forced") {
+            if (i + 1 >= args.Len() || args.Get(i + 1).StartsWith("--")) {
+                return tool_fail("E_USAGE", "missing value for --forced", "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+            }
+            forced_raw = args.Get(i + 1); has_forced = true; i += 2;
+        }
+        else if (a.StartsWith("--forced=")) {
+            forced_raw = a.Substr(9, a.Len() - 9); has_forced = true; i += 1;
+        }
+        else if (a == "--tracks") {
+            if (i + 1 >= args.Len() || args.Get(i + 1).StartsWith("--")) {
+                return tool_fail("E_USAGE", "missing value for --tracks", "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+            }
+            tracks_path = args.Get(i + 1); i += 2;
+        }
+        else if (a.StartsWith("--tracks=")) {
+            tracks_path = a.Substr(9, a.Len() - 9); i += 1;
+        }
+        else if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE", "unknown flag " + a, "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+        }
+        else {
+            pos.Push(a); i += 1;
+        }
+    }
+    if (pos.Len() != 2) {
+        return tool_fail("E_USAGE", "autokey requires PREV.json and NEXT.json", "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+    }
+    if (!has_frame) {
+        return tool_fail("E_USAGE", "autokey requires --frame N", "usage: anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]", 2 as int32);
+    }
+    let fr = parse_frame_arg(frame_raw);
+    if (!fr.ok) {
+        return tool_fail(fr.code, fr.message, "use --frame N with an integer within 0..10000000", fail_exit(fr.code));
+    }
+    let prev = read_json_doc(pos.Get(0), "previous snapshot");
+    if (!prev.ok) {
+        return tool_fail(prev.code, prev.message, "pass a readable JSON snapshot array", fail_exit(prev.code));
+    }
+    let next = read_json_doc(pos.Get(1), "next snapshot");
+    if (!next.ok) {
+        return tool_fail(next.code, next.message, "pass a readable JSON snapshot array", fail_exit(next.code));
+    }
+    var forced = Json.Parse("[]");
+    if (has_forced) {
+        let fd = parse_flag_json(forced_raw, "--forced");
+        if (!fd.ok) {
+            return tool_fail(fd.code, fd.message, "pass a JSON array of forced channel selectors", fail_exit(fd.code));
+        }
+        forced = fd.doc;
+    }
+    let report = autokey.record(prev.doc, next.doc, fr.value, forced);
+    if (!Json.AsBool(Json.Get(report, "ok"))) {
+        let why = Json.AsString(Json.Get(report, "error"));
+        return tool_fail("E_INPUT", why, "provide valid snapshots, forced selectors and a frame within range", 1 as int32);
+    }
+    var base = autokey.empty_tracks();
+    if (tracks_path != "") {
+        let td = read_json_doc(tracks_path, "tracks");
+        if (!td.ok) {
+            return tool_fail(td.code, td.message, "pass an existing vbuilder.autokey.tracks/1 JSON file", fail_exit(td.code));
+        }
+        base = td.doc;
+    }
+    let merged = autokey.merge(base, report);
+    if (!Json.AsBool(Json.Get(merged, "ok"))) {
+        let why = Json.AsString(Json.Get(merged, "error"));
+        return tool_fail("E_INPUT", why, "ensure the tracks file and recorded keys share the same value shapes", 1 as int32);
+    }
+    let root = ok_report("vbuilder.autokey/1");
+    Json.Set(root, "frame", Json.Get(report, "frame"));
+    Json.Set(root, "keys", Json.Get(report, "keys"));
+    Json.Set(root, "changed", Json.Get(report, "changed"));
+    Json.Set(root, "forced", Json.Get(report, "forced"));
+    Json.Set(root, "no_change", Json.Get(report, "no_change"));
+    Json.Set(root, "tracks", Json.Get(merged, "tracks"));
+    Json.Set(root, "inserted", Json.Get(merged, "inserted"));
+    Json.Set(root, "replaced", Json.Get(merged, "replaced"));
+    Json.Set(root, "total", Json.Get(merged, "total"));
+    Json.Set(root, "track_count", Json.Get(merged, "track_count"));
+    let merged_flag = tracks_path != "";
+    Json.Set(root, "merged", Json.FromBool(merged_flag));
+    let text = "autokey frame=" + ToString(Json.AsI64(Json.Get(report, "frame")))
+        + " keys=" + ToString(Json.Len(Json.Get(report, "keys")) as int64)
+        + " changed=" + ToString(Json.AsI64(Json.Get(report, "changed")))
+        + " forced=" + ToString(Json.AsI64(Json.Get(report, "forced")))
+        + " tracks=" + ToString(Json.AsI64(Json.Get(merged, "track_count")))
+        + " total=" + ToString(Json.AsI64(Json.Get(merged, "total")));
+    return tool_ok(root, text);
+}
+
+fn eval_remap(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var apply = false;
+    for i in 0..args.Len() {
+        let a = args.Get(i);
+        if (a == "--json") { continue; }
+        if (a == "--apply") { apply = true; continue; }
+        if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE", "unknown flag " + a, "usage: anim remap CLIP.json CURVE.json [--apply] [--json]", 2 as int32);
+        }
+        pos.Push(a);
+    }
+    if (pos.Len() != 2) {
+        return tool_fail("E_USAGE", "remap requires CLIP.json and CURVE.json", "usage: anim remap CLIP.json CURVE.json [--apply] [--json]", 2 as int32);
+    }
+    let clip = read_json_doc(pos.Get(0), "clip");
+    if (!clip.ok) {
+        return tool_fail(clip.code, clip.message, "pass a readable JSON timeline clip file", fail_exit(clip.code));
+    }
+    let curve = read_json_doc(pos.Get(1), "curve");
+    if (!curve.ok) {
+        return tool_fail(curve.code, curve.message, "pass a readable JSON time-remap curve file", fail_exit(curve.code));
+    }
+    let verr = timeremap.validate_curve(curve.doc);
+    if (verr != "") {
+        return tool_fail("E_INPUT", verr, "provide a valid vbuilder.time-remap/1 curve with monotonic source times", 1 as int32);
+    }
+    let applied = timeremap.apply_timeline(clip.doc, curve.doc);
+    if (!Json.AsBool(Json.Get(applied, "ok"))) {
+        let why = Json.AsString(Json.Get(applied, "error"));
+        return tool_fail("E_INPUT", why, "pass a vbuilder.timeline/1 clip whose fps and duration match the curve", 1 as int32);
+    }
+    if (apply) {
+        let root = ok_report("vbuilder.remap/1");
+        Json.Set(root, "mode", Json.FromString("apply"));
+        Json.Set(root, "applied", Json.FromBool(true));
+        Json.Set(root, "timeline", Json.Get(applied, "timeline"));
+        Json.Set(root, "max_error", Json.Get(applied, "max_error"));
+        Json.Set(root, "frames", Json.Get(applied, "frames"));
+        Json.Set(root, "duration", Json.Get(applied, "duration"));
+        Json.Set(root, "tracks", Json.Get(applied, "tracks"));
+        Json.Set(root, "markers", Json.Get(applied, "markers"));
+        Json.Set(root, "marker_frames", Json.Get(applied, "marker_frames"));
+        Json.Set(root, "marker_max_error", Json.Get(applied, "marker_max_error"));
+        let text = "remap applied: frames=" + ToString(Json.AsI64(Json.Get(applied, "frames")))
+            + " duration=" + Json.Stringify(Json.Get(applied, "duration"))
+            + " tracks=" + ToString(Json.AsI64(Json.Get(applied, "tracks")))
+            + " markers=" + ToString(Json.Len(Json.Get(applied, "markers")) as int64)
+            + " max_error=" + Json.Stringify(Json.Get(applied, "max_error"));
+        return tool_ok(root, text);
+    }
+    let samples = timeremap.sample_all(curve.doc);
+    if (!Json.AsBool(Json.Get(samples, "ok"))) {
+        let why = Json.AsString(Json.Get(samples, "error"));
+        return tool_fail("E_INPUT", why, "provide a valid vbuilder.time-remap/1 curve", 1 as int32);
+    }
+    let root = ok_report("vbuilder.remap/1");
+    Json.Set(root, "mode", Json.FromString("sample"));
+    Json.Set(root, "applied", Json.FromBool(false));
+    Json.Set(root, "valid", Json.FromBool(true));
+    Json.Set(root, "fps", Json.Get(samples, "fps"));
+    Json.Set(root, "fps_num", Json.Get(samples, "fps_num"));
+    Json.Set(root, "fps_den", Json.Get(samples, "fps_den"));
+    Json.Set(root, "frames", Json.Get(samples, "frames"));
+    Json.Set(root, "duration", Json.Get(samples, "duration"));
+    Json.Set(root, "max_error", Json.Get(samples, "max_error"));
+    Json.Set(root, "samples", Json.Get(samples, "samples"));
+    Json.Set(root, "track_count", Json.Get(applied, "tracks"));
+    Json.Set(root, "marker_count", Json.FromI64(Json.Len(Json.Get(applied, "markers")) as int64));
+    let text = "remap curve ok: fps=" + Json.Stringify(Json.Get(samples, "fps"))
+        + " frames=" + ToString(Json.AsI64(Json.Get(samples, "frames")))
+        + " duration=" + Json.Stringify(Json.Get(samples, "duration"))
+        + " samples=" + ToString(Json.Len(Json.Get(samples, "samples")) as int64)
+        + " max_error=" + Json.Stringify(Json.Get(samples, "max_error"));
+    return tool_ok(root, text);
+}
+
+fn bvh_name(path: string) -> string {
+    let leaf = fsutil.normalize_sep(path).Split("/").Last();
+    if (fsutil.ext_lower(leaf) == ".bvh" && leaf.Len() > 4) {
+        return leaf.Substr(0, leaf.Len() - 4);
+    }
+    return leaf;
+}
+
+fn eval_import_bvh(args: List<string>) -> AnimToolOut {
+    let hint = "usage: anim import-bvh FILE.bvh -o NEW.timeline.json [--fps N] [--scale F] [--name NAME] [--json]";
+    var src = "";
+    var out = "";
+    var custom_name = "";
+    var fps: int32 = 0;
+    var scale = 1.0;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { i += 1; continue; }
+        if (a == "-o" || a == "--out") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing value for " + a, hint, 2 as int32); }
+            out = args.Get(i + 1); i += 2; continue;
+        }
+        if (a == "--fps") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing value for --fps", hint, 2 as int32); }
+            let raw = args.Get(i + 1).Trim();
+            if (!guard.valid(raw)) { return tool_fail("E_USAGE", "--fps must be an integer from 1 to 120", hint, 2 as int32); }
+            let v = Json.Parse(raw);
+            if (Json.Type(v) != "int") { return tool_fail("E_USAGE", "--fps must be an integer from 1 to 120", hint, 2 as int32); }
+            let n = Json.AsI64(v);
+            if (n < 1 || n > 120) { return tool_fail("E_USAGE", "--fps must be an integer from 1 to 120", hint, 2 as int32); }
+            fps = n as int32; i += 2; continue;
+        }
+        if (a == "--scale") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing value for --scale", hint, 2 as int32); }
+            let raw = args.Get(i + 1).Trim();
+            if (!guard.valid(raw)) { return tool_fail("E_USAGE", "--scale must be a positive finite number", hint, 2 as int32); }
+            let v = Json.Parse(raw);
+            let ty = Json.Type(v);
+            if (ty != "int" && ty != "float") { return tool_fail("E_USAGE", "--scale must be a positive finite number", hint, 2 as int32); }
+            let f = Json.AsF64(v);
+            if (!(f > 0.0) || f > 1000000.0) { return tool_fail("E_USAGE", "--scale must be a positive finite number", hint, 2 as int32); }
+            scale = f; i += 2; continue;
+        }
+        if (a == "--name") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing value for --name", hint, 2 as int32); }
+            custom_name = args.Get(i + 1); i += 2; continue;
+        }
+        if (a.StartsWith("-")) { return tool_fail("E_USAGE", "unknown flag " + a, hint, 2 as int32); }
+        if (src != "") { return tool_fail("E_USAGE", "unexpected argument " + a, hint, 2 as int32); }
+        src = a; i += 1;
+    }
+    if (src == "") { return tool_fail("E_USAGE", "missing BVH input file", hint, 2 as int32); }
+    if (out == "") { return tool_fail("E_USAGE", "missing -o NEW.timeline.json", hint, 2 as int32); }
+    if (!fsutil.ends_with(out.ToLower(), ".json")) {
+        return tool_fail("E_USAGE", "output must be a .timeline.json path", hint, 2 as int32);
+    }
+    if (fsutil.exists(out)) {
+        return tool_fail("E_EXISTS", "refusing to replace existing output: " + out, "choose a new .timeline.json path", 1 as int32);
+    }
+    if (!fsutil.exists(src)) {
+        return tool_fail("E_READ", "file not found: " + src, "pass an existing .bvh file", 1 as int32);
+    }
+    var name_arg = custom_name;
+    if (name_arg == "") { name_arg = bvh_name(src); }
+    let result = bvhimport.read_file(src, fps, scale, name_arg);
+    if (!result.ok) {
+        return tool_fail("E_INPUT", result.error, "pass a valid BVH with HIERARCHY, joints, CHANNELS and MOTION rows", 1 as int32);
+    }
+    if (!publish.write_new(out, result.text)) {
+        if (fsutil.exists(out)) {
+            return tool_fail("E_EXISTS", "refusing to replace existing output: " + out, "choose a new .timeline.json path", 1 as int32);
+        }
+        return tool_fail("E_WRITE", "failed to write new timeline: " + out, "choose a writable new path", 1 as int32);
+    }
+    let back = fsutil.read_text_record(out);
+    if (!back.ok || back.data != result.text) {
+        return tool_fail("E_WRITE", "timeline readback differed from written bytes: " + out, "check disk space and path permissions", 1 as int32);
+    }
+    Json.Set(result.report, "source", Json.FromString(src));
+    Json.Set(result.report, "output", Json.FromString(out));
+    Json.Set(result.report, "bytes", Json.FromI64(result.text.Len() as int64));
+    let text = "import-bvh: " + ToString(Json.AsI64(Json.Get(result.report, "frames"))) + " frames @ "
+        + ToString(Json.AsI64(Json.Get(result.report, "fps"))) + " fps, "
+        + ToString(Json.AsI64(Json.Get(result.report, "tracks"))) + " tracks, "
+        + ToString(Json.AsI64(Json.Get(result.report, "mapped"))) + " mapped, "
+        + ToString(Json.Len(Json.Get(result.report, "unmapped")) as int64) + " unmapped -> " + out;
+    return tool_ok(result.report, text);
+}
+
+// ---------- Curve / dope-sheet / trajectory CLI helpers ----------
+
+class CvNumArg {
+    ok: bool;
+    value: float64;
+    error: string;
+}
+
+fn cv_number(raw:string, label:string) -> CvNumArg {
+    let t=raw.Trim();
+    if (!guard.valid(t)) {
+        return new CvNumArg { ok:false, value:0.0, error:label+" must be numeric" };
+    }
+    let v=Json.Parse(t);
+    let ty=Json.Type(v);
+    if (ty!="int" && ty!="float") {
+        return new CvNumArg { ok:false, value:0.0, error:label+" must be numeric" };
+    }
+    return new CvNumArg { ok:true, value:Json.AsF64(v), error:"" };
+}
+
+fn cv_at(i:int32) -> string { return "["+ToString(i)+"]"; }
+
+fn cv_vec3(x:float64,y:float64,z:float64) -> json {
+    let a=Json.Array();
+    Json.Push(a,Json.FromF64(x)); Json.Push(a,Json.FromF64(y)); Json.Push(a,Json.FromF64(z));
+    return a;
+}
+
+fn cv_text(doc:json, key:string) -> string {
+    if (!Json.Has(doc,key)) { return ""; }
+    let v=Json.Get(doc,key);
+    if (Json.Type(v)!="string") { return ""; }
+    return Json.AsString(v);
+}
+
+fn cv_num(doc:json, key:string, fallback:float64) -> float64 {
+    if (!Json.Has(doc,key)) { return fallback; }
+    let v=Json.Get(doc,key);
+    let ty=Json.Type(v);
+    if (ty!="int" && ty!="float") { return fallback; }
+    return Json.AsF64(v);
+}
+
+class FrameArg {
+    ok: bool;
+    error: string;
+    frames: json;
+}
+
+fn frames_from_doc(src:json) -> FrameArg {
+    let out=new FrameArg { ok:false, error:"", frames:Json.Array() };
+    let ty=Json.Type(src);
+    if (ty=="int" || ty=="float") {
+        Json.Push(out.frames,Json.FromF64(Json.AsF64(src)));
+        out.ok=true; return out;
+    }
+    if (ty=="array") {
+        if (Json.Len(src)>1000000) { out.error="frames exceed 1000000 entries"; return out; }
+        for i in 0..Json.Len(src) {
+            let v=Json.Get(src,cv_at(i));
+            let vt=Json.Type(v);
+            if (vt!="int" && vt!="float") { out.error="frames"+cv_at(i)+": expected a number"; return out; }
+            Json.Push(out.frames,Json.FromF64(Json.AsF64(v)));
+        }
+        out.ok=true; return out;
+    }
+    if (ty=="object") {
+        if (Json.Has(src,"frames")) { return frames_from_doc(Json.Get(src,"frames")); }
+        if (!Json.Has(src,"start") || !Json.Has(src,"end")) { out.error="frames object requires frames or start/end"; return out; }
+        let sv=Json.Get(src,"start"); let ev=Json.Get(src,"end");
+        let st=Json.Type(sv); let et=Json.Type(ev);
+        if ((st!="int" && st!="float") || (et!="int" && et!="float")) { out.error="start and end must be numeric"; return out; }
+        let start=Json.AsF64(sv); let end=Json.AsF64(ev);
+        var step=1.0;
+        if (Json.Has(src,"step")) {
+            let stv=Json.Get(src,"step");
+            let sty=Json.Type(stv);
+            if ((sty!="int" && sty!="float") || Json.AsF64(stv)<=0.0) { out.error="step must be positive"; return out; }
+            step=Json.AsF64(stv);
+        }
+        if (end<start) { out.error="end must not precede start"; return out; }
+        var k=0;
+        while (true) {
+            let f=start+(k as float64)*step;
+            if (f>end+1e-9) { break; }
+            var fv=f; if (fv>end) { fv=end; }
+            Json.Push(out.frames,Json.FromF64(fv));
+            if (fv>=end-1e-9) { break; }
+            k+=1;
+            if (k>1000000) { out.error="frames exceed 1000000 samples"; return out; }
+        }
+        out.ok=true; return out;
+    }
+    out.error="frames must be a number, array or range object";
+    return out;
+}
+
+fn frames_from_raw(raw:string) -> FrameArg {
+    let fd=parse_flag_json(raw,"--frames");
+    if (!fd.ok) { return new FrameArg { ok:false, error:fd.message, frames:Json.Array() }; }
+    return frames_from_doc(fd.doc);
+}
+
+fn all_channel_ids(doc:json) -> List<string> {
+    let out:List<string> = List.New();
+    if (!Json.Has(doc,"channels")) { return out; }
+    let arr=Json.Get(doc,"channels");
+    if (Json.Type(arr)!="array") { return out; }
+    for i in 0..Json.Len(arr) {
+        let ch=Json.Get(arr,cv_at(i));
+        var id=cv_text(ch,"id");
+        if (id=="") { id=cv_text(ch,"name"); }
+        if (id!="") { out.Push(id); }
+    }
+    return out;
+}
+
+fn curve_with_channels(doc:json, ids:List<string>) -> json {
+    let copy=Json.Parse(Json.Stringify(doc));
+    let arr=Json.Array();
+    let src=Json.Get(copy,"channels");
+    for i in 0..Json.Len(src) {
+        let ch=Json.Get(src,cv_at(i));
+        var id=cv_text(ch,"id");
+        if (id=="") { id=cv_text(ch,"name"); }
+        if (ids.Contains(id)) { Json.Push(arr,Json.Parse(Json.Stringify(ch))); }
+    }
+    Json.Set(copy,"channels",arr);
+    return copy;
+}
+
+fn write_curve_edit_out(path:string, result:json) -> bool {
+    if (path=="") { return true; }
+    fsutil.ensure_parent(path);
+    fsutil.write_text(path,Json.Pretty(Json.Get(result,"curve"))+"\n");
+    return fsutil.exists(path);
+}
+
+fn edit_report_root(result:json, schema:string) -> json {
+    let root=ok_report(schema);
+    Json.Set(root,"curve",Json.Get(result,"curve"));
+    Json.Set(root,"undo",Json.Get(result,"undo"));
+    Json.Set(root,"applied",Json.Get(result,"applied"));
+    Json.Set(root,"max_deviation",Json.Get(result,"max_deviation"));
+    Json.Set(root,"max_pose_deviation",Json.Get(result,"max_pose_deviation"));
+    Json.Set(root,"max_pose_error",Json.Get(result,"max_pose_error"));
+    if (Json.Has(result,"pose_deviation")) { Json.Set(root,"pose_deviation",Json.Get(result,"pose_deviation")); }
+    if (Json.Has(result,"selection")) { Json.Set(root,"selection",Json.Get(result,"selection")); }
+    if (Json.Has(result,"collapsed_groups")) { Json.Set(root,"collapsed_groups",Json.Get(result,"collapsed_groups")); }
+    return root;
+}
+
+fn eval_curve_edit(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var out_path="";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--out" || a=="-o") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --out","usage: anim curve-edit CURVE.json OPS.json [--out FILE] [--json]",2 as int32); }
+            out_path=args.Get(i+1); i+=2;
+        }
+        else if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-edit CURVE.json OPS.json [--out FILE] [--json]",2 as int32);
+        }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=2) {
+        return tool_fail("E_USAGE","curve-edit requires CURVE.json and OPS.json","usage: anim curve-edit CURVE.json OPS.json [--out FILE] [--json]",2 as int32);
+    }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let odoc=read_json_doc(pos.Get(1),"ops");
+    if (!odoc.ok) { return tool_fail(odoc.code,odoc.message,"pass a readable JSON operations file or array",fail_exit(odoc.code)); }
+    var ops=odoc.doc;
+    if (Json.Type(ops)=="object" && Json.Has(ops,"ops")) { ops=Json.Get(ops,"ops"); }
+    if (Json.Type(ops)!="array") { return tool_fail("E_INPUT","ops must be a JSON array","pass an array of curve operations",1 as int32); }
+    let res=curve.edit_curve(cdoc.doc,ops);
+    if (!Json.AsBool(Json.Get(res,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"provide a valid curve and operations",1 as int32);
+    }
+    let root=edit_report_root(res,"vbuilder.curve-edit/1");
+    if (out_path!="") {
+        if (!write_curve_edit_out(out_path,res)) {
+            return tool_fail("E_WRITE","could not write "+out_path,"use a writable path",1 as int32);
+        }
+        Json.Set(root,"written",Json.FromString(out_path));
+    }
+    var text="curve-edit applied="+ToString(Json.AsI64(Json.Get(res,"applied")))
+        +" max_pose_error="+Json.Stringify(Json.Get(res,"max_pose_error"));
+    if (out_path!="") { text=text+" -> "+out_path; }
+    return tool_ok(root,text);
+}
+
+fn eval_curve_sample(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var channel_csv="";
+    var frames_raw="";
+    var times_raw="";
+    var frame_raw="";
+    var has_frame=false; var has_frames=false; var has_times=false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--channel" || a=="--channels") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for "+a,"usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32); }
+            channel_csv=args.Get(i+1); i+=2;
+        }
+        else if (a=="--frame") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --frame","usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32); }
+            frame_raw=args.Get(i+1); has_frame=true; i+=2;
+        }
+        else if (a=="--frames") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --frames","usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32); }
+            frames_raw=args.Get(i+1); has_frames=true; i+=2;
+        }
+        else if (a=="--times") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --times","usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32); }
+            times_raw=args.Get(i+1); has_times=true; i+=2;
+        }
+        else if (a.StartsWith("-")) {
+            return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32);
+        }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=1) {
+        return tool_fail("E_USAGE","curve-sample requires CURVE.json","usage: anim curve-sample CURVE.json [--frame N | --frames JSON] [--channel ID] [--json]",2 as int32);
+    }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let bad=curve.validate_curve(cdoc.doc);
+    if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve with channels and keys",1 as int32); }
+    var doc=cdoc.doc;
+    if (channel_csv!="" && channel_csv!="*") {
+        let ids=split_commas(channel_csv);
+        doc=curve_with_channels(cdoc.doc,ids);
+        let filtered=curve.validate_curve(doc);
+        if (filtered!="") { return tool_fail("E_INPUT","curve: "+filtered,"channel selectors must name existing channels",1 as int32); }
+    }
+    var frames_src=Json.FromF64(0.0);
+    if (has_times) {
+        let td=parse_flag_json(times_raw,"--times");
+        if (!td.ok || Json.Type(td.doc)!="array") { return tool_fail("E_INPUT","--times must be a JSON array or file","pass numeric times in seconds",fail_exit(td.code)); }
+        let fps=curve.curve_fps(cdoc.doc);
+        let num=Json.AsI64(Json.Get(fps,"num")) as int32;
+        let den=Json.AsI64(Json.Get(fps,"den")) as int32;
+        let fa=Json.Array();
+        for k in 0..Json.Len(td.doc) {
+            let tv=Json.Get(td.doc,cv_at(k));
+            let ty=Json.Type(tv);
+            if (ty!="int" && ty!="float") { return tool_fail("E_INPUT","times"+cv_at(k)+": expected a number","pass numeric times in seconds",1 as int32); }
+            Json.Push(fa,Json.FromF64(curve.time_to_frame(Json.AsF64(tv),num,den)));
+        }
+        frames_src=fa;
+    } else if (has_frames) {
+        let fd=parse_flag_json(frames_raw,"--frames");
+        if (!fd.ok) { return tool_fail(fd.code,fd.message,"pass numeric frames as inline JSON or a file",fail_exit(fd.code)); }
+        frames_src=fd.doc;
+    } else if (has_frame) {
+        let fnum=cv_number(frame_raw,"--frame");
+        if (!fnum.ok) { return tool_fail("E_USAGE",fnum.error,"use --frame N with a number",2 as int32); }
+        frames_src=Json.FromF64(fnum.value);
+    }
+    let tr=curve.trajectory_samples(doc,frames_src);
+    if (!Json.AsBool(Json.Get(tr,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(tr,"error")),"provide valid frames and curve",1 as int32);
+    }
+    let root=ok_report("vbuilder.curve-sample/1");
+    Json.Set(root,"fps",Json.Get(tr,"fps"));
+    Json.Set(root,"frame_count",Json.Get(tr,"frame_count"));
+    Json.Set(root,"frames",Json.Get(tr,"frames"));
+    Json.Set(root,"times",Json.Get(tr,"times"));
+    Json.Set(root,"channels",Json.Get(tr,"channels"));
+    Json.Set(root,"trajectories",Json.Get(tr,"trajectories"));
+    Json.Set(root,"samples",Json.Get(tr,"samples"));
+    var text="curve-sample frames="+ToString(Json.AsI64(Json.Get(tr,"frame_count")))
+        +" channels="+ToString(Json.Len(Json.Get(tr,"channels")) as int64);
+    return tool_ok(root,text);
+}
+
+fn parse_protect_arg(raw:string) -> JsonDoc {
+    let pd=parse_flag_json(raw,"--protect");
+    if (!pd.ok) { return pd; }
+    if (Json.Type(pd.doc)!="array") {
+        return new JsonDoc { ok:false, code:"E_INPUT", message:"--protect must be a JSON array of frames or markers", doc:Json.Null() };
+    }
+    return pd;
+}
+
+fn eval_curve_reduce(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var tol_raw=""; var has_tol=false;
+    var channel_csv="";
+    var protect_raw=""; var has_protect=false;
+    var max_raw=""; var has_max=false;
+    var out_path="";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--tolerance") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --tolerance","usage: anim curve-reduce CURVE.json --tolerance F [--channel ID] [--protect JSON] [--max-pose-error F] [--json]",2 as int32); }
+            tol_raw=args.Get(i+1); has_tol=true; i+=2;
+        }
+        else if (a=="--channel" || a=="--channels") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for "+a,"usage: anim curve-reduce CURVE.json --tolerance F [--channel ID] [--json]",2 as int32); }
+            channel_csv=args.Get(i+1); i+=2;
+        }
+        else if (a=="--protect") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --protect","usage: anim curve-reduce CURVE.json --tolerance F [--protect JSON] [--json]",2 as int32); }
+            protect_raw=args.Get(i+1); has_protect=true; i+=2;
+        }
+        else if (a=="--max-pose-error") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --max-pose-error","usage: anim curve-reduce CURVE.json --tolerance F [--max-pose-error F] [--json]",2 as int32); }
+            max_raw=args.Get(i+1); has_max=true; i+=2;
+        }
+        else if (a=="--out" || a=="-o") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --out","usage: anim curve-reduce CURVE.json --tolerance F [--out FILE] [--json]",2 as int32); }
+            out_path=args.Get(i+1); i+=2;
+        }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-reduce CURVE.json --tolerance F [--json]",2 as int32); }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=1) { return tool_fail("E_USAGE","curve-reduce requires CURVE.json","usage: anim curve-reduce CURVE.json --tolerance F [--json]",2 as int32); }
+    if (!has_tol) { return tool_fail("E_USAGE","curve-reduce requires --tolerance F","usage: anim curve-reduce CURVE.json --tolerance F [--json]",2 as int32); }
+    let tn=cv_number(tol_raw,"--tolerance");
+    if (!tn.ok || tn.value<0.0) { return tool_fail("E_USAGE","--tolerance must be nonnegative","use a nonnegative tolerance",2 as int32); }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let bad=curve.validate_curve(cdoc.doc);
+    if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve",1 as int32); }
+    var protect=Json.Null(); var max_pose=-1.0;
+    if (has_protect) {
+        let pd=parse_protect_arg(protect_raw);
+        if (!pd.ok) { return tool_fail(pd.code,pd.message,"pass a JSON array of protected frames or markers",fail_exit(pd.code)); }
+        protect=pd.doc;
+    }
+    if (has_max) {
+        let mn=cv_number(max_raw,"--max-pose-error");
+        if (!mn.ok || mn.value<0.0) { return tool_fail("E_USAGE","--max-pose-error must be nonnegative","use a nonnegative limit",2 as int32); }
+        max_pose=mn.value;
+    }
+    var ids:List<string> = List.New();
+    if (channel_csv!="" && channel_csv!="*") { ids=split_commas(channel_csv); }
+    else { ids=all_channel_ids(cdoc.doc); }
+    let ops=Json.Array();
+    for ci in 0..ids.Len() {
+        let op=Json.Object();
+        Json.Set(op,"op",Json.FromString("reduce"));
+        Json.Set(op,"channel",Json.FromString(ids.Get(ci)));
+        Json.Set(op,"tolerance",Json.FromF64(tn.value));
+        if (has_protect) { Json.Set(op,"protect",Json.Parse(Json.Stringify(protect))); }
+        if (has_max) { Json.Set(op,"max_pose_error",Json.FromF64(max_pose)); }
+        Json.Push(ops,op);
+    }
+    let res=curve.edit_curve(cdoc.doc,ops);
+    if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check channel names and max pose error",1 as int32); }
+    let root=edit_report_root(res,"vbuilder.curve-reduce/1");
+    Json.Set(root,"tolerance",Json.FromF64(tn.value));
+    Json.Set(root,"channel_count",Json.FromI64(ids.Len() as int64));
+    if (out_path!="") {
+        if (!write_curve_edit_out(out_path,res)) { return tool_fail("E_WRITE","could not write "+out_path,"use a writable path",1 as int32); }
+        Json.Set(root,"written",Json.FromString(out_path));
+    }
+    var text="curve-reduce channels="+ToString(ids.Len() as int64)
+        +" max_deviation="+Json.Stringify(Json.Get(res,"max_deviation"))
+        +" max_pose_error="+Json.Stringify(Json.Get(res,"max_pose_error"));
+    return tool_ok(root,text);
+}
+
+fn eval_curve_resample(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var start_raw=""; var end_raw=""; var fps_raw=""; var step_raw=""; var interp="linear"; var channel_csv="";
+    var protect_raw=""; var max_raw=""; var out_path="";
+    var has_start=false; var has_end=false; var has_fps=false; var has_step=false; var has_protect=false; var has_max=false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--start") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --start","usage: anim curve-resample CURVE.json --fps N|--step S --start T --end T [--json]",2 as int32); } start_raw=args.Get(i+1); has_start=true; i+=2; }
+        else if (a=="--end") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --end","usage: anim curve-resample CURVE.json --start T --end T [--json]",2 as int32); } end_raw=args.Get(i+1); has_end=true; i+=2; }
+        else if (a=="--fps") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --fps","use an integer 1..120",2 as int32); } fps_raw=args.Get(i+1); has_fps=true; i+=2; }
+        else if (a=="--step") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --step","use a positive step in seconds",2 as int32); } step_raw=args.Get(i+1); has_step=true; i+=2; }
+        else if (a=="--interp") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --interp","step|linear|bezier",2 as int32); } interp=args.Get(i+1); i+=2; }
+        else if (a=="--channel" || a=="--channels") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for "+a,"comma-separated channel ids",2 as int32); } channel_csv=args.Get(i+1); i+=2; }
+        else if (a=="--protect") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --protect","JSON array or file",2 as int32); } protect_raw=args.Get(i+1); has_protect=true; i+=2; }
+        else if (a=="--max-pose-error") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --max-pose-error","nonnegative limit",2 as int32); } max_raw=args.Get(i+1); has_max=true; i+=2; }
+        else if (a=="--out" || a=="-o") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --out","target JSON path",2 as int32); } out_path=args.Get(i+1); i+=2; }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-resample CURVE.json --start T --end T [--json]",2 as int32); }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=1) { return tool_fail("E_USAGE","curve-resample requires CURVE.json","usage: anim curve-resample CURVE.json --fps N|--step S --start T --end T [--json]",2 as int32); }
+    if (!has_start || !has_end) { return tool_fail("E_USAGE","curve-resample requires --start and --end","usage: anim curve-resample CURVE.json --start T --end T [--json]",2 as int32); }
+    if (!has_fps && !has_step) { return tool_fail("E_USAGE","curve-resample requires --fps or --step","usage: anim curve-resample CURVE.json --fps N|--step S --start T --end T [--json]",2 as int32); }
+    if (interp!="step" && interp!="linear" && interp!="bezier") { return tool_fail("E_USAGE","invalid --interp","use step, linear or bezier",2 as int32); }
+    let sn=cv_number(start_raw,"--start"); let en=cv_number(end_raw,"--end");
+    if (!sn.ok || !en.ok) { return tool_fail("E_USAGE","--start and --end must be numeric","use seconds",2 as int32); }
+    var fps_val=0;
+    if (has_fps) {
+        let fnum=cv_number(fps_raw,"--fps");
+        if (!fnum.ok || fnum.value!=Math.Floor(fnum.value) || fnum.value<1.0 || fnum.value>120.0) { return tool_fail("E_USAGE","--fps must be an integer 1..120","use integer fps",2 as int32); }
+        fps_val=fnum.value as int32;
+    }
+    var step_val=0.0;
+    if (has_step) {
+        let stn=cv_number(step_raw,"--step");
+        if (!stn.ok || !(stn.value>0.0)) { return tool_fail("E_USAGE","--step must be positive","use seconds",2 as int32); }
+        step_val=stn.value;
+    }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let bad=curve.validate_curve(cdoc.doc);
+    if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve",1 as int32); }
+    var protect=Json.Null(); var max_pose=-1.0;
+    if (has_protect) {
+        let pd=parse_protect_arg(protect_raw);
+        if (!pd.ok) { return tool_fail(pd.code,pd.message,"pass a JSON array of protected frames or markers",fail_exit(pd.code)); }
+        protect=pd.doc;
+    }
+    if (has_max) {
+        let mn=cv_number(max_raw,"--max-pose-error");
+        if (!mn.ok || mn.value<0.0) { return tool_fail("E_USAGE","--max-pose-error must be nonnegative","use a nonnegative limit",2 as int32); }
+        max_pose=mn.value;
+    }
+    var ids:List<string> = List.New();
+    if (channel_csv!="" && channel_csv!="*") { ids=split_commas(channel_csv); } else { ids=all_channel_ids(cdoc.doc); }
+    let ops=Json.Array();
+    for ci in 0..ids.Len() {
+        let op=Json.Object();
+        Json.Set(op,"op",Json.FromString("resample"));
+        Json.Set(op,"channel",Json.FromString(ids.Get(ci)));
+        Json.Set(op,"start",Json.FromF64(sn.value));
+        Json.Set(op,"end",Json.FromF64(en.value));
+        Json.Set(op,"interp",Json.FromString(interp));
+        if (has_fps) { Json.Set(op,"fps",Json.FromI64(fps_val as int64)); }
+        if (has_step) { Json.Set(op,"step",Json.FromF64(step_val)); }
+        if (has_protect) { Json.Set(op,"protect",Json.Parse(Json.Stringify(protect))); }
+        if (has_max) { Json.Set(op,"max_pose_error",Json.FromF64(max_pose)); }
+        Json.Push(ops,op);
+    }
+    let res=curve.edit_curve(cdoc.doc,ops);
+    if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check start/end, protection and max pose error",1 as int32); }
+    let root=edit_report_root(res,"vbuilder.curve-resample/1");
+    Json.Set(root,"channel_count",Json.FromI64(ids.Len() as int64));
+    Json.Set(root,"start",Json.FromF64(sn.value));
+    Json.Set(root,"end",Json.FromF64(en.value));
+    if (out_path!="") {
+        if (!write_curve_edit_out(out_path,res)) { return tool_fail("E_WRITE","could not write "+out_path,"use a writable path",1 as int32); }
+        Json.Set(root,"written",Json.FromString(out_path));
+    }
+    var text="curve-resample channels="+ToString(ids.Len() as int64)+" max_pose_error="+Json.Stringify(Json.Get(res,"max_pose_error"));
+    return tool_ok(root,text);
+}
+
+fn eval_curve_clean(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var jitter_raw=""; var has_jitter=false;
+    var jitter_strength=0.5; var has_strength=false;
+    var threshold_raw=""; var has_thresh=false;
+    var iter_raw=""; var has_iter=false;
+    var tol_raw=""; var has_tol=false;
+    var fps_raw=""; var has_fps=false;
+    var step_raw=""; var has_step=false;
+    var start_raw=""; var has_start=false;
+    var end_raw=""; var has_end=false;
+    var channel_csv=""; var protect_raw=""; var has_protect=false;
+    var max_raw=""; var has_max=false; var out_path="";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--jitter") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --jitter","strength in (0,1]",2 as int32); } jitter_raw=args.Get(i+1); has_jitter=true; i+=2; }
+        else if (a=="--jitter-strength") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --jitter-strength","strength in (0,1]",2 as int32); } jitter_raw=args.Get(i+1); has_jitter=true; has_strength=true; i+=2; }
+        else if (a=="--jitter-threshold") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --jitter-threshold","nonnegative threshold",2 as int32); } threshold_raw=args.Get(i+1); has_thresh=true; i+=2; }
+        else if (a=="--jitter-iterations") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --jitter-iterations","integer 1..10",2 as int32); } iter_raw=args.Get(i+1); has_iter=true; i+=2; }
+        else if (a=="--tolerance") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --tolerance","nonnegative tolerance",2 as int32); } tol_raw=args.Get(i+1); has_tol=true; i+=2; }
+        else if (a=="--fps") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --fps","integer 1..120",2 as int32); } fps_raw=args.Get(i+1); has_fps=true; i+=2; }
+        else if (a=="--step") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --step","positive seconds",2 as int32); } step_raw=args.Get(i+1); has_step=true; i+=2; }
+        else if (a=="--start") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --start","seconds",2 as int32); } start_raw=args.Get(i+1); has_start=true; i+=2; }
+        else if (a=="--end") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --end","seconds",2 as int32); } end_raw=args.Get(i+1); has_end=true; i+=2; }
+        else if (a=="--channel" || a=="--channels") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for "+a,"comma-separated channel ids",2 as int32); } channel_csv=args.Get(i+1); i+=2; }
+        else if (a=="--protect") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --protect","JSON array or file",2 as int32); } protect_raw=args.Get(i+1); has_protect=true; i+=2; }
+        else if (a=="--max-pose-error") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --max-pose-error","nonnegative limit",2 as int32); } max_raw=args.Get(i+1); has_max=true; i+=2; }
+        else if (a=="--out" || a=="-o") { if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --out","target JSON path",2 as int32); } out_path=args.Get(i+1); i+=2; }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-clean CURVE.json [--jitter F] [--tolerance F] [--fps N] [--max-pose-error F] [--json]",2 as int32); }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=1) { return tool_fail("E_USAGE","curve-clean requires CURVE.json","usage: anim curve-clean CURVE.json [--jitter F] [--tolerance F] [--json]",2 as int32); }
+    if (!has_jitter && !has_tol && !has_fps && !has_step) { return tool_fail("E_USAGE","curve-clean needs --jitter, --tolerance, --fps or --step","select at least one cleanup step",2 as int32); }
+    var strength=0.5;
+    if (has_jitter) {
+        let jn=cv_number(jitter_raw,"--jitter");
+        if (!jn.ok || !(jn.value>0.0) || jn.value>1.0) { return tool_fail("E_USAGE","--jitter strength must be in (0,1]","use 0.1..1.0",2 as int32); }
+        strength=jn.value;
+        let sn=cv_number(start_raw,"--start"); let en=cv_number(end_raw,"--end");
+        if (has_start && !sn.ok) { return tool_fail("E_USAGE","--start must be numeric","use seconds",2 as int32); }
+        if (has_end && !en.ok) { return tool_fail("E_USAGE","--end must be numeric","use seconds",2 as int32); }
+        jitter_strength=strength;
+        if (has_strength) { jitter_strength=strength; }
+    }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let bad=curve.validate_curve(cdoc.doc);
+    if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve",1 as int32); }
+    var protect=Json.Null(); var max_pose=-1.0;
+    if (has_protect) {
+        let pd=parse_protect_arg(protect_raw);
+        if (!pd.ok) { return tool_fail(pd.code,pd.message,"pass a JSON array of protected frames or markers",fail_exit(pd.code)); }
+        protect=pd.doc;
+    }
+    if (has_max) {
+        let mn=cv_number(max_raw,"--max-pose-error");
+        if (!mn.ok || mn.value<0.0) { return tool_fail("E_USAGE","--max-pose-error must be nonnegative","use a nonnegative limit",2 as int32); }
+        max_pose=mn.value;
+    }
+    var tolerance=0.0;
+    if (has_tol) {
+        let tn=cv_number(tol_raw,"--tolerance");
+        if (!tn.ok || tn.value<0.0) { return tool_fail("E_USAGE","--tolerance must be nonnegative","use a nonnegative tolerance",2 as int32); }
+        tolerance=tn.value;
+    }
+    var threshold=-1.0;
+    if (has_thresh) {
+        let thn=cv_number(threshold_raw,"--jitter-threshold");
+        if (!thn.ok || thn.value<0.0) { return tool_fail("E_USAGE","--jitter-threshold must be nonnegative","use a nonnegative threshold",2 as int32); }
+        threshold=thn.value;
+    }
+    var iterations=1;
+    if (has_iter) {
+        let itn=cv_number(iter_raw,"--jitter-iterations");
+        if (!itn.ok || itn.value!=Math.Floor(itn.value) || itn.value<1.0 || itn.value>10.0) { return tool_fail("E_USAGE","--jitter-iterations must be an integer 1..10","use 1..10",2 as int32); }
+        iterations=itn.value as int32;
+    }
+    var fps_val=0;
+    if (has_fps) {
+        let fnum=cv_number(fps_raw,"--fps");
+        if (!fnum.ok || fnum.value!=Math.Floor(fnum.value) || fnum.value<1.0 || fnum.value>120.0) { return tool_fail("E_USAGE","--fps must be an integer 1..120","use integer fps",2 as int32); }
+        fps_val=fnum.value as int32;
+    }
+    var step_val=0.0;
+    if (has_step) {
+        let stn=cv_number(step_raw,"--step");
+        if (!stn.ok || !(stn.value>0.0)) { return tool_fail("E_USAGE","--step must be positive","use seconds",2 as int32); }
+        step_val=stn.value;
+    }
+    var rstart=0.0; var rend=0.0;
+    let do_resample=has_fps || has_step;
+    if (do_resample) {
+        if (has_start) {
+            let sn=cv_number(start_raw,"--start");
+            if (!sn.ok) { return tool_fail("E_USAGE","--start must be numeric","use seconds",2 as int32); }
+            rstart=sn.value;
+        }
+        if (has_end) {
+            let en=cv_number(end_raw,"--end");
+            if (!en.ok) { return tool_fail("E_USAGE","--end must be numeric","use seconds",2 as int32); }
+            rend=en.value;
+        }
+        if (!has_start || !has_end) {
+            let summary=curve.dope_sheet_summary(cdoc.doc);
+            let fps_doc=curve.curve_fps(cdoc.doc);
+            let num=Json.AsI64(Json.Get(fps_doc,"num")) as int32;
+            let den=Json.AsI64(Json.Get(fps_doc,"den")) as int32;
+            if (!has_start) { rstart=curve.frame_to_time(Json.AsF64(Json.Get(summary,"frame_start")),num,den); }
+            if (!has_end) { rend=curve.frame_to_time(Json.AsF64(Json.Get(summary,"frame_end")),num,den); }
+        }
+        if (!(rend>rstart)) { return tool_fail("E_INPUT","resample requires end > start","provide --start and --end with valid span",1 as int32); }
+    }
+    var ids:List<string> = List.New();
+    if (channel_csv!="" && channel_csv!="*") { ids=split_commas(channel_csv); } else { ids=all_channel_ids(cdoc.doc); }
+    let ops=Json.Array();
+    for ci in 0..ids.Len() {
+        let cid=ids.Get(ci);
+        if (has_jitter) {
+            let op=Json.Object();
+            Json.Set(op,"op",Json.FromString("jitter"));
+            Json.Set(op,"channel",Json.FromString(cid));
+            Json.Set(op,"strength",Json.FromF64(jitter_strength));
+            if (has_thresh) { Json.Set(op,"threshold",Json.FromF64(threshold)); }
+            if (has_iter) { Json.Set(op,"iterations",Json.FromI64(iterations as int64)); }
+            if (has_protect) { Json.Set(op,"protect",Json.Parse(Json.Stringify(protect))); }
+            if (has_max) { Json.Set(op,"max_pose_error",Json.FromF64(max_pose)); }
+            Json.Push(ops,op);
+        }
+        if (has_tol) {
+            let op=Json.Object();
+            Json.Set(op,"op",Json.FromString("reduce"));
+            Json.Set(op,"channel",Json.FromString(cid));
+            Json.Set(op,"tolerance",Json.FromF64(tolerance));
+            if (has_protect) { Json.Set(op,"protect",Json.Parse(Json.Stringify(protect))); }
+            if (has_max) { Json.Set(op,"max_pose_error",Json.FromF64(max_pose)); }
+            Json.Push(ops,op);
+        }
+        if (do_resample) {
+            let op=Json.Object();
+            Json.Set(op,"op",Json.FromString("resample"));
+            Json.Set(op,"channel",Json.FromString(cid));
+            Json.Set(op,"start",Json.FromF64(rstart));
+            Json.Set(op,"end",Json.FromF64(rend));
+            if (has_fps) { Json.Set(op,"fps",Json.FromI64(fps_val as int64)); }
+            if (has_step) { Json.Set(op,"step",Json.FromF64(step_val)); }
+            if (has_protect) { Json.Set(op,"protect",Json.Parse(Json.Stringify(protect))); }
+            if (has_max) { Json.Set(op,"max_pose_error",Json.FromF64(max_pose)); }
+            Json.Push(ops,op);
+        }
+    }
+    let res=curve.edit_curve(cdoc.doc,ops);
+    if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check cleanup steps, protection and max pose error",1 as int32); }
+    let root=edit_report_root(res,"vbuilder.curve-clean/1");
+    Json.Set(root,"channel_count",Json.FromI64(ids.Len() as int64));
+    Json.Set(root,"op_count",Json.FromI64(Json.Len(ops) as int64));
+    if (out_path!="") {
+        if (!write_curve_edit_out(out_path,res)) { return tool_fail("E_WRITE","could not write "+out_path,"use a writable path",1 as int32); }
+        Json.Set(root,"written",Json.FromString(out_path));
+    }
+    var text="curve-clean ops="+ToString(Json.Len(ops) as int64)+" max_pose_error="+Json.Stringify(Json.Get(res,"max_pose_error"));
+    return tool_ok(root,text);
+}
+
+fn eval_dope_sheet(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var view_raw=""; var has_view=false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--view") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --view","usage: anim dope-sheet CURVE.json [--view JSON] [--json]",2 as int32); }
+            view_raw=args.Get(i+1); has_view=true; i+=2;
+        }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,"usage: anim dope-sheet CURVE.json [--view JSON] [--json]",2 as int32); }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()!=1) { return tool_fail("E_USAGE","dope-sheet requires CURVE.json","usage: anim dope-sheet CURVE.json [--view JSON] [--json]",2 as int32); }
+    let cdoc=read_json_doc(pos.Get(0),"curve");
+    if (!cdoc.ok) { return tool_fail(cdoc.code,cdoc.message,"pass a readable JSON curve file",fail_exit(cdoc.code)); }
+    let bad=curve.validate_curve(cdoc.doc);
+    if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve",1 as int32); }
+    let summary=curve.dope_sheet_summary(cdoc.doc);
+    if (!Json.AsBool(Json.Get(summary,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(summary,"error")),"provide a valid curve",1 as int32); }
+    var view=Json.Object();
+    if (has_view) {
+        let vd=parse_flag_json(view_raw,"--view");
+        if (!vd.ok) { return tool_fail(vd.code,vd.message,"pass a JSON object or file",fail_exit(vd.code)); }
+        if (Json.Type(vd.doc)!="object") { return tool_fail("E_INPUT","--view must be a JSON object",r#"use {"collapsed":[...],"box":{...}}"#,1 as int32); }
+        view=vd.doc;
+    }
+    let panel=curve.graph_panel(cdoc.doc,view);
+    if (!Json.AsBool(Json.Get(panel,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(panel,"error")),"provide a valid curve and view state",1 as int32); }
+    let root=ok_report("vbuilder.dope-sheet/1");
+    Json.Set(root,"summary",summary);
+    Json.Set(root,"panel",panel);
+    Json.Set(root,"channel_count",Json.Get(summary,"channel_count"));
+    Json.Set(root,"total_keys",Json.Get(summary,"total_keys"));
+    Json.Set(root,"selection_count",Json.Get(panel,"selection_count"));
+    var text="dope-sheet channels="+ToString(Json.AsI64(Json.Get(summary,"channel_count")))
+        +" keys="+ToString(Json.AsI64(Json.Get(summary,"total_keys")))
+        +" selected="+ToString(Json.AsI64(Json.Get(panel,"selection_count")));
+    return tool_ok(root,text);
+}
+
+// ---------- World-space trajectory (+ onion skin) ----------
+
+class SocketDef {
+    id: string;
+    bone: string;
+    ox: float64; oy: float64; oz: float64;
+}
+
+class SocketParse {
+    ok: bool;
+    error: string;
+    socket: SocketDef;
+}
+
+fn blank_socket() -> SocketDef {
+    return new SocketDef { id:"", bone:"", ox:0.0, oy:0.0, oz:0.0 };
+}
+
+fn parse_socket_spec(raw:string) -> SocketParse {
+    let out=new SocketParse { ok:false, error:"", socket:blank_socket() };
+    let parts=raw.Split(":");
+    if (parts.Len()>2) { out.error="socket spec must be NAME@BONE[:dx,dy,dz]"; return out; }
+    let main=parts.Get(0).Trim();
+    if (main=="") { out.error="socket name or bone required"; return out; }
+    let at=main.Split("@");
+    var id=main; var bone=main;
+    if (at.Len()==2) {
+        id=at.Get(0).Trim(); bone=at.Get(1).Trim();
+    } else if (at.Len()>2) { out.error="socket spec must be NAME@BONE[:dx,dy,dz]"; return out; }
+    if (id=="" || bone=="") { out.error="socket requires name and bone"; return out; }
+    var ox=0.0; var oy=0.0; var oz=0.0;
+    if (parts.Len()==2) {
+        let coords=parts.Get(1).Split(",");
+        if (coords.Len()!=3) { out.error="socket offset must be dx,dy,dz"; return out; }
+        let nx=cv_number(coords.Get(0), "socket offset x");
+        if (!nx.ok) { out.error=nx.error; return out; }
+        let ny=cv_number(coords.Get(1), "socket offset y");
+        if (!ny.ok) { out.error=ny.error; return out; }
+        let nz=cv_number(coords.Get(2), "socket offset z");
+        if (!nz.ok) { out.error=nz.error; return out; }
+        ox=nx.value; oy=ny.value; oz=nz.value;
+    }
+    out.ok=true; out.socket=new SocketDef { id:id, bone:bone, ox:ox, oy:oy, oz:oz };
+    return out;
+}
+
+class WorldSel {
+    id: string;
+    kind: string;
+    bone: string;
+    ox: float64; oy: float64; oz: float64;
+}
+
+class KPoint {
+    frame: float64;
+    source: string;
+}
+
+fn push_kpoint_unique(list:List<KPoint>, frame:float64, source:string) -> List<KPoint> {
+    let out:List<KPoint> = List.New();
+    var seen=false;
+    for i in 0..list.Len() {
+        let kp=list.Get(i);
+        out.Push(new KPoint { frame:kp.frame, source:kp.source });
+        if (Math.Abs(kp.frame-frame)<1e-6 && kp.source==source) { seen=true; }
+    }
+    if (!seen) { out.Push(new KPoint { frame:frame, source:source }); }
+    return out;
+}
+
+fn sort_kpoints(list:List<KPoint>) -> List<KPoint> {
+    let out:List<KPoint> = List.New();
+    for i in 0..list.Len() { out.Push(new KPoint { frame:list.Get(i).frame, source:list.Get(i).source }); }
+    let n=out.Len();
+    for i in 0..n {
+        for k in 0..n-1-i {
+            if (out.Get(k).frame>out.Get(k+1).frame) {
+                let a=out.Get(k); let b=out.Get(k+1);
+                out.Set(k,b); out.Set(k+1,a);
+            }
+        }
+    }
+    return out;
+}
+
+fn timeline_key_points(doc:json, bone:string, skeleton:rig.Rig, rate:timeline.Rate) -> List<KPoint> {
+    var out:List<KPoint> = List.New();
+    let fps = rate.num as float64 / rate.den as float64;
+    if (Json.Has(doc,"tracks") && Json.Type(Json.Get(doc,"tracks"))=="array") {
+        let rows=Json.Get(doc,"tracks");
+        for i in 0..Json.Len(rows) {
+            let tr=Json.Get(rows,cv_at(i));
+            if (Json.Type(tr)!="object") { continue; }
+            if (cv_text(tr,"bone")!=bone) { continue; }
+            var id=cv_text(tr,"id"); if (id=="") { id="track"; }
+            if (Json.Has(tr,"keys") && Json.Type(Json.Get(tr,"keys"))=="array") {
+                let keys=Json.Get(tr,"keys");
+                for k in 0..Json.Len(keys) {
+                    let row=Json.Get(keys,cv_at(k));
+                    if (Json.Type(row)=="array" && Json.Len(row)>=1) {
+                        let fv=Json.Get(row,"[0]");
+                        let ty=Json.Type(fv);
+                        if (ty=="int" || ty=="float") {
+                            out=push_kpoint_unique(out,Json.AsF64(fv)*fps,"track:"+id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (Json.Has(doc,"strips") && Json.Type(Json.Get(doc,"strips"))=="array") {
+        let strips=Json.Get(doc,"strips");
+        let fpsf=fps;
+        var total=0;
+        for i in 0..Json.Len(strips) {
+            if (total>=8192) { break; }
+            let st=Json.Get(strips,cv_at(i));
+            if (Json.Type(st)!="object") { continue; }
+            let clipName=cv_text(st,"clip");
+            if (clipName=="") { continue; }
+            if (Json.Has(st,"mask")) {
+                let mask=Json.Get(st,"mask");
+                if (Json.Type(mask)=="array") {
+                    var has_bone=false;
+                    for k in 0..Json.Len(mask) { if (Json.Type(Json.Get(mask,cv_at(k)))=="string" && Json.AsString(Json.Get(mask,cv_at(k)))==bone) { has_bone=true; } }
+                    if (!has_bone) { continue; }
+                }
+            }
+            let start=cv_num(st,"start",0.0);
+            let dur=cv_num(st,"duration",-1.0);
+            if (dur<=0.0) { continue; }
+            out=push_kpoint_unique(out,start*fpsf,"strip:"+clipName+":start");
+            out=push_kpoint_unique(out,(start+dur)*fpsf,"strip:"+clipName+":end");
+            let source=anim.find(clipName);
+            if (source.name=="") { continue; }
+            let ret=anim.retarget(source,skeleton);
+            var tr_idx=-1;
+            for ti in 0..ret.tracks.Len() { if (ret.tracks.Get(ti).bone==bone) { tr_idx=ti; break; } }
+            if (tr_idx<0) { continue; }
+            let srcDur=ret.duration;
+            let offset=cv_num(st,"offset",0.0);
+            let limit=cv_num(st,"limit",srcDur);
+            let speed=cv_num(st,"speed",1.0);
+            if (!(speed>0.0)) { continue; }
+            var reverse=false;
+            if (Json.Has(st,"reverse") && Json.Type(Json.Get(st,"reverse"))=="bool") { reverse=Json.AsBool(Json.Get(st,"reverse")); }
+            var repeat=source.loop;
+            if (Json.Has(st,"repeat") && Json.Type(Json.Get(st,"repeat"))=="bool") { repeat=Json.AsBool(Json.Get(st,"repeat")); }
+            let span=limit-offset;
+            if (!(span>1e-9)) { continue; }
+            let keys=ret.tracks.Get(tr_idx).keys;
+            for ki in 0..keys.Len() {
+                let u=keys.Get(ki).u;
+                let stime=u*srcDur;
+                if (stime<offset-1e-7 || stime>limit+1e-7) { continue; }
+                var phase=stime-offset;
+                if (reverse) { phase=limit-stime; }
+                let local=phase/speed;
+                if (local>=-1e-7 && local<=dur+1e-7) {
+                    out=push_kpoint_unique(out,(start+local)*fpsf,"clip:"+clipName);
+                    total+=1;
+                }
+                if (repeat) {
+                    let cycle=span/speed;
+                    if (cycle>1e-7) {
+                        var kk=1;
+                        while (kk<64) {
+                            let l2=local+(kk as float64)*cycle;
+                            if (l2>dur+1e-7) { break; }
+                            if (l2>=0.0) { out=push_kpoint_unique(out,(start+l2)*fpsf,"clip:"+clipName+":repeat"); total+=1; }
+                            kk+=1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return sort_kpoints(out);
+}
+
+fn world_vec3(v:json) -> List<float64> {
+    let out:List<float64> = List.New();
+    if (Json.Type(v)!="array" || Json.Len(v)<3) { out.Push(0.0); out.Push(0.0); out.Push(0.0); return out; }
+    out.Push(Json.AsF64(Json.Get(v,"[0]"))); out.Push(Json.AsF64(Json.Get(v,"[1]"))); out.Push(Json.AsF64(Json.Get(v,"[2]")));
+    return out;
+}
+
+fn world_velocity_list(positions:json, times:List<float64>) -> json {
+    let out=Json.Array();
+    let n=Json.Len(positions);
+    for i in 0..n {
+        var x=0.0; var y=0.0; var z=0.0;
+        if (n>1) {
+            var a=i; var b=i;
+            if (i==0) { a=0; b=1; }
+            else if (i==n-1) { a=n-2; b=n-1; }
+            else { a=i-1; b=i+1; }
+            let dt=times.Get(b)-times.Get(a);
+            if (dt>1e-12) {
+                let pa=world_vec3(Json.Get(positions,cv_at(a)));
+                let pb=world_vec3(Json.Get(positions,cv_at(b)));
+                x=(pb.Get(0)-pa.Get(0))/dt;
+                y=(pb.Get(1)-pa.Get(1))/dt;
+                z=(pb.Get(2)-pa.Get(2))/dt;
+            }
+        }
+        Json.Push(out,cv_vec3(x,y,z));
+    }
+    return out;
+}
+
+fn world_speed_list(velocities:json) -> json {
+    let out=Json.Array();
+    for i in 0..Json.Len(velocities) {
+        let v=world_vec3(Json.Get(velocities,cv_at(i)));
+        Json.Push(out,Json.FromF64(Math.Sqrt(v.Get(0)*v.Get(0)+v.Get(1)*v.Get(1)+v.Get(2)*v.Get(2))));
+    }
+    return out;
+}
+
+fn world_point_at(skeleton:rig.Rig, clip:anim.Clip, bone:string, ox:float64, oy:float64, oz:float64, t:float64) -> json {
+    let bi=skeleton.index_of(bone);
+    if (bi<0) { return cv_vec3(0.0,0.0,0.0); }
+    let worlds=anim.pose_worlds(skeleton,clip,t);
+    let mat=anim.mat_at(worlds,bi);
+    let p=rig.mat_apply(mat,core.v3(ox,oy,oz));
+    return cv_vec3(p.x,p.y,p.z);
+}
+
+fn eval_curve_trajectory(args: List<string>) -> AnimToolOut {
+    let pos: List<string> = List.New();
+    var frames_raw=""; var has_frames=false;
+    var current_raw=""; var has_current=false;
+    var kind="humanoid"; var height=1800.0;
+    var before=1; var after=1;
+    let bones:List<string> = List.New();
+    let sockets:List<SocketDef> = List.New();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--frames") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --frames","usage: anim curve-trajectory INPUT.json [--frames JSON] [--json]",2 as int32); }
+            frames_raw=args.Get(i+1); has_frames=true; i+=2;
+        }
+        else if (a=="--frame") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --frame","single frame number",2 as int32); }
+            frames_raw="["+args.Get(i+1)+"]"; has_frames=true; i+=2;
+        }
+        else if (a=="--bone") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --bone","comma-separated bone names",2 as int32); }
+            let names=split_commas(args.Get(i+1));
+            for bi in 0..names.Len() { bones.Push(names.Get(bi)); }
+            i+=2;
+        }
+        else if (a=="--socket") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --socket","NAME@BONE[:dx,dy,dz]",2 as int32); }
+            let sp=parse_socket_spec(args.Get(i+1));
+            if (!sp.ok) { return tool_fail("E_USAGE",sp.error,"usage: --socket NAME@BONE[:dx,dy,dz]",2 as int32); }
+            sockets.Push(sp.socket); i+=2;
+        }
+        else if (a=="--onion" || a=="--onion-before" || a=="--onion-after") {
+            if (a=="--onion") { before=1; after=1; i+=1; }
+            else {
+                if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for "+a,"nonnegative integer frames",2 as int32); }
+                let n=cv_number(args.Get(i+1),a);
+                if (!n.ok || n.value!=Math.Floor(n.value) || n.value<0.0 || n.value>1024.0) { return tool_fail("E_USAGE",a+" must be an integer 0..1024","use a nonnegative frame count",2 as int32); }
+                if (a=="--onion-before") { before=n.value as int32; } else { after=n.value as int32; }
+                i+=2;
+            }
+        }
+        else if (a=="--current") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --current","current frame number",2 as int32); }
+            current_raw=args.Get(i+1); has_current=true; i+=2;
+        }
+        else if (a=="--rig") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --rig","humanoid|animal_humanoid",2 as int32); }
+            kind=args.Get(i+1); i+=2;
+        }
+        else if (a=="--height") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing value for --height","rest height in millimetres",2 as int32); }
+            let hn=cv_number(args.Get(i+1),"--height");
+            if (!hn.ok || !(hn.value>0.0)) { return tool_fail("E_USAGE","--height must be positive","use millimetres",2 as int32); }
+            height=hn.value; i+=2;
+        }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,"usage: anim curve-trajectory INPUT.json [--json]",2 as int32); }
+        else { pos.Push(a); i+=1; }
+    }
+    if (pos.Len()<1 || pos.Len()>2) {
+        return tool_fail("E_USAGE","curve-trajectory requires INPUT.json","usage: anim curve-trajectory INPUT.json [--frames JSON] [--json]",2 as int32);
+    }
+    if (pos.Len()==2 && !has_frames) { frames_raw=pos.Get(1); has_frames=true; }
+    if (before+after>1024) { return tool_fail("E_USAGE","onion window exceeds 1024 frames","use a smaller before/after count",2 as int32); }
+    let idoc=read_json_doc(pos.Get(0),"trajectory input");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable curve or timeline JSON file",fail_exit(idoc.code)); }
+    var current=0.0;
+    if (has_current) {
+        let cn=cv_number(current_raw,"--current");
+        if (!cn.ok) { return tool_fail("E_USAGE","--current must be numeric","use a frame number",2 as int32); }
+        current=cn.value;
+    }
+    let doc=idoc.doc;
+    if (Json.Type(doc)=="object" && Json.Has(doc,"channels") && Json.Type(Json.Get(doc,"channels"))=="array") {
+        let bad=curve.validate_curve(doc);
+        if (bad!="") { return tool_fail("E_INPUT","curve: "+bad,"provide a valid curve",1 as int32); }
+        var frames_src=Json.Null();
+        if (has_frames) {
+            let fd=parse_flag_json(frames_raw,"--frames");
+            if (!fd.ok) { return tool_fail(fd.code,fd.message,"pass numeric frames as inline JSON or a file",fail_exit(fd.code)); }
+            frames_src=fd.doc;
+        } else {
+            let summary=curve.dope_sheet_summary(doc);
+            let f0=Math.Floor(Json.AsF64(Json.Get(summary,"frame_start")));
+            let fe=Json.AsF64(Json.Get(summary,"frame_end"));
+            var f1=Math.Floor(fe); if (fe>f1) { f1+=1.0; }
+            let ob=Json.Object();
+            Json.Set(ob,"start",Json.FromF64(f0));
+            Json.Set(ob,"end",Json.FromF64(f1));
+            Json.Set(ob,"step",Json.FromF64(1.0));
+            frames_src=ob;
+        }
+        let tr=curve.trajectory_samples(doc,frames_src);
+        if (!Json.AsBool(Json.Get(tr,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(tr,"error")),"provide valid frames",1 as int32); }
+        let root=ok_report("vbuilder.curve-trajectory/1");
+        Json.Set(root,"mode",Json.FromString("curve"));
+        Json.Set(root,"fps",Json.Get(tr,"fps"));
+        Json.Set(root,"frame_count",Json.Get(tr,"frame_count"));
+        Json.Set(root,"frames",Json.Get(tr,"frames"));
+        Json.Set(root,"times",Json.Get(tr,"times"));
+        Json.Set(root,"channels",Json.Get(tr,"channels"));
+        Json.Set(root,"trajectories",Json.Get(tr,"trajectories"));
+        Json.Set(root,"samples",Json.Get(tr,"samples"));
+        let kp_all=Json.Array();
+        let trajs=Json.Get(tr,"trajectories");
+        for ti in 0..Json.Len(trajs) {
+            let trow=Json.Get(trajs,cv_at(ti));
+            let kps=Json.Get(trow,"key_positions");
+            for ki in 0..Json.Len(kps) {
+                let entry=Json.Parse(Json.Stringify(Json.Get(kps,cv_at(ki))));
+                Json.Set(entry,"id",Json.Get(trow,"id"));
+                Json.Push(kp_all,entry);
+            }
+        }
+        Json.Set(root,"key_positions",kp_all);
+        let onion=curve.onion_frames(doc,current,before,after);
+        if (Json.AsBool(Json.Get(onion,"ok"))) { Json.Set(root,"onion",onion); }
+        var text="curve-trajectory frames="+ToString(Json.AsI64(Json.Get(tr,"frame_count")))
+            +" trajectories="+ToString(Json.Len(trajs) as int64);
+        return tool_ok(root,text);
+    }
+    if (!rig.known_kind(kind)) { return tool_fail("E_USAGE","unknown rig kind "+kind,"humanoid|animal_humanoid",2 as int32); }
+    let skeleton=rig.by_kind(kind,height);
+    let seq=timeline.compile(Json.Stringify(doc),skeleton);
+    if (!seq.ok) { return tool_fail("E_INPUT","timeline: "+seq.error,"provide a valid vbuilder.timeline/1 document",1 as int32); }
+    if (bones.Len()==0 && sockets.Len()==0) {
+        return tool_fail("E_USAGE","curve-trajectory requires --bone or --socket for timeline input","select one or more bones/sockets to display",2 as int32);
+    }
+    let sels:List<WorldSel> = List.New();
+    let seen_ids:List<string> = List.New();
+    for bi in 0..bones.Len() {
+        let bname=bones.Get(bi);
+        if (skeleton.index_of(bname)<0) { return tool_fail("E_INPUT","unknown bone: "+bname,"use a bone name from the selected rig",1 as int32); }
+        if (seen_ids.Contains(bname)) { continue; }
+        seen_ids.Push(bname);
+        sels.Push(new WorldSel { id:bname, kind:"bone", bone:bname, ox:0.0, oy:0.0, oz:0.0 });
+    }
+    for si in 0..sockets.Len() {
+        let sd=sockets.Get(si);
+        if (skeleton.index_of(sd.bone)<0) { return tool_fail("E_INPUT","unknown socket bone: "+sd.bone,"use a bone name from the selected rig",1 as int32); }
+        if (seen_ids.Contains(sd.id)) { return tool_fail("E_INPUT","duplicate trajectory selection id: "+sd.id,"use unique bone and socket names",1 as int32); }
+        seen_ids.Push(sd.id);
+        sels.Push(new WorldSel { id:sd.id, kind:"socket", bone:sd.bone, ox:sd.ox, oy:sd.oy, oz:sd.oz });
+    }
+    var frames:List<float64> = List.New();
+    if (has_frames) {
+        let fd=parse_flag_json(frames_raw,"--frames");
+        if (!fd.ok) { return tool_fail(fd.code,fd.message,"pass numeric frames as inline JSON or a file",fail_exit(fd.code)); }
+        let fa=frames_from_doc(fd.doc);
+        if (!fa.ok) { return tool_fail("E_INPUT",fa.error,"provide numeric frames",1 as int32); }
+        for k in 0..Json.Len(fa.frames) { frames.Push(Json.AsF64(Json.Get(fa.frames,cv_at(k)))); }
+    } else {
+        for f in 0..(seq.frames+1) { frames.Push(f as float64); }
+    }
+    if (frames.Len()==0) { return tool_fail("E_INPUT","expected at least one frame","pass --frames with at least one frame",1 as int32); }
+    if (frames.Len()>100000) { return tool_fail("E_INPUT","trajectory sampling exceeds 100000 frames","pass a smaller --frames set",1 as int32); }
+    let rate=timeline.rate_of(seq);
+    let fpsf=rate.value();
+    let frames_json=Json.Array();
+    let times:List<float64> = List.New();
+    for fi in 0..frames.Len() {
+        let fv=frames.Get(fi);
+        Json.Push(frames_json,Json.FromF64(fv));
+        times.Push(fv/fpsf);
+    }
+    let items=Json.Array();
+    let flat_kp=Json.Array();
+    let ids_json=Json.Array();
+    for si in 0..sels.Len() {
+        let sel=sels.Get(si);
+        Json.Push(ids_json,Json.FromString(sel.id));
+        let positions=Json.Array();
+        for fi in 0..frames.Len() {
+            let p=world_point_at(skeleton,seq.clip,sel.bone,sel.ox,sel.oy,sel.oz,times.Get(fi));
+            Json.Push(positions,p);
+        }
+        let velocities=world_velocity_list(positions,times);
+        let speeds=world_speed_list(velocities);
+        let kpoints=timeline_key_points(doc,sel.bone,skeleton,rate);
+        let kp_json=Json.Array();
+        for ki in 0..kpoints.Len() {
+            let kp=kpoints.Get(ki);
+            let kt=kp.frame/fpsf;
+            let p=world_point_at(skeleton,seq.clip,sel.bone,sel.ox,sel.oy,sel.oz,kt);
+            let entry=Json.Object();
+            Json.Set(entry,"frame",Json.FromF64(kp.frame));
+            Json.Set(entry,"time",Json.FromF64(kt));
+            Json.Set(entry,"position",p);
+            Json.Set(entry,"source",Json.FromString(kp.source));
+            Json.Push(kp_json,entry);
+            let flat=Json.Parse(Json.Stringify(entry));
+            Json.Set(flat,"id",Json.FromString(sel.id));
+            Json.Set(flat,"kind",Json.FromString(sel.kind));
+            Json.Set(flat,"bone",Json.FromString(sel.bone));
+            Json.Push(flat_kp,flat);
+        }
+        let item=Json.Object();
+        Json.Set(item,"id",Json.FromString(sel.id));
+        Json.Set(item,"kind",Json.FromString(sel.kind));
+        Json.Set(item,"bone",Json.FromString(sel.bone));
+        Json.Set(item,"offset",cv_vec3(sel.ox,sel.oy,sel.oz));
+        Json.Set(item,"positions",positions);
+        Json.Set(item,"velocities",velocities);
+        Json.Set(item,"speeds",speeds);
+        Json.Set(item,"key_positions",kp_json);
+        Json.Push(items,item);
+    }
+    if (!has_current) { current=frames.Get(0); }
+    let onion_rows=Json.Array();
+    let total_onion=before+after+1;
+    for k in 0..total_onion {
+        let offset=k-before;
+        let of=current+(offset as float64);
+        let ot=of/fpsf;
+        let row=Json.Object();
+        Json.Set(row,"offset",Json.FromI64(offset as int64));
+        Json.Set(row,"frame",Json.FromF64(of));
+        Json.Set(row,"time",Json.FromF64(ot));
+        Json.Set(row,"before",Json.FromBool(offset<0));
+        Json.Set(row,"after",Json.FromBool(offset>0));
+        Json.Set(row,"current",Json.FromBool(offset==0));
+        let p_rows=Json.Array();
+        for si in 0..sels.Len() {
+            let sel=sels.Get(si);
+            let p=world_point_at(skeleton,seq.clip,sel.bone,sel.ox,sel.oy,sel.oz,ot);
+            let entry=Json.Object();
+            Json.Set(entry,"id",Json.FromString(sel.id));
+            Json.Set(entry,"kind",Json.FromString(sel.kind));
+            Json.Set(entry,"bone",Json.FromString(sel.bone));
+            Json.Set(entry,"value",p);
+            Json.Push(p_rows,entry);
+        }
+        Json.Set(row,"positions",p_rows);
+        Json.Push(onion_rows,row);
+    }
+    let onion=Json.Object();
+    Json.Set(onion,"ok",Json.FromBool(true));
+    Json.Set(onion,"current_frame",Json.FromF64(current));
+    Json.Set(onion,"current_time",Json.FromF64(current/fpsf));
+    Json.Set(onion,"before",Json.FromI64(before as int64));
+    Json.Set(onion,"after",Json.FromI64(after as int64));
+    Json.Set(onion,"frame_count",Json.FromI64(total_onion as int64));
+    Json.Set(onion,"frames",onion_rows);
+    let root=ok_report("vbuilder.curve-trajectory/1");
+    Json.Set(root,"mode",Json.FromString("world"));
+    let fps_obj=Json.Object();
+    Json.Set(fps_obj,"num",Json.FromI64(rate.num as int64));
+    Json.Set(fps_obj,"den",Json.FromI64(rate.den as int64));
+    Json.Set(fps_obj,"fps",Json.FromF64(fpsf));
+    Json.Set(root,"fps",fps_obj);
+    Json.Set(root,"rig",Json.FromString(kind));
+    Json.Set(root,"height",Json.FromF64(height));
+    Json.Set(root,"frame_count",Json.FromI64(frames.Len() as int64));
+    Json.Set(root,"frames",frames_json);
+    let times_json=Json.Array();
+    for i2 in 0..times.Len() { Json.Push(times_json,Json.FromF64(times.Get(i2))); }
+    Json.Set(root,"times",times_json);
+    Json.Set(root,"selected",ids_json);
+    Json.Set(root,"items",items);
+    Json.Set(root,"key_positions",flat_kp);
+    Json.Set(root,"onion",onion);
+    var text="curve-trajectory world items="+ToString(sels.Len() as int64)
+        +" frames="+ToString(frames.Len() as int64)
+        +" keys="+ToString(Json.Len(flat_kp) as int64);
+    return tool_ok(root,text);
+}
+
+fn parse_rate_arg(raw: string) -> timeline.Rate {
+    var num_s = raw; var den_s = "1";
+    let slash = raw.IndexOf("/");
+    if (slash >= 0) { num_s = raw.Substr(0, slash); den_s = raw.Substr(slash + 1, raw.Len() - slash - 1); }
+    let nf = parse_num(num_s); let df = parse_num(den_s);
+    if (nf != Math.Floor(nf) || df != Math.Floor(df)) { return new timeline.Rate { num: 0, den: 1 }; }
+    let n = nf as int32; let d = df as int32;
+    if (d < 1 || d > 1001 || n < 1 || n > 120000 || n > 120 * d || n < d) { return new timeline.Rate { num: 0, den: 1 }; }
+    return new timeline.Rate { num: n, den: d };
+}
+
+fn eval_retarget_scale(args: List<string>) -> AnimToolOut {
+    let hint = "usage: anim retarget-scale --anim CLIP --from-height MM --to-height MM [--from KIND --to KIND --options JSON_OR_FILE --json]";
+    var anim_name = ""; var from_h = 1800.0; var to_h = 1000.0;
+    var from_kind = "humanoid"; var to_kind = "humanoid"; var opts_raw = ""; var has_opts = false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { i += 1; }
+        else if (a == "--anim") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --anim value", hint, 2 as int32); }
+            anim_name = args.Get(i + 1); i += 2;
+        } else if (a == "--from-height") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --from-height value", hint, 2 as int32); }
+            from_h = parse_num(args.Get(i + 1)); i += 2;
+        } else if (a == "--to-height") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --to-height value", hint, 2 as int32); }
+            to_h = parse_num(args.Get(i + 1)); i += 2;
+        } else if (a == "--from") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --from value", hint, 2 as int32); }
+            from_kind = args.Get(i + 1); i += 2;
+        } else if (a == "--to") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --to value", hint, 2 as int32); }
+            to_kind = args.Get(i + 1); i += 2;
+        } else if (a == "--options") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --options value", hint, 2 as int32); }
+            opts_raw = args.Get(i + 1); has_opts = true; i += 2;
+        } else { return tool_fail("E_USAGE", "unknown flag " + a, hint, 2 as int32); }
+    }
+    if (anim_name == "") { return tool_fail("E_USAGE", "missing --anim CLIP", hint, 2 as int32); }
+    if (!rig.known_kind(from_kind) || !rig.known_kind(to_kind)) { return tool_fail("E_USAGE", "unknown rig kind", "humanoid|animal_humanoid", 2 as int32); }
+    if (!(from_h > 0) || !(to_h > 0)) { return tool_fail("E_USAGE", "heights must be positive millimetres", hint, 2 as int32); }
+    let c = anim.find(anim_name);
+    if (c.name == "") { return tool_fail("E_USAGE", "unknown animation " + anim_name, "run vbuilder-cli anim names", 2 as int32); }
+    var opts = Json.Object();
+    if (has_opts) {
+        let parsed = parse_flag_json(opts_raw, "--options");
+        if (!parsed.ok) { return tool_fail(parsed.code, parsed.message, "pass an inline JSON object or a file", fail_exit(parsed.code)); }
+        opts = parsed.doc;
+    }
+    let src_rig = rig.by_kind(from_kind, from_h);
+    let dst_rig = rig.by_kind(to_kind, to_h);
+    let result = anim.retarget_scale(c, src_rig, dst_rig, opts);
+    if (!result.ok) { return tool_fail("E_INPUT", result.error, "check overrides, contacts and rig bone names", 1 as int32); }
+    let root = ok_report("vbuilder.retarget-scale/1");
+    Json.Set(root, "clip", Json.FromString(anim_name));
+    Json.Set(root, "report", result.report);
+    Json.Set(root, "metadata", anim.metadata(result.clip));
+    let text = "retargeted " + anim_name + " " + ToString(from_h) + " -> " + ToString(to_h)
+        + " hand_error=" + ToString(Json.AsF64(Json.Get(result.report, "hand_error")))
+        + " foot_error=" + ToString(Json.AsF64(Json.Get(result.report, "foot_error")));
+    return tool_ok(root, text);
+}
+
+fn eval_motion_meta(args: List<string>) -> AnimToolOut {
+    let hint = "usage: anim motion-meta [--clip NAME[,NAME] | --all] [--dedup] [--preview START,END --bake-fps N|N/D --json]";
+    var clips_arg = ""; var all = false; var dedup = false; var has_preview = false; var preview_raw = "";
+    var has_bake = false; var bake_raw = "";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { i += 1; }
+        else if (a == "--all") { all = true; i += 1; }
+        else if (a == "--dedup") { dedup = true; i += 1; }
+        else if (a == "--clip") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --clip value", hint, 2 as int32); }
+            clips_arg = args.Get(i + 1); i += 2;
+        } else if (a == "--preview") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --preview START,END", hint, 2 as int32); }
+            preview_raw = args.Get(i + 1); has_preview = true; i += 2;
+        } else if (a == "--bake-fps") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --bake-fps value", hint, 2 as int32); }
+            bake_raw = args.Get(i + 1); has_bake = true; i += 2;
+        } else { return tool_fail("E_USAGE", "unknown flag " + a, hint, 2 as int32); }
+    }
+    let lib = anim.library();
+    let selected: List<anim.Clip> = List.New();
+    if (clips_arg == "" || all) {
+        for i2 in 0..lib.Len() { selected.Push(lib.Get(i2)); }
+    } else {
+        let names = split_commas(clips_arg);
+        for ni in 0..names.Len() {
+            let nm = names.Get(ni); var found = false;
+            for j2 in 0..lib.Len() { if (lib.Get(j2).name == nm) { selected.Push(lib.Get(j2)); found = true; break; } }
+            if (!found) { return tool_fail("E_USAGE", "unknown animation " + nm, "run vbuilder-cli anim names", 2 as int32); }
+        }
+    }
+    let root = ok_report("vbuilder.motion-meta/1");
+    let rows = Json.Array();
+    for k in 0..selected.Len() { Json.Push(rows, anim.metadata(selected.Get(k))); }
+    Json.Set(root, "clips", rows);
+    Json.Set(root, "count", Json.FromI64(selected.Len() as int64));
+    if (dedup || selected.Len() > 1) { Json.Set(root, "dedup", anim.dedup(selected)); }
+    if (has_preview) {
+        if (selected.Len() != 1) { return tool_fail("E_USAGE", "--preview needs exactly one selected clip", hint, 2 as int32); }
+        let parts = split_commas(preview_raw);
+        if (parts.Len() != 2) { return tool_fail("E_USAGE", "--preview expects START,END seconds", hint, 2 as int32); }
+        let st = parse_num(parts.Get(0)); let en = parse_num(parts.Get(1));
+        Json.Set(root, "preview", anim.preview_meta(selected.Get(0), st, en));
+    }
+    if (has_bake) {
+        if (selected.Len() != 1) { return tool_fail("E_USAGE", "--bake-fps needs exactly one selected clip", hint, 2 as int32); }
+        let rt = parse_rate_arg(bake_raw);
+        if (rt.num < 1) { return tool_fail("E_USAGE", "--bake-fps must be 1..120 as N or N/D", hint, 2 as int32); }
+        Json.Set(root, "bake", anim.bake_meta(selected.Get(0), rt.num, rt.den));
+    }
+    let text = "motion metadata: " + ToString(selected.Len() as int64) + " clip(s)";
+    return tool_ok(root, text);
+}
+
+fn eval_fps_convert(args: List<string>) -> AnimToolOut {
+    let hint = "usage: anim fps-convert INPUT.timeline.json --fps N|N/D -o NEW.timeline.json [--json]";
+    var src = ""; var out = ""; var fps_raw = ""; var has_fps = false;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a == "--json") { i += 1; }
+        else if (a == "--fps") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing --fps value", hint, 2 as int32); }
+            fps_raw = args.Get(i + 1); has_fps = true; i += 2;
+        } else if (a == "--out" || a == "-o") {
+            if (i + 1 >= args.Len()) { return tool_fail("E_USAGE", "missing output path", hint, 2 as int32); }
+            out = args.Get(i + 1); i += 2;
+        } else if (a.StartsWith("-")) { return tool_fail("E_USAGE", "unknown flag " + a, hint, 2 as int32); }
+        else {
+            if (src != "") { return tool_fail("E_USAGE", "unexpected argument " + a, hint, 2 as int32); }
+            src = a; i += 1;
+        }
+    }
+    if (src == "") { return tool_fail("E_USAGE", "missing input timeline", hint, 2 as int32); }
+    if (!has_fps) { return tool_fail("E_USAGE", "missing --fps", hint, 2 as int32); }
+    if (out == "") { return tool_fail("E_USAGE", "missing -o NEW.timeline.json", hint, 2 as int32); }
+    if (!fsutil.ends_with(out.ToLower(), ".timeline.json")) { return tool_fail("E_USAGE", "output must be a .timeline.json path", hint, 2 as int32); }
+    if (fsutil.exists(out)) { return tool_fail("E_EXISTS", "refusing to replace existing output: " + out, "choose a new .timeline.json path", 1 as int32); }
+    let rt = parse_rate_arg(fps_raw);
+    if (rt.num < 1) { return tool_fail("E_USAGE", "--fps must be 1..120 as N or N/D", "for example --fps 24 or --fps 24000/1001", 2 as int32); }
+    let rec = fsutil.read_text_record(src);
+    if (!rec.ok) { return tool_fail("E_READ", "cannot read " + src, "pass an existing timeline JSON file", 1 as int32); }
+    let conv = timeline.convert_fps(rec.data, rt.num, rt.den);
+    if (!conv.ok) { return tool_fail("E_INPUT", "timeline: " + conv.error, "pass a valid vbuilder.timeline/1 document", 1 as int32); }
+    fsutil.ensure_parent(out);
+    fsutil.write_text(out, conv.text + "\n");
+    let back = fsutil.read_text_record(out);
+    if (!back.ok || back.data != conv.text + "\n") { return tool_fail("E_WRITE", "timeline readback differed from written bytes: " + out, "choose a writable new path", 1 as int32); }
+    let root = ok_report("vbuilder.timeline-fps/1");
+    Json.Set(root, "source", Json.FromString(src));
+    Json.Set(root, "output", Json.FromString(out));
+    Json.Set(root, "frames", Json.FromI64(conv.frames as int64));
+    Json.Set(root, "fps_num", Json.FromI64(conv.num as int64));
+    Json.Set(root, "fps_den", Json.FromI64(conv.den as int64));
+    Json.Set(root, "adjusted", Json.FromBool(conv.adjusted));
+    Json.Set(root, "bytes", Json.FromI64(conv.text.Len() as int64));
+    let text = "converted " + src + " -> " + out + ": frames=" + ToString(conv.frames) + " fps=" + ToString(conv.num) + "/" + ToString(conv.den);
+    return tool_ok(root, text);
+}
+
+fn eval_int_flag(raw:string, label:string, lo:int32, hi:int32) -> CvNumArg {
+    let n=cv_number(raw,label);
+    if (!n.ok || n.value!=Math.Floor(n.value) || n.value<lo as float64 || n.value>hi as float64) {
+        return new CvNumArg { ok:false, value:0.0, error:label+" must be an integer in range" };
+    }
+    return n;
+}
+
+fn eval_blend_params(raw:string, has:bool) -> JsonDoc {
+    if (!has) { return new JsonDoc { ok:true, code:"", message:"", doc:Json.Object() }; }
+    return parse_flag_json(raw,"--params");
+}
+
+fn eval_blend_triggers(raw:string, has_raw:bool, triggers:List<string>) -> JsonDoc {
+    if (has_raw) { return parse_flag_json(raw,"--triggers"); }
+    let arr=Json.Array();
+    for i in 0..triggers.Len() { Json.Push(arr,Json.FromString(triggers.Get(i))); }
+    return new JsonDoc { ok:true, code:"", message:"", doc:arr };
+}
+
+fn eval_blend_preview(args: List<string>) -> AnimToolOut {
+    let hint="usage: anim blend-preview INPUT.json [--space NAME --params JSON] [--state NAME] [--frame N] [--time T] [--elapsed N] [--trigger NAME ...] [--json]";
+    var src=""; var space=""; var state=""; var frame=0; var elapsed=0; var time=0.0;
+    var params_raw=""; var has_params=false; var triggers_raw=""; var has_triggers=false;
+    let triggers:List<string> = List.New();
+    var i: int32=0;
+    while (i<args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--space") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --space value",hint,2 as int32); }
+            space=args.Get(i+1); i+=2;
+        } else if (a=="--state") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --state value",hint,2 as int32); }
+            state=args.Get(i+1); i+=2;
+        } else if (a=="--params") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --params value",hint,2 as int32); }
+            params_raw=args.Get(i+1); has_params=true; i+=2;
+        } else if (a=="--triggers") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --triggers value",hint,2 as int32); }
+            triggers_raw=args.Get(i+1); has_triggers=true; i+=2;
+        } else if (a=="--trigger") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --trigger value",hint,2 as int32); }
+            triggers.Push(args.Get(i+1)); i+=2;
+        } else if (a=="--frame") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --frame value",hint,2 as int32); }
+            let n=eval_int_flag(args.Get(i+1),"--frame",0,1000000);
+            if (!n.ok) { return tool_fail("E_USAGE","--frame must be an integer 0..1000000",hint,2 as int32); }
+            frame=n.value as int32; i+=2;
+        } else if (a=="--elapsed") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --elapsed value",hint,2 as int32); }
+            let n=eval_int_flag(args.Get(i+1),"--elapsed",0,1000000);
+            if (!n.ok) { return tool_fail("E_USAGE","--elapsed must be an integer 0..1000000",hint,2 as int32); }
+            elapsed=n.value as int32; i+=2;
+        } else if (a=="--time") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --time value",hint,2 as int32); }
+            let n=cv_number(args.Get(i+1),"--time");
+            if (!n.ok) { return tool_fail("E_USAGE","--time must be numeric",hint,2 as int32); }
+            time=n.value; i+=2;
+        } else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,hint,2 as int32); }
+        else {
+            if (src!="") { return tool_fail("E_USAGE","unexpected argument "+a,hint,2 as int32); }
+            src=a; i+=1;
+        }
+    }
+    if (src=="") { return tool_fail("E_USAGE","missing motion-blend document",hint,2 as int32); }
+    let idoc=read_json_doc(src,"motion-blend document");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable vbuilder.motion-blend/1 JSON file",fail_exit(idoc.code)); }
+    let doc=idoc.doc;
+    let err=mb.validate(doc);
+    if (err!="") { return tool_fail("E_INPUT","motion-blend: "+err,"provide a valid vbuilder.motion-blend/1 document",1 as int32); }
+    let pd=eval_blend_params(params_raw,has_params);
+    if (!pd.ok) { return tool_fail(pd.code,pd.message,"pass --params as inline JSON object or file",fail_exit(pd.code)); }
+    let td=eval_blend_triggers(triggers_raw,has_triggers,triggers);
+    if (!td.ok) { return tool_fail(td.code,td.message,"pass --triggers as inline JSON or file",fail_exit(td.code)); }
+    let pnl=mb.panel(doc,state,frame,pd.doc,td.doc,elapsed,space,time);
+    if (!Json.AsBool(Json.Get(pnl,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(pnl,"error")),"check state, space, params and triggers",1 as int32);
+    }
+    let root=ok_report("vbuilder.anim.blend-preview/1");
+    Json.Set(root,"source",Json.FromString(src));
+    Json.Set(root,"valid",Json.FromBool(true));
+    Json.Set(root,"space",Json.FromString(space));
+    Json.Set(root,"time",Json.FromF64(time));
+    Json.Set(root,"params",pd.doc);
+    Json.Set(root,"triggers",td.doc);
+    Json.Set(root,"panel",pnl);
+    Json.Set(root,"step",Json.Get(pnl,"step"));
+    Json.Set(root,"sample",Json.Get(pnl,"sample"));
+    Json.Set(root,"events",Json.Get(pnl,"events"));
+    Json.Set(root,"adaptation",Json.Get(pnl,"adaptation"));
+    Json.Set(root,"interactions",Json.Get(pnl,"interactions"));
+    let has_sample=Json.Type(Json.Get(root,"sample"))=="object";
+    let root_step=Json.Get(root,"step");
+    var state_name=Json.AsString(Json.Get(root_step,"state"));
+    let next_state=Json.AsString(Json.Get(root_step,"next_state"));
+    var text="blend-preview "+src+" state="+state_name+" next="+next_state;
+    if (space!="") { text+=" space="+space+" t="+ToString(time); }
+    if (!has_sample && space!="") { text+=" sample=unavailable"; }
+    return tool_ok(root,text);
+}
+
+fn eval_state_step(args: List<string>) -> AnimToolOut {
+    let hint="usage: anim state-step INPUT.json --state NAME [--frame N] [--elapsed N] [--params JSON] [--trigger NAME ...] [--json]";
+    var src=""; var state=""; var frame=0; var elapsed=0;
+    var params_raw=""; var has_params=false; var triggers_raw=""; var has_triggers=false;
+    let triggers:List<string> = List.New();
+    var i: int32=0;
+    while (i<args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--state") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --state value",hint,2 as int32); }
+            state=args.Get(i+1); i+=2;
+        } else if (a=="--frame") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --frame value",hint,2 as int32); }
+            let n=eval_int_flag(args.Get(i+1),"--frame",0,1000000);
+            if (!n.ok) { return tool_fail("E_USAGE","--frame must be an integer 0..1000000",hint,2 as int32); }
+            frame=n.value as int32; i+=2;
+        } else if (a=="--elapsed") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --elapsed value",hint,2 as int32); }
+            let n=eval_int_flag(args.Get(i+1),"--elapsed",0,1000000);
+            if (!n.ok) { return tool_fail("E_USAGE","--elapsed must be an integer 0..1000000",hint,2 as int32); }
+            elapsed=n.value as int32; i+=2;
+        } else if (a=="--params") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --params value",hint,2 as int32); }
+            params_raw=args.Get(i+1); has_params=true; i+=2;
+        } else if (a=="--triggers") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --triggers value",hint,2 as int32); }
+            triggers_raw=args.Get(i+1); has_triggers=true; i+=2;
+        } else if (a=="--trigger") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --trigger value",hint,2 as int32); }
+            triggers.Push(args.Get(i+1)); i+=2;
+        } else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,hint,2 as int32); }
+        else {
+            if (src!="") { return tool_fail("E_USAGE","unexpected argument "+a,hint,2 as int32); }
+            src=a; i+=1;
+        }
+    }
+    if (src=="") { return tool_fail("E_USAGE","missing motion-blend document",hint,2 as int32); }
+    if (state=="") { return tool_fail("E_USAGE","missing --state NAME",hint,2 as int32); }
+    let idoc=read_json_doc(src,"motion-blend document");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable vbuilder.motion-blend/1 JSON file",fail_exit(idoc.code)); }
+    let doc=idoc.doc;
+    let err=mb.validate(doc);
+    if (err!="") { return tool_fail("E_INPUT","motion-blend: "+err,"provide a valid vbuilder.motion-blend/1 document",1 as int32); }
+    let pd=eval_blend_params(params_raw,has_params);
+    if (!pd.ok) { return tool_fail(pd.code,pd.message,"pass --params as inline JSON object or file",fail_exit(pd.code)); }
+    let td=eval_blend_triggers(triggers_raw,has_triggers,triggers);
+    if (!td.ok) { return tool_fail(td.code,td.message,"pass --triggers as inline JSON or file",fail_exit(td.code)); }
+    let step=mb.machine_step(doc,state,frame,pd.doc,td.doc,elapsed);
+    if (!Json.AsBool(Json.Get(step,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(step,"error")),"check state, params and triggers",1 as int32);
+    }
+    let root=ok_report("vbuilder.anim.state-step/1");
+    Json.Set(root,"source",Json.FromString(src));
+    Json.Set(root,"state",Json.FromString(state));
+    Json.Set(root,"frame",Json.FromI64(frame as int64));
+    Json.Set(root,"requested_elapsed_frames",Json.FromI64(elapsed as int64));
+    Json.Set(root,"params",pd.doc);
+    Json.Set(root,"triggers",td.doc);
+    Json.Set(root,"step",step);
+    Json.Set(root,"next_state",Json.Get(step,"next_state"));
+    Json.Set(root,"previous_state",Json.Get(step,"previous_state"));
+    Json.Set(root,"transitioned",Json.Get(step,"transitioned"));
+    Json.Set(root,"progress",Json.Get(step,"progress"));
+    Json.Set(root,"blend_weight",Json.Get(step,"blend_weight"));
+    Json.Set(root,"blend",Json.Get(step,"blend"));
+    Json.Set(root,"fired",Json.Get(step,"fired"));
+    Json.Set(root,"events",Json.Get(step,"events"));
+    Json.Set(root,"event_count",Json.Get(step,"event_count"));
+    Json.Set(root,"elapsed_frames",Json.Get(step,"elapsed_frames"));
+    let next_state=Json.AsString(Json.Get(step,"next_state"));
+    let text="state-step "+src+" "+state+" -> "+next_state+" events="+ToString(Json.AsI64(Json.Get(step,"event_count")));
+    return tool_ok(root,text);
+}
+
+fn eval_blend_export(args: List<string>) -> AnimToolOut {
+    let hint="usage: anim blend-export INPUT.json [-o OUT.json] [--json]";
+    var src=""; var out="";
+    var i: int32=0;
+    while (i<args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="-o" || a=="--out") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing output path",hint,2 as int32); }
+            out=args.Get(i+1); i+=2;
+        } else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,hint,2 as int32); }
+        else {
+            if (src!="") { return tool_fail("E_USAGE","unexpected argument "+a,hint,2 as int32); }
+            src=a; i+=1;
+        }
+    }
+    if (src=="") { return tool_fail("E_USAGE","missing motion-blend document",hint,2 as int32); }
+    let idoc=read_json_doc(src,"motion-blend document");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable vbuilder.motion-blend/1 JSON file",fail_exit(idoc.code)); }
+    let exported=mb.export_runtime(idoc.doc);
+    if (!Json.AsBool(Json.Get(exported,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(exported,"error")),"provide a valid vbuilder.motion-blend/1 document",1 as int32);
+    }
+    var written="";
+    if (out!="") {
+        fsutil.ensure_parent(out);
+        let text=Json.Pretty(exported)+"\n";
+        fsutil.write_text(out,text);
+        let back=fsutil.read_text_record(out);
+        if (!back.ok || back.data!=text) { return tool_fail("E_WRITE","export readback differed: "+out,"choose a writable path",1 as int32); }
+        written=out;
+    }
+    let root=ok_report("vbuilder.anim.blend-export/1");
+    Json.Set(root,"source",Json.FromString(src));
+    Json.Set(root,"written",Json.FromString(written));
+    Json.Set(root,"export",exported);
+    Json.Set(root,"adaptation",Json.Get(exported,"adaptation"));
+    let text="blend-export "+src+" states="+ToString(Json.Len(Json.Get(exported,"states")))
+        +" transitions="+ToString(Json.Len(Json.Get(exported,"transitions")));
+    return tool_ok(root,text);
+}
+
+fn eval_event_track(args: List<string>) -> AnimToolOut {
+    let hint="usage: anim event-track INPUT.json [--frame N] [--json]";
+    var src=""; var has_frame=false; var frame=0;
+    var i: int32=0;
+    while (i<args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--frame") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --frame value",hint,2 as int32); }
+            let n=eval_int_flag(args.Get(i+1),"--frame",0,1000000);
+            if (!n.ok) { return tool_fail("E_USAGE","--frame must be an integer 0..1000000",hint,2 as int32); }
+            frame=n.value as int32; has_frame=true; i+=2;
+        } else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,hint,2 as int32); }
+        else {
+            if (src!="") { return tool_fail("E_USAGE","unexpected argument "+a,hint,2 as int32); }
+            src=a; i+=1;
+        }
+    }
+    if (src=="") { return tool_fail("E_USAGE","missing motion-blend document",hint,2 as int32); }
+    let idoc=read_json_doc(src,"motion-blend document");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable vbuilder.motion-blend/1 JSON file",fail_exit(idoc.code)); }
+    let track=mb.event_track(idoc.doc);
+    if (!Json.AsBool(Json.Get(track,"ok"))) {
+        return tool_fail("E_INPUT",Json.AsString(Json.Get(track,"error")),"provide a valid vbuilder.motion-blend/1 document",1 as int32);
+    }
+    let root=ok_report("vbuilder.anim.event-track/1");
+    Json.Set(root,"source",Json.FromString(src));
+    Json.Set(root,"event_track",track);
+    Json.Set(root,"ranges",Json.Get(track,"ranges"));
+    Json.Set(root,"counts",Json.Get(track,"counts"));
+    Json.Set(root,"total_events",Json.Get(track,"total_events"));
+    if (has_frame) {
+        let prev=mb.event_preview(idoc.doc,frame);
+        Json.Set(root,"frame",Json.FromI64(frame as int64));
+        Json.Set(root,"preview",prev);
+        Json.Set(root,"active",Json.Get(prev,"active"));
+        Json.Set(root,"active_count",Json.Get(prev,"active_count"));
+    }
+    let text="event-track "+src+" total="+ToString(Json.AsI64(Json.Get(track,"total_events")));
+    return tool_ok(root,text);
+}
+
+fn eval_vec3_flag(raw:string, label:string) -> CvNumArg {
+    let parts=split_commas(raw);
+    if (parts.Len()!=3) { return new CvNumArg { ok:false, value:0.0, error:label+" expects X,Y,Z" }; }
+    let x=cv_number(parts.Get(0),label);
+    let y=cv_number(parts.Get(1),label);
+    let z=cv_number(parts.Get(2),label);
+    if (!x.ok || !y.ok || !z.ok) { return new CvNumArg { ok:false, value:0.0, error:label+" expects numeric X,Y,Z" }; }
+    return new CvNumArg { ok:true, value:x.value, error:"" };
+}
+
+fn eval_vec3_json(raw:string, label:string) -> JsonDoc {
+    let parts=split_commas(raw);
+    if (parts.Len()!=3) { return new JsonDoc { ok:false, code:"E_USAGE", message:label+" expects X,Y,Z", doc:Json.Null() }; }
+    var vals:List<string> = List.New();
+    for i in 0..3 {
+        let n=cv_number(parts.Get(i),label);
+        if (!n.ok) { return new JsonDoc { ok:false, code:"E_USAGE", message:label+" expects numeric X,Y,Z", doc:Json.Null() }; }
+    }
+    let arr=Json.Array();
+    for i in 0..3 {
+        let n=cv_number(parts.Get(i),label);
+        if (n.ok) { Json.Push(arr,Json.FromF64(n.value)); }
+    }
+    return new JsonDoc { ok:true, code:"", message:"", doc:arr };
+}
+
+fn eval_interaction_sync(args: List<string>) -> AnimToolOut {
+    let hint="usage: anim interaction-sync INPUT.json --id ID [--frame-offset N] [--offset-b X,Y,Z] [--contact-offset NAME:X,Y,Z] [--apply-suggested] [--json]";
+    var src=""; var id="";
+    var has_fo=false; var fo_raw="";
+    var has_ob=false; var ob_raw="";
+    var has_co=false; var co_raw="";
+    var apply_suggested=false;
+    var i: int32=0;
+    while (i<args.Len()) {
+        let a=args.Get(i);
+        if (a=="--json") { i+=1; }
+        else if (a=="--id" || a=="--interaction") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing interaction id",hint,2 as int32); }
+            id=args.Get(i+1); i+=2;
+        } else if (a=="--frame-offset") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --frame-offset value",hint,2 as int32); }
+            fo_raw=args.Get(i+1); has_fo=true; i+=2;
+        } else if (a=="--offset-b") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --offset-b value",hint,2 as int32); }
+            ob_raw=args.Get(i+1); has_ob=true; i+=2;
+        } else if (a=="--contact-offset") {
+            if (i+1>=args.Len()) { return tool_fail("E_USAGE","missing --contact-offset value",hint,2 as int32); }
+            co_raw=args.Get(i+1); has_co=true; i+=2;
+        } else if (a=="--apply-suggested") { apply_suggested=true; i+=1; }
+        else if (a.StartsWith("-")) { return tool_fail("E_USAGE","unknown flag "+a,hint,2 as int32); }
+        else {
+            if (src!="") { return tool_fail("E_USAGE","unexpected argument "+a,hint,2 as int32); }
+            src=a; i+=1;
+        }
+    }
+    if (src=="") { return tool_fail("E_USAGE","missing motion-blend document",hint,2 as int32); }
+    if (id=="") { return tool_fail("E_USAGE","missing --id ID",hint,2 as int32); }
+    let idoc=read_json_doc(src,"motion-blend document");
+    if (!idoc.ok) { return tool_fail(idoc.code,idoc.message,"pass a readable vbuilder.motion-blend/1 JSON file",fail_exit(idoc.code)); }
+    var doc=idoc.doc;
+    let err=mb.validate(doc);
+    if (err!="") { return tool_fail("E_INPUT","motion-blend: "+err,"provide a valid vbuilder.motion-blend/1 document",1 as int32); }
+    var edited=false;
+    if (has_fo) {
+        let n=eval_int_flag(fo_raw,"--frame-offset",-100000,100000);
+        if (!n.ok) { return tool_fail("E_USAGE","--frame-offset must be an integer",hint,2 as int32); }
+        let op=Json.Object(); Json.Set(op,"action",Json.FromString("frame_offset")); Json.Set(op,"value",Json.FromI64(n.value as int64));
+        let res=mb.interaction_edit(doc,id,op);
+        if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check interaction id and offset",1 as int32); }
+        doc=Json.Get(res,"doc"); edited=true;
+    }
+    if (has_ob) {
+        let vd=eval_vec3_json(ob_raw,"--offset-b");
+        if (!vd.ok) { return tool_fail("E_USAGE",vd.message,hint,2 as int32); }
+        let op=Json.Object(); Json.Set(op,"action",Json.FromString("offset_b")); Json.Set(op,"value",vd.doc);
+        let res=mb.interaction_edit(doc,id,op);
+        if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check interaction id and offset_b",1 as int32); }
+        doc=Json.Get(res,"doc"); edited=true;
+    }
+    if (has_co) {
+        let colon=co_raw.IndexOf(":");
+        if (colon<=0) { return tool_fail("E_USAGE","--contact-offset expects NAME:X,Y,Z",hint,2 as int32); }
+        let contact=co_raw.Substr(0,colon); let vec=co_raw.Substr(colon+1,co_raw.Len()-colon-1);
+        let vd=eval_vec3_json(vec,"--contact-offset");
+        if (!vd.ok) { return tool_fail("E_USAGE",vd.message,hint,2 as int32); }
+        let op=Json.Object(); Json.Set(op,"action",Json.FromString("contact_offset")); Json.Set(op,"contact",Json.FromString(contact)); Json.Set(op,"value",vd.doc);
+        let res=mb.interaction_edit(doc,id,op);
+        if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check interaction id and contact name",1 as int32); }
+        doc=Json.Get(res,"doc"); edited=true;
+    }
+    if (apply_suggested) {
+        let op=Json.Object(); Json.Set(op,"action",Json.FromString("apply_suggested"));
+        let res=mb.interaction_edit(doc,id,op);
+        if (!Json.AsBool(Json.Get(res,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(res,"error")),"check interaction id and alignment frames",1 as int32); }
+        doc=Json.Get(res,"doc"); edited=true;
+    }
+    let sync=mb.interaction_sync(doc,id);
+    if (!Json.AsBool(Json.Get(sync,"ok"))) { return tool_fail("E_INPUT",Json.AsString(Json.Get(sync,"error")),"check interaction id",1 as int32); }
+    let root=ok_report("vbuilder.anim.interaction-sync/1");
+    Json.Set(root,"source",Json.FromString(src));
+    Json.Set(root,"interaction",Json.FromString(id));
+    Json.Set(root,"edited",Json.FromBool(edited));
+    Json.Set(root,"sync",sync);
+    Json.Set(root,"alignment_ok",Json.Get(sync,"alignment_ok"));
+    Json.Set(root,"contacts_aligned",Json.Get(sync,"contacts_aligned"));
+    Json.Set(root,"suggested_offset_adjustment",Json.Get(sync,"suggested_offset_adjustment"));
+    if (edited) { Json.Set(root,"doc",doc); }
+    let text="interaction-sync "+src+" id="+id+" aligned="+Json.AsString(Json.Get(sync,"alignment_ok"))
+        +" contacts="+Json.AsString(Json.Get(sync,"contacts_aligned"));
+    return tool_ok(root,text);
+}
+
+pub fn eval_tool(sub: string, args: List<string>) -> AnimToolOut {
+    if (sub == "face-presets") { return eval_face_presets(args); }
+    if (sub == "face-eval") { return eval_face_eval(args); }
+    if (sub == "autokey") { return eval_autokey(args); }
+    if (sub == "remap") { return eval_remap(args); }
+    if (sub == "import-bvh") { return eval_import_bvh(args); }
+    if (sub == "curve-edit") { return eval_curve_edit(args); }
+    if (sub == "curve-sample") { return eval_curve_sample(args); }
+    if (sub == "curve-reduce") { return eval_curve_reduce(args); }
+    if (sub == "curve-resample") { return eval_curve_resample(args); }
+    if (sub == "curve-clean") { return eval_curve_clean(args); }
+    if (sub == "dope-sheet") { return eval_dope_sheet(args); }
+    if (sub == "curve-trajectory") { return eval_curve_trajectory(args); }
+    if (sub == "retarget-scale") { return eval_retarget_scale(args); }
+    if (sub == "motion-meta") { return eval_motion_meta(args); }
+    if (sub == "fps-convert") { return eval_fps_convert(args); }
+    if (sub == "blend-preview") { return eval_blend_preview(args); }
+    if (sub == "state-step") { return eval_state_step(args); }
+    if (sub == "blend-export") { return eval_blend_export(args); }
+    if (sub == "event-track") { return eval_event_track(args); }
+    if (sub == "interaction-sync") { return eval_interaction_sync(args); }
+    return tool_fail("E_USAGE", "unknown anim subcommand '" + sub + "'",
+        "anim names|spec|bake|pose|retarget|retarget-scale|motion-meta|fps-convert|blend-preview|state-step|blend-export|event-track|interaction-sync|inject|check|preview|face-presets|face-eval|autokey|remap|import-bvh|curve-edit|curve-sample|curve-reduce|curve-resample|curve-clean|dope-sheet|curve-trajectory", 2 as int32);
+}
+
 pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
+    if (sub == "face-presets" || sub == "face-eval" || sub == "autokey" || sub == "remap" || sub == "import-bvh"
+        || sub == "curve-edit" || sub == "curve-sample" || sub == "curve-reduce" || sub == "curve-resample"
+        || sub == "curve-clean" || sub == "dope-sheet" || sub == "curve-trajectory"
+        || sub == "retarget-scale" || sub == "motion-meta" || sub == "fps-convert"
+        || sub == "blend-preview" || sub == "state-step" || sub == "blend-export" || sub == "event-track" || sub == "interaction-sync") {
+        let out = eval_tool(sub, args);
+        emit_tool(out, as_json);
+        return;
+    }
     if (sub == "names" || sub == "list") {
         let rigItems: List<string> = List.New();
         var i: int32 = 0;
@@ -361,7 +2618,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
         } else {
             let lib = anim.library();
             os.stdio_write("stdout", "naming rule: lowercase ASCII, full words, underscore separated, no abbreviations\n");
-            os.stdio_write("stdout", "order: stance -> locomotion -> combat -> expression\n\n");
+            os.stdio_write("stdout", "groups: core, travel, combat, social, action, custom\n\n");
             for i in 0..lib.Len() {
                 let c = lib.Get(i);
                 var loop = "once";
@@ -374,18 +2631,24 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
         os.exit(0 as int64);
     }
     if (sub == "retarget") {
-        let o = new_opts();
-        parse_common(o, args, as_json);
+        let o = parse_common(args,as_json);
         if (!rig.known_kind(o.src_kind)) { usage("unknown --from rig " + o.src_kind, "humanoid|animal_humanoid", as_json); }
         if (!rig.known_kind(o.target)) { usage("unknown --to rig " + o.target, "humanoid|animal_humanoid", as_json); }
         let src_rig = rig.by_kind(o.src_kind, o.height);
         let dst_rig = rig.by_kind(o.target, o.height);
+        let lib = anim.library();
         let names = split_commas(o.anims);
+        if (o.anims == "all") {
+            names.Clear();
+            for i in 0..lib.Len() { names.Push(lib.Get(i).name); }
+        }
         let out: List<string> = List.New();
         for i in 0..names.Len() {
             let nm = names.Get(i);
-            if (!anim.known(nm)) { usage("unknown animation " + nm, "run vbuilder anim names", as_json); }
-            let c = anim.find(nm);
+            var index: int32 = -1;
+            for j in 0..lib.Len() { if (lib.Get(j).name == nm) { index = j; break; } }
+            if (index < 0) { usage("unknown animation "+nm,"run vbuilder-cli anim names",as_json); }
+            let c = lib.Get(index);
             let rt = anim.retarget(c, dst_rig);
             var kept = 0;
             for ti in 0..rt.tracks.Len() {
@@ -409,16 +2672,49 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
         os.exit(0 as int64);
     }
     if (sub == "bake" || sub == "glb") {
-        let o = new_opts();
-        parse_common(o, args, as_json);
-        let r = rig_of(o, as_json);
-        if (o.out == "") { usage("missing --out", "vbuilder anim bake model.vbuilder --rig humanoid -o build/hero.glb", as_json); }
+        let o = parse_common(args,as_json);
+        if (o.out == "") { usage("missing --out", "vbuilder-cli anim bake model.vbuilder --rig humanoid -o build/hero.glb", as_json); }
         let sc = load_parts(o, as_json);
+        // --height is in millimetres, but bind positions live in author units.
+        if (!(o.height > 0)) { usage("Invalid rig height","use positive millimetres",as_json); }
+        o.height = o.height * 0.001 / core.unit_scale(sc.unit);
         let parts = scene_parts(sc, o.scene);
+        if (!rig.known_kind(o.kind)) { usage("unknown rig kind " + o.kind,"humanoid|animal_humanoid",as_json); }
+        let r = rig.fitted(parts,o.kind,o.height);
         if (parts.Len() == 0) { fail("E_EMPTY", "script produced no parts", "pass --scene so every part is exported", as_json); }
         let clips = clips_for(o, r, as_json);
-        let unit = unit_scale_for(sc.unit);
-        let ok = glbrig.write(parts, r, clips, o.out, unit);
+        let unit = core.unit_scale(sc.unit);
+        let ext = fsutil.ext_lower(o.out);
+        var ok = false;
+        if (ext == ".bvh") {
+            if (clips.Len() != 1) { usage("BVH requires one clip","specify --anim walk",as_json); }
+            ok = bvh.write(r,clips.Get(0),o.out,unit);
+        } else if (ext == ".glb" || ext == ".gltf") {
+            if (clips.Len() == 0) { usage("No clips","specify --anim all or a clip name",as_json); }
+            ok = glbrig.write(parts,r,clips,o.out,unit);
+        } else if (ext == ".fbx") {
+            if (clips.Len() != 1) { usage("FBX requires one clip","specify --anim walk",as_json); }
+            let skins:List<rig.Skin> = List.New();
+            for i in 0..parts.Len() {
+                let m=parts.Get(i); let s=rig.skin(m.name);
+                let rows=rig.bind_weights(r,m,rig.part_bone(r,m.name,m));
+                for k in 0..rows.Len() { s.append(rows.Get(k),false); }
+                skins.Push(s);
+            }
+            let clip=clips.Get(0);
+            var total_frames=Math.Floor(clip.duration*30.0+0.5) as int32;
+            if (total_frames<1) { total_frames=1; }
+            let seq=new timeline.Sequence { ok:true, error:"", fps:30, frames:total_frames, clip:clip, strips:List.New(), markers:List.New(), tracks:List.New() };
+            let why=fbx.export_error(r,parts,skins,seq);
+            if (why!="") { fail("E_FBX",why,"check rig, mesh and clip limits",as_json); }
+            let text=fbx.export_ascii(r,parts,skins,seq);
+            let check=fbx.validate_as_text(text);
+            if (text=="" || !Json.AsBool(Json.Get(check,"ok"))) {
+                fail("E_FBX","generated FBX failed readback validation","inspect mesh/weight/clip inputs",as_json);
+            }
+            fsutil.write_text(o.out,text);
+            ok = fsutil.read_text(o.out)==text;
+        } else { usage("Unsupported animation format","use .glb, .gltf, .bvh or skeletal .fbx",as_json); }
         if (!ok) { fail("E_WRITE", "failed to write " + o.out, "use a writable path", as_json); }
         var tris: int64 = 0;
         for i in 0..parts.Len() { tris += parts.Get(i).tcount() as int64; }
@@ -433,6 +2729,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
             root.Push(jsonu.kv("triangles", ToString(tris)));
             let wr: List<string> = List.New();
             wr.Push(jq(o.out));
+            if (fsutil.ext_lower(o.out) == ".gltf") { wr.Push(jq(gltf.sidecar(o.out))); }
             root.Push(jsonu.kv("written", jsonu.arr(wr)));
             os.stdio_write("stdout", jsonu.obj(root) + "\n");
         } else {
@@ -442,18 +2739,22 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
         os.exit(0 as int64);
     }
     if (sub == "pose") {
-        let o = new_opts();
-        parse_common(o, args, as_json);
-        let r = rig_of(o, as_json);
-        if (o.anims == "") { usage("missing --anim", "vbuilder anim pose model.vbuilder --anim walk --time 0.4 --render pose.png", as_json); }
+        let o = parse_common(args,as_json);
+        if (o.anims == "") { usage("missing --anim", "vbuilder-cli anim pose model.vbuilder --anim walk --time 0.4 --render pose.png", as_json); }
         if (o.render == "") { usage("missing --render", "pose needs a .png target", as_json); }
         if (!fsutil.ends_with(o.render.ToLower(), ".png")) { fail("E_RENDER_EXT", "render output must be a .png path: " + o.render, "PNG is the only encoder", as_json); }
         let sc = load_parts(o, as_json);
+        // --height is in millimetres, but bind positions live in author units.
+        if (!(o.height > 0)) { usage("Invalid rig height","use positive millimetres",as_json); }
+        o.height = o.height * 0.001 / core.unit_scale(sc.unit);
         let parts = scene_parts(sc, o.scene);
+        if (!rig.known_kind(o.kind)) { usage("unknown rig kind " + o.kind,"humanoid|animal_humanoid",as_json); }
+        let r = rig.fitted(parts,o.kind,o.height);
         let names = split_commas(o.anims);
         let nm = names.Get(0);
-        if (!anim.known(nm)) { usage("unknown animation " + nm, "run vbuilder anim names", as_json); }
-        let c = anim.retarget(anim.find(nm), r);
+        let source = anim.find(nm);
+        if (source.name == "") { usage("unknown animation " + nm, "run vbuilder-cli anim names", as_json); }
+        let c = anim.retarget(source,r);
         let posed = pose_parts(parts, r, c, o.time);
         let okr = render.render_file(posed, o.render, o.width, o.height_px, o.view);
         if (!okr) { fail("E_RENDER", "failed to render " + o.render, "use a writable .png path and a supported --view", as_json); }
@@ -493,7 +2794,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
             else if (a == "--keep-existing") { keep = true; i += 1; }
             else { src = a; i += 1; }
         }
-        if (src == "") { usage("missing character glb", "vbuilder anim inject hero.glb -o hero-rigged.glb", as_json); }
+        if (src == "") { usage("missing character glb", "vbuilder-cli anim inject hero.glb -o hero-rigged.glb", as_json); }
         if (out == "") { out = src; }
         let rec = glbskin.inject(src, out, anims, keep);
         if (!rec.ok) { fail("E_INJECT", rec.err, "pass a skinned glTF (.glb) character with skins[0].joints", as_json); }
@@ -539,7 +2840,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
                 out = args.Get(i3 + 1); i3 += 2;
             }
             else if (a == "--view") {
-                if (i3 + 1 >= args.Len()) { usage("missing value for --view", "iso|front|back|left|right|top|bottom|quad", as_json); }
+                if (i3 + 1 >= args.Len()) { usage("missing value for --view", "iso|front|back|left|right|top|bottom|quad|blackengine", as_json); }
                 view = args.Get(i3 + 1); i3 += 2;
             }
             else if (a == "--size") {
@@ -553,16 +2854,21 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
             }
             else { src = a; i3 += 1; }
         }
-        if (src == "") { usage("missing character glb", "vbuilder anim preview hero.glb --anim walk --time 0.4 --render walk.png", as_json); }
+        if (src == "") { usage("missing character glb", "vbuilder-cli anim preview hero.glb --anim walk --time 0.4 --render walk.png", as_json); }
         if (out == "") { usage("missing --render", "preview needs a .png target", as_json); }
         if (!fsutil.ends_with(out.ToLower(), ".png")) { fail("E_RENDER_EXT", "render output must be a .png path: " + out, "PNG is the only encoder", as_json); }
         let rec = glbpose.load(src, animName, time);
         if (!rec.ok) { fail("E_PREVIEW", rec.err, "pass a skinned .glb; --anim must name an animation inside it", as_json); }
-        let okr = render.render_file(rec.meshes, out, width, heightPx, view);
+        var okr = false;
+        if (view=="blackengine") {
+            okr=frame.save(rec,out,width,heightPx);
+            if (!okr) { fail("E_ENGINE_FRAME","Cannot render the fixed BlackEngine profile","Use an indexed meter-scale character with NORMAL, inside the camera frustum and 16..2048 px per axis.",as_json); }
+        } else { okr = render.render_file(rec.meshes, out, width, heightPx, view); }
         if (!okr) { fail("E_RENDER", "failed to render " + out, "use a writable .png path", as_json); }
         if (as_json) {
             let root: List<string> = List.New();
             root.Push(jsonu.kv("schema", jq("vbuilder.preview/1")));
+            root.Push(jsonu.kv("view",jq(view)));
             root.Push(jsonu.kv("ok", "true"));
             root.Push(jsonu.kv("file", jq(src)));
             root.Push(jsonu.kv("anim", jq(animName)));
@@ -590,7 +2896,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
             else if (a == "--require-core") { require_core = true; i2 += 1; }
             else { src = a; i2 += 1; }
         }
-        if (src == "") { usage("missing character glb", "vbuilder anim check hero.glb --require-core", as_json); }
+        if (src == "") { usage("missing character glb", "vbuilder-cli anim check hero.glb --require-core", as_json); }
         let rec = glbskin.check(src, require_core);
         if (!rec.ok) { fail("E_CHECK", rec.err, "pass a skinned glTF (.glb) character", as_json); }
         let miss: List<string> = List.New();
@@ -621,7 +2927,7 @@ pub fn run(sub: string, args: List<string>, as_json: bool) -> void {
         if (rec.missing.Len() > 0) { os.exit(3 as int64); }
         os.exit(0 as int64);
     }
-    usage("unknown anim subcommand '" + sub + "'", "anim names|bake|pose|retarget|inject|check|preview", as_json);
+    usage("unknown anim subcommand '" + sub + "'", "anim names|spec|bake|pose|retarget|inject|check|preview|blend-preview|state-step|blend-export|event-track|interaction-sync|face-presets|face-eval|autokey|remap|import-bvh|curve-edit|curve-sample|curve-reduce|curve-resample|curve-clean|dope-sheet|curve-trajectory", as_json);
 }
 
 fn join_names(r: rig.Rig) -> string {
@@ -634,8 +2940,7 @@ fn join_names(r: rig.Rig) -> string {
 }
 
 pub fn run_rig(sub: string, args: List<string>, as_json: bool) -> void {
-    let o = new_opts();
-    parse_common(o, args, as_json);
+    let o = parse_common(args,as_json);
     if (sub != "info" && sub != "list") { usage("unknown rig subcommand '" + sub + "'", "rig info [--rig humanoid|animal_humanoid] [--json]", as_json); }
     let r = rig_of(o, as_json);
     let boneItems: List<string> = List.New();

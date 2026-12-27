@@ -1,0 +1,224 @@
+// Additional corner UV sets live in the manifest. Each set is bound to
+// the exact active source, part and triangle order, not vertex positions.
+import "FaceAttributes.wang" as corners;
+import "AgentDoc.wang" as doc;
+import "AgentPublish.wang" as publish;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "MeshSnapshot.wang" as snap;
+import "Formats.wang" as formats;
+import "GlbPose.wang" as glb;
+import "ArtReview.wang" as art;
+import "UvTools.wang" as tools;
+import "UvAnalysis.wang" as uv;
+import "ComponentGraph.wang" as graph;
+import "ComponentSets.wang" as sets;
+import binary;
+import binary_float;
+
+pub fn known(name:string) -> bool {
+    return name=="uv.layer_save" || name=="uv.layer_load" || name=="uv.layer_remove";
+}
+
+fn encode(m:core.Mesh) -> string {
+    let data=Bytes.New(m.tris.Len()*16);
+    for c in 0..m.tris.Len() {
+        binary_float.write_float64_le(data,16*c,m.uvu.Get(c));
+        binary_float.write_float64_le(data,16*c+8,m.uvv.Get(c));
+    }
+    return snap.hex_bytes(data);
+}
+
+fn check_lightmap(m:core.Mesh,margin:float64) -> string {
+    let a=uv.atlas(m,graph.graph(m),false,false);
+    let why=a.audit(m,margin); if (why!="") { return why; }
+    for f in 0..m.tcount() {
+        if (a.outside.Get(f) || a.overlap.Get(f) || a.flat.Get(f) || a.cramped.Get(f)) {
+            return "lightmap outside, overlapping, collapsed or below margin at face "+ToString(f);
+        }
+    }
+    return "";
+}
+
+class Layer {
+    mesh:core.Mesh; error:string;
+    fn read(row:json) -> string {
+        if (j.text(row,"topology_sha256")!=sets.signature(self.mesh)) { return "saved UV topology changed; remove or replace layer first"; }
+        let hex=j.text(row,"uv_f64le");
+        if (self.mesh.tris.Len()>8388608 || hex.Len()!=32*self.mesh.tris.Len() || !snap.valid_payload(hex)) {
+            return "invalid UV corner payload";
+        }
+        let data=Crypto.HexDecodeBytes(hex);
+        self.mesh.uvu.Clear(); self.mesh.uvv.Clear();
+        for i in 0..self.mesh.tris.Len() {
+            let u=binary_float.read_float64_le(data,i*16); let v=binary_float.read_float64_le(data,i*16+8);
+            if (!(Math.Abs(u)<=1e9 && Math.Abs(v)<=1e9)) { return "invalid UV coordinate"; }
+            self.mesh.add_corner_uv(u,v);
+        }
+        return "";
+    }
+}
+fn decode(m:core.Mesh,row:json) -> Layer {
+    let l=new Layer {mesh:m.clone(),error:""}; l.error=l.read(row); return l;
+}
+fn find(d:doc.Document,part:string,name:string) -> int32 {
+    if (!Json.Has(d.links.doc,"uvLayers")) { return -1; }
+    let rows=Json.Get(d.links.doc,"uvLayers");
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,"source")==d.links.active && j.text(row,"part")==part && j.text(row,"name")==name) { return i; }
+    }
+    return -1;
+}
+pub fn validate(d:doc.Document) -> string {
+    if (!Json.Has(d.links.doc,"uvLayers")) { return ""; }
+    let rows=Json.Get(d.links.doc,"uvLayers");
+    if (Json.Type(rows)!="array" || Json.Len(rows)>4096) { return "expected up to 4096 saved UV layers"; }
+    let light:Map<int32,bool> = Map.New();
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,"source")!=d.links.active) { continue; }
+        let part=j.text(row,"part"); let name=j.text(row,"name");
+        let id=j.part_index(d.parts,part);
+        if (id<0 || !j.label(name) || find(d,part,name)!=i) { return "unknown part, invalid or duplicate UV layer"; }
+        if (Json.Type(Json.Get(row,"lightmap"))!="bool" || !j.number(Json.Get(row,"margin"))) { return "invalid UV layer flags"; }
+        let margin=Json.AsF64(Json.Get(row,"margin"));
+        if (margin<0 || margin>0.25) { return "expected UV margin 0..0.25"; }
+        let l=decode(d.parts.Get(id),row); if (l.error!="") { return part+"/"+name+": "+l.error; }
+        if (j.flag(row,"lightmap")) {
+            if (light.Has(id)) { return "one lightmap per part"; }
+            light.Set(id,true);
+            let why=check_lightmap(l.mesh,margin); if (why!="") { return part+"/"+name+": "+why; }
+        }
+    }
+    return "";
+}
+
+pub fn edit(d:doc.Document,index:int32,op:json) -> string {
+    let key=j.text(op,"op"); let name=j.text(op,"name");
+    var keys="op part name";
+    if (key=="uv.layer_save") { keys+=" lightmap margin replace"; }
+    let bad=j.fields(op,keys); if (bad!="") { return bad; }
+    if (!known(key) || !j.label(name)) { return "expected UV layer operation and name"; }
+    let m=d.parts.Get(index);
+    let rows=Json.Get(d.links.doc,"uvLayers");
+    if (Json.Has(d.links.doc,"uvLayers") && Json.Type(rows)!="array") { return "invalid uvLayers"; }
+    let current=find(d,m.name,name);
+    if (key!="uv.layer_save" && current<0) { return "unknown UV layer: "+name; }
+    if (key=="uv.layer_load") {
+        let l=decode(m,j.row(rows,current)); if (l.error!="") { return l.error; }
+        m.copy_uv_from(l.mesh); return "";
+    }
+    let updated=Json.Array();
+    if (Json.Has(d.links.doc,"uvLayers")) {
+        for i in 0..Json.Len(rows) { if (current!=i) { Json.Push(updated,j.row(rows,i)); } }
+    }
+    if (key=="uv.layer_save") {
+        if (!m.has_uv || m.tris.Len()<3 || m.tris.Len()>8388608) { return "save requires a UV set of 1..8388608 corners"; }
+        if (Json.Has(op,"replace") && Json.Type(Json.Get(op,"replace"))!="bool") { return "expected boolean replace"; }
+        if (current>=0 && !j.flag(op,"replace")) { return "UV layer already exists; use replace:true"; }
+        if (Json.Has(op,"lightmap") && Json.Type(Json.Get(op,"lightmap"))!="bool") { return "expected boolean lightmap"; }
+        var margin=0.0;
+        if (Json.Has(op,"margin")) {
+            if (!j.flag(op,"lightmap") || !j.number(Json.Get(op,"margin"))) { return "margin requires a lightmap"; }
+            margin=Json.AsF64(Json.Get(op,"margin"));
+            if (margin<0 || margin>0.25) { return "margin must be in 0..0.25"; }
+        }
+        if (j.flag(op,"lightmap")) {
+            let why=check_lightmap(m,margin); if (why!="") { return why; }
+        }
+        let row=Json.Object();
+        Json.Set(row,"source",Json.FromString(d.links.active)); Json.Set(row,"part",Json.FromString(m.name));
+        Json.Set(row,"name",Json.FromString(name)); Json.Set(row,"lightmap",Json.FromBool(j.flag(op,"lightmap")));
+        Json.Set(row,"margin",Json.FromF64(margin)); Json.Set(row,"topology_sha256",Json.FromString(sets.signature(m)));
+        Json.Set(row,"uv_f64le",Json.FromString(encode(m))); Json.Push(updated,row);
+    }
+    Json.Set(d.links.doc,"uvLayers",updated); return "";
+}
+
+pub fn probe(d:doc.Document,index:int32,q:json) -> tools.Report {
+    let r=tools.report(); let m=d.parts.Get(index);
+    let rows=Json.Get(d.links.doc,"uvLayers"); let layers=Json.Array();
+    if (Json.Type(rows)=="array") {
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i);
+            if (j.text(row,"source")!=d.links.active || j.text(row,"part")!=m.name) { continue; }
+            let summary=Json.Object();
+            Json.Set(summary,"name",Json.Get(row,"name")); Json.Set(summary,"lightmap",Json.Get(row,"lightmap"));
+            Json.Set(summary,"margin",Json.Get(row,"margin")); Json.Push(layers,summary);
+        }
+    }
+    Json.Set(r.data,"layers",layers);
+    if (Json.Has(q,"layer")) {
+        let id=find(d,m.name,j.text(q,"layer"));
+        if (id<0) { r.error="unknown UV layer"; return r; }
+        let l=decode(m,j.row(rows,id));
+        if (l.error!="") { r.error=l.error; return r; }
+        r.error=r.run(l.mesh,q,core.unit_scale(d.unit));
+    } else { r.error=r.run(m,q,core.unit_scale(d.unit)); }
+    return r;
+}
+
+fn compare(m:core.Mesh,attrs:json,key:string,data:json,bin:bytes) -> bool {
+    if (!m.has_uv) { return !Json.Has(attrs,key); }
+    let index=j.get_int(attrs,key,-1); if (index<0) { return false; }
+    let values=glb.read_f(data,bin,index);
+    if (values.Len()!=m.uvu.Len()*2) { return false; }
+    for i in 0..m.uvu.Len() {
+        let u=m.uvu.Get(i) as float32; let v=m.uvv.Get(i) as float32;
+        if (u as float64!=values.Get(2*i) || v as float64!=values.Get(2*i+1)) { return false; }
+    }
+    return true;
+}
+
+pub fn export_static(d:doc.Document,path:string) -> string { return export_attributes(d,path,true); }
+
+pub fn export_attributes(d:doc.Document,path:string,require_lightmap:bool) -> string {
+    if (files.ext_lower(path)!=".glb" || files.exists(path)) { return "choose an unused static .glb"; }
+    let gate=art.gate(d.links.review,d.source); if (gate!="") { return gate; }
+    let bad=validate(d); if (bad!="") { return bad; }
+    let err=corners.validate(d); if (err!="") { return err; }
+    if (require_lightmap && !Json.Has(d.links.doc,"uvLayers")) { return "missing saved lightmap"; }
+    let rows=Json.Get(d.links.doc,"uvLayers");
+    let layers:List<core.Mesh> = List.New();
+    for i in 0..d.parts.Len() { layers.Push(core.new_mesh(d.parts.Get(i).name)); }
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i); if (j.text(row,"source")!=d.links.active || !j.flag(row,"lightmap")) { continue; }
+        let id=j.part_index(d.parts,j.text(row,"part"));
+        let layer=decode(d.parts.Get(id),row); if (layer.error!="") { return layer.error; }
+        layers.Set(id,layer.mesh);
+    }
+    let streams=corners.streams(d);
+    let payload=formats.static_attributes(d.parts,layers,core.unit_scale(d.unit),streams,require_lightmap);
+    if (payload.Len()<28) { return "expected primary UV and saved lightmap within 512 MiB stream budget"; }
+    let n=binary.read_le(payload,12,4) as int32;
+    if (n<2 || n>payload.Len()-28) { return "invalid GLB header"; }
+    let data=Json.Parse(payload.Slice(20,20+n).AsString()); let bin=payload.Slice(28+n,payload.Len());
+    for i in 0..d.parts.Len() {
+        let attrs=Json.Get(data,"meshes"+j.at(i)+".primitives[0].attributes");
+        let values=glb.read_f(data,bin,j.get_int(attrs,"NORMAL",-1));
+        let m=d.parts.Get(i);
+        if (values.Len()!=m.tris.Len()*3) { return "GLB normal count mismatch"; }
+        for face in 0..m.tcount() {
+            let n=m.fnormal(face);
+            for k in 0..3 {
+                let p=face*9+k*3; var x=n.x; var y=n.y; var z=n.z;
+                if (streams.Len()>0 && streams.Get(i).Len()>0) {
+                    let s=streams.Get(i); x=s.Get(p); y=s.Get(p+1); z=s.Get(p+2);
+                }
+                if (Math.Abs(values.Get(p)-x)>1e-6 || Math.Abs(values.Get(p+1)-z)>1e-6 || Math.Abs(values.Get(p+2)+y)>1e-6) { return "GLB normal readback mismatch"; }
+            }
+        }
+        if (!compare(d.parts.Get(i),attrs,"TEXCOORD_0",data,bin) || !compare(layers.Get(i),attrs,"TEXCOORD_1",data,bin)) {
+            return "GLB UV readback mismatch";
+        }
+    }
+    let lease=publish.lock(publish.parent(path)+"/.vbuilder/agent.publish.lock");
+    if (lease<0) { return "cannot acquire output lock"; }
+    var message="";
+    if (!d.current()) { message="asset changed during UV export"; }
+    else if (!publish.write_new_bytes(path,payload)) { message="cannot publish static GLB"; }
+    publish.release(lease);
+    return message;
+}

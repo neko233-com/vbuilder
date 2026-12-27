@@ -1,0 +1,119 @@
+// Resolve node transforms once, including empty parents and repeated meshes.
+// Source records retain glTF coordinates (metres, Y up, column-major).
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+
+class LocalRes {
+    m:rig.Matrix; error:string;
+}
+
+fn local(row:json) -> LocalRes {
+    let out=rig.matrix();
+    let keys=["translation","rotation","scale"]; let lengths=[3,4,3];
+    let matrix=Json.Has(row,"matrix");
+    for i in 0..3 {
+        let key=keys.Get(i);
+        if (Json.Has(row,key) && (matrix || !j.vector(Json.Get(row,key),lengths.Get(i)))) { return new LocalRes { m:out, error:"invalid or mixed TRS/matrix" }; }
+    }
+    if (matrix) {
+        let v=Json.Get(row,"matrix"); if (!j.vector(v,16)) { return new LocalRes { m:out, error:"expected a 4x4 matrix" }; }
+        for i in 0..16 { out.m.Set(i,Json.AsF64(j.row(v,i))); }
+        if (out.m.Get(3)!=0 || out.m.Get(7)!=0 || out.m.Get(11)!=0 || out.m.Get(15)!=1) { return new LocalRes { m:out, error:"expected affine transform" }; }
+        return new LocalRes { m:out, error:"" };
+    }
+    if (Json.Has(row,"rotation")) {
+        let q=Json.Get(row,"rotation");
+        let x=Json.AsF64(j.row(q,0)); let y=Json.AsF64(j.row(q,1));
+        let z=Json.AsF64(j.row(q,2)); let w=Json.AsF64(j.row(q,3));
+        let norm=x*x+y*y+z*z+w*w;
+        if (Math.Abs(norm-1)>0.001) { return new LocalRes { m:out, error:"expected unit quaternion" }; }
+        let s=2.0/norm;
+        out.set_rigid(1-s*(y*y+z*z),s*(x*y+w*z),s*(x*z-w*y),
+                      s*(x*y-w*z),1-s*(x*x+z*z),s*(y*z+w*x),
+                      s*(x*z+w*y),s*(y*z-w*x),1-s*(x*x+y*y),0,0,0);
+    }
+    if (Json.Has(row,"scale")) {
+        let s=j.point(Json.Get(row,"scale")); out.scale_axes(s.x,s.y,s.z);
+    }
+    if (Json.Has(row,"translation")) {
+        let t=j.point(Json.Get(row,"translation")); out.m.Set(12,t.x); out.m.Set(13,t.y); out.m.Set(14,t.z);
+    }
+    return new LocalRes { m:out, error:"" };
+}
+
+pub fn reversed(matrix:rig.Matrix) -> bool {
+    let a=matrix.m;
+    return a.Get(0)*(a.Get(5)*a.Get(10)-a.Get(9)*a.Get(6))
+          -a.Get(4)*(a.Get(1)*a.Get(10)-a.Get(9)*a.Get(2))
+          +a.Get(8)*(a.Get(1)*a.Get(6)-a.Get(5)*a.Get(2))<0;
+}
+
+pub class Tree {
+    world:List<rig.Matrix>; parents:List<int32>; records:json; instances:json;
+    pub fn load(doc:json) -> string {
+        let nodes=Json.Get(doc,"nodes"); let n=Json.Len(nodes);
+        if (Json.Has(doc,"nodes") && (Json.Type(nodes)!="array" || n>65536)) { return "invalid or excessive nodes"; }
+        let transforms:List<rig.Matrix> = List.New(); let ready:List<int32> = List.New();
+        for i in 0..n { self.parents.Push(-1); self.world.Push(rig.matrix()); }
+        for i in 0..n {
+            let node=j.row(nodes,i); let lr=local(node);
+            if (lr.error!="" || Json.Type(node)!="object") { return "node "+ToString(i)+": invalid transform "+lr.error; }
+            transforms.Push(lr.m);
+            if (Json.Has(node,"mesh") && !j.integer(Json.Get(node,"mesh"),0,Json.Len(Json.Get(doc,"meshes"))-1)) { return "invalid mesh reference"; }
+            let children=Json.Get(node,"children");
+            if (Json.Has(node,"children") && Json.Type(children)!="array") { return "invalid children"; }
+            for k in 0..Json.Len(children) {
+                let id=j.get_int(children,j.at(k),-1);
+                if (id<0 || id>=n || self.parents.Get(id)>=0) { return "invalid or multiply parented child"; }
+                self.parents.Set(id,i);
+            }
+        }
+        for i in 0..n {
+            let node=j.row(nodes,i); let parent=self.parents.Get(i);
+            if (parent<0) { ready.Push(i); }
+            let info=Json.Object(); let matrix=Json.Array(); let m=transforms.Get(i);
+            for k in 0..16 { Json.Push(matrix,Json.FromF64(m.m.Get(k))); }
+            Json.Set(info,"local",matrix); Json.Set(info,"parent",j.idx(parent)); Json.Set(info,"node",j.idx(i));
+            Json.Set(info,"name",Json.FromString(j.text(node,"name"))); Json.Set(info,"mesh",j.idx(j.get_int(node,"mesh",-1)));
+            Json.Push(self.records,info);
+        }
+        var cursor=0;
+        while (cursor<ready.Len()) {
+            let i=ready.Get(cursor); cursor+=1;
+            let parent=self.parents.Get(i); let dst=self.world.Get(i); let src=transforms.Get(i);
+            if (parent<0) { dst.copy(src.m); }
+            else { dst.product(self.world.Get(parent).m,src.m); }
+            for k in 0..16 { if (Math.Abs(dst.m.Get(k))>1e15) { return "node exceeds world range"; } }
+            let children=Json.Get(j.row(nodes,i),"children");
+            for k in 0..Json.Len(children) { ready.Push(j.get_int(children,j.at(k),-1)); }
+        }
+        if (cursor!=n) { return "cycle in glTF node graph"; }
+        return "";
+    }
+
+    pub fn add(node:int32,mesh:int32,prim:int32,slot:int32) {
+        let row=Json.Object(); Json.Set(row,"node",j.idx(node)); Json.Set(row,"mesh",j.idx(mesh));
+        Json.Set(row,"primitive",j.idx(prim)); Json.Set(row,"material",j.idx(slot)); Json.Push(self.instances,row);
+    }
+
+    pub fn describe(doc:json) -> json {
+        let info=Json.Parse(r#"{"space":"gltf-y-up-m","mode":"static-world-snapshots"}"#);
+        Json.Set(info,"nodes",self.records); Json.Set(info,"primitives",self.instances);
+        let groups=["skins","animations","materials","textures","images","scenes"];
+        for i in 0..groups.Len() { let key=groups.Get(i); Json.Set(info,key,j.idx(Json.Len(Json.Get(doc,key)))); }
+        let refs=Json.Array(); let images=Json.Get(doc,"images");
+        for k in 0..Json.Len(images) {
+            let uri=j.text(j.row(images,k),"uri");
+            if (uri=="" || uri.StartsWith("data:")) { continue; }
+            // Never resolve URIs, retain only a safe local dependency hint.
+            if (uri.Contains(":") || uri.Contains("?") || uri.Contains("#") || uri.Len()>512) {
+                Json.Push(refs,Json.FromString("<external>"));
+            } else { Json.Push(refs,Json.FromString(uri)); }
+        }
+        Json.Set(info,"unresolved_images",refs); return info;
+    }
+}
+
+pub fn tree() -> Tree {
+    return new Tree {world:List.New(),parents:List.New(),records:Json.Array(),instances:Json.Array()};
+}

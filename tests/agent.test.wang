@@ -1,0 +1,281 @@
+// End-to-end mechanical fixture. No renderer or character asset is involved.
+import "../src/AgentDoc.wang" as doc;
+import "../src/AgentCli.wang" as cli;
+import "../src/AgentEdit.wang" as edit;
+import "../src/AgentBake.wang" as bake;
+import "../src/AgentQuery.wang" as query;
+import "../src/AgentPublish.wang" as publish;
+import "../src/EditJson.wang" as j;
+import "../src/MeshDelta.wang" as delta;
+import "../src/SkinSolve.wang" as solve;
+import "../src/Rig.wang" as rig;
+import "../src/Core.wang" as core;
+import "../src/Script.wang" as script;
+import "../src/FsUtil.wang" as files;
+import "../src/Mcp.wang" as mcp;
+
+fn main() {}
+
+fn fixture() -> string {
+    return "units(\"mm\")\r\npart \"bar\" = box(26,6,10) |> material(\"steel\")\r\npart \"base\" = box(10,12,4,z0=-4)\r\n";
+}
+fn start() -> doc.Document {
+    let src="build/test-out/agent/fixture.vbuilder";
+    files.write_text(src,fixture());
+    let d=doc.read(src); Assert(d.error==""); return d;
+}
+fn target(prefix:string) -> string {
+    return "build/test-out/agent/"+prefix+"-"+ToString(Time.NowMs())+".vproject";
+}
+fn plan(d:doc.Document,rows:string) -> json {
+    let p=Json.Parse(r#"{"schema":"vbuilder.agent-edit/1"}"#);
+    Json.Set(p,"base_sha256",Json.FromString(d.revision)); Json.Set(p,"ops",Json.Parse(rows)); return p;
+}
+fn first(d:doc.Document) -> json {
+    return plan(d,r#"[
+        {"op":"rig.create","method":"rigid","bone":"base","bones":[
+            {"name":"base","head":[0,0,-4],"tail":[0,0,0]},
+            {"name":"hinge","parent":"base","head":[0,0,0],"tail":[10,0,0]},
+            {"name":"link","parent":"hinge","head":[10,0,0],"tail":[20,0,0]},
+            {"name":"tip","parent":"link","head":[20,0,0],"tail":[22,0,0]}]},
+        {"op":"skin.set","part":"bar","all":true,"weights":["hinge",0.9,"link",0.1]},
+        {"op":"skin.set","part":"bar","vertices":[0],"weights":["base",0.1,"hinge",0.2,"link",0.3,"tip",0.4]},
+        {"op":"anim.create","fps":24,"frames":24,"name":"swing"},
+        {"op":"anim.key","bone":"hinge","id":"turn","frame":0,"rotation":[0,0,0]},
+        {"op":"anim.key","bone":"hinge","id":"turn","frame":24,"rotation":[0,-60,0]},
+        {"op":"anim.marker","name":"cue","frame":14}
+    ]"#);
+}
+fn bound(prefix:string) -> doc.Document {
+    let d=start(); let path=target(prefix);
+    let t=edit.apply(d,first(d),false,path,false);
+    Assert(t.error=="");
+    let b=doc.read(path); Assert(b.error=="" && b.bound() && b.animated()); return b;
+}
+fn dry(d:doc.Document,rows:string) -> edit.Transaction {
+    return edit.apply(d,plan(d,rows),true,"",false);
+}
+fn succeeded(t:edit.Transaction) {
+    if (t.error!="") { Io.Println(t.code+" "+t.error); }
+    Assert(t.error=="");
+}
+
+@Test fn guarded_sparse_pipeline_preserves_untouched_history() {
+    let d=start();
+    let t=dry(d,r#"[{"op":"mesh.move","part":"bar","vertices":[1],"delta":[0,0,0.25]}]"#);
+    succeeded(t);
+    Assert(t.after.source.Contains("#@vpatch1 ") && t.after.source.Contains("\r\n    |> mesh_patch"));
+    Assert(t.after.source.Contains("box(26,6,10)") && files.read_text(d.path)==fixture());
+    Assert(delta.fingerprint(d.parts.Get(1))==delta.fingerprint(t.after.parts.Get(1)));
+    Assert(Json.AsI64(Json.Get(t.report,"changes.vertices"))==1);
+    let dirty=t.after.source.Replace("box(26","box(27");
+    Assert(!script.eval_script(dirty,true).ok);
+    let duplicate=t.after.source+"\n#@vpatch1 "+t.after.source.Split("#@vpatch1 ").Last();
+    Assert(!script.eval_script(duplicate,true).ok);
+    let payload=t.after.source.Split("#@vpatch1 ").Last().Trim().Split(" ").Last();
+    let corrupted=payload.Substr(0,payload.Len()-1)+"a";
+    Assert(!script.eval_script(t.after.source.Replace(payload,corrupted),true).ok);
+}
+
+@Test fn stale_bad_args_and_aliases_never_publish() {
+    let d=start(); let path=target("invalid");
+    let p=first(d); Json.Set(p,"base_sha256",Json.FromString("stale"));
+    Assert(edit.apply(d,p,false,path,false).code=="E_STALE");
+    Assert(!files.exists(path));
+    Assert(dry(d,r#"[{"op":"mesh.move","part":"bar","delta":[1,0,0]}]"#).code=="E_OPERATION");
+    Assert(dry(d,r#"[{"op":"mesh.move","part":"bar","vertices":[0,0],"delta":[1,0,0]}]"#).code=="E_OPERATION");
+    Assert(dry(d,r#"[{"op":"mesh.move","part":"bar","vertices":[0.5],"delta":[1,0,0]}]"#).code=="E_OPERATION");
+    Assert(dry(d,r#"[{"op":"mesh.move","part":"bar","vertices":[0],"delta":[1,0,0],"force":true}]"#).code=="E_OPERATION");
+    let valid=first(d); files.write_text(d.path,d.source+"\n# concurrent author");
+    Assert(edit.apply(d,valid,false,path,false).code=="E_STALE");
+    Assert(!files.exists(path));
+}
+
+@Test fn publication_isolated_and_dry_run_is_read_only() {
+    let d=start(); let path=target("publish"); let p=first(d);
+    let preview=edit.apply(d,p,true,path,false); succeeded(preview);
+    Assert(!files.exists(path) && !files.exists(j.text(preview.report,"output.entry")));
+    let wrote=edit.apply(d,p,false,path,false); succeeded(wrote);
+    Assert(files.read_text(d.path)==fixture());
+    Assert(edit.apply(d,p,false,path,false).code=="E_EXISTS");
+    let b=doc.read(path); Assert(b.revision==j.text(wrote.report,"output.revision_sha256"));
+    Assert(b.r.skins.Get(0).weights.Get(0).wd>0.39);
+    let old=b.revision;
+    files.write_text(b.links.timeline,b.take_text+"\n"); Assert(doc.read(path).revision!=old);
+    files.write_text(b.links.entry,b.source.Replace("box(26","box(27"));
+    Assert(doc.read(path).code=="E_BINDING");
+}
+
+@Test fn existing_sidecar_and_writer_lease_are_respected() {
+    let d=start(); let path=target("occupied"); let next=target("lease");
+    let entry=path.Replace(".vproject",".binding.json");
+    files.write_text(entry,"user file");
+    Assert(edit.apply(d,first(d),false,path,false).code=="E_EXISTS");
+    Assert(files.read_text(entry)=="user file" && !files.exists(path.Replace(".vproject",".vbuilder")));
+    let token=publish.lock(publish.parent(next)+"/.vbuilder/agent.publish.lock"); Assert(token>=0);
+    let t=edit.apply(d,first(d),false,next,false);
+    publish.release(token); Assert(t.code=="E_BUSY" && !files.exists(next));
+}
+
+@Test fn one_pose_one_vertex_numeric_target() {
+    let d=bound("solve");
+    let p=plan(d,r#"[
+        {"op":"anim.correct","bone":"link","id":"local","frame":12,"rotation":[0,4,0]},
+        {"op":"mesh.pose_set","part":"bar","vertices":[0],"positions":[[-10.5,-3,-9]],"frame":12}
+    ]"#);
+    Json.Set(p,"protect",Json.Parse(r#"{"parts":["base"],"bones":["base"],"frames":[0,11,13,24],"vertices":[{"part":"bar","vertices":[2,3]}]}"#));
+    Json.Set(p,"limits",Json.Parse(r#"{"max_vertices":1,"max_frames":1,"max_animated_bones":1,"max_weights":0,"max_uv":0,"max_faces":0}"#));
+    Json.Set(p,"checks",Json.Parse(r#"[
+      {"kind":"vertex","part":"bar","vertex":0,"frame":12,"target":[-10.5,-3,-9],"tolerance":0.000001},
+      {"kind":"unchanged_vertex","part":"bar","vertex":2,"frame":13,"tolerance":0.000001},
+      {"kind":"joint","bone":"hinge","end":"tail","frame":12,"target":[8.660254,0,5],"tolerance":0.00001},
+      {"kind":"weight","part":"bar","bone":"tip","vertex":0,"target":0.4,"tolerance":0.000001},
+      {"kind":"contact","bone":"base","range":[0,24],"tolerance":0}
+    ]"#));
+    let t=edit.apply(d,p,false,target("posed"),false); succeeded(t);
+    Assert(Json.AsI64(Json.Get(t.report,"changes.frame_ids[0]"))==12);
+    Assert(Json.AsI64(Json.Get(t.report,"changes.vertices"))==1);
+    let next=doc.read(j.text(t.report,"output.project"));
+    Assert(next.error=="");
+    let q=query.probe(next,Json.Parse(r#"{"part":"bar","frame":12,"vertices":[0]}"#));
+    Assert(q.error=="");
+    Assert(Math.Abs(Json.AsF64(Json.Get(q.data,"vertices[0].posed[0]"))+10.5)<1e-6);
+}
+
+@Test fn protected_scope_and_postconditions_abort_new_revision() {
+    let d=bound("guard"); let path=target("blocked");
+    let p=plan(d,r#"[{"op":"mesh.move","part":"bar","range":[0,2],"delta":[0,0,0.5]}]"#);
+    Json.Set(p,"limits",Json.Parse(r#"{"max_vertices":1}"#));
+    Assert(edit.apply(d,p,false,path,false).code=="E_SCOPE");
+    Json.Set(p,"limits",Json.Parse(r#"{"max_distance":0.4}"#));
+    Assert(edit.apply(d,p,false,path,false).code=="E_SCOPE");
+    Json.Set(p,"limits",Json.Object());
+    Json.Set(p,"protect",Json.Parse(r#"{"vertices":[{"part":"bar","vertices":[1]}]}"#));
+    Assert(edit.apply(d,p,false,path,false).code=="E_SCOPE");
+    Json.Set(p,"protect",Json.Object());
+    Json.Set(p,"checks",Json.Parse(r#"[{"kind":"unchanged_vertex","part":"bar","vertex":1,"range":[0,24],"tolerance":0.001}]"#));
+    Assert(edit.apply(d,p,false,path,false).code=="E_ASSERT" && !files.exists(path));
+}
+
+@Test fn indexed_surface_and_topology_remap() {
+    let d=bound("surface");
+    let t=dry(d,r#"[
+        {"op":"uv.unwrap","part":"bar"},
+        {"op":"uv.set","part":"bar","corners":[0],"values":[[0.25,0.4]]},
+        {"op":"uv.transform","part":"bar","corners":[1],"offset":[0.01,0]},
+        {"op":"material.set","part":"bar","roughness":0.4,"color":[0.1,0.2,0.3]},
+        {"op":"mesh.split_edge","part":"bar","edge":[0,1],"factor":0.25}
+    ]"#);
+    succeeded(t);
+    let m=t.after.parts.Get(0); let s=t.after.r.skins.Get(0);
+    Assert(m.vcount()==9 && m.tcount()==14 && m.uvu.Len()==42 && m.r==0.1);
+    Assert(s.weights.Len()==9 && Math.Abs(s.weights.Get(8).influence(0)-0.075)<1e-8);
+    let back=dry(d,r#"[{"op":"mesh.split_edge","part":"bar","edge":[0,1]},{"op":"mesh.collapse_edge","part":"bar","edge":[8,0]}]"#);
+    succeeded(back); Assert(back.after.parts.Get(0).vcount()==8);
+    Assert(dry(d,r#"[{"op":"mesh.flip_faces","part":"bar","faces":[0]}]"#).code=="E_TOPOLOGY");
+    let remove=plan(d,r#"[{"op":"mesh.delete_faces","part":"bar","faces":[0]}]"#);
+    Assert(edit.apply(d,remove,true,"",false).code=="E_TOPOLOGY");
+    succeeded(edit.apply(d,remove,true,"",true));
+}
+
+@Test fn sculpt_selection_and_precise_positions() {
+    let d=start();
+    let t=dry(d,r#"[
+        {"op":"mesh.move","part":"bar","region":{"center":[-13,-3,-5],"radius":3,"connected":true},"delta":[0,0,0.1]},
+        {"op":"mesh.transform","part":"bar","vertices":[1],"rotate":[1,0,0],"scale":[1,1,1.01]},
+        {"op":"mesh.relax","part":"bar","vertices":[2],"strength":0.01},
+        {"op":"mesh.inflate","part":"bar","vertices":[3],"distance":0.05},
+        {"op":"mesh.set","part":"bar","vertices":[4],"positions":[[-13,-3,5.05]]}
+    ]"#);
+    succeeded(t);
+    Assert(j.get_int(Json.Get(t.report,"changes"),"vertices",-1)==5);
+}
+
+@Test fn hierarchy_remap_preserves_named_weights_and_curve_links() {
+    let d=bound("bones");
+    let t=dry(d,r#"[
+        {"op":"bone.add","bone":"pivot","parent":"base","head":[0,0,0],"tail":[0,1,0]},
+        {"op":"bone.reparent","bone":"hinge","parent":"pivot"},
+        {"op":"bone.rename","bone":"hinge","name":"pivot_b"},
+        {"op":"bone.set","bone":"pivot","tail":[0,2,0]},
+        {"op":"bone.move","bone":"link","delta":[0,0.2,0],"subtree":true}
+    ]"#);
+    succeeded(t);
+    Assert(t.after.r.index_of("pivot_b")==2 && t.after.r.bone("tip").head.y==0.2);
+    Assert(t.after.seq.tracks.Get(1).bone=="pivot_b");
+    Assert(t.after.r.skins.Get(0).weights.Get(0).influence(2)==0.2);
+    Assert(dry(d,r#"[{"op":"bone.reparent","bone":"hinge","parent":"tip"}]"#).error!="");
+    Assert(dry(d,r#"[{"op":"bone.remove","bone":"tip"}]"#).error!="");
+    let removed=dry(d,r#"[{"op":"bone.remove","bone":"tip","fallback":"link"}]"#);
+    succeeded(removed); Assert(removed.after.r.count()==3);
+}
+
+@Test fn weights_lock_smooth_transfer_and_paint() {
+    let d=bound("brush");
+    Assert(dry(d,r#"[{"op":"skin.lock","part":"bar","vertices":[0]},{"op":"skin.auto","part":"bar","all":true}]"#).error.Contains("locked"));
+    let t=dry(d,r#"[
+        {"op":"skin.lock","part":"bar","vertices":[0]},
+        {"op":"skin.unlock","part":"bar","vertices":[0]},
+        {"op":"skin.smooth","part":"bar","vertices":[2,3],"strength":0.1,"iterations":2},
+        {"op":"skin.paint","part":"bar","bone":"tip","value":0.001,"vertices":[3]},
+        {"op":"skin.transfer","part":"bar","vertices":[4],"source_vertices":[3]},
+        {"op":"skin.mirror","part":"bar","axis":"x","vertices":[1],"tolerance":0.01,"map":[["tip","link"]]},
+        {"op":"skin.auto","part":"bar","vertices":[6],"slots":2}
+    ]"#);
+    succeeded(t);
+    let s=t.after.r.skins.Get(0);
+    Assert(Math.Abs(s.weights.Get(4).influence(3)-0.001)<1e-9 && s.weights.Get(1).influence(3)==0);
+}
+
+@Test fn four_corner_constrained_fit_and_pose_solution() {
+    let ids:List<int32> = List.New(); for i in 0..4 { ids.Push(i); }
+    let points:List<core.V3> = List.New();
+    points.Push(core.v3(0,0,0)); points.Push(core.v3(1,0,0)); points.Push(core.v3(0,1,0)); points.Push(core.v3(0,0,1));
+    let targets:List<core.V3> = List.New(); targets.Push(core.v3(0.2,0.3,0.4));
+    let result=solve.fit(points,ids,targets);
+    Assert(result.peak<1e-9 && Math.Abs(result.row.influence(0)-0.1)<1e-9);
+    let d=bound("fit");
+    let t=dry(d,r#"[{"op":"skin.solve","part":"bar","vertices":[0],"bones":["base","hinge"],"samples":[
+        {"frame":12,"positions":[[-13,-3,-5]]},{"frame":24,"positions":[[-13,-3,-5]]}],"tolerance":0.00001}]"#);
+    succeeded(t);
+    Assert(t.after.r.skins.Get(0).weights.Get(0).influence(0)==1);
+    Assert(dry(d,r#"[{"op":"skin.solve","part":"bar","vertices":[0],"bones":["base"],"samples":[{"frame":1,"positions":[[2,8,1]]}],"tolerance":0.001}]"#).error.Contains("residual"));
+}
+
+@Test fn motion_spill_erase_retime_and_marker() {
+    let d=bound("motion");
+    let p=plan(d,r#"[{"op":"anim.correct","bone":"link","id":"fix","frame":12,"radius":5,"rotation":[5,0,0]}]"#);
+    Json.Set(p,"protect",Json.Parse(r#"{"frames":[13]}"#));
+    Assert(edit.apply(d,p,true,"",false).code=="E_SCOPE");
+    let t=dry(d,r#"[
+        {"op":"anim.correct","bone":"link","id":"fix","frame":12,"radius":5,"rotation":[5,0,0]},
+        {"op":"anim.erase","id":"fix"},
+        {"op":"anim.flatten","start":2,"end":22,"frames":10,"reverse":true},
+        {"op":"anim.marker","name":"out","frame":10}
+    ]"#);
+    succeeded(t); Assert(t.after.frames()==10 && t.after.seq.markers.Len()==2);
+    Assert(Math.Abs(t.after.seq.markers.Get(0).time-4.0/24.0)<1e-7);
+}
+
+@Test fn full_glb_export_is_measured() {
+    let d=bound("bake"); let path=d.path.Replace(".vproject",".glb");
+    let result=bake.run(d,path,1,0.00001,false);
+    Assert(result.error=="" && result.comparisons>0 && result.peak<1e-6 && result.max_weight<1e-6);
+    Assert(Json.Len(Json.Get(result.report,"sampled_frames"))==25);
+    Assert(bake.run(d,path,1,0.00001,false).code=="E_EXISTS");
+    let tight=path.Replace(".glb","-tight.glb");
+    Assert(bake.run(d,tight,8,0,false).code=="E_GLB" && !files.exists(tight));
+}
+
+@Test fn mcp_agent_accepts_only_read_and_dry_run() {
+    let d=start();
+    let q=Json.Parse(r#"{"action":"apply","dry_run":true}"#);
+    Json.Set(q,"path",Json.FromString(d.path)); Json.Set(q,"plan",first(d));
+    Assert(Json.AsBool(Json.Get(cli.dispatch(q,false),"ok")));
+    Json.Set(q,"out",Json.FromString(target("forbidden")));
+    Assert(j.text(cli.dispatch(q,false),"code")=="E_READ_ONLY");
+    let request=Json.Parse(r#"{"jsonrpc":"2.0","method":"tools/call","id":9,"params":{"name":"agent","arguments":{"action":"inspect","path":"build/test-out/agent/fixture.vbuilder"}}}"#);
+    let reply=Json.Parse(mcp.handle_rpc_line(Json.Stringify(request)));
+    let data=Json.Parse(j.text(reply,"result.content[0].text"));
+    Assert(j.text(data,"revision_sha256")==d.revision);
+}

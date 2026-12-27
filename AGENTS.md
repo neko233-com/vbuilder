@@ -84,6 +84,31 @@ $w = Get-Wang
 pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <path.bmp>
 ```
 
+## 轻量 Harness 与开发/验证节奏
+
+### 一个小型变更契约
+
+- 开工前先读相关实现与现有规范，并用一份不超过一屏的变更契约对齐：**目标、范围/不做什么、可观察的验收条件、影响面、验证命令**。简单任务可直接记在当前任务上下文，不要求新建文档。
+- 不照搬 OpenSpec 的多文档、多阶段审批流程：禁止把 proposal/spec/design/tasks 拆成必填文档，也不为局部修复制造模板、重复规格或纯流程性 checklist。计划只细化到足以顺利完成任务的程度。
+- 只有当改动会长期改变语言/CLI/文件格式/JSON/API/架构等产品契约时，才更新已有的权威文档；优先就地同步，不另建重复 spec。一次任务涉及多模块时仍维护同一份契约，列出必要的交付项即可。
+- 若实现中发现需求歧义或范围变化，先更新这份契约中的相关条目再继续；不要因此重启一套繁重文档流程。完成时逐条对照验收条件，并如实标记未验证项。
+
+```text
+目标：
+范围 / 非目标：
+验收（可观察）：
+影响面：
+验证命令：
+```
+
+### 批量实现，分层验证
+
+- 开始测试前完成本次已约定范围内的全部功能实现，以及必要的规范/用户文档和测试用例更新。可以边实现边编写测试，但不要每完成一个子问题就启动测试，更不要触发全面回归。
+- 实现期间持续自查调用链、错误路径、边界条件、文档同步和变更范围；把互相关联的工作作为一个连贯批次完成，避免因过早验收打断迭代。
+- 整批实现完成后才开始验证，并按影响面由窄到宽：先运行直接覆盖改动的定向测试，再运行相关集成检查；完整 CLI/LSP/项目/原生矩阵和仓库卫生检查只用于交付前最终验收，或确有跨模块风险时。
+- 定向测试失败时先修复，再重跑失败用例及直接受影响的检查；不要因单个修复反复重跑全套。若后续改动没有触及已验证范围，可复用已有结果；依赖、编译器、环境或输入变化时才使相关结果失效。
+- 最终报告只列实际改动、实际运行的检查及结果；未运行的测试明确标注未验证，不把计划执行或跳过项说成通过。
+
 Verification discipline (release gate on Windows x64 + macOS arm64 only): CLI matrix (`scripts/test-cli-matrix.ps1`, 129 assertions) + LSP stdio (`scripts/test-editor-lsp.ps1`, 10 assertions) + `test-project.ps1` (25 assertions, plus `-IncludeExternal` public release fetch) + `wang test tests/*.test.wang --native` (15 files) + `check-repo-hygiene.ps1`, verified on the pure AOT binary (`build/bin/vbuilder` on macOS arm64 and cross-compiled `vbuilder.exe` run on Windows real hardware). Cross-compilation follows Go `CGO_ENABLED=0` philosophy: Wang's built-in freestanding PE linker produces a single ~1 MB static Win64 executable without MSVC, LLVM or host sysroots. Optional GUI (`-WithGui`) smoke uses `--capture out.bmp --json` (convert with `sips -s format png`).
 
 ## BlackEngine integration contract

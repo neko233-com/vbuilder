@@ -1,0 +1,706 @@
+// Off-screen CPU path. All debug colors bypass display transforms.
+// Repeated finite BVH hits produce front-to-back alpha and pixel probes.
+import "ViewportScene.wang" as scene;
+import "ViewportCamera.wang" as camera;
+import "TextureMaterial.wang" as mat;
+import "TextureBake.wang" as bake;
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "ComponentGraph.wang" as graph;
+
+fn product(a:c.V3,b:c.V3) -> c.V3 { return c.v3(a.x*b.x,a.y*b.y,a.z*b.z); }
+fn encode(v:c.V3) -> c.V3 { return c.v3(v.x*0.5+0.5,v.y*0.5+0.5,v.z*0.5+0.5); }
+fn heat(t:float64) -> c.V3 {
+    let x=mat.sat(t);
+    return c.v3(mat.sat(2*x-0.3),1-Math.Abs(2*x-1),mat.sat(1.7-2*x));
+}
+fn interpolate(uv:List<float64>,k:int32,x:float64,y:float64) -> float64 {
+    return uv.Get(k)*(1-x-y)+uv.Get(k+1)*x+uv.Get(k+2)*y;
+}
+fn linear(x:float64) -> float64 {
+    if (x<=0.04045) { return x/12.92; }
+    return Math.Pow((x+0.055)/1.055,2.4);
+}
+fn bump(m:c.Mesh,part:scene.Part,f:int32,face:int32,n:c.V3,pixel:c.V3) -> c.V3 {
+    let a=3*f; let k=3*face;
+    let p=m.pt(m.tris.Get(a)); let e=c.vSub(m.pt(m.tris.Get(a+1)),p); let h=c.vSub(m.pt(m.tris.Get(a+2)),p);
+    let u=part.u.Get(k+1)-part.u.Get(k); let v=part.v.Get(k+1)-part.v.Get(k);
+    let s=part.u.Get(k+2)-part.u.Get(k); let t=part.v.Get(k+2)-part.v.Get(k);
+    let det=u*t-v*s; if (Math.Abs(det)<1e-15) { return c.vMul(n,1); }
+    let axis=c.vMul(c.vSub(c.vMul(e,t),c.vMul(h,v)),1.0/det);
+    let x=c.vNorm(c.vSub(axis,c.vMul(n,c.vDot(n,axis))));
+    var y=c.vCross(n,x); if (det<0) { y=c.vMul(y,-1); }
+    return c.vNorm(c.vAdd(c.vAdd(c.vMul(x,2*pixel.x-1),c.vMul(y,2*pixel.y-1)),c.vMul(n,2*pixel.z-1)));
+}
+
+class Lamp {
+    kind:string; point:bool; vector:c.V3; color:c.V3; power:float64; reach:float64;
+    direction:c.V3; inner:float64; outer:float64; width:float64; height:float64; shadow:bool;
+}
+pub class Image {
+    camera:camera.Camera; pixels:bytes; mode:string; display:string; exposure:float64; white:c.V3; background:c.V3;
+    lights:List<Lamp>; ambient:float64; lower:c.V3; upper:c.V3; clipped:bool;
+    locks:json; plane_on:bool; plane_n:c.V3; plane_p:c.V3; plane_flip:bool;
+    picks:Map<int32,int32>; hits:json; through:bool; visible:int32; backs:int32; truncated:int32;
+    back_faces:json; seen:Map<int32,bool>; layers:int32;
+    env_configured:bool; env_on:bool; env_path:string;
+    env_rotation:float64; env_intensity:float64; env_exposure:float64;
+    env_background:bool; env_background_intensity:float64;
+    env_src_w:int32; env_src_h:int32; env_sample_w:int32; env_sample_h:int32;
+    env_levels:int32; env_lw:List<int32>; env_lh:List<int32>; env_lo:List<int32>;
+    env_rgb:List<float64>; env_avg:c.V3; env_scale:float64; env_bg_scale:float64;
+    pub fn configure(q:json) -> string {
+        let size=Json.Get(q,"size"); let w=j.get_int(size,"[0]",-1); let h=j.get_int(size,"[1]",-1);
+        if (!j.vector(size,2) || w<8 || w>2048 || h<8 || h>2048) { return "expected size [width,height] in 8..2048"; }
+        let bad=self.camera.read(Json.Get(q,"camera"),w,h); if (bad!="") { return bad; }
+        self.mode=j.text(q,"mode");
+        if (self.mode!="clay" && !scene.material_mode(self.mode) && !scene.debug_mode(self.mode)) { return "unknown viewport mode"; }
+        if (Json.Has(q,"display")) { self.display=j.text(q,"display"); }
+        if (self.display!="linear" && self.display!="srgb" && self.display!="reinhard") { return "expected display linear, srgb or reinhard"; }
+        if (!mat.field_ok(q,"exposure",-16,16) || !mat.field_ok(q,"ambient",0,8)) { return "expected exposure -16..16 and ambient 0..8"; }
+        if (Json.Has(q,"exposure")) { self.exposure=Json.AsF64(Json.Get(q,"exposure")); }
+        if (Json.Has(q,"ambient")) { self.ambient=Json.AsF64(Json.Get(q,"ambient")); }
+        if (Json.Has(q,"background")) {
+            if (!mat.rgb(Json.Get(q,"background"))) { return "expected linear RGB background"; }
+            self.background=j.point(Json.Get(q,"background"));
+        }
+        if (Json.Has(q,"environment")) {
+            let env=Json.Get(q,"environment");
+            if (Json.Type(env)!="object") { return "expected environment object"; }
+            let why=j.fields(env,"path rotation azimuth intensity exposure background background_intensity");
+            if (why!="") { return why; }
+            let path=j.text(env,"path");
+            if (path=="") { return "expected environment PNG path"; }
+            let raw=path.AsBytes();
+            if (raw.Len()>512) { return "environment path too long"; }
+            for i in 0..raw.Len() { if (raw[i]<32 || raw[i]==127) { return "invalid environment path"; } }
+            if (!path.ToLower().EndsWith(".png")) { return "expected PNG environment path"; }
+            let has_rotation=Json.Has(env,"rotation"); let has_azimuth=Json.Has(env,"azimuth");
+            if (has_rotation && has_azimuth) { return "expected only one of rotation or azimuth"; }
+            if (!mat.field_ok(env,"intensity",0,8) || !mat.field_ok(env,"exposure",-16,16) ||
+                !mat.field_ok(env,"background_intensity",0,8)) {
+                return "expected environment intensity 0..8, exposure -16..16 and background_intensity 0..8";
+            }
+            if (Json.Has(env,"background") && Json.Type(Json.Get(env,"background"))!="bool") {
+                return "expected boolean environment background";
+            }
+            var rotation=0.0;
+            if (has_rotation || has_azimuth) {
+                var key="rotation"; if (has_azimuth) { key="azimuth"; }
+                let value=Json.Get(env,key);
+                if (!j.number(value)) { return "expected numeric environment rotation"; }
+                rotation=Json.AsF64(value);
+            }
+            var normalized=rotation-360.0*Math.Floor(rotation/360.0);
+            if (normalized<0) { normalized+=360.0; }
+            if (normalized>=360.0) { normalized=0.0; }
+            self.env_path=path;
+            self.env_rotation=normalized;
+            self.env_intensity=1.0;
+            if (Json.Has(env,"intensity")) { self.env_intensity=Json.AsF64(Json.Get(env,"intensity")); }
+            self.env_exposure=0.0;
+            if (Json.Has(env,"exposure")) { self.env_exposure=Json.AsF64(Json.Get(env,"exposure")); }
+            self.env_background=j.flag(env,"background");
+            self.env_background_intensity=1.0;
+            if (Json.Has(env,"background_intensity")) { self.env_background_intensity=Json.AsF64(Json.Get(env,"background_intensity")); }
+            self.env_scale=self.env_intensity*Math.Pow(2.0,self.env_exposure);
+            self.env_bg_scale=self.env_background_intensity;
+            self.env_configured=true;
+        }
+        if (Json.Has(q,"white_balance")) {
+            let wb=Json.Get(q,"white_balance"); if (!j.vector(wb,3)) { return "expected white_balance RGB gains"; }
+            for i in 0..3 {
+                let x=Json.AsF64(j.row(wb,i)); if (x<=0 || x>8) { return "expected positive gains up to 8"; }
+            }
+            self.white=j.point(wb);
+        }
+        self.locks=scene.default_locks();
+        if (Json.Has(q,"locks")) {
+            let lv=Json.Get(q,"locks");
+            if (Json.Type(lv)!="object") { return "expected locks object"; }
+            let bad=j.fields(lv,"exposure white_balance background");
+            if (bad!="") { return bad; }
+            let keys=["exposure","white_balance","background"];
+            for i in 0..keys.Len() {
+                let key=keys.Get(i);
+                if (!Json.Has(lv,key)) { continue; }
+                let lval=Json.Get(lv,key);
+                if (Json.Type(lval)!="bool") { return "expected boolean lock: "+key; }
+                Json.Set(self.locks,key,Json.FromBool(Json.AsBool(lval)));
+            }
+        }
+        if (Json.Has(q,"clip_box")) {
+            let box=Json.Get(q,"clip_box");
+            if (Json.Type(box)!="array" || Json.Len(box)!=2 || !j.vector(j.row(box,0),3) || !j.vector(j.row(box,1),3)) {
+                return "expected clip_box [minXYZ,maxXYZ]";
+            }
+            self.lower=j.point(j.row(box,0)); self.upper=j.point(j.row(box,1));
+            if (self.lower.x>=self.upper.x || self.lower.y>=self.upper.y || self.lower.z>=self.upper.z) { return "empty clip box"; }
+            self.clipped=true;
+        }
+        if (Json.Has(q,"clip_plane")) {
+            let pv=Json.Get(q,"clip_plane");
+            if (Json.Type(pv)!="object") { return "expected clip_plane object"; }
+            let bad=j.fields(pv,"normal point flip");
+            if (bad!="") { return bad; }
+            if (!Json.Has(pv,"normal") || !Json.Has(pv,"point") || !j.vector(Json.Get(pv,"normal"),3) || !j.vector(Json.Get(pv,"point"),3)) {
+                return "expected clip_plane normal and point XYZ";
+            }
+            if (Json.Has(pv,"flip") && Json.Type(Json.Get(pv,"flip"))!="bool") { return "expected boolean clip_plane flip"; }
+            let normal=j.point(Json.Get(pv,"normal"));
+            if (c.vLen(normal)<1e-12) { return "zero clip_plane normal"; }
+            let nn=c.vNorm(normal); let pp=j.point(Json.Get(pv,"point"));
+            self.plane_n=c.v3(nn.x,nn.y,nn.z); self.plane_p=c.v3(pp.x,pp.y,pp.z);
+            self.plane_flip=j.flag(pv,"flip"); self.plane_on=true;
+        }
+        if (Json.Has(q,"through") && Json.Type(Json.Get(q,"through"))!="bool") { return "expected boolean through"; }
+        self.through=j.flag(q,"through");
+        if (Json.Has(q,"pick")) {
+            let points=Json.Get(q,"pick");
+            if (Json.Type(points)!="array" || Json.Len(points)>256) { return "expected up to 256 pixel coordinates"; }
+            for i in 0..Json.Len(points) {
+                let pair=j.row(points,i); let x=j.get_int(pair,"[0]",-1); let y=j.get_int(pair,"[1]",-1);
+                if (!j.vector(pair,2) || x<0 || y<0 || x>=w || y>=h || self.picks.Has(y*w+x)) { return "invalid or duplicate pick coordinate"; }
+                self.picks.Set(y*w+x,i); let row=Json.Object();
+                Json.Set(row,"pixel",graph.pair(x,y)); Json.Set(row,"hits",Json.Array()); Json.Push(self.hits,row);
+            }
+        }
+        let sources=Json.Get(q,"lights");
+        if (!Json.Has(q,"lights")) {
+            let dir=c.vNorm(c.v3(0.45,-0.6,0.85));
+            let dx=dir.x; let dy=dir.y; let dz=dir.z;
+            self.lights.Push(new Lamp {kind:"directional",point:false,vector:c.v3(dx,dy,dz),color:mat.scalar(1),power:1,reach:1,
+                direction:c.v3(dx,dy,dz),inner:0,outer:0.7853981633974483,width:1,height:1,shadow:false});
+        } else {
+            if (Json.Type(sources)!="array" || Json.Len(sources)>8) { return "expected up to eight lights"; }
+            for i in 0..Json.Len(sources) {
+                let r=j.row(sources,i);
+                if (Json.Type(r)!="object") { return "invalid light"; }
+                let bad=j.fields(r,"type position direction color power range inner_angle outer_angle width height shadow");
+                if (bad!="") { return "invalid light"; }
+                var kind="";
+                if (Json.Has(r,"type")) {
+                    let tv=Json.Get(r,"type");
+                    if (Json.Type(tv)!="string") { return "invalid light type"; }
+                    kind=Json.AsString(tv);
+                }
+                let has_pos=Json.Has(r,"position"); let has_dir=Json.Has(r,"direction");
+                if (kind=="") {
+                    if (has_pos && !has_dir) { kind="point"; }
+                    else if (has_dir && !has_pos) { kind="directional"; }
+                    else { return "invalid light"; }
+                }
+                if (kind!="directional" && kind!="point" && kind!="spot" && kind!="area") { return "invalid light type"; }
+                if (!Json.Has(r,"color") || !mat.rgb(Json.Get(r,"color")) || !Json.Has(r,"power") ||
+                    !j.number(Json.Get(r,"power")) || !mat.field_ok(r,"power",0,128)) { return "invalid light"; }
+                if (Json.Has(r,"shadow") && Json.Type(Json.Get(r,"shadow"))!="bool") { return "invalid light shadow"; }
+                var shadow=false; if (Json.Has(r,"shadow")) { shadow=Json.AsBool(Json.Get(r,"shadow")); }
+                let col=j.point(Json.Get(r,"color")); let power=Json.AsF64(Json.Get(r,"power"));
+                let lamp=new Lamp {kind:kind,point:false,vector:c.v3(0,0,0),color:c.v3(col.x,col.y,col.z),power:power,reach:1,
+                    direction:c.v3(0,0,1),inner:0,outer:0.7853981633974483,width:1,height:1,shadow:shadow};
+                if (kind=="directional") {
+                    if (!has_dir || has_pos || Json.Has(r,"range") || Json.Has(r,"inner_angle") || Json.Has(r,"outer_angle") ||
+                        Json.Has(r,"width") || Json.Has(r,"height")) { return "invalid directional light"; }
+                    if (!j.vector(Json.Get(r,"direction"),3)) { return "invalid directional light"; }
+                    let dir=j.point(Json.Get(r,"direction"));
+                    if (c.vLen(dir)<1e-12) { return "invalid directional light"; }
+                    let dn=c.vNorm(dir);
+                    lamp.vector=c.v3(dn.x,dn.y,dn.z); lamp.direction=c.v3(dn.x,dn.y,dn.z); lamp.reach=1;
+                } else if (kind=="point") {
+                    if (!has_pos || has_dir) { return "invalid light"; }
+                    if (!j.vector(Json.Get(r,"position"),3)) { return "invalid light"; }
+                    if (!Json.Has(r,"range") || !j.number(Json.Get(r,"range")) || Json.AsF64(Json.Get(r,"range"))<=0) {
+                        return "expected positive point light range";
+                    }
+                    let pos=j.point(Json.Get(r,"position"));
+                    lamp.vector=c.v3(pos.x,pos.y,pos.z); lamp.point=true; lamp.reach=Json.AsF64(Json.Get(r,"range"));
+                    if (Json.Has(r,"inner_angle") || Json.Has(r,"outer_angle") || Json.Has(r,"width") || Json.Has(r,"height")) { return "invalid light"; }
+                } else if (kind=="spot") {
+                    if (!has_pos || !has_dir) { return "invalid spot light"; }
+                    if (!j.vector(Json.Get(r,"position"),3) || !j.vector(Json.Get(r,"direction"),3)) { return "invalid spot light"; }
+                    if (!Json.Has(r,"range") || !j.number(Json.Get(r,"range")) || Json.AsF64(Json.Get(r,"range"))<=0) {
+                        return "expected positive spot light range";
+                    }
+                    if (Json.Has(r,"width") || Json.Has(r,"height")) { return "invalid spot light"; }
+                    let dir=j.point(Json.Get(r,"direction"));
+                    if (c.vLen(dir)<1e-12) { return "invalid spot light direction"; }
+                    var outer=45.0; var inner=0.0;
+                    if (Json.Has(r,"outer_angle")) {
+                        let v=Json.Get(r,"outer_angle");
+                        if (!j.number(v) || Json.AsF64(v)<=0 || Json.AsF64(v)>180) { return "invalid spot light angles"; }
+                        outer=Json.AsF64(v);
+                    }
+                    if (Json.Has(r,"inner_angle")) {
+                        let v=Json.Get(r,"inner_angle");
+                        if (!j.number(v) || Json.AsF64(v)<0 || Json.AsF64(v)>outer) { return "invalid spot light angles"; }
+                        inner=Json.AsF64(v);
+                    }
+                    let pos=j.point(Json.Get(r,"position")); let dn=c.vNorm(dir);
+                    lamp.kind="spot"; lamp.point=true; lamp.vector=c.v3(pos.x,pos.y,pos.z); lamp.direction=c.v3(dn.x,dn.y,dn.z);
+                    lamp.reach=Json.AsF64(Json.Get(r,"range")); lamp.inner=inner*c.deg2rad(); lamp.outer=outer*c.deg2rad();
+                } else {
+                    if (!has_pos || !has_dir) { return "invalid area light"; }
+                    if (!j.vector(Json.Get(r,"position"),3) || !j.vector(Json.Get(r,"direction"),3)) { return "invalid area light"; }
+                    if (!Json.Has(r,"width") || !j.number(Json.Get(r,"width")) || Json.AsF64(Json.Get(r,"width"))<=0 ||
+                        !Json.Has(r,"height") || !j.number(Json.Get(r,"height")) || Json.AsF64(Json.Get(r,"height"))<=0) {
+                        return "expected positive area light width and height";
+                    }
+                    if (Json.Has(r,"range") || Json.Has(r,"inner_angle") || Json.Has(r,"outer_angle")) { return "invalid area light"; }
+                    let dir=j.point(Json.Get(r,"direction"));
+                    if (c.vLen(dir)<1e-12) { return "invalid area light direction"; }
+                    let pos=j.point(Json.Get(r,"position")); let dn=c.vNorm(dir);
+                    lamp.kind="area"; lamp.point=true; lamp.vector=c.v3(pos.x,pos.y,pos.z); lamp.direction=c.v3(dn.x,dn.y,dn.z);
+                    lamp.width=Json.AsF64(Json.Get(r,"width")); lamp.height=Json.AsF64(Json.Get(r,"height")); lamp.reach=1e30;
+                }
+                self.lights.Push(lamp);
+            }
+        }
+        self.pixels=Bytes.New(w*h*4); return "";
+    }
+
+    fn env_push_level(w:int32,h:int32) {
+        self.env_lw.Push(w); self.env_lh.Push(h); self.env_lo.Push(self.env_rgb.Len());
+    }
+    fn env_build_base(data:bytes,sw:int32,sh:int32,tw:int32,th:int32) {
+        for ty in 0..th {
+            let y0=ty*sh/th; var y1=(ty+1)*sh/th; if (y1<=y0) { y1=y0+1; }
+            for tx in 0..tw {
+                let x0=tx*sw/tw; var x1=(tx+1)*sw/tw; if (x1<=x0) { x1=x0+1; }
+                var r=0.0; var g=0.0; var b=0.0; var n=0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i=(y*sw+x)*4;
+                        r+=linear(data[i] as float64/255.0);
+                        g+=linear(data[i+1] as float64/255.0);
+                        b+=linear(data[i+2] as float64/255.0);
+                        n+=1;
+                    }
+                }
+                let inv=1.0/n as float64;
+                self.env_rgb.Push(r*inv); self.env_rgb.Push(g*inv); self.env_rgb.Push(b*inv);
+            }
+        }
+    }
+    fn env_build_next(prev_off:int32,pw:int32,ph:int32,nw:int32,nh:int32) {
+        for ty in 0..nh {
+            let y0=ty*ph/nh; var y1=(ty+1)*ph/nh; if (y1<=y0) { y1=y0+1; }
+            for tx in 0..nw {
+                let x0=tx*pw/nw; var x1=(tx+1)*pw/nw; if (x1<=x0) { x1=x0+1; }
+                var r=0.0; var g=0.0; var b=0.0; var n=0;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i=prev_off+(y*pw+x)*3;
+                        r+=self.env_rgb.Get(i); g+=self.env_rgb.Get(i+1); b+=self.env_rgb.Get(i+2);
+                        n+=1;
+                    }
+                }
+                let inv=1.0/n as float64;
+                self.env_rgb.Push(r*inv); self.env_rgb.Push(g*inv); self.env_rgb.Push(b*inv);
+            }
+        }
+    }
+    pub fn environment_configured() -> bool { return self.env_configured; }
+    pub fn environment_path() -> string { return self.env_path; }
+    pub fn has_environment() -> bool { return self.env_on; }
+    pub fn environment_describe() -> json {
+        let out=Json.Object();
+        Json.Set(out,"path",Json.FromString(self.env_path));
+        Json.Set(out,"width",j.idx(self.env_src_w)); Json.Set(out,"height",j.idx(self.env_src_h));
+        Json.Set(out,"rotation",Json.FromF64(self.env_rotation));
+        Json.Set(out,"intensity",Json.FromF64(self.env_intensity));
+        Json.Set(out,"exposure",Json.FromF64(self.env_exposure));
+        Json.Set(out,"background",Json.FromBool(self.env_background));
+        Json.Set(out,"background_intensity",Json.FromF64(self.env_background_intensity));
+        Json.Set(out,"sample_width",j.idx(self.env_sample_w)); Json.Set(out,"sample_height",j.idx(self.env_sample_h));
+        return out;
+    }
+    pub fn color_management() -> json {
+        return scene.color_panel(self.display,self.exposure,self.white,self.background,self.locks);
+    }
+    pub fn environment_panel() -> json {
+        return scene.environment_panel(self.env_configured,self.env_path,self.env_src_w,self.env_src_h,
+            self.env_rotation,self.env_intensity,self.env_exposure,self.env_background,self.env_background_intensity,
+            self.env_sample_w,self.env_sample_h);
+    }
+    pub fn lights_describe() -> json {
+        let out=Json.Array();
+        let deg=c.deg2rad();
+        for i in 0..self.lights.Len() {
+            let l=self.lights.Get(i); let row=Json.Object();
+            Json.Set(row,"type",Json.FromString(l.kind));
+            Json.Set(row,"shadow",Json.FromBool(l.shadow));
+            Json.Set(row,"power",Json.FromF64(l.power));
+            Json.Set(row,"color",j.xyz(c.v3(l.color.x,l.color.y,l.color.z)));
+            if (l.kind=="directional") {
+                Json.Set(row,"direction",j.xyz(c.v3(l.vector.x,l.vector.y,l.vector.z)));
+            } else if (l.kind=="point") {
+                Json.Set(row,"position",j.xyz(c.v3(l.vector.x,l.vector.y,l.vector.z)));
+                Json.Set(row,"range",Json.FromF64(l.reach));
+            } else if (l.kind=="spot") {
+                Json.Set(row,"position",j.xyz(c.v3(l.vector.x,l.vector.y,l.vector.z)));
+                Json.Set(row,"direction",j.xyz(c.v3(l.direction.x,l.direction.y,l.direction.z)));
+                Json.Set(row,"range",Json.FromF64(l.reach));
+                Json.Set(row,"inner_angle",Json.FromF64(l.inner/deg));
+                Json.Set(row,"outer_angle",Json.FromF64(l.outer/deg));
+            } else {
+                Json.Set(row,"position",j.xyz(c.v3(l.vector.x,l.vector.y,l.vector.z)));
+                Json.Set(row,"direction",j.xyz(c.v3(l.direction.x,l.direction.y,l.direction.z)));
+                Json.Set(row,"width",Json.FromF64(l.width));
+                Json.Set(row,"height",Json.FromF64(l.height));
+            }
+            Json.Push(out,row);
+        }
+        return out;
+    }
+    pub fn clipping_describe() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.viewport-clipping/1"));
+        Json.Set(out,"non_destructive",Json.FromBool(true));
+        let box=Json.Object();
+        Json.Set(box,"enabled",Json.FromBool(self.clipped));
+        if (self.clipped) {
+            Json.Set(box,"min",j.xyz(c.v3(self.lower.x,self.lower.y,self.lower.z)));
+            Json.Set(box,"max",j.xyz(c.v3(self.upper.x,self.upper.y,self.upper.z)));
+        }
+        Json.Set(out,"clip_box",box);
+        let plane=Json.Object();
+        Json.Set(plane,"enabled",Json.FromBool(self.plane_on));
+        Json.Set(plane,"keep_side",Json.FromString("positive"));
+        if (self.plane_on) {
+            Json.Set(plane,"normal",j.xyz(c.v3(self.plane_n.x,self.plane_n.y,self.plane_n.z)));
+            Json.Set(plane,"point",j.xyz(c.v3(self.plane_p.x,self.plane_p.y,self.plane_p.z)));
+            Json.Set(plane,"flip",Json.FromBool(self.plane_flip));
+            var side="positive"; if (self.plane_flip) { side="negative"; }
+            Json.Set(plane,"keep_side",Json.FromString(side));
+        }
+        Json.Set(out,"clip_plane",plane);
+        return out;
+    }
+    pub fn load_environment(data:bytes,w:int32,h:int32) -> string {
+        if (!self.env_configured) { return "environment not configured"; }
+        if (w<1 || h<1 || w>8192 || h>4096) { return "unsupported environment dimensions"; }
+        if (data.Len()!=w*h*4) { return "invalid environment pixel data"; }
+        self.env_on=false;
+        self.env_rgb=List.New(); self.env_lw=List.New(); self.env_lh=List.New(); self.env_lo=List.New();
+        self.env_levels=0;
+        var tw=32; if (w<tw) { tw=w; }
+        var th=16; if (h<th) { th=h; }
+        self.env_push_level(tw,th);
+        self.env_build_base(data,w,h,tw,th);
+        var pw=tw; var ph=th; var poff=0;
+        while (pw>1 || ph>1) {
+            var nw=pw/2; if (nw<1) { nw=1; }
+            var nh=ph/2; if (nh<1) { nh=1; }
+            if (nw==pw && nh==ph) { break; }
+            let off=self.env_rgb.Len();
+            self.env_build_next(poff,pw,ph,nw,nh);
+            self.env_lw.Push(nw); self.env_lh.Push(nh); self.env_lo.Push(off);
+            pw=nw; ph=nh; poff=off;
+        }
+        self.env_levels=self.env_lw.Len();
+        self.env_sample_w=tw; self.env_sample_h=th;
+        self.env_src_w=w; self.env_src_h=h;
+        var ar=0.0; var ag=0.0; var ab=0.0;
+        let count=tw*th;
+        for i in 0..count {
+            ar+=self.env_rgb.Get(i*3); ag+=self.env_rgb.Get(i*3+1); ab+=self.env_rgb.Get(i*3+2);
+        }
+        let inv=1.0/count as float64;
+        self.env_avg=c.v3(ar*inv,ag*inv,ab*inv);
+        self.env_on=true;
+        return "";
+    }
+    fn env_sample_level(level:int32,u:float64,v:float64) -> c.V3 {
+        let w=self.env_lw.Get(level); let h=self.env_lh.Get(level); let off=self.env_lo.Get(level);
+        let x=u*w as float64-0.5; let y=v*h as float64-0.5;
+        let fx=Math.Floor(x); let fy=Math.Floor(y);
+        let tx=x-fx; let ty=y-fy;
+        var x0=fx as int32;
+        while (x0<0) { x0+=w; } while (x0>=w) { x0-=w; }
+        var x1=x0+1; if (x1>=w) { x1=0; }
+        var y0=fy as int32;
+        if (y0<0) { y0=0; } if (y0>=h) { y0=h-1; }
+        var y1=(fy as int32)+1;
+        if (y1<0) { y1=0; } if (y1>=h) { y1=h-1; }
+        let a=off+(y0*w+x0)*3; let b=off+(y0*w+x1)*3;
+        let c0=off+(y1*w+x0)*3; let d0=off+(y1*w+x1)*3;
+        let ix=1.0-tx; let iy=1.0-ty;
+        let r=(self.env_rgb.Get(a)*ix+self.env_rgb.Get(b)*tx)*iy+(self.env_rgb.Get(c0)*ix+self.env_rgb.Get(d0)*tx)*ty;
+        let g=(self.env_rgb.Get(a+1)*ix+self.env_rgb.Get(b+1)*tx)*iy+(self.env_rgb.Get(c0+1)*ix+self.env_rgb.Get(d0+1)*tx)*ty;
+        let bl=(self.env_rgb.Get(a+2)*ix+self.env_rgb.Get(b+2)*tx)*iy+(self.env_rgb.Get(c0+2)*ix+self.env_rgb.Get(d0+2)*tx)*ty;
+        return c.v3(r,g,bl);
+    }
+    fn env_sample_dir(direction:c.V3,lod:float64) -> c.V3 {
+        let length=c.vLen(direction); var d=direction;
+        if (length>1e-12) { d=c.vMul(direction,1.0/length); } else { d=c.v3(0,0,1); }
+        let horiz=Math.Sqrt(d.x*d.x+d.y*d.y);
+        let lat=Math.Atan2(d.z,horiz);
+        var u=0.5+Math.Atan2(d.y,d.x)/(2.0*Math.Pi())-self.env_rotation/360.0;
+        u=u-Math.Floor(u);
+        var v=0.5-lat/Math.Pi();
+        if (v<0) { v=0; } if (v>1) { v=1; }
+        var t=lod; let maxlod=(self.env_levels-1) as float64;
+        if (t<0) { t=0; } if (t>maxlod) { t=maxlod; }
+        let lower=Math.Floor(t) as int32;
+        var upper=lower+1; if (upper>=self.env_levels) { upper=self.env_levels-1; }
+        let a=self.env_sample_level(lower,u,v);
+        if (upper==lower) { return a; }
+        let b=self.env_sample_level(upper,u,v);
+        let f=t-lower as float64;
+        return c.vLerp(a,b,f);
+    }
+    fn backdrop(dir:c.V3) -> c.V3 {
+        if (self.env_on && self.env_background) {
+            return c.vMul(self.env_sample_dir(dir,0.0),self.env_bg_scale);
+        }
+        return c.v3(self.background.x,self.background.y,self.background.z);
+    }
+    fn transform(rgb:c.V3) -> c.V3 {
+        let gain=Math.Pow(2.0,self.exposure); let p=c.vMul(product(rgb,self.white),gain);
+        if (self.display=="linear") { return p; }
+        if (self.display=="reinhard") { return mat.srgb(c.v3(p.x/(1+p.x),p.y/(1+p.y),p.z/(1+p.z))); }
+        return mat.srgb(p);
+    }
+    fn env_terms(n:c.V3,v:c.V3,base:c.V3,metal:float64,rough:float64,ao:float64) -> c.V3 {
+        let spec=c.vLerp(mat.scalar(0.04),base,metal);
+        let diffuse=c.vMul(base,1.0-metal);
+        var dlod=self.env_levels as float64-1.0; if (dlod>2.0) { dlod=2.0; }
+        if (dlod<0.0) { dlod=0.0; }
+        let irr=self.env_sample_dir(n,dlod);
+        var out=c.vMul(product(diffuse,irr),self.env_scale*ao*0.55);
+        var refl=c.vSub(c.vMul(n,2.0*c.vDot(n,v)),v);
+        let rlen=c.vLen(refl);
+        if (rlen<1e-12) { refl=n; } else { refl=c.vMul(refl,1.0/rlen); }
+        let rlod=mat.sat(rough)*(self.env_levels as float64-1.0);
+        let envspec=self.env_sample_dir(refl,rlod);
+        let ndv=mat.sat(c.vDot(n,v));
+        let fres=c.vAdd(spec,c.vMul(c.vSub(mat.scalar(1.0),spec),Math.Pow(1.0-ndv,5.0)));
+        let gloss=1.0-rough*0.75;
+        return c.vAdd(out,c.vMul(product(envspec,fres),self.env_scale*ao*gloss));
+    }
+    fn occluded(s:scene.Scene,p:c.V3,n:c.V3,dir:c.V3,limit:float64) -> bool {
+        let eps=1e-3;
+        let origin=c.vAdd(p,c.vAdd(c.vMul(n,eps),c.vMul(dir,eps)));
+        let ray=s.tracer;
+        return ray.cast(s.mesh,origin,dir,limit-eps*2);
+    }
+    fn lit(s:scene.Scene,f:int32,p:c.V3,n:c.V3,v:c.V3,base:c.V3,metal:float64,rough:float64,ao:float64) -> c.V3 {
+        var result=c.vMul(base,self.ambient*ao);
+        if (self.env_on) {
+            let avg=c.vMul(self.env_avg,self.env_scale);
+            result=c.vMul(product(base,c.vAdd(mat.scalar(1.0),c.vMul(avg,0.5))),self.ambient*ao);
+        }
+        let spec=c.vLerp(mat.scalar(0.04),base,metal);
+        for i in 0..self.lights.Len() {
+            let l=self.lights.Get(i); var light=l.vector; var power=l.power; var maxdist=1000000.0;
+            if (l.kind=="point") {
+                let diff=c.vSub(l.vector,p); let distance=c.vLen(diff); if (distance>=l.reach || distance<1e-12) { continue; }
+                let fade=1-distance/l.reach; power*=fade*fade; light=c.vNorm(diff); maxdist=distance;
+            } else if (l.kind=="spot") {
+                let diff=c.vSub(l.vector,p); let distance=c.vLen(diff); if (distance>=l.reach || distance<1e-12) { continue; }
+                let fade=1-distance/l.reach;
+                let dir_to_light=c.vNorm(diff);
+                let from_light=c.vMul(dir_to_light,-1.0);
+                let cosang=c.vDot(from_light,l.direction);
+                let cos_outer=Math.Cos(l.outer);
+                if (cosang<=cos_outer) { continue; }
+                var cone=1.0;
+                if (l.inner>0.0001) {
+                    let cos_inner=Math.Cos(l.inner);
+                    var t=(cosang-cos_outer)/Math.Max(1e-9,cos_inner-cos_outer);
+                    if (t<0) { t=0; } if (t>1) { t=1; }
+                    cone=t*t*(3.0-2.0*t);
+                }
+                power*=fade*fade*cone; light=dir_to_light; maxdist=distance;
+            } else if (l.kind=="area") {
+                let diff=c.vSub(l.vector,p); let distance=c.vLen(diff); if (distance<1e-9) { continue; }
+                let dir_to_light=c.vNorm(diff);
+                let from_light=c.vMul(dir_to_light,-1.0);
+                let facing=c.vDot(l.direction,from_light);
+                if (facing<=0) { continue; }
+                let area=Math.Max(1e-9,l.width*l.height);
+                let att=1.0/(1.0+distance*distance/area);
+                power*=facing*att; light=dir_to_light; maxdist=distance;
+            }
+            let k=mat.sat(c.vDot(n,light)); if (k<=0) { continue; }
+            if (l.shadow) {
+                if (self.occluded(s,p,n,light,maxdist)) { continue; }
+            }
+            let half=c.vNorm(c.vAdd(light,v)); let strength=Math.Pow(mat.sat(c.vDot(n,half)),2+126*(1-rough)*(1-rough));
+            let color=c.vAdd(c.vMul(base,1-metal),c.vMul(spec,strength*(1-rough*0.7)));
+            result=c.vAdd(result,c.vMul(product(color,l.color),k*power));
+        }
+        if (self.env_on) { result=c.vAdd(result,self.env_terms(n,v,base,metal,rough,ao)); }
+        return result;
+    }
+    fn shade(s:scene.Scene,part:scene.Part,f:int32,id:int32,p:c.V3,n:c.V3,v:c.V3,u:float64,t:float64) -> c.V3 {
+        if (self.mode=="clay") { return self.lit(s,f,p,n,v,mat.scalar(0.65),0,0.8,1); }
+        let slot=part.library.slots.Get(part.library.ids.Get(id));
+        var base=slot.base; var metal=slot.metal; var rough=slot.rough; var ao=1.0; var emission=slot.emission;
+        var mapped=c.vMul(n,1);
+        if (part.has_uv) {
+            base=slot.sample("base",u,t,p); metal=mat.sat(slot.sample("metallic",u,t,p).x);
+            rough=mat.sat(slot.sample("roughness",u,t,p).x); ao=mat.sat(slot.sample("occlusion",u,t,p).x);
+            emission=slot.sample("emission",u,t,p);
+            if (slot.image("normal")>=0) { mapped=bump(s.mesh,part,f,id,n,slot.sample("normal",u,t,p)); }
+            if (self.mode=="cel") {
+                let color=slot.shade(u,t,p,mapped,v);
+                var celcolor=c.v3(linear(color.x),linear(color.y),linear(color.z));
+                if (self.env_on) {
+                    let avg=c.vMul(self.env_avg,self.env_scale);
+                    celcolor=product(celcolor,c.vAdd(mat.scalar(1.0),c.vMul(avg,0.5)));
+                    celcolor=c.vAdd(celcolor,self.env_terms(mapped,v,slot.base,slot.metal,slot.rough,1.0));
+                }
+                return celcolor;
+            }
+        }
+        if (slot.invert_back && c.vDot(mapped,v)<0) { mapped=c.vMul(mapped,-1); }
+        if (self.mode=="base" || self.mode=="texture") { return c.vMul(base,1); }
+        if (self.mode=="normal_map" || self.mode=="normal") { return encode(mapped); }
+        if (self.mode=="metallic") { return mat.scalar(metal); }
+        if (self.mode=="roughness") { return mat.scalar(rough); }
+        if (self.mode=="metal_rough") { return c.v3(metal,rough,0); }
+        return c.vAdd(self.lit(s,f,p,mapped,v,base,metal,rough,ao),emission);
+    }
+    fn debug(part:scene.Part,id:int32,n:c.V3,back:bool,x:float64,y:float64) -> c.V3 {
+        let value=part.metric.Get(id);
+        if (self.mode=="normals") { return encode(n); }
+        if (self.mode=="backface") {
+            if (back) { return c.v3(1,0.16,0.13); } return c.v3(0.08,0.47,0.98);
+        }
+        if (value<0) { return c.v3(1,0,1); }
+        if (self.mode=="hard_edges" || self.mode=="seams") {
+            if ((y<0.035 && part.edges.Get(id*3)) || (1-x-y<0.035 && part.edges.Get(id*3+1)) ||
+                (x<0.035 && part.edges.Get(id*3+2))) { return c.v3(1,0.64,0.04); }
+            return c.v3(0.15,0.19,0.24);
+        }
+        if (self.mode=="uv_issues") {
+            if (value==1) { return c.v3(1,0,1); }
+            if (value==2) { return c.v3(0.96,0.73,0); }
+            if (value==3) { return c.v3(1,0,0); }
+            if (value==4) { return c.v3(0.13,0.48,1); }
+            return c.v3(0.16,0.52,0.34);
+        }
+        if (part.marks.Get(id)) { return c.v3(1,0.08,0.05); }
+        if (self.mode=="influences") { return heat(value/5); }
+        if (self.mode=="budget") { return heat(value*0.75); }
+        if (self.mode=="density") { return heat(value/(value+1024)); }
+        if (self.mode=="triangle_density") { return heat(value/(value+4096.0)); }
+        return heat(1-1/Math.Max(value,1.0));
+    }
+    fn ray(s:scene.Scene,x:int32,y:int32,idx:int32) -> c.V3 {
+        let cam=self.camera; let offset=cam.offset(x,y);
+        var origin=c.vAdd(cam.eye,offset); var dir=cam.forward;
+        if (cam.perspective) { origin=cam.eye; dir=c.vAdd(cam.forward,offset); }
+        var lo=cam.near; var hi=cam.far;
+        if (self.clipped) {
+            for i in 0..3 {
+                var a=self.lower.x; var b=self.upper.x; var p=origin.x; var d=dir.x;
+                if (i==1) { a=self.lower.y; b=self.upper.y; p=origin.y; d=dir.y; }
+                if (i==2) { a=self.lower.z; b=self.upper.z; p=origin.z; d=dir.z; }
+                if (Math.Abs(d)<1e-14) { if (p<a || p>b) { return self.transform(self.backdrop(dir)); } }
+                else {
+                    let u=(a-p)/d; let v=(b-p)/d;
+                    lo=Math.Max(lo,Math.Min(u,v)); hi=Math.Min(hi,Math.Max(u,v));
+                }
+            }
+        }
+        if (self.plane_on) {
+            var sign=1.0; if (self.plane_flip) { sign=-1.0; }
+            let rel=c.vSub(origin,self.plane_p);
+            let a=sign*c.vDot(self.plane_n,rel);
+            let b=sign*c.vDot(self.plane_n,dir);
+            if (Math.Abs(b)<1e-14) {
+                if (a<0) { return self.transform(self.backdrop(dir)); }
+            } else {
+                let t0=-a/b;
+                if (b>0) { lo=Math.Max(lo,t0); } else { hi=Math.Min(hi,t0); }
+                if (lo>=hi) { return self.transform(self.backdrop(dir)); }
+            }
+        }
+        let view=c.vNorm(c.vMul(dir,-1));
+        let picking=self.picks.Has(idx); let material=scene.material_mode(self.mode); let debug=scene.debug_mode(self.mode);
+        var transparency=1.0; var color=mat.scalar(0); var recorded=false;
+        var next=lo-2e-9; var layers=0;
+        while (next<hi && layers<self.layers) {
+            let ray=s.tracer;
+            if (!ray.cast(s.mesh,c.vAdd(origin,c.vMul(dir,next)),dir,hi-next)) { break; }
+            let f=ray.hit; let distance=next+ray.distance; layers+=1;
+            next=distance+Math.Max(1e-9,Math.Abs(distance)*1e-11);
+            let part=s.parts.Get(s.owner.Get(f)); let id=f-part.start;
+            let point=c.vAdd(origin,c.vMul(dir,distance));
+            let n=bake.normal(ray.normals,f,ray.u,ray.v);
+            let back=c.vDot(s.mesh.fnormal(f),view)<0;
+            var u=0.0; var v=0.0; var alpha=1.0;
+            if (material) {
+                let slot=part.library.slots.Get(part.library.ids.Get(id));
+                if (part.has_uv) {
+                    u=interpolate(part.u,id*3,ray.u,ray.v); v=interpolate(part.v,id*3,ray.u,ray.v);
+                    alpha=slot.opacity(u,v);
+                } else if (slot.mode=="blend") { alpha=slot.alpha; }
+                else if (slot.mode=="mask" && slot.alpha<slot.cutoff) { alpha=0; }
+                if (back && !slot.two_sided) { alpha=0; }
+            }
+            if (picking && part.pickable && (self.through || (!recorded && alpha>0))) {
+                let hit=Json.Object(); let pick_index=self.picks.Get(idx);
+                let pair=j.row(self.hits,pick_index);
+                Json.Set(hit,"part",Json.FromString(part.name)); Json.Set(hit,"face",j.idx(id));
+                Json.Set(hit,"point",j.xyz(point)); Json.Set(hit,"normal",j.xyz(n));
+                Json.Set(hit,"depth",Json.FromF64(distance)); Json.Set(hit,"back",Json.FromBool(back));
+                Json.Set(hit,"alpha",Json.FromF64(alpha)); Json.Set(hit,"metric",Json.FromF64(part.metric.Get(id)));
+                Json.Set(hit,"barycentric",j.xyz(c.v3(1-ray.u-ray.v,ray.u,ray.v)));
+                if (material && part.has_uv) {
+                    let coords=Json.Array(); Json.Push(coords,Json.FromF64(u)); Json.Push(coords,Json.FromF64(v)); Json.Set(hit,"uv",coords);
+                }
+                let pair_hits=Json.Get(pair,"hits");
+                Json.Push(pair_hits,hit);
+                Json.Set(pair,"hits",pair_hits);
+                Json.Set(self.hits,j.at(pick_index),pair);
+            }
+            if (alpha>0 && transparency>0.00001) {
+                if (!recorded) {
+                    self.visible+=1; recorded=true;
+                    if (back) {
+                        self.backs+=1;
+                        if (!self.seen.Has(f) && Json.Len(self.back_faces)<256) {
+                            self.seen.Set(f,true); let face=Json.Object();
+                            Json.Set(face,"part",Json.FromString(part.name)); Json.Set(face,"face",j.idx(id)); Json.Push(self.back_faces,face);
+                        }
+                    }
+                }
+                if (debug) { color=self.debug(part,id,n,back,ray.u,ray.v); transparency=0; }
+                else {
+                    let shaded=self.shade(s,part,f,id,point,n,view,u,v);
+                    color=c.vAdd(color,c.vMul(shaded,alpha*transparency)); transparency*=1-alpha;
+                }
+            }
+            if (transparency<=0.00001 && !(picking && self.through)) { break; }
+        }
+        if (layers==self.layers && (transparency>0.00001 || (picking && self.through))) { self.truncated+=1; }
+        if (debug && recorded) { return color; }
+        return self.transform(c.vAdd(color,c.vMul(self.backdrop(dir),transparency)));
+    }
+    pub fn draw(s:scene.Scene) -> string {
+        for y in 0..self.camera.h {
+            for x in 0..self.camera.w {
+                let i=y*self.camera.w+x; let pixel=self.ray(s,x,y,i);
+                if (s.tracer.exhausted) { return "ray budget exceeded; reduce size or isolate parts"; }
+                self.pixels[4*i]=Math.Round(mat.sat(pixel.x)*255) as int32;
+                self.pixels[4*i+1]=Math.Round(mat.sat(pixel.y)*255) as int32;
+                self.pixels[4*i+2]=Math.Round(mat.sat(pixel.z)*255) as int32;
+                self.pixels[4*i+3]=255;
+            }
+        }
+        return "";
+    }
+}
+pub fn image() -> Image {
+    return new Image {camera:camera.camera(),pixels:Bytes.New(0),mode:"",display:"srgb",exposure:0,white:mat.scalar(1),
+        background:c.v3(0.03,0.04,0.06),lights:List.New(),ambient:0.18,lower:mat.scalar(0),upper:mat.scalar(0),clipped:false,
+        locks:scene.default_locks(),plane_on:false,plane_n:c.v3(0,0,1),plane_p:c.v3(0,0,0),plane_flip:false,
+        picks:Map.New(),hits:Json.Array(),through:false,visible:0,backs:0,truncated:0,back_faces:Json.Array(),seen:Map.New(),layers:24,
+        env_configured:false,env_on:false,env_path:"",env_rotation:0,env_intensity:1,env_exposure:0,
+        env_background:false,env_background_intensity:1,env_src_w:0,env_src_h:0,env_sample_w:0,env_sample_h:0,
+        env_levels:0,env_lw:List.New(),env_lh:List.New(),env_lo:List.New(),env_rgb:List.New(),
+        env_avg:mat.scalar(0),env_scale:1,env_bg_scale:1};
+}

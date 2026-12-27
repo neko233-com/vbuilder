@@ -1,6 +1,6 @@
 # vbuilder MCP Server
 
-`vbuilder mcp` starts a pure-Wang Model Context Protocol stdio server. It speaks JSON-RPC 2.0 as
+`vbuilder-cli mcp` starts a pure-Wang Model Context Protocol stdio server. It speaks JSON-RPC 2.0 as
 **newline-delimited JSON (NDJSON)** — not `Content-Length` framing.
 
 ## 1. Lifecycle and framing
@@ -15,7 +15,7 @@
 
 - `protocolVersion`: `"2025-06-18"` (echoes the client `params.protocolVersion` when
   provided).
-- `serverInfo`: `{ "name": "vbuilder", "version": "0.4.0" }`.
+- `serverInfo`: `{ "name": "vbuilder", "version": "0.6.0" }`.
 - `capabilities`: `{ "tools": { "listChanged": false } }`.
 
 Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `notifications/*`.
@@ -89,7 +89,7 @@ default so broken intermediates can be bisected.
 
 ## 6. Client configuration
 
-Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary path.
+Replace `/abs/path/to/vbuilder/build/bin/vbuilder-cli` with the real absolute binary path.
 
 ### Claude Code / Claude Desktop
 
@@ -97,7 +97,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
 {
   "mcpServers": {
     "vbuilder": {
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -110,7 +110,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
 {
   "mcpServers": {
     "vbuilder": {
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -124,7 +124,7 @@ Replace `/abs/path/to/vbuilder/build/bin/vbuilder` with the real absolute binary
   "mcp": {
     "vbuilder": {
       "type": "stdio",
-      "command": "/abs/path/to/vbuilder/build/bin/vbuilder",
+      "command": "/abs/path/to/vbuilder/build/bin/vbuilder-cli",
       "args": ["mcp"]
     }
   }
@@ -140,7 +140,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '' \
-  | ./build/bin/vbuilder mcp
+  | ./build/bin/vbuilder-cli mcp
 ```
 
 Expected: an initialize result echoing protocol version and server info, followed by a
@@ -176,3 +176,12 @@ profile, pivot, forward, out, native_obj?, manifest?})` runs the strict watertig
 and writes canonical glTF GLB + asset manifest + optional native-axis OBJ;
 `asset_human({height_cm?, out?})` and `asset_tilekit({grid_cm?, wall_cm?, thickness_cm?, out?})`
 generate watertight character blockout and modular level kit scripts.
+
+### Agent request discovery
+
+Call `agent` with `{"action":"spec"}` to get the per-request field rules. `tools/list` advertises only the common read/preview surface. [Measurements](agent.md#scene-editing-and-measurements), context pages and rig/attribute probes use JSON values directly. No publication, output path, texture import, static export or bake. Supply `dry_run:true` for import or inline apply. The registry does not grant filesystem access or execute a CLI string.
+
+### `fbx_losses`
+
+- No arguments.
+- Returns `vbuilder.fbx.loss/1` describing retained/lost/unsupported skeletal FBX fields (hierarchy, bind pose, skin weights, animation clips, mesh/UV/material factors retained; textures/morph/cameras/lights/constraints/material graphs reported lost). Read-only.

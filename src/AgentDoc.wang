@@ -1,0 +1,281 @@
+// Single, isolated working set shared by Agent tools and shot evaluation.
+// Reads only the active pipe entry and inert data links. Original source,
+// project links and sidecars are retained verbatim until publication.
+import "ProjectFile.wang" as project;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "Binding.wang" as binding;
+import "Rig.wang" as rig;
+import "Core.wang" as core;
+import "Anim.wang" as anim;
+import "Timeline.wang" as timeline;
+import "Script.wang" as script;
+import "Diagnostics.wang" as diag;
+import "MeshDelta.wang" as delta;
+import "MeshSnapshot.wang" as snap;
+import "Patch.wang" as patch;
+import binary_float;
+
+pub fn frame_time(i:int32,fps:int32) -> float64 { return i as float64/fps as float64; }
+
+pub fn diagnostics(m:core.Mesh) -> json {
+    let d=diag.diagnose(m);
+    let out=Json.Object();
+    Json.Set(out,"vertices",j.idx(m.vcount())); Json.Set(out,"triangles",j.idx(m.tcount()));
+    Json.Set(out,"welded_vertices",j.idx(d.wverts)); Json.Set(out,"components",j.idx(d.components));
+    Json.Set(out,"boundary_edges",j.idx(d.boundary_edges)); Json.Set(out,"boundary_loops",j.idx(d.boundary_loops));
+    Json.Set(out,"non_manifold_edges",j.idx(d.non_manifold_edges)); Json.Set(out,"inconsistent_edges",j.idx(d.inconsistent_edges));
+    Json.Set(out,"degenerate",j.idx(d.degenerate)); Json.Set(out,"watertight",Json.FromBool(d.watertight));
+    Json.Set(out,"open_surface",Json.FromBool(diag.open_surface(d)));
+    Json.Set(out,"min",j.xyz(core.v3(d.minx,d.miny,d.minz))); Json.Set(out,"max",j.xyz(core.v3(d.maxx,d.maxy,d.maxz)));
+    Json.Set(out,"signed_volume",Json.FromF64(d.signed_volume)); return out;
+}
+
+fn optional(path:string) -> string {
+    if (path=="") { return "-"; }
+    let r=files.read_text_record(path);
+    if (!r.ok) { return "!"; }
+    return Crypto.Sha256(r.data);
+}
+
+// A timeline may resolve clips through installed motion packs. Pin the actual
+// compiled channels, not just the file naming the clips.
+pub fn pose_digest(seq:timeline.Sequence) -> string {
+    if (!seq.ok || seq.strips.Len()==0) { return "-"; }
+    var digest="";
+    for i in 0..seq.clip.tracks.Len() {
+        let t=seq.clip.tracks.Get(i);
+        let data=Bytes.New(t.keys.Len()*48);
+        for k in 0..t.keys.Len() {
+            let p=48*k; let a=t.keys.Get(k);
+            binary_float.write_float64_le(data,p,a.rx); binary_float.write_float64_le(data,p+8,a.ry);
+            binary_float.write_float64_le(data,p+16,a.rz); binary_float.write_float64_le(data,p+24,a.tx);
+            binary_float.write_float64_le(data,p+32,a.ty); binary_float.write_float64_le(data,p+40,a.tz);
+        }
+        digest+=Crypto.Sha256(t.bone)+Crypto.Sha256Hex(snap.hex_bytes(data));
+    }
+    return Crypto.Sha256(digest);
+}
+
+pub class Document {
+    path:string; project_text:string; links:project.Manifest;
+    source:string; unit:string; parts:List<core.Mesh>;
+    bind_text:string; r:rig.Rig; take_text:string; seq:timeline.Sequence;
+    revision:string; error:string; code:string;
+
+    pub fn put_part(index:int32,mesh:core.Mesh) { self.parts.Set(index,mesh.clone()); }
+    pub fn append_part(mesh:core.Mesh) { self.parts.Push(mesh.clone()); }
+    pub fn set_link(key:string,value:json) { Json.Set(self.links.doc,key,Json.Parse(Json.Stringify(value))); }
+    pub fn bound() -> bool { return self.r.skins.Len()>0; }
+    pub fn animated() -> bool { return self.seq.ok; }
+    pub fn has_pose() -> bool { return self.bound() || self.animated(); }
+    pub fn frames() -> int32 { if (self.animated()) { return self.seq.frames; } return 0; }
+    pub fn fps() -> int32 { if (self.animated()) { return self.seq.fps; } return 1; }
+
+    pub fn digest() -> string {
+        let inputs=Crypto.Sha256(self.project_text)+Crypto.Sha256(self.source)
+            +Crypto.Sha256(self.bind_text)+Crypto.Sha256(self.take_text)
+            +optional(self.links.review)+optional(self.links.views)+pose_digest(self.seq);
+        return Crypto.Sha256("vbuilder.agent-revision/1:"+inputs);
+    }
+
+    // Recheck the exact bytes under the publication lock. Re-evaluate live
+    // clip packs only when a strip actually resolved external channels.
+    pub fn current() -> bool {
+        if (self.project_text!="") {
+            let p=files.read_text_record(self.path); if (!p.ok || p.data!=self.project_text) { return false; }
+        }
+        let src=files.read_text_record(self.links.entry);
+        if (!src.ok || src.data!=self.source) { return false; }
+        if (self.links.binding!="") {
+            let b=files.read_text_record(self.links.binding); if (!b.ok || b.data!=self.bind_text) { return false; }
+        }
+        if (self.links.timeline!="") {
+            let t=files.read_text_record(self.links.timeline); if (!t.ok || t.data!=self.take_text) { return false; }
+            if (self.seq.strips.Len()>0) {
+                let actual=timeline.compile(t.data,self.r);
+                if (!actual.ok || pose_digest(actual)!=pose_digest(self.seq)) { return false; }
+            }
+        }
+        return self.digest()==self.revision;
+    }
+
+    pub fn fitted(kind:string) -> rig.Rig {
+        var height=0.001;
+        for i in 0..self.parts.Len() {
+            let m=self.parts.Get(i);
+            for k in 0..m.vcount() { height=Math.Max(height,m.z.Get(k)); }
+        }
+        return rig.fitted(self.parts,kind,height);
+    }
+
+    pub fn load(path:string) -> string {
+        self.path=path;
+        self.code="E_READ";
+        let ext=files.ext_lower(path);
+        if (project.is_manifest(path)) {
+            let p=files.read_text_record(path);
+            if (!p.ok) { return "cannot read "+path; }
+            self.project_text=p.data; self.links=project.parse(path,p.data);
+            if (self.links.error!="") { self.code=self.links.code; return self.links.error; }
+        } else if (ext==".vbuilder" || ext==".vb") {
+            self.links.entry=path; self.links.scene=true;
+            self.links.name=files.normalize_sep(path).Split("/").Last();
+        } else { self.code="E_USAGE"; return "expected .vproject or .vbuilder"; }
+        let src=files.read_text_record(self.links.entry);
+        if (!src.ok) { return "cannot read "+self.links.entry; }
+        self.source=src.data;
+        self.code="E_SCRIPT";
+        let sc=script.eval_script(self.source,true);
+        if (!sc.ok) { return sc.err; }
+        self.unit=sc.unit;
+        self.parts=sc.selected_parts(true);
+        let err=j.distinct(self.parts);
+        if (err!="") { return err; }
+        if (self.links.binding!="") {
+            self.code="E_BINDING";
+            let rec=files.read_text_record(self.links.binding);
+            if (!rec.ok) { return "cannot read "+self.links.binding; }
+            self.bind_text=rec.data;
+            let b=binding.parse(self.bind_text,self.parts,self.unit);
+            if (b.error!="") { return b.error; }
+            self.r=b.r;
+        }
+        if (self.links.timeline!="") {
+            self.code="E_TIMELINE";
+            let rec=files.read_text_record(self.links.timeline);
+            if (!rec.ok) { return "cannot read "+self.links.timeline; }
+            if (!self.bound()) { self.r=self.fitted("humanoid"); }
+            self.take_text=rec.data;
+            self.seq=timeline.compile(self.take_text,self.r);
+            if (!self.seq.ok) { return self.seq.error; }
+        }
+        self.code=""; self.revision=self.digest(); return "";
+    }
+
+    pub fn topology(allow_open:bool) -> string {
+        for i in 0..self.parts.Len() {
+            let m=self.parts.Get(i); let d=diag.diagnose(m);
+            if (d.watertight && d.degenerate==0 && d.finite) { continue; }
+            if (allow_open && diag.open_surface(d)) { continue; }
+            return m.name+": failed topology gate; inspect boundary, inconsistent, non-manifold and degenerate counts";
+        }
+        return "";
+    }
+
+    pub fn worlds(frame:int32) -> List<float64> {
+        if (self.animated()) { return anim.pose_worlds(self.r,self.seq.clip,frame_time(frame,self.seq.fps)); }
+        return anim.pose_worlds(self.r,anim.rest_clip(self.r),0);
+    }
+
+    pub fn vertex_weights(i:int32) -> List<rig.Weight> {
+        let m=self.parts.Get(i);
+        return rig.bind_weights(self.r,m,rig.part_bone(self.r,m.name,m));
+    }
+
+    pub fn player(frame:int32) -> anim.Sampler {
+        let sample=anim.sampler(self.r,self.seq.clip);
+        sample.tick(self.r,self.seq.clip,frame_time(frame,self.fps())); return sample;
+    }
+
+    pub fn posed(frame:int32) -> List<core.Mesh> {
+        let out:List<core.Mesh> = List.New();
+        let sample=self.player(frame);
+        for i in 0..self.parts.Len() {
+            let m=self.parts.Get(i); let posed=m.clone();
+            if (self.animated()) { sample.pose_into(self.r,m,self.vertex_weights(i),posed); }
+            else if (sample.values.Len()>0) { sample.mix_into(self.r,m,posed); }
+            out.Push(posed);
+        }
+        return out;
+    }
+
+    // Append a stage to each changed statement in place, keeping procedural
+    // history and all other statements. Re-evaluate and compare every part
+    // including unchanged UVs/materials; reject downstream side effects.
+    pub fn replay(before:Document) -> string {
+        if (before.parts.Len()>self.parts.Len()) { return "cannot remove a part"; }
+        let lines=patch.lines_from(before.source);
+        let lib=snap.index(before.source);
+        var changed=false;
+        var cr="";
+        if (before.source.Contains("\r\n")) { cr="\r"; }
+        for i in 0..before.parts.Len() {
+            let a=before.parts.Get(i); let b=self.parts.Get(i);
+            if (a.name!=b.name) { return "part order changed"; }
+            let sha=delta.fingerprint(a);
+            if (sha=="" || delta.fingerprint(b)=="") { return "mesh too large or invalid for a lossless revision"; }
+            if (sha==delta.fingerprint(b)) { continue; }
+            let line=script.part_end_line(before.source,a.name)-1;
+            if (line<0 || line>=lines.len()) { return "need one explicit part statement for "+a.name; }
+            let payload=delta.encode(a,b);
+            if (payload=="") { return "cannot encode patch for "+a.name; }
+            let id=Crypto.Sha256(payload);
+            let stage="    |> mesh_patch("+files.json_quote(id)+")";
+            let old=lines.get(line);
+            if (old.EndsWith("\r")) { lines.set(line,old+"\n"+stage+"\r"); }
+            else { lines.set(line,old+cr+"\n"+stage); }
+            if (!lib.patches.Has(id)) {
+                lines.push("#@vpatch1 "+id+" "+payload+cr);
+                lib.patches.Set(id,payload);
+            }
+            changed=true;
+        }
+        for i in before.parts.Len()..self.parts.Len() {
+            let m=self.parts.Get(i);
+            let payload=snap.encode(m,1.0);
+            if (payload=="" || !snap.allowed_name(m.name)) { return "invalid separated part"; }
+            let id=Crypto.Sha256Hex(payload);
+            lines.push("part "+files.json_quote(m.name)+" = mesh_snapshot("+files.json_quote(id)+")"+cr);
+            if (!lib.entries.Has(id)) {
+                lib.entries.Set(id,payload);
+                lines.push("#@vmesh1 "+id+" "+payload+cr);
+            }
+            changed=true;
+        }
+        if (!changed) { return ""; }
+        self.source=lines.to_text();
+        let sc=script.eval_script(self.source,true);
+        if (!sc.ok) { return sc.err; }
+        if (sc.unit!=self.unit || sc.parts.Len()!=self.parts.Len()) { return "replay changed scene shape"; }
+        for k in 0..self.parts.Len() {
+            let m=self.parts.Get(k); let other=sc.parts.Get(k);
+            if (m.name!=other.name || delta.fingerprint(m)!=delta.fingerprint(other)) {
+                return "replay changed unrequested data in "+m.name;
+            }
+        }
+        return "";
+    }
+
+    pub fn rebuild() -> string {
+        if (self.bound()) {
+            let bad=binding.rest_error(self.r);
+            if (bad!="") { return bad; }
+            if (self.r.skins.Len()!=self.parts.Len()) { return "missing skins"; }
+            for i in 0..self.parts.Len() {
+                let m=self.parts.Get(i); let s=self.r.skins.Get(i);
+                if (s.part!=m.name || s.weights.Len()!=m.vcount() || s.locks.Len()!=m.vcount()) { return "invalid remap: "+m.name; }
+            }
+            self.bind_text=Json.Stringify(binding.document(self.r,self.parts,self.unit))+"\n";
+            let b=binding.parse(self.bind_text,self.parts,self.unit);
+            if (b.error!="") { return b.error; }
+            self.r=b.r;
+        } else if (self.take_text!="") {
+            self.r=self.fitted("humanoid");
+        }
+        if (self.take_text!="") {
+            self.seq=timeline.compile(self.take_text,self.r);
+            if (!self.seq.ok) { return self.seq.error; }
+        }
+        return "";
+    }
+}
+
+pub fn empty() -> Document {
+    return new Document {path:"",project_text:"",links:project.empty(""),source:"",unit:"mm",parts:List.New(),
+        bind_text:"",r:binding.empty().r,take_text:"",seq:timeline.empty(),revision:"",error:"",code:""};
+}
+
+pub fn read(path:string) -> Document {
+    let d=empty(); d.error=d.load(path); return d;
+}

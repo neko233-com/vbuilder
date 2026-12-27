@@ -1,0 +1,911 @@
+// Headless, opt-in reference workflow. No project mutation or automatic
+// feedback edits. Only build publishes a script; sheet/compare emit at most one PNG.
+import os;
+import png;
+import "ViewSource.wang" as src;
+import "ViewFit.wang" as fit;
+import "ViewAtlas.wang" as atlas;
+import "ArtReview.wang" as art;
+import "ViewProjection.wang" as projection;
+import "FsUtil.wang" as files;
+import "ProjectFile.wang" as project;
+import "Script.wang" as script;
+import "Core.wang" as c;
+import "Diagnostics.wang" as diag;
+import "JsonGuard.wang" as guard;
+import "ViewPrep.wang" as prep;
+import "ViewWorkspace.wang" as ws;
+import "ViewVolume.wang" as volume;
+import "EditJson.wang" as editjson;
+import "AgentPublish.wang" as transaction;
+import "DeliveryFrames.wang" as frames;
+import "TextureRepair.wang" as tr;
+
+class Request {
+    op:string; path:string; side:string; back:string; triptych:bool; mm:float64;
+    model:string; output:string; dry:bool; sections:bool; expect:string; model_hash:string; size:int32; focus:string;
+    fn parse(args:List<string>) -> string {
+        let usage="views inspect|sheet|build|compare|texture INPUT.png|FILE.views.json|FILE.vproject [--triptych | --side PNG --back PNG] [--height-mm N] [--expect HASH] [--sections] [--model SCENE --expect-model SHA256] [--focus PART] [--atlas-size N] [-o NEW_FILE | --dry-run]; views repair FILE.json [--json] [-o NEW.png]";
+        if (args.Len()<2) { return usage; }
+        self.op=args.Get(0); self.path=args.Get(1);
+        if ((self.op!="inspect" && self.op!="sheet" && self.op!="build" && self.op!="compare" && self.op!="texture") || self.path.StartsWith("-")) { return usage; }
+        let seen:List<string> = List.New();
+        var i:int32=2;
+        while (i<args.Len()) {
+            let flag=args.Get(i); i+=1;
+            if (seen.Contains(flag)) { return "duplicate option: "+flag; }
+            seen.Push(flag);
+            if (flag=="--json") { continue; }
+            if (flag=="--dry-run") { self.dry=true; continue; }
+            if (flag=="--sections") { self.sections=true; continue; }
+            if (flag=="--triptych") { self.triptych=true; continue; }
+            if (i>=args.Len()) { return "missing value for "+flag; }
+            let a=args.Get(i); i+=1;
+            if (a.Trim()=="" || a.StartsWith("-")) { return "missing value for "+flag; }
+            if (flag=="--side") { self.side=a; }
+            else if (flag=="--back") { self.back=a; }
+            else if (flag=="--model") { self.model=a; }
+            else if (flag=="--expect") { self.expect=a.ToLower(); }
+            else if (flag=="--expect-model") { self.model_hash=a.ToLower(); }
+            else if (flag=="-o") { self.output=a; }
+            else if (flag=="--focus") {
+                if (self.op!="compare") { return "only compare accepts --focus PART"; }
+                self.focus=a;
+            }
+            else if (flag=="--atlas-size") {
+                if (self.op!="texture" || (a!="512" && a!="1024" && a!="2048")) { return "texture accepts --atlas-size 512, 1024 or 2048"; }
+                if (a=="512") { self.size=512; } else if (a=="2048") { self.size=2048; }
+            }
+            else if (flag=="--height-mm") {
+                if (a.Len()>32 || !guard.valid(a)) { return "expected a numeric height in mm"; }
+                let v=Json.Parse(a);
+                if (Json.Type(v)!="int" && Json.Type(v)!="float") { return "expected a numeric height in mm"; }
+                self.mm=Json.AsF64(v);
+                if (!(self.mm>=1 && self.mm<=10000)) { return "--height-mm must be in 1..10000"; }
+            }
+            else { return "unknown option: "+flag; }
+        }
+        if (project.is_manifest(self.path)) {
+            if (self.model!="") { return "a project supplies its own model; pass a .views.json to compare other candidates"; }
+            if (self.op=="compare" || self.op=="texture") { self.model=self.path; }
+        }
+        if (self.op=="texture") {
+            if (self.model=="" || (self.dry && self.output!="") || (!self.dry && files.ext_lower(self.output)!=".glb")) {
+                return "texture requires --model SCENE and either --dry-run or -o NEW.glb";
+            }
+            return "";
+        }
+        if (self.op!="compare" && (self.model!="" || self.model_hash!="")) { return "only compare or texture accepts --model or --expect-model"; }
+        if (self.op=="compare" && self.model=="") { return "compare requires --model FILE.vbuilder|FILE.vproject"; }
+        if (self.dry && self.op!="build") { return "only build or texture accepts --dry-run"; }
+        if (self.op=="inspect" && self.output!="") { return "inspect is read-only"; }
+        if (self.op=="build") {
+            if ((self.dry && self.output!="") || (!self.dry && files.ext_lower(self.output)!=".vbuilder")) {
+                return "build requires either --dry-run or -o NEW.vbuilder";
+            }
+        } else if ((self.op=="sheet" || self.output!="") && files.ext_lower(self.output)!=".png") { return "use -o NEW.png"; }
+        return "";
+    }
+}
+
+fn failed(code:string,message:string) -> json {
+    let r=Json.Parse(r#"{"schema":"vbuilder.views-report/1","ok":false}"#);
+    Json.Set(r,"code",Json.FromString(code)); Json.Set(r,"error",Json.FromString(message)); return r;
+}
+fn describe(d:src.Sources,sol:fit.Solution,req:Request) -> json {
+    let r=Json.Parse(r#"{"schema":"vbuilder.views-report/1","ok":true,"art_approved":false}"#);
+    Json.Set(r,"operation",Json.FromString(req.op)); Json.Set(r,"fingerprint",Json.FromString(d.version));
+    Json.Set(r,"height_mm",Json.FromF64(d.height)); Json.Set(r,"segments",Json.FromI64(d.segments as int64));
+    Json.Set(r,"front",d.front.report()); Json.Set(r,"side",d.side.report()); Json.Set(r,"back",d.back.report());
+    let rows=Json.Object();
+    Json.Set(rows,"runs",Json.FromI64(sol.samples as int64));
+    Json.Set(rows,"depth_estimated",Json.FromI64(sol.side_missing as int64));
+    Json.Set(rows,"depth_shared",Json.FromI64(sol.side_shared as int64));
+    Json.Set(rows,"back_fused",Json.FromI64(sol.back_fused as int64));
+    Json.Set(rows,"back_unmatched",Json.FromI64(sol.back_disagree as int64));
+    Json.Set(rows,"ambiguous_overlaps",Json.FromI64(sol.ambiguous_overlaps as int64));
+    if (sol.tracks.Len()>0) { Json.Set(r,"sampling",rows); }
+    Json.Set(r,"identity_candidates",sol.overlap_candidates);
+    let suggestions=Json.Array();
+    if (d.front.source!="observed") { Json.Push(suggestions,Json.FromString("The front input is generated, not ground truth.")); }
+    if (d.side.source!="observed") { Json.Push(suggestions,Json.FromString("Supply a measured profile for depth; front pixels alone do not identify it.")); }
+    if (d.back.source!="observed") { Json.Push(suggestions,Json.FromString("Back detail is unverified. A mirrored outline is not a back reference.")); }
+    if (sol.side_missing>0 && d.side.source!="inferred") { Json.Push(suggestions,Json.FromString("Some rows lack side coverage. Check top/base calibration.")); }
+    if (sol.side_shared>0) { Json.Push(suggestions,Json.FromString("Depth is ambiguous on overlapping limbs. Try separate part windows.")); }
+    if (sol.back_disagree>0) { Json.Push(suggestions,Json.FromString("Check rear flip, pose, part windows and frame before relying on unmatched rows.")); }
+    for i in 0..sol.marks.Len() {
+        let p=sol.marks.Get(i);
+        if (!p.on_front || ((p.source=="observed" || p.source=="generated") && !p.on_side)) {
+            Json.Push(suggestions,Json.FromString(p.name+": landmark outside the mask; check pixel origin, outline and pose."));
+        }
+        if (Math.Abs(p.dz)>d.height*0.01) {
+            Json.Push(suggestions,Json.FromString(p.name+": vertical mismatch across views exceeds 1% of height; check calibration."));
+        }
+    }
+    if (d.front.mode=="flat") { Json.Push(suggestions,Json.FromString("Flat background sampled at crop top-left. For busy scenes supply an alpha or white mask.")); }
+    Json.Set(r,"suggestions",suggestions);
+    let tracks=Json.Array();
+    for i in 0..sol.tracks.Len() { Json.Push(tracks,sol.tracks.Get(i).report(req.sections)); }
+    if (sol.tracks.Len()>0) { Json.Set(r,"plan",tracks); }
+    return r;
+}
+
+fn publish(path:string,data:bytes) -> bool {
+    let parent=files.parent_of(files.abs_path(path));
+    if (!files.exists(parent)) {
+        let made=Sys.FsMkdirAll(files.to_fs_path(parent)); files.restore_cwd_root();
+        if (!Json.AsBool(Json.Get(made,"ok"))) { return false; }
+    }
+    if (files.exists(path)) { return false; }
+    let written=Sys.FsWriteByteBufAtomic(files.to_fs_path(path),data);
+    files.restore_cwd_root();
+    return Json.AsBool(Json.Get(written,"ok"));
+}
+
+fn project_all(d:src.Sources,sol:fit.Solution,req:Request,parts:List<c.Mesh>,scale:float64,report:json) -> string {
+    let spacing=projection.spacing(d);
+    let sheet=new projection.Sheet{pixels:Bytes.New(0)};
+    let save=req.op=="sheet" || (req.op=="compare" && req.output!="" && req.focus=="");
+    if (save) { sheet.pixels=Bytes.New(1536*512*4); }
+    let metrics=Json.Object(); var clipped=false; let errors=Json.Object();
+    for i in 0..3 {
+        var v=d.front;
+        if (i==1) { v=d.side; } else if (i==2) { v=d.back; }
+        let p=projection.plane(v,spacing);
+        if (req.op=="sheet") { p.draft(sol); }
+        else {
+            if (req.op=="compare") { p.enable_map(); }
+            if (!p.project(parts,scale)) { return "projection budget exceeded; check units and mesh complexity"; }
+            Json.Set(metrics,v.label,p.metrics(d));
+            if (req.op=="compare" && p.observed) { Json.Set(errors,v.label,p.error_regions(parts,scale)); }
+        }
+        if (p.clipped) { clipped=true; }
+        if (save) { sheet.draw(p,i,req.op=="compare"); }
+    }
+    Json.Set(report,"grid_mm",Json.FromF64(spacing)); Json.Set(report,"clipped",Json.FromBool(clipped));
+    if (req.op!="sheet") { Json.Set(report,"projection",metrics); }
+    if (req.op=="compare") { Json.Set(report,"error_regions",errors); }
+    if (req.focus!="") {
+        let local=projection.focus(d,req.focus);
+        if (local.name=="") { return "--focus needs the name of a part with a front window"; }
+        if (req.output!="") { local.plane.enable_depth(); }
+        if (!local.plane.project(parts,scale)) { return "local projection budget exceeded"; }
+        Json.Set(report,"focus",local.report());
+        if (req.output!="") {
+            let detail=png.encode_rgba8(local.relief(sol),0,512,512,2048,2097152);
+            if (!detail.ok || !publish(req.output,detail.data)) { return "cannot publish new detail PNG: "+req.output; }
+            Json.Set(report,"output",Json.FromString(req.output));
+        }
+    }
+    if (save) {
+        let image=png.encode_rgba8(sheet.pixels,0,1536,512,6144,8388608);
+        if (!image.ok || !publish(req.output,image.data)) { return "cannot publish new PNG: "+req.output; }
+        Json.Set(report,"output",Json.FromString(req.output));
+    }
+    return "";
+}
+
+fn tools(args:List<string>) -> json {
+    if (args.Len()<2 || args.Get(1).StartsWith("-")) { return failed("E_USAGE","expected input file"); }
+    let op=args.Get(0); let path=args.Get(1);
+    var output=""; var expect=""; var dry=false; var grid=48;
+    let known=op=="panels" || op=="register" || op=="mask" || op=="fuse" || op=="split" || op=="planes" ||
+        op=="candidates" || op=="annotate" || op=="parts" || op=="guard" || op=="accept";
+    if (!known) { return failed("E_USAGE","unknown views tool: "+op); }
+    let read_only=op=="panels" || op=="register" || op=="candidates" || op=="annotate" || op=="parts" || op=="guard" || op=="accept";
+    let seen:List<string> = List.New();
+    var i=2;
+    while (i<args.Len()) {
+        let flag=args.Get(i); i+=1;
+        if (seen.Contains(flag)) { return failed("E_USAGE","duplicate option: "+flag); }
+        seen.Push(flag);
+        if (flag=="--json") { continue; }
+        if (read_only) { return failed("E_USAGE","this operation is read-only"); }
+        if (flag=="--dry-run") { dry=true; continue; }
+        if (i>=args.Len() || args.Get(i).StartsWith("-") || args.Get(i).Trim()=="") { return failed("E_USAGE","missing value: "+flag); }
+        let value=args.Get(i); i+=1;
+        if (flag=="-o") { output=value; }
+        else if (flag=="--expect") { expect=value.ToLower(); }
+        else if (flag=="--grid" && op=="fuse") {
+            if (value.Len()>2 || !guard.valid(value) || !editjson.integer(Json.Parse(value),16,96)) { return failed("E_USAGE","grid must be 16..96"); }
+            grid=Json.AsI64(Json.Parse(value)) as int32;
+        } else { return failed("E_USAGE","unknown option: "+flag); }
+    }
+    if (!read_only) {
+        var ext=".png"; if (op=="fuse") { ext=".vbuilder"; }
+        if (op=="planes" || op=="split") { ext=".json"; }
+        if ((dry && output!="") || (!dry && (files.ext_lower(output)!=ext || expect==""))) {
+            return failed("E_USAGE","use --dry-run or --expect HASH -o NEW"+ext);
+        }
+        if (output!="" && files.exists(output)) { return failed("E_EXISTS","choose a new output"); }
+    }
+    let job=prep.job();
+    var reason="";
+    if (op=="panels") {
+        if (files.ext_lower(path)!=".png") { return failed("E_USAGE","expected PNG"); }
+        reason=job.panels(files.read_bytes(path));
+    } else {
+        if (files.ext_lower(path)!=".json") { return failed("E_USAGE","expected a JSON plan"); }
+        let file=files.read_text_record(path);
+        if (!file.ok || file.data.Len()>1048576 || !editjson.object(file.data)) { return failed("E_READ","invalid plan or larger than 1 MiB"); }
+        let root=files.parent_of(files.abs_path(path)); let plan=Json.Parse(file.data);
+        job.digest=Crypto.Sha256(file.data);
+        if (op=="mask") { reason=job.mask(plan,root); }
+        else if (op=="register") { reason=job.register(plan,root); }
+        else if (op=="planes") { reason=job.planes(plan,root); }
+        else if (op=="split") { reason=job.split(plan,root); }
+        else if (op=="candidates") { reason=job.candidates(plan,root); }
+        else if (op=="annotate") {
+            let result=ws.annotate(plan);
+            var err=editjson.text(result,"error");
+            if (!editjson.flag(result,"ok")) { if (err=="") { err="annotation workspace failed"; } return failed("E_REFERENCE",err); }
+            job.data=result;
+        }
+        else if (op=="parts") {
+            let result=ws.parts(plan);
+            var err=editjson.text(result,"error");
+            if (!editjson.flag(result,"ok")) { if (err=="") { err="part templates failed"; } return failed("E_REFERENCE",err); }
+            job.data=result;
+        }
+        else if (op=="guard") {
+            let result=ws.stop_gate(plan);
+            var err=editjson.text(result,"error");
+            if (!editjson.flag(result,"ok")) { if (err=="") { err="stop gate failed"; } return failed("E_REFERENCE",err); }
+            job.data=result;
+        }
+        else if (op=="accept") {
+            let result=projection.acceptance(plan);
+            var err=editjson.text(result,"error");
+            if (!editjson.flag(result,"ok")) { if (err=="") { err="acceptance failed"; } return failed("E_REFERENCE",err); }
+            job.data=result;
+        }
+        else {
+            var source_path=path; var options=Json.Object();
+            if (editjson.text(plan,"schema")=="vbuilder.fusion/1") {
+                let link=editjson.text(plan,"views");
+                if (editjson.fields(plan,"schema views options")!="" || !project.relative_path(link) || files.ext_lower(link)!=".json") {
+                    return failed("E_REFERENCE","expected relative views manifest");
+                }
+                source_path=root+"/"+link;
+                if (Json.Has(plan,"options")) { options=Json.Get(plan,"options"); }
+            }
+            let d=src.sources();
+            let message=d.read(source_path,"","",false,0);
+            if (message!="") { return failed("E_REFERENCE",message); }
+            let model=volume.hull();
+            reason=model.build(d,grid,root,options);
+            job.data=model.report; job.digest=model.digest; job.bytes_out=model.script_text.AsBytes();
+        }
+    }
+    if (reason!="") { return failed("E_REFERENCE",reason); }
+    if (expect!="" && expect!=job.digest) { return failed("E_CONFLICT","input changed; retry dry-run"); }
+    Json.Set(job.data,"schema",Json.FromString("vbuilder.views-report/1"));
+    Json.Set(job.data,"operation",Json.FromString(op));
+    Json.Set(job.data,"fingerprint",Json.FromString(job.digest));
+    Json.Set(job.data,"ok",Json.FromBool(true)); Json.Set(job.data,"art_approved",Json.FromBool(false));
+    if (!read_only) { Json.Set(job.data,"dry_run",Json.FromBool(dry)); }
+    if (output!="") {
+        files.ensure_parent(output);
+        if (!transaction.write_new_bytes(output,job.bytes_out)) { return failed("E_WRITE","cannot publish new output"); }
+        Json.Set(job.data,"output",Json.FromString(output));
+    }
+    return job.data;
+}
+
+
+class RepairImage {
+    ok:bool; code:string; error:string; width:int32; height:int32; pixels:bytes;
+}
+
+fn repair_image_fail(code:string,message:string) -> RepairImage {
+    return new RepairImage {ok:false,code:code,error:message,width:0,height:0,pixels:Bytes.New(0)};
+}
+
+fn repair_copy_bytes(b:bytes) -> bytes {
+    let out=Bytes.New(b.Len());
+    for i in 0..b.Len() { out[i]=b[i]; }
+    return out;
+}
+
+fn repair_join(root:string,rel:string) -> string {
+    if (root.EndsWith("/")) { return root+rel; }
+    return root+"/"+rel;
+}
+
+fn load_repair_png(root:string,rel:string,what:string,want:int32) -> RepairImage {
+    if (!project.relative_path(rel)) {
+        return repair_image_fail("E_INPUT",what+" path must be relative and inside the request directory");
+    }
+    if (files.ext_lower(rel)!=".png") {
+        return repair_image_fail("E_INPUT",what+" must be a .png path");
+    }
+    let path=repair_join(root,rel);
+    if (!files.exists(path)) { return repair_image_fail("E_REFERENCE","missing "+what+" PNG: "+rel); }
+    let raw=files.read_bytes(path);
+    if (raw.Len()==0) { return repair_image_fail("E_REFERENCE","empty or unreadable "+what+" PNG: "+rel); }
+    if (raw.Len()>67108864) { return repair_image_fail("E_REFERENCE",what+" PNG exceeds 64 MiB"); }
+    let decoded=frames.decode(raw);
+    if (!decoded.ok) { return repair_image_fail("E_REFERENCE","invalid "+what+" PNG: "+decoded.code); }
+    if (want>0 && (decoded.width!=want || decoded.height!=want)) {
+        return repair_image_fail("E_REFERENCE",what+" PNG must be "+ToString(want)+"x"+ToString(want));
+    }
+    return new RepairImage {ok:true,code:"",error:"",width:decoded.width,height:decoded.height,
+        pixels:repair_copy_bytes(decoded.data)};
+}
+
+fn repair_mask_from_rgba(pixels:bytes,n:int32) -> bytes {
+    let out=Bytes.New(n);
+    for i in 0..n {
+        let r=pixels[4*i] as int32; let g=pixels[4*i+1] as int32; let b=pixels[4*i+2] as int32;
+        let a=pixels[4*i+3] as int32;
+        var mx=r;
+        if (g>mx) { mx=g; }
+        if (b>mx) { mx=b; }
+        if (a>=128 && mx>=128) { out[i]=1; }
+    }
+    return out;
+}
+
+fn repair_alpha_mask(pixels:bytes,n:int32,cutoff:int32) -> bytes {
+    let out=Bytes.New(n);
+    for i in 0..n {
+        let a=pixels[4*i+3] as int32;
+        if (a>=cutoff) { out[i]=1; }
+    }
+    return out;
+}
+
+fn repair_rect_ok(v:json,size:int32) -> bool {
+    if (Json.Type(v)!="array" || Json.Len(v)!=4) { return false; }
+    if (!editjson.integer(editjson.row(v,0),0,size)) { return false; }
+    if (!editjson.integer(editjson.row(v,1),0,size)) { return false; }
+    if (!editjson.integer(editjson.row(v,2),1,size)) { return false; }
+    if (!editjson.integer(editjson.row(v,3),1,size)) { return false; }
+    let x64=Json.AsI64(editjson.row(v,0)); let y64=Json.AsI64(editjson.row(v,1));
+    let w64=Json.AsI64(editjson.row(v,2)); let h64=Json.AsI64(editjson.row(v,3));
+    let x=x64 as int32; let y=y64 as int32; let w=w64 as int32; let h=h64 as int32;
+    return x+w<=size && y+h<=size;
+}
+
+fn repair_failed(code:string,message:string) -> json {
+    let r=Json.Parse(r#"{"schema":"vbuilder.views-report/1","ok":false,"operation":"repair"}"#);
+    Json.Set(r,"code",Json.FromString(code));
+    Json.Set(r,"error",Json.FromString(message));
+    let errors=Json.Array();
+    Json.Push(errors,Json.FromString(message));
+    Json.Set(r,"errors",errors);
+    Json.Set(r,"counts",Json.Object());
+    Json.Set(r,"sha256",Json.FromString(""));
+    return r;
+}
+
+fn finish_repair(job:tr.Job,mesh:c.Mesh,digest:string,output:string) -> json {
+    let out=job.repair(mesh);
+    if (!out.ok()) { return repair_failed("E_REPAIR",out.error); }
+    let png_data=out.png_data();
+    let report=Json.Parse(Json.Stringify(out.data));
+    if (output!="") {
+        if (files.exists(output)) { return repair_failed("E_EXISTS","choose a new output: "+output); }
+        files.ensure_parent(output);
+        if (!transaction.write_new_bytes(output,png_data)) {
+            return repair_failed("E_WRITE","cannot publish new PNG: "+output);
+        }
+        Json.Set(report,"output",Json.FromString(output));
+    }
+    Json.Set(report,"schema",Json.FromString("vbuilder.views-report/1"));
+    Json.Set(report,"operation",Json.FromString("repair"));
+    Json.Set(report,"ok",Json.FromBool(true));
+    Json.Set(report,"code",Json.FromString(""));
+    Json.Set(report,"errors",Json.Array());
+    Json.Set(report,"fingerprint",Json.FromString(digest));
+    let counts=Json.Object();
+    let names:List<string> = List.New();
+    names.Push("islands"); names.Push("boundary_texels"); names.Push("locked_texels");
+    names.Push("covered_before"); names.Push("covered_after"); names.Push("repaired");
+    names.Push("projected"); names.Push("projected_changed"); names.Push("projected_filled");
+    names.Push("projection_misses"); names.Push("seam_repaired"); names.Push("filled");
+    names.Push("fill_neighbor"); names.Push("fill_fallback"); names.Push("skipped_locked");
+    names.Push("skipped_locked_projection"); names.Push("skipped_locked_seam");
+    names.Push("skipped_locked_fill"); names.Push("uncovered_remaining"); names.Push("overlap_samples");
+    for i in 0..names.Len() {
+        let key=names.Get(i);
+        Json.Set(counts,key,Json.FromI64(Json.AsI64(Json.Get(report,key))));
+    }
+    Json.Set(report,"counts",counts);
+    return report;
+}
+
+fn repair_request(args:List<string>) -> json {
+    if (args.Len()<2) { return repair_failed("E_USAGE","usage: views repair FILE.json [--json] [-o NEW.png]"); }
+    let path=args.Get(1);
+    if (path.Trim()=="" || path.StartsWith("-")) { return repair_failed("E_USAGE","repair requires FILE.json"); }
+    if (files.ext_lower(path)!=".json") { return repair_failed("E_USAGE","repair expects a .json request file"); }
+    var output="";
+    let seen:List<string> = List.New();
+    var idx:int32=2;
+    while (idx<args.Len()) {
+        let flag=args.Get(idx); idx+=1;
+        if (seen.Contains(flag)) { return repair_failed("E_USAGE","duplicate option: "+flag); }
+        seen.Push(flag);
+        if (flag=="--json") { continue; }
+        if (flag=="-o") {
+            if (idx>=args.Len()) { return repair_failed("E_USAGE","missing value for -o"); }
+            let optval=args.Get(idx); idx+=1;
+            if (optval.Trim()=="" || optval.StartsWith("-")) { return repair_failed("E_USAGE","missing value for -o"); }
+            output=optval;
+            continue;
+        }
+        return repair_failed("E_USAGE","unknown option: "+flag);
+    }
+    if (output!="" && files.ext_lower(output)!=".png") { return repair_failed("E_USAGE","use -o NEW.png"); }
+    if (output!="" && files.exists(output)) { return repair_failed("E_EXISTS","choose a new output: "+output); }
+    if (!files.exists(path)) { return repair_failed("E_INPUT","repair request not found: "+path); }
+    let file=files.read_text_record(path);
+    if (!file.ok || file.data.Len()==0 || file.data.Len()>1048576 || !editjson.object(file.data)) {
+        return repair_failed("E_INPUT","invalid or oversized repair request JSON");
+    }
+    let doc=Json.Parse(file.data);
+    let digest=Crypto.Sha256(file.data);
+    let bad=editjson.fields(doc,"schema size atlas covered locked model part mesh views default_source rules fallback options");
+    if (bad!="") { return repair_failed("E_INPUT",bad); }
+    if (editjson.text(doc,"schema")!="vbuilder.views-repair/1") {
+        return repair_failed("E_INPUT","schema must be vbuilder.views-repair/1");
+    }
+    if (!Json.Has(doc,"size") || !editjson.integer(Json.Get(doc,"size"),8,2048)) {
+        return repair_failed("E_INPUT","size must be an integer in 8..2048");
+    }
+    let size64=Json.AsI64(Json.Get(doc,"size"));
+    let size=size64 as int32;
+    let n=size*size;
+
+    var seam=true; var fill_radius=1; var use_fallback=false; var use_fallback_set=false; var alpha_cutoff=128;
+    if (Json.Has(doc,"options")) {
+        let opt=Json.Get(doc,"options");
+        if (Json.Type(opt)!="object") { return repair_failed("E_INPUT","options must be an object"); }
+        let of=editjson.fields(opt,"seam fill_radius use_fallback alpha_cutoff");
+        if (of!="") { return repair_failed("E_INPUT","options: "+of); }
+        if (Json.Has(opt,"seam")) {
+            let seam_v=Json.Get(opt,"seam");
+            if (Json.Type(seam_v)!="bool") { return repair_failed("E_INPUT","options.seam must be a boolean"); }
+            seam=Json.AsBool(seam_v);
+        }
+        if (Json.Has(opt,"fill_radius")) {
+            let radius_v=Json.Get(opt,"fill_radius");
+            if (!editjson.integer(radius_v,0,size)) { return repair_failed("E_INPUT","options.fill_radius must be an integer in 0..size"); }
+            let radius64=Json.AsI64(radius_v); fill_radius=radius64 as int32;
+        }
+        if (Json.Has(opt,"use_fallback")) {
+            let fbopt_v=Json.Get(opt,"use_fallback");
+            if (Json.Type(fbopt_v)!="bool") { return repair_failed("E_INPUT","options.use_fallback must be a boolean"); }
+            use_fallback=Json.AsBool(fbopt_v); use_fallback_set=true;
+        }
+        if (Json.Has(opt,"alpha_cutoff")) {
+            let cutoff_v=Json.Get(opt,"alpha_cutoff");
+            if (!editjson.integer(cutoff_v,1,255)) { return repair_failed("E_INPUT","options.alpha_cutoff must be an integer in 1..255"); }
+            let cutoff64=Json.AsI64(cutoff_v); alpha_cutoff=cutoff64 as int32;
+        }
+    }
+
+    if (!Json.Has(doc,"atlas") || Json.Type(Json.Get(doc,"atlas"))!="string") {
+        return repair_failed("E_INPUT","atlas must be a relative PNG path");
+    }
+    let root=files.parent_of(files.abs_path(path));
+    let atlas=load_repair_png(root,editjson.text(doc,"atlas"),"atlas",size);
+    if (!atlas.ok) { return repair_failed(atlas.code,atlas.error); }
+    var covered=Bytes.New(0);
+    if (Json.Has(doc,"covered")) {
+        if (Json.Type(Json.Get(doc,"covered"))!="string") {
+            return repair_failed("E_INPUT","covered must be a relative mask PNG path");
+        }
+        let cov=load_repair_png(root,editjson.text(doc,"covered"),"covered mask",size);
+        if (!cov.ok) { return repair_failed(cov.code,cov.error); }
+        covered=repair_mask_from_rgba(cov.pixels,n);
+    } else {
+        covered=repair_alpha_mask(atlas.pixels,n,alpha_cutoff);
+    }
+    let locked=Bytes.New(n);
+    if (Json.Has(doc,"locked")) {
+        let ldoc=Json.Get(doc,"locked");
+        if (Json.Type(ldoc)!="object") { return repair_failed("E_INPUT","locked must be an object"); }
+        let lf=editjson.fields(ldoc,"mask rects");
+        if (lf!="") { return repair_failed("E_INPUT","locked: "+lf); }
+        if (Json.Has(ldoc,"mask")) {
+            if (Json.Type(Json.Get(ldoc,"mask"))!="string") {
+                return repair_failed("E_INPUT","locked.mask must be a relative mask PNG path");
+            }
+            let lm=load_repair_png(root,editjson.text(ldoc,"mask"),"locked mask",size);
+            if (!lm.ok) { return repair_failed(lm.code,lm.error); }
+            let lm_mask=repair_mask_from_rgba(lm.pixels,n);
+            for i in 0..n { if (lm_mask[i]!=0) { locked[i]=1; } }
+        }
+        if (Json.Has(ldoc,"rects")) {
+            let rects=Json.Get(ldoc,"rects");
+            if (Json.Type(rects)!="array") { return repair_failed("E_INPUT","locked.rects must be an array"); }
+            if (Json.Len(rects)>10000) { return repair_failed("E_INPUT","locked.rects exceeds 10000 entries"); }
+            for ri in 0..Json.Len(rects) {
+                let rr=editjson.row(rects,ri);
+                if (!repair_rect_ok(rr,size)) {
+                    return repair_failed("E_INPUT","locked.rects["+ToString(ri)+"] must be [x,y,w,h] integers inside the atlas");
+                }
+                let lx64=Json.AsI64(editjson.row(rr,0)); let ly64=Json.AsI64(editjson.row(rr,1));
+                let lw64=Json.AsI64(editjson.row(rr,2)); let lh64=Json.AsI64(editjson.row(rr,3));
+                let lx=lx64 as int32; let ly=ly64 as int32; let lw=lw64 as int32; let lh=lh64 as int32;
+                for py in ly..ly+lh {
+                    for px in lx..lx+lw { locked[py*size+px]=1; }
+                }
+            }
+        }
+    }
+
+    let job=tr.job(size);
+    let setmsg=job.set_image(atlas.pixels,covered,locked);
+    if (setmsg!="") { return repair_failed("E_INPUT",setmsg); }
+
+    if (!Json.Has(doc,"views")) { return repair_failed("E_INPUT","views must be a non-empty array"); }
+    let views=Json.Get(doc,"views");
+    if (Json.Type(views)!="array" || Json.Len(views)<1) { return repair_failed("E_INPUT","views must be a non-empty array"); }
+    if (Json.Len(views)>64) { return repair_failed("E_INPUT","views supports at most 64 entries"); }
+    for vi in 0..Json.Len(views) {
+        let vdoc=editjson.row(views,vi);
+        let vlabel="views["+ToString(vi)+"]";
+        if (Json.Type(vdoc)!="object") { return repair_failed("E_INPUT",vlabel+" must be an object"); }
+        let vf=editjson.fields(vdoc,"name kind file center scale right up");
+        if (vf!="") { return repair_failed("E_INPUT",vlabel+": "+vf); }
+        if (Json.Type(Json.Get(vdoc,"name"))!="string") { return repair_failed("E_INPUT",vlabel+".name must be a string"); }
+        let vname=editjson.text(vdoc,"name");
+        if (!editjson.label(vname)) { return repair_failed("E_INPUT",vlabel+".name must be a non-empty label"); }
+        if (Json.Type(Json.Get(vdoc,"kind"))!="string") { return repair_failed("E_INPUT",vlabel+".kind must be a string"); }
+        let vkind=editjson.text(vdoc,"kind");
+        if (vkind!="front" && vkind!="side" && vkind!="back" && vkind!="extra") {
+            return repair_failed("E_INPUT",vlabel+".kind must be front, side, back or extra");
+        }
+        if (Json.Type(Json.Get(vdoc,"file"))!="string") { return repair_failed("E_INPUT",vlabel+".file must be a PNG path"); }
+        let img=load_repair_png(root,editjson.text(vdoc,"file"),"view "+vname,0);
+        if (!img.ok) { return repair_failed(img.code,img.error); }
+        if (!Json.Has(vdoc,"center") || !editjson.vector(Json.Get(vdoc,"center"),3)) {
+            return repair_failed("E_INPUT",vlabel+".center must be [x,y,z] numbers");
+        }
+        if (!Json.Has(vdoc,"scale") || !editjson.number(Json.Get(vdoc,"scale")) || !(Json.AsF64(Json.Get(vdoc,"scale"))>0.0)) {
+            return repair_failed("E_INPUT",vlabel+".scale must be a positive number");
+        }
+        let center=editjson.point(Json.Get(vdoc,"center"));
+        let scale=Json.AsF64(Json.Get(vdoc,"scale"));
+        if (vkind=="extra") {
+            if (!Json.Has(vdoc,"right") || !Json.Has(vdoc,"up")
+                || !editjson.vector(Json.Get(vdoc,"right"),3) || !editjson.vector(Json.Get(vdoc,"up"),3)) {
+                return repair_failed("E_INPUT",vlabel+" extra view requires right and up vectors");
+            }
+            let right=editjson.point(Json.Get(vdoc,"right"));
+            let up=editjson.point(Json.Get(vdoc,"up"));
+            let why_extra=job.add_view(tr.extra_view(vname,img.width,img.height,img.pixels,center,right,up,scale));
+            if (why_extra!="") { return repair_failed("E_INPUT",why_extra); }
+        } else {
+            if (Json.Has(vdoc,"right") || Json.Has(vdoc,"up")) {
+                return repair_failed("E_INPUT",vlabel+" front/side/back views use fixed axes; omit right/up");
+            }
+            if (vkind=="front") {
+                let why_front=job.add_view(tr.front_view(img.width,img.height,img.pixels,center,scale));
+                if (why_front!="") { return repair_failed("E_INPUT",why_front); }
+            } else if (vkind=="side") {
+                let why_side=job.add_view(tr.side_view(img.width,img.height,img.pixels,center,scale));
+                if (why_side!="") { return repair_failed("E_INPUT",why_side); }
+            } else {
+                let why_back=job.add_view(tr.back_view(img.width,img.height,img.pixels,center,scale));
+                if (why_back!="") { return repair_failed("E_INPUT",why_back); }
+            }
+        }
+    }
+
+    if (Json.Has(doc,"default_source")) {
+        if (Json.Type(Json.Get(doc,"default_source"))!="string") {
+            return repair_failed("E_INPUT","default_source must be a string");
+        }
+        let dmsg=job.set_default(editjson.text(doc,"default_source"));
+        if (dmsg!="") { return repair_failed("E_INPUT",dmsg); }
+    }
+
+    if (Json.Has(doc,"rules")) {
+        let rules=Json.Get(doc,"rules");
+        if (Json.Type(rules)!="array") { return repair_failed("E_INPUT","rules must be an array"); }
+        if (Json.Len(rules)>10000) { return repair_failed("E_INPUT","rules exceeds 10000 entries"); }
+        for ri in 0..Json.Len(rules) {
+            let rdoc=editjson.row(rules,ri);
+            let rlabel="rules["+ToString(ri)+"]";
+            if (Json.Type(rdoc)!="object") { return repair_failed("E_INPUT",rlabel+" must be an object"); }
+            if (Json.Type(Json.Get(rdoc,"kind"))!="string") { return repair_failed("E_INPUT",rlabel+".kind must be faces or rect"); }
+            if (Json.Type(Json.Get(rdoc,"source"))!="string") { return repair_failed("E_INPUT",rlabel+".source must be a view name"); }
+            let kind=editjson.text(rdoc,"kind");
+            let source=editjson.text(rdoc,"source");
+            if (kind=="faces") {
+                let rf=editjson.fields(rdoc,"kind faces source");
+                if (rf!="") { return repair_failed("E_INPUT",rlabel+": "+rf); }
+                let faces=Json.Get(rdoc,"faces");
+                if (Json.Type(faces)!="array" || Json.Len(faces)<1 || Json.Len(faces)>100000) {
+                    return repair_failed("E_INPUT",rlabel+".faces must be a non-empty array");
+                }
+                let flist:List<int32> = List.New();
+                for fi in 0..Json.Len(faces) {
+                    let fv=editjson.row(faces,fi);
+                    if (!editjson.integer(fv,0,2147483647)) {
+                        return repair_failed("E_INPUT",rlabel+".faces["+ToString(fi)+"] must be a non-negative integer");
+                    }
+                    let f64=Json.AsI64(fv); let fint=f64 as int32;
+                    flist.Push(fint);
+                }
+                let fmsg=job.assign_faces(flist,source);
+                if (fmsg!="") { return repair_failed("E_INPUT",fmsg); }
+            } else if (kind=="rect") {
+                let rf=editjson.fields(rdoc,"kind rect source");
+                if (rf!="") { return repair_failed("E_INPUT",rlabel+": "+rf); }
+                if (!Json.Has(rdoc,"rect")) { return repair_failed("E_INPUT",rlabel+".rect must be [x,y,w,h]"); }
+                let rv=Json.Get(rdoc,"rect");
+                if (!repair_rect_ok(rv,size)) {
+                    return repair_failed("E_INPUT",rlabel+".rect must be [x,y,w,h] integers inside the atlas");
+                }
+                let rx64=Json.AsI64(editjson.row(rv,0)); let ry64=Json.AsI64(editjson.row(rv,1));
+                let rw64=Json.AsI64(editjson.row(rv,2)); let rh64=Json.AsI64(editjson.row(rv,3));
+                let rx=rx64 as int32; let ry=ry64 as int32; let rw=rw64 as int32; let rh=rh64 as int32;
+                let rmsg=job.assign_rect(rx,ry,rw,rh,source);
+                if (rmsg!="") { return repair_failed("E_INPUT",rmsg); }
+            } else {
+                return repair_failed("E_INPUT",rlabel+".kind must be faces or rect");
+            }
+        }
+    }
+
+    var has_fallback=false;
+    if (Json.Has(doc,"fallback")) {
+        let fb=Json.Get(doc,"fallback");
+        if (Json.Type(fb)!="array" || Json.Len(fb)!=4) {
+            return repair_failed("E_INPUT","fallback must be [r,g,b,a] integers 0..255");
+        }
+        let channels:List<int32> = List.New();
+        for fi in 0..4 {
+            let ch=editjson.row(fb,fi);
+            if (!editjson.integer(ch,0,255)) {
+                return repair_failed("E_INPUT","fallback must be [r,g,b,a] integers 0..255");
+            }
+            let c64=Json.AsI64(ch); let ci=c64 as int32;
+            channels.Push(ci);
+        }
+        let fbmsg=job.set_fallback(channels.Get(0),channels.Get(1),channels.Get(2),channels.Get(3));
+        if (fbmsg!="") { return repair_failed("E_INPUT",fbmsg); }
+        has_fallback=true;
+    }
+    var use_fb=use_fallback;
+    if (has_fallback && !use_fallback_set) { use_fb=true; }
+    let omsg=job.set_options(seam,fill_radius,use_fb);
+    if (omsg!="") { return repair_failed("E_INPUT",omsg); }
+    let amsg=job.set_alpha_cutoff(alpha_cutoff);
+    if (amsg!="") { return repair_failed("E_INPUT",amsg); }
+
+    if (Json.Has(doc,"mesh") && Json.Has(doc,"model")) {
+        return repair_failed("E_INPUT","use either model or mesh, not both");
+    }
+    if (Json.Has(doc,"part") && !Json.Has(doc,"model")) {
+        return repair_failed("E_INPUT","part requires model");
+    }
+    if (!Json.Has(doc,"mesh") && !Json.Has(doc,"model")) {
+        return repair_failed("E_INPUT","repair request requires model or mesh");
+    }
+
+    if (Json.Has(doc,"mesh")) {
+        let md=Json.Get(doc,"mesh");
+        if (Json.Type(md)!="object") { return repair_failed("E_INPUT","mesh must be an object"); }
+        let mf=editjson.fields(md,"name vertices triangles uv");
+        if (mf!="") { return repair_failed("E_INPUT","mesh: "+mf); }
+        var mname="mesh";
+        if (Json.Has(md,"name")) {
+            if (Json.Type(Json.Get(md,"name"))!="string" || !editjson.label(editjson.text(md,"name"))) {
+                return repair_failed("E_INPUT","mesh.name must be a non-empty label");
+            }
+            mname=editjson.text(md,"name");
+        }
+        if (!Json.Has(md,"vertices") || Json.Type(Json.Get(md,"vertices"))!="array") {
+            return repair_failed("E_INPUT","mesh.vertices must be an array of [x,y,z]");
+        }
+        let verts=Json.Get(md,"vertices");
+        if (Json.Len(verts)<1 || Json.Len(verts)>100000) {
+            return repair_failed("E_INPUT","mesh.vertices count must be in 1..100000");
+        }
+        for vi in 0..Json.Len(verts) {
+            if (!editjson.vector(editjson.row(verts,vi),3)) {
+                return repair_failed("E_INPUT","mesh.vertices["+ToString(vi)+"] must be [x,y,z] numbers");
+            }
+        }
+        if (!Json.Has(md,"triangles") || Json.Type(Json.Get(md,"triangles"))!="array") {
+            return repair_failed("E_INPUT","mesh.triangles must be an array of [a,b,c]");
+        }
+        let tris=Json.Get(md,"triangles");
+        if (Json.Len(tris)<1 || Json.Len(tris)>100000) {
+            return repair_failed("E_INPUT","mesh.triangles count must be in 1..100000");
+        }
+        let last_vertex=Json.Len(verts)-1;
+        for ti in 0..Json.Len(tris) {
+            let tri=editjson.row(tris,ti);
+            if (Json.Type(tri)!="array" || Json.Len(tri)!=3) {
+                return repair_failed("E_INPUT","mesh.triangles["+ToString(ti)+"] must be [a,b,c] integers");
+            }
+            for k in 0..3 {
+                if (!editjson.integer(editjson.row(tri,k),0,last_vertex)) {
+                    return repair_failed("E_INPUT","mesh.triangles["+ToString(ti)+"] index out of range");
+                }
+            }
+        }
+        if (!Json.Has(md,"uv") || Json.Type(Json.Get(md,"uv"))!="array") {
+            return repair_failed("E_INPUT","mesh.uv must be an array of [u,v] per triangle corner");
+        }
+        let uvs=Json.Get(md,"uv");
+        if (Json.Len(uvs)!=Json.Len(tris)*3) {
+            return repair_failed("E_INPUT","mesh.uv must have 3 corners per triangle");
+        }
+        for ui in 0..Json.Len(uvs) {
+            if (!editjson.vector(editjson.row(uvs,ui),2)) {
+                return repair_failed("E_INPUT","mesh.uv["+ToString(ui)+"] must be [u,v] numbers");
+            }
+        }
+        let mesh=c.new_mesh(mname);
+        for vi in 0..Json.Len(verts) {
+            let vp=editjson.row(verts,vi);
+            let vx=Json.AsF64(editjson.row(vp,0)); let vy=Json.AsF64(editjson.row(vp,1)); let vz=Json.AsF64(editjson.row(vp,2));
+            mesh.add_vert(vx,vy,vz);
+        }
+        for ti in 0..Json.Len(tris) {
+            let tri=editjson.row(tris,ti);
+            let ia64=Json.AsI64(editjson.row(tri,0)); let ib64=Json.AsI64(editjson.row(tri,1)); let ic64=Json.AsI64(editjson.row(tri,2));
+            let ia=ia64 as int32; let ib=ib64 as int32; let ic=ic64 as int32;
+            mesh.add_tri(ia,ib,ic);
+        }
+        for ui in 0..Json.Len(uvs) {
+            let uv=editjson.row(uvs,ui);
+            let uu=Json.AsF64(editjson.row(uv,0)); let vv=Json.AsF64(editjson.row(uv,1));
+            mesh.add_corner_uv(uu,vv);
+        }
+        return finish_repair(job,mesh,digest,output);
+    }
+
+    if (Json.Type(Json.Get(doc,"model"))!="string") {
+        return repair_failed("E_INPUT","model must be a relative .vbuilder path");
+    }
+    let model_rel=editjson.text(doc,"model");
+    if (!project.relative_path(model_rel)) {
+        return repair_failed("E_INPUT","model path must be relative and inside the request directory");
+    }
+    let model_ext=files.ext_lower(model_rel);
+    if (model_ext!=".vbuilder" && model_ext!=".vb") {
+        return repair_failed("E_INPUT","model must be a .vbuilder script");
+    }
+    let model_path=repair_join(root,model_rel);
+    if (!files.exists(model_path)) { return repair_failed("E_REFERENCE","missing model script: "+model_rel); }
+    let mrec=files.read_text_record(model_path);
+    if (!mrec.ok || mrec.data.Len()==0 || mrec.data.Len()>4194304) {
+        return repair_failed("E_REFERENCE","missing or oversized model script: "+model_rel);
+    }
+    let sc=script.eval_script(mrec.data,true);
+    if (!sc.ok) { return repair_failed("E_SCRIPT",sc.err); }
+    if (sc.parts.Len()==0) { return repair_failed("E_SCRIPT","expected named public parts in a scene"); }
+    var pick:int32=0;
+    if (Json.Has(doc,"part")) {
+        if (Json.Type(Json.Get(doc,"part"))!="string") { return repair_failed("E_INPUT","part must be a string"); }
+        let part_name=editjson.text(doc,"part");
+        pick=editjson.part_index(sc.parts,part_name);
+        if (pick<0) { return repair_failed("E_INPUT","unknown part: "+part_name); }
+    } else if (sc.parts.Len()>1) {
+        return repair_failed("E_INPUT","model has multiple parts; specify part");
+    }
+    let selected=sc.parts.Get(pick);
+    let chosen=c.clone_mesh(selected);
+    return finish_repair(job,chosen,digest,output);
+}
+
+pub fn execute(args:List<string>) -> json {
+    if (args.Len()>0) {
+        let op=args.Get(0);
+        if (op=="repair") { return repair_request(args); }
+        if (op=="fuse" || op=="mask" || op=="register" || op=="panels" || op=="split" || op=="planes" ||
+            op=="candidates" || op=="annotate" || op=="parts" || op=="guard" || op=="accept") { return tools(args); }
+    }
+    let req=new Request{op:"",path:"",side:"",back:"",triptych:false,mm:0,model:"",output:"",dry:false,sections:false,expect:"",model_hash:"",size:1024,focus:""};
+    let why=req.parse(args);
+    if (why!="") { return failed("E_USAGE",why); }
+    if (project.is_manifest(req.path)) {
+        let manifest=project.read(req.path);
+        if (manifest.code!="") { return failed(manifest.code,manifest.error); }
+        if (manifest.views=="") { return failed("E_REFERENCE","project has no referenceViews; supply an independent PNG or views manifest"); }
+        req.path=manifest.views;
+    }
+    let d=src.sources();
+    if (req.op=="texture") { d.enable_color(); }
+    let bad=d.read(req.path,req.side,req.back,req.triptych,req.mm);
+    if (bad!="") { return failed("E_REFERENCE",bad); }
+    if (req.expect!="" && req.expect!=d.version) { return failed("E_CONFLICT","references or calibration changed; inspect again"); }
+    if (req.output!="" && files.exists(req.output)) { return failed("E_EXISTS","choose a new output: "+req.output); }
+    let sol=fit.solution();
+    let reason=sol.solve(d,req.op!="compare" && req.op!="texture");
+    if (reason!="") { return failed("E_FIT",reason); }
+    let report=describe(d,sol,req);
+    if (req.op=="inspect" || req.op=="sheet") {
+        let plan=Json.Array(); let empty:List<c.Mesh> = List.New();
+        for i in 0..sol.marks.Len() { Json.Push(plan,projection.measure(sol.marks.Get(i),empty,1,d.side)); }
+        Json.Set(report,"landmarks",plan);
+        if (req.op=="sheet") {
+            let err=project_all(d,sol,req,empty,1,report);
+            if (err!="") { return failed("E_SHEET",err); }
+        }
+        return report;
+    }
+
+    var code=sol.script;
+    var review_path="";
+    if (req.op=="compare" || req.op=="texture") {
+        var path=req.model;
+        if (project.is_manifest(path)) {
+            let manifest=project.read(path);
+            if (manifest.code!="") { return failed("E_PROJECT",manifest.error); }
+            path=manifest.entry;
+            if (req.op=="texture" && !req.dry) { review_path=manifest.review; }
+        }
+        if (files.ext_lower(path)!=".vbuilder") { return failed("E_USAGE","expected .vbuilder scene or .vproject"); }
+        let file=files.read_text_record(path);
+        if (!file.ok || file.data.Len()>4194304) { return failed("E_READ","missing or oversized candidate"); }
+        code=file.data;
+    }
+    if (review_path!="") {
+        let gate=art.gate(review_path,code);
+        if (gate!="") { return failed("E_ART_REVIEW",gate); }
+    }
+    let digest=Crypto.Sha256(code);
+    if (req.model_hash!="" && req.model_hash!=digest) { return failed("E_CONFLICT","candidate changed; compare again"); }
+    Json.Set(report,"source_sha256",Json.FromString(digest));
+    let sc=script.eval_script(code,true);
+    if (!sc.ok) { return failed("E_SCRIPT",sc.err); }
+    if (req.op=="build" && sc.parts.Len()!=sol.tracks.Len()) { return failed("E_SCRIPT","draft replay lost parts"); }
+    if (sc.parts.Len()==0) { return failed("E_SCRIPT","expected named public parts in a scene"); }
+    let scale=c.unit_scale(sc.unit)*1000;
+    Json.Set(report,"unit",Json.FromString(sc.unit));
+    let meshes=Json.Array(); var triangles:int32=0;
+    for i in 0..sc.parts.Len() {
+        let m=sc.parts.Get(i);
+        triangles+=m.tcount();
+        if (triangles>1000000) { return failed("E_BUDGET","comparison supports at most one million triangles"); }
+        let detail=Json.Object(); Json.Set(detail,"name",Json.FromString(m.name));
+        Json.Set(detail,"vertices",Json.FromI64(m.vcount() as int64)); Json.Set(detail,"triangles",Json.FromI64(m.tcount() as int64));
+        if (req.op=="build") {
+            let check=diag.diagnose(m);
+            if (!check.finite || !check.watertight || check.signed_volume<=0 || check.degenerate!=0 ||
+                !m.has_uv || m.uvu.Len()!=3*m.tcount() || m.uvv.Len()!=3*m.tcount()) {
+                return failed("E_MESH","invalid closed profile or UV: "+m.name);
+            }
+            Json.Set(detail,"watertight",Json.FromBool(true)); Json.Set(detail,"mesh_hash",Json.FromString(diag.mesh_hash(m)));
+        }
+        Json.Push(meshes,detail);
+    }
+    Json.Set(report,"meshes",meshes);
+    let marks=Json.Array();
+    for i in 0..sol.marks.Len() { Json.Push(marks,projection.measure(sol.marks.Get(i),sc.parts,scale,d.side)); }
+    Json.Set(report,"landmarks",marks);
+    if (req.op=="texture") {
+        let msg=atlas.bake(d,sc,req.size,req.output,report);
+        if (msg!="") { return failed("E_ATLAS",msg); }
+        Json.Set(report,"dry_run",Json.FromBool(req.dry));
+        if (!req.dry) { Json.Set(report,"output",Json.FromString(req.output)); }
+        return report;
+    }
+    let issue=project_all(d,sol,req,sc.parts,scale,report);
+    if (issue!="") { return failed("E_PROJECTION",issue); }
+    if (req.op=="build") {
+        Json.Set(report,"dry_run",Json.FromBool(req.dry));
+        if (!req.dry) {
+            if (!publish(req.output,code.AsBytes())) { return failed("E_WRITE","cannot publish new scene: "+req.output); }
+            Json.Set(report,"output",Json.FromString(req.output));
+        }
+    }
+    return report;
+}
+
+pub fn run(args:List<string>,as_json:bool) {
+    let doc=execute(args);
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(doc)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(doc)+"\n"); }
+    if (!Json.AsBool(Json.Get(doc,"ok"))) { os.exit(1 as int64); }
+}

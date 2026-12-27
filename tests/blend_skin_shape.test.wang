@@ -1,0 +1,502 @@
+// Synthetic armature skinning + shape-key blending fixture:
+// active PoseChannel linear blend skinning, rest identity receipt, honest
+// unsupported IK pose degradation, relative/absolute KeyBlock mix and manifest.
+import "../src/Formats.wang" as fmt;
+import "../src/BlendProject.wang" as jobs;
+import "../src/ProjectFile.wang" as project;
+import "../src/FsUtil.wang" as files;
+import "../src/EditJson.wang" as j;
+import binary;
+import binary_float;
+
+fn find_row2(rows:json, k1:string, v1:string, k2:string, v2:string) -> json {
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,k1)==v1 && j.text(row,k2)==v2) { return row; }
+    }
+    return Json.Null();
+}
+fn find_row(rows:json, key:string, value:string) -> json {
+    for i in 0..Json.Len(rows) {
+        let row=j.row(rows,i);
+        if (j.text(row,key)==value) { return row; }
+    }
+    return Json.Null();
+}
+fn near(a:float64,b:float64,tol:float64) -> bool { return Math.Abs(a-b)<=tol; }
+fn part_by_name(r:fmt.FormatsResult, name:string) -> int32 {
+    for i in 0..r.parts.Len() { if (r.parts.Get(i).name==name) { return i; } }
+    return -1;
+}
+
+class Fx {
+    data: bytes;
+    p: int32;
+    sizes: Map<string,int32>;
+    structs: List<string>;
+    specs: Map<string,string>;
+    names: List<string>;
+    types: List<string>;
+    fn field_size(typ:string, raw:string) -> int32 {
+        var unit:int32=8;
+        if (!raw.StartsWith("*") && !raw.StartsWith("(*")) { unit=self.sizes.Get(typ); }
+        var mult:int32=1; var k:int32=0;
+        while (k<raw.Len()) {
+            if (raw.Substr(k,1)=="[") {
+                k+=1; var n:int32=0;
+                while (k<raw.Len() && raw.Substr(k,1)!="]") { let c=raw.AsBytes()[k] as int32; n=n*10+(c-48); k+=1; }
+                if (n>0) { mult*=n; }
+            }
+            k+=1;
+        }
+        return unit*mult;
+    }
+    fn define(name:string, spec:string) {
+        let tokens=spec.Split("|");
+        var total:int32=0;
+        for i in 0..tokens.Len() { let parts=tokens.Get(i).Split(" "); total+=self.field_size(parts.Get(0),parts.Get(1)); }
+        self.sizes.Set(name,total); self.structs.Push(name); self.specs.Set(name,spec);
+    }
+    fn raw_name(raw:string) -> string {
+        var out=""; var k:int32=0;
+        while (k<raw.Len()) {
+            let ch=raw.Substr(k,1);
+            if (ch=="[") { break; }
+            if (ch!="*") { out=out+ch; }
+            k+=1;
+        }
+        return out;
+    }
+    fn field_offset(struct_name:string, field:string) -> int32 {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        var off:int32=0;
+        for i in 0..tokens.Len() {
+            let parts=tokens.Get(i).Split(" ");
+            if (self.raw_name(parts.Get(1))==field) { return off; }
+            off+=self.field_size(parts.Get(0),parts.Get(1));
+        }
+        return -1;
+    }
+    fn field_token(struct_name:string, field:string) -> string {
+        let tokens=self.specs.Get(struct_name).Split("|");
+        for i in 0..tokens.Len() {
+            let tok=tokens.Get(i); let parts=tok.Split(" ");
+            if (self.raw_name(parts.Get(1))==field) { return tok; }
+        }
+        Assert(false); return "";
+    }
+    fn struct_index(name:string) -> int32 {
+        for i in 0..self.structs.Len() { if (self.structs.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn type_index(name:string) -> int32 {
+        for i in 0..self.types.Len() { if (self.types.Get(i)==name) { return i; } }
+        Assert(false); return -1;
+    }
+    fn name_index(raw:string) -> int32 {
+        for i in 0..self.names.Len() { if (self.names.Get(i)==raw) { return i; } }
+        Assert(false); return -1;
+    }
+    fn add_name(s:string) { if (!self.names.Contains(s)) { self.names.Push(s); } }
+    fn put_text(text:string) {
+        let b=text.AsBytes(); binary.copy(self.data,self.p,b,0,b.Len()); self.p+=b.Len();
+    }
+    fn align(start:int32) { self.p+=(4-(self.p-start)%4)%4; }
+    fn num(x:int32) { binary.write_le(self.data,self.p,4,x as int64); self.p+=4; }
+    fn small(x:int32) { binary.write_le(self.data,self.p,2,x as int64); self.p+=2; }
+    fn ptr(id:int32) {
+        binary.write_le(self.data,self.p,4,id as int64);
+        if (id>0) { binary.write_le(self.data,self.p+4,4,0x1234); } else { binary.write_le(self.data,self.p+4,4,0); }
+        self.p+=8;
+    }
+    fn block(code:string, id:int32, dna:int32, size:int32, count:int32) {
+        self.put_text(code); self.p += 4-code.Len();
+        self.num(dna); self.ptr(id); self.num(size); self.num(0); self.num(count); self.num(0);
+    }
+    fn emit(code:string, id:int32, struct_name:string, size:int32, count:int32) -> int32 {
+        self.block(code,id,self.struct_index(struct_name),size,count);
+        let base=self.p; self.p+=size; return base;
+    }
+    fn set_int(base:int32, struct_name:string, field:string, value:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        let parts=self.field_token(struct_name,field).Split(" ");
+        let width=self.field_size(parts.Get(0),parts.Get(1));
+        binary.write_le(self.data,base+off,width,value as int64);
+    }
+    fn set_float(base:int32, struct_name:string, field:string, value:float64) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,value as float32);
+    }
+    fn set_float_at(pos:int32, value:float64) { binary_float.write_float32_le(self.data,pos,value as float32); }
+    fn set_pointer(base:int32, struct_name:string, field:string, id:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary.write_le(self.data,base+off,4,id as int64);
+        if (id>0) { binary.write_le(self.data,base+off+4,4,0x1234); } else { binary.write_le(self.data,base+off+4,4,0); }
+    }
+    fn set_text(base:int32, struct_name:string, field:string, text:string) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        let b=text.AsBytes(); binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_id(base:int32, text:string) {
+        let off=self.field_offset("ID","name"); Assert(off>=0);
+        let b=text.AsBytes(); binary.copy(self.data,base+off,b,0,b.Len());
+    }
+    fn set_vec3(base:int32, struct_name:string, field:string, x:float64, y:float64, z:float64) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,x as float32);
+        binary_float.write_float32_le(self.data,base+off+4,y as float32);
+        binary_float.write_float32_le(self.data,base+off+8,z as float32);
+    }
+    fn set_vec4(base:int32, struct_name:string, field:string, w:float64, x:float64, y:float64, z:float64) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary_float.write_float32_le(self.data,base+off,w as float32);
+        binary_float.write_float32_le(self.data,base+off+4,x as float32);
+        binary_float.write_float32_le(self.data,base+off+8,y as float32);
+        binary_float.write_float32_le(self.data,base+off+12,z as float32);
+    }
+    fn set_list(base:int32, struct_name:string, field:string, first_id:int32, last_id:int32) {
+        let off=self.field_offset(struct_name,field); Assert(off>=0);
+        binary.write_le(self.data,base+off,4,first_id as int64);
+        binary.write_le(self.data,base+off+4,4,0);
+        if (first_id>0) { binary.write_le(self.data,base+off+4,4,0x1234); }
+        binary.write_le(self.data,base+off+8,4,last_id as int64);
+        binary.write_le(self.data,base+off+12,4,0);
+        if (last_id>0) { binary.write_le(self.data,base+off+12,4,0x1234); }
+    }
+    fn setup() {
+        self.define("ID","char name[16]");
+        self.define("ListBase","void *first|void *last");
+        self.define("MVert","int pad|float co[3]");
+        self.define("MLoop","int e|int v");
+        self.define("MPoly","int totloop|int loopstart|short mat_nr|short pad2");
+        self.define("MDeformWeight","int def_nr|float weight");
+        self.define("MDeformVert","int totweight|MDeformWeight *dw");
+        self.define("bDeformGroup","bDeformGroup *next|bDeformGroup *prev|char name[64]");
+        self.define("KeyBlock","KeyBlock *next|KeyBlock *prev|char name[64]|int totelem|float *data|float pos|float curval|short relative|short pad");
+        self.define("Key","ID id|ListBase block");
+        self.define("Coords","float v[12]");
+        self.define("Mesh","ID id|int totvert|int totpoly|int totloop|int pad|MVert *mvert|MLoop *mloop|MPoly *mpoly|MDeformVert *dvert|Key *key|short totcol|short pad2[3]");
+        self.define("ModifierData","ModifierData *next|ModifierData *prev|int type|int mode|short flag|short pad|char name[64]");
+        self.define("ArmatureModifierData","ModifierData modifier|Object *object|short deformflag|short pad");
+        self.define("Bone","Bone *next|Bone *prev|Bone *parent|char name[64]|float head[3]|float tail[3]|float roll");
+        self.define("bArmature","ID id|ListBase bonebase");
+        self.define("bPoseChannel","bPoseChannel *next|bPoseChannel *prev|ListBase constraints|char name[64]|short flag|short ikflag|float loc[3]|float size[3]|float eul[3]|float quat[4]|short rotmode|short pad");
+        self.define("bPose","ListBase chanbase");
+        self.define("Object","ID id|short type|short rotmode|float loc[3]|void *data|float size[3]|int pad|Object *parent|ListBase modifiers|ListBase defbase|bPose *pose");
+        self.define("Scene","ID id|int pad");
+    }
+    fn prepare_tables() {
+        let bases:List<string> = ["char","short","int","float","void"];
+        for i in 0..bases.Len() { self.types.Push(bases.Get(i)); }
+        for i in 0..self.structs.Len() { self.types.Push(self.structs.Get(i)); }
+        for s in 0..self.structs.Len() {
+            let tokens=self.specs.Get(self.structs.Get(s)).Split("|");
+            for i in 0..tokens.Len() { let parts=tokens.Get(i).Split(" "); self.add_name(parts.Get(1)); }
+        }
+    }
+    fn schema() {
+        self.prepare_tables();
+        let header=self.p;
+        self.block("DNA1",999,0,0,1);
+        let start=self.p;
+        self.put_text("SDNANAME"); self.num(self.names.Len());
+        for i in 0..self.names.Len() { self.put_text(self.names.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TYPE"); self.num(self.types.Len());
+        for i in 0..self.types.Len() { self.put_text(self.types.Get(i)); self.p+=1; }
+        self.align(start);
+        self.put_text("TLEN");
+        for i in 0..self.types.Len() { self.small(self.sizes.Get(self.types.Get(i))); }
+        self.align(start);
+        self.put_text("STRC"); self.num(self.structs.Len());
+        for s in 0..self.structs.Len() {
+            let sname=self.structs.Get(s);
+            let tokens=self.specs.Get(sname).Split("|");
+            self.small(self.type_index(sname)); self.small(tokens.Len());
+            for i in 0..tokens.Len() {
+                let parts=tokens.Get(i).Split(" ");
+                self.small(self.type_index(parts.Get(0))); self.small(self.name_index(parts.Get(1)));
+            }
+        }
+        let size=self.p-start;
+        binary.write_le(self.data,header+16,4,size as int64);
+        self.block("ENDB",0,0,0,0);
+    }
+    fn quad_arrays(mv_id:int32, ml_id:int32, mp_id:int32) {
+        let mv=self.emit("DATA",mv_id,"MVert",4*self.sizes.Get("MVert"),4);
+        let coords:List<float64> = [0,0,0, 1,0,0, 1,1,0, 0,1,0];
+        let off=self.field_offset("MVert","co");
+        for i in 0..4 {
+            let p=mv+i*self.sizes.Get("MVert")+off;
+            self.set_float_at(p,coords.Get(i*3));
+            self.set_float_at(p+4,coords.Get(i*3+1));
+            self.set_float_at(p+8,coords.Get(i*3+2));
+        }
+        let ml=self.emit("DATA",ml_id,"MLoop",4*self.sizes.Get("MLoop"),4);
+        for i in 0..4 { self.set_int(ml+i*self.sizes.Get("MLoop"),"MLoop","v",i); }
+        let mp=self.emit("DATA",mp_id,"MPoly",self.sizes.Get("MPoly"),1);
+        self.set_int(mp,"MPoly","totloop",4);
+        self.set_int(mp,"MPoly","loopstart",0);
+    }
+    fn quad_mesh(me_id:int32, mv_id:int32, ml_id:int32, mp_id:int32, name:string, dvert_id:int32, key_id:int32) {
+        let me=self.emit("ME",me_id,"Mesh",self.sizes.Get("Mesh"),1);
+        self.set_id(me,"ME"+name);
+        self.set_int(me,"Mesh","totvert",4);
+        self.set_int(me,"Mesh","totpoly",1);
+        self.set_int(me,"Mesh","totloop",4);
+        self.set_int(me,"Mesh","totcol",0);
+        self.set_pointer(me,"Mesh","mvert",mv_id);
+        self.set_pointer(me,"Mesh","mloop",ml_id);
+        self.set_pointer(me,"Mesh","mpoly",mp_id);
+        if (dvert_id>0) { self.set_pointer(me,"Mesh","dvert",dvert_id); }
+        if (key_id>0) { self.set_pointer(me,"Mesh","key",key_id); }
+        self.quad_arrays(mv_id,ml_id,mp_id);
+    }
+    fn obj_block(id:int32, name:string, kind:int32, data_id:int32, first_mod:int32, last_mod:int32, first_grp:int32, last_grp:int32, pose_id:int32) -> int32 {
+        let base=self.emit("OB",id,"Object",self.sizes.Get("Object"),1);
+        self.set_id(base,"OB"+name);
+        self.set_int(base,"Object","type",kind);
+        self.set_int(base,"Object","rotmode",1);
+        self.set_vec3(base,"Object","size",1.0,1.0,1.0);
+        self.set_pointer(base,"Object","data",data_id);
+        if (first_mod>0) { self.set_list(base,"Object","modifiers",first_mod,last_mod); }
+        if (first_grp>0) { self.set_list(base,"Object","defbase",first_grp,last_grp); }
+        if (pose_id>0) { self.set_pointer(base,"Object","pose",pose_id); }
+        return base;
+    }
+    fn arm_mod(id:int32, name:string, arm_obj_id:int32) -> int32 {
+        let base=self.emit("DATA",id,"ArmatureModifierData",self.sizes.Get("ArmatureModifierData"),1);
+        self.set_text(base,"ModifierData","name",name);
+        self.set_int(base,"ModifierData","type",8);
+        self.set_int(base,"ModifierData","mode",3);
+        self.set_pointer(base,"ArmatureModifierData","object",arm_obj_id);
+        return base;
+    }
+    fn pose_block(id:int32, first_chan:int32, last_chan:int32) {
+        let base=self.emit("DATA",id,"bPose",self.sizes.Get("bPose"),1);
+        self.set_list(base,"bPose","chanbase",first_chan,last_chan);
+    }
+    fn channel_block(id:int32, name:string, loc_y:float64, ikflag:int32) {
+        let base=self.emit("DATA",id,"bPoseChannel",self.sizes.Get("bPoseChannel"),1);
+        self.set_text(base,"bPoseChannel","name",name);
+        self.set_int(base,"bPoseChannel","ikflag",ikflag);
+        self.set_vec3(base,"bPoseChannel","loc",0.0,loc_y,0.0);
+        self.set_vec3(base,"bPoseChannel","size",1.0,1.0,1.0);
+        self.set_vec3(base,"bPoseChannel","eul",0.0,0.0,0.0);
+        self.set_vec4(base,"bPoseChannel","quat",1.0,0.0,0.0,0.0);
+        self.set_int(base,"bPoseChannel","rotmode",1);
+    }
+    pub fn build() -> bytes {
+        self.sizes.Set("char",1); self.sizes.Set("short",2); self.sizes.Set("int",4); self.sizes.Set("float",4); self.sizes.Set("void",8);
+        self.setup();
+        self.put_text("BLENDER17-01v0503");
+        let sc=self.emit("SC",1,"Scene",self.sizes.Get("Scene"),1);
+        self.set_id(sc,"SCPlay");
+        // Armature data block 2 + bones 3/4 (both along +Z).
+        let ar=self.emit("AR",2,"bArmature",self.sizes.Get("bArmature"),1);
+        self.set_id(ar,"ARRigData");
+        self.set_list(ar,"bArmature","bonebase",3,4);
+        let b0=self.emit("DATA",3,"Bone",self.sizes.Get("Bone"),1);
+        self.set_text(b0,"Bone","name","hips");
+        self.set_vec3(b0,"Bone","head",0,0,0);
+        self.set_vec3(b0,"Bone","tail",0,0,1);
+        self.set_pointer(b0,"Bone","next",4);
+        let b1=self.emit("DATA",4,"Bone",self.sizes.Get("Bone"),1);
+        self.set_text(b1,"Bone","name","spine");
+        self.set_vec3(b1,"Bone","head",0,0,0);
+        self.set_vec3(b1,"Bone","tail",0,0,1);
+        // Mesh 10 Skinned with weights (owner ME 10)
+        self.quad_mesh(10,11,12,13,"Skinned",14,0);
+        let dv=self.emit("DATA",14,"MDeformVert",4*self.sizes.Get("MDeformVert"),4);
+        let defs:List<int32> = [1,1,0,0];
+        for i in 0..4 {
+            let rp=dv+i*self.sizes.Get("MDeformVert");
+            self.set_int(rp,"MDeformVert","totweight",1);
+            self.set_pointer(rp,"MDeformVert","dw",20+i);
+        }
+        for i in 0..4 {
+            let wb=self.emit("DATA",20+i,"MDeformWeight",self.sizes.Get("MDeformWeight"),1);
+            self.set_int(wb,"MDeformWeight","def_nr",defs.Get(i));
+            self.set_float(wb,"MDeformWeight","weight",1.0);
+        }
+        // Mesh 30 Rest (no weights)
+        self.quad_mesh(30,31,32,33,"RestMesh",0,0);
+        // Mesh 40 Shape + Key 44 blocks (owner ME 40 for mesh arrays; Key DATA under KE 44)
+        self.quad_mesh(40,41,42,43,"ShapeMesh",0,44);
+        let ke=self.emit("KE",44,"Key",self.sizes.Get("Key"),1);
+        self.set_id(ke,"KEQuad");
+        self.set_list(ke,"Key","block",45,47);
+        let kb0=self.emit("DATA",45,"KeyBlock",self.sizes.Get("KeyBlock"),1);
+        self.set_text(kb0,"KeyBlock","name","Basis");
+        self.set_int(kb0,"KeyBlock","totelem",4);
+        self.set_pointer(kb0,"KeyBlock","data",50);
+        self.set_float(kb0,"KeyBlock","pos",0.0);
+        self.set_float(kb0,"KeyBlock","curval",0.0);
+        self.set_int(kb0,"KeyBlock","relative",1);
+        self.set_pointer(kb0,"KeyBlock","next",46);
+        let kb1=self.emit("DATA",46,"KeyBlock",self.sizes.Get("KeyBlock"),1);
+        self.set_text(kb1,"KeyBlock","name","Smile");
+        self.set_int(kb1,"KeyBlock","totelem",4);
+        self.set_pointer(kb1,"KeyBlock","data",51);
+        self.set_float(kb1,"KeyBlock","pos",0.0);
+        self.set_float(kb1,"KeyBlock","curval",0.25);
+        self.set_int(kb1,"KeyBlock","relative",1);
+        self.set_pointer(kb1,"KeyBlock","next",47);
+        let kb2=self.emit("DATA",47,"KeyBlock",self.sizes.Get("KeyBlock"),1);
+        self.set_text(kb2,"KeyBlock","name","Grin");
+        self.set_int(kb2,"KeyBlock","totelem",4);
+        self.set_pointer(kb2,"KeyBlock","data",52);
+        self.set_float(kb2,"KeyBlock","pos",0.0);
+        self.set_float(kb2,"KeyBlock","curval",0.5);
+        self.set_int(kb2,"KeyBlock","relative",0);
+        let c50=self.emit("DATA",50,"Coords",48,1);
+        let baseco:List<float64> = [0,0,0, 1,0,0, 1,1,0, 0,1,0];
+        let smile:List<float64> = [0,0,0, 1,0,0, 1,1,0, 0,1,0.5];
+        let grin:List<float64> = [0,0,0, 1,0,0, 1,1,0.4, 0,1,0];
+        for i in 0..12 { self.set_float_at(c50+i*4,baseco.Get(i)); }
+        let c51=self.emit("DATA",51,"Coords",48,1);
+        for i in 0..12 { self.set_float_at(c51+i*4,smile.Get(i)); }
+        let c52=self.emit("DATA",52,"Coords",48,1);
+        for i in 0..12 { self.set_float_at(c52+i*4,grin.Get(i)); }
+        // Mesh 60 BadPose
+        self.quad_mesh(60,61,62,63,"BadMesh",0,0);
+        // Objects (non-DATA) and their DATA children scoped to each OB
+        // Rig 100 with active pose (bones parentless, spine loc +0.5 local Y = world +Z)
+        self.obj_block(100,"Rig",25,2,0,0,0,0,101);
+        self.pose_block(101,102,102);
+        self.channel_block(102,"spine",0.5,0);
+        // RestRig 110 no pose
+        self.obj_block(110,"RestRig",25,2,0,0,0,0,0);
+        // BadRig 120 with non-identity IK pose
+        self.obj_block(120,"BadRig",25,2,0,0,0,0,121);
+        self.pose_block(121,122,122);
+        self.channel_block(122,"spine",0.25,1);
+        // Skinned 130: Armature modifier to Rig 100 + defbase groups
+        self.obj_block(130,"Skinned",1,10,131,131,132,133,0);
+        self.arm_mod(131,"Armature",100);
+        let g0=self.emit("DATA",132,"bDeformGroup",self.sizes.Get("bDeformGroup"),1);
+        self.set_text(g0,"bDeformGroup","name","hips");
+        self.set_pointer(g0,"bDeformGroup","next",133);
+        let g1=self.emit("DATA",133,"bDeformGroup",self.sizes.Get("bDeformGroup"),1);
+        self.set_text(g1,"bDeformGroup","name","spine");
+        // RestMesh 140: Armature modifier to RestRig 110, no weights
+        self.obj_block(140,"RestMesh",1,30,141,141,0,0,0);
+        self.arm_mod(141,"Armature",110);
+        // ShapeMesh 150: shape keys only
+        self.obj_block(150,"ShapeMesh",1,40,0,0,0,0,0);
+        // BadMesh 160: Armature modifier to BadRig 120
+        self.obj_block(160,"BadMesh",1,60,161,161,0,0,0);
+        self.arm_mod(161,"Armature",120);
+        self.schema();
+        return self.data.Slice(0,self.p);
+    }
+}
+
+fn fixture_bytes() -> bytes {
+    let f=new Fx { data:Bytes.New(131072), p:0, sizes:Map.New(), structs:List.New(), specs:Map.New(), names:List.New(), types:List.New() };
+    return f.build();
+}
+
+@Test fn skin_shape_evaluation_and_receipts() {
+    let base="build/test-out/blend-skin-"+ToString(Time.NowMs());
+    let path=base+".blend";
+    files.write_bytes(path,fixture_bytes());
+    let r=fmt.read_model(path);
+    Assert(r.ok);
+    AssertEq(r.parts.Len(),4);
+    let info=Json.Parse(r.blend_json);
+    AssertEq(j.get_int(info,"modifier_count",-1),3);
+    AssertEq(j.get_int(info,"modifiers_evaluated",-1),2);
+    AssertEq(j.get_int(info,"armature_evaluated",-1),2);
+    AssertEq(Json.Len(Json.Get(info,"armature_receipts")),2);
+    AssertEq(j.get_int(info,"shape_keys_applied",-1),1);
+    AssertEq(Json.Len(Json.Get(info,"shape_key_receipts")),1);
+    let mods=Json.Get(info,"modifiers");
+    let skm=find_row2(mods,"object","Skinned","name","Armature");
+    Assert(j.flag(skm,"evaluated"));
+    Assert(j.text(skm,"receipt.mode")=="pose");
+    Assert(j.flag(skm,"receipt.skin_evaluated"));
+    AssertEq(j.get_int(skm,"receipt.deformed_vertices",-1),2);
+    AssertEq(j.get_int(skm,"receipt.mapped_bones",-1),2);
+    Assert(near(Json.AsF64(Json.Get(skm,"receipt.max_displacement")),0.5,1e-5));
+    AssertEq(j.get_int(skm,"evaluated_vertices",-1),4);
+    AssertEq(j.get_int(skm,"evaluated_triangles",-1),2);
+    let restm=find_row2(mods,"object","RestMesh","name","Armature");
+    Assert(j.flag(restm,"evaluated"));
+    Assert(j.text(restm,"receipt.mode")=="rest");
+    Assert(j.flag(restm,"receipt.pose_identity"));
+    Assert(!j.flag(restm,"receipt.weights_available"));
+    AssertEq(j.get_int(restm,"receipt.deformed_vertices",-1),0);
+    let badm=find_row2(mods,"object","BadMesh","name","Armature");
+    Assert(!j.flag(badm,"evaluated"));
+    Assert(j.text(badm,"reason").Contains("IK"));
+    // Imported geometry: Skinned front verts moved +0.5 Z, back pair unchanged.
+    let ski=part_by_name(r,"Skinned");
+    Assert(ski>=0);
+    let skp=r.parts.Get(ski);
+    AssertEq(skp.vcount(),4);
+    Assert(near(skp.z.Get(0),0.5,1e-5));
+    Assert(near(skp.z.Get(1),0.5,1e-5));
+    Assert(near(skp.z.Get(2),0.0,1e-6));
+    Assert(near(skp.z.Get(3),0.0,1e-6));
+    let ri=part_by_name(r,"RestMesh");
+    let rp=r.parts.Get(ri);
+    AssertEq(rp.vcount(),4);
+    Assert(near(rp.z.Get(0),0.0,1e-6));
+    let bi=part_by_name(r,"BadMesh");
+    AssertEq(r.parts.Get(bi).vcount(),4);
+    // Shape key mix: Smile relative 0.25 * 0.5 Z on v3, Grin absolute 0.5 * 0.4 Z on v2.
+    let shi=part_by_name(r,"ShapeMesh");
+    let shp=r.parts.Get(shi);
+    AssertEq(shp.vcount(),4);
+    Assert(near(shp.z.Get(2),0.2,1e-5));
+    Assert(near(shp.z.Get(3),0.125,1e-5));
+    Assert(near(shp.z.Get(0),0.0,1e-6));
+    let keys=Json.Get(info,"shape_key_details");
+    AssertEq(Json.Len(keys),1);
+    Assert(j.flag(keys,"[0].applied"));
+    AssertEq(Json.Len(Json.Get(keys,"[0].applied_targets")),2);
+    Assert(j.text(keys,"[0].applied_targets[0].name")=="Smile");
+    Assert(j.text(keys,"[0].applied_targets[0].mode")=="relative");
+    Assert(near(Json.AsF64(Json.Get(keys,"[0].applied_targets[0].weight")),0.25,1e-6));
+    Assert(near(Json.AsF64(Json.Get(keys,"[0].applied_targets[0].max_delta")),0.125,1e-5));
+    Assert(j.text(keys,"[0].applied_targets[1].name")=="Grin");
+    Assert(j.text(keys,"[0].applied_targets[1].mode")=="absolute");
+    Assert(near(Json.AsF64(Json.Get(keys,"[0].applied_targets[1].weight")),0.5,1e-6));
+    Assert(near(Json.AsF64(Json.Get(keys,"[0].applied_targets[1].max_delta")),0.2,1e-5));
+    let sr=Json.Get(info,"shape_key_receipts");
+    Assert(j.text(sr,"[0].shape_key")=="Quad");
+    Assert(j.text(sr,"[0].mode")=="baked-into-base-coordinates");
+    AssertEq(j.get_int(sr,"[0].delta_count",-1),2);
+    // Preflight + manifest metadata.
+    let dry=jobs.execute([path,"--dry-run"]);
+    Assert(Json.AsBool(Json.Get(dry,"ok")));
+    let pre=Json.Get(dry,"preimport");
+    Assert(j.flag(pre,"skeleton.evaluated"));
+    Assert(j.flag(pre,"skin.evaluated"));
+    Assert(j.flag(pre,"morphs.applied"));
+    AssertEq(Json.Len(Json.Get(pre,"armature_receipts")),2);
+    AssertEq(Json.Len(Json.Get(pre,"shape_key_receipts")),1);
+    Assert(j.text(pre,"capabilities.armatures")=="rest-and-pose-skinning-evaluated");
+    Assert(j.text(pre,"capabilities.weights")=="linear-blend-skinning-evaluated");
+    Assert(j.text(pre,"capabilities.shape_keys")=="current-mix-applied-targets-retained");
+    let dest=base+".vproject";
+    let entry=base+".vbuilder";
+    if (files.exists(dest)) { files.remove_path(dest); }
+    if (files.exists(entry)) { files.remove_path(entry); }
+    let saved=jobs.execute([path,"-o",dest]);
+    Assert(Json.AsBool(Json.Get(saved,"ok")));
+    let manifest=project.read(dest);
+    Assert(manifest.error=="");
+    let b=Json.Get(manifest.doc,"blenderImport");
+    Assert(j.flag(b,"rig.evaluated"));
+    Assert(j.flag(b,"skin.evaluated"));
+    Assert(j.flag(b,"morphs.applied"));
+    AssertEq(Json.Len(Json.Get(b,"armature_receipts")),2);
+    AssertEq(Json.Len(Json.Get(b,"shape_key_receipts")),1);
+    Assert(j.flag(b,"morph_definitions[0].applied"));
+    Assert(near(Json.AsF64(Json.Get(b,"morph_definitions[0].applied_targets[0].max_delta")),0.125,1e-5));
+    let bp=find_row(Json.Get(b,"parts"),"object","Skinned");
+    Assert(j.flag(bp,"modifiers[0].evaluated"));
+    Assert(j.text(bp,"modifiers[0].receipt.mode")=="pose");
+}

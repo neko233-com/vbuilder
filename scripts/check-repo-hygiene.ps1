@@ -3,7 +3,7 @@
 .SYNOPSIS
   Repository hygiene gates (pure PowerShell 7):
   1. Zero tracked Python scripts (.py/.pyc) — scripts must be pwsh 7 or Wang.
-  2. Zero binary 3D meshes (.glb/.obj/.stl/.ply) outside demo/ (external models live in Releases).
+  2. Zero binary 3D meshes (.glb/.obj/.stl/.ply/.blend/.blend1) outside demo/ (external models live in Releases).
   3. demo/ binary meshes and any tracked file stay within size caps.
   4. Embedded scripts/fetch-assets.ps1 inside src/ProjectTemplates.wang matches the canonical file.
 #>
@@ -13,10 +13,13 @@ Push-Location $repoRoot
 try {
     $failures = New-Object System.Collections.Generic.List[string]
     $files = @(git ls-files --cached --others --exclude-standard)
+    if ($LASTEXITCODE) { throw 'Cannot enumerate repository files' }
+    $localState = @($files | Where-Object { $_ -match '(^|/)(\.vbuilder/|\.vbuilder-film\.lock$|\.env(\..+)?\.local$|\.env$)|\.partial-\d' })
+    if ($localState.Count) { $failures.Add("project state or local settings in repository: " + ($localState -join ', ')) }
     $py = @($files | Where-Object { $_ -match '\.py$' -or $_ -match '\.pyc$' })
     if ($py.Count -gt 0) { $failures.Add("tracked Python files: " + ($py -join ', ')) }
 
-    $extModels = @($files | Where-Object { $_ -match '\.(glb|obj|stl|ply)$' -and $_ -notlike 'demo/*' })
+    $extModels = @($files | Where-Object { $_ -match '\.(glb|obj|stl|ply|blend|blend1)$' -and $_ -notlike 'demo/*' })
     if ($extModels.Count -gt 0) { $failures.Add("binary meshes outside demo/: " + ($extModels -join ', ')) }
 
     $maxDemoBytes = 5MB

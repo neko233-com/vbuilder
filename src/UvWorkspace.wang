@@ -1,0 +1,1116 @@
+// 2D UV workspace state for linked 3D/UV selection, per-island transforms,
+// preview/cancel, undo/redo snapshots, validation and JSON save/reopen.
+// UV edits mutate only the existing Core corner UV arrays; 3D geometry is
+// preserved and guarded by a geometry digest.
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "UvAnalysis.wang" as uv;
+import "ComponentGraph.wang" as graph;
+import "JsonGuard.wang" as guard;
+import "FsUtil.wang" as files;
+
+pub fn schema_name() -> string { return "vbuilder.uv-workspace/1"; }
+pub fn panel_schema() -> string { return "vbuilder.uv-workspace-panel/1"; }
+pub fn snapshot_schema() -> string { return "vbuilder.uv-workspace-snapshot/1"; }
+
+pub fn geometry_digest(m:core.Mesh) -> string {
+    var s="vbuilder.uv-geometry/1;";
+    for i in 0..m.vcount() {
+        s+=ToString(i)+":"+ToString(m.x.Get(i))+","+ToString(m.y.Get(i))+","+ToString(m.z.Get(i))+";";
+    }
+    s+="tris;";
+    for i in 0..m.tris.Len() { s+=ToString(m.tris.Get(i))+","; }
+    return Crypto.Sha256(s);
+}
+
+fn clone_json(v:json) -> json { return Json.Parse(Json.Stringify(v)); }
+
+class IdList { ids:List<int32>; error:string; }
+class FloatList { values:List<float64>; error:string; }
+class IntValues { values:List<int32>; error:string; }
+class UV2 { u:float64; v:float64; }
+class IslandBox { u0:float64; v0:float64; u1:float64; v1:float64; corners:List<int32>; }
+pub class Applied { mesh:core.Mesh; error:string; }
+
+fn parse_ids_sorted(values:json, lo:int32, hi:int32, label:string) -> IdList {
+    let out=new IdList {ids:List.New(),error:""};
+    if (Json.Type(values)!="array" || Json.Len(values)==0) {
+        out.error="expected non-empty "+label+" IDs"; return out;
+    }
+    let seen:List<int32> = List.New();
+    for i in 0..Json.Len(values) {
+        let row=j.row(values,i);
+        if (!j.integer(row,lo,hi)) { out.error="invalid "+label+" ID at "+j.at(i); return out; }
+        let id=Json.AsI64(row) as int32;
+        if (seen.Contains(id)) { out.error="duplicate "+label+" ID: "+ToString(id); return out; }
+        seen.Push(id);
+    }
+    for i in 0..seen.Len() {
+        let key=seen.Get(i); var k=i;
+        while (k>0 && seen.Get(k-1)>key) { seen.Set(k,seen.Get(k-1)); k-=1; }
+        seen.Set(k,key);
+    }
+    for i in 0..seen.Len() { out.ids.Push(seen.Get(i)); }
+    return out;
+}
+
+fn parse_ints_raw(values:json, label:string) -> IntValues {
+    let out=new IntValues {values:List.New(),error:""};
+    if (Json.Type(values)!="array") { out.error="expected "+label+" array"; return out; }
+    for i in 0..Json.Len(values) {
+        let row=j.row(values,i);
+        if (!j.integer(row,-2147483647,2147483647)) { out.error="invalid integer in "+label; return out; }
+        out.values.Push(Json.AsI64(row) as int32);
+    }
+    return out;
+}
+
+fn parse_numbers(values:json, label:string) -> FloatList {
+    let out=new FloatList {values:List.New(),error:""};
+    if (Json.Type(values)!="array") { out.error="expected "+label+" array"; return out; }
+    for i in 0..Json.Len(values) {
+        let row=j.row(values,i);
+        if (!j.number(row)) { out.error="invalid number in "+label; return out; }
+        out.values.Push(Json.AsF64(row));
+    }
+    return out;
+}
+
+fn ints_json(values:List<int32>) -> json {
+    let out=Json.Array();
+    for i in 0..values.Len() { Json.Push(out,j.idx(values.Get(i))); }
+    return out;
+}
+
+fn floats_json(values:List<float64>) -> json {
+    let out=Json.Array();
+    for i in 0..values.Len() { Json.Push(out,Json.FromF64(values.Get(i))); }
+    return out;
+}
+
+fn sorted_asc(a:List<int32>) -> List<int32> {
+    let out:List<int32> = List.New();
+    for i in 0..a.Len() { out.Push(a.Get(i)); }
+    for i in 1..out.Len() {
+        let key=out.Get(i); var k=i;
+        while (k>0 && out.Get(k-1)>key) { out.Set(k,out.Get(k-1)); k-=1; }
+        out.Set(k,key);
+    }
+    return out;
+}
+
+fn list_sorted_ok(values:List<int32>, lo:int32, hi:int32, label:string) -> string {
+    var last=-2147483647;
+    for i in 0..values.Len() {
+        let x=values.Get(i);
+        if (x<lo || x>hi) { return "invalid "+label+" ID"; }
+        if (i>0 && x<=last) { return "invalid "+label+" selection ordering"; }
+        last=x;
+    }
+    return "";
+}
+
+fn finite_ok(x:float64) -> bool {
+    return x>=-1e9 && x<=1e9;
+}
+
+fn island_box(m:core.Mesh, a:uv.Atlas, id:int32) -> IslandBox {
+    let box=new IslandBox {u0:1e300,v0:1e300,u1:-1e300,v1:-1e300,corners:List.New()};
+    if (id<0 || id>=a.faces.Len()) { return box; }
+    let faces=a.faces.Get(id);
+    for n in 0..faces.Len() {
+        let f=faces.Get(n);
+        for k in 0..3 {
+            let c=3*f+k;
+            box.corners.Push(c);
+            let u=m.uvu.Get(c); let v=m.uvv.Get(c);
+            box.u0=Math.Min(box.u0,u); box.u1=Math.Max(box.u1,u);
+            box.v0=Math.Min(box.v0,v); box.v1=Math.Max(box.v1,v);
+        }
+    }
+    return box;
+}
+
+fn blank_workspace() -> Workspace {
+    let m=core.new_mesh("");
+    return new Workspace {mesh:m,part:"",mode:"corner",corners:List.New(),edges:List.New(),islands:List.New(),
+        has_pivot:false,pivot_u:0.0,pivot_v:0.0,zoom:1.0,pan_u:0.0,pan_v:0.0,active_island:-1,
+        snap_size:0.0,show_grid:false,geometry_hash:"",undo:List.New(),redo:List.New(),
+        pending:false,pending_snapshot:Json.Object(),error:""};
+}
+
+pub class Workspace {
+    mesh:core.Mesh;
+    part:string;
+    mode:string;
+    corners:List<int32>;
+    edges:List<int32>;
+    islands:List<int32>;
+    has_pivot:bool; pivot_u:float64; pivot_v:float64;
+    zoom:float64; pan_u:float64; pan_v:float64;
+    active_island:int32;
+    snap_size:float64; show_grid:bool;
+    geometry_hash:string;
+    undo:List<json>; redo:List<json>;
+    pending:bool; pending_snapshot:json;
+    error:string;
+
+    // ---------- validation ----------
+
+    fn atlas_now() -> uv.Atlas {
+        return uv.atlas(self.mesh,graph.graph(self.mesh),false,false);
+    }
+
+    fn validate_snapshot(snap:json, island_count:int32) -> string {
+        if (Json.Type(snap)!="object") { return "invalid history snapshot"; }
+        let bad=j.fields(snap,"schema uvu uvv corners edges islands mode active_island pivot"); if (bad!="") { return bad; }
+        if (Json.Type(Json.Get(snap,"schema"))!="string" || j.text(snap,"schema")!=snapshot_schema()) {
+            return "invalid history snapshot schema";
+        }
+        let n=3*self.mesh.tcount();
+        let au=parse_numbers(Json.Get(snap,"uvu"),"snapshot UV u");
+        if (au.error!="") { return au.error; }
+        let av=parse_numbers(Json.Get(snap,"uvv"),"snapshot UV v");
+        if (av.error!="") { return av.error; }
+        if (au.values.Len()!=n || av.values.Len()!=n) { return "snapshot UV length mismatch"; }
+        for i in 0..n {
+            let u=au.values.Get(i); let v=av.values.Get(i);
+            if (!finite_ok(u) || !finite_ok(v)) { return "snapshot UV out of range"; }
+        }
+        let cs=parse_ints_raw(Json.Get(snap,"corners"),"snapshot corners");
+        if (cs.error!="") { return cs.error; }
+        let cer=list_sorted_ok(cs.values,0,n-1,"snapshot corner");
+        if (cer!="") { return cer; }
+        let es=parse_ints_raw(Json.Get(snap,"edges"),"snapshot edges");
+        if (es.error!="") { return es.error; }
+        let eer=list_sorted_ok(es.values,0,n-1,"snapshot edge");
+        if (eer!="") { return eer; }
+        let isl=parse_ints_raw(Json.Get(snap,"islands"),"snapshot islands");
+        if (isl.error!="") { return isl.error; }
+        let ier=list_sorted_ok(isl.values,0,island_count-1,"snapshot island");
+        if (ier!="") { return ier; }
+        let mode=j.text(snap,"mode");
+        if (mode!="corner" && mode!="edge" && mode!="island" && mode!="face") { return "invalid snapshot mode"; }
+        let ai=j.get_int(snap,"active_island",-1);
+        if (ai<-1 || ai>=island_count) { return "invalid snapshot active island"; }
+        let piv=Json.Get(snap,"pivot");
+        if (Json.Type(piv)!="object") { return "invalid snapshot pivot"; }
+        let pbad=j.fields(piv,"has u v"); if (pbad!="") { return pbad; }
+        if (Json.Type(Json.Get(piv,"has"))!="bool") { return "invalid snapshot pivot flag"; }
+        if (!j.number(Json.Get(piv,"u")) || !j.number(Json.Get(piv,"v"))) { return "invalid snapshot pivot"; }
+        return "";
+    }
+
+    pub fn validate() -> string {
+        if (self.error!="") { return self.error; }
+        if (self.part=="" || self.part.Trim()!=self.part || self.part.Len()>256) { return "expected part name"; }
+        if (!self.mesh.has_uv) { return "missing UV layer"; }
+        let n=3*self.mesh.tcount();
+        if (self.mesh.uvu.Len()!=n || self.mesh.uvv.Len()!=n) { return "UV layer length mismatch"; }
+        for i in 0..n {
+            let u=self.mesh.uvu.Get(i); let v=self.mesh.uvv.Get(i);
+            if (!finite_ok(u) || !finite_ok(v)) { return "UV coordinate out of range"; }
+        }
+        if (geometry_digest(self.mesh)!=self.geometry_hash) { return "geometry was modified"; }
+        if (self.mode!="corner" && self.mode!="edge" && self.mode!="island" && self.mode!="face") {
+            return "unknown UV selection mode";
+        }
+        let a=self.atlas_now();
+        let c1=list_sorted_ok(self.corners,0,n-1,"UV corner"); if (c1!="") { return c1; }
+        let c2=list_sorted_ok(self.edges,0,n-1,"UV edge"); if (c2!="") { return c2; }
+        let c3=list_sorted_ok(self.islands,0,a.faces.Len()-1,"UV island"); if (c3!="") { return c3; }
+        if (!finite_ok(self.pivot_u) || !finite_ok(self.pivot_v)) { return "pivot out of range"; }
+        if (!(self.zoom>=0.01 && self.zoom<=1000)) { return "zoom must be 0.01..1000"; }
+        if (!finite_ok(self.pan_u) || !finite_ok(self.pan_v)) { return "pan out of range"; }
+        if (self.active_island<-1 || self.active_island>=a.faces.Len()) { return "invalid active island"; }
+        if (!finite_ok(self.snap_size) || self.snap_size<0) { return "invalid UV grid size"; }
+        if (self.undo.Len()>64 || self.redo.Len()>64) { return "history exceeds 64 snapshots"; }
+        for i in 0..self.undo.Len() {
+            let why=self.validate_snapshot(self.undo.Get(i),a.faces.Len()); if (why!="") { return why; }
+        }
+        for i in 0..self.redo.Len() {
+            let why=self.validate_snapshot(self.redo.Get(i),a.faces.Len()); if (why!="") { return why; }
+        }
+        if (self.pending) {
+            let why=self.validate_snapshot(self.pending_snapshot,a.faces.Len()); if (why!="") { return why; }
+        } else if (Json.Type(self.pending_snapshot)!="object") { return "invalid pending snapshot"; }
+        return "";
+    }
+
+    // ---------- selection ----------
+
+    fn clear_lists() {
+        self.corners.Clear(); self.edges.Clear(); self.islands.Clear();
+    }
+
+    fn set_corners(src:List<int32>) {
+        self.corners.Clear();
+        for i in 0..src.Len() { self.corners.Push(src.Get(i)); }
+    }
+
+    fn set_edges(src:List<int32>) {
+        self.edges.Clear();
+        for i in 0..src.Len() { self.edges.Push(src.Get(i)); }
+    }
+
+    fn set_islands(src:List<int32>) {
+        self.islands.Clear();
+        for i in 0..src.Len() { self.islands.Push(src.Get(i)); }
+    }
+
+    fn sync_active_island() {
+        if (self.islands.Len()==1) { self.active_island=self.islands.Get(0); }
+        else { self.active_island = -1; }
+    }
+
+    pub fn select_corners(values:json) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        let ids=parse_ids_sorted(values,0,3*self.mesh.tcount()-1,"UV corner");
+        if (ids.error!="") { return ids.error; }
+        self.clear_lists(); self.set_corners(ids.ids);
+        self.mode="corner"; self.active_island = -1;
+        return "";
+    }
+
+    pub fn select_faces(values:json) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        let ids=parse_ids_sorted(values,0,self.mesh.tcount()-1,"3D face");
+        if (ids.error!="") { return ids.error; }
+        let cs:List<int32> = List.New();
+        for i in 0..ids.ids.Len() {
+            let f=ids.ids.Get(i);
+            cs.Push(3*f); cs.Push(3*f+1); cs.Push(3*f+2);
+        }
+        self.clear_lists(); self.set_corners(sorted_asc(cs));
+        self.mode="face"; self.active_island = -1;
+        return "";
+    }
+
+    pub fn select_3d_face(face:int32) -> string {
+        let arr=Json.Array(); Json.Push(arr,j.idx(face));
+        return self.select_faces(arr);
+    }
+
+    pub fn select_3d_corner(face:int32, vertex:int32) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        if (face<0 || face>=self.mesh.tcount()) { return "invalid 3D face"; }
+        var slot = -1;
+        for k in 0..3 {
+            if (self.mesh.tris.Get(3*face+k)==vertex) { slot=k; }
+        }
+        if (slot<0) { return "vertex is not a corner of face"; }
+        let c=3*face+slot;
+        self.clear_lists(); self.corners.Push(c);
+        self.mode="corner"; self.active_island = -1;
+        return "";
+    }
+
+    pub fn select_uv_edges(values:json) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        let ids=parse_ids_sorted(values,0,3*self.mesh.tcount()-1,"UV edge");
+        if (ids.error!="") { return ids.error; }
+        self.clear_lists(); self.set_edges(ids.ids);
+        self.mode="edge"; self.active_island = -1;
+        return "";
+    }
+
+    pub fn select_islands(values:json) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        let a=self.atlas_now();
+        let ids=parse_ids_sorted(values,0,a.faces.Len()-1,"UV island");
+        if (ids.error!="") { return ids.error; }
+        self.clear_lists(); self.set_islands(ids.ids);
+        self.mode="island"; self.sync_active_island();
+        return "";
+    }
+
+    pub fn clear_selection() -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before changing selection"; }
+        self.clear_lists(); self.active_island = -1;
+        return "";
+    }
+
+    pub fn set_mode(mode:string) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (mode!="corner" && mode!="edge" && mode!="island" && mode!="face") {
+            return "mode must be corner, edge, island or face";
+        }
+        self.mode=mode; return "";
+    }
+
+    // ---------- UI state helpers ----------
+
+    pub fn set_view(zoom:float64, pan_u:float64, pan_v:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (!(zoom>=0.01 && zoom<=1000)) { return "zoom must be 0.01..1000"; }
+        if (!finite_ok(pan_u) || !finite_ok(pan_v)) { return "pan out of range"; }
+        self.zoom=zoom; self.pan_u=pan_u; self.pan_v=pan_v;
+        return "";
+    }
+
+    pub fn set_grid(size:float64, visible:bool) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (!finite_ok(size) || size<0) { return "grid size must be nonnegative"; }
+        self.snap_size=size; self.show_grid=visible;
+        return "";
+    }
+
+    pub fn set_pivot(has:bool, u:float64, v:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (has && (!finite_ok(u) || !finite_ok(v))) { return "pivot out of range"; }
+        self.has_pivot=has; self.pivot_u=u; self.pivot_v=v;
+        return "";
+    }
+
+    // ---------- target corners / linked selection ----------
+
+    pub fn target_corners() -> List<int32> {
+        let n=3*self.mesh.tcount();
+        let mark:List<bool> = List.New();
+        for i in 0..n { mark.Push(false); }
+        for i in 0..self.corners.Len() { mark.Set(self.corners.Get(i),true); }
+        for i in 0..self.edges.Len() {
+            let c=self.edges.Get(i); mark.Set(c,true); mark.Set(uv.next(c),true);
+        }
+        if (self.islands.Len()>0) {
+            let a=self.atlas_now();
+            for i in 0..self.islands.Len() {
+                let id=self.islands.Get(i);
+                if (id<0 || id>=a.faces.Len()) { continue; }
+                let faces=a.faces.Get(id);
+                for k in 0..faces.Len() {
+                    let f=faces.Get(k);
+                    mark.Set(3*f,true); mark.Set(3*f+1,true); mark.Set(3*f+2,true);
+                }
+            }
+        }
+        let out:List<int32> = List.New();
+        for i in 0..n { if (mark.Get(i)) { out.Push(i); } }
+        return out;
+    }
+
+    pub fn linked_selection() -> json {
+        let out=Json.Object();
+        Json.Set(out,"mode",Json.FromString(self.mode));
+        Json.Set(out,"uv_corners",ints_json(self.corners));
+        let edges=Json.Array();
+        let fmark:List<bool> = List.New(); let vmark:List<bool> = List.New();
+        for f in 0..self.mesh.tcount() { fmark.Push(false); }
+        for v in 0..self.mesh.vcount() { vmark.Push(false); }
+        for i in 0..self.edges.Len() {
+            let c=self.edges.Get(i); let d=uv.next(c);
+            let pair=Json.Array(); Json.Push(pair,j.idx(c)); Json.Push(pair,j.idx(d));
+            Json.Push(edges,pair);
+            fmark.Set(c/3,true);
+            vmark.Set(self.mesh.tris.Get(c),true); vmark.Set(self.mesh.tris.Get(d),true);
+        }
+        for i in 0..self.corners.Len() {
+            let c=self.corners.Get(i);
+            fmark.Set(c/3,true);
+            vmark.Set(self.mesh.tris.Get(c),true);
+        }
+        if (self.islands.Len()>0) {
+            let a=self.atlas_now();
+            for i in 0..self.islands.Len() {
+                let id=self.islands.Get(i);
+                if (id<0 || id>=a.faces.Len()) { continue; }
+                let faces=a.faces.Get(id);
+                for k in 0..faces.Len() {
+                    let f=faces.Get(k); fmark.Set(f,true);
+                    vmark.Set(self.mesh.tris.Get(3*f),true);
+                    vmark.Set(self.mesh.tris.Get(3*f+1),true);
+                    vmark.Set(self.mesh.tris.Get(3*f+2),true);
+                }
+            }
+        }
+        Json.Set(out,"uv_edges",edges);
+        Json.Set(out,"islands",ints_json(self.islands));
+        let faces=Json.Array();
+        for f in 0..self.mesh.tcount() { if (fmark.Get(f)) { Json.Push(faces,j.idx(f)); } }
+        Json.Set(out,"faces",faces);
+        let verts=Json.Array();
+        for v in 0..self.mesh.vcount() { if (vmark.Get(v)) { Json.Push(verts,j.idx(v)); } }
+        Json.Set(out,"vertices",verts);
+        Json.Set(out,"target_corners",ints_json(self.target_corners()));
+        return out;
+    }
+
+    fn islands_summary() -> json {
+        let rows=Json.Array();
+        let a=self.atlas_now();
+        for id in 0..a.faces.Len() {
+            let faces=a.faces.Get(id);
+            var u0=1e300; var v0=1e300; var u1=-1e300; var v1=-1e300;
+            for n in 0..faces.Len() {
+                let f=faces.Get(n);
+                for k in 0..3 {
+                    let c=3*f+k;
+                    let u=self.mesh.uvu.Get(c); let v=self.mesh.uvv.Get(c);
+                    u0=Math.Min(u0,u); u1=Math.Max(u1,u); v0=Math.Min(v0,v); v1=Math.Max(v1,v);
+                }
+            }
+            let row=Json.Object();
+            Json.Set(row,"id",j.idx(id));
+            Json.Set(row,"faces",j.idx(faces.Len()));
+            let bounds=Json.Array();
+            Json.Push(bounds,Json.FromF64(u0)); Json.Push(bounds,Json.FromF64(v0));
+            Json.Push(bounds,Json.FromF64(u1)); Json.Push(bounds,Json.FromF64(v1));
+            Json.Set(row,"bounds",bounds);
+            let center=Json.Array();
+            Json.Push(center,Json.FromF64((u0+u1)*0.5)); Json.Push(center,Json.FromF64((v0+v1)*0.5));
+            Json.Set(row,"center",center);
+            Json.Set(row,"selected",Json.FromBool(self.islands.Contains(id)));
+            Json.Push(rows,row);
+        }
+        return rows;
+    }
+
+    pub fn panel() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString(panel_schema()));
+        let why=self.validate();
+        if (why!="") {
+            Json.Set(out,"ok",Json.FromBool(false));
+            Json.Set(out,"code",Json.FromString("E_WORKSPACE"));
+            Json.Set(out,"error",Json.FromString(why));
+            Json.Set(out,"selection",Json.Object());
+            Json.Set(out,"islands",Json.Array());
+            Json.Set(out,"undo_count",j.idx(self.undo.Len()));
+            Json.Set(out,"redo_count",j.idx(self.redo.Len()));
+            Json.Set(out,"can_undo",Json.FromBool(false));
+            Json.Set(out,"can_redo",Json.FromBool(false));
+            Json.Set(out,"pending",Json.FromBool(self.pending));
+            return out;
+        }
+        Json.Set(out,"ok",Json.FromBool(true));
+        Json.Set(out,"error",Json.FromString(""));
+        Json.Set(out,"part",Json.FromString(self.part));
+        Json.Set(out,"mode",Json.FromString(self.mode));
+        Json.Set(out,"selection",self.linked_selection());
+        Json.Set(out,"islands",self.islands_summary());
+        Json.Set(out,"active_island",j.idx(self.active_island));
+        let view=Json.Object();
+        Json.Set(view,"zoom",Json.FromF64(self.zoom));
+        let pan=Json.Array(); Json.Push(pan,Json.FromF64(self.pan_u)); Json.Push(pan,Json.FromF64(self.pan_v));
+        Json.Set(view,"pan",pan);
+        Json.Set(out,"view",view);
+        let grid=Json.Object();
+        Json.Set(grid,"size",Json.FromF64(self.snap_size)); Json.Set(grid,"visible",Json.FromBool(self.show_grid));
+        Json.Set(out,"grid",grid);
+        let pivot=Json.Object();
+        Json.Set(pivot,"has",Json.FromBool(self.has_pivot));
+        Json.Set(pivot,"u",Json.FromF64(self.pivot_u)); Json.Set(pivot,"v",Json.FromF64(self.pivot_v));
+        Json.Set(out,"pivot",pivot);
+        Json.Set(out,"undo_count",j.idx(self.undo.Len()));
+        Json.Set(out,"redo_count",j.idx(self.redo.Len()));
+        Json.Set(out,"can_undo",Json.FromBool(self.undo.Len()>0 && !self.pending));
+        Json.Set(out,"can_redo",Json.FromBool(self.redo.Len()>0 && !self.pending));
+        Json.Set(out,"pending",Json.FromBool(self.pending));
+        return out;
+    }
+
+    // ---------- snapshots / history / preview ----------
+
+    fn snapshot() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString(snapshot_schema()));
+        Json.Set(out,"uvu",floats_json(self.mesh.uvu));
+        Json.Set(out,"uvv",floats_json(self.mesh.uvv));
+        Json.Set(out,"corners",ints_json(self.corners));
+        Json.Set(out,"edges",ints_json(self.edges));
+        Json.Set(out,"islands",ints_json(self.islands));
+        Json.Set(out,"mode",Json.FromString(self.mode));
+        Json.Set(out,"active_island",j.idx(self.active_island));
+        let piv=Json.Object();
+        Json.Set(piv,"has",Json.FromBool(self.has_pivot));
+        Json.Set(piv,"u",Json.FromF64(self.pivot_u)); Json.Set(piv,"v",Json.FromF64(self.pivot_v));
+        Json.Set(out,"pivot",piv);
+        return out;
+    }
+
+    fn restore(snap:json) -> string {
+        let a=self.atlas_now();
+        let why=self.validate_snapshot(snap,a.faces.Len()); if (why!="") { return why; }
+        let au=parse_numbers(Json.Get(snap,"uvu"),"snapshot UV u");
+        let av=parse_numbers(Json.Get(snap,"uvv"),"snapshot UV v");
+        let n=3*self.mesh.tcount();
+        for i in 0..n {
+            self.mesh.uvu.Set(i,au.values.Get(i));
+            self.mesh.uvv.Set(i,av.values.Get(i));
+        }
+        let cs=parse_ints_raw(Json.Get(snap,"corners"),"snapshot corners");
+        let es=parse_ints_raw(Json.Get(snap,"edges"),"snapshot edges");
+        let isl=parse_ints_raw(Json.Get(snap,"islands"),"snapshot islands");
+        self.set_corners(cs.values);
+        self.set_edges(es.values);
+        self.set_islands(isl.values);
+        self.mode=j.text(snap,"mode");
+        self.active_island=j.get_int(snap,"active_island",-1);
+        let piv=Json.Get(snap,"pivot");
+        self.has_pivot=Json.AsBool(Json.Get(piv,"has"));
+        self.pivot_u=Json.AsF64(Json.Get(piv,"u"));
+        self.pivot_v=Json.AsF64(Json.Get(piv,"v"));
+        return "";
+    }
+
+    fn push_undo_snapshot(snap:json) {
+        if (self.undo.Len()>=64) { self.undo.Remove(0); }
+        self.undo.Push(clone_json(snap));
+        self.redo.Clear();
+    }
+
+    pub fn begin_preview() -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "preview already active"; }
+        self.pending_snapshot=self.snapshot();
+        self.pending=true;
+        return "";
+    }
+
+    pub fn commit_preview() -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (!self.pending) { return "no active preview"; }
+        self.push_undo_snapshot(self.pending_snapshot);
+        self.pending=false;
+        self.pending_snapshot=Json.Object();
+        return "";
+    }
+
+    pub fn cancel_preview() -> string {
+        if (!self.pending) { return "no active preview"; }
+        let why=self.restore(self.pending_snapshot);
+        if (why!="") { return why; }
+        self.pending=false;
+        self.pending_snapshot=Json.Object();
+        return "";
+    }
+
+    pub fn undo() -> bool {
+        if (self.pending || self.undo.Len()==0) { return false; }
+        let current=self.snapshot();
+        let prev=self.undo.Pop();
+        let why=self.restore(prev);
+        if (why!="") { self.undo.Push(clone_json(prev)); return false; }
+        if (self.redo.Len()>=64) { self.redo.Remove(0); }
+        self.redo.Push(current);
+        return true;
+    }
+
+    pub fn redo() -> bool {
+        if (self.pending || self.redo.Len()==0) { return false; }
+        let current=self.snapshot();
+        let next=self.redo.Pop();
+        let why=self.restore(next);
+        if (why!="") { self.redo.Push(clone_json(next)); return false; }
+        if (self.undo.Len()>=64) { self.undo.Remove(0); }
+        self.undo.Push(current);
+        return true;
+    }
+
+    pub fn can_undo() -> bool { return self.undo.Len()>0 && !self.pending; }
+    pub fn can_redo() -> bool { return self.redo.Len()>0 && !self.pending; }
+
+    // ---------- transforms ----------
+
+    fn active_pivot(corners:List<int32>) -> UV2 {
+        if (self.has_pivot) { return new UV2 {u:self.pivot_u,v:self.pivot_v}; }
+        var u0=1e300; var v0=1e300; var u1=-1e300; var v1=-1e300;
+        for i in 0..corners.Len() {
+            let c=corners.Get(i);
+            let u=self.mesh.uvu.Get(c); let v=self.mesh.uvv.Get(c);
+            u0=Math.Min(u0,u); u1=Math.Max(u1,u); v0=Math.Min(v0,v); v1=Math.Max(v1,v);
+        }
+        return new UV2 {u:(u0+u1)*0.5,v:(v0+v1)*0.5};
+    }
+
+    fn mutate(corners:List<int32>, du:float64, dv:float64, angle_deg:float64, su:float64, sv:float64, pu:float64, pv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (corners.Len()==0) { return "empty UV selection"; }
+        if (!finite_ok(du) || !finite_ok(dv)) { return "UV offset out of range"; }
+        if (!(su>0 && sv>0 && su<=1e6 && sv<=1e6)) { return "scale must be positive"; }
+        if (!finite_ok(angle_deg)) { return "rotation angle out of range"; }
+        if (!finite_ok(pu) || !finite_ok(pv)) { return "pivot out of range"; }
+        for i in 0..corners.Len() {
+            let c=corners.Get(i);
+            if (c<0 || c>=3*self.mesh.tcount()) { return "invalid UV corner"; }
+        }
+        if (!self.pending) { self.push_undo_snapshot(self.snapshot()); }
+        let rad=angle_deg*core.deg2rad(); let cs=Math.Cos(rad); let sn=Math.Sin(rad);
+        for i in 0..corners.Len() {
+            let c=corners.Get(i);
+            let u=(self.mesh.uvu.Get(c)-pu)*su; let v=(self.mesh.uvv.Get(c)-pv)*sv;
+            let nu=pu+du+u*cs-v*sn;
+            let nv=pv+dv+u*sn+v*cs;
+            self.mesh.uvu.Set(c,nu);
+            self.mesh.uvv.Set(c,nv);
+        }
+        return "";
+    }
+
+    pub fn move_selection(du:float64, dv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let corners=self.target_corners();
+        if (corners.Len()==0) { return "empty UV selection"; }
+        return self.mutate(corners,du,dv,0.0,1.0,1.0,0.0,0.0);
+    }
+
+    pub fn rotate_selection(angle_deg:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let corners=self.target_corners();
+        if (corners.Len()==0) { return "empty UV selection"; }
+        let piv=self.active_pivot(corners);
+        return self.mutate(corners,0.0,0.0,angle_deg,1.0,1.0,piv.u,piv.v);
+    }
+
+    pub fn rotate_selection_about(angle_deg:float64, pu:float64, pv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let corners=self.target_corners();
+        if (corners.Len()==0) { return "empty UV selection"; }
+        return self.mutate(corners,0.0,0.0,angle_deg,1.0,1.0,pu,pv);
+    }
+
+    pub fn scale_selection(su:float64, sv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let corners=self.target_corners();
+        if (corners.Len()==0) { return "empty UV selection"; }
+        let piv=self.active_pivot(corners);
+        return self.mutate(corners,0.0,0.0,0.0,su,sv,piv.u,piv.v);
+    }
+
+    pub fn scale_selection_about(su:float64, sv:float64, pu:float64, pv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let corners=self.target_corners();
+        if (corners.Len()==0) { return "empty UV selection"; }
+        return self.mutate(corners,0.0,0.0,0.0,su,sv,pu,pv);
+    }
+
+    pub fn move_island(island:int32, du:float64, dv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let a=self.atlas_now();
+        if (island<0 || island>=a.faces.Len()) { return "unknown UV island"; }
+        let box=island_box(self.mesh,a,island);
+        return self.mutate(box.corners,du,dv,0.0,1.0,1.0,0.0,0.0);
+    }
+
+    pub fn rotate_island(island:int32, angle_deg:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let a=self.atlas_now();
+        if (island<0 || island>=a.faces.Len()) { return "unknown UV island"; }
+        let box=island_box(self.mesh,a,island);
+        return self.mutate(box.corners,0.0,0.0,angle_deg,1.0,1.0,(box.u0+box.u1)*0.5,(box.v0+box.v1)*0.5);
+    }
+
+    pub fn scale_island(island:int32, su:float64, sv:float64) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let a=self.atlas_now();
+        if (island<0 || island>=a.faces.Len()) { return "unknown UV island"; }
+        let box=island_box(self.mesh,a,island);
+        return self.mutate(box.corners,0.0,0.0,0.0,su,sv,(box.u0+box.u1)*0.5,(box.v0+box.v1)*0.5);
+    }
+
+    pub fn set_uv(corners:json, values:json) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        let ids=parse_ints_raw(corners,"UV corners");
+        if (ids.error!="") { return ids.error; }
+        if (ids.values.Len()==0) { return "expected non-empty UV corners"; }
+        if (Json.Type(values)!="array" || Json.Len(values)!=ids.values.Len()) { return "expected one UV per corner"; }
+        let seen:List<int32> = List.New();
+        let n=3*self.mesh.tcount();
+        let us:List<float64> = List.New(); let vs:List<float64> = List.New();
+        for i in 0..ids.values.Len() {
+            let c=ids.values.Get(i);
+            if (c<0 || c>=n || seen.Contains(c)) { return "invalid or duplicate UV corner"; }
+            seen.Push(c);
+            let p=j.row(values,i);
+            if (!j.vector(p,2)) { return "invalid UV at "+j.at(i); }
+            let u=Json.AsF64(j.row(p,0)); let v=Json.AsF64(j.row(p,1));
+            if (!finite_ok(u) || !finite_ok(v)) { return "UV coordinate out of range"; }
+            us.Push(u); vs.Push(v);
+        }
+        if (!self.pending) { self.push_undo_snapshot(self.snapshot()); }
+        for i in 0..ids.values.Len() {
+            let c=ids.values.Get(i);
+            self.mesh.uvu.Set(c,us.Get(i)); self.mesh.uvv.Set(c,vs.Get(i));
+        }
+        return "";
+    }
+
+    pub fn transform_json(op:json) -> string {
+        if (Json.Type(op)!="object") { return "expected a transform object"; }
+        if (Json.Type(Json.Get(op,"op"))!="string") { return "expected transform op"; }
+        let kind=j.text(op,"op");
+        if (kind=="move") {
+            let bad=j.fields(op,"op du dv"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"du") || !Json.Has(op,"dv") || !j.number(Json.Get(op,"du")) || !j.number(Json.Get(op,"dv"))) {
+                return "move requires numeric du and dv";
+            }
+            return self.move_selection(Json.AsF64(Json.Get(op,"du")),Json.AsF64(Json.Get(op,"dv")));
+        }
+        if (kind=="rotate") {
+            let bad=j.fields(op,"op angle pivot"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"angle") || !j.number(Json.Get(op,"angle"))) { return "rotate requires numeric angle"; }
+            let angle=Json.AsF64(Json.Get(op,"angle"));
+            if (Json.Has(op,"pivot")) {
+                let pv=Json.Get(op,"pivot");
+                if (!j.vector(pv,2)) { return "expected pivot [u,v]"; }
+                return self.rotate_selection_about(angle,Json.AsF64(j.row(pv,0)),Json.AsF64(j.row(pv,1)));
+            }
+            return self.rotate_selection(angle);
+        }
+        if (kind=="scale") {
+            let bad=j.fields(op,"op scale pivot"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"scale")) { return "scale requires number or [su,sv]"; }
+            let sc=Json.Get(op,"scale"); var su=1.0; var sv=1.0;
+            if (j.number(sc)) { su=Json.AsF64(sc); sv=su; }
+            else if (j.vector(sc,2)) { su=Json.AsF64(j.row(sc,0)); sv=Json.AsF64(j.row(sc,1)); }
+            else { return "scale requires number or [su,sv]"; }
+            if (Json.Has(op,"pivot")) {
+                let pv=Json.Get(op,"pivot");
+                if (!j.vector(pv,2)) { return "expected pivot [u,v]"; }
+                return self.scale_selection_about(su,sv,Json.AsF64(j.row(pv,0)),Json.AsF64(j.row(pv,1)));
+            }
+            return self.scale_selection(su,sv);
+        }
+        return "unknown transform op";
+    }
+
+    // ---------- JSON save / reopen ----------
+
+    pub fn serialize() -> json {
+        let data=Json.Object();
+        Json.Set(data,"schema",Json.FromString(schema_name()));
+        Json.Set(data,"part",Json.FromString(self.part));
+        Json.Set(data,"mode",Json.FromString(self.mode));
+        Json.Set(data,"geometry_sha256",Json.FromString(self.geometry_hash));
+        let mesh=Json.Object();
+        Json.Set(mesh,"x",floats_json(self.mesh.x));
+        Json.Set(mesh,"y",floats_json(self.mesh.y));
+        Json.Set(mesh,"z",floats_json(self.mesh.z));
+        Json.Set(mesh,"tris",ints_json(self.mesh.tris));
+        Json.Set(mesh,"uvu",floats_json(self.mesh.uvu));
+        Json.Set(mesh,"uvv",floats_json(self.mesh.uvv));
+        Json.Set(data,"mesh",mesh);
+        let sel=Json.Object();
+        Json.Set(sel,"corners",ints_json(self.corners));
+        Json.Set(sel,"edges",ints_json(self.edges));
+        Json.Set(sel,"islands",ints_json(self.islands));
+        Json.Set(data,"selection",sel);
+        let piv=Json.Object();
+        Json.Set(piv,"has",Json.FromBool(self.has_pivot));
+        Json.Set(piv,"u",Json.FromF64(self.pivot_u)); Json.Set(piv,"v",Json.FromF64(self.pivot_v));
+        Json.Set(data,"pivot",piv);
+        let view=Json.Object();
+        Json.Set(view,"zoom",Json.FromF64(self.zoom));
+        let pan=Json.Array(); Json.Push(pan,Json.FromF64(self.pan_u)); Json.Push(pan,Json.FromF64(self.pan_v));
+        Json.Set(view,"pan",pan);
+        Json.Set(data,"view",view);
+        Json.Set(data,"active_island",j.idx(self.active_island));
+        let grid=Json.Object();
+        Json.Set(grid,"size",Json.FromF64(self.snap_size)); Json.Set(grid,"visible",Json.FromBool(self.show_grid));
+        Json.Set(data,"grid",grid);
+        let hist=Json.Object();
+        let ua=Json.Array(); for i in 0..self.undo.Len() { Json.Push(ua,clone_json(self.undo.Get(i))); }
+        let ra=Json.Array(); for i in 0..self.redo.Len() { Json.Push(ra,clone_json(self.redo.Get(i))); }
+        Json.Set(hist,"undo",ua); Json.Set(hist,"redo",ra);
+        Json.Set(data,"history",hist);
+        return data;
+    }
+
+    pub fn save_text() -> string {
+        let why=self.validate(); if (why!="") { return ""; }
+        if (self.pending) { return ""; }
+        return Json.Stringify(self.serialize());
+    }
+
+    pub fn save_file(path:string) -> string {
+        let why=self.validate(); if (why!="") { return why; }
+        if (self.pending) { return "commit or cancel preview before saving"; }
+        if (path=="" || path.Trim()!=path) { return "expected output path"; }
+        let text=Json.Stringify(self.serialize());
+        files.write_text_atomic(path,text);
+        let back=files.read_text_record(path);
+        if (!back.ok || back.data!=text) { return "cannot verify saved UV workspace"; }
+        return "";
+    }
+
+    fn load_object(data:json) -> string {
+        let bad=j.fields(data,"schema part mode geometry_sha256 mesh selection pivot view active_island grid history");
+        if (bad!="") { return bad; }
+        if (Json.Type(Json.Get(data,"schema"))!="string" || j.text(data,"schema")!=schema_name()) {
+            return "expected "+schema_name();
+        }
+        if (Json.Type(Json.Get(data,"part"))!="string") { return "expected part name"; }
+        let part=j.text(data,"part");
+        if (part=="" || part.Trim()!=part || part.Len()>256) { return "expected part name"; }
+        if (Json.Type(Json.Get(data,"mode"))!="string") { return "expected selection mode"; }
+        let mode=j.text(data,"mode");
+        if (mode!="corner" && mode!="edge" && mode!="island" && mode!="face") { return "unknown UV selection mode"; }
+        if (Json.Type(Json.Get(data,"geometry_sha256"))!="string" || j.text(data,"geometry_sha256")=="") {
+            return "expected geometry digest";
+        }
+        let ghash=j.text(data,"geometry_sha256");
+        let meshj=Json.Get(data,"mesh");
+        if (Json.Type(meshj)!="object") { return "expected mesh object"; }
+        let mbad=j.fields(meshj,"x y z tris uvu uvv"); if (mbad!="") { return mbad; }
+        let xs=parse_numbers(Json.Get(meshj,"x"),"mesh x"); if (xs.error!="") { return xs.error; }
+        let ys=parse_numbers(Json.Get(meshj,"y"),"mesh y"); if (ys.error!="") { return ys.error; }
+        let zs=parse_numbers(Json.Get(meshj,"z"),"mesh z"); if (zs.error!="") { return zs.error; }
+        let tr=parse_ints_raw(Json.Get(meshj,"tris"),"mesh tris"); if (tr.error!="") { return tr.error; }
+        let us=parse_numbers(Json.Get(meshj,"uvu"),"mesh uvu"); if (us.error!="") { return us.error; }
+        let vs=parse_numbers(Json.Get(meshj,"uvv"),"mesh uvv"); if (vs.error!="") { return vs.error; }
+        let nv=xs.values.Len();
+        if (nv>1000000 || ys.values.Len()!=nv || zs.values.Len()!=nv) { return "mesh vertex arrays mismatch"; }
+        if (tr.values.Len()%3!=0) { return "mesh triangles length mismatch"; }
+        if (us.values.Len()!=tr.values.Len() || vs.values.Len()!=tr.values.Len()) { return "mesh UV length mismatch"; }
+        for i in 0..tr.values.Len() {
+            let v=tr.values.Get(i); if (v<0 || v>=nv) { return "mesh triangle index out of range"; }
+        }
+        let m=core.new_mesh(part);
+        for i in 0..nv { m.add_vert(xs.values.Get(i),ys.values.Get(i),zs.values.Get(i)); }
+        for f in 0..tr.values.Len()/3 {
+            m.add_tri(tr.values.Get(3*f),tr.values.Get(3*f+1),tr.values.Get(3*f+2));
+        }
+        for i in 0..us.values.Len() {
+            if (!finite_ok(us.values.Get(i)) || !finite_ok(vs.values.Get(i))) { return "UV coordinate out of range"; }
+            m.add_corner_uv(us.values.Get(i),vs.values.Get(i));
+        }
+        if (geometry_digest(m)!=ghash) { return "geometry digest mismatch"; }
+        let n=3*m.tcount();
+        self.mesh=m; self.part=part; self.mode=mode; self.geometry_hash=ghash;
+        let sel=Json.Get(data,"selection");
+        if (Json.Type(sel)!="object") { return "expected selection object"; }
+        let sbad=j.fields(sel,"corners edges islands"); if (sbad!="") { return sbad; }
+        let cs=parse_ints_raw(Json.Get(sel,"corners"),"selection corners"); if (cs.error!="") { return cs.error; }
+        let es=parse_ints_raw(Json.Get(sel,"edges"),"selection edges"); if (es.error!="") { return es.error; }
+        let isl=parse_ints_raw(Json.Get(sel,"islands"),"selection islands"); if (isl.error!="") { return isl.error; }
+        let c1=list_sorted_ok(cs.values,0,n-1,"UV corner"); if (c1!="") { return c1; }
+        let c2=list_sorted_ok(es.values,0,n-1,"UV edge"); if (c2!="") { return c2; }
+        self.set_corners(cs.values);
+        self.set_edges(es.values);
+        self.set_islands(isl.values);
+        let piv=Json.Get(data,"pivot");
+        if (Json.Type(piv)!="object") { return "expected pivot object"; }
+        let pbad=j.fields(piv,"has u v"); if (pbad!="") { return pbad; }
+        if (Json.Type(Json.Get(piv,"has"))!="bool" || !j.number(Json.Get(piv,"u")) || !j.number(Json.Get(piv,"v"))) {
+            return "invalid pivot";
+        }
+        self.has_pivot=Json.AsBool(Json.Get(piv,"has"));
+        self.pivot_u=Json.AsF64(Json.Get(piv,"u")); self.pivot_v=Json.AsF64(Json.Get(piv,"v"));
+        let view=Json.Get(data,"view");
+        if (Json.Type(view)!="object") { return "expected view object"; }
+        let vbad=j.fields(view,"zoom pan"); if (vbad!="") { return vbad; }
+        if (!j.number(Json.Get(view,"zoom")) || !j.vector(Json.Get(view,"pan"),2)) { return "invalid view"; }
+        self.zoom=Json.AsF64(Json.Get(view,"zoom"));
+        let pan=Json.Get(view,"pan");
+        self.pan_u=Json.AsF64(j.row(pan,0)); self.pan_v=Json.AsF64(j.row(pan,1));
+        if (!(self.zoom>=0.01 && self.zoom<=1000)) { return "zoom must be 0.01..1000"; }
+        if (!finite_ok(self.pan_u) || !finite_ok(self.pan_v)) { return "pan out of range"; }
+        if (!j.integer(Json.Get(data,"active_island"),-1,2147483647)) { return "invalid active island"; }
+        self.active_island=j.get_int(data,"active_island",-1);
+        let grid=Json.Get(data,"grid");
+        if (Json.Type(grid)!="object") { return "expected grid object"; }
+        let gbad=j.fields(grid,"size visible"); if (gbad!="") { return gbad; }
+        if (!j.number(Json.Get(grid,"size")) || Json.Type(Json.Get(grid,"visible"))!="bool") { return "invalid grid"; }
+        self.snap_size=Json.AsF64(Json.Get(grid,"size"));
+        self.show_grid=Json.AsBool(Json.Get(grid,"visible"));
+        if (!finite_ok(self.snap_size) || self.snap_size<0) { return "invalid grid size"; }
+        let a=self.atlas_now();
+        let count=a.faces.Len();
+        let c3=list_sorted_ok(self.islands,0,count-1,"UV island"); if (c3!="") { return c3; }
+        if (self.active_island<-1 || self.active_island>=count) { return "invalid active island"; }
+        let hist=Json.Get(data,"history");
+        if (Json.Type(hist)!="object") { return "expected history object"; }
+        let hbad=j.fields(hist,"undo redo"); if (hbad!="") { return hbad; }
+        let ua=Json.Get(hist,"undo"); let ra=Json.Get(hist,"redo");
+        if (Json.Type(ua)!="array" || Json.Type(ra)!="array") { return "expected history arrays"; }
+        if (Json.Len(ua)>64 || Json.Len(ra)>64) { return "history exceeds 64 snapshots"; }
+        self.undo.Clear(); self.redo.Clear();
+        for i in 0..Json.Len(ua) {
+            let snap=j.row(ua,i);
+            let why=self.validate_snapshot(snap,count); if (why!="") { return why; }
+            self.undo.Push(clone_json(snap));
+        }
+        for i in 0..Json.Len(ra) {
+            let snap=j.row(ra,i);
+            let why=self.validate_snapshot(snap,count); if (why!="") { return why; }
+            self.redo.Push(clone_json(snap));
+        }
+        self.pending=false; self.pending_snapshot=Json.Object(); self.error="";
+        return "";
+    }
+
+    pub fn apply_uv(src:core.Mesh) -> Applied {
+        let outSrc=src.clone();
+        let out=new Applied {mesh:outSrc,error:""};
+        let why=self.validate();
+        if (why!="") { out.error=why; return out; }
+        if (self.pending) { out.error="commit or cancel preview before applying"; return out; }
+        let dst=out.mesh;
+        if (dst.tcount()!=self.mesh.tcount() || dst.vcount()!=self.mesh.vcount()) {
+            out.error="target mesh topology mismatch"; return out;
+        }
+        if (geometry_digest(dst)!=self.geometry_hash) { out.error="target mesh geometry mismatch"; return out; }
+        dst.uvu.Clear(); dst.uvv.Clear();
+        let n=3*self.mesh.tcount();
+        for i in 0..n {
+            dst.uvu.Push(self.mesh.uvu.Get(i));
+            dst.uvv.Push(self.mesh.uvv.Get(i));
+        }
+        dst.has_uv=true;
+        return out;
+    }
+
+    // ---------- command dispatcher (UI/agent-ready) ----------
+
+    pub fn command(op:json) -> string {
+        if (Json.Type(op)!="object") { return "expected a command object"; }
+        if (Json.Type(Json.Get(op,"op"))!="string") { return "expected command op"; }
+        let kind=j.text(op,"op");
+        if (kind=="select_corners") {
+            let bad=j.fields(op,"op ids"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"ids")) { return "expected ids"; }
+            return self.select_corners(Json.Get(op,"ids"));
+        }
+        if (kind=="select_faces") {
+            let bad=j.fields(op,"op ids"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"ids")) { return "expected ids"; }
+            return self.select_faces(Json.Get(op,"ids"));
+        }
+        if (kind=="select_3d_face") {
+            let bad=j.fields(op,"op face"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"face")) { return "expected face"; }
+            return self.select_3d_face(j.get_int(op,"face",-1));
+        }
+        if (kind=="select_3d_corner") {
+            let bad=j.fields(op,"op face vertex"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"face") || !Json.Has(op,"vertex")) { return "expected face and vertex"; }
+            return self.select_3d_corner(j.get_int(op,"face",-1),j.get_int(op,"vertex",-1));
+        }
+        if (kind=="select_uv_edges" || kind=="select_edges") {
+            let bad=j.fields(op,"op ids"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"ids")) { return "expected ids"; }
+            return self.select_uv_edges(Json.Get(op,"ids"));
+        }
+        if (kind=="select_islands") {
+            let bad=j.fields(op,"op ids"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"ids")) { return "expected ids"; }
+            return self.select_islands(Json.Get(op,"ids"));
+        }
+        if (kind=="clear_selection") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            return self.clear_selection();
+        }
+        if (kind=="move" || kind=="rotate" || kind=="scale") {
+            return self.transform_json(op);
+        }
+        if (kind=="set_uv") {
+            let bad=j.fields(op,"op corners values"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"corners") || !Json.Has(op,"values")) { return "expected corners and values"; }
+            return self.set_uv(Json.Get(op,"corners"),Json.Get(op,"values"));
+        }
+        if (kind=="island_move") {
+            let bad=j.fields(op,"op island du dv"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"island") || !j.number(Json.Get(op,"du")) || !j.number(Json.Get(op,"dv"))) {
+                return "expected island, du and dv";
+            }
+            return self.move_island(j.get_int(op,"island",-1),Json.AsF64(Json.Get(op,"du")),Json.AsF64(Json.Get(op,"dv")));
+        }
+        if (kind=="island_rotate") {
+            let bad=j.fields(op,"op island angle"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"island") || !j.number(Json.Get(op,"angle"))) { return "expected island and angle"; }
+            return self.rotate_island(j.get_int(op,"island",-1),Json.AsF64(Json.Get(op,"angle")));
+        }
+        if (kind=="island_scale") {
+            let bad=j.fields(op,"op island su sv"); if (bad!="") { return bad; }
+            if (!Json.Has(op,"island") || !j.number(Json.Get(op,"su")) || !j.number(Json.Get(op,"sv"))) {
+                return "expected island, su and sv";
+            }
+            return self.scale_island(j.get_int(op,"island",-1),Json.AsF64(Json.Get(op,"su")),Json.AsF64(Json.Get(op,"sv")));
+        }
+        if (kind=="set_view") {
+            let bad=j.fields(op,"op zoom pan"); if (bad!="") { return bad; }
+            if (!j.number(Json.Get(op,"zoom")) || !j.vector(Json.Get(op,"pan"),2)) { return "expected zoom and pan [u,v]"; }
+            let pan=Json.Get(op,"pan");
+            return self.set_view(Json.AsF64(Json.Get(op,"zoom")),Json.AsF64(j.row(pan,0)),Json.AsF64(j.row(pan,1)));
+        }
+        if (kind=="set_grid") {
+            let bad=j.fields(op,"op size visible"); if (bad!="") { return bad; }
+            if (!j.number(Json.Get(op,"size")) || Json.Type(Json.Get(op,"visible"))!="bool") { return "expected size and visible"; }
+            return self.set_grid(Json.AsF64(Json.Get(op,"size")),Json.AsBool(Json.Get(op,"visible")));
+        }
+        if (kind=="set_pivot") {
+            let bad=j.fields(op,"op has u v"); if (bad!="") { return bad; }
+            if (Json.Type(Json.Get(op,"has"))!="bool" || !j.number(Json.Get(op,"u")) || !j.number(Json.Get(op,"v"))) {
+                return "expected has, u and v";
+            }
+            return self.set_pivot(Json.AsBool(Json.Get(op,"has")),Json.AsF64(Json.Get(op,"u")),Json.AsF64(Json.Get(op,"v")));
+        }
+        if (kind=="begin_preview") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            return self.begin_preview();
+        }
+        if (kind=="commit_preview") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            return self.commit_preview();
+        }
+        if (kind=="cancel_preview") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            return self.cancel_preview();
+        }
+        if (kind=="undo") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            if (self.undo()) { return ""; }
+            return "nothing to undo";
+        }
+        if (kind=="redo") {
+            let bad=j.fields(op,"op"); if (bad!="") { return bad; }
+            if (self.redo()) { return ""; }
+            return "nothing to redo";
+        }
+        return "unknown UV workspace command";
+    }
+}
+
+// ---------- creation / load wrappers ----------
+
+pub fn create(m:core.Mesh, part:string) -> Workspace {
+    let w=new Workspace {mesh:m.clone(),part:part,mode:"corner",corners:List.New(),edges:List.New(),islands:List.New(),
+        has_pivot:false,pivot_u:0.0,pivot_v:0.0,zoom:1.0,pan_u:0.0,pan_v:0.0,active_island:-1,
+        snap_size:0.0,show_grid:false,geometry_hash:geometry_digest(m),undo:List.New(),redo:List.New(),
+        pending:false,pending_snapshot:Json.Object(),error:""};
+    let why=w.validate();
+    if (why!="") { w.error=why; }
+    return w;
+}
+
+pub fn load_text(text:string) -> Workspace {
+    let w=blank_workspace();
+    if (text.Trim()=="") { w.error="UV workspace JSON is empty"; return w; }
+    if (!guard.valid(text)) { w.error="UV workspace is not valid JSON"; return w; }
+    let data=Json.Parse(text);
+    if (Json.Type(data)!="object") { w.error="expected UV workspace object"; return w; }
+    let why=w.load_object(data);
+    if (why!="") { w.error=why; return w; }
+    let check=w.validate();
+    if (check!="") { w.error=check; }
+    return w;
+}
+
+pub fn load_file(path:string) -> Workspace {
+    let rec=files.read_text_record(path);
+    if (!rec.ok) {
+        let w=blank_workspace();
+        w.error="cannot read UV workspace";
+        return w;
+    }
+    return load_text(rec.data);
+}
+
+pub fn validate(w:Workspace) -> string { return w.validate(); }
+pub fn panel(w:Workspace) -> json { return w.panel(); }
