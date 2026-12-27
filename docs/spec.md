@@ -1,6 +1,6 @@
 # vbuilder-pipe Specification
 
-Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `backend`, `reason`, `gpu_frames`, `triangles` and `tile_references`. Frame-local GPU counts are zero for the CPU path. `gpu_frames` is cumulative for the window.
+Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `backend`, `reason`, `gpu_frames`, `triangles` and `tile_references`. Skinning is reported separately: `skinning` (none, cpu, d3d11-compute or metal-compute), `skin_reason`, `gpu_skin_frames` and `skinned_vertices`. The vertex counter covers GPU skinning on the current frame. The two frame counters are cumulative for the window.
 
 ## Binding and morph host contract
 

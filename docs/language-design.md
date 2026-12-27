@@ -4,6 +4,8 @@ Level recipes are host data, not pipe vocabulary. The generator resolves negativ
 
 Studio sends the same projected triangles used by the software viewport into a bounded 16×16 tile list. One GPU thread resolves one pixel (BGRA, depth, 1-based object ID); reverse list order plus replacement on equal depth preserves first-face priority. GPU dispatch is desktop policy, never a scene instruction. It is independent of the cache planner and offscreen path tracer.
 
+A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the
