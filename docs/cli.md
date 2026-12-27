@@ -1,6 +1,8 @@
 # vbuilder CLI Reference
 
-**[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|audit|frame|reel|render|assemble|verify`.
+**[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|particles|particle-cache|audit|frame|reel|render|assemble|verify`.
+[Particle FX](film.md#particle-fx): `film particles FILE --frame N`, `film audit FILE --max-particles N --max-particle-pixels N`, `film particle-cache FILE --preview first.png --expect-source SHA -o NEW.particles.jsonl`.
+
 Use `film check` for `revision_sha256`, `sample` for actor transforms and projections, `audit` for landmark checks, then `frame --frame 0 -o first.png`. After review, `film render CUT --expect-source SHA --preview first.png -o NEW.mp4`; `timeline render PROJECT.vproject` with MP4 output uses the same contract. `film verify FILE.mp4 [--against CUT] [--expect-sha256 HEX]` inspects the AVC index, access units and file hash without decoding. Read-only MCP tool: `film`.
 
 **[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture`.

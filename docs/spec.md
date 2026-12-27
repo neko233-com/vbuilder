@@ -11,6 +11,8 @@ Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
 
 ## Film host contract
 
+Optional `shots[].particles`: [emission, local space and budget contract](film.md#particle-fx). `film particles` and `film audit` are read-only. CLI-only `film particle-cache` writes a `vbuilder.particles/1` JSONL header followed by one frame per line, never GLB geometry.
+
 [`vbuilder.film/1`](film.md) is a non-executable JSON document separate from the pipe language.
 Film revisions cover sheet bytes, evaluated asset revisions and renderer version. Actors reference
 original part names and vertex IDs; shot-local transforms use metres and XYZ degrees. The output

@@ -5,6 +5,10 @@
 
 ## 1. Lifecycle and framing
 
+The read-only `film` tool accepts `{"action":"particles","path":"examples/beacon/beacon.film.json","frame":8}`
+and `{"action":"audit","path":"examples/beacon/beacon.film.json","step":1,"max_particles":144,"max_particle_pixels":200000}`.
+Use `expect_source` to pin the film revision. [Particle-cache export](film.md#particle-fx) is CLI-only.
+
 - Transport: stdin/stdout, UTF-8, one JSON object per line.
 - The server exits 0 cleanly when the client closes stdin (EOF) or sends a blank line.
 - stdout never carries non-JSON noise; diagnostics go elsewhere.

@@ -7,6 +7,42 @@ sheet can sequence many takes, actors and cameras without creating a single
 enormous skeletal clip. The same evaluated pose can be probed numerically, shown
 as a single PNG, or streamed to H.264 MP4.
 
+## Particle FX
+
+[Beacon ignition](../examples/beacon/beacon.film.json) pairs a UV-mapped mechanical prop with a local halo, continuous ions and a world-space spark burst. These are authored CPU effects, not Blender particle import, GPU simulation, mesh collision, lighting or an engine-native asset.
+
+```powershell
+$cli='./build/bin/vbuilder-cli.exe'
+$sheet='examples/beacon/beacon.film.json'
+$check=& $cli film check $sheet --json | ConvertFrom-Json
+if (!$check.ok) { throw $check.message }
+$rev=$check.revision_sha256
+& $cli film particles $sheet --frame 8 --expect-source $rev --json
+& $cli film audit $sheet --step 1 --max-outside 0 --max-particles 144 --max-particle-pixels 200000 --expect-source $rev --json
+if ($LASTEXITCODE) { throw 'Inspect issues' }
+& $cli film frame $sheet --frame 0 --expect-source $rev -o build/first.png --json
+# STOP: independently review this exact frame. Only after acceptance:
+& $cli film particle-cache $sheet --expect-source $rev --preview build/first.png -o build/beacon.particles.jsonl --json
+```
+
+Each shot optionally has up to 32 `particles` emitters. Unknown fields, duplicate IDs and invalid ranges fail check. There are no new pipe operators.
+
+| Field | Contract |
+|---|---|
+| `id`, `seed` | Unique safe ID per shot (1–48 ASCII letters, digits, underscore or dash), integer seed 0..2147483647 (default 1). Identity is (shot, emitter, ordinal); choose different seeds to decorrelate emitters. |
+| `start`, `end`, `life` | Inclusive local emission window (default whole shot); required life 1..3600 output frames. Alive on [birth,birth+life), clipped at cut. |
+| `burst`, `rate` | Integer initial burst 0..2048, stream 0..4096/s; at least one positive. Burst IDs first. Stream k starts at start + floor(k × fps_num / (fps_den × rate)), k from 0. Seek/reel order independent. |
+| `actor`, `bone` | Optional local simulation attached to current actor or its bone. Actor must cover the full conservative lifetime. Without actor: world Z-up metres. Positions follow the anchor including scale; billboard radii stay in world metres. |
+| `position`, `curve`, `disk` | XYZ constant or track sampled **at birth**; linear/smooth/hold as for actors. Uniform local XY disk radius (0..1000 m). |
+| `velocity`, `jitter`, `gravity` | XYZ m/s, radial speed variation 0..1000 m/s, XYZ m/s²; components ±1000. Defaults zero. Analytic p + vt + ½at², in the selected space. |
+| `floor_z`, `bounce` | Optional plane in simulation space, one analytic rebound of the centre then slide. Restitution 0..1 (default 0), nonpositive Z acceleration, all birth positions on/above plane. No mesh collision. |
+| `radius`, `end_radius`, `color`, `end_color`, `alpha`, `end_alpha` | Radius (0,100] m → [0,100] (default .01 → 0); display RGB triples 0..255 (white → same); opacity 0..1 (1 → 0). Linear interpolation at age/life. |
+| `blend` | `add` (default) or `alpha`. Soft discs, far to near, stable ties, opaque mesh depth test without depth writes; before supersample resolve, fades and dissolve. No HDR or premultiplied linear-light guarantee. |
+
+`check` reports emitters and conservative summed live bound ≤2048 per shot. `particles` returns an output frame (default 0) in authored order, with shot layers and composite weights, world centres, radius, display color, opacity, birth frame, projected centre/radius and depth (larger is closer). `audit` reports sampled peaks and their first frames (-1 for zero); `--max-particles` and `--max-particle-pixels` are inclusive. Dissolves sum both layers. Raster work counts clipped enclosing rectangles at **internal** resolution, including overlap and occluded areas; not GPU time. 16,777,216 pixels per layer is a hard safety limit. Offscreen counts only completely missed rectangles, not mesh vertices. Crossing the near plane fails evaluation. Use step 1 for acceptance.
+
+Cache: CLI-only new `.particles.jsonl`, at most 10,000 frames / 128 MiB, gated by film revision, linked reviews and frame-0 PNG receipt. The first line is a `vbuilder.particles/1` header (film SHA, rational fps, frame count, size, samples, space and color); then one `film particles` result per output frame. Verify file SHA-256, header and row order before use. For glTF placement map metres (x,y,z) → (x,z,-y). The GLB does not embed this file; target playback, exposure, scaling and profiling require separate integration.
+
 ## 1. Inspect and prepare
 
 The [mechanical example](agent.md#a-complete-pass-mechanical-test-no-artwork)

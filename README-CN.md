@@ -9,6 +9,8 @@
 
 **[姿态修正与形态键](docs/morph.md)**：`shape.correct` 从指定帧的目标坐标反解局部修正，不改基础网格。可拆分、镜像、转移形态，叠加骨骼驱动与关键帧，烘焙前后按原始编号验证。
 
+**[镜头粒子](docs/film.md#particle-fx)**：支持确定性爆发、连续发射、骨骼挂点与深度遮挡。用 `film particles` 采样，审计峰值和像素预算，首帧评审后导出独立 JSONL 或合成 MP4。
+
 **[多镜头与 MP4](docs/film.md)**：`vbuilder-cli film check|sample|audit` 可按工程版本检查镜头、挂点、骨骼和原始顶点的屏幕位置。用 `film frame` 确认首帧，再用 `film render` 分段输出静音 H.264 MP4。支持精确分数帧率、断点续跑和按镜头复用，不依赖 Blender 或外部编码器。
 
 **[Agent 精确修复](docs/agent.md)**：`vbuilder-cli agent inspect` 获取工程版本，按原始顶点、UV 角点、骨骼与帧号定位，先预演再另存。支持四权重蒙皮、姿态反解、目标拟合和 GLB 逐帧回读。MCP 只开放查看、检查和预演。
