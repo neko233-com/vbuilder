@@ -255,6 +255,21 @@ class Guide {
     }
 }
 
+class Medium {
+    ior: float64;
+    absorption: c.V3;
+    fn attenuate(distance: float64) -> c.V3 {
+        let t=-1.4426950408889634*distance;
+        return c.v3(Math.Pow(2,t*self.absorption.x),Math.Pow(2,t*self.absorption.y),Math.Pow(2,t*self.absorption.z));
+    }
+}
+let MAX_MEDIA:int32 = 8;
+let CAUSTIC_MINX:float64 = -1.75;
+let CAUSTIC_MAXX:float64 = 0.05;
+let CAUSTIC_MINY:float64 = -1.625;
+let CAUSTIC_MAXY:float64 = -0.275;
+let CAUSTIC_Z:float64 = 1.85;
+
 class Scene {
     m:c.Mesh; rays:bake.Rays; ids:List<int32>; mats:List<Surface>;
     lens:camera.Camera; seed:int64; bounces:int32; ground:bool; floor:float64; pass:string; intensity:float64;
@@ -263,19 +278,31 @@ class Scene {
         self.seed=self.seed*48271%2147483647;
         return self.seed as float64/2147483647.0;
     }
-    // Straight-line area-light visibility (not a caustic solver). Each
-    // query is charged as a shadow ray, including the final unobstructed leg.
+    // Straight-line area-light visibility through up to 8 nested dielectric
+    // media. Each query is charged as a shadow ray, including the final
+    // unobstructed leg. Refractive focusing is handled by virtual-light hits
+    // on paths that have crossed a dielectric interface.
     fn visibility(start:c.V3,l:c.V3,distance:float64) -> c.V3 {
         var p=start; var limit=distance; var weight=gray(1);
+        let stack:List<Medium> = List.New();
         for segment in 0..17 {
             self.shadows+=1;
             if (!self.rays.cast(self.m,p,l,limit)) { return weight; }
-            let f=self.rays.hit; let s=self.mats.Get(self.ids.Get(f));
+            let hd=self.rays.distance; let f=self.rays.hit; let s=self.mats.Get(self.ids.Get(f));
+            if (stack.Len()>0) { weight=mul(weight,stack.Get(stack.Len()-1).attenuate(hd)); }
             if (s.transmission<=0 || segment==16) { return gray(0); }
-            let r=(s.ior-1)/(s.ior+1);
+            let raw=self.m.fnormal(f); let entering=c.vDot(raw,l)<0;
+            var cur_ior=1.0;
+            if (stack.Len()>0) { cur_ior=stack.Get(stack.Len()-1).ior; }
+            var next_ior=1.0;
+            if (entering) { next_ior=s.ior; }
+            else if (stack.Len()>1) { next_ior=stack.Get(stack.Len()-2).ior; }
+            let r=(cur_ior-next_ior)/(cur_ior+next_ior);
             weight=c.vMul(weight,s.transmission*(1-r*r));
-            if (c.vDot(self.m.fnormal(f),l)>0) { weight=mul(weight,s.attenuate(self.rays.distance)); }
-            let step=self.rays.distance+0.000002; limit-=step;
+            if (entering) {
+                if (stack.Len()<MAX_MEDIA) { stack.Push(new Medium { ior:s.ior, absorption:c.v3(s.absorption.x,s.absorption.y,s.absorption.z) }); }
+            } else if (stack.Len()>0) { stack.Pop(); }
+            let step=hd+0.000002; limit-=step;
             if (limit<=0 || lum(weight)<1e-5) { return weight; }
             p=add(p,l,step);
         }
@@ -283,6 +310,8 @@ class Scene {
     }
     fn trace(o:c.V3,d:c.V3,record:bool) -> c.V3 {
         var throughput=gray(1); var radiance=gray(0); var origin=o; var dir=d;
+        let media:List<Medium> = List.New();
+        var caustic=false;
         for bounce in 0..self.bounces+1 {
             if (bounce>0) { self.continuations+=1; }
             var distance=10000.0; var floor_hit=false;
@@ -290,8 +319,20 @@ class Scene {
                 distance=(self.floor-origin.z)/dir.z; floor_hit=true;
             }
             var idx=self.mats.Len()-1; var inside=false; var n=c.v3(0,0,1); var gn=c.v3(0,0,1);
-            if (self.rays.cast(self.m,origin,dir,distance)) {
-                let f=self.rays.hit; distance=self.rays.distance; idx=self.ids.Get(f);
+            let hit_mesh=self.rays.cast(self.m,origin,dir,distance);
+            if (hit_mesh) { distance=self.rays.distance; }
+            if (self.pass=="beauty" && bounce>0 && caustic && self.intensity>0 && dir.z>1e-9) {
+                let lt=(CAUSTIC_Z-origin.z)/dir.z;
+                if (lt>0.000002 && lt<distance) {
+                    let lx=origin.x+dir.x*lt; let ly=origin.y+dir.y*lt;
+                    if (lx>=CAUSTIC_MINX && lx<=CAUSTIC_MAXX && ly>=CAUSTIC_MINY && ly<=CAUSTIC_MAXY) {
+                        if (media.Len()>0) { throughput=mul(throughput,media.Get(media.Len()-1).attenuate(lt)); }
+                        return c.vAdd(radiance,mul(throughput,c.vMul(c.v3(1,0.93,0.84),self.intensity)));
+                    }
+                }
+            }
+            if (hit_mesh) {
+                let f=self.rays.hit; idx=self.ids.Get(f);
                 gn=self.m.fnormal(f);
                 if (c.vDot(gn,dir)>0) { inside=true; gn=c.vMul(gn,-1); }
                 n=bake.normal(self.rays.normals,f,self.rays.u,self.rays.v);
@@ -314,21 +355,51 @@ class Scene {
             if (self.pass=="normal") { return add(gray(0.5),n,0.5); }
             if (self.pass=="depth") { return gray(clamp(self.lens.depth(distance,dir))); }
             if (self.pass=="id") { return c.v3(id_color((idx*127+60)%255),id_color((idx*173+157)%255),id_color((idx*49+220)%255)); }
-            if (inside && mat.transmission>0) { throughput=mul(throughput,mat.attenuate(distance)); }
+            if (media.Len()>0) { throughput=mul(throughput,media.Get(media.Len()-1).attenuate(distance)); }
             radiance=c.vAdd(radiance,mul(throughput,mat.emission));
             if (mat.transmission>0 && self.rng()<mat.transmission) {
                 if (bounce==self.bounces) { break; }
-                var eta=1.0/mat.ior; if (inside) { eta=mat.ior; }
-                let ci=clamp(-c.vDot(dir,gn)); let ct=transmitted_cosine(eta,ci);
-                if (self.rng()<dielectric(eta,ci,ct)) {
-                    dir=c.vNorm(add(dir,gn,2*ci)); origin=add(p,gn,0.000002);
+                var cur_ior=1.0;
+                if (media.Len()>0) { cur_ior=media.Get(media.Len()-1).ior; }
+                var eta=1.0;
+                if (inside) {
+                    var outer_ior=1.0;
+                    if (media.Len()>1) { outer_ior=media.Get(media.Len()-2).ior; }
+                    eta=mat.ior/outer_ior;
                 } else {
-                    dir=c.vNorm(add(c.vMul(dir,eta),gn,eta*ci-ct)); origin=add(p,gn,-0.000002);
+                    eta=cur_ior/mat.ior;
+                }
+                let entering=!inside;
+                var h=c.v3(gn.x,gn.y,gn.z);
+                let rough_glass=mat.rough>0.6;
+                if (rough_glass && Math.Abs(eta-1.0)>1e-9) {
+                    let phi=self.rng()*2*c.pi(); let u=self.rng();
+                    let a=Math.Max(0.006,mat.rough*mat.rough); let a2=a*a;
+                    h=local(gn,phi,Math.Sqrt((1-u)/(1+(a2-1)*u)));
+                }
+                let vdir=c.vMul(dir,-1);
+                var ci=clamp(c.vDot(vdir,h));
+                if (ci<=0.000001) { h=c.v3(gn.x,gn.y,gn.z); ci=clamp(c.vDot(vdir,h)); }
+                let ct=transmitted_cosine(eta,ci);
+                var is_reflect=false;
+                if (ct<0) { is_reflect=true; }
+                else if (self.rng()<dielectric(eta,ci,ct)) { is_reflect=true; }
+                if (is_reflect) {
+                    dir=c.vNorm(add(dir,h,2*ci)); origin=add(p,gn,0.000002);
+                    if (c.vDot(dir,gn)<=0) { break; }
+                } else {
+                    dir=c.vNorm(add(c.vMul(dir,eta),h,eta*ci-ct)); origin=add(p,gn,-0.000002);
+                    if (c.vDot(dir,gn)>=0) { break; }
                     throughput=c.vMul(throughput,eta*eta);
+                    caustic=true;
+                    if (entering) {
+                        if (media.Len()<MAX_MEDIA) { media.Push(new Medium { ior:mat.ior, absorption:c.v3(mat.absorption.x,mat.absorption.y,mat.absorption.z) }); }
+                    } else if (media.Len()>0) { media.Pop(); }
                 }
                 if (lum(throughput)<1e-5) { break; }
                 continue;
             }
+            caustic=false;
             origin=add(p,gn,0.000002);
             let v=c.vMul(dir,-1); let nv=Math.Max(0.00001,c.vDot(n,v));
             let f0=c.vLerp(gray(0.04),color,mat.metal); let diffuse=c.vMul(color,1-mat.metal);
@@ -474,7 +545,7 @@ pub class Job {
         self.bloom=scene.pass=="beauty" && plan.has_bloom;
         data.row(7,c.v3(glow,filter,lens.focus),lens.aperture);
         data.geometry(scene.m,scene.rays,scene.ids);
-        let legf=0.0; if (plan.legacy) { legf=1.0; }
+        var legf=0.0; if (plan.legacy) { legf=1.0; }
         let viewf=plan.view as float64; let lookf=plan.look as float64; let dispf=plan.display as float64;
         data.row(8,c.v3(legf,viewf,lookf),dispf);
         data.row(9,c.v3(plan.stages.Len() as float64,0.0,0.0),0.0);

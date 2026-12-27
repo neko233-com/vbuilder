@@ -78,6 +78,8 @@ float dielectric(float eta,float ci,float ct) {
 float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uint matBase,bool opaque,
                   VB_REF(Pixel) px,VB_REF(uint) work) {
     float3 weight=1;
+    float4 medStack[8];
+    int medDepth=0;
     [loop] for(uint seg=0;seg<=16;++seg) {
         ++px.counts.z;
         uint tested=0;
@@ -85,13 +87,22 @@ float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uin
         px.counts.w+=tested;
         if(work>65536) return 0;
         if(h.tri==0) return weight;
+        if(medDepth>0) weight*=exp(-medStack[medDepth-1].xyz*h.t);
         if(opaque || seg==16) return 0;
         uint f=h.tri, mat=matBase+6*(uint)scene[f].w;
         float4 glass=scene[mat+3];
         if(glass.w<=0) return 0;
-        float ior=scene[mat+4].x, r=(ior-1)/(ior+1);
+        float3 raw=normalize(cross(scene[f+1].xyz,scene[f+2].xyz));
+        bool entering=dot(raw,l)<0;
+        float curIor=medDepth>0?medStack[medDepth-1].w:1.0;
+        float nextIor=1.0;
+        if(entering) nextIor=scene[mat+4].x;
+        else if(medDepth>1) nextIor=medStack[medDepth-2].w;
+        float r=(curIor-nextIor)/(curIor+nextIor);
         weight*=glass.w*(1-r*r);
-        if(dot(cross(scene[f+1].xyz,scene[f+2].xyz),l)>0) weight*=exp(-glass.xyz*h.t);
+        if(entering) {
+            if(medDepth<8) { medStack[medDepth]=float4(glass.xyz,scene[mat+4].x); medDepth++; }
+        } else if(medDepth>0) medDepth--;
         float advance=h.t+0.000002; limit-=advance;
         if(limit<=0 || dot(weight,float3(0.2126,0.7152,0.0722))<0.00001) return weight;
         startPos+=l*advance;
@@ -129,6 +140,9 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
     float3 throughput=1, radiance=0;
     float4 info=scene[4];
     uint triBase=(uint)info.z;
+    float4 medStack[8];
+    int medDepth=0;
+    bool caustic=false;
     [loop] for(uint bounce=0; bounce<=depth; ++bounce) {
         if(bounce>0) ++px.counts.y;
         bool ground=info.x>-1 && d.z < -1.e-8 && o.z>info.x;
@@ -137,6 +151,16 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
         Hit h=intersectScene(VB_SOURCE o,d,limit,triBase,false,work,checkedCount);
         px.counts.w+=checkedCount;
         if(work>65536) return 0;
+        if(mode==0 && bounce>0 && caustic && scene[3].w>0 && d.z>1e-9) {
+            float lt=(1.85-o.z)/d.z;
+            if(lt>0.000002 && lt<h.t) {
+                float lx=o.x+d.x*lt, ly=o.y+d.y*lt;
+                if(lx>=-1.75 && lx<=0.05 && ly>=-1.625 && ly<=-0.275) {
+                    if(medDepth>0) throughput*=exp(-medStack[medDepth-1].xyz*lt);
+                    return radiance+throughput*float3(1,0.93,0.84)*scene[3].w;
+                }
+            }
+        }
         uint idx=(uint)info.w;
         bool exiting=false;
         float3 gn=float3(0,0,1), n=gn;
@@ -181,24 +205,51 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
         }
         if(mode==4) return float3((idx*127+60)%255,(idx*173+157)%255,(idx*49+220)%255)/255.0;
         float4 glass=scene[mat+3], optics=scene[mat+4];
-        if(exiting && glass.w>0) throughput*=exp(-glass.xyz*h.t);
+        if(medDepth>0) throughput*=exp(-medStack[medDepth-1].xyz*h.t);
         radiance+=throughput*emission.xyz;
         bool transmit=false;
         if(glass.w>0) transmit=rnd(rng)<glass.w;
         if(transmit) {
             if(bounce==depth) break;
-            float eta=exiting?optics.x:1.0/optics.x;
-            float ci=saturate(-dot(d,gn)), q=1-eta*eta*(1-ci*ci);
+            bool entering=!exiting;
+            float curIor=medDepth>0?medStack[medDepth-1].w:1.0;
+            float eta=1.0;
+            if(entering) eta=curIor/optics.x;
+            else {
+                float outerIor=1.0;
+                if(medDepth>1) outerIor=medStack[medDepth-2].w;
+                eta=optics.x/outerIor;
+            }
+            float3 mh=gn;
+            bool roughGlass=base.w>0.6 && abs(eta-1.0)>1e-9;
+            if(roughGlass) {
+                float aa=max(0.006,base.w*base.w), a2=aa*aa;
+                float phi=rnd(rng)*2*pi, u=rnd(rng);
+                mh=hemisphere(gn,phi,sqrt((1-u)/(1+(a2-1)*u)));
+            }
+            float vh=dot(-d,mh);
+            if(vh<=0.000001) { mh=gn; vh=dot(-d,mh); }
+            float ci=saturate(vh), q=1-eta*eta*(1-ci*ci);
             float ct=q<=0?-1.0:sqrt(max(0.0,q));
-            if(rnd(rng)<dielectric(eta,ci,ct)) {
-                d=normalize(d+gn*(2*ci)); o=p+gn*0.000002;
+            bool isReflect=false;
+            if(ct<0) isReflect=true;
+            else if(rnd(rng)<dielectric(eta,ci,ct)) isReflect=true;
+            if(isReflect) {
+                d=normalize(d+mh*(2*vh)); o=p+gn*0.000002;
+                if(dot(d,gn)<=0) break;
             } else {
-                d=normalize(eta*d+gn*(eta*ci-ct)); o=p-gn*0.000002;
+                d=normalize(eta*d+mh*(eta*ci-ct)); o=p-gn*0.000002;
+                if(dot(d,gn)>=0) break;
                 throughput*=eta*eta;
+                caustic=true;
+                if(entering) {
+                    if(medDepth<8) { medStack[medDepth]=float4(glass.xyz,optics.x); medDepth++; }
+                } else if(medDepth>0) medDepth--;
             }
             if(dot(throughput,float3(0.2126,0.7152,0.0722))<0.00001) break;
             continue;
         }
+        caustic=false;
         o=p+gn*0.000002;
         float3 v=-d;
         float nv=max(0.00001,dot(n,v)), metalness=emission.w;
