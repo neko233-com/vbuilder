@@ -198,6 +198,12 @@ MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","loo
 
 Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
 
+## Curve deformation
+
+`{"op":"mesh.curve_deform","part":"trim","all":true,"points":[[0,0,0],[8,0,15],[22,0,16]],"axis":"z","end_scale":0.7,"turns":0.25}`
+
+Use one standard vertex selector. The full part defines the source axial extent, then the selected vertices blend toward the [curve result](spec.md#curve-deformation) with selection weights. This edits rest positions, not bone or morph channels. Script and Agent accept the same path, scale and roll settings.
+
 ## Adaptive sculpt
 
 `{"op":"mesh.dyntopo","part":"panel","region":{"center":[0,0,2],"radius":6},"edge_length":1,"passes":2,"stroke":{"mode":"raise","strength":0.5,"distance":0.4}}`

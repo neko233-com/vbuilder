@@ -401,6 +401,10 @@ an adjacent quantization cell; verify cross-toolchain equivalence additionally w
 
 `curve_tube`, `nurbs_patch` and `curve_array` evaluate to ordinary triangle meshes. The shared local rational basis is tensorized for patches. Paths invert a sampled arc-length table and parallel-transport the frame rather than choosing a new up vector at each ring. The editable source remains the control net. A `mesh.brush` stroke is instead a simultaneous vertex edit and is stored as a replayable mesh patch.
 
+## Curve deformation
+
+Path arrays copy geometry; `curve_deform` instead moves each existing vertex in a transported orthonormal frame. Both use the same arc-length sampling and reject undefined frames. Studio binds a private copy of the selected mesh for stage preview, then inserts the operation into the named part's modifier stack.
+
 ## Local refinement
 
 `refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. Refinement and its optional brush form one replayable edit.
