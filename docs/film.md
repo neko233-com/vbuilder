@@ -37,6 +37,11 @@ if ($plan.ok) { & $cli film splice cut.sequence.json --expect-source $plan.revis
 - Studio's Render workspace **VSE** button opens the desktop Sequence Editor after `sequence_load(json)`: it draws the frame ruler, sequential lane, muted lane and a seekable playhead; click strips to select, drag either edge handle to trim, and use Split/Mute/Repeat/Copy/Delete/Move buttons with 64-step undo/redo and Copy JSON (`vbuilder.sequence/1` with resolved strips and empty edits). The editor does not decode frames or audio; `film splice` remains the publication path.
 - Up to 1 MiB per sheet, 64 sources, 512 strips, 128 edits, 5M total input frames and 5M output frames, 20M cumulative index scans and 64 GiB cumulative input rechecks.
 
+## Audio and frame decode modules
+
+- `WavAudio.wang` provides deterministic PCM WAV editing and mixing without external codecs: `load_wav`/`save_wav` (8/16/24/32-bit mono/stereo PCM input, 16-bit WAV output), `trim`, `gain`, `fade`, `resample`, `adapt_channels`, `mix` (offset, gain, optional looping), `concat`, `reverse`, `normalize`, `peak`/`rms` and `report` (`vbuilder.wav-audio/1`). File helpers `load_wav_file`/`save_wav_file` use explicit `.wav` paths. Mixing is sidecar audio; MP4 muxing remains silent.
+- `VideoFrames.wang` decodes bounded animated `GIF87a/89a` (global/local palettes, transparency, disposal, interlace, LZW) and uncompressed `BI_RGB` 24/32-bit AVI (`decode_gif`, `decode_avi`, file variants) into RGBA `Video` frames with rational `num/den` rate and per-frame delays. Limits: 2048 px GIF / 4096 px AVI, 4096/8192 frames, 64M pixels and 256 MiB decoded output. This is frame decoding for GIF and uncompressed AVI, not a compressed-H.264 decoder.
+
 ## Animated ink
 
 Inspect [an editable drawing](../examples/ink.film.json) without generating media: `vbuilder-cli film ink examples/ink.film.json --frame 12 --json`. MCP `film` accepts `{"action":"ink","path":"examples/ink.film.json","frame":12}`. The result lists contributing shots in order, local frame, combined fade/dissolve gain, optional paper RGB and visible strokes with effective style, length and sampled [x,y,pressure] points. `film check` lists ink_layers and ink_strokes. Normal film output composites strokes above particles, before shot fades, dissolves and resolution reduction.
