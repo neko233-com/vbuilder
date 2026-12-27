@@ -4,6 +4,7 @@ import "Core.wang" as c;
 import "D3DCompute.wang" as compute;
 import "LookBuffer.wang" as packed;
 import "LookLimits.wang" as limits;
+import "LookCamera.wang" as camera;
 import "TextureBake.wang" as bake;
 import "MaterialGraph.wang" as mg;
 import "EditJson.wang" as j;
@@ -37,7 +38,7 @@ fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
     return !j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
 }
 fn check(q:json) -> string {
-    let bad=j.fields(q,"schema device adapter width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
+    let bad=j.fields(q,"schema device adapter projection fov aperture focus_part focus_offset width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
     if (bad!="") { return bad; }
     if (j.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
     let device=option(q,"device","cpu");
@@ -175,7 +176,7 @@ class Guide {
 
 class Scene {
     m:c.Mesh; rays:bake.Rays; ids:List<int32>; mats:List<Surface>;
-    seed:int64; bounces:int32; ground:bool; floor:float64; pass:string; intensity:float64;
+    lens:camera.Camera; seed:int64; bounces:int32; ground:bool; floor:float64; pass:string; intensity:float64;
     continuations:int32; hits:int32; shadows:int32; guide:Guide;
     fn rng() -> float64 {
         self.seed=self.seed*48271%2147483647;
@@ -201,14 +202,18 @@ class Scene {
             } else if (!floor_hit) {
                 if (record && bounce==0) { self.guide.record(-1,dir,gray(0),0); }
                 if (self.pass!="beauty") { return gray(0); }
-                if (bounce==0) { return c.vLerp(c.v3(0.025,0.036,0.07),c.v3(0.15,0.21,0.34),clamp(origin.z+0.45)); }
+                if (bounce==0) {
+                    var z=origin.z;
+                    if (self.lens.focus>0) { z+=self.lens.distance*dir.z/c.vDot(dir,self.lens.dir); }
+                    return c.vLerp(c.v3(0.025,0.036,0.07),c.v3(0.15,0.21,0.34),clamp(z+0.45));
+                }
                 return c.vAdd(radiance,mul(throughput,sky(dir)));
             }
             let p=add(origin,dir,distance); let mat=self.mats.Get(idx); let color=mat.albedo(p);
             if (record && bounce==0) { self.guide.record(idx,n,color,distance); }
             if (self.pass=="albedo") { return color; }
             if (self.pass=="normal") { return add(gray(0.5),n,0.5); }
-            if (self.pass=="depth") { return gray(clamp((3.9-distance)/1.8)); }
+            if (self.pass=="depth") { return gray(clamp(self.lens.depth(distance,dir))); }
             if (self.pass=="id") { return c.v3(id_color((idx*127+60)%255),id_color((idx*173+157)%255),id_color((idx*49+220)%255)); }
             origin=add(p,gn,0.000002);
             let v=c.vMul(dir,-1); let nv=Math.Max(0.00001,c.vDot(n,v));
@@ -308,7 +313,7 @@ pub fn empty() -> Frame { return new Frame {w:0,h:0,px:Bytes.New(0),error:"",rep
 // A partial buffer is display-only. Publication requires a completed digest.
 pub class Job {
     frame:Frame; active:bool; scene:List<Scene>; hdr:List<c.V3>; settings:json;
-    spp:int32; scale:float64; smooth:bool; side:c.V3; up:c.V3; eye:c.V3; dir:c.V3;
+    spp:int32; smooth:bool;
     gpu:compute.Compute; hardware:bool; done:int32; bloom:bool;
     fn setup_gpu(scene:Scene) -> bool {
         let gpu=self.gpu;
@@ -316,10 +321,11 @@ pub class Job {
         let size=scene.mats.Len();
         let data=packed.create(scene.rays.tree.node_count,scene.m.tcount(),size);
         if (Ptr.IsNull(data.data)) { gpu.error="GPU scene exceeds 128 MiB or allocation failed"; return false; }
-        data.row(0,self.eye,self.scale);
-        data.row(1,self.side,self.frame.w as float64);
-        data.row(2,self.up,self.frame.h as float64);
-        data.row(3,self.dir,scene.intensity);
+        let lens=scene.lens;
+        data.row(0,lens.eye,lens.scale);
+        data.row(1,lens.side,self.frame.w as float64);
+        data.row(2,lens.up,self.frame.h as float64);
+        data.row(3,lens.dir,scene.intensity);
         var floor=scene.floor; if (!scene.ground) { floor= -2; }
         let ground=size-1;
         data.row(4,c.v3(floor,data.materials as float64,data.triangles as float64),ground as float64);
@@ -329,7 +335,7 @@ pub class Job {
         var filter=0.0; if (self.smooth) { filter=1; }
         var glow=0.0; if (scene.pass=="beauty") { glow=num(q,"bloom",0); }
         self.bloom=glow>0;
-        data.row(7,c.v3(glow,filter,0),0);
+        data.row(7,c.v3(glow,filter,lens.focus),lens.aperture);
         data.geometry(scene.m,scene.rays,scene.ids);
         for i in 0..size {
             let mat=scene.mats.Get(i); let row=data.materials+i*3;
@@ -405,13 +411,20 @@ pub class Job {
             let why=self.gpu_pixels(limit,limit<w*h);
             if (why!="") { self.abort(why); return; }
         } else {
+            let lens=scene.lens;
+            let eye=gray(0); let direction=gray(0);
             for i in first..limit {
                 let x=i%w; let y=i/w; var sum=gray(0);
                 for sample in 0..spp {
-                    let u=(x as float64+scene.rng()-w as float64*0.5)*self.scale;
-                    let v=(h as float64*0.5-y as float64-scene.rng())*self.scale;
-                    let eye=add(add(self.eye,self.side,u),self.up,v);
-                    sum=c.vAdd(sum,scene.trace(eye,self.dir,smooth && sample==0));
+                    let u=(x as float64+scene.rng()-w as float64*0.5)*lens.scale;
+                    let v=(h as float64*0.5-y as float64-scene.rng())*lens.scale;
+                    var dx=0.0; var dy=0.0;
+                    if (lens.aperture>0) {
+                        let r=lens.aperture*Math.Sqrt(scene.rng()); let angle=scene.rng()*2*c.pi();
+                        dx=r*Math.Cos(angle); dy=r*Math.Sin(angle);
+                    }
+                    lens.ray(u,v,dx,dy,eye,direction);
+                    sum=c.vAdd(sum,scene.trace(eye,direction,smooth && sample==0));
                     if (scene.rays.exhausted) {
                         self.abort("ray or intersection budget exceeded; reduce samples, geometry or resolution"); return;
                     }
@@ -446,8 +459,7 @@ pub class Job {
     }
 }
 pub fn idle() -> Job {
-    return new Job {gpu:compute.idle(),hardware:false,done:0,bloom:false,frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
-        smooth:false,side:gray(0),up:gray(0),eye:gray(0),dir:gray(0)};
+    return new Job {gpu:compute.idle(),hardware:false,done:0,bloom:false,frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,smooth:false};
 }
 
 pub fn start(parts:List<c.Mesh>,q:json) -> Job {
@@ -473,28 +485,13 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
     }
     if (mesh.tcount()==0) { out.error="empty scene"; return job; }
     let yaw=num(q,"yaw",24)*c.deg2rad(); let pitch=num(q,"pitch",14)*c.deg2rad();
-    let side=c.v3(Math.Cos(yaw),Math.Sin(yaw),0);
-    let back=c.v3(Math.Sin(yaw)*Math.Cos(pitch),-Math.Cos(yaw)*Math.Cos(pitch),Math.Sin(pitch));
-    let up=c.vCross(back,side); let dir=c.vMul(back,-1);
-    let lo=gray(1e30); let hi=gray(-1e30);
-    for i in 0..mesh.vcount() {
-        let p=mesh.pt(i);
-        lo.set(Math.Min(lo.x,p.x),Math.Min(lo.y,p.y),Math.Min(lo.z,p.z));
-        hi.set(Math.Max(hi.x,p.x),Math.Max(hi.y,p.y),Math.Max(hi.z,p.z));
-    }
-    let mid=c.vLerp(lo,hi,0.5); let diagonal=c.vLen(c.vSub(hi,lo));
-    if (!(diagonal>1e-12 && diagonal<1e20)) { out.error="invalid scene size"; return job; }
-    var extent=0.0;
-    for i in 0..mesh.vcount() {
-        let p=c.vMul(c.vSub(mesh.pt(i),mid),1.0/diagonal); mesh.set_pt(i,p);
-        extent=Math.Max(extent,Math.Max(Math.Abs(c.vDot(p,side))*h as float64/w as float64,Math.Abs(c.vDot(p,up))));
-    }
-    let scale=Math.Max(0.00001,extent*2.36)/h as float64;
-    let scene=new Scene {guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
-        ground:(!Json.Has(q,"ground") || j.flag(q,"ground")) && pitch>0,floor:(lo.z-mid.z)/diagonal-0.00005,
+    let lens=camera.fit(mesh,parts,w,h,yaw,pitch,q);
+    if (lens.error!="") { out.error=lens.error; return job; }
+    Json.Set(out.report,"camera",lens.report);
+    let scene=new Scene {lens:lens,guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
+        ground:(!Json.Has(q,"ground") || j.flag(q,"ground")) && pitch>0,floor:lens.floor,
         pass:pass,intensity:num(q,"light",9),continuations:0,hits:0,shadows:0};
-    job.scale=scale; job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
-    job.eye=c.vMul(back,3.0); job.side=side; job.up=up; job.dir=dir;
+    job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
     out.w=w; out.h=h; out.px=Bytes.New(w*h*4);
     let r=out.report; Json.Set(r,"requested_device",Json.FromString(device));
     if (device!="cpu") {
