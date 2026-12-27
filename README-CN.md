@@ -323,7 +323,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 
 - 渲染器是带着色的**软件光栅化器**：正交 Z-up 视图、Gouraud 顶点法线着色 + Blinn-Phong
   式高光、渐变背景。另有独立 CPU / GPU 路径追踪器（`agent look`）。封闭实体可通过[玻璃渲染配置](examples/glass.look.json)实现折射和按厚度吸收；脚本中的 `glass` 仍只是偏色预设。
-- Motion 支持分层片段、局部姿势与双骨 IK，不包含通用曲线编辑器或任意约束栈。
+- Motion 支持分层片段、局部姿势与双骨 IK，并提供桌面 Graph/Dope Sheet 画布（关键帧拖拽、框选、插值与 Bezier 手柄）；任意约束栈仍不在范围内。
   三角形、材质、碰撞、LOD 与帧耗预算仍需在目标游戏中验收。
 - BSP CSG 通过对每个网格做平面分割完成。精确共面接触可能产生碎三角形；做布尔并集时
   用微小 epsilon 让体素略微重叠，独立壳体用 `join`。见 `docs/architecture.md`。

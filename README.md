@@ -374,7 +374,7 @@ verifies GLB structure and sampled character deformation without changing the en
 - The renderer is a shaded **software rasterizer** with orthographic Z-up views, Gouraud
   vertex-normal shading plus a Blinn-Phong-style specular term and a gradient backdrop. It is
   separate from the CPU / GPU path tracer (`agent look`). For refraction and thickness-dependent tint, use [glass look overrides](examples/glass.look.json) on closed solids. The `glass` pipe preset alone is a color preset.
-- Motion supports layered strips and two-bone IK, not a full graph editor or arbitrary constraint stack. Validate asset budgets, physics, LODs and shading in your game.
+- Motion supports layered strips, two-bone IK and a desktop Graph/Dope Sheet canvas (key drag, box select, interpolation and Bezier handle tools); arbitrary constraint stacks remain out of scope. Validate asset budgets, physics, LODs and shading in your game.
 - BSP CSG works by plane splitting on each mesh. Exact coplanar touching faces can produce
   sliver triangles; overlap boolean unions by a small epsilon or use `join` for separate
   shells. See `docs/architecture.md`.

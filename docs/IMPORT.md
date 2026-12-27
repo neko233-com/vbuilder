@@ -83,7 +83,7 @@ missing node or accessor fails instead of producing a silently broken GLB.
   editable timelines and Agent edits: two-bone/chain IK, pose constraints, single-plane `anim.ground`
   contact and spring secondary motion ([ik.md](ik.md), [pose-constraints.md](pose-constraints.md)).
   Curve/Bezier-handle editing, dope-sheet summaries and onion frames are provided by the
-  [CurveEdit](curve-edit.md) data kernel, without a full desktop graph editor UI.
+  [CurveEdit](curve-edit.md) data kernel and the Studio Graph Editor, Dope Sheet and Onion panels.
 - **Rest rotations in the imported hierarchy are ignored** when deriving joint pivots (translations
   only). Non-trivial rest rotations therefore shift pivots slightly; the emitted animation itself is
   still authored in the joint's local space.

@@ -33,7 +33,7 @@ so boolean-then-subdivide needs a quad-friendly retopo step first.
 | UV unwrap | **smart project** (`uv()`): per-face box projection, coplanar islands, shelf packing, glTF `TEXCOORD_0` out | seam-accurate unwrap with stretch relaxation, per-island scaling, UDIM |
 | Texturing / PBR bake | material names only | image textures, PBR, bake to atlas |
 | Rigging / skinning | armature build, weights, GLB skin import/export | IK, constraints, control rigs, morph targets |
-| Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | graph editor, NLA, blend trees |
+| Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | arbitrary constraint stacks, blend trees |
 | Rendering | preview raster (GUI) | path tracing, GI, denoise — out of scope for the pipeline tool |
 | Scene assembly | parts, pipelines, collections in the DSL | instancing, LOD, prefab variants |
 | Scripting / add-ons | `.vbuilder` DSL + MCP + native `.wang` / WASM plugins + 4 bundled Blender-style add-ons (`vbuilder-cli addon`) | Third-party DCC add-ons |
