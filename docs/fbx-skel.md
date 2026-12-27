@@ -7,7 +7,9 @@
 `FbxSkel.wang` 公开：
 
 - `export_error(rig, meshes, skins, take)`：检查骨数/网格数/顶点与三角形总量/权重/曲线与关键帧上限、裁剪与名称长度，返回空串或原因。
-- `export_ascii(rig, meshes, skins, take)`：确定性写出 FBX 7.4.0 文本，内部 Z-up 转 FBX Y-up `(x, z, -y)`；包含 `Objects`（LimbNode、Geometry、Model、Deformer/Cluster、Pose/BindPose、Material、AnimationStack/Layer/CurveNode/Curve）、`Connections`、`Takes`，保留 UV、材质因子、骨架父子、蒙皮权重（规范化为 ≤4 影响）与逐帧 Lcl Translation/Rotation 曲线。fps/loop 作为自定义 AnimationStack 属性及 Takes 元数据写出。
+- `export_ascii_units(rig, meshes, skins, take, meters_per_unit)`：两个 CLI 烘焙入口都传入场景的米/单位，FBX 全局 `UnitScaleFactor` 和 `OriginalUnitScaleFactor` 均写厘米/单位（mm→0.1，cm→1，m→100），不再额外缩放网格、绑定姿势和动画。兼容入口 `export_ascii(rig, meshes, skins, take)` 仍默认米。
+- 文件包含 `Documents` 场景根与活动动作、`References`、`Definitions`；按实际写出的骨骼、网格、蒙皮簇和动作曲线统计对象，避免目标导入器只生成空根节点。网格模型与骨骼同名时保留骨骼路径和几何原名，模型节点加 `mesh_` 前缀，必要时追加数字消歧。
+- 输出 FBX 7.4.0 文本：骨骼带 Skeleton 属性，按 `LimbNode → Cluster → Skin → Geometry` 连线，保留 UV、材质因子、骨架父子、绑定姿势和蒙皮权重（规范化为 ≤4 影响）。内部 Z-up 转 FBX Y-up `(x, z, -y)`；Lcl Translation 为父骨局部静止偏移加动作增量，再做同一轴映射。作者 XYZ 欧拉曲线映射为 FBX XZY 的 `(rx, rz, -ry)`。Takes 时间与 KeyTime 均使用每秒 46,186,158,000 tick，读回报告以秒计，兼容原先直接写秒的子集。fps/loop 另有自定义 AnimationStack 属性及 Takes 元数据。参考 [Blender 的 FBX 簇矩阵写法](https://github.com/blender/blender/blob/v4.5.0/scripts/addons_core/io_scene_fbx/export_fbx_bin.py#L1721-L1731) 与 [坐标及帧率表](https://github.com/blender/blender/blob/v4.5.0/scripts/addons_core/io_scene_fbx/fbx_utils.py#L93-L142)。
 - `validate_as_text(text)` / `parse_subset(text)` / `import_subset(text)`：有界读回导出子集，返回版本、计数（模型/骨骼/网格/材质/簇/曲线/关键帧/UV/动作）、关节层级、权重范围与错误列表；可用于回读校验与导入摘要。
 - `loss_report(rig, meshes, take)`：返回 `vbuilder.fbx.loss/1` 实例损失报告，包含 `ok: true`、`fields`（每项状态为 `retained`/`lost`/`unsupported`）、`details`、`retained`/`lost`/`unsupported`、`commands` 与 `counts`/`notes`；保留原有兼容字段 `preserved`/`dropped`/`also_dropped`。
 - `capability_report()`：不依赖具体 rig，返回同样结构（`vbuilder.fbx.loss/1`）的骨骼 FBX 能力/损失报告，供 CLI 与 MCP 复用。
