@@ -4,11 +4,11 @@
 
 状态定义：**done** = 有实现且有对应回归/验收测试；**done(module)** = 纯 Wang 模块 + 原生测试 + 文档已落地，但尚未接入 CLI/GUI 入口（后续批次继续接线）；**partial** = 已有部分实现或仅数据/单路径验证；**skipped** = 按用户明确范围跳过（不虚报为通过）；**missing** = 无实现或无测试。
 
-范围更新（2026-12-27）：用户明确不再验证游戏引擎（Unity / Unreal / BlackEngine）使用，全部跳过；当前验收聚焦对标 Blender 的功能、`.blend` 迁移、CLI/GUI/桌面/发布链与 Windows x64 实机验证。`engine-fixture-report.ps1` 保留为可选探测工具，但不再属于 `release-candidate.ps1` 的必跑套件。
+范围更新（2026-12-27）：用户已确认美术夹具并要求恢复真实引擎验收。VB-189/190 按每台引擎的导入、运行时和独立首帧证据分别判定；下列 Batch 8/9 的跳过是历史记录。
 
 ## 审计统计（本轮补齐后）
 
-- 当前总计：done 260（Batch 7/8/9 关闭 VB-195、P11 深度迁移、VB-102/105 桌面接线；不再有 done(module) 实现缺口），partial 3（仅 macOS arm64 跨平台/发布端实机未测），skipped 2（VB-189/VB-190 游戏引擎运行时验证按用户最新要求跳过，不再作为阻塞项）。
+- 当前总计：done 260（Batch 7/8/9 关闭 VB-195、P11 深度迁移、VB-102/105 桌面接线；不再有 done(module) 实现缺口），partial 5（跨平台与发布 3 项、VB-189/190 三引擎实测 2 项），skipped 0。
 - 本轮新增/补齐模块与测试（均通过原生测试）：
   - 运维基线：`scripts/check-ownership.ps1` + `scripts/ownership-baseline.json`（VB-041/042）；`scripts/test-soak.ps1`（VB-049）。
   - 数据/流程模块：`src/ReimportMerge.wang`（VB-067，8 tests）、`src/ExchangeImport.wang`（VB-069/070，11 tests）、`src/PolyHoles.wang`（VB-075，8 tests）、`src/MultiProps.wang`（VB-094，7 tests）、`src/BranchTopology.wang`（VB-135，7 tests）、`src/PartRebuild.wang`（VB-137，8 tests）、`src/FaceControllers.wang`（VB-153，8 tests）、`src/DeliveryModel.wang`（VB-183，9 tests）、`src/RetopoDraft.wang`（D06，6 tests）、`src/TextureRepair.wang`（H08，7 tests）、`src/AutoKey.wang`（M05，7 tests）、`src/TimeRemap.wang`（M10，8 tests）、`src/QuadView.wang`（VB-102，7 tests）、`src/ViewportCache.wang`（VB-105，9 tests）。
@@ -31,6 +31,6 @@
 
 VB-045 | partial | evidence: scripts/compare-platform-samples.ps1, docs/platforms.md, build/release-fixtures/platform-samples-windows-x64.json | gap: Windows x64 19/19 样例通过；macOS arm64 环境不可用，跨平台基线对比与实机散列仍标记 unverified_environment。
 VB-046 | partial | evidence: scripts/test-release-chain.ps1, docs/platforms.md, build/release-chain/report-windows-x64.json | gap: Windows 自包含发布链 17/17 检查通过、交叉构建路径 18/18；macOS 构建/打包端不可用未验证。
-VB-189 | skipped | evidence: scripts/engine-fixture-report.ps1, scripts/test-engine-handoff.ps1, docs/delivery.md | gap: 按用户最新要求跳过游戏引擎运行时导入验证；保留可选探测脚本，不计入发布候选必跑套件，不声明为通过。
-VB-190 | skipped | evidence: scripts/engine-fixture-report.ps1, docs/delivery.md, scripts/test-character-workflow.ps1 | gap: 按用户最新要求跳过游戏引擎运行时帧捕获验证；CPU 对照不冒充真实运行时，不计入发布候选必跑套件。
-VB-200 | partial | evidence: scripts/release-candidate.ps1, build/release-candidate/windows-x64-batch9-final/report.json, docs/testing.md | gap: Windows x64 Full 模式 12/12 suites 通过（13 passed / 0 failed / 1 untested），游戏引擎（Unity/Unreal/BlackEngine）按用户最新要求全部跳过（3 engines skipped，不计入 untested/failed）；仅 macOS arm64 实机环境不可用，保持 untested。
+VB-189 | partial | evidence: scripts/engine-fixture-report.ps1, scripts/test-engine-handoff.ps1, docs/delivery.md | gap: BlackEngine GLB 与 Unity FBX 的骨架、比例和动作已实测；缺 Unreal 实机导入。
+VB-190 | partial | evidence: scripts/engine-fixture-report.ps1, docs/delivery.md, scripts/test-character-workflow.ps1 | gap: BlackEngine Vulkan 与 Unity D3D12 Play Mode 的首帧几何对照通过，颜色差异未达阈值；缺 Unreal 实机帧。详见 [测量值和边界](platforms.md#新引擎夹具实测范围)。
+VB-200 | partial | evidence: scripts/release-candidate.ps1, build/release-candidate/windows-x64-batch9-final/report.json, docs/testing.md | gap: Windows x64 Full 模式 12/12 suites 通过（13 passed / 0 failed / 1 untested），旧轮次跳过三引擎；新门禁待齐备三引擎及 macOS arm64 实机证据。

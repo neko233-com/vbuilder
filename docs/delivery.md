@@ -10,6 +10,8 @@
 
 纯工具回归 `pwsh -File scripts/test-editor-core.ps1` 不构建模型、不出图。已通过美术评审的回归资产才可显式执行 `scripts/test-character-workflow.ps1 -ReviewedFixture`，或使用本地相邻引擎仓库执行 `scripts/test-engine-handoff.ps1 -ReviewedFixture`。后者只把未修改的 BlackEngine 模块暂存到 build/，用其 SkinnedMeshDeform 和 Pipeline.RenderOrtho 光栅化，然后比较作者侧、GLB 回读和引擎三方。脚本开关是操作员确认而非自动审批。受控 CPU 机位的差值不代表最终运行时主机、GPU 材质或游戏镜头一致。
 
+真实导入与独立首帧使用 [引擎夹具报告](platforms.md#引擎导入和首帧)：确认评审后执行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -ReviewedFixture`，可附加 `-UnityPipeline` 启动独立 Unity 测试工程的 Play Mode 路径。逐引擎区分已导入、已取得 GPU 帧及完成对照，`-RequireComplete` 会拒绝缺项。轮廓通过与材质色差分开记录。
+
 ## 1. 审计角色 GLB
 
 ```powershell

@@ -45,25 +45,51 @@ Wang 版本号相同不代表具备相同的标准库。此次 Windows 验证使
   ```
   参数：`-Binary`、`-ReportPath`、`-BaselinePath`、`-ToleranceAbs`、`-ToleranceRel`、`-WorkDir`、`-KeepWork`、`-SelfTest`。
 - `scripts/test-release-chain.ps1`：复制已构建的纯 AOT CLI+GUI 到自包含 `release/` 目录并写 `release-manifest.json`，检查体积（≥1 MiB），在隔离工作目录、清空环境（无 `WANG_EXE`/`WANG_HOME`、最小 PATH）中运行 `spec`、`verify`、`eval`+PNG 渲染、`export` GLB+manifest、GUI `--capture` BMP。可用 `-Target` + `-WangExe` 触发 CLI-only 跨构建检查（不联网，编译器缺失记录为 untested）；跨目标二进制不在目标 OS 执行。默认报告 `build/release-chain/release-chain.json`；`-SelfTest` 为 5 项纯 PS 自检。
-- `scripts/engine-fixture-report.ps1`：探测 BlackEngine / Unity / Unreal 的根目录、可执行文件、版本与已有日志，报告默认 `build/release-fixtures/engine-fixtures.json`。仅在通过 `-<Engine>FixtureCommand` 或 `VBUILDER_BLACKENGINE_FIXTURE_CMD` / `VBUILDER_UNITY_FIXTURE_CMD` / `VBUILDER_UNREAL_FIXTURE_CMD` 配置了夹具命令并实际执行成功（exit 0）时才记录 `passed`；仅检测到安装或仅有 CPU/软件适配器一律记录 `untested` / `runtime_verified: false`。执行日志写入 `build/release-fixtures/engine-logs/`；配置的命令失败则脚本以非零退出。`-SelfTest` 为 6 项纯 PS 自检。
-- `scripts/release-candidate.ps1`：发布候选总验收，每套件使用全新空 `VBUILDER_HOME` 与工作目录，报告写入 `build/release-candidate/<run>/report.json`，含 `passed` / `failed` / `untested` / `non_target` 列表与 Windows/macOS 状态；游戏引擎条目按用户范围固定标记 `status=skipped`，不阻塞验收。
-  - `-Mode Full`：完整套件（ownership、build check、Quick/Native/Geometry tiers、studio-cli、desktop-journey、capability docs、hygiene、短 soak、platform report、release chain；可选 `-Rebuild`）。游戏引擎（Unity/Unreal/BlackEngine）验证按用户要求全部跳过，不再调用 engine-fixture-report。
-  - `-Mode Limited`：有界模式，跳过重型 Geometry tier（明确标为 untested），soak 2 轮；`ok` 只表示已执行范围通过，`full_suite_run_complete=false`。
-  - `-Mode SelfTest`：7 项纯 PS 运行器/报告逻辑自检，不执行产品验收。
-  ```powershell
-  # 完整发布候选（在两种目标平台各自执行；需要时加 -Rebuild）
-  pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full
-  # Windows 有界验收（本次运行方式）
-  pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Limited
-  pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode SelfTest
-  ```
+- `scripts/engine-fixture-report.ps1`：见下方「引擎导入和首帧」。不加 `-ReviewedFixture` 只探测，不启动引擎、不执行夹具命令。自检 `-SelfTest` 使用合成输入，不代表引擎实测。
+- `scripts/release-candidate.ps1`：每套件使用全新空 `VBUILDER_HOME` 与工作目录，报告写入 `build/release-candidate/<run>/report.json`，含分项状态及引擎明细。所有模式都不自动批准角色评审。
+  - `-Mode Full`：所有权、构建、Quick/Native/Geometry、工作室与桌面、能力文档、卫生、短 soak、引擎、平台样本和发布链。可附加 `-Rebuild`。未传 `-ReviewedFixture`、缺少引擎或只有部分证据时，引擎套件为 `untested`，**完整验收不通过**。
+  - `-Mode Limited`：不跑 Geometry，soak 两轮；`ok` 只表示没有已执行的检查失败，`full_suite_run_complete=false`。缺项仍计入 `untested`。
+  - `-Mode SelfTest`：只查运行器/报告逻辑。
 
-### 2026-12-27 Windows x64 实测与诚实限制
+### 引擎导入和首帧
+
+```powershell
+pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1
+# 仅在操作者确认回归资产通过美术评审后：
+pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -OnlyEngine blackengine -RequireComplete
+pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -UnityPipeline
+pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixture -UnityPipeline
+```
+
+`-OnlyEngine` 可选 `all`（默认）、`blackengine`、`unity`、`unreal`。脚本在 `build/engine/<run>/<engine>/` 从 `examples/characters/human_180.vbuilder` 重新烘焙 `walk`，不接受旧资产或旧帧。可用 `-Binary`、`-WangExe`、`-BlackEngineRoot`、`-UnityRoot`、`-UnrealRoot` 指定本机工具或引擎。单适配器超时 `-TimeoutSec` 默认 360 秒。
+
+- **BlackEngine**：只读暂存相邻仓库的实际 wang-gltf、Skin、Pipeline、GpuScene 等模块；纯 AOT 消费 GLB，量测关节、材质、根键路径和事件字段，CPU 蒙皮、正交参考。Windows 硬件 Vulkan 可用时再测离屏 `GpuScene.SceneFrame`，以深度补偿的绘制流取得同正交投影。GPU 路径是黑底平面基色、绘制顺序，无深度和灯光；不等于交互游戏或 PBR 渲染。
+- **Unity**：隔离工程用 Editor ModelImporter 导入 FBX，支持旧版 Library/Artifacts + binary2text 和新版 DataStore；后者仅有日志与 ImportResultID 不能排除空模型，须通过 Pipeline 读取实际资产。默认只导入；`-UnityPipeline` 允许在临时工程用官方 `com.unity.pipeline` 1.2.0 包及本地 Unity CLI（实测 1.1.0），进入 [Play Mode](https://docs.unity3d.com/cn/2023.2/Manual/GameView.html)，检查姿态、渲染后端、相机回执。需要有效许可，可能通过 UPM 下载依赖。Unity 7 还从 Editor 内置空白 URP 模板暂存 GraphicsSettings、QualitySettings 和对应渲染资产。旧版 binary2text 路径仅做解析器自检；Play Mode 不代表独立 Player 已构建。
+- **Unreal**：空白内容工程执行 [ImportAssets](https://dev.epicgames.com/documentation/unreal-engine/API/Editor/UnrealEd/UImportAssetsCommandlet)；检查日志和新包内 SkeletalMesh、Skeleton、AnimSequence 注册记录，只读可用指标。NullRHI 不产生游戏帧。只有同时传入 `-UnrealLevel <VBFirst.umap>` 与由操作者独立审核的 `-UnrealLevelSha256 <64位十六进制>` 才启用 `-game` 关卡拍摄。两参数也适用于 `release-candidate.ps1`。只复制该文件到隔离工程，不打开原项目，不把关卡内脚本当作指令；禁止传入来源不明或未经审核的地图，摘要核对不证明内容安全。
+
+UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB、非分区、不含蓝图、流送或外部资产）。只引用首次导入后核对过确切名称的 `/Game/VBuilder/` 内唯一 SkeletalMesh 和 AnimSequence，使用原生 SkeletalMeshActor、AnimationSingleNode，关闭 Playing，SavedPosition=0。唯一自动激活的正交 CameraActor 坐标 (-300,0,90) cm，旋转零、OrthoWidth 136.6667 cm；纯背景、演员朝向匹配固定机位。启动后核查组件、实际 ViewTarget、RHI 和 HighResShot 首帧；证据不足不得宣称运行时通过。
+
+默认报告 `build/release-fixtures/engine-fixtures.json`（可指定 `build/` 下 `-ReportPath`）；启动日志在 `build/release-fixtures/engine-logs/`。分别检查 `import_verified`、`runtime_verified`、`frame_compared`、`missing_metrics`、`status`。失败或超时非零退出；仅有未测时默认 `ok=true, complete=false`，`-RequireComplete` 则非零退出。这里的 `complete` 仅针对所选目标。导入后 GPU 失败可保留导入证据，整体仍失败。
+
+首帧只采样 `walk` 0 秒，640×960、[固定机位](delivery.md)。适配器退出后才由 CLI 从同一场景的 GLB 产生参考帧、像素差及热图。`frame_comparison.within_profile` 表示 MAE ≤1 且 RGB(A) 最大通道差超过 8 的像素 ≤1%；CPU 参考须满足。GPU 以独立 Wang 轮廓 IoU ≥0.95 检查几何（分别按左上角 RGB 容差 4 取背景，拒绝空图及 ≥99% 前景），颜色差值独立保留。通过不代表画风、材质、动态事件派发或游戏主机全部一致。
+
+**接入本地可信适配器**：可用 `-<Engine>FixtureCommand` 或 `VBUILDER_<ENGINE>_FIXTURE_CMD` 替代内置实现。它是从仓库根运行的 pwsh 7 命令，须仅来自已审查的本机配置，不要内嵌口令。适配器读 `VBUILDER_ENGINE_ROOT/EXE/VERSION` 及 `VBUILDER_FIXTURE_WORK/ASSET/CLI`（斜线表示同前缀的不同环境变量）。点入 `scripts/engine-fixture-adapter.ps1`，用实测数据调用 `Write-EngineEvidence -EngineLog <日志> -Imported -Metrics <字典> -Reason <说明>`；真实 GPU 路径还需 `-Runtime -Backend vulkan|metal|d3d12|d3d11 -Frame <PNG>`，CPU 图仅用 `-CpuFrame`。文件路径均相对本次 WORK。指标键为 `height_m`（含挂点，1.75–2.05 m）、`bones`（与烘焙相同）、`materials`（正数）、`root_motion`、`events`（记录具体测量或实际缺失，不编造事件）。不支持的字段填 null，不能宣称全通过。
+
+退出码 0 本身不算通过。父进程核验 `vbuilder.engine-evidence/1` 的随机 nonce、版本、资产 SHA-256、日志和 PNG 摘要。不接受旧回执、路径越界、关联文件变动或 GPU 图与 CPU 图字节相同。适配器本身属于可信代码，这些校验不能鉴别恶意程序伪造的声明。
+
+### 新引擎夹具实测范围
+
+- Windows x64、BlackEngine `v0.3.0-273-gcf805c3`、RTX 5070 Ti：`walk` 实际加载 21 骨、23 材质、1,660 三角形，含挂点高 1.9638 m。根键总路径 0.04 m、净位移 0，未发现事件字段。Vulkan 离屏首帧与 CLI GLB 回读的轮廓 IoU 0.999978，GPU 平涂与参考色差 MAE 29.38（`within_profile=false`）；灯光 CPU 对照 MAE 0.000255。顶部挂点在固定画幅边缘有裁切。
+- BlackEngine 适配驱动的实际 AOT 执行与静态所有权检查分别报告。这次未修改的引擎源码有 113 条、Wang 标准库 4 条所有权诊断，新增驱动无诊断；见 `evidence.metrics.ownership_ok=false`、`check.log`。不据此宣称整个引擎通过了所有权检查。
+- Unity `7000.0.0a21` + 官方 Pipeline 1.2.0 和 Editor 自带 URP 17.7.0：在隔离工程的 D3D12 Play Mode 加载同一动作的 FBX，读回 21 骨、23 个蒙皮渲染器和 4 个材质，Mesh.bounds 合并高 1.9638 m。walk 长 1.1 秒，髋部 Y 键 0.89–0.9 m，AnimationClip 事件数 0。首帧轮廓 IoU 0.960290、色差 MAE 10.1555（`within_profile=false`）。未验证独立 Player。
+- Unreal Editor 在此主机未检测到；仅通过夹具解析自检，未验证真实导入及游戏帧。macOS arm64 本轮未测。
+
+### 2026-12-27 Windows x64 历史记录（引擎适配前）
 
 - `compare-platform-samples.ps1`：19/19 样例通过；报告 `build/release-fixtures/platform-samples-windows-x64.json`，未提供 macOS arm64 基线，`unverified_environment` 明确包含 `macos-arm64`；`-SelfTest` 7/7。
 - `test-release-chain.ps1`：自包含发布链 17/17 检查通过（`build/release-chain/work-windows-final/release/`，含 CLI+GUI 复制、体积、隔离 `spec`/`verify`/`eval` PNG/`export` GLB/`gui` BMP D3D12 截图与 manifest）；`-SelfTest` 5/5。
 - `engine-fixture-report.ps1`：检测到 BlackEngine 根 `../BlackEngine`（git `v0.3.0-273-gcf805c3`，无夹具命令）与 Unity `7000.0.0a21_b2c0d9d3a6f3`（`C:/Program Files/Unity/Hub/Editor/7000.0.0a21/Editor/Unity.exe`）；Unreal 未检测到。三者均为 `untested`、`runtime_verified=false`；未伪造真实引擎通过。`-SelfTest` 6/6。
 - `release-candidate.ps1 -Mode Limited`：`ok=true`、`full_suite_run_complete=false`；12 个已执行套件全部通过，`tier_geometry` 因 Limited 跳过为 untested；`passed` 含 `platform:windows-x64`，`untested` 含 `platform:macos-arm64` 与 `engine:blackengine/unity/unreal:runtime:untested`，`non_target` 为 `platform:linux-x64`、`platform:linux-arm64`。
-- 未验证/非目标：macOS arm64 实机运行与 GUI/Metal 验收、Linux（不构建、不发布、不验证）；游戏引擎（VB-189/190）按用户最新要求跳过，不阻塞发布候选。跨构建成功不等于目标平台验收通过。
-- Batch 8（2026-12-27，Blender 对标验证范围）：`release-candidate.ps1 -Mode Full` 在当前脚本下执行 12/12 套件通过（`passed=13` 含 Windows 平台项、`failed=0`、`untested=1` 仅 `platform:macos-arm64`、`non_target=2` Linux；Unity/Unreal/BlackEngine 三项 `status=skipped`，不阻塞验收），报告 `build/release-candidate/windows-x64-batch8-final/report.json`。真实 Blender 5.4 工程 `.blend` 导入/原生工程检查构建、Blender 能力表与测试证据见 [testing.md](testing.md) 与 [blend.md](blend.md)。
+- 未验证/非目标：macOS arm64 实机运行与 GUI/Metal 验收、Linux（不构建、不发布、不验证）；当时跳过游戏引擎（VB-189/190）；新门禁见上。跨构建成功不等于目标平台验收通过。
+- Batch 8（2026-12-27，Blender 对标验证范围）：`release-candidate.ps1 -Mode Full` 使用当时脚本执行 12/12 套件通过（`passed=13` 含 Windows 平台项、`failed=0`、`untested=1` 仅 `platform:macos-arm64`、`non_target=2` Linux；Unity/Unreal/BlackEngine 三项 `status=skipped`，不阻塞验收），报告 `build/release-candidate/windows-x64-batch8-final/report.json`。真实 Blender 5.4 工程 `.blend` 导入/原生工程检查构建、Blender 能力表与测试证据见 [testing.md](testing.md) 与 [blend.md](blend.md)。
 - Batch 9（2026-12-27）：`release-candidate.ps1 -Mode Full`（引擎跳过）Windows x64 12/12 suites 通过（13 passed / 0 failed / 1 untested [macos-arm64] / 2 non-target；engines 3 skipped），报告 `build/release-candidate/windows-x64-batch9-final/report.json`；桌面 QuadView/ViewportCache 接线与 P11 深度 Blender 迁移验证见 [testing.md](testing.md)、[blend.md](blend.md)。

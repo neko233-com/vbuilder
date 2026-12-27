@@ -11,7 +11,7 @@
 
 ## 当前实现进度与审计（2026-12-27 更新）
 
-逐项审计见 [docs/plan-audit.md](docs/plan-audit.md)。2026-12-27 第二轮已把 14 个审计批次模块接入既有 `delivery/assets/geometry/anim/views/viewport/studio` CLI；第三至第八轮完成桌面面板/数据层/引擎预处理/剩余条目收口、压缩 .blend 与原生插件超时监管、跨平台发布夹具，以及 Blender 5.x zstd 压缩块、修改器求值、结构化骨架/权重/形态键/动作、5.x AttributeStorage 与项目摘要性能修复；第九轮完成 VB-102/105 桌面接线（QuadView 四窗格实际绘制/最大化/书签/轴锁与 ViewportCache 逐帧计划/应用统计/捕获 JSON）和 P11 深度迁移（原始内容 Zstd 字典 API、Bevel/Subsurf/Solidify/Smooth/Decimate/Armature 修改器栈、bNodeTree/Principled BSDF 节点材质、rest/pose 线性混合蒙皮、形态键混合、Bezier/quaternion/scale 动作与分层 Action/NLA 静态片段、5.x 全部属性元数据/样本）；真实 Blender 5.4 工程验证通过。按用户最新范围游戏引擎验证全部跳过：当前审计 done 260（无 done(module) 剩余）/ partial 3（仅 macOS arm64 实机未测）/ skipped 2（VB-189/VB-190 游戏引擎运行时验证跳过）。本轮 Windows x64 验证：原生测试 143 个文件 / 841 个用例通过；纯 AOT CLI 与 GUI 构建通过（main 233 modules / 6255 functions / 669 structs，gui 199 modules / 5813 functions / 499 structs）；release-candidate Full（引擎跳过）12/12 suites 通过（13 passed / 0 failed / 1 untested / 2 non-target，engines 3 skipped）；对标 Blender 能力表 38 域（22 native / 9 partial / 7 not-goal）与能力事实审计 173 项一致；CLI 矩阵、LSP、工程/工作室/桌面旅程、Quick/Native/Geometry 分层、所有权基线与仓库卫生通过。**仍有 3 个编号为 partial（macOS arm64 未测）与 2 个 skipped（游戏引擎按要求跳过），本段不代替下方逐项勾选；未实测不勾选。**
+逐项审计见 [docs/plan-audit.md](docs/plan-audit.md)。2026-12-27 第二轮已把 14 个审计批次模块接入既有 `delivery/assets/geometry/anim/views/viewport/studio` CLI；第三至第八轮完成桌面面板/数据层/引擎预处理/剩余条目收口、压缩 .blend 与原生插件超时监管、跨平台发布夹具，以及 Blender 5.x zstd 压缩块、修改器求值、结构化骨架/权重/形态键/动作、5.x AttributeStorage 与项目摘要性能修复；第九轮完成 VB-102/105 桌面接线（QuadView 四窗格实际绘制/最大化/书签/轴锁与 ViewportCache 逐帧计划/应用统计/捕获 JSON）和 P11 深度迁移（原始内容 Zstd 字典 API、Bevel/Subsurf/Solidify/Smooth/Decimate/Armature 修改器栈、bNodeTree/Principled BSDF 节点材质、rest/pose 线性混合蒙皮、形态键混合、Bezier/quaternion/scale 动作与分层 Action/NLA 静态片段、5.x 全部属性元数据/样本）；真实 Blender 5.4 工程验证通过。第九轮历史范围跳过游戏引擎验证：当轮审计 done 260（无 done(module) 剩余）/ partial 3（仅 macOS arm64 实机未测）/ skipped 2（VB-189/VB-190 游戏引擎运行时验证跳过）。当轮 Windows x64 验证：原生测试 143 个文件 / 841 个用例通过；纯 AOT CLI 与 GUI 构建通过（main 233 modules / 6255 functions / 669 structs，gui 199 modules / 5813 functions / 499 structs）；release-candidate Full（引擎跳过）12/12 suites 通过（13 passed / 0 failed / 1 untested / 2 non-target，engines 3 skipped）；对标 Blender 能力表 38 域（22 native / 9 partial / 7 not-goal）与能力事实审计 173 项一致；CLI 矩阵、LSP、工程/工作室/桌面旅程、Quick/Native/Geometry 分层、所有权基线与仓库卫生通过。**当轮有 3 个编号为 partial 与 2 个 skipped，本段不代替下方逐项勾选；未实测不勾选。**
 
 | 工作线 | 已写入的实现和用例 | 仍缺的代表性工作 |
 |---|---|---|
@@ -22,7 +22,7 @@
 | 骨架、动作与交付 | [关节与控制层](docs/rig-edit.md)、[姿势与弹簧](docs/pose-constraints.md)、[时间轴](docs/timeline.md)、[表情控制器](docs/face-controllers.md)、[自动打键](docs/auto-key.md)、[局部时间重映射](docs/time-remap.md)、[静态 LOD、碰撞、预算与交付包](docs/delivery.md)、[共享交付模型](docs/delivery-model.md)、骨骼动画 FBX | 交互式绑定/曲线面板桌面化、动态 LOD 编辑器、真实引擎交接与多对象时间轴 |
 | 扩展与发行 | [文案增量](docs/studio-labels.md)、[静态兼容预览](docs/extensions.md)、[脱敏复现包](docs/repro.md)、分层用例与性能脚本、[可移植工作区](docs/studio.md) | 插件原生挂起超时隔离、升级兼容与跨平台发布夹具、macOS arm64 实测 |
 
-真实引擎、角色审片夹具和 macOS arm64 未执行时保持 open；跨平台与外部验收遵循原授权门禁。
+本轮接入 [IK、Spline IK、分段 B-Bone 与多层动作混合](docs/blend.md)，恢复已评审夹具的三引擎验收。BlackEngine Vulkan 和 Unity D3D12 Play Mode 的实际导入及首帧几何对照通过，颜色差仍超出阈值，Unreal 尚未实测。VB-189/190 保留 partial，详见[引擎报告](docs/platforms.md#新引擎夹具实测范围)。
 
 ## 工作区历史记录（不是本轮验收）
 

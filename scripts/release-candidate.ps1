@@ -6,9 +6,9 @@
   Runs the release-candidate acceptance suites from a fresh per-run work directory and fresh
   empty VBUILDER_HOME per suite: ownership baseline, build check (+ optional -Rebuild),
   Quick/Native/Geometry tiers, studio-cli, desktop-journey, capability docs, repo hygiene,
-  short soak, Blender-parity platform sample report and release chain. Game engine fixture/runtime validation is skipped by user scope.
+  short soak, engine fixtures, platform sample report and release chain.
   Writes build/release-candidate/<run>/report.json with explicit passed/failed/untested/non-target
-  lists plus engine entries marked skipped (game engine validation is out of scope). Modes:
+  lists. Supply -ReviewedFixture only after review to run the engine adapters. Modes:
     Full     - every suite (can take several minutes; includes Geometry tier / all native tests).
     Limited  - bounded mode: same suites except the heavy Geometry tier (marked untested/skipped)
                and a short soak; ok means executed scope passed, not full acceptance.
@@ -22,6 +22,10 @@ param(
     [string]$GuiBinary = '',
     [string]$WangExe = '',
     [switch]$Rebuild,
+    [switch]$ReviewedFixture,
+    [switch]$UnityPipeline,
+    [string]$UnrealLevel = '',
+    [string]$UnrealLevelSha256 = '',
     [string]$RunId = '',
     [string]$BaselinePath = '',
     [int]$SoakIterations = 0,
@@ -35,6 +39,18 @@ $hostOs = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'ot
 $hostArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
 $hostId = "$hostOs-$($hostArch.ToLowerInvariant())"
 $pwshExe = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+if ($hostId -notin @('windows-x64','macos-arm64')) { throw 'Use Windows x64 or macOS arm64.' }
+if ($UnityPipeline -and !$ReviewedFixture) { throw '-UnityPipeline requires -ReviewedFixture.' }
+if ($UnrealLevel -or $UnrealLevelSha256) {
+    if (!$ReviewedFixture -or !$UnrealLevel -or $UnrealLevel -match '^[\\/]{2}' -or $UnrealLevelSha256 -notmatch '^[a-fA-F0-9]{64}$') {
+        throw 'A reviewed level requires -ReviewedFixture, -UnrealLevel and -UnrealLevelSha256.'
+    }
+    $UnrealLevel = (Resolve-Path -LiteralPath $UnrealLevel).Path
+    if ([IO.Path]::GetFileName($UnrealLevel) -cne 'VBFirst.umap' -or
+        (Get-FileHash -LiteralPath $UnrealLevel -Algorithm SHA256).Hash -ne $UnrealLevelSha256) {
+        throw 'Expected the reviewed .umap fixture with its matching digest.'
+    }
+}
 
 function Get-NormalizedPath {
     param([string]$Path, [string]$Root = $repoRoot)
@@ -161,17 +177,49 @@ function Get-LastLinePath {
     }
     return ''
 }
-$fullSuites = @('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'tier_geometry', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'platform_report', 'release_chain')
-$limitedSuites = @('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'platform_report', 'release_chain')
+$fullSuites = @('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'tier_geometry', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'engine_fixture_report', 'platform_report', 'release_chain')
+$limitedSuites = @('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'engine_fixture_report', 'platform_report', 'release_chain')
 
 if ([string]::IsNullOrWhiteSpace($RunId)) {
     $RunId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
 }
-if ($RunId -notmatch '^[A-Za-z0-9._-]+$') { Write-Error "RunId contains unsupported characters: $RunId"; exit 1 }
+if ($RunId -notmatch '^[A-Za-z0-9._-]+$' -or $RunId -in @('.', '..')) { Write-Error "RunId contains unsupported characters: $RunId"; exit 1 }
 $runDir = Join-Path $repoRoot "build/release-candidate/$RunId"
 if (Test-Path -LiteralPath $runDir) {
     $existing = @(Get-ChildItem -LiteralPath $runDir -Force -ErrorAction SilentlyContinue)
     if ($existing.Count -gt 0) { Write-Error "Run directory already exists and is not empty: $runDir"; exit 1 }
+}
+
+function New-UnverifiedEngines {
+    param([string]$Reason)
+    foreach ($name in @('blackengine','unity','unreal')) {
+        [ordered]@{
+            engine = $name; detected = $false; status = 'untested'; import_verified = $false
+            runtime_verified = $false; frame_compared = $false; reason = $Reason
+        }
+    }
+}
+
+function Get-EngineSuiteStatus {
+    param($Report, [int]$ExitCode)
+    if ($ExitCode -ne 0 -or !$Report -or $Report.schema -cne 'vbuilder.engine-fixtures/1' -or
+        $Report.ok -isnot [bool] -or !$Report.ok -or $Report.engines.Count -ne 3 -or $Report.complete -isnot [bool]) {
+        return 'fail'
+    }
+    $incomplete = $false
+    foreach ($name in @('blackengine','unity','unreal')) {
+        $items = @($Report.engines | Where-Object { $_.engine -ceq $name })
+        if ($items.Count -ne 1) { return 'fail' }
+        $row = $items[0]
+        if ($row.status -eq 'untested') { $incomplete = $true; continue }
+        if ($row.status -ne 'passed' -or $row.missing_metrics.Count -gt 0) { return 'fail' }
+        foreach ($flag in @('import_verified','runtime_verified','frame_compared')) {
+            if ($row[$flag] -isnot [bool] -or !$row[$flag]) { return 'fail' }
+        }
+    }
+    if ($incomplete -eq $Report.complete) { return 'fail' }
+    if ($incomplete) { return 'untested' }
+    return 'pass'
 }
 
 if ($Mode -eq 'SelfTest') {
@@ -179,17 +227,24 @@ if ($Mode -eq 'SelfTest') {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     New-Item -ItemType Directory -Force -Path (Join-Path $runDir 'work/empty-home'), (Join-Path $runDir 'reports'), (Join-Path $runDir 'logs') | Out-Null
     $checks = [ordered]@{}
-    $checks['full_plan_has_required_suites'] = (@('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'tier_geometry', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'platform_report', 'release_chain') | Where-Object { $fullSuites -notcontains $_ }).Count -eq 0
+    $checks['full_plan_has_required_suites'] = (@('ownership_baseline', 'build_check', 'tier_quick', 'tier_native', 'tier_geometry', 'studio_cli', 'desktop_journey', 'capability_docs', 'hygiene', 'soak', 'engine_fixture_report', 'platform_report', 'release_chain') | Where-Object { $fullSuites -notcontains $_ }).Count -eq 0
     $checks['limited_plan_omits_geometry_only'] = (($limitedSuites -notcontains 'tier_geometry') -and ($fullSuites.Count - $limitedSuites.Count -eq 1) -and (@($limitedSuites | Where-Object { $fullSuites -notcontains $_ }).Count -eq 0))
     $checks['normalized_run_path'] = ((Get-NormalizedPath (Join-Path $runDir 'x') $repoRoot).StartsWith('build/release-candidate/'))
-    $selfEngines = @(
-        [ordered]@{ engine = 'blackengine'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' },
-        [ordered]@{ engine = 'unity'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' },
-        [ordered]@{ engine = 'unreal'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' }
-    )
-    $checks['engine_fixture_suite_omitted_from_full_plan'] = ($fullSuites -notcontains 'engine_fixture_report')
-    $checks['engine_fixture_suite_omitted_from_limited_plan'] = ($limitedSuites -notcontains 'engine_fixture_report')
-    $checks['engine_entries_marked_skipped'] = (@($selfEngines | Where-Object { $_['status'] -ne 'skipped' }).Count -eq 0)
+    $selfEngines = @(New-UnverifiedEngines 'SelfTest mode only')
+    $checks.engine_suite_in_both_plans = ($fullSuites -contains 'engine_fixture_report' -and $limitedSuites -contains 'engine_fixture_report')
+    $checks.engine_entries_unverified = ($selfEngines.Count -eq 3 -and @($selfEngines | Where-Object { $_.status -ne 'untested' -or $_.runtime_verified -or $_.import_verified }).Count -eq 0)
+    $checks.engine_adapters_present = @($selfEngines | Where-Object { !(Test-Path -LiteralPath (Join-Path $PSScriptRoot "invoke-$($_.engine)-fixture.ps1") -PathType Leaf) }).Count -eq 0
+    $sample = @{ schema = 'vbuilder.engine-fixtures/1'; ok = $true; complete = $false; engines = $selfEngines }
+    $checks.incomplete_engines_not_passed = (Get-EngineSuiteStatus $sample 0) -eq 'untested'
+    $sample.complete = $true
+    $checks.false_completion_rejected = (Get-EngineSuiteStatus $sample 0) -eq 'fail'
+    $sample.engines = @(New-UnverifiedEngines 'Synthetic self-check')
+    foreach ($row in $sample.engines) {
+        $row.status = 'passed'; $row.import_verified = $true; $row.runtime_verified = $true; $row.frame_compared = $true
+    }
+    $checks.valid_complete_report = (Get-EngineSuiteStatus $sample 0) -eq 'pass'
+    $sample.engines[1].frame_compared = $false
+    $checks.missing_comparison_rejected = (Get-EngineSuiteStatus $sample 0) -eq 'fail'
     $checks['self_test_work_home_empty'] = (@(Get-ChildItem -LiteralPath (Join-Path $runDir 'work/empty-home') -Force -ErrorAction SilentlyContinue).Count -eq 0)
     $selfTestOk = -not ($checks.Values -contains $false)
     $suiteEntries = [System.Collections.Generic.List[object]]::new()
@@ -233,7 +288,7 @@ if ($Mode -eq 'SelfTest') {
         untested = @($untestedItems)
         non_target = $nonTarget
         summary = [ordered]@{ suites_total = $suiteEntries.Count; suites_passed = $(if ($selfTestOk) { 1 } else { 0 }); suites_failed = $(if ($selfTestOk) { 0 } else { 1 }); suites_untested = $fullSuites.Count; self_test_checks = $checks.Count; self_test_passed = @($checks.Values | Where-Object { $_ }).Count }
-        limits = @('SelfTest validates only runner/report logic; it is not product acceptance.', 'Windows x64/macOS arm64 acceptance remains untested in SelfTest mode; game engine validation is skipped by user scope.')
+        limits = @('SelfTest validates only runner/report logic; it is not product acceptance.', 'Platform and engine acceptance remain untested in SelfTest mode.')
     }
     $reportPath = Join-Path $runDir 'report.json'
     $report | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $reportPath -Encoding utf8
@@ -261,17 +316,14 @@ if (-not [string]::IsNullOrWhiteSpace($BaselinePath)) {
 }
 
 $compilerFull = ''
+if (!$WangExe) { $WangExe = $env:WANG_EXE }
+if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
 if (-not [string]::IsNullOrWhiteSpace($WangExe)) {
     if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $compilerFull = (Resolve-Path -LiteralPath $WangExe).Path }
     else { Write-Error "Wang compiler not found: $WangExe"; exit 1 }
 } else {
-    $compilerCands = @()
-    if ($env:WANG_EXE) { $compilerCands += $env:WANG_EXE }
-    $compilerCands += (Join-Path $repoRoot ('build/wang-toolchain/release/wang' + $exeExt))
-    $compilerCands += (Join-Path $repoRoot ('../wang/target/release/wang' + $exeExt))
-    foreach ($cand in $compilerCands) {
-        if (Test-Path -LiteralPath $cand -PathType Leaf) { $compilerFull = (Resolve-Path -LiteralPath $cand).Path; break }
-    }
+    $cand = Join-Path $repoRoot ('../wang/target/release/wang' + $exeExt)
+    if (Test-Path -LiteralPath $cand -PathType Leaf) { $compilerFull = (Resolve-Path -LiteralPath $cand).Path }
 }
 $compilerVersion = ''
 if ($compilerFull) {
@@ -485,14 +537,29 @@ $sum = if ($j) {
 } else { $null }
 Add-SuiteResult -Name 'soak' -Status $(if ($ok) { 'pass' } else { 'fail' }) -Reason $(if ($ok) { '' } else { "test-soak exit=$($run.result.exit), report parsed=$([bool]$j)" }) -ExitCode $run.result.exit -Ms $run.result.ms -LogRel $run.log -ReportRel $(if ($j) { Get-NormalizedPath $soakReport } else { '' }) -Summary $sum
 
-# 9. game engine validation is skipped by user scope (Blender parity only)
-$engineReportPath = ''
-$enginesForReport = @(
-    [ordered]@{ engine = 'blackengine'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' },
-    [ordered]@{ engine = 'unity'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' },
-    [ordered]@{ engine = 'unreal'; detected = $false; status = 'skipped'; runtime_verified = $false; reason = 'game engine validation skipped by user scope (Blender parity focus)' }
-)
-
+# 9. Keep the engine evidence even when the host is missing or one adapter fails.
+Write-Host '== engine_fixture_report =='
+$engineReportPath = Join-Path $runDir 'reports/engine-fixtures.json'
+$eArgs = @('-Binary', $cliFull, '-ReportPath', $engineReportPath)
+if ($ReviewedFixture) { $eArgs += '-ReviewedFixture' }
+if ($UnityPipeline) { $eArgs += '-UnityPipeline' }
+if ($UnrealLevel) { $eArgs += @('-UnrealLevel', $UnrealLevel, '-UnrealLevelSha256', $UnrealLevelSha256) }
+if ($compilerFull) { $eArgs += @('-WangExe', $compilerFull) }
+$run = Invoke-ScriptCommand -Name 'engine_fixture_report' -ScriptName 'engine-fixture-report.ps1' -ScriptArgs $eArgs -CommandTimeoutSec $TimeoutSec
+$eReport = if (Test-Path -LiteralPath $engineReportPath -PathType Leaf) { ConvertFrom-JsonAny (Get-Content -Raw -LiteralPath $engineReportPath) } else { $null }
+$enginesForReport = @(New-UnverifiedEngines 'No valid fixture report.')
+$engineStatus = Get-EngineSuiteStatus $eReport $run.result.exit
+$engineReason = "Invalid engine report or fixture failure (exit=$($run.result.exit))"
+$engineSummary = $null
+if ($eReport -and $eReport.schema -eq 'vbuilder.engine-fixtures/1' -and $eReport.engines.Count -eq 3) {
+    $enginesForReport = @($eReport.engines)
+    $engineSummary = $eReport.summary
+    if ($engineStatus -eq 'pass') { $engineReason = '' }
+    elseif ($engineStatus -eq 'untested') {
+        $engineReason = 'Incomplete engine evidence: ' + ($eReport.untested -join ', ')
+    }
+}
+Add-SuiteResult -Name 'engine_fixture_report' -Status $engineStatus -Reason $engineReason -ExitCode $run.result.exit -Ms $run.result.ms -LogRel $run.log -ReportRel $(if ($eReport) { Get-NormalizedPath $engineReportPath } else { '' }) -Summary $engineSummary
 # 10. platform sample report
 Write-Host '== platform_report =='
 $platformReportPath = Join-Path $runDir 'reports/platform-samples.json'
@@ -548,8 +615,9 @@ $fullSuiteRunComplete = ($Mode -eq 'Full') -and $ok
 $platforms = [ordered]@{}
 foreach ($target in @('windows-x64', 'macos-arm64')) {
     if ($target -eq $hostId) {
-        $pStatus = if ($failedSuites.Count -gt 0) { 'failed' } else { 'passed' }
+        $pStatus = if ($failedSuites.Count -gt 0) { 'failed' } elseif (!$limited -and $untestedSuites.Count -gt 0) { 'untested' } else { 'passed' }
         $pReason = if ($pStatus -eq 'failed') { "one or more acceptance suites failed on $hostId" }
+                   elseif ($pStatus -eq 'untested') { 'Incomplete Full acceptance: see untested suites.' }
                    elseif ($limited) { 'executed suites passed on host in Limited mode; skipped suites and the other target platform remain untested' }
                    else { 'all suites executed and passed on host; other target platform remains separately listed' }
         $platforms[$target] = [ordered]@{
@@ -591,6 +659,12 @@ foreach ($target in @('windows-x64', 'macos-arm64')) {
     elseif ($st -eq 'failed') { $failedItems.Add("platform:$target") }
     else { $untestedItems.Add("platform:$($target):untested") }
 }
+foreach ($entry in $enginesForReport) {
+    $id = "engine:$($entry.engine)"
+    if ($entry.status -eq 'passed') { $passedItems.Add($id) }
+    elseif ($entry.status -eq 'failed') { $failedItems.Add($id) }
+    else { $untestedItems.Add($id + ':untested') }
+}
 $nonTarget = @($nonTargetRaw | ForEach-Object { "platform:$_" })
 
 $totalSw.Stop()
@@ -625,6 +699,9 @@ $report = [ordered]@{
     invocation = [ordered]@{
         mode = $Mode
         rebuild_requested = [bool]$Rebuild
+        reviewed_fixture = [bool]$ReviewedFixture
+        unity_pipeline = [bool]$UnityPipeline
+        unreal_level_requested = [bool]$UnrealLevel
         baseline_path = $(if ($baselineFull) { Get-NormalizedPath $baselineFull } else { '' })
         soak_iterations = $soakIters
         timeout_sec = $TimeoutSec
@@ -668,17 +745,19 @@ $report = [ordered]@{
         untested_items = $untestedItems.Count
         non_target_items = $nonTarget.Count
         engines_detected = @($enginesForReport | Where-Object { $_['detected'] }).Count
-        engine_runtime_passed = 0
-        engine_runtime_failed = 0
-        engine_runtime_untested = 0
-        engine_runtime_skipped = @($enginesForReport | Where-Object { $_['status'] -eq 'skipped' }).Count
+        engine_imports_verified = @($enginesForReport | Where-Object { $_.import_verified }).Count
+        engine_frames_compared = @($enginesForReport | Where-Object { $_.frame_compared }).Count
+        engine_runtime_passed = @($enginesForReport | Where-Object { $_.status -eq 'passed' }).Count
+        engine_runtime_failed = @($enginesForReport | Where-Object { $_.status -eq 'failed' }).Count
+        engine_runtime_untested = @($enginesForReport | Where-Object { $_.status -eq 'untested' }).Count
+        engine_runtime_skipped = 0
         platform_host_status = $hostPlatformStatus
         soak_iterations = $soakIters
     }
     limits = @(
         'ok in Limited mode means all executed suites passed; skipped suites and full acceptance remain untested.',
         'Only the host platform is executed; macOS arm64 (from Windows) or Windows x64 (from macOS) requires a run on that target and a platform sample baseline diff.',
-        'Game engine validation (Unity/Unreal/BlackEngine fixtures and VB-190 runtime frame comparison) is skipped by user scope; focus is Blender-parity validation.',
+        'Full acceptance requires all three approved engine fixtures and first-frame evidence. Detection, import-only and CPU-only results remain incomplete.',
         'GUI captures here are desktop smoke/journey evidence only.',
         'Linux is a non-target and is never built, released or validated by this runner.'
     )

@@ -1,0 +1,222 @@
+// Staged in build/<run>/driver by scripts/invoke-blackengine-fixture.ps1.
+// Consume the actual single-skin walk GLB through BlackEngine's wang-gltf,
+// Skin and scene pipeline. No vbuilder mesh, animation or raster code here.
+import fs;
+import "../packages/wang-gltf/src/lib.wang" as gltf;
+import "../src/core/Bmath.wang" as bm;
+import "../src/core/Scene.wang" as scene;
+import "../src/render/Skin.wang" as skin;
+import "BlackEngineRuntimeFrame.wang" as frame;
+
+fn read(doc:gltf.Document, buffers:List<bytes>, index:int64, width:int32) -> gltf.AccessorData {
+    let data=gltf.DecodeAccessor(doc,buffers,index);
+    if (!data.Ok) { Panic("BlackEngine accessor: "+data.Error); }
+    Assert(data.Components==width && data.Count>0);
+    for i in 0..data.Values.Len() { Assert(Math.Abs(data.Values.Get(i))<=1e6); }
+    return data;
+}
+
+// Sample the first authored key, not the bind pose. Measure the root path
+// across ALL translation keys: a looping walk can have zero net motion.
+fn pose(text:string,buffers:List<bytes>,out:json) -> skin.Skeleton {
+    // Isolate animation sampling from the original scene and bind data.
+    let doc=gltf.Parse(text);
+    Assert(doc.Ok);
+    let clip=doc.Animations.Get(0);
+    let rig=doc.Skins.Get(0);
+    let n=rig.Joints.Len();
+    Assert(n>0 && rig.Skeleton==0 && clip.Name=="walk" && clip.Channels.Len()>0);
+    let ibm=read(doc,buffers,rig.InverseBindMatrices,16);
+    Assert(ibm.Count==n);
+    let bind=gltf.WorldMatrices(doc);
+    let root=doc.Nodes.Get(0).Name;
+    var motion="no translation keys on "+root;
+    for i in 0..clip.Channels.Len() {
+        let ch=clip.Channels.Get(i);
+        Assert(ch.Sampler>=0 && ch.Sampler<clip.Samplers.Len() && ch.TargetNode>=0 && ch.TargetNode<n);
+        let sampler=clip.Samplers.Get(ch.Sampler as int32);
+        let node=doc.Nodes.Get(ch.TargetNode as int32);
+        Assert(!node.HasMatrix && sampler.Interpolation=="LINEAR");
+        let times=read(doc,buffers,sampler.Input,1);
+        Assert(times.Count>=2 && times.Values.Get(0)==0);
+        for k in 1..times.Count { Assert(times.Values.Get(k)>times.Values.Get(k-1)); }
+        if (ch.TargetPath=="rotation") {
+            let q=read(doc,buffers,sampler.Output,4);
+            Assert(q.Count==times.Count);
+            var norm=0.0;
+            for j in 0..4 { norm+=q.Values.Get(j)*q.Values.Get(j); }
+            Assert(Math.Abs(norm-1)<0.00001);
+            for j in 0..4 { node.Rotation.Set(j,q.Values.Get(j)/Math.Sqrt(norm)); }
+        } else {
+            Assert(ch.TargetPath=="translation");
+            let t=read(doc,buffers,sampler.Output,3);
+            Assert(t.Count==times.Count);
+            for j in 0..3 { node.Translation.Set(j,t.Values.Get(j)); }
+            if (ch.TargetNode==rig.Skeleton) {
+                var path=0.0; var net=0.0;
+                for k in 1..t.Count {
+                    var distance=0.0; net=0.0;
+                    for j in 0..3 {
+                        let p=t.Values.Get(k*3+j);
+                        let d=p-t.Values.Get((k-1)*3+j); distance+=d*d;
+                        let delta=p-t.Values.Get(j); net+=delta*delta;
+                    }
+                    path+=Math.Sqrt(distance);
+                }
+                motion=root+": "+ToString(t.Count)+" translation keys, path_m="+ToString(path)+", net_m="+ToString(Math.Sqrt(net));
+                Json.Set(out,"root_path_m",Json.FromF64(path));
+                Json.Set(out,"root_net_m",Json.FromF64(Math.Sqrt(net)));
+            }
+        }
+    }
+    Json.Set(out,"root_motion",Json.FromString(motion));
+    Json.Set(out,"clip",Json.FromString(clip.Name));
+    Json.Set(out,"channels",Json.FromI64(clip.Channels.Len() as int64));
+    Json.Set(out,"bones",Json.FromI64(n as int64));
+    let world=gltf.WorldMatrices(doc);
+    let skeleton=skin.SkeletonNew();
+    let identity=bm.Mat4Identity();
+    let names=Json.Array();
+    for i in 0..n {
+        Assert(rig.Joints.Get(i)==i);
+        Json.Push(names,Json.FromString(doc.Nodes.Get(i).Name));
+        let inv=bm.Mat4Identity();
+        for j in 0..16 { inv.m.Set(j,ibm.Values.Get(16*i+j)); }
+        let rest=bm.Mat4Mul(new bm.Mat4 {m:bind.Get(i)},inv);
+        for j in 0..16 { Assert(Math.Abs(rest.m.Get(j)-identity.m.Get(j))<0.00001); }
+        let current=new bm.Mat4 {m:world.Get(i)};
+        skeleton.global.Push(current);
+        skeleton.skinning.Push(bm.Mat4Mul(current,inv));
+    }
+    Json.Set(out,"joint_names",names);
+    return skeleton;
+}
+
+fn srgb(v:float64) -> int64 {
+    Assert(v>=0 && v<=1);
+    if (v<=0.0031308) { return Math.Round(255*12.92*v) as int64; }
+    return Math.Round(255*(1.055*Math.Pow(v,1.0/2.4)-0.055)) as int64;
+}
+
+class Stats {
+    low:float64; high:float64; moved:int32; vertices:int32; triangles:int32;
+
+    fn observe(src:scene.Mesh,posed:scene.Mesh) {
+        let n=src.positions.Len()/3;
+        self.vertices+=n; self.triangles+=src.indices.Len()/3;
+        for i in 0..n {
+            let y=src.positions.Get(i*3+1);
+            self.low=Math.Min(self.low,y); self.high=Math.Max(self.high,y);
+            var d=0.0;
+            for k in 0..3 { d+=Math.Abs(posed.positions.Get(3*i+k)-src.positions.Get(3*i+k)); }
+            Assert(d<10);
+            if (d>0.00001) { self.moved+=1; }
+        }
+    }
+}
+
+fn entity(doc:gltf.Document,buffers:List<bytes>,index:int32,sk:skin.Skeleton,stats:Stats) -> scene.Entity {
+    let part=doc.Meshes.Get(index);
+    Assert(part.Primitives.Len()==1);
+    let p=part.Primitives.Get(0);
+    Assert(p.Mode==4 && p.Material>=0 && p.Material<doc.Materials.Len() && p.Targets.Len()==0);
+    let attrs=p.Attributes;
+    Assert(attrs.Has("POSITION") && attrs.Has("NORMAL") && attrs.Has("JOINTS_0") && attrs.Has("WEIGHTS_0"));
+    let v=read(doc,buffers,attrs.Get("POSITION"),3);
+    let norm=read(doc,buffers,attrs.Get("NORMAL"),3);
+    let joints=read(doc,buffers,attrs.Get("JOINTS_0"),4);
+    let w=read(doc,buffers,attrs.Get("WEIGHTS_0"),4);
+    Assert(v.Count==norm.Count && v.Count==joints.Count && v.Count==w.Count);
+    let mesh=new scene.Mesh {positions:v.Values,normals:norm.Values,uvs:List.New(),indices:List.New()};
+    let weights=skin.SkinNew();
+    for i in 0..v.Count {
+        let off=i*4; var sum=0.0;
+        for k in off..off+4 {
+            let id=joints.Values.Get(k);
+            Assert(id>=0 && id<sk.skinning.Len() as float64 && id==Math.Floor(id));
+            Assert(w.Values.Get(k)>=0); sum+=w.Values.Get(k);
+        }
+        Assert(Math.Abs(sum-1)<0.00001);
+        skin.SkinAddVertex(weights,joints.Values.Get(off) as int64,w.Values.Get(off),
+            joints.Values.Get(off+1) as int64,w.Values.Get(off+1),joints.Values.Get(off+2) as int64,w.Values.Get(off+2),
+            joints.Values.Get(off+3) as int64,w.Values.Get(off+3));
+    }
+    if (attrs.Has("TEXCOORD_0")) {
+        let uv=read(doc,buffers,attrs.Get("TEXCOORD_0"),2);
+        Assert(uv.Count==v.Count); mesh.uvs=uv.Values;
+    } else {
+        for i in 0..v.Count { mesh.uvs.Push(0.0); mesh.uvs.Push(0.0); }
+    }
+    if (p.Indices>=0) {
+        let order=gltf.ReadIndices(doc,buffers,p.Indices);
+        Assert(order.Ok); mesh.indices=order.Values;
+        for i in 0..mesh.indices.Len() { Assert(mesh.indices.Get(i)>=0 && mesh.indices.Get(i)<v.Count); }
+    } else {
+        for i in 0..v.Count { mesh.indices.Push(i as int64); }
+    }
+    Assert(mesh.indices.Len()>0 && mesh.indices.Len()%3==0);
+    let posed=skin.SkinnedMeshDeform(skin.SkinnedMeshNew(mesh,weights,sk));
+    stats.observe(mesh,posed);
+    let pbr=doc.Materials.Get(p.Material as int32).Pbr;
+    let c=pbr.BaseColorFactor;
+    Assert(c.Len()==4 && c.Get(3)==1 && pbr.BaseColorTexture<0);
+    let mat=scene.MatSolid(srgb(c.Get(0))*65536+srgb(c.Get(1))*256+srgb(c.Get(2)));
+    mat.roughness=pbr.RoughnessFactor;
+    return scene.EntityNew(index as int64,part.Name,posed,mat);
+}
+
+fn main() {
+    let data=fs.read_byte_buf("input.glb");
+    let out=Json.Object();
+    Json.Set(out,"source_sha256",Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(data))));
+    let glb=gltf.ParseGlb(data);
+    if (!glb.Ok) { Panic("BlackEngine GLB: "+glb.Error); }
+    let doc=glb.Document;
+    Assert(doc.Generator=="vbuilder" && doc.Skins.Len()==1 && doc.Animations.Len()==1);
+    Assert(doc.Buffers.Len()==1 && doc.Buffers.Get(0).Uri=="");
+    let external:List<bytes> = List.New();
+    let resolved=gltf.ResolveBuffers(doc,glb.Bin,external);
+    if (!resolved.Ok) { Panic("BlackEngine buffers: "+resolved.Error); }
+    let sk=pose(glb.Json,resolved.Buffers,out);
+    let meta=Json.Parse(glb.Json);
+    Json.Set(out,"unit_scale",Json.Get(meta,"asset.extras.unit_scale"));
+    var events="no animations[0].extras.events in source; no event dispatch";
+    if (Json.Has(meta,"animations[0].extras.events")) {
+        events=ToString(Json.Len(Json.Get(meta,"animations[0].extras.events")))+" source events; dispatch not tested";
+    }
+    Json.Set(out,"events",Json.FromString(events));
+    let stats=new Stats {low:1e9,high:-1e9,moved:0,vertices:0,triangles:0};
+    let sc=scene.SceneNew();
+    sc.light.casts_shadow=false; sc.light.dir=bm.V3(0.4,-0.55,-0.8);
+    sc.light.intensity=0.38; sc.ambient=0.62;
+    let bones=doc.Skins.Get(0).Joints.Len();
+    Assert(doc.Nodes.Len()==bones+doc.Meshes.Len());
+    let materials=Json.Array();
+    for i in 0..doc.Meshes.Len() {
+        let node=doc.Nodes.Get(bones+i);
+        Assert(node.Skin==0 && node.Mesh==i);
+        scene.SceneAdd(sc,entity(doc,resolved.Buffers,i,sk,stats));
+        let slot=doc.Meshes.Get(i).Primitives.Get(0).Material;
+        let mat=doc.Materials.Get(slot as int32);
+        let item=Json.Object();
+        Json.Set(item,"name",Json.FromString(mat.Name));
+        Json.Set(item,"albedo_rgb",Json.FromI64(sc.entities.Get(i).material.albedo));
+        Json.Set(item,"metallic",Json.FromF64(mat.Pbr.MetallicFactor));
+        Json.Set(item,"roughness",Json.FromF64(mat.Pbr.RoughnessFactor));
+        Json.Push(materials,item);
+    }
+    Assert(stats.moved>0 && stats.triangles==1660 && stats.high>stats.low);
+    Json.Set(out,"height_m",Json.FromF64(stats.high-stats.low));
+    Json.Set(out,"height_basis",Json.FromString("rest bounds including sockets"));
+    Json.Set(out,"materials",Json.FromI64(doc.Materials.Len() as int64));
+    Json.Set(out,"material_bindings",materials);
+    Json.Set(out,"triangles",Json.FromI64(stats.triangles as int64));
+    Json.Set(out,"vertices",Json.FromI64(stats.vertices as int64));
+    Json.Set(out,"moved_vertices",Json.FromI64(stats.moved as int64));
+    Io.Println("BlackEngine imported "+Json.Stringify(out));
+    // A failing GPU submission must not erase the independently completed import.
+    fs.write_text("import.json",Json.Stringify(out));
+    frame.render(sc,out);
+    Io.Println("BlackEngine frame "+Json.Stringify(out));
+    fs.write_text("metrics.json",Json.Stringify(out));
+}

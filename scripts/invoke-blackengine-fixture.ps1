@@ -1,0 +1,126 @@
+#requires -Version 7.0
+# Invoked by engine-fixture-report.ps1 in a separate process for a reviewed GLB.
+# Build only the consumer and its engine modules, never the sibling checkout.
+[CmdletBinding()]
+param()
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/engine-fixture-adapter.ps1"
+if (!$env:VBUILDER_FIXTURE_NONCE -or $env:VBUILDER_FIXTURE_ENGINE -ne 'blackengine' -or
+    !$env:VBUILDER_FIXTURE_WORK -or !$env:VBUILDER_FIXTURE_ASSET) {
+    throw 'Use engine-fixture-report.ps1 -ReviewedFixture.'
+}
+$repo = Split-Path -Parent $PSScriptRoot
+$work = (Resolve-Path -LiteralPath $env:VBUILDER_FIXTURE_WORK).Path
+$inside = [IO.Path]::GetRelativePath((Join-Path $repo 'build'),$work)
+if ([IO.Path]::IsPathRooted($inside) -or $inside -eq '.' -or $inside -match '^\.\.([\\/]|$)') {
+    throw 'BlackEngine staging must stay in build/.'
+}
+$segment = $repo
+foreach ($part in (@('build') + ($inside -split '[\\/]'))) {
+    $segment = Join-Path $segment $part
+    if ((Get-Item -LiteralPath $segment).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw 'Refusing a linked BlackEngine work directory.'
+    }
+}
+$engine = $env:VBUILDER_ENGINE_ROOT
+if (!$engine -or !(Test-Path -LiteralPath (Join-Path $engine 'src/render/Skin.wang') -PathType Leaf)) {
+    Write-EngineEvidence -Reason 'BlackEngine source checkout unavailable.'
+    return
+}
+$engine = (Resolve-Path -LiteralPath $engine).Path
+$ext = if ($IsWindows) { '.exe' } else { '' }
+$wang = $env:WANG_EXE
+if (!$wang -and $IsWindows) { $wang = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
+if (!$wang) { $wang = Join-Path $repo "../wang/target/release/wang$ext" }
+$wang = (Resolve-Path -LiteralPath $wang).Path
+$asset = (Resolve-Path -LiteralPath $env:VBUILDER_FIXTURE_ASSET).Path
+$env:WANG_HOME = Join-Path $work 'wang-home'
+$modules = @('packages/wang-gltf/src/lib.wang')
+foreach ($name in 'Bmath','Scene','Image','Png','Deflate','Texture','TextureAstc','TextureAstcColor',
+                  'TextureAstcWeights','TextureBc','TextureBc7','TextureEtc2') { $modules += "src/core/$name.wang" }
+foreach ($name in 'Pipeline','Skin','Shade','Raster','Shadow','Post') { $modules += "src/render/$name.wang" }
+foreach ($name in 'GpuScene','Device','Vulkan') { $modules += "src/graphics/$name.wang" }
+
+# Legacy upstream modules can build and run in pure AOT but still fail the
+# single-owner checker. Reject driver errors, tool failures, and diagnostics
+# outside the actually staged upstream sources. Preserve the full failed check.
+function Get-ExternalDiagnostics([string]$Check, [int]$Code) {
+    $errors = [regex]::Matches($Check, '(?m)^error:')
+    if ($Code -eq 0 -and !$errors.Count -and $Check -match 'ownership: ok \(single-owner model\)') { return 0 }
+    $summary = [regex]::Match($Check, '(?m)^ownership check failed: (\d+) violation\(s\)')
+    $known = [regex]::Matches($Check, '(?m)^error: \[E_(?:BORROW_WRITE|BORROW_ESCAPE|MOVE_USE)\][^\n]*\n[ \t]+--> (.+\.wang):\d+:\d+\r?$')
+    if ($Code -ne 1 -or $Check -notmatch '(?m)^ok: \d+ module' -or !$summary.Success -or !$known.Count -or
+        $known.Count -ne $errors.Count -or $known.Count -ne [int]$summary.Groups[1].Value) {
+        throw 'BlackEngine checker failed or returned an unknown diagnostic. See check.log.'
+    }
+    foreach ($diagnostic in $known) {
+        $src = $diagnostic.Groups[1].Value
+        if ($src -in @('<wang-stdlib>/baseenc.wang','<wang-stdlib>/stopwatch.wang')) { continue }
+        $rel = [IO.Path]::GetRelativePath($work,$src) -replace '\\','/'
+        if ($rel -notin $modules) { throw "Ownership diagnostic outside BlackEngine: $rel. See check.log." }
+    }
+    Write-Warning "wang check failed: $($known.Count) upstream ownership diagnostics. Testing execution separately; see check.log."
+    return $known.Count
+}
+
+Push-Location -LiteralPath $work
+try {
+    # Do not allow output files or a compiler cache from an earlier adapter run.
+    foreach ($file in 'driver','src','packages','wang.toml','wang-home','bin','input.glb','import.json','metrics.json','cpu.png','frame.png') {
+        if (Test-Path -LiteralPath $file) { throw "Expected a fresh engine work directory; found $file" }
+    }
+    $hashes = [ordered]@{}
+    foreach ($rel in $modules) {
+        $src = Join-Path $engine $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $rel) | Out-Null
+        Copy-Item -LiteralPath $src -Destination $rel
+        $hashes[$rel] = (Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant()
+    }
+    New-Item -ItemType Directory -Path driver | Out-Null
+    foreach ($entry in 'BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
+        Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver
+        $hashes["driver/$entry"] = (Get-FileHash -LiteralPath "driver/$entry").Hash.ToLowerInvariant()
+    }
+    $hashes | ConvertTo-Json | Set-Content -LiteralPath 'sources.json' -Encoding utf8
+    @('[package]','name = "befixture"','version = "0.1.0"','entry = "driver/BlackEngineRuntime.wang"') |
+        Set-Content -LiteralPath 'wang.toml' -Encoding utf8
+    Copy-Item -LiteralPath $asset -Destination 'input.glb'
+    $check = & $wang check driver/BlackEngineRuntime.wang 2>&1 | Out-String
+    $checkCode = $LASTEXITCODE
+    $check | Set-Content -LiteralPath 'check.log' -Encoding utf8
+    $diagnostics = Get-ExternalDiagnostics $check $checkCode
+    & $wang build-bin driver/BlackEngineRuntime.wang --backend native --no-plugins -o bin 2>&1 |
+        Set-Content -LiteralPath 'build.log' -Encoding utf8
+    if ($LASTEXITCODE -or (Get-Content -Raw 'bin/wang.pack.json' | ConvertFrom-Json).target -ne 'bin-aot') {
+        throw "BlackEngine consumer build failed: $(Get-Content -Raw 'build.log')"
+    }
+    $program = Join-Path $work "bin/befixture$ext"
+    & $program 2>&1 | Set-Content -LiteralPath 'runtime.log' -Encoding utf8
+    $rc = $LASTEXITCODE
+    if (!(Test-Path -LiteralPath 'import.json')) { throw "BlackEngine import failed ($rc): $(Get-Content -Raw 'runtime.log')" }
+    $result = if ($rc) { 'import.json' } else { 'metrics.json' }
+    $metrics = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable
+    if ($metrics.source_sha256 -ne (Get-FileHash -LiteralPath $asset).Hash -or $metrics.clip -cne 'walk' -or
+        $metrics.bones -ne 21 -or $metrics.triangles -ne 1660 -or $metrics.moved_vertices -le 0 -or
+        $metrics.materials -le 0 -or $metrics.height_m -lt 1.9 -or $metrics.height_m -gt 2.0 -or
+        $metrics.unit_scale -ne 0.01 -or $metrics.root_path_m -le 0 -or $metrics.root_net_m -gt 0.0001) {
+        throw 'BlackEngine read a different asset or the imported walk fixture changed geometry, rig or scale.'
+    }
+    $metrics.sources_sha256 = (Get-FileHash -LiteralPath 'sources.json').Hash.ToLowerInvariant()
+    $metrics.executable_sha256 = (Get-FileHash -LiteralPath $program).Hash.ToLowerInvariant()
+    $metrics.ownership_ok = ($checkCode -eq 0)
+    $metrics.upstream_ownership_diagnostics = $diagnostics
+    $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
+    if ($rc) {
+        Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason "Imported and skinned; rendering failed ($rc)."
+        throw "BlackEngine frame failed ($rc): $(Get-Content -Raw 'runtime.log')"
+    }
+    $proof = @{ Imported=$true; Metrics=$metrics; EngineLog='runtime.log'; CpuFrame='cpu.png' }
+    if ($metrics.runtime -eq $true) {
+        Write-EngineEvidence @proof -Runtime -Backend 'vulkan' -Frame 'frame.png' -Reason 'BlackEngine Vulkan offscreen scene, CPU skinning; first-frame coverage only, not final PBR or interactive playback.'
+    } else {
+        Write-EngineEvidence @proof -Reason "Imported and skinned by BlackEngine; CPU reference only. $($metrics.reason)"
+    }
+} finally {
+    Pop-Location
+}
