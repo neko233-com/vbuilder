@@ -169,7 +169,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 | 编辑器工具 | 内置 `fmt`、`symbols`、`lsp` + VS Code `.vsix` | 脚本文件 + CLI | 原生完整 DCC |
 | 导出格式 | GLB/glTF（PBR、蒙皮与动画）、BVH 动作、静态 FBX/DAE/USDA/OBJ/STL/PLY；PNG 预览 | GLB、OBJ、STL；PNG 路径追踪渲染 | 丰富网格/动画/UV/贴图格式 |
 | 角色管线 | 128 条内置 clip、**外来骨架**重定向（`anim inject`）、蒙皮+动画 GLB 导出、任意导入 GLB 的 CPU LBS 预览、`anim check` 一致性门禁 | 无——只做静态 CSG | 完整骨骼/IK/约束栈、NLA、形态键 |
-| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光；另有 `agent look` CPU 路径追踪 | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
+| 预览渲染 | 零 GPU CPU Z 缓冲 Gouraud + 高光；另有 `agent look` [CPU / Windows GPU 路径追踪](docs/agent.md#look-and-brush) | CPU 路径追踪（BVH + ACES，`--spp`） | Cycles / EEVEE |
 | 代理接口 | MCP stdio（`spec`、`eval`、`render`、`inspect`、`verify`、`trace`） | CLI / JSON | Python 自动化 |
 
 vbuilder-pipe **不兼容** Bob-Pipe 或 Sculta-Pipe，仅借鉴工作流。`bench/tasks/bob/` 保留了未改动的 Bob MIT 基准脚本（见 `bench/LICENSE.bob`）。单竖线 `|` 会被拒绝并提示使用 `|>`。
@@ -316,7 +316,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 ## 诚实的限制与未验证项
 
 - 渲染器是带着色的**软件光栅化器**：正交 Z-up 视图、Gouraud 顶点法线着色 + Blinn-Phong
-  式高光、渐变背景。另有独立 CPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
+  式高光、渐变背景。另有独立 CPU / Windows GPU 路径追踪器（`agent look`）。不支持透明/折射；`glass`
   材质预设只是着色偏色预设。
 - Motion 支持分层片段、局部姿势与双骨 IK，不包含通用曲线编辑器或任意约束栈。
   三角形、材质、碰撞、LOD 与帧耗预算仍需在目标游戏中验收。

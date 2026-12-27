@@ -1,0 +1,171 @@
+// Win64 D3D11 compute, offscreen. No window, graphics SDK or plugin.
+// COM method numbers: ID3D11Device / ID3D11DeviceContext (d3d11.h),
+// IDXGIFactory1 / IDXGIAdapter1 (dxgi.h). One device and context per job.
+// The only program accepted is our fixed LookKernel; requests are data.
+import os;
+import binary;
+import "MovieFile.wang" as win;
+import "LookKernel.wang" as kernel;
+
+fn slot(o:ptr,k:int32) -> ptr { return Ptr.LoadPtr(Ptr.Add(Ptr.LoadPtr(o),8*k)); }
+fn release(o:ptr) { if (!Ptr.IsNull(o)) { Ptr.CallI32(slot(o,2),o); } }
+fn failed(hr:int64) -> bool { return hr<0 || hr>=2147483648; }
+fn adapter_name(desc:ptr) -> string {
+    let text=Ptr.Alloc(520);
+    let n=Ptr.CallI32(Ptr.Resolve("kernel32.dll","WideCharToMultiByte"),65001,0,desc,-1,text,520,0,0);
+    var name="DXGI hardware"; if (n>0) { name=Ptr.ReadCstr(text); }
+    Ptr.Free(text); return name;
+}
+
+pub class Compute {
+    dxgi:ptr; d3d:ptr; compiler:ptr; device:ptr; ctx:ptr; shader:ptr;
+    constants:ptr; input_view:ptr; output:ptr; output_view:ptr; staging:ptr;
+    scratch:ptr; mapped:bool; adapter:int32; name:string; vram:int64;
+    dispatches:int32; error:string;
+
+    fn accept(hr:int64,where:string) -> bool {
+        if (!failed(hr)) { return true; }
+        self.error=where+" failed (HRESULT "+ToString(hr)+")"; return false;
+    }
+
+    // Reject software adapters (including WARP). Select by dedicated
+    // video memory only among devices able to run Shader Model 5.
+    fn choose(requested:int32) -> bool {
+        let factory_fn=win.proc(self.dxgi,"CreateDXGIFactory1");
+        let create=win.proc(self.d3d,"D3D11CreateDevice");
+        if (Ptr.IsNull(factory_fn) || Ptr.IsNull(create)) { self.error="D3D11 or DXGI unavailable"; return false; }
+        let p=self.scratch; let iid=Crypto.HexDecodeBytes("78ae0a776ff2ba4da829253c83d1b387");
+        for i in 0..4 { Ptr.StoreI32(Ptr.Add(p,4*i),binary.read_le(iid,4*i,4)); }
+        let out=Ptr.Add(p,16);
+        if (!self.accept(Ptr.CallI32(factory_fn,p,out),"CreateDXGIFactory1")) { return false; }
+        let factory=Ptr.LoadPtr(out); let desc=Ptr.Add(p,64);
+        for i in 0..64 {
+            if (failed(Ptr.CallI32(slot(factory,12),factory,i,out))) { break; }
+            let a=Ptr.LoadPtr(out);
+            if ((requested<0 || requested==i) && !failed(Ptr.CallI32(slot(a,10),a,desc))) {
+                let memory=Ptr.LoadI64(Ptr.Add(desc,272));
+                let flags=Ptr.LoadI32(Ptr.Add(desc,304));
+                if (flags/2%2==0 && (self.adapter<0 || memory>self.vram)) {
+                    Ptr.StoreI32(p,0xb000);
+                    let ctx_out=Ptr.Add(p,24);
+                    let hr=Ptr.CallI32(create,a,0,0,0,p,1,7,out,0,ctx_out);
+                    if (!failed(hr)) {
+                        release(self.ctx); release(self.device);
+                        self.device=Ptr.LoadPtr(out); self.ctx=Ptr.LoadPtr(ctx_out);
+                        self.adapter=i; self.name=adapter_name(desc); self.vram=memory;
+                    }
+                }
+            }
+            release(a);
+        }
+        release(factory);
+        if (self.adapter<0) { self.error="no compatible D3D11 hardware adapter for this selection"; return false; }
+        return true;
+    }
+
+    fn compile() -> bool {
+        let compile_fn=win.proc(self.compiler,"D3DCompile");
+        if (Ptr.IsNull(compile_fn)) { self.error="system D3DCompiler_47 unavailable"; return false; }
+        let source=kernel.program(); let code=Ptr.ToCstr(source);
+        let entry=Ptr.ToCstr("traceTile"); let profile=Ptr.ToCstr("cs_5_0");
+        let blob=self.scratch; let msgs=Ptr.Add(blob,8);
+        Ptr.StorePtr(blob,Ptr.Null()); Ptr.StorePtr(msgs,Ptr.Null());
+        let hr=Ptr.CallI32(compile_fn,code,source.AsBytes().Len(),0,0,0,entry,profile,0,0,blob,msgs);
+        Ptr.Free(code); Ptr.Free(entry); Ptr.Free(profile);
+        let log=Ptr.LoadPtr(msgs); let compiled=Ptr.LoadPtr(blob);
+        if (!Ptr.IsNull(log)) {
+            if (failed(hr)) { self.error="D3DCompile: "+Ptr.ReadCstr(Ptr.CallPtr(slot(log,3),log)); }
+            release(log);
+        }
+        if (failed(hr) || Ptr.IsNull(compiled)) {
+            if (self.error=="") { self.error="D3DCompile failed"; }
+            release(compiled); return false;
+        }
+        let data=Ptr.CallPtr(slot(compiled,3),compiled); let size=Ptr.CallI64(slot(compiled,4),compiled);
+        let ok=self.accept(Ptr.CallI32(slot(self.device,18),self.device,data,size,0,blob),"CreateComputeShader");
+        if (ok) { self.shader=Ptr.LoadPtr(blob); }
+        release(compiled); return ok;
+    }
+
+    fn buffer(size:int32,bind:int32,stride:int32,initial:ptr) -> ptr {
+        let p=self.scratch;
+        for i in 0..6 { Ptr.StoreI64(Ptr.Add(p,i*8),0); }
+        Ptr.StoreI32(p,size); Ptr.StoreI32(Ptr.Add(p,8),bind);
+        if (stride>0) {
+            Ptr.StoreI32(Ptr.Add(p,16),0x40); Ptr.StoreI32(Ptr.Add(p,20),stride);
+        }
+        if (bind==0) { Ptr.StoreI32(Ptr.Add(p,4),3); Ptr.StoreI32(Ptr.Add(p,12),131072); }
+        var src=Ptr.Null();
+        if (!Ptr.IsNull(initial)) { src=Ptr.Add(p,24); Ptr.StorePtr(src,initial); }
+        let out=Ptr.Add(p,40);
+        if (!self.accept(Ptr.CallI32(slot(self.device,3),self.device,p,src,out),"CreateBuffer bind="+ToString(bind))) { return Ptr.Null(); }
+        return Ptr.LoadPtr(out);
+    }
+    fn view(resource:ptr,count:int32,method:int32) -> ptr {
+        let p=self.scratch;
+        for i in 0..4 { Ptr.StoreI64(Ptr.Add(p,i*8),0); }
+        // UNKNOWN format, BUFFER dimension, FirstElement=0, no append/counter.
+        Ptr.StoreI32(Ptr.Add(p,4),1); Ptr.StoreI32(Ptr.Add(p,12),count);
+        let out=Ptr.Add(p,32);
+        if (!self.accept(Ptr.CallI32(slot(self.device,method),self.device,resource,p,out),"CreateBufferView")) { return Ptr.Null(); }
+        return Ptr.LoadPtr(out);
+    }
+    pub fn open(requested:int32) -> bool {
+        if (os.platform()!="windows") { self.error="GPU look requires Windows D3D11 hardware"; return false; }
+        self.scratch=Ptr.Alloc(512);
+        if (Ptr.IsNull(self.scratch)) { self.error="D3D11 allocation failed"; return false; }
+        self.dxgi=win.system_dll("dxgi.dll"); self.d3d=win.system_dll("d3d11.dll");
+        if (!self.choose(requested)) { return false; }
+        self.compiler=win.system_dll("d3dcompiler_47.dll");
+        return self.compile();
+    }
+    pub fn upload(data:ptr,entries:int32) -> bool {
+        let src=self.buffer(entries*16,8,16,data);
+        if (Ptr.IsNull(src)) { return false; }
+        self.input_view=self.view(src,entries,7); release(src);
+        if (Ptr.IsNull(self.input_view)) { return false; }
+        self.constants=self.buffer(16,4,0,Ptr.Null()); if (Ptr.IsNull(self.constants)) { return false; }
+        self.output=self.buffer(4096*64,128,64,Ptr.Null()); if (Ptr.IsNull(self.output)) { return false; }
+        self.output_view=self.view(self.output,4096,8); if (Ptr.IsNull(self.output_view)) { return false; }
+        self.staging=self.buffer(4096*64,0,0,Ptr.Null()); if (Ptr.IsNull(self.staging)) { return false; }
+        let p=self.scratch; let ctx=self.ctx;
+        Ptr.CallI32(slot(ctx,69),ctx,self.shader,0,0);
+        Ptr.StorePtr(p,self.input_view); Ptr.CallI32(slot(ctx,67),ctx,0,1,p);
+        Ptr.StorePtr(p,self.output_view); Ptr.CallI32(slot(ctx,68),ctx,0,1,p,0);
+        Ptr.StorePtr(p,self.constants); Ptr.CallI32(slot(ctx,71),ctx,0,1,p);
+        return true;
+    }
+    // Map provides a synchronization point and bounds in-flight work.
+    pub fn dispatch(first:int32,count:int32) -> ptr {
+        if (self.mapped || count<1 || count>4096 || Ptr.IsNull(self.staging)) {
+            self.error="invalid GPU tile"; return Ptr.Null();
+        }
+        let p=self.scratch; let ctx=self.ctx;
+        Ptr.StoreI32(p,first); Ptr.StoreI32(Ptr.Add(p,4),count); Ptr.StoreI64(Ptr.Add(p,8),0);
+        Ptr.CallI32(slot(ctx,48),ctx,self.constants,0,0,p,0,0);
+        Ptr.CallI32(slot(ctx,41),ctx,(count+63)/64,1,1);
+        Ptr.CallI32(slot(ctx,47),ctx,self.staging,self.output);
+        if (!self.accept(Ptr.CallI32(slot(ctx,14),ctx,self.staging,0,1,0,p),"GPU readback")) { return Ptr.Null(); }
+        self.mapped=true; self.dispatches+=1;
+        let data=Ptr.LoadPtr(p);
+        if (Ptr.IsNull(data)) { self.error="GPU returned an empty readback"; }
+        return data;
+    }
+    pub fn unmap() {
+        if (self.mapped) { Ptr.CallI32(slot(self.ctx,15),self.ctx,self.staging,0); self.mapped=false; }
+    }
+    pub fn close() {
+        if (Ptr.IsNull(self.scratch)) { return; }
+        self.unmap();
+        release(self.staging); release(self.output_view); release(self.output);
+        release(self.constants); release(self.input_view); release(self.shader);
+        release(self.ctx); release(self.device);
+        win.close_dll(self.compiler); win.close_dll(self.d3d); win.close_dll(self.dxgi);
+        Ptr.Free(self.scratch); self.scratch=Ptr.Null();
+    }
+}
+pub fn idle() -> Compute {
+    return new Compute {dxgi:Ptr.Null(),d3d:Ptr.Null(),compiler:Ptr.Null(),device:Ptr.Null(),ctx:Ptr.Null(),
+        shader:Ptr.Null(),constants:Ptr.Null(),input_view:Ptr.Null(),output:Ptr.Null(),output_view:Ptr.Null(),
+        staging:Ptr.Null(),scratch:Ptr.Null(),mapped:false,adapter:-1,name:"",vram:0,dispatches:0,error:""};
+}

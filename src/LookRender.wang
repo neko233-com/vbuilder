@@ -1,6 +1,8 @@
-// Finite CPU path integrator. A single normalized, immutable scene is shared
+// Finite CPU / GPU path integrators. A single normalized, immutable scene is shared
 // by camera, shadow and continuation rays. The raster viewport stays independent.
 import "Core.wang" as c;
+import "D3DCompute.wang" as compute;
+import "LookBuffer.wang" as packed;
 import "TextureBake.wang" as bake;
 import "MaterialGraph.wang" as mg;
 import "EditJson.wang" as j;
@@ -34,9 +36,14 @@ fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
     return !j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
 }
 fn check(q:json) -> string {
-    let bad=j.fields(q,"schema width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
+    let bad=j.fields(q,"schema device adapter width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise");
     if (bad!="") { return bad; }
     if (j.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
+    let device=option(q,"device","cpu");
+    if (device!="cpu" && device!="gpu" && device!="auto") { return "expected device cpu, gpu or auto"; }
+    if (Json.Has(q,"adapter") && (device!="gpu" || !j.integer(Json.Get(q,"adapter"),0,63))) {
+        return "adapter requires device gpu and a DXGI index 0..63";
+    }
     let keys=["width","height","samples","bounces","seed"];
     let low=[16,16,1,0,1]; let high=[2048,2048,128,8,2147483646];
     for i in 0..keys.Len() {
@@ -296,11 +303,83 @@ pub class Frame {
 }
 pub fn empty() -> Frame { return new Frame {w:0,h:0,px:Bytes.New(0),error:"",report:Json.Object()}; }
 
-// Same deterministic sample order for headless execution and the desktop.
+// Same deterministic sample order for headless and desktop on a given backend.
 // A partial buffer is display-only. Publication requires a completed digest.
 pub class Job {
     frame:Frame; active:bool; scene:List<Scene>; hdr:List<c.V3>; settings:json;
     spp:int32; scale:float64; smooth:bool; side:c.V3; up:c.V3; eye:c.V3; dir:c.V3;
+    gpu:compute.Compute; hardware:bool;
+    fn setup_gpu(scene:Scene) -> bool {
+        let gpu=self.gpu;
+        if (!gpu.open(j.get_int(self.settings,"adapter",-1))) { return false; }
+        let size=scene.mats.Len();
+        let data=packed.create(scene.rays.tree.node_count,scene.m.tcount(),size);
+        if (Ptr.IsNull(data.data)) { gpu.error="GPU scene exceeds 128 MiB or allocation failed"; return false; }
+        data.row(0,self.eye,self.scale);
+        data.row(1,self.side,self.frame.w as float64);
+        data.row(2,self.up,self.frame.h as float64);
+        data.row(3,self.dir,scene.intensity);
+        var floor=scene.floor; if (!scene.ground) { floor= -2; }
+        let ground=size-1;
+        data.row(4,c.v3(floor,data.materials as float64,data.triangles as float64),ground as float64);
+        data.options(scene.seed,self.spp,scene.bounces,scene.pass);
+        data.geometry(scene.m,scene.rays,scene.ids);
+        for i in 0..size {
+            let mat=scene.mats.Get(i); let row=data.materials+i*3;
+            data.row(row,mat.color,mat.rough); data.row(row+1,mat.emission,mat.metal);
+            var scale=0.0;
+            if (mat.pattern=="checker") { scale= -mat.scale; }
+            else if (mat.pattern=="bands") { scale=mat.scale; }
+            data.row(row+2,mat.tint,scale);
+        }
+        let ok=gpu.upload(data.data,data.entries); data.close(); return ok;
+    }
+    pub fn cancel() {
+        self.gpu.close(); self.active=false; self.hardware=false;
+        self.scene.Clear(); self.hdr.Clear();
+    }
+    fn abort(reason:string) {
+        self.cancel(); self.frame.error=reason; self.frame.w=0; self.frame.h=0; self.frame.px=Bytes.New(0);
+    }
+    fn preview_pixel(i:int32,pixel:c.V3,preview:bool,beauty:bool) {
+        if (preview) {
+            var col=pixel;
+            if (beauty) { col=c.v3(tone(pixel.x),tone(pixel.y),tone(pixel.z)); }
+            let out=self.frame;
+            out.px[i*4]=rgb(col.x); out.px[i*4+1]=rgb(col.y); out.px[i*4+2]=rgb(col.z); out.px[i*4+3]=255;
+        }
+    }
+    fn gpu_pixels(limit:int32,preview:bool) -> string {
+        let scene=self.scene.Get(0);
+        // Limit both threads and samples per dispatch. Counters come
+        // from the shader, including the shadow-ray early-out traversal.
+        while (self.hdr.Len()<limit) {
+            let start=self.hdr.Len(); var n=limit-start;
+            if (n>4096/self.spp) { n=4096/self.spp; }
+            let data=self.gpu.dispatch(start,n);
+            if (Ptr.IsNull(data)) { return self.gpu.error; }
+            for k in 0..n {
+                let p=Ptr.Add(data,k*64);
+                let hits=Ptr.LoadI32(Ptr.Add(p,48)) as int32;
+                let secondary=Ptr.LoadI32(Ptr.Add(p,52)) as int32;
+                let shadows=Ptr.LoadI32(Ptr.Add(p,56)) as int32;
+                let tested=Ptr.LoadI32(Ptr.Add(p,60)) as int32;
+                if (hits>self.spp) { return "GPU traversal budget exceeded or nonfinite radiance"; }
+                scene.rays.rays+=self.spp+secondary+shadows; scene.rays.candidates+=tested;
+                if (scene.rays.rays>12000000 || scene.rays.candidates>120000000) {
+                    return "ray or intersection budget exceeded; reduce samples, geometry or resolution";
+                }
+                scene.hits+=hits; scene.continuations+=secondary; scene.shadows+=shadows;
+                if (self.smooth) {
+                    scene.guide.record(packed.number(p,3) as int32,packed.vector(p,4),packed.vector(p,8),packed.number(p,7));
+                }
+                let pixel=packed.vector(p,0);
+                self.preview_pixel(start+k,pixel,preview,scene.pass=="beauty"); self.hdr.Push(pixel);
+            }
+            self.gpu.unmap();
+        }
+        return "";
+    }
     pub fn progress() -> int32 {
         if (!self.active) { return 0; }
         return self.hdr.Len()*100/(self.frame.w*self.frame.h);
@@ -312,27 +391,27 @@ pub class Job {
         var size=samples/spp; if (size<1) { size=1; }
         var limit=self.hdr.Len()+size; if (limit>w*h) { limit=w*h; }
         let first=self.hdr.Len();
-        for i in first..limit {
-            let x=i%w; let y=i/w; var sum=gray(0);
-            for sample in 0..spp {
-                let u=(x as float64+scene.rng()-w as float64*0.5)*self.scale;
-                let v=(h as float64*0.5-y as float64-scene.rng())*self.scale;
-                let eye=add(add(self.eye,self.side,u),self.up,v);
-                sum=c.vAdd(sum,scene.trace(eye,self.dir,smooth && sample==0));
-                if (scene.rays.exhausted) {
-                    out.error="ray or intersection budget exceeded; reduce samples, geometry or resolution";
-                    self.active=false; self.scene.Clear(); self.hdr.Clear(); out.w=0; out.h=0; out.px=Bytes.New(0); return;
+        if (self.hardware) {
+            let why=self.gpu_pixels(limit,limit<w*h);
+            if (why!="") { self.abort(why); return; }
+        } else {
+            for i in first..limit {
+                let x=i%w; let y=i/w; var sum=gray(0);
+                for sample in 0..spp {
+                    let u=(x as float64+scene.rng()-w as float64*0.5)*self.scale;
+                    let v=(h as float64*0.5-y as float64-scene.rng())*self.scale;
+                    let eye=add(add(self.eye,self.side,u),self.up,v);
+                    sum=c.vAdd(sum,scene.trace(eye,self.dir,smooth && sample==0));
+                    if (scene.rays.exhausted) {
+                        self.abort("ray or intersection budget exceeded; reduce samples, geometry or resolution"); return;
+                    }
                 }
+                let pixel=c.vMul(sum,1.0/spp as float64);
+                self.preview_pixel(i,pixel,limit<w*h,pass=="beauty"); self.hdr.Push(pixel);
             }
-            let pixel=c.vMul(sum,1.0/spp as float64);
-            if (limit<w*h) {
-                var col=c.vMul(pixel,1);
-                if (pass=="beauty") { col.set(tone(pixel.x),tone(pixel.y),tone(pixel.z)); }
-                out.px[i*4]=rgb(col.x); out.px[i*4+1]=rgb(col.y); out.px[i*4+2]=rgb(col.z); out.px[i*4+3]=255;
-            }
-            self.hdr.Push(pixel);
         }
         if (limit<w*h) { return; }
+        if (self.hardware) { Json.Set(out.report,"dispatches",j.idx(self.gpu.dispatches)); self.gpu.close(); }
         if (smooth) {
             self.hdr=scene.guide.filter(self.hdr,w,h,1);
             self.hdr=scene.guide.filter(self.hdr,w,h,2);
@@ -345,11 +424,11 @@ pub class Job {
         Json.Set(r,"camera_samples",j.idx(w*h*spp)); Json.Set(r,"primary_hits",j.idx(scene.hits)); Json.Set(r,"rays",j.idx(scene.rays.rays));
         Json.Set(r,"secondary_rays",j.idx(scene.continuations)); Json.Set(r,"shadow_rays",j.idx(scene.shadows));
         Json.Set(r,"rgba_sha256",Json.FromString(frames.signature(out.px)));
-        self.active=false; self.hdr.Clear(); self.scene.Clear();
+        self.cancel();
     }
 }
 pub fn idle() -> Job {
-    return new Job {frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
+    return new Job {gpu:compute.idle(),hardware:false,frame:empty(),active:false,scene:List.New(),hdr:List.New(),settings:Json.Object(),spp:1,scale:0,
         smooth:false,side:gray(0),up:gray(0),eye:gray(0),dir:gray(0)};
 }
 
@@ -395,6 +474,23 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
     job.scale=scale; job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
     job.eye=c.vMul(back,3.0); job.side=side; job.up=up; job.dir=dir;
     out.w=w; out.h=h; out.px=Bytes.New(w*h*4);
+    let device=option(q,"device","cpu");
+    let r=out.report; Json.Set(r,"requested_device",Json.FromString(device));
+    if (device!="cpu") {
+        job.hardware=job.setup_gpu(scene);
+        if (!job.hardware) {
+            job.gpu.close();
+            if (device=="gpu") { job.abort(job.gpu.error); return job; }
+            Json.Set(r,"fallback_reason",Json.FromString(job.gpu.error));
+        }
+    }
+    if (job.hardware) {
+        Json.Set(r,"device",Json.FromString("gpu")); Json.Set(r,"backend",Json.FromString("d3d11-compute"));
+        Json.Set(r,"adapter",j.idx(job.gpu.adapter)); Json.Set(r,"gpu_name",Json.FromString(job.gpu.name));
+        Json.Set(r,"dedicated_bytes",Json.FromI64(job.gpu.vram));
+    } else {
+        Json.Set(r,"device",Json.FromString("cpu")); Json.Set(r,"backend",Json.FromString("wang-cpu"));
+    }
     job.scene.Push(scene); job.active=true; return job;
 }
 

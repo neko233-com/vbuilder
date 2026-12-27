@@ -1,0 +1,180 @@
+// Static shader data for the Windows compute backend. Camera/scene are
+// immutable across dispatches. Per-pixel RNG makes job slicing irrelevant.
+pub fn program() -> string {
+    return r#"
+StructuredBuffer<float4> scene : register(t0);
+cbuffer Tile : register(b0) { uint firstPixel, tileSize, unused0, unused1; };
+struct Pixel {
+    float4 hdr;       // w = first-sample material, -1 for sky
+    float4 guide;     // normal, depth
+    float4 albedo;
+    uint4 counts;     // primary hits, continuation rays, shadows, candidates
+};
+RWStructuredBuffer<Pixel> result : register(u0);
+static const float pi = 3.14159265359;
+float rnd(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return float(((word >> 22u) ^ word) >> 8u) * (1.0/16777216.0);
+}
+struct Hit { float t; uint tri; float2 uv; };
+Hit intersectScene(float3 o, float3 d, float limit, uint triBase, bool anyHit,
+                   inout uint work, inout uint candidates) {
+    Hit hit; hit.t=limit; hit.tri=0; hit.uv=0;
+    float3 inv = sign(d) / max(abs(d),1e-15) + (float3)(d==0)*1e15;
+    // Pre-order BVH. On a box miss skip the complete subtree, with no
+    // per-thread recursion stack. A leaf points to reordered triangles.
+    uint k=6;
+    [loop] while (k<triBase) {
+        if (++work>65536) return hit;
+        float4 lo=scene[k], hi=scene[k+1];
+        float3 a=(lo.xyz-2e-7-o)*inv, b=(hi.xyz+2e-7-o)*inv;
+        float3 mn=min(a,b), mx=max(a,b);
+        bool overlap=max(max(mn.x,mn.y),max(mn.z,0.0)) <= min(min(mx.x,mx.y),min(mx.z,hit.t));
+        uint num=(uint)hi.w;
+        k=(!overlap && num==0) ? (uint)lo.w : k+2;
+        if (!overlap || num==0) continue;
+        work+=num; if (work>65536) return hit;
+        candidates+=num;
+        uint start=triBase+6*(uint)lo.w;
+        [loop] for(uint i=0; i<num; ++i) {
+            uint f=start+6*i;
+            float3 ab=scene[f+1].xyz, ac=scene[f+2].xyz;
+            float3 p=cross(d,ac); float det=dot(ab,p);
+            if(abs(det)<1e-18) continue;
+            float3 r=o-scene[f].xyz;
+            float u=dot(r,p)/det;
+            if(u < -1e-7 || u>1.0000001) continue;
+            float3 q=cross(r,ab); float v=dot(d,q)/det;
+            if(v < -1e-7 || u+v>1.0000001) continue;
+            float t=dot(ac,q)/det;
+            if(t<=1e-7 || t>hit.t) continue;
+            if(t==hit.t && hit.tri!=0 && scene[f+1].w>=scene[hit.tri+1].w) continue;
+            hit.t=t; hit.tri=f; hit.uv=float2(u,v);
+            if(anyHit) return hit;
+        }
+    }
+    return hit;
+}
+float3 fresnel(float3 f0,float cosine) {
+    float x=1-saturate(cosine);
+    return lerp(f0,1.0,x*x*x*x*x);
+}
+float smith(float cosine,float a2) {
+    return 2*cosine/(cosine+sqrt(a2+(1-a2)*cosine*cosine));
+}
+float3 hemisphere(float3 n,float phi,float z) {
+    float3 up=abs(n.z)>0.95?float3(1,0,0):float3(0,0,1);
+    float3 x=normalize(cross(up,n)), y=cross(n,x);
+    return n*z+sqrt(max(0,1-z*z))*(x*cos(phi)+y*sin(phi));
+}
+float3 sky(float3 d) {
+    float band=0.18+0.42*saturate(0.5+0.5*d.z);
+    float rim=pow(saturate(dot(float3(0.55,0.8,0.23),d)),32)*3.5;
+    return float3(0.58,0.72,1)*band+float3(0.54,0.84,1)*rim;
+}
+float3 trace(float3 o,float3 d,uint depth,uint mode,bool recordGuide,
+             inout uint rng,inout Pixel px,inout uint work) {
+    float3 throughput=1, radiance=0;
+    float4 info=scene[4];
+    uint triBase=(uint)info.z;
+    [loop] for(uint bounce=0; bounce<=depth; ++bounce) {
+        if(bounce>0) ++px.counts.y;
+        bool ground=info.x>-1 && d.z < -1.e-8 && o.z>info.x;
+        float limit=ground?(info.x-o.z)/d.z:10000.0;
+        Hit h=intersectScene(o,d,limit,triBase,false,work,px.counts.w);
+        if(work>65536) return 0;
+        uint idx=(uint)info.w;
+        float3 gn=float3(0,0,1), n=gn;
+        if(h.tri!=0) {
+            uint f=h.tri;
+            idx=(uint)scene[f].w;
+            gn=normalize(cross(scene[f+1].xyz,scene[f+2].xyz));
+            if(dot(gn,d)>0) gn=-gn;
+            n=scene[f+3].xyz*(1-h.uv.x-h.uv.y)+scene[f+4].xyz*h.uv.x+scene[f+5].xyz*h.uv.y;
+            n=dot(n,n)>1e-14?normalize(n):gn;
+            if(dot(n,gn)<0) n=-n;
+            if(dot(n,d)>=-0.00001) n=gn;
+            if(bounce==0) ++px.counts.x;
+        } else if(!ground) {
+            if(bounce==0 && recordGuide) { px.hdr.w=-1; px.guide=float4(d,0); }
+            if(mode!=0) return 0;
+            if(bounce==0) return lerp(float3(0.025,0.036,0.07),float3(0.15,0.21,0.34),saturate(o.z+0.45));
+            return radiance+throughput*sky(d);
+        }
+        float3 p=o+d*h.t;
+        uint mat=(uint)info.y+3*idx;
+        float4 base=scene[mat], emission=scene[mat+1], tint=scene[mat+2];
+        float3 color=base.xyz;
+        if(tint.w<0) {
+            float3 cell=floor(-tint.w*p);
+            if(frac(0.5*(cell.x+cell.y+cell.z))>=0.5) color=tint.xyz;
+        } else if(tint.w>0) color=lerp(color,tint.xyz,0.5+0.5*sin(2*pi*p.z*tint.w));
+        if(bounce==0 && recordGuide) {
+            px.hdr.w=idx; px.guide=float4(n,h.t); px.albedo=float4(color,0);
+        }
+        if(mode==1) return color;
+        if(mode==2) return n*0.5+0.5;
+        if(mode==3) return saturate((3.9-h.t)/1.8);
+        if(mode==4) return float3((idx*127+60)%255,(idx*173+157)%255,(idx*49+220)%255)/255.0;
+        o=p+gn*0.000002;
+        float3 v=-d;
+        float nv=max(0.00001,dot(n,v)), metal=emission.w;
+        float3 f0=lerp(0.04,color,metal), diffuse=color*(1-metal);
+        float alpha=max(0.006,base.w*base.w), a2=alpha*alpha;
+        radiance+=throughput*emission.xyz;
+        float sx=rnd(rng); float sy=rnd(rng);
+        float3 delta=float3(-0.85+(sx-0.5)*1.8,-0.95+(sy-0.5)*1.35,1.85)-o;
+        float r=length(delta); float3 l=delta/r; float nl=dot(n,l);
+        if(nl>0 && dot(gn,l)>0 && scene[3].w>0) {
+            ++px.counts.z;
+            Hit blocker=intersectScene(o,l,r,triBase,true,work,px.counts.w);
+            if(work>65536) return 0;
+            if(blocker.tri==0) {
+                float3 halfDir=normalize(l+v);
+                float nh=saturate(dot(n,halfDir)), t=nh*nh*(a2-1)+1;
+                float3 fr=fresnel(f0,dot(halfDir,v));
+                float spec=a2/(pi*t*t)*smith(nl,a2)*smith(nv,a2)/(4*nl*nv);
+                float3 brdf=diffuse*(1-fr)/pi+fr*spec;
+                radiance+=throughput*float3(1,0.93,0.84)*(scene[3].w*2.43*l.z*nl/(r*r))*brdf;
+            }
+        }
+        if(bounce==depth) break;
+        float chance=0.18+0.8*metal, phi=rnd(rng)*2*pi;
+        float u=rnd(rng);
+        if(rnd(rng)<chance) {
+            float3 halfDir=hemisphere(n,phi,sqrt((1-u)/(1+(a2-1)*u)));
+            float vh=dot(v,halfDir); d+=2*vh*halfDir;
+            float ns=dot(n,d);
+            if(vh<=0 || ns<=0) break;
+            throughput*=fresnel(f0,vh)*(smith(nv,a2)*smith(ns,a2)*vh/(nv*dot(n,halfDir)*chance));
+        } else {
+            d=hemisphere(n,phi,sqrt(1-u));
+            throughput*=diffuse*(1-fresnel(f0,dot(v,normalize(d+v))))/(1-chance);
+        }
+        if(dot(d,gn)<=0 || dot(throughput,float3(0.2126,0.7152,0.0722))<0.00001) break;
+    }
+    return radiance;
+}
+[numthreads(64,1,1)]
+void traceTile(uint3 tid:SV_DispatchThreadID) {
+    if(tid.x>=tileSize) return;
+    uint i=firstPixel+tid.x;
+    float4 eye=scene[0], side=scene[1], up=scene[2];
+    uint4 options=asuint(scene[5]);
+    uint rng=options.x^(i*0x9e3779b9u);
+    uint width=(uint)side.w;
+    Pixel px=(Pixel)0;
+    float3 sum=0;
+    [loop] for(uint s=0; s<options.y; ++s) {
+        float x=(float(i%width)+rnd(rng)-0.5*side.w)*eye.w;
+        float y=(0.5*up.w-float(i/width)-rnd(rng))*eye.w;
+        uint work=0;
+        sum+=trace(eye.xyz+side.xyz*x+up.xyz*y,scene[3].xyz,options.z,options.w,s==0,rng,px,work);
+        if(work>65536 || !all(isfinite(sum))) { px.counts.x=0x7fffffff; break; }
+    }
+    px.hdr.xyz=sum/float(options.y);
+    result[tid.x]=px;
+}
+"#;
+}
