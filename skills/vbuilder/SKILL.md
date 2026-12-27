@@ -11,6 +11,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 - Use `curve_tube` for tapered cables or braids, `curve_array` for repeated meshes along a path and `nurbs_patch` for a closed surface from a U-first point grid. See `examples/curve_studio.vbuilder`.
 - Apply `mesh.brush` with a bounded region or explicit vertex falloffs in a revision-pinned plan. For appearance use `agent look FILE --look FILE.json --dry-run` and inspect `primary_hits` and `rgba_sha256`. Use a new PNG via local `-o` only; MCP takes an inline `look` object and `dry_run:true`. See [fields](../../docs/agent.md#look-and-brush).
+- Use `refine(1,passes=2)` to add resolution without smoothing. In Agent plans choose `mesh.dyntopo` with a selector, positive `edge_length`, 1..5 passes and optional nested brush `stroke`; re-probe IDs after topology changes.
+
 - For loops, consult `agent spec --json` → `loop_tools`. Use `mesh.circle` on closed rims, `mesh.space` on either path type and `mesh.straighten` on open chains. Use exact edge IDs on triangulated caps; dry-run with the current revision first.
 - For requested desktop assistance, `vbuilder-cli gui FILE --capture build/view.bmp --json --ui-map` pairs the screenshot with current controls. Respect `ui_map.modal`, check for truncated selections and recapture after changes. `--agent-panel` is local only. Never treat a copied context as a revision or consent to write.
 

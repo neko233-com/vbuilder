@@ -198,6 +198,12 @@ MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","loo
 
 Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
 
+## Adaptive sculpt
+
+`{"op":"mesh.dyntopo","part":"panel","region":{"center":[0,0,2],"radius":6},"edge_length":1,"passes":2,"stroke":{"mode":"raise","strength":0.5,"distance":0.4}}`
+
+Choose one vertex selector as for `mesh.brush` (including optional explicit `amounts`). Refine edges touching positive influence, then optionally sculpt the refined mesh in the same operation. Put only brush parameters, including symmetry if needed, inside `stroke`. Midpoints inherit averaged influence, interpolated skin and morph deltas, and are locked only if both parents are locked. UVs interpolate per corner. Receipt: `passes` actually performed, `new_vertices`, `output_faces`, `stroke_vertices` (positive influences before mirroring). See [limits](spec.md#local-refinement).
+
 ## Loop tools
 
 Use `agent spec --json` → `loop_tools`. Each example is **one op** inside a normal pinned plan. CLI and MCP dry-run through the same edit path.

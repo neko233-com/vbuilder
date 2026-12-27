@@ -26,6 +26,10 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 ## Guarded mesh revisions
 
+### Local refinement
+
+`mesh |> refine(edge_length, passes=1)` bisects edges longer than the positive threshold (≤1e9 author units). Optional `center=(x,y,z), radius=r` together select vertices inside a sphere: only edges touching selected vertices or their new midpoints split. Each pass retriangulates both sides of a split with a shared midpoint and independent corner UVs. Only edge length can be positional after the mesh. Use 1..5 passes; this is a pass budget, not a guarantee of final edge length. Requires consistent edge winding, at most 250,000 vertices and 500,000 triangles. No edge collapse or smoothing.
+
 ### Paths, array and studio appearance
 
 `mesh |> curve_array(points, count=8, kind="nurbs", degree=auto, weights=[], turns=0)` or `curve_array(mesh, points, count, ...)` makes 2..4097 copies; local +Z follows the tangent, turns are total roll revolutions. At most 1M vertices and 2M triangles. The mesh origin follows the curve; material and corner UVs are copied.

@@ -5,6 +5,8 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+**[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. The Agent edit carries UV seams, skin and morphs through each split.
+
 **[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches and paintable skin weights.
 
 [Surface mapping and numeric QA](docs/surface.md): transfer skin, shape offsets and UVs between
