@@ -12,6 +12,7 @@ import "AgentDoc.wang" as doc;
 import "Flipbook.wang" as flip;
 import "MaterialGraph.wang" as mg;
 import "PbrMaterial.wang" as pm;
+import "ColorPipeline.wang" as color;
 import "EditJson.wang" as j;
 import "DeliveryFrames.wang" as frames;
 import "AgentPublish.wang" as writer;
@@ -43,7 +44,7 @@ fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
     return !j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
 }
 fn check(q:json) -> string {
-    let bad=j.fields(q,"schema device adapter projection fov aperture focus_part focus_offset width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise time");
+    let bad=j.fields(q,"schema device adapter projection fov aperture focus_part focus_offset width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise time color_management compositor");
     if (bad!="") { return bad; }
     if (!flip.valid_time(q)) { return "expected time in seconds 0..86400"; }
     if (j.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
@@ -64,6 +65,8 @@ fn check(q:json) -> string {
     if (!passes.Contains(option(q,"pass","beauty"))) { return "unknown pass"; }
     if (invalid(q,"yaw",-360,360) || invalid(q,"pitch",-90,90) || invalid(q,"light",0,20) || invalid(q,"exposure",-10,10) ||
         invalid(q,"contrast",0,4) || invalid(q,"saturation",0,4) || invalid(q,"vignette",0,1) || invalid(q,"bloom",0,4)) { return "invalid camera, light or compositing value"; }
+    let plan=color.parse(q);
+    if (!plan.ok) { return plan.error; }
     return "";
 }
 
@@ -383,10 +386,11 @@ fn blur(src:List<c.V3>,w:int32,h:int32,horizontal:bool) -> List<c.V3> {
 pub class Frame {
     w:int32; h:int32; px:bytes; report:json; error:string;
     fn composite(hdr:List<c.V3>,q:json,beauty:bool) {
-        let gain=Math.Pow(2,num(q,"exposure",0)); let contrast=num(q,"contrast",1); let saturation=num(q,"saturation",1);
-        let vignette=num(q,"vignette",0.22); let bloom=num(q,"bloom",0);
+        let plan=color.parse(q);
+        let gain=Math.Pow(2,plan.exposure); let contrast=plan.contrast; let saturation=plan.saturation;
+        let vignette=plan.vignette; let bloom=plan.bloom;
         var light:List<c.V3> = List.New();
-        if (beauty && bloom>0) {
+        if (beauty && plan.has_bloom) {
             for i in 0..hdr.Len() {
                 let p=hdr.Get(i); let l=lum(p);
                 light.Push(c.vMul(p,clamp((l-0.8)/Math.Max(0.000001,l))));
@@ -397,11 +401,27 @@ pub class Frame {
             for x in 0..self.w {
                 let i=y*self.w+x; var col=hdr.Get(i);
                 if (beauty) {
-                    if (bloom>0) { col=add(col,light.Get(i),bloom); }
                     let u=(2.0*x as float64+1)/self.w as float64-1; let v=(2.0*y as float64+1)/self.h as float64-1;
-                    col=c.vMul(col,gain*(1-vignette*(u*u+v*v)*0.5));
-                    col=c.vLerp(gray(lum(col)),col,saturation);
-                    col=c.vLerp(gray(0.5),c.v3(tone(col.x),tone(col.y),tone(col.z)),contrast);
+                    if (plan.legacy) {
+                        if (bloom>0) { col=add(col,light.Get(i),bloom); }
+                        col=c.vMul(col,gain*(1-vignette*(u*u+v*v)*0.5));
+                        col=c.vLerp(gray(lum(col)),col,saturation);
+                        col=color.view_transform(col,plan.view,plan.display);
+                        if (plan.look!=0) { col=color.apply_look(col,plan.look); }
+                        col=c.vLerp(gray(0.5),col,contrast);
+                    } else {
+                        for si in 0..plan.stages.Len() {
+                            let st=plan.stages.Get(si);
+                            if (st.op==6) {
+                                let amount=st.p.Get(1);
+                                if (amount>0.0) { col=add(col,light.Get(i),amount); }
+                            } else {
+                                col=color.apply_stage(col,st,u,v);
+                            }
+                        }
+                        col=color.view_transform(col,plan.view,plan.display);
+                        if (plan.look!=0) { col=color.apply_look(col,plan.look); }
+                    }
                 }
                 self.px[i*4]=rgb(col.x); self.px[i*4+1]=rgb(col.y); self.px[i*4+2]=rgb(col.z); self.px[i*4+3]=255;
             }
@@ -446,12 +466,25 @@ pub class Job {
         data.row(4,c.v3(floor,data.materials as float64,data.triangles as float64),ground as float64);
         data.options(scene.seed,self.spp,scene.bounces,scene.pass);
         let q=self.settings;
-        data.row(6,c.v3(Math.Pow(2,num(q,"exposure",0)),num(q,"saturation",1),num(q,"contrast",1)),num(q,"vignette",0.22));
+        let plan=color.parse(q);
+        if (!plan.ok) { gpu.error=plan.error; return false; }
+        data.row(6,c.v3(Math.Pow(2,plan.exposure),plan.saturation,plan.contrast),plan.vignette);
         var filter=0.0; if (self.smooth) { filter=1; }
-        var glow=0.0; if (scene.pass=="beauty") { glow=num(q,"bloom",0); }
-        self.bloom=glow>0;
+        var glow=0.0; if (scene.pass=="beauty" && plan.legacy) { glow=plan.bloom; }
+        self.bloom=scene.pass=="beauty" && plan.has_bloom;
         data.row(7,c.v3(glow,filter,lens.focus),lens.aperture);
         data.geometry(scene.m,scene.rays,scene.ids);
+        let legf=0.0; if (plan.legacy) { legf=1.0; }
+        let viewf=plan.view as float64; let lookf=plan.look as float64; let dispf=plan.display as float64;
+        data.row(8,c.v3(legf,viewf,lookf),dispf);
+        data.row(9,c.v3(plan.stages.Len() as float64,0.0,0.0),0.0);
+        for si in 0..plan.stages.Len() {
+            let st=plan.stages.Get(si); let base=10+si*4;
+            for rr in 0..4 {
+                let off=rr*4;
+                data.row(base+rr,c.v3(st.p.Get(off),st.p.Get(off+1),st.p.Get(off+2)),st.p.Get(off+3));
+            }
+        }
         var has_glass=0.0; var cursor=data.materials+size*6;
         for i in 0..size { if (scene.mats.Get(i).transmission>0) { has_glass=1; break; } }
         for i in 0..size {
