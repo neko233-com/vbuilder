@@ -10,7 +10,7 @@ The permanent official character is full-size Lune. The GLB contains 56,420 tria
 32 material batches, a 25-joint skin and 128 animations. Source and output are original
 Wang geometry. The studio cel preview shader is not embedded in the PBR file.
 
-Native Windows desktop captures (PNG, no external renderer):
+Native Windows desktop captures (PNG, no external renderer). The floating rail, glass sheets and axis compass are part of the editor, not overlaid after capture:
 [Layout](screenshots/studio.png), [Axis handles](screenshots/handles.png),
 [First run](screenshots/preferences.png), [Game export](screenshots/game.png)
 and [Motion](screenshots/motion.png). Reproduce in English:
