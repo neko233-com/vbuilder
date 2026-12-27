@@ -7,6 +7,8 @@
 
 Use `film check` for `revision_sha256`, `sample` for actor transforms and projections, `audit` for landmark checks, then `frame --frame 0 -o first.png`. After review, `film render CUT --expect-source SHA --preview first.png -o NEW.mp4`; `timeline render PROJECT.vproject` with MP4 output uses the same contract. `film verify FILE.mp4 [--against CUT] [--expect-sha256 HEX]` inspects the AVC index, access units and file hash without decoding. Read-only MCP tool: `film`.
 
+**[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.
+
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.
 
 **[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.

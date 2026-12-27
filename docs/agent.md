@@ -198,6 +198,12 @@ MCP tool `agent`: `{"action":"look","path":"examples/curve_studio.vbuilder","loo
 
 Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-33,-3,3],"radius":5},"mode":"raise","distance":0.4,"strength":0.6}`. Choose one standard vertex selector. With explicit `vertices` you may provide matching `amounts` in [0,1]. Strength is (0,1]. Raise, lower and crease require positive distance in author units; grab requires XYZ `delta`; smooth, flatten and pinch take no extra parameters. Each operation evaluates from the original vertex positions. Optional `symmetry` (`x`, `y`, `z`) reflects displacement across the `origin` coordinate (default 0). Missing, ambiguous or non-reciprocal matches within `tolerance` (default 0.00001) reject the whole stroke. A pair takes the stronger influence once and vertices on the mirror plane stay on it. The Studio handoff exposes brush settings and the active render recipe, not paths to imported textures.
 
+## Surface scatter
+
+`{"op":"model.scatter","name":"rocks","source":"stone","surface":"terrain","count":40,"seed":31,"min_up":0.6,"min_distance":2,"transforms":true}`
+
+Append a new mesh to an unbound scene. Both named inputs stay intact. [Script parameters and limits](spec.md#surface-scatter) also apply. Receipt detail includes count, seed, attempts and eligible_triangles (candidate faces before point rejection). With `transforms:true` (up to 2048 copies) get one row per copy: zero-based triangle, barycentric weights in triangle order, offset position, unit basis columns x/y/z and uniform scale. Reconstruct a point as `position + scale * (x*px + y*py + z*pz)`. Studio's scatter handoff omits the destination name; add a unique name before applying.
+
 ## Curve deformation
 
 `{"op":"mesh.curve_deform","part":"trim","all":true,"points":[[0,0,0],[8,0,15],[22,0,16]],"axis":"z","end_scale":0.7,"turns":0.25}`

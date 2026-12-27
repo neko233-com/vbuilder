@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+**[表面散布](examples/scatter.vbuilder)**：在「曲线 → 散布」按坡度、间距和随机种子铺设道具。脚本可按高度和逐点密度筛选，Agent 可读取每个副本的位置、朝向和缩放。
+
 **[沿曲线弯曲网格](examples/curve_deform.vbuilder)**：选中部件，进入「曲线 → 沿线变形」，拖动控制点预览。可切换轴向、扭转、收尖，确认后写入修改器栈。
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。

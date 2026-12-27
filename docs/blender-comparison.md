@@ -7,7 +7,7 @@ Blender capability vs vbuilder (native | partial | missing)
 |---|---|---|---|---|
 | Mesh primitives | Cube/Cylinder/Cone/UV Sphere/Torus | native | box, rounded_box, cylinder/cyl, cone, sphere, torus, pipe, polygon, extrude, gear, revolve, sweep | Analytic watertight solids; exact parameters in .vbuilder |
 | Boolean CSG | Boolean modifier (Exact) | native | union, cut, intersect (BSP + T-junction repair) | Deterministic; overlap by epsilon; strict watertight gate |
-| Parametric modeling | Geometry Nodes / drivers | native | vbuilder-pipe let bindings + |> pipelines + --set / precise patch | Human GUI inspector & agent scene_state/patch target exact lines |
+| Parametric modeling | Geometry Nodes / drivers | native | vbuilder-pipe let bindings + |> pipelines + --set / precise patch, area-weighted surface scatter | Human GUI inspector & agent scene_state/patch target exact lines |
 | Modifiers / array / mirror | Array, Mirror, Bevel, Solidify, Subdivision, Smooth, Decimate | native | mirror, mirror_both, array, radial, bevel, inset, subdivide, smooth, decimate, hollow/solidify, weld, recalc | Desktop stage toggles and arrays; linked data needs an Agent plan |
 | Edit-mode mesh ops | Extrude/inset/loop-cut/knife/bevel/smooth | native | Component selection, extrusion, inset, loop cuts, knife, bevel, welded edits, paired triangles and circle/space/straighten loops | Deterministic code-driven topology, no interactive BMesh |
 | Curve / Bezier / text | Curves, bevel depth, 3D Text | partial | Editable clamped NURBS paths and patches, cubic Bezier cables, axis deformation, taper, twist and arc-length arrays | Sampled mesh output; no font outlines or trim loops |

@@ -34,6 +34,14 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 `mesh |> curve_array(points, count=8, kind="nurbs", degree=auto, weights=[], turns=0)` or `curve_array(mesh, points, count, ...)` makes 2..4097 copies; local +Z follows the tangent, turns are total roll revolutions. At most 1M vertices and 2M triangles. The mesh origin follows the curve; material and corner UVs are copied.
 
+### Surface scatter
+
+`prop |> scatter(surface, count=32, seed=1, min_distance=0, min_scale=1, max_scale=min_scale, min_up=-1, max_up=1, min_z=-1e9, max_z=1e9, spin=360, offset=0, align=true, density=[])`. Only surface (a mesh) and count may be positional after the source. Output contains **copies only**, with the source material and corner UVs, in placement order. Center the prop's base at the origin before scattering. See [example](../examples/scatter.vbuilder).
+
+- Sample by triangle area, skipping degenerate triangles. Filter by face normal Z in [−1,1] and sample height in ±1e9 before offset. Optional density is one 0..1 weight per surface vertex, interpolated across each triangle. Zero-weight regions cannot receive samples.
+- Move the source origin along the surface normal by `offset` (±1e9). Align local +Z to that normal or keep upright with `align=false`. Random spin is 0..spin degrees (limit 360); scale is uniform between positive bounds ≤10000. Minimum 3D distance between **offset origins** is 0 (off) or 1e-6..1e9; this does not test prop collisions.
+- Integer count 1..100000 and seed 1..2147483646. At most 2M surface vertices and triangles, 1M output vertices and 2M output triangles. Up to min(64×count+64,500000) attempts and 5M neighbor comparisons; no partial result if placement fails. Same seed and ordered inputs reproduce placements.
+
 ### Curve deformation
 
 `mesh |> curve_deform(points, axis="z", kind="nurbs", segments=96, start=0, end=1, scale=1, end_scale=scale, roll=0, turns=0)` uses the source extent along `x`, `y`, `z` or a negative axis (e.g. `"-x"`) to fit the existing vertices to an arc interval (0 ≤ start < end ≤ 1). Keep the profile centered on the chosen axis through the origin. The right-handed cross-section basis is YZ for +X, ZX for +Y, XY for +Z; a negative axis also reverses the second transverse direction. Rotate by initial `roll` in degrees (±360000) plus total twist in revolutions, and linearly interpolate positive profile scales up to 10000. Use 1..4096 path segments. No new geometry: add longitudinal subdivisions **before** deforming a coarse mesh. Up to 1M vertices. UVs and index buffers stay in place.
