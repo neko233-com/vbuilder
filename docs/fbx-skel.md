@@ -11,6 +11,7 @@
 - 文件包含 `Documents` 场景根与活动动作、`References`、`Definitions`；按实际写出的骨骼、网格、蒙皮簇和动作曲线统计对象，避免目标导入器只生成空根节点。网格模型与骨骼同名时保留骨骼路径和几何原名，模型节点加 `mesh_` 前缀，必要时追加数字消歧。
 - 输出 FBX 7.4.0 文本：骨骼带 Skeleton 属性，按 `LimbNode → Cluster → Skin → Geometry` 连线，保留 UV、材质因子、骨架父子、绑定姿势和蒙皮权重（规范化为 ≤4 影响）。内部 Z-up 转 FBX Y-up `(x, z, -y)`；Lcl Translation 为父骨局部静止偏移加动作增量，再做同一轴映射。作者 XYZ 欧拉曲线映射为 FBX XZY 的 `(rx, rz, -ry)`。Takes 时间与 KeyTime 均使用每秒 46,186,158,000 tick，读回报告以秒计，兼容原先直接写秒的子集。fps/loop 另有自定义 AnimationStack 属性及 Takes 元数据。参考 [Blender 的 FBX 簇矩阵写法](https://github.com/blender/blender/blob/v4.5.0/scripts/addons_core/io_scene_fbx/export_fbx_bin.py#L1721-L1731) 与 [坐标及帧率表](https://github.com/blender/blender/blob/v4.5.0/scripts/addons_core/io_scene_fbx/fbx_utils.py#L93-L142)。
 - `validate_as_text(text)` / `parse_subset(text)` / `import_subset(text)`：有界读回导出子集，返回版本、计数（模型/骨骼/网格/材质/簇/曲线/关键帧/UV/动作）、关节层级、权重范围与错误列表；可用于回读校验与导入摘要。
+- `import_scene(text)`：把合法的 FBX 7.4 ASCII 子集解码为 `vbuilder.fbx.import/1` JSON：关节顺序/父级/局部与绑定平移、每个网格的顶点/三角面/角点 UV/材质因子/逐关节蒙皮簇（索引+权重），以及动作的 take/fps/loop/duration 与逐曲线轨道（关节、Lcl Rotation/Lcl Translation、轴、秒时间与值）。该结果是可继续转换为 vbuilder 数据的结构化导入，不接受任意二进制 FBX 或第三方变体。
 - `loss_report(rig, meshes, take)`：返回 `vbuilder.fbx.loss/1` 实例损失报告，包含 `ok: true`、`fields`（每项状态为 `retained`/`lost`/`unsupported`）、`details`、`retained`/`lost`/`unsupported`、`commands` 与 `counts`/`notes`；保留原有兼容字段 `preserved`/`dropped`/`also_dropped`。
 - `capability_report()`：不依赖具体 rig，返回同样结构（`vbuilder.fbx.loss/1`）的骨骼 FBX 能力/损失报告，供 CLI 与 MCP 复用。
 
@@ -39,7 +40,7 @@ CLI 与 MCP 暴露：
 
 限制与诚实边界：
 
-- 只交换本子集：静态几何 + 骨架 + 皮肤 + 单个烘焙动作片段；不是完整 DCC 工程，不保留复杂材质节点、约束、相机/灯光、形态键或非线性动画层。
+- 只交换本子集：静态几何 + 骨架 + 皮肤 + 单个烘焙动作片段；不是完整 DCC 工程，不保留复杂材质节点、约束、相机/灯光、形态键或非线性动画层。`import_scene` 只解析同一 ASCII 子集。
 - 动画曲线为线性烘焙采样；导入端是否支持该 ASCII 子集需在目标软件/引擎实测，自解析往返不等于 DCC 兼容性验证。
 - `convert` / `export` 的 `.fbx` 仍是静态网格子集；带骨骼与动作的 FBX 必须通过 `anim bake` 或 `timeline bake` 写出。
 - 测试：`tests/fbx_skel.test.wang` 覆盖段结构、确定性、读回计数/层级/曲线、权重归一化边界、名称转义往返、损失报告和畸形文本拒绝；`tests/fbx_loss_report.test.wang` 覆盖能力/实例报告字段、`delivery losses fbx` 与 MCP `fbx_losses`。

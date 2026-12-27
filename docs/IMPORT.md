@@ -100,7 +100,7 @@ missing node or accessor fails instead of producing a silently broken GLB.
   `.glb` / `.gltf` skin intake with explicit `--buffers` for external `.bin` is available through
   `project import` / `agent import` ([skin-import.md](skin-import.md), [gltf-scene.md](gltf-scene.md));
   static FBX/DAE/USDA/OBJ/STL/PLY mesh intake is covered in [assets.md](assets.md), and skeletal FBX 7.4
-  ASCII export in [fbx-skel.md](fbx-skel.md) (no skeletal FBX import or USD scene pipeline).
+  ASCII export and matching `FbxSkel.import_scene` JSON import in [fbx-skel.md](fbx-skel.md) (the ASCII subset only; no arbitrary binary FBX or USD scene pipeline).
 
 ## Preview renderer path
 
