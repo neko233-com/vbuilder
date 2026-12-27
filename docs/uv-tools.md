@@ -1,6 +1,6 @@
 # 角点 UV、岛和光照层
 
-使用 `agent probe --uv` 查询，使用 `agent apply` 里的 `uv.*` 修改，所有操作均保持三维顶点、三角形和蒙皮不变。默认操作当前材质 UV；没有 UV 的部件可先执行 `uv.unwrap`。[桌面 UV 工作区](studio.md) 复用这些操作中的展开、整岛变换与打包，其他操作仍可使用 CLI / Agent 数据接口。
+使用 `agent probe --uv` 查询，使用 `agent apply` 里的 `uv.*` 修改，所有操作均保持三维顶点、三角形和蒙皮不变。默认操作当前材质 UV；没有 UV 的部件可先执行 `uv.unwrap`。[桌面 UV 工作区](studio.md) 复用这些操作中的展开、整岛变换、打包、松弛、密度与实时整岛拖动预览；选边手绘、切缝与锚定缝合也可在桌面使用，直边整形、命名/光照层等批量操作仍可使用 CLI / Agent 数据接口。
 
 ```powershell
 vbuilder-cli agent probe build/Props.vproject --part sleeve --uv '{"resolution":2048,"limit":64}' --json
