@@ -279,7 +279,9 @@ Read plain, gzip or Zstandard `.blend`/`.blend1` or `.glb`, `.obj`, `.stl`, `.pl
 (text lines or `--json` `vbuilder.report/1` with `inspected`, `all_watertight`,
 `total_faces`, `total_verts`, `parts`).
 
-For [Blender projects](blend.md), `vbuilder-cli inspect scene.blend --json` returns base mesh diagnostics, `blend` inventory and `W_BLEND_STATIC`; MCP `inspect` uses the same reader. No Blender installation, script execution or scene evaluation.
+`vbuilder-cli inspect FILE.blend --rig [--full] [--json]` evaluates saved armature poses without a mesh. Check `complete` and `unconverged`; `--full` includes armature-space joint frames. MCP `inspect` accepts `rig:true`.
+
+For [Blender projects](blend.md), `vbuilder-cli inspect scene.blend --json` returns base mesh diagnostics, `blend` inventory and `W_BLEND_STATIC`; MCP `inspect` uses the same reader. Check `blend.armature_receipts[].receipt.ik_constraints` for endpoints and residuals, `bbone_segments` for segment mapping, and `blend.animation_nla[].animation_data.stack_timeline` for the whole mix. A converted strip alone is not evidence of a valid stack. No Blender installation, script execution or live scene evaluation.
 
 | Flag | Meaning |
 |---|---|

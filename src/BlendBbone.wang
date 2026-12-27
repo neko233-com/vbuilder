@@ -1,0 +1,453 @@
+// Blender B-Bones: cache one armature-space transform per segment boundary.
+// No dependency on saved runtime caches, which may be missing or obsolete.
+import "BlendFile.wang" as file;
+import "BlendRig.wang" as rig;
+import "Core.wang" as v;
+import "EditJson.wang" as j;
+
+fn sane(x:float64) -> bool { return x>=-1e12 && x<=1e12; }
+fn valid(p:v.V3) -> bool { return sane(p.x) && sane(p.y) && sane(p.z); }
+
+fn bits(a:file.Archive,base:int32,key:string) -> int32 {
+    let size=a.field_width(key);
+    if (size==0) { return 0; }
+    let p=a.field(base,key,size);
+    if (p<0) { return -1; }
+    if (size==1) { return a.data[p] as int32; }
+    if (size==2) { return a.short(p); }
+    if (size==4) { return a.num(p); }
+    return -1;
+}
+
+// SDNA often retains older on-disk spellings (curveInY is local Z).
+fn number(a:file.Archive,base:int32,key:string,def:float64) -> float64 {
+    if (base<0 || !a.offsets.Has(key)) { return def; }
+    let p=a.field(base,key,4);
+    if (p<0 || a.field_width(key)!=4) { return 1e30; }
+    return a.real(p);
+}
+
+fn curve_offset(a:file.Archive,base:int32,prefix:string,side:string,old:string) -> v.V3 {
+    let key=prefix+"curve_"+side;
+    let x=number(a,base,key+"_x",number(a,base,prefix+"curve"+old+"X",0));
+    let z=number(a,base,key+"_z",number(a,base,key+"_y",number(a,base,prefix+"curve"+old+"Y",0)));
+    return v.v3(x,0,z);
+}
+
+fn cross_scale(a:file.Archive,base:int32,prefix:string,side:string,old:string) -> v.V3 {
+    if (base<0) { return v.v3(1,1,1); }
+    let key=prefix+"scale_"+side;
+    if (a.offsets.Has(key)) {
+        let p=a.field(base,key,12);
+        if (p<0 || a.field_width(key)!=12) { return v.v3(1e30,1e30,1e30); }
+        return v.v3(a.real(p),a.real(p+4),a.real(p+8));
+    }
+    let x=number(a,base,key+"_x",number(a,base,prefix+"scale"+old,1));
+    let z=number(a,base,key+"_z",number(a,base,key+"_y",x));
+    return v.v3(x,1,z);
+}
+
+fn sizes(m:rig.Xf) -> v.V3 { return v.v3(v.vLen(m.x),v.vLen(m.y),v.vLen(m.z)); }
+
+// Scale flags use channel space. Do not apply a parent's uniform scale twice.
+fn local_size(sk:rig.Skeleton,i:int32) -> v.V3 {
+    let parent=sk.parents.Get(i);
+    var base=sk.rest.Get(i);
+    if (parent>=0) {
+        let inv=rig.xf_inv(sk.rest.Get(parent));
+        if (!inv.ok) { return v.v3(1e30,1e30,1e30); }
+        base=rig.xf_mul(sk.poses.Get(parent),rig.xf_mul(inv.xf,base));
+    }
+    let inv_base=rig.xf_inv(base);
+    if (!inv_base.ok) { return v.v3(1e30,1e30,1e30); }
+    return sizes(rig.xf_mul(inv_base.xf,sk.poses.Get(i)));
+}
+
+fn twist(m:rig.Xf,axis:v.V3) -> float64 {
+    // Extract Y twist after removing the shortest rotation Y -> handle axis.
+    let zero=rig.rest_basis(v.v3(0,0,0),axis,0).xf;
+    let x=v.vNorm(m.x); let z=v.vNorm(m.z);
+    var s=v.vDot(z,zero.x)-v.vDot(x,zero.z);
+    var c=v.vDot(x,zero.x)+v.vDot(z,zero.z);
+    if (v.vDot(v.vCross(x,m.y),z)<0) { s=-s; c=-c; }
+    if (Math.Abs(s)+Math.Abs(c)<1e-12) { return 0; }
+    return Math.Atan2(s,c);
+}
+
+class Handle {
+    bone:int32; mode:int32; flags:int32;
+}
+
+// Handle pointers are scoped to the Armature DATA owner, not globally unique.
+// Only resolve into the current skeleton. A null custom pointer disables a handle.
+fn resolve_handle(a:file.Archive,owner:int32,by_base:Map<string,int32>,base:int32,
+                  side:string,automatic:int32) -> Handle {
+    let key="Bone.bbone_"+side;
+    let mode=bits(a,base,key+"_type");
+    let flags=bits(a,base,key+"_flag");
+    var index=automatic;
+    if (mode!=0) {
+        index=-1;
+        let p=a.field(base,key,a.ptr);
+        if (p<0 || a.field_width(key)!=a.ptr) { index=-2; }
+        else if (p>=0 && !a.empty_ptr(p)) {
+            let target=a.typed(a.resolve(owner,p),"Bone");
+            index=-2;
+            if (target>=0 && target!=base && by_base.Has(ToString(target))) {
+                index=by_base.Get(ToString(target));
+            }
+        }
+    }
+    return new Handle {bone:index,mode:mode,flags:flags};
+}
+
+class End {
+    dir:v.V3; offset:v.V3; scale:v.V3; ease:float64; roll:float64;
+    fn ok() -> bool {
+        return valid(self.dir) && valid(self.offset) && valid(self.scale) && sane(self.ease) && sane(self.roll);
+    }
+}
+
+class Sections {
+    frames:List<rig.Xf>;
+    fn append(basis:rig.Xf,joint:rig.Xf) {
+        self.frames.Push(rig.xf_mul(basis,joint));
+    }
+}
+
+class Curve {
+    i:int32; segments:int32; flags:int32; prev:Handle; next:Handle;
+
+    fn endpoint(a:file.Archive,sk:rig.Skeleton,posed:bool,first:bool,
+                local:rig.Xf,stretch:v.V3) -> End {
+        let b=sk.bones.Get(self.i);
+        var c=-1;
+        if (posed) { c=sk.channels.Get(self.i); }
+        var side="out"; var old="Out"; var n="2"; var h=self.next;
+        if (first) { side="in"; old="In"; n="1"; h=self.prev; }
+        let bs=cross_scale(a,b,"Bone.",side,old);
+        let cs=cross_scale(a,c,"bPoseChannel.",side,old);
+        let scale=v.v3(bs.x*cs.x,bs.y*cs.y,bs.z*cs.z);
+        let offset=v.vAdd(curve_offset(a,b,"Bone.",side,old),curve_offset(a,c,"bPoseChannel.",side,old));
+        let ease=number(a,b,"Bone.ease"+n,1)+number(a,c,"bPoseChannel.ease"+n,0);
+        var roll=number(a,b,"Bone.roll"+n,0)+number(a,c,"bPoseChannel.roll"+n,0);
+        var ease_factor=1.0;
+        if (self.flags/2%2==1) { ease_factor=scale.y; }
+        var dir=v.v3(0,1,0);
+        let k=h.bone;
+        if (k>=0) {
+            let hb=sk.bones.Get(k);
+            var frame=sk.rest.Get(k);
+            if (posed) { frame=sk.poses.Get(k); }
+            let length=sk.lengths.Get(self.i);
+            let tail=v.v3(0,length*stretch.y,0);
+            let along=v.vMul(frame.y,sk.lengths.Get(k));
+            let smooth=h.mode<=1 && bits(a,hb,"Bone.segments")>1;
+            if (h.mode==2) {
+                dir=rig.xf_dir(local,v.vSub(frame.pos,sk.rest.Get(k).pos));
+            } else if (h.mode==3) {
+                dir=rig.xf_dir(local,along);
+            } else if (first) {
+                dir=v.vMul(rig.xf_apply(local,frame.pos),-1);
+                if (smooth) { dir=v.vAdd(dir,tail); }
+            } else {
+                dir=rig.xf_apply(local,v.vAdd(frame.pos,along));
+                if (!smooth) { dir=v.vSub(dir,tail); }
+            }
+            if (v.vLen(dir)<1e-5*length) { dir=v.v3(0,1,0); }
+            else { dir=v.vNorm(dir); }
+            if (first && self.flags%2==1) {
+                roll+=number(a,hb,"Bone.roll2",0);
+                if (posed) { roll+=number(a,sk.channels.Get(k),"bPoseChannel.roll2",0); }
+            }
+            if (!first || !smooth) {
+                roll+=twist(rig.xf_mul(local,frame),dir);
+                if (posed && h.flags!=0) {
+                    let f=local_size(sk,k);
+                    if (h.flags%2==1) { scale.x*=f.x; }
+                    if (h.flags/2%2==1) { scale.y*=f.y; }
+                    if (h.flags/4%2==1) { scale.z*=f.z; }
+                    if (h.flags/8%2==1) { ease_factor*=f.y; }
+                }
+            }
+        }
+        return new End {dir:dir,scale:scale,roll:roll,ease:ease*ease_factor,
+            offset:v.v3(offset.x*ease_factor*stretch.x,0,offset.z*ease_factor*stretch.z)};
+    }
+
+    fn sample(a:file.Archive,sk:rig.Skeleton,posed:bool,sections:Sections) -> string {
+        var basis=sk.rest.Get(self.i);
+        var stretch=v.v3(1,1,1);
+        if (posed) {
+            basis=sk.poses.Get(self.i);
+            let s=sizes(basis);
+            if (Math.Abs(s.x-s.y)>1e-6 || Math.Abs(s.y-s.z)>1e-6) {
+                stretch=s;
+                basis=new rig.Xf {x:v.vNorm(basis.x),y:v.vNorm(basis.y),
+                    z:v.vNorm(basis.z),pos:rig.vcopy(basis.pos)};
+            }
+        }
+        let local=rig.xf_inv(basis);
+        let length=sk.lengths.Get(self.i)*stretch.y;
+        if (!local.ok || !(length>1e-9) || !sane(length)) { return "invalid basis or length"; }
+        let head=self.endpoint(a,sk,posed,true,local.xf,stretch);
+        let tail=self.endpoint(a,sk,posed,false,local.xf,stretch);
+        if (!head.ok() || !tail.ok()) { return "invalid curve, roll, scale or handle"; }
+        // Circular cubic tangent length, with a stable straight-line limit.
+        let d=v.vDot(head.dir,tail.dir);
+        var half=Math.Sqrt(Math.Max(0.0,(1.0+d)*0.5));
+        if (d>0.99999) { half=1; }
+        if (d< -0.99999) { half=0; }
+        let reach=length*2.0/(3.0*(1.0+half));
+        let tip=v.v3(0,length,0);
+        let bez=new Cubic {
+            p:v.vAdd(head.offset,v.vMul(head.dir,reach*head.ease)),
+            q:v.vAdd(tip,v.vSub(tail.offset,v.vMul(tail.dir,reach*tail.ease))),
+            tip:tip};
+        let steps=bez.parameters(self.segments,head.scale.y,tail.scale.y);
+        if (steps.Len()!=self.segments+1) { return "invalid cubic arc length"; }
+        for k in 0..steps.Len() {
+            let t=steps.Get(k);
+            let u=(k as float64)/(self.segments as float64);
+            let axis=bez.axis(t);
+            let roll=head.roll+(tail.roll-head.roll)*u;
+            let section=rig.rest_basis(v.v3(0,0,0),v.vNorm(axis),roll);
+            if (!section.ok) { return "degenerate cubic tangent"; }
+            let s=v.vLerp(head.scale,tail.scale,u);
+            let m=section.xf;
+            let joint=new rig.Xf {x:v.vMul(m.x,s.x*stretch.x),y:v.vMul(m.y,stretch.y),
+                z:v.vMul(m.z,s.z*stretch.z),pos:bez.at(t)};
+            sections.append(basis,joint);
+        }
+        return "";
+    }
+}
+
+// Cubic starting at the origin; at a very short endpoint handle the second
+// derivative supplies a stable tangent rather than an undefined frame.
+fn end_axis(d:v.V3,mid:v.V3) -> v.V3 {
+    let delta=v.vSub(mid,d);
+    let len=v.vLen(delta);
+    if (len<1e-15) { return rig.vcopy(d); }
+    return v.vAdd(d,v.vMul(delta,Math.Max(0.0,0.1-v.vLen(d)/len)));
+}
+
+class Cubic {
+    p:v.V3; q:v.V3; tip:v.V3;
+    fn at(t:float64) -> v.V3 {
+        let u=1.0-t;
+        return v.vAdd(v.vMul(self.tip,t*t*t),
+            v.vAdd(v.vMul(self.p,3*u*u*t),v.vMul(self.q,3*u*t*t)));
+    }
+    fn axis(t:float64) -> v.V3 {
+        let mid=v.vSub(self.q,self.p); let last=v.vSub(self.tip,self.q);
+        if (t==0) { return end_axis(self.p,mid); }
+        if (t==1) { return end_axis(last,mid); }
+        return v.vLerp(v.vLerp(self.p,mid,t),v.vLerp(mid,last,t),t);
+    }
+    fn parameters(n:int32,sy:float64,ey:float64) -> List<float64> {
+        // Invert a 32-sample arc length table. Consecutive segment lengths
+        // form a geometric progression between the two length scales.
+        let arc:List<float64> = [0.0];
+        let steps:List<float64> = [0.0];
+        var last=v.v3(0,0,0);
+        for k in 1..33 {
+            let p=self.at((k as float64)/32.0);
+            arc.Push(arc.Get(k-1)+v.vLen(v.vSub(p,last)));
+            last=p;
+        }
+        if (!(arc.Get(32)>1e-9) || !sane(arc.Get(32))) { return steps; }
+        let ratio=Math.Max(ey,0.0001)/Math.Max(sy,0.0001);
+        let weights:List<float64> = [0.0];
+        for k in 0..n {
+            let power=(k as float64)/((n as float64)-1.0);
+            weights.Push(weights.Get(k)+Math.Pow(ratio,power));
+        }
+        var upper=1;
+        for k in 1..n {
+            let dist=arc.Get(32)*(weights.Get(k)/weights.Get(n));
+            while (upper<32 && arc.Get(upper)<=dist) { upper+=1; }
+            let left=arc.Get(upper-1);
+            let span=arc.Get(upper)-left;
+            if (!(span>0.0)) { return steps; }
+            steps.Push(((upper as float64)-1.0+(dist-left)/span)/32.0);
+        }
+        steps.Push(1.0);
+        return steps;
+    }
+}
+
+class Bend {
+    n:int32; projection:v.V3; offset:float64; matrices:List<rig.Xf>;
+    normals:List<v.V3>; offsets:List<float64>; widths:List<float64>; arc:float64;
+
+    fn boundaries(joints:List<rig.Xf>,length:float64) -> bool {
+        for i in 0..joints.Len() {
+            let m=joints.Get(i);
+            let normal=v.vNorm(m.y);
+            self.offsets.Push(v.vDot(normal,m.pos)); self.normals.Push(normal);
+            if (i>0) { self.arc+=v.vLen(v.vSub(m.pos,joints.Get(i-1).pos)); }
+        }
+        if (!(self.arc>1e-9) || !sane(self.arc)) { return false; }
+        var levels=0; var leaves=1;
+        while (leaves<self.n+2) { levels+=1; leaves*=2; }
+        // Blender's curved mapping smoothing radius narrows at deeper splits.
+        let width=0.222*length*(self.n as float64)/self.arc;
+        let drop=Math.Pow(Math.Max(1.0,width),1.0/((levels as float64)-1.0));
+        var factor=(self.n as float64)/width;
+        for i in 0..levels { self.widths.Push(factor); factor*=drop; }
+        return true;
+    }
+
+    // Search the rest joint planes, including the exterior half-spaces. On
+    // return reduce steep inside gradients near each split. Depth <= 6.
+    fn region(p:v.V3,lo:int32,hi:int32,a:float64,b:float64,bias:int32,depth:int32) -> float64 {
+        let n=self.n as float64;
+        if (hi-lo<=1) {
+            if (hi<=0) { return 0; }
+            if (lo>=self.n) { return 1; }
+            return ((lo as float64)+a/(a+b))/n;
+        }
+        let mid=(lo+hi+bias)/2;
+        let d=v.vDot(p,self.normals.Get(mid))-self.offsets.Get(mid);
+        var u=0.0;
+        if (d<0) { u=self.region(p,lo,mid,a,-d,1,depth+1); }
+        else { u=self.region(p,mid,hi,d,b,0,depth+1); }
+        let at=(mid as float64)/n;
+        let ideal=d/self.arc; let dist=Math.Abs(ideal);
+        let excess=Math.Abs(u-at)-dist;
+        let near=1.0-dist*self.widths.Get(depth);
+        if (near<=0 || excess<=0) { return u; }
+        let slope=3.0*excess/(3.0*excess+dist);
+        let falloff=8.0*near*near/(7.0*near+1.0);
+        return u+(at+ideal-u)*slope*falloff;
+    }
+
+    fn apply(p:v.V3) -> v.V3 {
+        var t=v.vDot(self.projection,p)+self.offset;
+        if (self.normals.Len()>0) { t=self.region(p,-1,self.n+1,0,0,0,0); }
+        let u=Math.Min(1.0,Math.Max(0.0,t))*(self.n as float64);
+        var k=u as int32;
+        if (k>=self.n) { k=self.n-1; }
+        return v.vLerp(rig.xf_apply(self.matrices.Get(k),p),
+            rig.xf_apply(self.matrices.Get(k+1),p),u-(k as float64));
+    }
+}
+
+fn unchanged(m:rig.Xf) -> bool {
+    return v.vLen(m.pos)<1e-9 && v.vLen(v.vSub(m.x,v.v3(1,0,0)))<1e-9 &&
+        v.vLen(v.vSub(m.y,v.v3(0,1,0)))<1e-9 && v.vLen(v.vSub(m.z,v.v3(0,0,1)))<1e-9;
+}
+
+fn name(sk:rig.Skeleton,k:int32) -> string {
+    if (k<0) { return ""; }
+    return sk.names.Get(k);
+}
+
+pub class Bends {
+    error:string; count:int32; receipt:json; identity:bool;
+    lookup:List<int32>; items:List<Bend>;
+
+    pub fn deform(index:int32,point:v.V3,rigid:rig.Xf) -> v.V3 {
+        let k=self.lookup.Get(index);
+        if (k<0) { return rig.xf_apply(rigid,point); }
+        return self.items.Get(k).apply(point);
+    }
+
+    fn build(a:file.Archive,sk:rig.Skeleton,c:Curve) -> string {
+        let i=c.i;
+        let mapping=bits(a,sk.bones.Get(i),"Bone.bbone_mapping_mode");
+        if (mapping<0 || mapping>1) { return "unknown segment mapping"; }
+        if (c.flags<0 || c.flags>3 || c.prev.flags<0 || c.next.flags<0 ||
+            c.prev.flags>15 || c.next.flags>15) { return "invalid flags"; }
+        if (c.prev.mode<0 || c.prev.mode>3 || c.next.mode<0 || c.next.mode>3 ||
+            c.prev.bone< -1 || c.next.bone< -1) { return "invalid handle or handle type"; }
+        let bind_sections=new Sections {frames:List.New()};
+        let pose_sections=new Sections {frames:List.New()};
+        let r=c.sample(a,sk,false,bind_sections);
+        if (r!="") { return "rest: "+r; }
+        let p=c.sample(a,sk,true,pose_sections);
+        let rest=bind_sections.frames; let posed=pose_sections.frames;
+        if (p!="") { return "pose: "+p; }
+        let inv=rig.xf_inv(sk.rest.Get(i));
+        if (!inv.ok) { return "singular rest frame"; }
+        let length=sk.lengths.Get(i);
+        let m=inv.xf;
+        let bend=new Bend {n:c.segments,matrices:List.New(),arc:0.0,normals:List.New(),
+            offsets:List.New(),widths:List.New(),projection:v.vMul(v.v3(m.x.y,m.y.y,m.z.y),1.0/length),
+            offset:m.pos.y/length};
+        for k in 0..rest.Len() {
+            let bind=rig.xf_inv(rest.Get(k));
+            if (!bind.ok) { return "singular rest section"; }
+            let transform=rig.xf_mul(posed.Get(k),bind.xf);
+            if (!valid(transform.x) || !valid(transform.y) || !valid(transform.z) ||
+                !valid(transform.pos)) { return "invalid segment transformation"; }
+            if (!unchanged(transform)) { self.identity=false; }
+            bend.matrices.Push(transform);
+        }
+        var mode="straight";
+        if (mapping==1) {
+            if (!bend.boundaries(rest,length)) { return "invalid rest boundary planes"; }
+            mode="curved";
+        }
+        let row=Json.Object();
+        Json.Set(row,"bone",Json.FromString(sk.names.Get(i)));
+        Json.Set(row,"mapping",Json.FromString(mode));
+        Json.Set(row,"segments",j.idx(c.segments));
+        Json.Set(row,"joints",j.idx(rest.Len()));
+        Json.Set(row,"start_handle",Json.FromString(name(sk,c.prev.bone)));
+        Json.Set(row,"end_handle",Json.FromString(name(sk,c.next.bone)));
+        Json.Push(self.receipt,row);
+        self.lookup.Set(i,self.count);
+        self.items.Push(bend);
+        self.count+=1;
+        return "";
+    }
+}
+
+pub fn empty() -> Bends {
+    return new Bends {error:"",count:0,identity:true,receipt:Json.Array(),lookup:List.New(),items:List.New()};
+}
+
+pub fn prepare(a:file.Archive,sk:rig.Skeleton) -> Bends {
+    let out=empty();
+    let segments:List<int32> = List.New();
+    let children:List<int32> = List.New();
+    let by_base:Map<string,int32> = Map.New();
+    var total=0;
+    for i in 0..sk.bones.Len() {
+        let b=sk.bones.Get(i);
+        let n=bits(a,b,"Bone.segments");
+        if (n<0 || n>32) { out.error="B-Bone "+sk.names.Get(i)+": invalid segment count"; return out; }
+        if (n>1) { total+=n; }
+        out.lookup.Push(-1); segments.Push(n); children.Push(-1);
+    }
+    if (total==0) { return out; }
+    // The last connected child in bone order is the automatic end handle.
+    for i in 0..sk.bones.Len() {
+        let b=sk.bones.Get(i);
+        by_base.Set(ToString(b),i);
+        let p=sk.parents.Get(i);
+        if (p>=0 && bits(a,b,"Bone.flag")/16%2==1) { children.Set(p,i); }
+    }
+    var owner=-1;
+    for i in 0..a.blocks.Len() {
+        let block=a.blocks.Get(i);
+        if (block.code!="DATA") { owner=i; }
+        if (block.start==sk.bones.Get(0)) { break; }
+    }
+    for i in 0..sk.bones.Len() {
+        if (segments.Get(i)<2) { continue; }
+        let b=sk.bones.Get(i); let flags=bits(a,b,"Bone.flag");
+        var opt=bits(a,b,"Bone.bbone_flag");
+        if (!a.offsets.Has("Bone.bbone_flag")) { opt=flags/16777216%2; }
+        var prev=-1;
+        if (flags/16%2==1) { prev=sk.parents.Get(i); }
+        let c=new Curve {i:i,segments:segments.Get(i),flags:opt,
+            prev:resolve_handle(a,owner,by_base,b,"prev",prev),
+            next:resolve_handle(a,owner,by_base,b,"next",children.Get(i))};
+        let why=out.build(a,sk,c);
+        if (why!="") { out.error="B-Bone "+sk.names.Get(i)+": "+why; return out; }
+    }
+    return out;
+}

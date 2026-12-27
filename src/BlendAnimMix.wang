@@ -1,0 +1,397 @@
+// Numeric sampler shared by Action candidates, NLA stacks and absolute Key clocks.
+// DNA and resource limits belong to BlendAnimExport. Sample original F-Curves at
+// fractional source frames; never interpolate a previously baked timeline.
+
+pub class Channel {
+    slot:int32; layer:int32; strip:int32; ordinal:int32;
+    path:string;
+    array_index:int32;
+    bone:string;
+    prop:string;
+    comp:int32;
+    supported:bool;
+    reason:string;
+    frames:List<float64>;
+    values:List<float64>;
+    ipos:List<int32>;
+    hlx:List<float64>;
+    hly:List<float64>;
+    hrx:List<float64>;
+    hry:List<float64>;
+    ipo:int32;
+    keys:json;
+
+    pub fn add_sample(frame:float64,v:float64) {
+        self.frames.Push(frame); self.values.Push(v); self.ipos.Push(1);
+    }
+}
+
+fn finite(v:float64) -> bool {
+    return v>=-1.0e12 && v<=1.0e12;
+}
+
+pub class Layer {
+    index:int32; start:float64; end:float64; offset:float64;
+    influence:float64; mode:int32; channels:List<Channel>;
+}
+
+pub class Clip {
+    start:float64; end:float64; first:float64; last:float64; scale:float64; repeats:float64;
+    blendin:float64; blendout:float64; influence:float64; time:float64;
+    mode:int32; extend:int32; flags:int32; kind:int32;
+    controls:List<Channel>; layers:List<Layer>;
+}
+
+pub class Track { clips:List<Clip>; }
+
+fn bezier_axis(t:float64,p0:float64,p1:float64,p2:float64,p3:float64) -> float64 {
+    let u=1.0-t;
+    return u*u*u*p0+3.0*u*u*t*p1+3.0*u*t*t*p2+t*t*t*p3;
+}
+
+fn bezier_eval(ch:Channel,i:int32,frame:float64) -> float64 {
+    let f0=ch.frames.Get(i); let f1=ch.frames.Get(i+1);
+    let v0=ch.values.Get(i); let v1=ch.values.Get(i+1);
+    if (!(f1>f0)) { return v0; }
+    var p1x=ch.hrx.Get(i); var p1y=ch.hry.Get(i);
+    var p2x=ch.hlx.Get(i+1); var p2y=ch.hly.Get(i+1);
+    let bad=(!finite(p1x) || !finite(p1y) || !finite(p2x) || !finite(p2y)
+        || (p1x==0.0 && p1y==0.0 && p2x==0.0 && p2y==0.0));
+    if (bad) {
+        p1x=f0+(f1-f0)/3.0; p1y=v0;
+        p2x=f1-(f1-f0)/3.0; p2y=v1;
+    }
+    if (p1x<f0) { p1x=f0; }
+    // Shorten an overlong handle along its tangent, not horizontally.
+    if (p1x>f1) { p1y=v0+(p1y-v0)*(f1-f0)/(p1x-f0); p1x=f1; }
+    if (p2x<f0) { p2y=v1+(p2y-v1)*(f1-f0)/(f1-p2x); p2x=f0; }
+    if (p2x>f1) { p2x=f1; }
+    var lo=0.0; var hi=1.0; var t=0.5;
+    for it in 0..28 {
+        t=(lo+hi)*0.5;
+        let x=bezier_axis(t,f0,p1x,p2x,f1);
+        if (x<frame) { lo=t; } else { hi=t; }
+    }
+    return bezier_axis((lo+hi)*0.5,v0,p1y,p2y,v1);
+}
+
+pub fn eval_channel(ch:Channel,frame:float64) -> float64 {
+    if (ch.frames.Len()==0) { return 0.0; }
+    if (frame<=ch.frames.Get(0)) { return ch.values.Get(0); }
+    let last=ch.frames.Len()-1;
+    if (frame>=ch.frames.Get(last)) { return ch.values.Get(last); }
+    var lo=0; var hi=last;
+    while (hi-lo>1) {
+        let mid=(hi+lo)/2;
+        if (ch.frames.Get(mid)<=frame) { lo=mid; } else { hi=mid; }
+    }
+    let a=ch.frames.Get(lo); let b=ch.frames.Get(hi);
+    if (frame==a || ch.ipos.Get(lo)==0 || b==a) { return ch.values.Get(lo); }
+    if (ch.ipos.Get(lo)==2) { return bezier_eval(ch,lo,frame); }
+    let t=(frame-a)/(b-a);
+    return ch.values.Get(lo)+(ch.values.Get(hi)-ch.values.Get(lo))*t;
+}
+
+fn channel_id(ch:Channel) -> string {
+    return ch.bone+":"+ch.prop+":"+ToString(ch.comp);
+}
+
+fn base_value(ch:Channel) -> float64 {
+    if (ch.prop=="scale" || (ch.prop=="rotation_quaternion" && ch.comp==0)) { return 1.0; }
+    return 0.0;
+}
+
+fn flagged(clip:Clip,bit:int32) -> bool { return clip.flags/bit%2==1; }
+fn direct(c:Clip) -> bool { return flagged(c,536870912); } // NO_TIME_MAP
+
+// On one NLA track a shared endpoint belongs to the earlier strip. Outside
+// strip bounds HOLD (0) and HOLD_FORWARD (1) sample the clamped endpoint;
+// NOTHING (2) contributes no channels. The active Action is not time-mapped.
+fn selected(track:Track,frame:float64) -> int32 {
+    for i in 0..track.clips.Len() {
+        let c=track.clips.Get(i);
+        if (frame<c.start) {
+            if (i==0 && c.extend==0) { return i; }
+            if (i>0 && track.clips.Get(i-1).extend!=2) { return i-1; }
+            return -1;
+        }
+        if (frame<=c.end) { return i; }
+    }
+    let last=track.clips.Len()-1;
+    if (last>=0 && track.clips.Get(last).extend!=2) { return last; }
+    return -1;
+}
+
+fn control(c:Clip,path:string,t:float64,fallback:float64) -> float64 {
+    for i in 0..c.controls.Len() {
+        let ch=c.controls.Get(i);
+        if (ch.path==path) { return eval_channel(ch,t); }
+    }
+    return fallback;
+}
+
+fn influence(c:Clip,t:float64) -> float64 {
+    if (flagged(c,4096)) { return 0.0; }
+    if (flagged(c,32) || direct(c)) {
+        // RNA clamps an animated influence to the legal interval.
+        let v=control(c,"influence",t,c.influence);
+        return Math.Max(0.0,Math.Min(1.0,v));
+    }
+    if (c.blendin>0 && t<=c.start+c.blendin) { return (t-c.start)/c.blendin; }
+    if (c.blendout>0 && t>=c.end-c.blendout) { return (c.end-t)/c.blendout; }
+    return 1.0;
+}
+
+fn source(c:Clip,t:float64) -> float64 {
+    if (direct(c)) { return t; }
+    let span=c.last-c.first;
+    if (flagged(c,64)) {
+        let time=control(c,"strip_time",t,c.time);
+        if (!flagged(c,128)) { return time; }
+        // Blender's user-time cycle uses signed fmod(time-actstart, span).
+        let delta=time-c.first;
+        if (delta<0) { return delta+Math.Floor(-delta/span)*span; }
+        return delta-Math.Floor(delta/span)*span;
+    }
+    if (c.kind==1) {
+        if (flagged(c,2048)) { return (c.end-t)/(c.end-c.start); }
+        return (t-c.start)/(c.end-c.start);
+    }
+    // Internal seams wrap; the final endpoint of a whole repeat does not.
+    let period=span*c.scale;
+    let d=t-c.start;
+    var phase=(d-Math.Floor(d/period)*period)/c.scale;
+    if (t==c.end && c.repeats==Math.Floor(c.repeats)) { phase=span; }
+    if (flagged(c,2048)) { return c.last-phase; }
+    return c.first+phase;
+}
+
+// Action layer modes are NOT NLA blend modes. The first contributing layer
+// supplies the initial snapshot. A new component on later layers uses only
+// the weighted incoming value, not an implicit lower channel.
+fn layer_value(mode:int32,w:float64,lower:float64,upper:float64) -> float64 {
+    if (mode==1) { return lower*(1.0-w)+upper*w; }
+    if (mode==2) { return lower+upper*w; }
+    if (mode==3) { return lower-upper*w; }
+    if (mode==4) { return lower*upper*w; }
+    return upper*w;
+}
+
+class Pose {
+    values:List<float64>;
+    fn set_value(i:int32,v:float64) { self.values.Set(i,v); }
+}
+
+// NLA COMBINE uses normalized Hamilton multiplication, lower * (upper ^ w).
+// No sign flip: this is a rotation power, not shortest-path interpolation.
+fn combine_rotation(lower:Pose,upper:List<float64>,q:int32,w:float64) -> bool {
+    let aw=lower.values.Get(q); let ax=lower.values.Get(q+1); let ay=lower.values.Get(q+2); let az=lower.values.Get(q+3);
+    let bw=upper.Get(q); let bx=upper.Get(q+1); let by=upper.Get(q+2); let bz=upper.Get(q+3);
+    let n=Math.Sqrt(aw*aw+ax*ax+ay*ay+az*az);
+    let axis=Math.Sqrt(bx*bx+by*by+bz*bz);
+    if (!(n>1e-15) || !(axis>1e-15 || Math.Abs(bw)>1e-15)) { return false; }
+    var c=1.0; var s=0.0;
+    if (axis>1e-15) {
+        let theta=Math.Atan2(axis,bw)*w;
+        c=Math.Cos(theta); s=Math.Sin(theta)/axis;
+    }
+    lower.set_value(q,(aw*c-(ax*bx+ay*by+az*bz)*s)/n);
+    lower.set_value(q+1,(ax*c+(aw*bx+ay*bz-az*by)*s)/n);
+    lower.set_value(q+2,(ay*c+(aw*by+az*bx-ax*bz)*s)/n);
+    lower.set_value(q+3,(az*c+(aw*bz+ax*by-ay*bx)*s)/n);
+    return true;
+}
+
+// One sparse Action snapshot per sample, reused across all tracks. In
+// particular a missing scale or translation must not reset the lower stack.
+class Snapshot {
+    upper:List<float64>; seen:List<bool>; touched:List<int32>; contributed:bool;
+
+    fn mark(i:int32,v:float64) {
+        if (!self.seen.Get(i)) { self.seen.Set(i,true); self.touched.Push(i); }
+        self.upper.Set(i,v);
+    }
+
+    fn action(layers:List<Layer>,frame:float64) -> string {
+        for k in 0..self.touched.Len() { self.seen.Set(self.touched.Get(k),false); }
+        self.touched.Clear();
+        var cursor=0;
+        while (cursor<layers.Len()) {
+            let index=layers.Get(cursor).index;
+            var chosen=-1;
+            // An Action strip's last frame is a weak match: a following
+            // strip that starts on this same frame takes precedence.
+            while (cursor<layers.Len() && layers.Get(cursor).index==index) {
+                let s=layers.Get(cursor);
+                if (frame>=s.start && frame<=s.end && s.influence>0 && s.channels.Len()>0) {
+                    if (chosen<0 || layers.Get(chosen).end==frame) { chosen=cursor; }
+                }
+                cursor+=1;
+            }
+            if (chosen<0) { continue; }
+            let layer=layers.Get(chosen);
+            let first=self.touched.Len()==0;
+            let t=frame-layer.offset;
+            for k in 0..layer.channels.Len() {
+                let ch=layer.channels.Get(k); let i=ch.ordinal;
+                if (i<0 || i>=self.upper.Len()) { return "unbound Action channel"; }
+                var v=eval_channel(ch,t);
+                if (!first) {
+                    if (self.seen.Get(i)) { v=layer_value(layer.mode,layer.influence,self.upper.Get(i),v); }
+                    else { v*=layer.influence; }
+                }
+                if (!finite(v)) { return "Action layer value outside numeric limits"; }
+                self.mark(i,v);
+            }
+        }
+        return "";
+    }
+
+    fn clip(c:Clip,t:float64,channels:List<Channel>,lower:Pose) -> string {
+        let w=influence(c,t);
+        if (w<=0) { return ""; }
+        let frame=source(c,t);
+        if (!finite(frame)) { return "invalid NLA source frame"; }
+        let reason=self.action(c.layers,frame);
+        if (reason!="") { return reason; }
+        if (self.touched.Len()==0) { return ""; }
+        self.contributed=true;
+        // NLA addresses quaternion properties as a unit, even when only
+        // some components have keys. Supply missing WXYZ from the identity.
+        let count=self.touched.Len();
+        for k in 0..count {
+            let i=self.touched.Get(k); let ch=channels.Get(i);
+            if (ch.prop!="rotation_quaternion") { continue; }
+            let q=i-ch.comp;
+            for j in q..(q+4) {
+                if (!self.seen.Get(j)) { self.mark(j,base_value(channels.Get(j))); }
+            }
+        }
+        for k in 0..self.touched.Len() {
+            let i=self.touched.Get(k); let ch=channels.Get(i);
+            let a=lower.values.Get(i); let b=self.upper.Get(i);
+            var v=a*(1.0-w)+b*w;
+            if (c.mode==1) { v=a+b*w; }
+            else if (c.mode==2) { v=a-b*w; }
+            else if (c.mode==3) { v=a*(1.0-w+w*b); }
+            else if (c.mode==4) {
+                if (ch.prop=="rotation_quaternion") {
+                    if (ch.comp==0 && !combine_rotation(lower,self.upper,i,w)) {
+                        return "NLA COMBINE requires nonzero quaternions";
+                    }
+                    continue;
+                }
+                if (ch.prop=="scale") {
+                    if (w==1) { v=a*b; }
+                    else if (b<0) { return "fractional NLA COMBINE of negative scale"; }
+                    else if (b==0) { v=0; }
+                    else { v=a*Math.Pow(b,w); }
+                } else { v=a+(b-base_value(ch))*w; }
+            }
+            if (!finite(v)) { return "NLA blend value outside numeric limits"; }
+            lower.set_value(i,v);
+        }
+        return "";
+    }
+
+    fn track(track:Track,frame:float64,channels:List<Channel>,lower:Pose) -> string {
+        let i=selected(track,frame);
+        if (i<0) { return ""; }
+        let c=track.clips.Get(i);
+        var t=frame;
+        if (!direct(c)) { t=Math.Max(c.start,Math.Min(c.end,frame)); }
+        if (c.kind==0) { return self.clip(c,t,channels,lower); }
+        if (influence(c,t)<=0) { return ""; }
+        if (c.kind!=1 || i==0 || i+1>=track.clips.Len()) { return "invalid NLA transition"; }
+        // Both endpoints blend against the same lower snapshot, not each
+        // other. Strip time (normalized) then crossfades their full results.
+        let left=track.clips.Get(i-1); let right=track.clips.Get(i+1);
+        if (left.kind!=0 || right.kind!=0) { return "NLA transition needs two action clips"; }
+        var ratio=source(c,t);
+        if (flagged(c,2048)) { ratio=1.0-ratio; }
+        if (!(ratio>=0 && ratio<=1)) { return "invalid NLA transition time"; }
+        let rhs=new Pose {values:List.New()};
+        for k in 0..lower.values.Len() { rhs.values.Push(lower.values.Get(k)); }
+        let a=self.clip(left,c.start,channels,lower);
+        if (a!="") { return a; }
+        let b=self.clip(right,c.end,channels,rhs);
+        if (b!="") { return b; }
+        for k in 0..lower.values.Len() {
+            lower.set_value(k,lower.values.Get(k)*(1.0-ratio)+rhs.values.Get(k)*ratio);
+        }
+        return "";
+    }
+}
+
+pub class Stack {
+    tracks:List<Track>; channels:List<Channel>; error:string;
+
+    pub fn column(bone:string,prop:string,i:int32) {
+        self.channels.Push(new Channel {path:"",bone:bone,prop:prop,array_index:i,comp:i,slot:0,layer:-1,strip:-1,
+            ordinal:self.channels.Len(),supported:true,reason:"",frames:List.New(),values:List.New(),
+            ipos:List.New(),hlx:List.New(),hly:List.New(),hrx:List.New(),hry:List.New(),ipo:1,keys:Json.Array()});
+    }
+
+    // Stack.channels contains complete properties. Resolve source ordinals
+    // once after selecting the slot and before sampling the frame range.
+    pub fn bind() {
+        let ids:Map<string,int32> = Map.New();
+        for i in 0..self.channels.Len() {
+            let ch=self.channels.Get(i); let id=channel_id(ch);
+            if (ids.Has(id)) { self.error="duplicate stack channel"; return; }
+            if (ch.prop=="rotation_quaternion") {
+                let q=i-ch.comp;
+                if (ch.comp<0 || ch.comp>3 || q<0 || q+4>self.channels.Len()) {
+                    self.error="incomplete stack quaternion"; return;
+                }
+                for j in 0..4 {
+                    let z=self.channels.Get(q+j);
+                    if (z.bone!=ch.bone || z.prop!=ch.prop || z.comp!=j) {
+                        self.error="unordered stack quaternion"; return;
+                    }
+                }
+            }
+            ids.Set(id,i);
+        }
+        for ti in 0..self.tracks.Len() {
+            let clips=self.tracks.Get(ti).clips;
+            for ci in 0..clips.Len() {
+                let c=clips.Get(ci);
+                if (!flagged(c,4096) && !direct(c)) {
+                    if (flagged(c,64)) {
+                        if (flagged(c,128) && !(c.last>c.first)) { self.error="invalid cyclic strip_time span"; return; }
+                    } else if (c.kind==1) {
+                        if (!(c.end>c.start)) { self.error="invalid transition duration"; return; }
+                    } else if (!(c.last>c.first && c.scale>0)) { self.error="invalid NLA repeat period"; return; }
+                }
+                let layers=c.layers;
+                for li in 0..layers.Len() {
+                    let curves=layers.Get(li).channels;
+                    for k in 0..curves.Len() {
+                        let ch=curves.Get(k); let id=channel_id(ch);
+                        if (!ids.Has(id)) { self.error="unknown stack channel: "+id; return; }
+                        ch.ordinal=ids.Get(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sample(frame:float64) -> List<float64> {
+        let pose=new Pose {values:List.New()};
+        if (self.error!="") { return pose.values; }
+        let s=new Snapshot {upper:List.New(),seen:List.New(),touched:List.New(),contributed:false};
+        for i in 0..self.channels.Len() {
+            pose.values.Push(base_value(self.channels.Get(i)));
+            s.upper.Push(0.0); s.seen.Push(false);
+        }
+        for ti in 0..self.tracks.Len() {
+            let issue=s.track(self.tracks.Get(ti),frame,self.channels,pose);
+            if (issue!="") { self.error=issue; return pose.values; }
+        }
+        if (!s.contributed && self.channels.Len()==1 && self.channels.Get(0).prop=="eval_time") {
+            self.error="no active eval_time curve at scene frame";
+        }
+        return pose.values;
+    }
+}

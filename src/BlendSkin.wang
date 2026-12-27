@@ -1,9 +1,11 @@
-// Scoped armature skinning and shape-key mixing for .blend migration.
-// Reads DNA-exposed rest bones, PoseChannel transforms, vertex weights and
-// KeyBlock coordinates. Supports linear blend skinning for identity/rest pose
-// and simple PoseChannel transforms plus local root Limit Location. Other
-// constraints, IK and segmented B-Bones return explicit errors so the caller
-// can degrade honestly. No Blender evaluation or code execution.
+// Apply saved armature pose, IK constraints, B-Bone segments and shape keys.
+// The importer evaluates data only and never runs embedded Blender code.
+import "BlendRig.wang" as rig;
+import "BlendBones.wang" as armature;
+import "BlendIK.wang" as ik;
+import "BlendSplineIK.wang" as spline;
+import "BlendBbone.wang" as bbone;
+import "BlendWeightSource.wang" as weights_src;
 import "BlendFile.wang" as file;
 import "Core.wang" as core;
 import "BlendPose.wang" as pose;
@@ -230,7 +232,7 @@ pub fn mesh_key_block(a:file.Archive, mesh_block:int32, me:int32) -> int32 {
 
 pub fn apply_shape_keys(a:file.Archive, key_block:int32, m:core.Mesh) -> ShapeApply {
     let extra=catalog.extra(a,["bAction","FCurve","BezTriple","AnimData","RenderData","ActionLayer","ActionStrip",
-        "ActionStripKeyframeData","ActionChannelBag","ActionChannelbag"]);
+        "ActionStripKeyframeData","ActionChannelBag","ActionChannelbag","ActionSlot","NlaTrack","NlaStrip"]);
     var scene = -1; var count=0;
     for i in 0..a.blocks.Len() {
         if (a.blocks.Get(i).code=="SC") { scene=i; count+=1; }
@@ -419,157 +421,8 @@ fn catalog_name(a:file.Archive, block_index:int32) -> string {
 
 // ---------------- Armature skinning ----------------
 
-class Xf {
-    x:core.V3;
-    y:core.V3;
-    z:core.V3;
-    pos:core.V3;
-}
-
-class XfInv {
-    ok:bool;
-    xf:Xf;
-}
-
-fn xf_identity() -> Xf {
-    return new Xf {x:core.v3(1,0,0),y:core.v3(0,1,0),z:core.v3(0,0,1),pos:core.v3(0,0,0)};
-}
-
-fn xf_apply(t:Xf, v:core.V3) -> core.V3 {
-    let d=core.vAdd(core.vAdd(core.vMul(t.x,v.x),core.vMul(t.y,v.y)),core.vMul(t.z,v.z));
-    return core.vAdd(t.pos,d);
-}
-
-fn xf_dir(t:Xf, v:core.V3) -> core.V3 {
-    return core.vAdd(core.vAdd(core.vMul(t.x,v.x),core.vMul(t.y,v.y)),core.vMul(t.z,v.z));
-}
-
-fn xf_mul(a:Xf, b:Xf) -> Xf {
-    return new Xf {x:xf_dir(a,b.x),y:xf_dir(a,b.y),z:xf_dir(a,b.z),pos:xf_apply(a,b.pos)};
-}
-
-fn xf_inv(a:Xf) -> XfInv {
-    let c23=core.vCross(a.y,a.z);
-    let det=core.vDot(a.x,c23);
-    if (Math.Abs(det)<1.0e-12 || !finite(det)) {
-        return new XfInv {ok:false,xf:xf_identity()};
-    }
-    let r1=core.vMul(c23,1.0/det);
-    let r2=core.vMul(core.vCross(a.z,a.x),1.0/det);
-    let r3=core.vMul(core.vCross(a.x,a.y),1.0/det);
-    let inv=new Xf {x:core.v3(r1.x,r2.x,r3.x),y:core.v3(r1.y,r2.y,r3.y),z:core.v3(r1.z,r2.z,r3.z),pos:core.v3(0,0,0)};
-    inv.pos=core.vMul(xf_dir(inv,a.pos),-1.0);
-    return new XfInv {ok:true,xf:inv};
-}
-
-fn vcopy(v:core.V3) -> core.V3 {
-    return core.v3(v.x,v.y,v.z);
-}
-
-fn xf_from_pose(t:pose.Pose) -> Xf {
-    return new Xf {x:vcopy(t.x),y:vcopy(t.y),z:vcopy(t.z),pos:vcopy(t.pos)};
-}
-
-fn xf_translate(v:core.V3) -> Xf {
-    return new Xf {x:core.v3(1,0,0),y:core.v3(0,1,0),z:core.v3(0,0,1),pos:vcopy(v)};
-}
-
-fn xf_scale(v:core.V3) -> Xf {
-    return new Xf {x:core.v3(v.x,0,0),y:core.v3(0,v.y,0),z:core.v3(0,0,v.z),pos:core.v3(0,0,0)};
-}
-
-fn xf_from_quat(w:float64, x:float64, y:float64, z:float64) -> XfInv {
-    let norm=x*x+y*y+z*z+w*w;
-    if (!(norm>1.0e-18) || !finite(norm)) { return new XfInv {ok:false,xf:xf_identity()}; }
-    let k=2.0/norm;
-    let m=new Xf {
-        x:core.v3(1.0-k*(y*y+z*z),k*(x*y+w*z),k*(x*z-w*y)),
-        y:core.v3(k*(x*y-w*z),1.0-k*(x*x+z*z),k*(y*z+w*x)),
-        z:core.v3(k*(x*z+w*y),k*(y*z-w*x),1.0-k*(x*x+y*y)),
-        pos:core.v3(0,0,0)};
-    return new XfInv {ok:true,xf:m};
-}
-
-fn euler_basis(e:core.V3, mode:int32) -> XfInv {
-    // Inputs are radians; PoseChannel Euler orders follow Blender rotmode 1..6.
-    let deg=core.vMul(vcopy(e),1.0/core.deg2rad());
-    let vx=deg.x; let vy=deg.y; let vz=deg.z;
-    var rx=core.v3(1,0,0); var ry=core.v3(0,1,0); var rz=core.v3(0,0,1);
-    if (mode==1) {
-        rx=core.vRotEuler(core.v3(1,0,0),vx,vy,vz);
-        ry=core.vRotEuler(core.v3(0,1,0),vx,vy,vz);
-        rz=core.vRotEuler(core.v3(0,0,1),vx,vy,vz);
-    } else if (mode==2) {
-        rx=rot_order(core.v3(1,0,0),vx,vy,vz,2);
-        ry=rot_order(core.v3(0,1,0),vx,vy,vz,2);
-        rz=rot_order(core.v3(0,0,1),vx,vy,vz,2);
-    } else if (mode==3) {
-        rx=rot_order(core.v3(1,0,0),vx,vy,vz,3);
-        ry=rot_order(core.v3(0,1,0),vx,vy,vz,3);
-        rz=rot_order(core.v3(0,0,1),vx,vy,vz,3);
-    } else if (mode==4) {
-        rx=rot_order(core.v3(1,0,0),vx,vy,vz,4);
-        ry=rot_order(core.v3(0,1,0),vx,vy,vz,4);
-        rz=rot_order(core.v3(0,0,1),vx,vy,vz,4);
-    } else if (mode==5) {
-        rx=rot_order(core.v3(1,0,0),vx,vy,vz,5);
-        ry=rot_order(core.v3(0,1,0),vx,vy,vz,5);
-        rz=rot_order(core.v3(0,0,1),vx,vy,vz,5);
-    } else if (mode==6) {
-        rx=rot_order(core.v3(1,0,0),vx,vy,vz,6);
-        ry=rot_order(core.v3(0,1,0),vx,vy,vz,6);
-        rz=rot_order(core.v3(0,0,1),vx,vy,vz,6);
-    } else {
-        return new XfInv {ok:false,xf:xf_identity()};
-    }
-    return new XfInv {ok:true,xf:new Xf {x:rx,y:ry,z:rz,pos:core.v3(0,0,0)}};
-}
-
-fn rot_order(v:core.V3, rx:float64, ry:float64, rz:float64, mode:int32) -> core.V3 {
-    if (mode==2) { return core.vRotEuler(core.vRotEuler(v,rx,0.0,rz),0.0,ry,0.0); }
-    if (mode==3) { return core.vRotEuler(core.vRotEuler(v,0.0,ry,0.0),rx,0.0,rz); }
-    if (mode==4) { return core.vRotEuler(core.vRotEuler(v,0.0,ry,rz),rx,0.0,0.0); }
-    if (mode==5) { return core.vRotEuler(core.vRotEuler(v,0.0,0.0,rz),rx,ry,0.0); }
-    if (mode==6) { return core.vRotEuler(core.vRotEuler(core.vRotEuler(v,0.0,0.0,rz),0.0,ry,0.0),rx,0.0,0.0); }
-    return core.vRotEuler(v,rx,ry,rz);
-}
-
-fn rest_basis(head:core.V3, tail:core.V3, roll:float64) -> XfInv {
-    let h=vcopy(head); let t=vcopy(tail);
-    let dir=core.vSub(t,h);
-    let len=core.vLen(dir);
-    if (!(len>1.0e-9) || !finite(len)) { return new XfInv {ok:false,xf:xf_identity()}; }
-    let y=core.vMul(dir,1.0/len);
-    var x=core.v3(0,0,0);
-    var z=core.v3(0,0,0);
-    if (Math.Abs(y.y)>0.9999) {
-        if (y.y>0.0) { x=core.v3(1,0,0); z=core.v3(0,0,1); }
-        else { x=core.v3(-1,0,0); z=core.v3(0,0,1); }
-    } else {
-        x=core.vNorm(core.vCross(core.v3(0,1,0),vcopy(y)));
-        z=core.vNorm(core.vCross(vcopy(x),vcopy(y)));
-    }
-    var xr=vcopy(x); var zr=vcopy(z);
-    if (roll!=0.0 && finite(roll)) {
-        let c=Math.Cos(roll); let s=Math.Sin(roll);
-        xr=core.vAdd(core.vMul(vcopy(x),c),core.vMul(vcopy(z),s));
-        zr=core.vAdd(core.vMul(vcopy(x),-s),core.vMul(vcopy(z),c));
-    }
-    return new XfInv {ok:true,xf:new Xf {x:vcopy(xr),y:vcopy(y),z:vcopy(zr),pos:vcopy(h)}};
-}
-
-class BoneRec {
-    name:string;
-    block:int32;
-    head:core.V3;
-    tail:core.V3;
-    roll:float64;
-    parent_block:int32;
-    parent:int32;
-    valid:bool;
-}
-
 class ChanRec {
+    base:int32;
     name:string;
     loc:core.V3;
     eul:core.V3;
@@ -610,22 +463,11 @@ pub class SkinResult {
 fn read_weights(a:file.Archive, object_block:int32, ob:int32, mesh_block:int32, me:int32, nv:int32) -> WeightData {
     let out=new WeightData {ok:true,has_data:false,complete:false,reason:"",vstart:List.New(),wgroup:List.New(),
         wvalue:List.New(),group_names:List.New(),weighted_vertices:0,parsed_rows:0,invalid_rows:0};
-    // Deform group names
-    var gc=list_first(a,object_block,ob,"Object.defbase");
-    var gcount=0;
-    while (gc>=0 && gcount<4096) {
-        let gbase=a.blocks.Get(gc).start;
-        out.group_names.Push(a.text_field(gbase,"bDeformGroup.name"));
-        let nxt=field_ptr(a,object_block,gbase,"bDeformGroup.next");
-        if (nxt<0) { break; }
-        gc=nxt; gcount+=1;
-    }
-    let dvp=a.field(me,"Mesh.dvert",a.ptr);
-    if (dvp<0 || a.empty_ptr(dvp)) {
-        out.reason="mesh has no MDeformVert weight data";
-        return out;
-    }
-    let dvb=ref(a,mesh_block,dvp);
+    let source=weights_src.read(a,object_block,ob,mesh_block,me,nv);
+    if (source.error!="") { out.ok=false; out.reason=source.error; return out; }
+    out.group_names=source.groups;
+    let dvb=source.dvert;
+    if (dvb<0) { out.reason="mesh has no MDeformVert weight data"; return out; }
     let step=a.stride("MDeformVert");
     if (dvb<0 || step<=0 || a.typed(dvb,"MDeformVert")<0) {
         out.ok=false; out.reason="MDeformVert block or layout unavailable";
@@ -650,15 +492,15 @@ fn read_weights(a:file.Archive, object_block:int32, ob:int32, mesh_block:int32, 
         let dwp=a.field(rp,"MDeformVert.dw",a.ptr);
         if (dwp<0 || a.empty_ptr(dwp)) { out.complete=false; out.invalid_rows+=1; continue; }
         let wb=ref(a,mesh_block,dwp);
-        if (wb<0 || wstep<=0 || a.blocks.Get(wb).size<tot*wstep) {
+        if (a.typed(wb,"MDeformWeight")<0 || wstep<=0 || a.blocks.Get(wb).size<tot*wstep) {
             out.complete=false; out.invalid_rows+=1; continue;
         }
         let wbase=a.blocks.Get(wb).start;
         for wi in 0..tot {
             let wp=wbase+wi*wstep;
             var def_nr=a.int_field(wp,"MDeformWeight.def_nr",4,-1);
-            var wv=a.float_field(wp,"MDeformWeight.weight",0.0);
-            if (!finite(wv)) { wv=0.0; out.invalid_rows+=1; }
+            var wv=weights_src.weight(a,wp);
+            if (wv<0) { wv=0.0; out.invalid_rows+=1; }
             if (def_nr<0 || def_nr>=out.group_names.Len()) {
                 out.invalid_rows+=1;
                 def_nr=-1;
@@ -675,7 +517,12 @@ fn read_weights(a:file.Archive, object_block:int32, ob:int32, mesh_block:int32, 
 
 // Constraint records are outside the static-mesh SDNA whitelist. Resolve
 // the supplemental layout once, only for poses that actually use it.
+class Solver {
+    bone:string; kind:int32; data:int32; influence:float64;
+}
+
 class Constraints {
+    solvers:List<Solver>; influenced:bool; has_ik:bool;
     dna:catalog.DnaExtra; parsed:bool; error:string; limits:int32; inactive:int32; ik_settings:int32;
     fn fail(reason:string) { self.error=reason; }
     fn field(base:int32,key:string,width:int32) -> int32 {
@@ -722,7 +569,7 @@ class Constraints {
         // DNA_action_types: ikflag stores DOF locks and limits, NOT solver activation.
         if (int_any(a,channel,"bPoseChannel.ikflag",0)!=0) { self.ik_settings+=1; }
         let flags=int_any(a,channel,"bPoseChannel.constflag",0);
-        if (flags/64%2==1) { return "IK chain influence is not evaluated"; }
+        if (flags/64%2==1) { self.influenced=true; }
         if (!a.list_nonempty_field(channel,"bPoseChannel.constraints")) {
             if (flags%2==1 || flags/32%2==1 || flags/8%2==1) { return "IK or Spline IK indicated without a readable list"; }
             if (flags/2%2==1) { return "constraint flags without a readable list"; }
@@ -730,7 +577,8 @@ class Constraints {
         }
         if (!self.parsed) {
             self.parsed=true;
-            let wanted:List<string> = ["bConstraint","bLocLimitConstraint"];
+            let wanted:List<string> = ["bConstraint","bLocLimitConstraint","bKinematicConstraint",
+                "bSplineIKConstraint","bItasc","Curve","Nurb","BPoint","BezTriple"];
             if (self.dna.parse(a,wanted)!="") { return "constraint layout unavailable"; }
         }
         var cursor=list_first(a,owner,channel,"bPoseChannel.constraints");
@@ -743,8 +591,23 @@ class Constraints {
             let flag=a.short(self.field(base,"bConstraint.flag",2));
             let p=self.field(base,"bConstraint.enforce",4);
             if (flag<0 || p<0 || !(a.real(p)>=0 && a.real(p)<=1)) { return "invalid constraint settings"; }
+            if (kind==3) { self.has_ik=true; }
             if (flag/4%2==1 || flag/512%2==1 || a.real(p)==0) { self.inactive+=1; }
-            else if (kind==3 || kind==22) { return "IK or Spline IK constraints are not evaluated"; }
+            else if (kind==3 || kind==22) {
+                var layout="bKinematicConstraint"; var label="IK";
+                if (kind==22) { layout="bSplineIKConstraint"; label="Spline IK"; }
+                let id=ref(a,owner,self.field(base,"bConstraint.data",a.ptr));
+                let data=self.block(a,id,layout);
+                if (data<0) { return "missing "+label+" constraint data"; }
+                let own=self.field(base,"bConstraint.ownspace",1);
+                let target=self.field(base,"bConstraint.tarspace",1);
+                if ((own>=0 && a.data[own]!=0) || (target>=0 && a.data[target]!=0)) {
+                    return label+" requires WORLD target and owner spaces";
+                }
+                if (self.solvers.Len()>=128) { return "armature exceeds 128 active IK constraints"; }
+                self.solvers.Push(new Solver {bone:a.text_field(channel,"bPoseChannel.name"),kind:kind,
+                    data:data,influence:a.real(p)});
+            }
             else if (kind==6 && flag/64%2==0) {
                 let why=self.limit(a,owner,base,loc,a.real(p)); if (why!="") { return why; }
             } else { return "unsupported pose constraint type "+ToString(kind); }
@@ -755,6 +618,68 @@ class Constraints {
         }
         return "constraint list exceeds 128";
     }
+
+    // Solve private branches before moving a shared parent. Only full
+    // positional tasks may be replayed: never apply an influence twice.
+    fn solve(a:file.Archive,owner:int32,sk:rig.Skeleton,rows:json) -> string {
+        if (self.solvers.Len()==0) { return ""; }
+        let jobs:List<ik.IkJob> = List.New();
+        let uses:List<int32> = List.New();
+        for i in 0..sk.names.Len() { uses.Push(0); }
+        for i in 0..self.solvers.Len() {
+            let op=self.solvers.Get(i);
+            let tip=sk.find(op.bone);
+            if (tip<0) { return "IK owner bone missing: "+op.bone; }
+            let job=ik.task();
+            Json.Set(job.row,"bone",Json.FromString(op.bone));
+            Json.Set(job.row,"influence",Json.FromF64(op.influence));
+            if (op.kind==3) {
+                Json.Set(job.row,"type",Json.FromString("IK"));
+                let why=job.plan(a,self.dna,sk,tip,op.data,op.influence);
+                if (why!="") { return op.bone+": "+why; }
+                for k in 0..job.ids.Len() {
+                    let id=job.ids.Get(k);
+                    uses.Set(id,uses.Get(id)+1);
+                }
+            } else { Json.Set(job.row,"type",Json.FromString("SPLINE_IK")); }
+            jobs.Push(job);
+        }
+        for i in 0..jobs.Len() {
+            let op=self.solvers.Get(i);
+            let job=jobs.Get(i);
+            var why="";
+            if (op.kind==3) {
+                job.split(uses);
+                why=ik.solve_task(a,self.dna,owner,sk,job,op.data,op.influence,job.row,job.branch);
+                if (why=="" && job.branch>0 && !j.flag(job.row,"converged")) {
+                    why=ik.solve_task(a,self.dna,owner,sk,job,op.data,op.influence,job.row,0);
+                }
+            } else {
+                why=spline.solve(a,self.dna,owner,sk,sk.find(op.bone),op.data,op.influence,job.row);
+            }
+            if (why!="") { return op.bone+": "+why; }
+        }
+        for i in 0..jobs.Len() {
+            let op=self.solvers.Get(i);
+            let job=jobs.Get(i);
+            if (op.kind==3) {
+                var why=job.measure(sk,job.row);
+                if (why=="" && job.branch>0 && !j.flag(job.row,"converged")) {
+                    why=ik.solve_task(a,self.dna,owner,sk,job,op.data,op.influence,job.row,job.branch);
+                }
+                if (why!="") { return op.bone+": "+why; }
+            }
+        }
+        for i in 0..jobs.Len() {
+            let job=jobs.Get(i);
+            if (job.ids.Len()>0) {
+                let why=job.measure(sk,job.row);
+                if (why!="") { return self.solvers.Get(i).bone+": "+why; }
+            }
+            Json.Push(rows,job.row);
+        }
+        return "";
+    }
 }
 
 fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Constraints) -> List<ChanRec> {
@@ -762,6 +687,7 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Co
     if (pose_block<0) { return out; }
     let pbase=a.typed(pose_block,"bPose");
     if (pbase<0) { state.fail("invalid bPose"); return out; }
+    let seen:Map<string,bool> = Map.New();
     let first=list_first(a,arm_obj_block,pbase,"bPose.chanbase");
     if (first<0 && a.list_nonempty_field(pbase,"bPose.chanbase")) { state.fail("unresolved pose channel list"); return out; }
     var cursor=first;
@@ -770,15 +696,32 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Co
         let cbase=a.typed(cursor,"bPoseChannel");
         if (cbase<0) { state.fail("invalid pose channel"); return out; }
         let name=a.text_field(cbase,"bPoseChannel.name");
+        if (name=="" || seen.Has(name)) { state.fail("cyclic or ambiguous pose channel list"); return out; }
+        seen.Set(name,true);
         let has_loc=a.offsets.Has("bPoseChannel.loc") && a.widths.Get("bPoseChannel.loc")>=12;
         let has_eul=a.offsets.Has("bPoseChannel.eul") && a.widths.Get("bPoseChannel.eul")>=12;
-        let has_quat=a.offsets.Has("bPoseChannel.quat") && a.widths.Get("bPoseChannel.quat")>=16;
-        let has_size=a.offsets.Has("bPoseChannel.size") && a.widths.Get("bPoseChannel.size")>=12;
+        var has_quat=a.offsets.Has("bPoseChannel.quat") && a.widths.Get("bPoseChannel.quat")>=16;
+        var scale_id="bPoseChannel.scale";
+        if (a.field_width(scale_id)<12) { scale_id="bPoseChannel.size"; }
+        let has_size=a.field_width(scale_id)>=12;
         let loc=vec3_field(a,cbase,"bPoseChannel.loc",0,0,0);
         let eul=vec3_field(a,cbase,"bPoseChannel.eul",0,0,0);
-        let quat=vec4_field(a,cbase,"bPoseChannel.quat",1.0);
-        let size=vec3_field(a,cbase,"bPoseChannel.size",1,1,1);
-        let rotmode=int_any(a,cbase,"bPoseChannel.rotmode",0);
+        var quat=vec4_field(a,cbase,"bPoseChannel.quat",1.0);
+        let size=vec3_field(a,cbase,scale_id,1,1,1);
+        var rotmode=int_any(a,cbase,"bPoseChannel.rotmode",0);
+        if (rotmode==65535 || rotmode==-1) {
+            let axis=vec3_field(a,cbase,"bPoseChannel.rotAxis",0,0,0);
+            let at=a.field(cbase,"bPoseChannel.rotAngle",4);
+            let half=a.real(at)*0.5;
+            if (at<0 || !finite(half) || !(core.vLen(axis)>1.0e-12)) {
+                state.fail("invalid axis-angle pose channel"); return out;
+            }
+            let v=core.vMul(core.vNorm(axis),Math.Sin(half));
+            quat=[Math.Cos(half),v.x,v.y,v.z]; rotmode=0; has_quat=true;
+        }
+        if (!finite(core.vLen(loc)) || !finite(core.vLen(size)) || (rotmode>0 && !finite(core.vLen(eul)))) {
+            state.fail("non-finite pose transform"); return out;
+        }
         let before=state.limits;
         let why=state.apply(a,arm_obj_block,cbase,loc);
         if (why!="") { state.fail(name+": "+why); return out; }
@@ -794,7 +737,7 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Co
             else if (has_quat) {
                 let qw=quat.Get(0); let qx=quat.Get(1); let qy=quat.Get(2); let qz=quat.Get(3);
                 let nrm=Math.Sqrt(qw*qw+qx*qx+qy*qy+qz*qz);
-                if (!(nrm>1e-12)) { identity=false; }
+                if (!finite(nrm) || !(nrm>1e-12)) { identity=false; }
                 else {
                     let aw=Math.Abs(qw/nrm);
                     if (Math.Abs(aw-1.0)>1e-9) { identity=false; }
@@ -811,7 +754,7 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Co
         } else {
             identity=false;
         }
-        let rec=new ChanRec {name:name,loc:loc,eul:eul,quat:quat,size:size,rotmode:rotmode,
+        let rec=new ChanRec {base:cbase,name:name,loc:loc,eul:eul,quat:quat,size:size,rotmode:rotmode,
             has_loc:has_loc,has_eul:has_eul,has_quat:has_quat,has_size:has_size,
             limits:state.limits-before,identity:identity};
         out.Push(rec);
@@ -826,7 +769,7 @@ fn read_channels(a:file.Archive, arm_obj_block:int32, pose_block:int32, state:Co
     return out;
 }
 
-fn find_bone(bones:List<BoneRec>, name:string) -> int32 {
+fn find_bone(bones:List<armature.BoneRec>, name:string) -> int32 {
     for i in 0..bones.Len() { if (bones.Get(i).name==name) { return i; } }
     return -1;
 }
@@ -836,37 +779,37 @@ fn find_chan(chans:List<ChanRec>, name:string) -> int32 {
     return -1;
 }
 
-fn chan_local(c:ChanRec) -> XfInv {
-    var rot=new XfInv {ok:true,xf:xf_identity()};
+fn chan_local(c:ChanRec) -> rig.XfInv {
+    var rot=new rig.XfInv {ok:true,xf:rig.xf_identity()};
     if (c.rotmode==0) {
         if (c.has_quat) {
             let q=c.quat;
-            rot=xf_from_quat(q.Get(0),q.Get(1),q.Get(2),q.Get(3));
+            rot=rig.xf_from_quat(q.Get(0),q.Get(1),q.Get(2),q.Get(3));
         }
     } else if (c.rotmode>=1 && c.rotmode<=6) {
-        if (c.has_eul) { rot=euler_basis(c.eul,c.rotmode); }
-        else { return new XfInv {ok:false,xf:xf_identity()}; }
+        if (c.has_eul) { rot=rig.euler_basis(c.eul,c.rotmode); }
+        else { return new rig.XfInv {ok:false,xf:rig.xf_identity()}; }
     } else {
-        return new XfInv {ok:false,xf:xf_identity()};
+        return new rig.XfInv {ok:false,xf:rig.xf_identity()};
     }
-    if (!rot.ok) { return new XfInv {ok:false,xf:xf_identity()}; }
+    if (!rot.ok) { return new rig.XfInv {ok:false,xf:rig.xf_identity()}; }
     var locv=core.v3(0,0,0);
     if (c.has_loc) { locv=c.loc; }
     var szv=core.v3(1,1,1);
     if (c.has_size) { szv=c.size; }
     if (Math.Abs(szv.x)<1e-12 || Math.Abs(szv.y)<1e-12 || Math.Abs(szv.z)<1e-12) {
-        return new XfInv {ok:false,xf:xf_identity()};
+        return new rig.XfInv {ok:false,xf:rig.xf_identity()};
     }
-    let tr=xf_translate(locv);
-    let sc=xf_scale(szv);
-    let m=xf_mul(tr,xf_mul(rot.xf,sc));
-    return new XfInv {ok:true,xf:m};
+    let tr=rig.xf_translate(locv);
+    let sc=rig.xf_scale(szv);
+    let m=rig.xf_mul(tr,rig.xf_mul(rot.xf,sc));
+    return new rig.XfInv {ok:true,xf:m};
 }
 
-fn bone_depth(bones:List<BoneRec>, idx:int32) -> int32 {
+fn bone_depth(bones:List<armature.BoneRec>, idx:int32) -> int32 {
     var cur=idx;
     var d:int32=0;
-    for step in 0..64 {
+    for step in 0..256 {
         if (cur<0) { return d; }
         if (cur>=bones.Len()) { return -1; }
         let p=bones.Get(cur).parent;
@@ -877,8 +820,28 @@ fn bone_depth(bones:List<BoneRec>, idx:int32) -> int32 {
     return -1;
 }
 
-pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, mesh_block:int32, me:int32, arm_obj_block:int32) -> SkinResult {
-    let out=new SkinResult {ok:true,error:"",mesh:m.clone(),receipt:Json.Object(),deformed:0,max_displacement:0.0};
+fn mark_rest(receipt:json) {
+    // Rest identity: deformation is mathematically identity; mark evaluated with receipt.
+    Json.Set(receipt,"mode",Json.FromString("rest"));
+    Json.Set(receipt,"pose_identity",Json.FromBool(true));
+    Json.Set(receipt,"deformed_vertices",j.idx(0));
+    Json.Set(receipt,"max_displacement",Json.FromF64(0.0));
+    Json.Set(receipt,"skin_evaluated",Json.FromBool(true));
+    Json.Set(receipt,"reason",Json.FromString("Rest/identity armature pose requires no vertex displacement; linear blend skinning is identity."));
+}
+
+class ArmatureSnapshot {
+    ok:bool; error:string; receipt:json; identity:bool;
+    skeleton:rig.Skeleton; bends:bbone.Bends; deform:List<rig.Xf>;
+}
+
+// Rig-only files use precisely the same solve as the Armature modifier, without
+// inventing vertices, groups, skin weights or a successful mesh evaluation.
+fn snapshot(a:file.Archive,arm_obj_block:int32,require_joints:bool) -> ArmatureSnapshot {
+    let sk=new rig.Skeleton {names:List.New(),parents:List.New(),bones:List.New(),channels:List.New(),
+        lengths:List.New(),order:List.New(),rest:List.New(),poses:List.New()};
+    let out=new ArmatureSnapshot {ok:true,error:"",receipt:Json.Object(),identity:false,
+        skeleton:sk,bends:bbone.empty(),deform:List.New()};
     if (arm_obj_block<0 || arm_obj_block>=a.blocks.Len() || a.blocks.Get(arm_obj_block).code!="OB") {
         out.ok=false; out.error="Armature modifier target object is unresolved"; return out;
     }
@@ -894,75 +857,12 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     if (arm_data_block<0 || (a.typed(arm_data_block,"bArmature")<0 && a.typed(arm_data_block,"Armature")<0)) {
         out.ok=false; out.error="armature data is unresolved"; return out;
     }
-    // Check every owned Bone block, not just the roots linked by bonebase.
-    // A segmented child can bend even if every rigid TRS is identity.
-    for bi in arm_data_block+1..a.blocks.Len() {
-        let b=a.blocks.Get(bi);
-        if (b.code!="DATA") { break; }
-        if (a.structure(bi)!="Bone") { continue; }
-        let stride=a.stride("Bone");
-        if (stride<1 || b.size<stride || b.size/stride>4096) { out.ok=false; out.error="invalid bone data"; return out; }
-        for k in 0..b.size/stride {
-            let bb=b.start+k*stride;
-            if (int_any(a,bb,"Bone.segments",1)>1) {
-                out.ok=false; out.error="segmented B-Bone is not evaluated: "+a.text_field(bb,"Bone.name"); return out;
-            }
-        }
-    }
-    // Bones
-    let bones:List<BoneRec> = List.New();
-    var bones_valid=false;
-    if (arm_data_block>=0) {
-        var abase=a.typed(arm_data_block,"bArmature");
-        if (abase<0) { abase=a.typed(arm_data_block,"Armature"); }
-        var first=-1;
-        if (abase>=0) {
-            var fld="bArmature.bonebase";
-            if (!a.offsets.Has(fld)) { fld="Armature.bonebase"; }
-            first=list_first(a,arm_data_block,abase,fld);
-        }
-        var cursor=first;
-        var bcount=0;
-        let block_to_idx:Map<string,int32> = Map.New();
-        let pending_parents:List<int32> = List.New();
-        while (cursor>=0 && bcount<4096) {
-            let bb=a.blocks.Get(cursor).start;
-            let bn=a.text_field(bb,"Bone.name");
-            var head=vec3_field(a,bb,"Bone.head",0,0,0);
-            var tail=vec3_field(a,bb,"Bone.tail",0,1,0);
-            var has_head=a.offsets.Has("Bone.head") && a.widths.Get("Bone.head")>=12;
-            var has_tail=a.offsets.Has("Bone.tail") && a.widths.Get("Bone.tail")>=12;
-            if (!has_head && a.offsets.Has("Bone.arm_head") && a.widths.Get("Bone.arm_head")>=12) {
-                head=vec3_field(a,bb,"Bone.arm_head",0,0,0); has_head=true;
-            }
-            if (!has_tail && a.offsets.Has("Bone.arm_tail") && a.widths.Get("Bone.arm_tail")>=12) {
-                tail=vec3_field(a,bb,"Bone.arm_tail",0,1,0); has_tail=true;
-            }
-            let roll=a.float_field(bb,"Bone.roll",0.0);
-            var parent_block=-1;
-            if (a.offsets.Has("Bone.parent") && a.widths.Get("Bone.parent")==a.ptr) {
-                let pp=a.field(bb,"Bone.parent",a.ptr);
-                if (pp>=0 && !a.empty_ptr(pp)) { parent_block=ref(a,arm_data_block,pp); }
-            }
-            let br=new BoneRec {name:bn,block:cursor,head:head,tail:tail,roll:roll,parent_block:parent_block,parent:-1,
-                valid:has_head && has_tail && bn!=""};
-            block_to_idx.Set(ToString(cursor),bones.Len());
-            bones.Push(br);
-            let nxt=field_ptr(a,arm_data_block,bb,"Bone.next");
-            if (nxt<0) { break; }
-            cursor=nxt; bcount+=1;
-        }
-        for i in 0..bones.Len() {
-            let br=bones.Get(i);
-            if (br.parent_block>=0 && block_to_idx.Has(ToString(br.parent_block))) {
-                br.parent=block_to_idx.Get(ToString(br.parent_block));
-            }
-        }
-        bones_valid=bones.Len()>0;
-    }
+    let tree=armature.read(a,arm_data_block);
+    if (tree.error!="") { out.ok=false; out.error=tree.error; return out; }
+    let bones=tree.bones;
     // Pose
     var pose_block=-1;
-    let state=new Constraints {dna:new catalog.DnaExtra {offsets:Map.New(),widths:Map.New(),sizes:Map.New(),
+    let state=new Constraints {solvers:List.New(),influenced:false,has_ik:false,dna:new catalog.DnaExtra {offsets:Map.New(),widths:Map.New(),sizes:Map.New(),
         error:"",data:Bytes.New(0),cur:0,lim:0,ptr:a.ptr},parsed:false,error:"",limits:0,inactive:0,ik_settings:0};
     if (a.offsets.Has("Object.pose") && a.widths.Get("Object.pose")==a.ptr) {
         let pp=a.field(arm_ob,"Object.pose",a.ptr);
@@ -988,12 +888,16 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
             }
         }
     }
+    if (state.influenced && !state.has_ik) {
+        out.ok=false; out.error="IK chain without an active or disabled constraint"; return out;
+    }
     // Determine non-identity channels
     var non_identity=0;
     var unsupported_chan=false;
     for i in 0..chans.Len() {
         let c=chans.Get(i);
         if (c.identity) { continue; }
+        if (find_bone(bones,c.name)<0) { out.ok=false; out.error="missing bone for pose channel: "+c.name; return out; }
         non_identity+=1;
         if (c.rotmode<0 || c.rotmode>6) { unsupported_chan=true; }
         if (c.rotmode==0 && !c.has_quat) { unsupported_chan=true; }
@@ -1001,16 +905,12 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
         if (c.rotmode==0) {
             let q=c.quat;
             let nrm=Math.Sqrt(q.Get(0)*q.Get(0)+q.Get(1)*q.Get(1)+q.Get(2)*q.Get(2)+q.Get(3)*q.Get(3));
-            if (!(nrm>1e-12)) { unsupported_chan=true; }
+            if (!finite(nrm) || !(nrm>1e-12)) { unsupported_chan=true; }
         }
         if (!c.has_loc && !c.has_eul && !c.has_quat && !c.has_size) { unsupported_chan=true; }
     }
     if (unsupported_chan) {
         out.ok=false; out.error="armature pose channels use unsupported transforms or layout"; return out;
-    }
-    let weights=read_weights(a,object_id,ob,mesh_block,me,m.vcount());
-    if (!weights.ok) {
-        out.ok=false; out.error=weights.reason; return out;
     }
     let receipt=Json.Object();
     Json.Set(receipt,"armature_object",Json.FromString(catalog_name_ob(a,arm_obj_block)));
@@ -1021,45 +921,40 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     Json.Set(receipt,"ik_settings_channels",j.idx(state.ik_settings));
     Json.Set(receipt,"non_identity_channels",j.idx(non_identity));
     Json.Set(receipt,"bone_count",j.idx(bones.Len()));
-    Json.Set(receipt,"weights_available",Json.FromBool(weights.has_data && weights.complete && weights.weighted_vertices>0));
-    Json.Set(receipt,"weighted_vertices",j.idx(weights.weighted_vertices));
-    Json.Set(receipt,"parsed_weight_rows",j.idx(weights.parsed_rows));
-    Json.Set(receipt,"mapped_bones",j.idx(0));
-    if (non_identity==0) {
-        // Rest identity: deformation is mathematically identity; mark evaluated with receipt.
-        Json.Set(receipt,"mode",Json.FromString("rest"));
-        Json.Set(receipt,"pose_identity",Json.FromBool(true));
-        Json.Set(receipt,"deformed_vertices",j.idx(0));
-        Json.Set(receipt,"max_displacement",Json.FromF64(0.0));
-        Json.Set(receipt,"skin_evaluated",Json.FromBool(true));
-        Json.Set(receipt,"reason",Json.FromString("Rest/identity armature pose requires no vertex displacement; linear blend skinning is identity."));
-        out.receipt=receipt;
-        out.mesh=m.clone();
-        return out;
+    let ik_rows=Json.Array();
+    Json.Set(receipt,"ik_count",j.idx(state.solvers.Len()));
+    Json.Set(receipt,"bbone_count",j.idx(0));
+    Json.Set(receipt,"ik_constraints",ik_rows);
+    Json.Set(receipt,"bbone_segments",Json.Array());
+    if (!require_joints && non_identity==0 && state.solvers.Len()==0 && !tree.segmented) {
+        out.identity=true; out.receipt=receipt; return out;
     }
-    if (!weights.has_data || !weights.complete || weights.weighted_vertices==0) {
-        out.ok=false; out.error="non-identity armature pose requires complete vertex weights"; return out;
-    }
-    if (!bones_valid) {
-        out.ok=false; out.error="non-identity armature pose requires readable bone rest data"; return out;
+    if (bones.Len()==0) {
+        out.ok=false; out.error="armature pose requires readable bone rest data"; return out;
     }
     // Build rest and pose matrices
     let nb=bones.Len();
-    let rest:List<Xf> = List.New();
-    let rest_inv:List<Xf> = List.New();
+    let rest_inv:List<rig.Xf> = List.New();
     let rest_ok:List<bool> = List.New();
     for i in 0..nb {
         let br=bones.Get(i);
-        let basis=rest_basis(br.head,br.tail,br.roll);
+        let basis=rig.rest_basis(br.head,br.tail,br.roll);
         var ok=basis.ok && br.valid;
-        var rm=xf_identity();
-        var ri=xf_identity();
+        var rm=rig.xf_identity();
+        var ri=rig.xf_identity();
         if (ok) {
             rm=basis.xf;
-            let inv=xf_inv(rm);
+            let inv=rig.xf_inv(rm);
             if (!inv.ok) { ok=false; } else { ri=inv.xf; }
         }
-        rest.Push(rm); rest_inv.Push(ri); rest_ok.Push(ok);
+        sk.rest.Push(rm); rest_inv.Push(ri); rest_ok.Push(ok);
+        sk.names.Push(br.name); sk.parents.Push(br.parent);
+        sk.bones.Push(a.blocks.Get(br.block).start);
+        sk.lengths.Push(core.vLen(core.vSub(br.tail,br.head)));
+        let ci=find_chan(chans,br.name);
+        var channel_base=-1;
+        if (ci>=0) { channel_base=chans.Get(ci).base; }
+        sk.channels.Push(channel_base);
     }
     let depth:List<int32> = List.New();
     var depth_ok=true;
@@ -1072,7 +967,7 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
         out.ok=false; out.error="armature bone parent graph is cyclic or invalid"; return out;
     }
     // Topological order by parent depth
-    let order:List<int32> = List.New();
+    let order=sk.order;
     for i in 0..nb { order.Push(i); }
     for a_i in 1..nb {
         let cur=order.Get(a_i);
@@ -1083,48 +978,150 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
         }
         order.Set(posi,cur);
     }
-    let pose_full:List<Xf> = List.New();
-    for i in 0..nb { pose_full.Push(xf_identity()); }
-    let deform:List<Xf> = List.New();
-    for i in 0..nb { deform.Push(xf_identity()); }
+    for i in 0..nb { sk.poses.Push(rig.xf_identity()); }
     for oi in 0..order.Len() {
         let i=order.Get(oi);
         if (!rest_ok.Get(i)) {
             out.ok=false; out.error="armature bone rest head/tail is invalid for bone "+bones.Get(i).name; return out;
         }
         let ch=find_chan(chans,bones.Get(i).name);
-        var local=new XfInv {ok:true,xf:xf_identity()};
+        var local=new rig.XfInv {ok:true,xf:rig.xf_identity()};
         if (ch>=0) { local=chan_local(chans.Get(ch)); }
         if (!local.ok) {
             out.ok=false; out.error="armature pose channel transform is unsupported for bone "+bones.Get(i).name; return out;
         }
         let br=bones.Get(i);
-        var full=xf_identity();
+        let frame=sk.rest.Get(i);
+        let flags=int_any(a,sk.bones.Get(i),"Bone.flag",0);
+        let no_local=flags/4194304%2==1;
         if (br.parent>=0) {
-            let pfull=pose_full.Get(br.parent);
-            let prel=xf_mul(pfull,rest_inv.Get(br.parent));
-            let frame=xf_mul(prel,rest.Get(i));
-            full=xf_mul(frame,local.xf);
+            if (flags/16%2==1) { local.xf.pos.set(0,0,0); }
+            var mode=int_any(a,sk.bones.Get(i),"Bone.inherit_scale_mode",0);
+            if (!a.offsets.Has("Bone.inherit_scale_mode") && flags/32768%2==1) { mode=4; }
+            let full=rig.child_pose(sk.poses.Get(br.parent),rest_inv.Get(br.parent),frame,
+                mode,flags/512%2==1,local.xf,no_local);
+            if (!full.ok) { out.ok=false; out.error="invalid parent transform for bone "+br.name; return out; }
+            sk.poses.Set(i,full.xf);
         } else {
-            full=xf_mul(rest.Get(i),local.xf);
+            let full=rig.xf_mul(frame,local.xf);
+            if (no_local) { full.pos=core.vAdd(frame.pos,local.xf.pos); }
+            sk.poses.Set(i,full);
         }
-        pose_full.Set(i,full);
-        let df=xf_mul(full,rest_inv.Get(i));
-        let chk=xf_inv(df);
+    }
+    let why=state.solve(a,arm_obj_block,sk,ik_rows);
+    if (why!="") { out.ok=false; out.error=why; return out; }
+    Json.Set(receipt,"ik_constraints",ik_rows);
+    let bends=bbone.prepare(a,sk);
+    if (bends.error!="") { out.ok=false; out.error=bends.error; return out; }
+    Json.Set(receipt,"bbone_count",j.idx(bends.count));
+    Json.Set(receipt,"bbone_segments",bends.receipt);
+    out.identity=non_identity==0 && state.solvers.Len()==0 && bends.identity;
+    out.bends=bends;
+    out.receipt=receipt;
+    for i in 0..nb {
+        let df=rig.xf_mul(sk.poses.Get(i),rest_inv.Get(i));
+        let chk=rig.xf_inv(df);
         if (!chk.ok) {
             out.ok=false; out.error="armature deformation matrix is singular for bone "+bones.Get(i).name; return out;
         }
-        deform.Set(i,df);
+        out.deform.Push(df);
     }
+    return out;
+}
+
+pub fn inspect_rigs(a:file.Archive,full:bool) -> json {
+    let result=Json.Object();
+    let rows=Json.Array();
+    var solved=0;
+    var joints=0;
+    var unfinished=0;
+    var issue=a.error;
+    for i in 0..a.blocks.Len() {
+        if (issue!="") { break; }
+        if (a.blocks.Get(i).code!="OB") { continue; }
+        let base=a.typed(i,"Object");
+        if (base<0) { issue="invalid Object block"; break; }
+        if (a.int_field(base,"Object.type",2,0)!=25) { continue; }
+        if (Json.Len(rows)>=256) { issue="rig inspection exceeds 256 armatures"; break; }
+        let snap=snapshot(a,i,true);
+        let row=Json.Object();
+        Json.Set(row,"object",Json.FromString(catalog_name_ob(a,i)));
+        Json.Set(row,"block",j.idx(i));
+        Json.Set(row,"evaluated",Json.FromBool(snap.ok));
+        if (!snap.ok) {
+            Json.Set(row,"reason",Json.FromString(snap.error));
+        } else {
+            solved+=1;
+            let sk=snap.skeleton;
+            joints+=sk.poses.Len();
+            if (joints>65536) { issue="rig inspection exceeds 65536 bones"; break; }
+            let constraints=Json.Get(snap.receipt,"ik_constraints");
+            for k in 0..Json.Len(constraints) {
+                let c=j.row(constraints,k);
+                if (Json.Has(c,"converged") && !j.flag(c,"converged")) { unfinished+=1; }
+            }
+            Json.Set(row,"receipt",snap.receipt);
+            if (full) {
+                let bones=Json.Array();
+                for k in 0..sk.poses.Len() {
+                    let m=sk.poses.Get(k);
+                    let b=Json.Object();
+                    Json.Set(b,"name",Json.FromString(sk.names.Get(k)));
+                    Json.Set(b,"parent",j.idx(sk.parents.Get(k)));
+                    Json.Set(b,"head",j.xyz(m.pos));
+                    Json.Set(b,"tail",j.xyz(core.vAdd(m.pos,core.vMul(m.y,sk.lengths.Get(k)))));
+                    Json.Set(b,"x",j.xyz(m.x)); Json.Set(b,"y",j.xyz(m.y)); Json.Set(b,"z",j.xyz(m.z));
+                    Json.Push(bones,b);
+                }
+                Json.Set(row,"joints",bones);
+            }
+        }
+        Json.Push(rows,row);
+    }
+    if (issue=="" && Json.Len(rows)==0) { issue="no armature objects in project"; }
+    if (issue=="" && solved==0) { issue="no evaluable armature: "+j.text(j.row(rows,0),"reason"); }
+    Json.Set(result,"ok",Json.FromBool(issue==""));
+    Json.Set(result,"complete",Json.FromBool(issue=="" && solved==Json.Len(rows) && unfinished==0));
+    Json.Set(result,"version_code",j.idx(a.version));
+    Json.Set(result,"source_sha256",Json.FromString(a.source_hash));
+    Json.Set(result,"space",Json.FromString("armature"));
+    Json.Set(result,"evaluated",j.idx(solved));
+    Json.Set(result,"unconverged",j.idx(unfinished));
+    Json.Set(result,"armatures",rows);
+    if (issue!="") { Json.Set(result,"reason",Json.FromString(issue)); }
+    return result;
+}
+
+pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, mesh_block:int32, me:int32, arm_obj_block:int32) -> SkinResult {
+    let out=new SkinResult {ok:true,error:"",mesh:m.clone(),receipt:Json.Object(),deformed:0,max_displacement:0.0};
+    let snap=snapshot(a,arm_obj_block,false);
+    if (!snap.ok) { out.ok=false; out.error=snap.error; return out; }
+    let weights=read_weights(a,object_id,ob,mesh_block,me,m.vcount());
+    if (!weights.ok) {
+        out.ok=false; out.error=weights.reason; return out;
+    }
+    let receipt=snap.receipt;
+    Json.Set(receipt,"weights_available",Json.FromBool(weights.has_data && weights.complete && weights.weighted_vertices>0));
+    Json.Set(receipt,"weighted_vertices",j.idx(weights.weighted_vertices));
+    Json.Set(receipt,"parsed_weight_rows",j.idx(weights.parsed_rows));
+    Json.Set(receipt,"mapped_bones",j.idx(0));
+    if (snap.identity) { mark_rest(receipt); out.receipt=receipt; return out; }
+    if (!weights.has_data || !weights.complete || weights.weighted_vertices==0) {
+        out.ok=false; out.error="non-identity armature pose requires complete vertex weights"; return out;
+    }
+    let sk=snap.skeleton;
+    let bends=snap.bends;
+    let deform=snap.deform;
+    let arm_ob=a.typed(arm_obj_block,"Object");
     // Object world conversion (mesh local -> armature space -> mesh local)
     let mt=pose.world(a,ob);
     if (mt.error!="") { out.ok=false; out.error="mesh object world transform: "+mt.error; return out; }
     let at=pose.world(a,arm_ob);
     if (at.error!="") { out.ok=false; out.error="armature object world transform: "+at.error; return out; }
-    let mw=xf_from_pose(mt);
-    let aw=xf_from_pose(at);
-    let mwi=xf_inv(mw);
-    let awi=xf_inv(aw);
+    let mw=rig.xf_from_pose(mt);
+    let aw=rig.xf_from_pose(at);
+    let mwi=rig.xf_inv(mw);
+    let awi=rig.xf_inv(aw);
     if (!mwi.ok || !awi.ok) {
         out.ok=false; out.error="mesh or armature object transform is singular"; return out;
     }
@@ -1133,7 +1130,8 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     var mapped_bones=0;
     let mapped_set:Map<string,bool> = Map.New();
     for gi in 0..weights.group_names.Len() {
-        let bi=find_bone(bones,weights.group_names.Get(gi));
+        var bi=sk.find(weights.group_names.Get(gi));
+        if (bi>=0 && int_any(a,sk.bones.Get(bi),"Bone.flag",0)/4096%2==1) { bi=-1; }
         group_to_bone.Push(bi);
         if (bi>=0 && !mapped_set.Has(ToString(bi))) {
             mapped_set.Set(ToString(bi),true); mapped_bones+=1;
@@ -1148,7 +1146,7 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     for vi in 0..m.vcount() {
         let px=m.x.Get(vi); let py=m.y.Get(vi); let pz=m.z.Get(vi);
         let p_local=core.v3(px,py,pz);
-        let p_arm=xf_apply(awi.xf,xf_apply(mw,p_local));
+        let p_arm=rig.xf_apply(awi.xf,rig.xf_apply(mw,p_local));
         let start=weights.vstart.Get(vi);
         let end=weights.vstart.Get(vi+1);
         var sumw=0.0;
@@ -1161,12 +1159,12 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
             let wv=weights.wvalue.Get(wi);
             if (wv==0.0) { continue; }
             sumw+=wv;
-            acc=core.vAdd(acc,core.vMul(xf_apply(deform.Get(bi),p_arm),wv));
+            acc=core.vAdd(acc,core.vMul(bends.deform(bi,p_arm,deform.Get(bi)),wv));
         }
         var p_out=p_local;
         if (sumw>1e-12) {
             let p_def=core.vMul(acc,1.0/sumw);
-            p_out=xf_apply(mwi.xf,xf_apply(aw,p_def));
+            p_out=rig.xf_apply(mwi.xf,rig.xf_apply(aw,p_def));
         }
         let dx=p_out.x-px; let dy=p_out.y-py; let dz=p_out.z-pz;
         let mag=Math.Abs(dx)+Math.Abs(dy)+Math.Abs(dz);
@@ -1186,7 +1184,7 @@ pub fn apply_armature(a:file.Archive, m:core.Mesh, object_id:int32, ob:int32, me
     Json.Set(receipt,"deformed_vertices",j.idx(deformed));
     Json.Set(receipt,"max_displacement",Json.FromF64(max_disp));
     Json.Set(receipt,"skin_evaluated",Json.FromBool(true));
-    Json.Set(receipt,"reason",Json.FromString("Linear blend skinning evaluated for current PoseChannel transforms (bone rest + pose transforms)."));
+    Json.Set(receipt,"reason",Json.FromString("Linear blend skinning evaluated in armature space after saved pose, constraints and segment deformation."));
     out.receipt=receipt;
     out.deformed=deformed;
     out.max_displacement=max_disp;

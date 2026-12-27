@@ -1,0 +1,740 @@
+// Blender's Copy Pose and Distance IK. Work on an isolated chain in armature
+// space; publish absolute frames only after all targets and DOFs are valid.
+// The bounded solver uses constrained FABRIK, not Blender's Jacobian solver.
+import "Core.wang" as v;
+import "BlendFile.wang" as file;
+import "BlendPose.wang" as pose;
+import "BlendRig.wang" as rig;
+import "BlendCatalog.wang" as catalog;
+import "EditJson.wang" as j;
+
+fn valid(p:v.V3) -> bool {
+    return pose.finite(p.x) && pose.finite(p.y) && pose.finite(p.z);
+}
+
+fn projected(p:v.V3,axis:v.V3) -> v.V3 {
+    return v.vSub(p,v.vMul(axis,v.vDot(p,axis)));
+}
+
+// Unit quaternions. Canonicalize the sign so fractional rotations take
+// the shortest arc, including when the target crosses the +/- pi seam.
+class Q {
+    w:float64; x:float64; y:float64; z:float64;
+    fn inv() -> Q { return new Q {w:self.w,x:-self.x,y:-self.y,z:-self.z}; }
+    fn mul(b:Q) -> Q {
+        return quat(self.w*b.w-self.x*b.x-self.y*b.y-self.z*b.z,
+            self.w*b.x+self.x*b.w+self.y*b.z-self.z*b.y,
+            self.w*b.y+self.y*b.w+self.z*b.x-self.x*b.z,
+            self.w*b.z+self.z*b.w+self.x*b.y-self.y*b.x);
+    }
+    fn rotate(p:v.V3) -> v.V3 {
+        let axis=v.v3(self.x,self.y,self.z);
+        let c=v.vMul(v.vCross(axis,p),2);
+        return v.vAdd(p,v.vAdd(v.vMul(c,self.w),v.vCross(axis,c)));
+    }
+    fn angle() -> float64 {
+        return 2*Math.Atan2(Math.Sqrt(self.x*self.x+self.y*self.y+self.z*self.z),self.w);
+    }
+    fn blend(target:Q,t:float64) -> Q {
+        let d=target.mul(self.inv());
+        return spin(v.vNorm(v.v3(d.x,d.y,d.z)),t*d.angle()).mul(copy_q(self));
+    }
+    // Swing in XZ (sin of half-angle), followed by local twist about +Y.
+    fn components() -> v.V3 {
+        let n=Math.Sqrt(self.w*self.w+self.y*self.y);
+        if (n<1e-12) { return v.v3(self.x,0,self.z); }
+        return v.v3((self.w*self.x+self.y*self.z)/n,2*Math.Atan2(self.y,self.w),
+            (self.w*self.z-self.y*self.x)/n);
+    }
+}
+
+fn copy_q(a:Q) -> Q { return new Q {w:a.w,x:a.x,y:a.y,z:a.z}; }
+fn quat(w:float64,x:float64,y:float64,z:float64) -> Q {
+    var n=Math.Sqrt(w*w+x*x+y*y+z*z);
+    if (w<0) { n=-n; }
+    return new Q {w:w/n,x:x/n,y:y/n,z:z/n};
+}
+fn spin(unit:v.V3,angle:float64) -> Q {
+    let s=Math.Sin(angle*0.5);
+    return quat(Math.Cos(angle*0.5),unit.x*s,unit.y*s,unit.z*s);
+}
+fn swing(from:v.V3,to:v.V3) -> Q {
+    let a=v.vNorm(from); let b=v.vNorm(to);
+    let dot=v.vDot(a,b);
+    let axis=v.vCross(a,b);
+    if (dot<0 && v.vLen(axis)<1e-12) {
+        var normal=v.vCross(a,v.v3(1,0,0));
+        if (v.vLen(normal)<0.1) { normal=v.vCross(a,v.v3(0,0,1)); }
+        return spin(v.vNorm(normal),v.pi());
+    }
+    if (v.vLen(axis)<1e-12) { return quat(1,0,0,0); }
+    return spin(v.vNorm(axis),Math.Atan2(v.vLen(axis),dot));
+}
+fn rotation(m:rig.Xf) -> Q {
+    let y=v.vNorm(m.y);
+    let a=swing(v.v3(0,1,0),y);
+    let x=a.inv().rotate(m.x);
+    return a.mul(spin(v.v3(0,1,0),Math.Atan2(-x.z,x.x)));
+}
+
+fn field(ex:catalog.DnaExtra,base:int32,name:string,width:int32) -> int32 {
+    let key="bKinematicConstraint."+name;
+    if (!ex.widths.Has(key) || ex.widths.Get(key)!=width) { return -1; }
+    return base+ex.offsets.Get(key);
+}
+
+// A snapshot can project an iTaSC positional task, but has no solver
+// history, velocities, previous frame, or interactive editor state.
+fn static_mode(a:file.Archive,ex:catalog.DnaExtra,arm:int32) -> string {
+    let ob=a.typed(arm,"Object");
+    let p=a.typed(a.resolve(arm,a.field(ob,"Object.pose",a.ptr)),"bPose");
+    let solver=a.int_field(p,"bPose.iksolver",4,0);
+    if (solver==0) { return ""; }
+    if (solver!=1) { return "unknown IK solver"; }
+    let ptr=a.field(p,"bPose.ikparam",a.ptr);
+    if (a.empty_ptr(ptr)) { return ""; }
+    let id=a.resolve(arm,ptr);
+    if (a.structure(id)!="bItasc" || !ex.sizes.Has("bItasc") || !ex.widths.Has("bItasc.flag") ||
+        ex.widths.Get("bItasc.flag")!=2 || a.blocks.Get(id).size<ex.sizes.Get("bItasc")) {
+        return "invalid iTaSC IK parameters";
+    }
+    let flag=a.short(a.blocks.Get(id).start+ex.offsets.Get("bItasc.flag"));
+    if (flag<0 || flag>=8) { return "IK simulation or legacy root translation requires dynamic iTaSC"; }
+    return "";
+}
+
+// A bone on a different rig is a read-only snapshot, never a recursive
+// request to evaluate another object's pose or run its dependency graph.
+fn saved_bone(a:file.Archive,obj:int32,ob:int32,name:string) -> int32 {
+    if (a.int_field(ob,"Object.type",2,0)!=25) { return -1; }
+    let p=a.typed(a.resolve(obj,a.field(ob,"Object.pose",a.ptr)),"bPose");
+    let list=a.field(p,"bPose.chanbase",a.stride("ListBase"));
+    var cursor=a.resolve(obj,a.field(list,"ListBase.first",a.ptr));
+    var found=-1;
+    for i in 0..4096 {
+        let c=a.typed(cursor,"bPoseChannel");
+        if (c<0) { return -1; }
+        if (a.text_field(c,"bPoseChannel.name")==name) {
+            if (found>=0) { return -1; }
+            found=a.field(c,"bPoseChannel.pose_mat",64);
+            if (found<0 || a.real(found+60)!=1) { return -1; }
+        }
+        let next=a.field(c,"bPoseChannel.next",a.ptr);
+        if (next<0) { return -1; }
+        if (a.empty_ptr(next)) { return found; }
+        cursor=a.resolve(obj,next);
+    }
+    return -1;
+}
+
+class Target {
+    block:int32; bone:string; frame:rig.Xf;
+    fn load(a:file.Archive,ex:catalog.DnaExtra,data:int32,prefix:string,
+            arm:int32,sk:rig.Skeleton,root:int32) -> string {
+        let ptr=field(ex,data,prefix+"tar",a.ptr);
+        if (ptr<0 && ex.widths.Has("bKinematicConstraint."+prefix+"tar")) { return "invalid IK target pointer"; }
+        if (a.empty_ptr(ptr)) {
+            if (prefix=="pole") { return ""; }
+            return "missing IK target";
+        }
+        self.block=a.resolve(-1,ptr);
+        let ob=a.typed(self.block,"Object");
+        if (ob<0 || a.blocks.Get(self.block).code!="OB") { return "unresolved IK target"; }
+        let key="bKinematicConstraint."+prefix+"subtarget";
+        if (ex.widths.Has(key)) {
+            let p=data+ex.offsets.Get(key);
+            self.bone=a.name(p,ex.widths.Get(key));
+            if (self.bone=="" && a.data[p]!=0) { return "invalid IK subtarget"; }
+        }
+        // Blender can leave the previous subtarget in the DNA after
+        // replacing an armature with an Empty. An Empty has no bones.
+        if (a.int_field(ob,"Object.type",2,-1)==0) { self.bone=""; }
+        if (self.block==arm) {
+            let id=sk.find(self.bone);
+            if (id<0) { return "missing IK target bone"; }
+            var cur=id;
+            for depth in 0..sk.parents.Len() {
+                if (cur<0) { break; }
+                if (cur==root) { return "cyclic IK target inside solved chain"; }
+                cur=sk.parents.Get(cur);
+            }
+            if (cur>=0) { return "cyclic IK target parent graph"; }
+            self.frame=rig.xf_mul(rig.xf_identity(),sk.poses.Get(id));
+        } else {
+            let owner=pose.world(a,a.typed(arm,"Object"));
+            let other=pose.world(a,ob);
+            if (owner.error!="" || other.error!="") { return "invalid IK target world transform"; }
+            let inv=rig.xf_inv(rig.xf_from_pose(owner));
+            if (!inv.ok) { return "singular IK owner transform"; }
+            self.frame=rig.xf_mul(inv.xf,rig.xf_from_pose(other));
+            if (self.bone!="") {
+                let m=saved_bone(a,self.block,ob,self.bone);
+                if (m<0) { return "unresolved external IK target bone"; }
+                let saved=new rig.Xf {x:pose.vec(a,m),y:pose.vec(a,m+16),z:pose.vec(a,m+32),pos:pose.vec(a,m+48)};
+                if (!rig.xf_inv(saved).ok) { return "singular external IK target bone"; }
+                self.frame=rig.xf_mul(self.frame,saved);
+            }
+        }
+        if (!valid(self.frame.pos)) { return "non-finite IK target"; }
+        return "";
+    }
+}
+
+fn channel_vec(a:file.Archive,base:int32,key:string) -> v.V3 {
+    let p=a.field(base,"bPoseChannel."+key,12);
+    if (p<0) { return v.v3(0,0,0); }
+    return pose.vec(a,p);
+}
+
+fn clamp(x:float64,lo:float64,hi:float64) -> float64 { return Math.Max(lo,Math.Min(hi,x)); }
+fn radius(u:float64,lo:float64,hi:float64) -> float64 {
+    if (u<0) { return Math.Max(1e-12,-lo); }
+    return Math.Max(1e-12,hi);
+}
+
+class Joint {
+    id:int32; rest:Q; original:Q; local:Q; world:Q;
+    offset:v.V3; length:float64; stretch:float64; scale:float64;
+    flags:int32; low:v.V3; high:v.V3; stiff:v.V3;
+
+    fn read(a:file.Archive,c:int32,stretching:bool) -> string {
+        if (c<0) { return ""; }
+        self.flags=a.int_field(c,"bPoseChannel.ikflag",2,0);
+        if (self.flags/64%4!=0) { return "iTaSC joint controls are not standard IK"; }
+        if (stretching) {
+            let p=a.field(c,"bPoseChannel.ikstretch",4);
+            if (p>=0) { self.stretch=a.real(p); }
+            if (!(self.stretch>=0 && self.stretch<=1)) { return "invalid IK stretch"; }
+            self.stretch=self.stretch*self.stretch;
+        }
+        self.stiff=channel_vec(a,c,"stiffness");
+        let s=self.stiff;
+        if (!(s.x>=0 && s.x<=1 && s.y>=0 && s.y<=1 && s.z>=0 && s.z<=1)) { return "invalid IK stiffness"; }
+        if (self.flags/8%8!=0) {
+            if (a.field(c,"bPoseChannel.limitmin",12)<0 || a.field(c,"bPoseChannel.limitmax",12)<0) {
+                return "missing IK joint limits";
+            }
+            let lo=channel_vec(a,c,"limitmin"); let hi=channel_vec(a,c,"limitmax");
+            if (!valid(lo) || !valid(hi) ||
+                (self.flags/8%2==1 && lo.x>hi.x) || (self.flags/16%2==1 && lo.y>hi.y) ||
+                (self.flags/32%2==1 && lo.z>hi.z)) { return "invalid IK joint limits"; }
+            self.low=v.v3(Math.Sin(clamp(lo.x,-v.pi(),v.pi())*0.5),lo.y,Math.Sin(clamp(lo.z,-v.pi(),v.pi())*0.5));
+            self.high=v.v3(Math.Sin(clamp(hi.x,-v.pi(),v.pi())*0.5),hi.y,Math.Sin(clamp(hi.z,-v.pi(),v.pi())*0.5));
+        }
+        return "";
+    }
+
+    // Project the requested local rotation, not world Euler angles. When
+    // both swing axes are limited Blender uses an elliptical swing cone.
+    fn limited(desired:Q) -> Q {
+        if (self.flags==0 && v.vLen(self.stiff)==0) { return copy_q(desired); }
+        let start=self.original.components(); let old=self.local.components();
+        let want=desired.components();
+        let f=self.flags; let lo=self.low; let hi=self.high;
+        var x=want.x+(old.x-want.x)*self.stiff.x;
+        var y=want.y+(old.y-want.y)*self.stiff.y;
+        var z=want.z+(old.z-want.z)*self.stiff.z;
+        if (f/8%2==1) { x=clamp(x,lo.x,hi.x); }
+        if (f/16%2==1) { y=clamp(y,lo.y,hi.y); }
+        if (f/32%2==1) { z=clamp(z,lo.z,hi.z); }
+        if (f/8%2==1 && f/32%2==1) {
+            let u=x/radius(x,lo.x,hi.x); let w=z/radius(z,lo.z,hi.z);
+            let k=Math.Max(1.0,Math.Sqrt(u*u+w*w));
+            x/=k; z/=k;
+        }
+        if (f%2==1 || f/1024%2==1) { x=start.x; }
+        if (f/2%2==1 || f/2048%2==1) { y=start.y; }
+        if (f/4%2==1 || f/4096%2==1) { z=start.z; }
+        return quat(Math.Sqrt(Math.Max(0,1-x*x-z*z)),x,0,z).mul(spin(v.v3(0,1,0),y));
+    }
+    fn orient(parent:Q,goal:Q) {
+        let base=parent.mul(self.rest);
+        self.local=self.limited(base.inv().mul(goal));
+        self.world=base.mul(self.local);
+    }
+    fn step() -> v.V3 { return v.vMul(self.world.rotate(self.offset),self.scale); }
+}
+
+class Chain {
+    links:List<Joint>; path:List<v.V3>; parent:Q; reach:float64;
+    pos_weight:float64; rot_weight:float64; steps:int32;
+
+    fn init(a:file.Archive,sk:rig.Skeleton,ids:List<int32>,stretch:bool) -> string {
+        // ids are tip-first. Work head-first from here on. For unconnected
+        // bones the vector to the next head includes the parent's tail gap.
+        for k in 0..ids.Len() {
+            let id=ids.Get(ids.Len()-1-k); let p=sk.parents.Get(id);
+            let current=sk.poses.Get(id);
+            let world=rotation(current);
+            var rest=rotation(sk.rest.Get(id));
+            var before=quat(1,0,0,0);
+            if (p>=0) {
+                before=rotation(sk.poses.Get(p));
+                rest=rotation(sk.rest.Get(p)).inv().mul(rest);
+            }
+            if (k==0) { self.parent=copy_q(before); }
+            let local=before.mul(rest).inv().mul(world);
+            var offset=v.vMul(current.y,sk.lengths.Get(id));
+            if (k+1<ids.Len()) {
+                offset=v.vSub(sk.poses.Get(ids.Get(ids.Len()-2-k)).pos,current.pos);
+            }
+            let len=v.vLen(offset);
+            if (!(len>1.0e-9 && len<=1.0e12) || !valid(current.pos)) { return "invalid IK segment length or origin"; }
+            let joint=new Joint {id:id,rest:copy_q(rest),original:copy_q(local),local:copy_q(local),
+                world:copy_q(world),offset:world.inv().rotate(offset),length:len,scale:1.0,stretch:0,
+                flags:0,low:v.v3(0,0,0),high:v.v3(0,0,0),stiff:v.v3(0,0,0)};
+            let why=joint.read(a,sk.channels.Get(id),stretch);
+            if (why!="") { return why; }
+            self.links.Push(joint);
+            self.reach+=len;
+            self.path.Push(rig.vcopy(current.pos));
+            if (k+1==ids.Len()) { self.path.Push(v.vAdd(current.pos,offset)); }
+        }
+        return "";
+    }
+
+    fn rebuild() {
+        var parent_rot=copy_q(self.parent);
+        for i in 0..self.links.Len() {
+            let bone=self.links.Get(i);
+            bone.world=parent_rot.mul(bone.rest).mul(bone.local);
+            self.path.Set(i+1,v.vAdd(self.path.Get(i),bone.step()));
+            parent_rot=copy_q(bone.world);
+        }
+    }
+
+    fn extend(distance:float64) {
+        if (distance<=self.reach) { return; }
+        var sum=0.0;
+        for i in 0..self.links.Len() { sum+=self.links.Get(i).stretch; }
+        if (sum<=1.0e-12) { return; }
+        let extra=(distance-self.reach)/sum;
+        for i in 0..self.links.Len() {
+            let bone=self.links.Get(i);
+            let delta=extra*bone.stretch;
+            bone.scale=1+delta/bone.length;
+            bone.length+=delta;
+        }
+        self.reach=distance;
+        self.rebuild();
+    }
+
+    // Blender's reference vector is root X cos(angle) + root Z sin(angle).
+    // Rotate the chain around its endpoint axis, preserving solved length.
+    fn pole_twist(pole:v.V3,angle:float64) {
+        let anchor=self.path.Get(0);
+        let axis=v.vNorm(v.vSub(self.path.Get(self.links.Len()),anchor));
+        let root=self.links.Get(0);
+        let up=root.world.rotate(v.v3(Math.Cos(angle),0,Math.Sin(angle)));
+        let old=v.vNorm(projected(up,axis));
+        let target=v.vNorm(projected(v.vSub(pole,anchor),axis));
+        if (v.vLen(axis)<0.5 || v.vLen(old)<0.5 || v.vLen(target)<0.5) { return; }
+        let turn=Math.Atan2(v.vDot(axis,v.vCross(old,target)),v.vDot(old,target));
+        root.orient(self.parent,spin(axis,turn).mul(root.world));
+        self.rebuild();
+    }
+
+    // In an orientation-only task, pass any rotation that the wrist cannot
+    // absorb through its locked axes back up the chain.
+    fn rotate_chain(orient:Q) {
+        let n=self.links.Len();
+        var remaining=orient.mul(self.links.Get(n-1).world.inv());
+        for k in 0..n {
+            let i=n-1-k; let joint=self.links.Get(i);
+            var parent_rot=copy_q(self.parent);
+            if (i>0) { parent_rot=copy_q(self.links.Get(i-1).world); }
+            let desired=remaining.mul(joint.world);
+            joint.orient(parent_rot,desired);
+            remaining=desired.mul(joint.world.inv());
+            if (remaining.angle()<1e-9) { break; }
+        }
+        self.rebuild();
+    }
+
+    // Analytic two-link seed. Also resolve the collinear fixed point that
+    // otherwise leaves a straight chain unable to fold toward a nearer goal.
+    fn seed(axis:v.V3,distance:float64,pole:Target,angle:float64) {
+        let n=self.links.Len();
+        if (n<2 || distance>=self.reach) { return; }
+        let anchor=self.path.Get(0);
+        var side=projected(v.vSub(self.path.Get(1),anchor),axis);
+        if (pole.block>=0) {
+            side=spin(axis,angle).rotate(projected(v.vSub(pole.frame.pos,anchor),axis));
+        }
+        if (v.vLen(side)<1e-9) { side=projected(self.links.Get(0).world.rotate(v.v3(1,0,0)),axis); }
+        if (v.vLen(side)<1e-9) { side=projected(self.links.Get(0).world.rotate(v.v3(0,0,1)),axis); }
+        side=v.vNorm(side);
+        if (n==2) {
+            let a=self.links.Get(0).length; let b=self.links.Get(1).length;
+            var along=0.0;
+            if (distance>1e-12) { along=clamp((distance*distance+a*a-b*b)/(2*distance),-a,a); }
+            let bend=Math.Sqrt(Math.Max(0,a*a-along*along));
+            self.path.Set(1,v.vAdd(anchor,v.vAdd(v.vMul(axis,along),v.vMul(side,bend))));
+            return;
+        }
+        for i in 1..n {
+            if (v.vLen(projected(v.vSub(self.path.Get(i),anchor),axis))>self.reach*1e-8) { return; }
+        }
+        for i in 1..n {
+            let amount=self.reach*0.2*Math.Sin(v.pi()*i as float64/n as float64);
+            self.path.Set(i,v.vAdd(self.path.Get(i),v.vMul(side,amount)));
+        }
+    }
+
+    fn run(goal:v.V3,orient:Q,pole:Target,angle:float64,iterations:int32,tolerance:float64) {
+        let n=self.links.Len(); let anchor=self.path.Get(0);
+        let span=v.vSub(goal,anchor); let distance=v.vLen(span);
+        var axis=v.vNorm(span);
+        if (distance<1e-12) { axis=v.vNorm(self.links.Get(0).step()); }
+        if (self.pos_weight>0) { self.extend(distance); }
+        if (pole.block>=0) { self.pole_twist(pole.frame.pos,angle); }
+        if (self.pos_weight>0) { self.seed(axis,distance,pole,angle); }
+        var previous=1.0e30; var stagnant=0;
+        for pass in 0..iterations {
+            self.steps=pass+1;
+            if (self.pos_weight==0) {
+                self.rotate_chain(orient);
+                let err=orient.mul(self.links.Get(n-1).world.inv()).angle();
+                if (err<1e-6 || Math.Abs(err-previous)<1e-11) { break; }
+                previous=err;
+                continue;
+            }
+            self.path.Set(n,rig.vcopy(goal));
+            for k in 0..n-1 {
+                let i=n-1-k; let next=self.path.Get(i+1);
+                let joint=self.links.Get(i);
+                var dir=v.vNorm(v.vSub(next,self.path.Get(i)));
+                if (v.vLen(dir)<0.5 || distance>=self.reach) { dir=rig.vcopy(axis); }
+                if (k==0 && self.rot_weight>0) { dir=v.vNorm(orient.rotate(joint.offset)); }
+                self.path.Set(i,v.vSub(next,v.vMul(dir,joint.length)));
+            }
+            var parent_rot=copy_q(self.parent);
+            for i in 0..n {
+                let joint=self.links.Get(i);
+                let origin=self.path.Get(i);
+                var dir=v.vSub(self.path.Get(i+1),origin);
+                if (distance>=self.reach && self.rot_weight==0) { dir=rig.vcopy(axis); }
+                var desired=swing(joint.step(),dir).mul(joint.world);
+                if (i==n-1 && self.rot_weight>0) {
+                    desired=desired.blend(orient,self.rot_weight/(self.rot_weight+self.pos_weight));
+                }
+                joint.orient(parent_rot,desired);
+                self.path.Set(i+1,v.vAdd(origin,joint.step()));
+                parent_rot=copy_q(joint.world);
+            }
+            var err=v.vLen(v.vSub(self.path.Get(n),goal));
+            if (self.rot_weight>0) { err+=orient.mul(parent_rot.inv()).angle()*self.reach; }
+            if (err<=tolerance) { break; }
+            if (Math.Abs(previous-err)<tolerance*1e-5) { stagnant+=1; } else { stagnant=0; }
+            if (stagnant>=4) { break; }
+            previous=err;
+        }
+        if (pole.block>=0) { self.pole_twist(pole.frame.pos,angle); }
+    }
+
+    fn blend_result(factor:float64) {
+        for i in 0..self.links.Len() {
+            let joint=self.links.Get(i);
+            joint.local=joint.original.blend(joint.local,factor);
+            let scale=1+(joint.scale-1)*factor;
+            joint.length*=scale/joint.scale; joint.scale=scale;
+        }
+        self.rebuild();
+    }
+
+    fn publish(sk:rig.Skeleton) -> string {
+        // Compute every result before propagating deltas to off-chain
+        // children. Doing it in-place would rotate descendants twice.
+        let frames:List<rig.Xf> = List.New();
+        let indices:List<int32> = List.New();
+        for i in 0..self.links.Len() {
+            let joint=self.links.Get(i);
+            let old=sk.poses.Get(joint.id);
+            let q=joint.world.mul(rotation(old).inv());
+            let m=new rig.Xf {x:v.vMul(q.rotate(old.x),joint.scale),y:v.vMul(q.rotate(old.y),joint.scale),
+                z:v.vMul(q.rotate(old.z),joint.scale),pos:rig.vcopy(self.path.Get(i))};
+            if (!valid(m.pos) || !rig.xf_inv(m).ok) { return "IK produced invalid frame"; }
+            frames.Push(m); indices.Push(joint.id);
+        }
+        if (!sk.update_chain(indices,frames)) { return "IK cannot propagate pose"; }
+        return "";
+    }
+
+    fn min_reach() -> float64 {
+        var longest=0.0;
+        for i in 0..self.links.Len() { longest=Math.Max(longest,self.links.Get(i).length); }
+        return Math.Max(0,2*longest-self.reach);
+    }
+    fn max_reach() -> float64 {
+        for i in 0..self.links.Len() { if (self.links.Get(i).stretch>0) { return 1.0e12; } }
+        return self.reach;
+    }
+
+    // Project onto the requested sphere, then onto its intersection with
+    // the chain's reach shell. A single fixed-length link is the case
+    // min_reach == max_reach: a simple radial clamp alone would miss it.
+    fn sphere(center:v.V3,radius:float64) -> v.V3 {
+        let anchor=self.path.Get(0); let end=self.path.Get(self.links.Len());
+        let toward=v.vSub(center,anchor);
+        let d=v.vLen(toward);
+        var radial=v.vNorm(v.vSub(end,center));
+        if (v.vLen(radial)<0.5) { radial=v.vNorm(self.links.Get(0).step()); }
+        let nearest=v.vAdd(center,v.vMul(radial,radius));
+        let length=v.vLen(v.vSub(nearest,anchor));
+        let r=clamp(length,self.min_reach(),self.max_reach());
+        if (d<1e-12 || Math.Abs(length-r)<1e-12) { return nearest; }
+        let axis=v.vMul(toward,1/d);
+        var side=projected(v.vSub(end,anchor),axis);
+        if (v.vLen(side)<1e-12) { side=projected(v.v3(1,0,0),axis); }
+        if (v.vLen(side)<1e-12) { side=projected(v.v3(0,0,1),axis); }
+        let along=clamp((d*d+r*r-radius*radius)/(2*d),-r,r);
+        let perp=Math.Sqrt(Math.Max(0,r*r-along*along));
+        return v.vAdd(anchor,v.vAdd(v.vMul(axis,along),v.vMul(v.vNorm(side),perp)));
+    }
+
+    // Follow only the enabled coordinates. Free axes may need to move to
+    // stay on the reach shell (e.g. a single bone with only X constrained).
+    fn masked_goal(frame:Q,goal:v.V3,mask:int32) -> v.V3 {
+        let anchor=self.path.Get(0);
+        let current=frame.inv().rotate(v.vSub(self.path.Get(self.links.Len()),anchor));
+        let locked=enabled(frame.inv().rotate(v.vSub(goal,anchor)),mask);
+        let free=enabled(current,7-mask);
+        let len=v.vLen(v.vAdd(locked,free));
+        let r=clamp(len,self.min_reach(),self.max_reach());
+        let remaining=Math.Sqrt(Math.Max(0,r*r-v.vDot(locked,locked)));
+        var dir=v.vNorm(free);
+        if (v.vLen(dir)<0.5) { dir=v.vNorm(enabled(v.v3(1,1,1),7-mask)); }
+        return v.vAdd(anchor,frame.rotate(v.vAdd(locked,v.vMul(dir,remaining))));
+    }
+}
+
+fn enabled(p:v.V3,mask:int32) -> v.V3 {
+    let out=rig.vcopy(p);
+    if (mask%2==1) { out.x=0; }
+    if (mask/2%2==1) { out.y=0; }
+    if (mask/4%2==1) { out.z=0; }
+    return out;
+}
+
+fn masked_rotation(frame:Q,from:Q,to:Q,mask:int32) -> Q {
+    let delta=to.mul(from.inv());
+    let axis=v.vNorm(v.v3(delta.x,delta.y,delta.z));
+    let local=enabled(frame.inv().rotate(v.vMul(axis,delta.angle())),mask);
+    return spin(frame.rotate(v.vNorm(local)),v.vLen(local));
+}
+
+fn distance_error(mode:int32,current:float64,radius:float64) -> float64 {
+    if (mode==0) { return Math.Max(0,current-radius); }
+    if (mode==1) { return Math.Max(0,radius-current); }
+    return Math.Abs(current-radius);
+}
+
+// Keep the full chain and the goal separate from the working links. A
+// later constraint can move a solved joint, so report errors only against
+// the final absolute frames, not a temporary FABRIK path.
+pub class IkJob {
+    ids:List<int32>; branch:int32; simple:bool; row:json;
+    goal:v.V3; center:v.V3; aim:Q; axes:Q; pos_mask:int32; rot_mask:int32;
+    mode:int32; radius:float64; weight:float64; rot_weight:float64; tolerance:float64;
+    pub fn plan(a:file.Archive,ex:catalog.DnaExtra,sk:rig.Skeleton,tip:int32,data:int32,influence:float64) -> string {
+        let flags=a.short(field(ex,data,"flag",2));
+        var count=a.short(field(ex,data,"rootbone",2));
+        if (flags<0 || count<0 || count>255 || tip<0 || tip>=sk.names.Len()) { return "invalid IK settings"; }
+        if (flags/4%2==1 && ex.widths.Has("bKinematicConstraint.max_rootbone")) {
+            let maximum=a.short(field(ex,data,"max_rootbone",2));
+            if (maximum<0 || maximum>255) { return "invalid IK grab chain length"; }
+            if (maximum>0 && (count==0 || count>maximum)) { count=maximum; }
+        }
+        // Without TIP Blender uses the parent's tail (unless this is a root).
+        var cursor=tip;
+        if (flags%2==0 && sk.parents.Get(tip)>=0) { cursor=sk.parents.Get(tip); }
+        while (cursor>=0 && (count==0 || self.ids.Len()<count)) {
+            if (self.ids.Len()>=255) { return "IK chain exceeds 255 bones"; }
+            self.ids.Push(cursor); cursor=sk.parents.Get(cursor);
+        }
+        self.simple=influence==1 && flags/32%2==1 && flags/2%2==0 && flags/256%8==0 &&
+            (!ex.widths.Has("bKinematicConstraint.type") || a.short(field(ex,data,"type",2))==0) &&
+            a.empty_ptr(field(ex,data,"poletar",a.ptr));
+        return "";
+    }
+
+    pub fn split(uses:List<int32>) {
+        if (!self.simple) { return; }
+        for i in 0..self.ids.Len() {
+            if (uses.Get(self.ids.Get(i))>1) { self.branch=i; return; }
+        }
+    }
+
+    fn remember(target:v.V3,center:v.V3,aim:Q,axes:Q,pos_mask:int32,rot_mask:int32,
+                mode:int32,radius:float64,weight:float64,rot_weight:float64,tolerance:float64) {
+        self.goal=rig.vcopy(target); self.center=rig.vcopy(center);
+        self.aim=copy_q(aim); self.axes=copy_q(axes);
+        self.pos_mask=pos_mask; self.rot_mask=rot_mask; self.mode=mode; self.radius=radius;
+        self.weight=weight; self.rot_weight=rot_weight; self.tolerance=tolerance;
+    }
+
+    pub fn measure(sk:rig.Skeleton,receipt:json) -> string {
+        let id=self.ids.Get(0);
+        let m=sk.poses.Get(id);
+        let endpoint=v.vAdd(m.pos,v.vMul(m.y,sk.lengths.Get(id)));
+        let world=rotation(m);
+        var residual=v.vLen(enabled(self.axes.inv().rotate(v.vSub(endpoint,self.goal)),self.pos_mask));
+        var angular=self.aim.mul(world.inv()).angle();
+        if (self.rot_mask!=0) { angular=masked_rotation(self.axes,world,self.aim,self.rot_mask).angle(); }
+        if (self.mode>=0) {
+            let actual=v.vLen(v.vSub(endpoint,self.center));
+            residual=distance_error(self.mode,actual,self.radius);
+            Json.Set(receipt,"distance_mode",j.idx(self.mode));
+            Json.Set(receipt,"distance",Json.FromF64(self.radius));
+            Json.Set(receipt,"actual_distance",Json.FromF64(actual));
+        }
+        if (!pose.finite(residual) || !pose.finite(angular)) { return "non-finite IK result"; }
+        let converged=(self.weight==0 || residual<=self.tolerance) && (self.rot_weight==0 || angular<=1.0e-6);
+        Json.Set(receipt,"endpoint",j.xyz(endpoint));
+        Json.Set(receipt,"residual",Json.FromF64(residual));
+        Json.Set(receipt,"angular_residual",Json.FromF64(angular));
+        Json.Set(receipt,"converged",Json.FromBool(converged));
+        return "";
+    }
+}
+
+pub fn task() -> IkJob {
+    return new IkJob {ids:List.New(),branch:0,simple:false,row:Json.Object(),goal:v.v3(0,0,0),center:v.v3(0,0,0),
+        aim:quat(1,0,0,0),axes:quat(1,0,0,0),pos_mask:0,rot_mask:0,mode:-1,radius:0,weight:0,rot_weight:0,tolerance:0};
+}
+
+pub fn solve(a:file.Archive,ex:catalog.DnaExtra,arm:int32,sk:rig.Skeleton,tip:int32,
+             data:int32,influence:float64,receipt:json) -> string {
+    let job=task();
+    let problem=job.plan(a,ex,sk,tip,data,influence);
+    if (problem!="") { return problem; }
+    return solve_task(a,ex,arm,sk,job,data,influence,receipt,0);
+}
+
+pub fn solve_task(a:file.Archive,ex:catalog.DnaExtra,arm:int32,sk:rig.Skeleton,job:IkJob,
+             data:int32,influence:float64,receipt:json,limit:int32) -> string {
+    let flags=a.short(field(ex,data,"flag",2));
+    let iterations=a.short(field(ex,data,"iterations",2));
+    var kind=0;
+    if (ex.widths.Has("bKinematicConstraint.type")) { kind=a.short(field(ex,data,"type",2)); }
+    if (iterations<1 || iterations>10000 || !(influence>=0 && influence<=1)) { return "invalid IK settings"; }
+    let mode_error=static_mode(a,ex,arm);
+    if (mode_error!="") { return mode_error; }
+    if (kind<0 || kind>1 || flags>=32768 || flags/64%4!=0 || flags/8%2!=0) {
+        return "unknown IK task, temporary constraint or interactive pole-angle control";
+    }
+    let grab=flags/4%2==1;
+    var mode=-1; var radius=0.0;
+    var pos_mask=flags/256%8; var rot_mask=flags/2048%8;
+    if (kind==1) {
+        mode=a.short(field(ex,data,"mode",2));
+        let dist=field(ex,data,"dist",4);
+        if (mode<0 || mode>2 || dist<0 || !(a.real(dist)>=0 && pose.finite(a.real(dist)))) {
+            return "invalid IK distance mode or radius";
+        }
+        radius=a.real(dist);
+        pos_mask=0; rot_mask=0;
+    }
+    var weight=0.0; var rotation_weight=0.0;
+    if (kind==1 || (flags/32%2==1 && pos_mask!=7)) {
+        let p=field(ex,data,"weight",4);
+        if (p<0) { return "missing IK weight"; }
+        weight=a.real(p);
+    }
+    if (kind==0 && flags/2%2==1 && rot_mask!=7 && !grab) {
+        let p=field(ex,data,"orientweight",4);
+        if (p<0) { return "missing IK orientation weight"; }
+        rotation_weight=a.real(p);
+    }
+    if (!(weight>=0 && weight<=1 && rotation_weight>=0 && rotation_weight<=1)) { return "invalid IK weights"; }
+    let total=job.ids.Len();
+    if (total==0 || limit>total || iterations>65536/total) { return "IK iteration budget exceeded"; }
+    var n=total;
+    if (limit>0) { n=limit; }
+    let ids:List<int32> = List.New();
+    for i in 0..n { ids.Push(job.ids.Get(i)); }
+    let root=job.ids.Get(total-1);
+    let goal=new Target {block:-1,bone:"",frame:rig.xf_identity()};
+    let pole=new Target {block:-1,bone:"",frame:rig.xf_identity()};
+    if (grab) {
+        let p=field(ex,data,"grabtarget",12);
+        let ptr=field(ex,data,"tar",a.ptr);
+        if (kind!=0 || ptr<0 || !a.empty_ptr(ptr) || p<0 || !valid(pose.vec(a,p))) {
+            return "IK grab requires a saved targetless armature-space position";
+        }
+        goal.frame.pos=pose.vec(a,p);
+    } else {
+        let error=goal.load(a,ex,data,"",arm,sk,root);
+        if (error!="") { return error; }
+    }
+    let pole_error=pole.load(a,ex,data,"pole",arm,sk,root);
+    if (pole_error!="") { return "pole: "+pole_error; }
+    var angle=0.0;
+    if (pole.block>=0) {
+        let p=field(ex,data,"poleangle",4);
+        if (p<0 || !pose.finite(a.real(p))) { return "invalid IK pole angle"; }
+        angle=a.real(p);
+    }
+    let target_axes=flags/16384%2==1;
+    if ((rotation_weight>0 || (target_axes && pos_mask!=0)) && !rig.xf_inv(goal.frame).ok) {
+        return "singular IK orientation target";
+    }
+    let chain=new Chain {links:List.New(),path:List.New(),parent:quat(1,0,0,0),reach:0,
+        pos_weight:weight,rot_weight:rotation_weight,steps:0};
+    let why=chain.init(a,sk,ids,flags/16%2==1);
+    if (why!="") { return why; }
+    let tolerance=Math.Max(1.0e-9,chain.reach*1e-6);
+    let end=chain.links.Get(n-1);
+    var target_pos=rig.vcopy(goal.frame.pos);
+    var target_rot=copy_q(end.world);
+    var axes=copy_q(end.world);
+    if (target_axes) { axes=rotation(goal.frame); }
+    var active=true;
+    if (kind==1) {
+        let initial=v.vLen(v.vSub(chain.path.Get(n),goal.frame.pos));
+        active=distance_error(mode,initial,radius)>tolerance;
+        if (active) { target_pos=chain.sphere(goal.frame.pos,radius); }
+        else { target_pos=rig.vcopy(chain.path.Get(n)); }
+    } else if (pos_mask!=0) {
+        target_pos=chain.masked_goal(axes,goal.frame.pos,pos_mask);
+    }
+    if (rotation_weight>0) {
+        target_rot=rotation(goal.frame);
+        if (rot_mask!=0) { target_rot=masked_rotation(axes,end.world,target_rot,rot_mask).mul(end.world); }
+    }
+    if (pole.block<0 && influence<1) {
+        target_pos=v.vAdd(v.vMul(chain.path.Get(n),1-influence),v.vMul(target_pos,influence));
+        target_rot=end.world.blend(target_rot,influence);
+    }
+    if (active && (weight>0 || rotation_weight>0) && influence>0) {
+        chain.run(target_pos,target_rot,pole,angle,iterations,tolerance);
+        if (pole.block>=0 && influence<1) { chain.blend_result(influence); }
+    }
+    job.remember(target_pos,goal.frame.pos,target_rot,axes,pos_mask,rot_mask,mode,radius,weight,rotation_weight,tolerance);
+    if (chain.steps>0) {
+        let problem=chain.publish(sk);
+        if (problem!="") { return problem; }
+    }
+    Json.Set(receipt,"solver",Json.FromString("constrained-fabrik"));
+    var task="copy-pose";
+    if (kind==1) { task="distance"; } else if (grab) { task="grab"; }
+    Json.Set(receipt,"task",Json.FromString(task));
+    Json.Set(receipt,"position_axis_exclusions",j.idx(pos_mask));
+    Json.Set(receipt,"rotation_axis_exclusions",j.idx(rot_mask));
+    Json.Set(receipt,"target_axes",Json.FromBool(target_axes));
+    Json.Set(receipt,"chain_length",j.idx(total));
+    Json.Set(receipt,"solved_links",j.idx(n));
+    Json.Set(receipt,"root",Json.FromString(sk.names.Get(root)));
+    Json.Set(receipt,"tip",Json.FromString(sk.names.Get(end.id)));
+    Json.Set(receipt,"use_tail",Json.FromBool(flags%2==1));
+    Json.Set(receipt,"target_block",j.idx(goal.block));
+    Json.Set(receipt,"target_bone",Json.FromString(goal.bone));
+    Json.Set(receipt,"pole_block",j.idx(pole.block));
+    Json.Set(receipt,"pole_bone",Json.FromString(pole.bone));
+    Json.Set(receipt,"pole_angle",Json.FromF64(angle));
+    Json.Set(receipt,"position_weight",Json.FromF64(weight));
+    Json.Set(receipt,"orientation_weight",Json.FromF64(rotation_weight));
+    Json.Set(receipt,"iterations",j.idx(chain.steps));
+    Json.Set(receipt,"goal",j.xyz(target_pos));
+    return job.measure(sk,receipt);
+}

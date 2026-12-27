@@ -8,7 +8,7 @@ offsets *before* linear skinning. Inverse pose tools subtract other offsets
 to isolate one correction. A sparse correction never silently becomes a
 base-mesh change. GLB delivers sampled weights, not the authoring expressions.
 
-[Blender input](blend.md) separates source and optional explicit dictionary hashes. A static Mirror/Array target transform or Key.eval_time sample is recorded as evidence, never a live pipe dependency. Root-local location limits are pose snapshots; supported isolated NLA retimes are integer-frame timeline candidates, not a live constraint or action stack.
+[Blender input](blend.md) separates source and optional explicit dictionary hashes. A static Mirror/Array target transform or Key.eval_time sample is recorded as evidence, never a live pipe dependency. `inspect --rig` shares the mesh solver without creating geometry. Root-local limits, IK, Spline IK and B-Bones modify a saved pose snapshot. Layered Action and NLA mixes are independent, slot-scoped integer-frame timeline candidates, not a live constraint or action stack.
 
 ## Separate clocks and output identity
 

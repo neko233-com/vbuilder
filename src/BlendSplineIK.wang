@@ -1,0 +1,445 @@
+// Spline IK on the saved Curve snapshot. Keep arc lengths in curve space:
+// the target and armature transforms are applied only to the sampled joints.
+// DNA_constraint_types.h / curve.cc / anim_path.cc / armature_update.cc.
+import "BlendFile.wang" as file;
+import "BlendCatalog.wang" as catalog;
+import "BlendPose.wang" as pose;
+import "BlendRig.wang" as rig;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+
+fn field(ex:catalog.DnaExtra,base:int32,key:string,width:int32) -> int32 {
+    if (base<0 || !ex.widths.Has(key) || ex.widths.Get(key)!=width) { return -1; }
+    return base+ex.offsets.Get(key);
+}
+
+fn number(a:file.Archive,ex:catalog.DnaExtra,base:int32,key:string,fallback:int32) -> int32 {
+    if (!ex.widths.Has(key)) { return fallback; }
+    let width=ex.widths.Get(key);
+    let p=field(ex,base,key,width);
+    if (p<0) { return -1; }
+    if (width==4) { return a.num(p); }
+    if (width==2) { return a.short(p); }
+    if (width==1) { return a.data[p] as int32; }
+    return -1;
+}
+
+fn scalar(a:file.Archive,ex:catalog.DnaExtra,base:int32,key:string,fallback:float64) -> float64 {
+    if (!ex.widths.Has(key)) { return fallback; }
+    let p=field(ex,base,key,4);
+    if (p<0) { return -1.0e15; }
+    return a.real(p);
+}
+
+fn valid(p:core.V3) -> bool {
+    return pose.finite(p.x) && pose.finite(p.y) && pose.finite(p.z);
+}
+
+class Sample {
+    point:core.V3;
+    radius:float64;
+    segment:int32;
+    distance:float64;
+}
+
+class Path {
+    kind:string;
+    points:List<core.V3>;
+    radii:List<float64>;
+    arcs:List<float64>;
+    length:float64;
+    cyclic:bool;
+
+    fn append(p:core.V3,r:float64) -> bool {
+        if (!valid(p) || !pose.finite(r) || r<0) { return false; }
+        if (self.points.Len()>0) {
+            let d=core.vLen(core.vSub(p,self.points.Last()));
+            if (d<1e-10) { return true; }
+            if (!(self.length+d>self.length && self.length+d<=1.0e12)) { return false; }
+            self.length+=d;
+        }
+        self.arcs.Push(self.length);
+        self.points.Push(core.v3(p.x,p.y,p.z));
+        self.radii.Push(r);
+        return true;
+    }
+
+    // Successive samples are monotone. Extrapolate the final tangent but
+    // clamp the radius when a fixed-length bone straddles the end.
+    fn at(start:int32,d:float64) -> Sample {
+        var k=start;
+        while (k+2<self.points.Len() && d>self.arcs.Get(k+1)) { k+=1; }
+        let t=(d-self.arcs.Get(k))/(self.arcs.Get(k+1)-self.arcs.Get(k));
+        let r=self.radii.Get(k);
+        return new Sample {point:core.vLerp(self.points.Get(k),self.points.Get(k+1),t),
+            radius:r+(self.radii.Get(k+1)-r)*Math.Min(t,1.0),segment:k,distance:d};
+    }
+
+    // Y NONE / ORIGINAL: first forward intersection of the path and a
+    // sphere around the previous joint. Solve the segment quadratic directly.
+    fn fixed(head:Sample,size:float64) -> Sample {
+        let last=self.points.Len()-2;
+        var k=head.segment;
+        while (k<last && core.vLen(core.vSub(self.points.Get(k+1),head.point))<size) { k+=1; }
+        let delta=core.vSub(self.points.Get(k),head.point);
+        let dir=core.vNorm(core.vSub(self.points.Get(k+1),self.points.Get(k)));
+        let proj=core.vDot(delta,dir);
+        let discriminant=proj*proj+size*size-core.vDot(delta,delta);
+        return self.at(k,self.arcs.Get(k)-proj+Math.Sqrt(Math.Max(0.0,discriminant)));
+    }
+
+    fn read(a:file.Archive,ex:catalog.DnaExtra,curve:int32) -> string {
+        if (a.structure(curve)!="Curve" || a.blocks.Get(curve).code!="CU" ||
+            !ex.sizes.Has("Curve") || a.blocks.Get(curve).size<ex.sizes.Get("Curve")) { return "missing Curve data"; }
+        let cu=a.blocks.Get(curve).start;
+        if (!a.empty_ptr(field(ex,cu,"Curve.key",a.ptr))) { return "shape-key driven path is unsupported"; }
+        let list=field(ex,cu,"Curve.nurb",a.stride("ListBase"));
+        let nb=a.resolve(curve,a.field(list,"ListBase.first",a.ptr));
+        if (a.structure(nb)!="Nurb" || !ex.sizes.Has("Nurb")) { return "missing Nurb path"; }
+        let nu=a.array(nb,1,ex.sizes.Get("Nurb"));
+        if (nu<0) { return "invalid Nurb block"; }
+        let count=number(a,ex,nu,"Nurb.pntsu",-1);
+        let flags=number(a,ex,nu,"Nurb.flagu",0);
+        if (count<2 || count>16384 || number(a,ex,nu,"Nurb.pntsv",1)!=1 || flags<0 || flags>15) {
+            return "invalid or oversized curve dimensions";
+        }
+        self.cyclic=flags%2==1;
+        var segments=count-1;
+        if (self.cyclic) { segments+=1; }
+        let kind=number(a,ex,nu,"Nurb.type",-1);
+        var spec="BPoint"; var key="Nurb.bp"; var width=16;
+        if (kind==1) { self.kind="bezier"; spec="BezTriple"; key="Nurb.bezt"; width=36; }
+        else if (kind==4) { self.kind="nurbs"; }
+        else if (kind==0) { self.kind="poly"; }
+        else { return "unsupported spline type"; }
+        var res=1;
+        if (kind!=0) { res=number(a,ex,nu,"Nurb.resolu",number(a,ex,cu,"Curve.resolu",12)); }
+        if (res<1 || res>1024 || segments>65536/res) { return "curve resolution exceeds sampling budget"; }
+        let bi=a.resolve(curve,field(ex,nu,key,a.ptr));
+        if (a.structure(bi)!=spec || !ex.sizes.Has(spec)) { return "missing "+spec+" data"; }
+        let stride=ex.sizes.Get(spec);
+        let start=a.array(bi,count,stride);
+        if (start<0) { return "truncated "+spec+" array"; }
+        let cp:List<Control> = List.New();
+        for i in 0..count {
+            let base=start+i*stride;
+            let v=field(ex,base,spec+".vec",width);
+            if (v<0) { return "invalid "+spec+" coordinates"; }
+            let r=scalar(a,ex,base,spec+".radius",1.0);
+            let c=new Control {point:pose.vec(a,v),before:core.v3(0,0,0),after:core.v3(0,0,0),
+                linear_in:false,linear_out:false,radius:r,weight:1.0};
+            if (kind==1) {
+                c.before=pose.vec(a,v); c.point=pose.vec(a,v+12); c.after=pose.vec(a,v+24);
+                c.linear_in=number(a,ex,base,"BezTriple.h1",0)==2;
+                c.linear_out=number(a,ex,base,"BezTriple.h2",0)==2;
+            }
+            if (kind==4) { c.weight=a.real(v+12); }
+            if (!valid(c.point) || !valid(c.before) || !valid(c.after) || !pose.finite(r) || r<0 ||
+                !pose.finite(c.weight) || c.weight<0) { return "invalid curve control point"; }
+            if (kind==0) {
+                if (!self.append(c.point,r)) { return "invalid polyline sample"; }
+            } else { cp.Push(c); }
+        }
+        var why="";
+        if (kind==1) { why=bezier(self,cp,segments,res,number(a,ex,nu,"Nurb.radius_interp",0)); }
+        if (kind==4) {
+            let knots=a.resolve(curve,field(ex,nu,"Nurb.knotsu",a.ptr));
+            why=nurbs(self,cp,a,knots,number(a,ex,nu,"Nurb.orderu",-1),segments*res);
+        }
+        if (why!="") { return why; }
+        if (self.cyclic && !self.append(self.points.Get(0),self.radii.Get(0))) { return "invalid cyclic path"; }
+        if (self.length<=1e-9) { return "degenerate curve"; }
+        return "";
+    }
+}
+
+class Control {
+    point:core.V3;
+    before:core.V3;
+    after:core.V3;
+    linear_in:bool;
+    linear_out:bool;
+    radius:float64;
+    weight:float64;
+}
+
+fn bezier_radius(cp:List<Control>,i:int32,k:int32,t:float64,mode:int32,closed:bool) -> float64 {
+    let a=cp.Get(i).radius;
+    let b=cp.Get(k).radius;
+    if (mode==0) { return a+(b-a)*t; }
+    let ease=t*t*(3.0-2.0*t);
+    if (mode==3) { return a+(b-a)*ease; }
+    var l=a; var r=b;
+    let n=cp.Len();
+    if (i>0 || closed) { l=cp.Get((i+n-1)%n).radius; }
+    if (k+1<n || closed) { r=cp.Get((k+1)%n).radius; }
+    let u=1.0-t;
+    if (mode==1) { return a+(b-a)*ease+0.71*t*u*(u*(b-l)-t*(r-a)); }
+    return (u*u*u*l+(4.0-6.0*t*t+3.0*t*t*t)*a+(4.0-6.0*u*u+3.0*u*u*u)*b+t*t*t*r)/6.0;
+}
+
+fn bezier(path:Path,cp:List<Control>,segments:int32,res:int32,mode:int32) -> string {
+    if (mode<0 || mode>3) { return "invalid Bezier radius interpolation"; }
+    let n=cp.Len();
+    // Blender starts a cyclic Bezier on the segment from last to first.
+    for idx in 0..segments {
+        var i=idx;
+        if (path.cyclic) { i=(idx+n-1)%n; }
+        let k=(i+1)%n;
+        let a=cp.Get(i); let b=cp.Get(k);
+        if (a.linear_out && b.linear_in) {
+            if (!path.append(a.point,a.radius)) { return "invalid Bezier vector handle"; }
+            continue;
+        }
+        for s in 0..res {
+            let t=(s as float64)/(res as float64);
+            let u=1.0-t;
+            let left=core.vAdd(core.vMul(a.point,u*u*u),core.vMul(a.after,3.0*u*u*t));
+            let right=core.vAdd(core.vMul(b.before,3.0*t*t*u),core.vMul(b.point,t*t*t));
+            if (!path.append(core.vAdd(left,right),bezier_radius(cp,i,k,t,mode,path.cyclic))) {
+                return "invalid Bezier sample";
+            }
+        }
+    }
+    if (!path.cyclic && !path.append(cp.Last().point,cp.Last().radius)) { return "invalid Bezier endpoint"; }
+    return "";
+}
+
+// Evaluate only the non-zero rational basis values at each parameter. The
+// knot span cursor moves forward, including across repeated/clamped knots.
+fn nurbs(path:Path,cp:List<Control>,a:file.Archive,knots_block:int32,order:int32,samples:int32) -> string {
+    if (order<2 || order>cp.Len() || order>16 || samples<2) { return "invalid NURBS order or resolution"; }
+    var count=cp.Len();
+    var denom=samples-1;
+    if (path.cyclic) { count+=order-1; denom+=1; }
+    let p=a.array(knots_block,count+order,4);
+    if (p<0) { return "missing or truncated NURBS knot vector"; }
+    let knots:List<float64> = List.New();
+    for i in 0..count+order {
+        let x=a.real(p+i*4);
+        if (!pose.finite(x) || (i>0 && x<knots.Last())) { return "invalid NURBS knots"; }
+        knots.Push(x);
+    }
+    let lo=knots.Get(order-1); let hi=knots.Get(count);
+    if (!(hi>lo)) { return "empty NURBS knot domain"; }
+    let basis:List<float64> = List.New();
+    for i in 0..order { basis.Push(0.0); }
+    var span=order-1;
+    for s in 0..samples {
+        let u=lo+(hi-lo)*(s as float64)/(denom as float64);
+        while (span+1<count && knots.Get(span+1)<=u) { span+=1; }
+        basis.Set(0,1.0);
+        for degree in 1..order {
+            var carry=0.0;
+            for k in 0..degree {
+                let left=knots.Get(span+1-degree+k);
+                let right=knots.Get(span+1+k);
+                if (!(right>left)) { return "degenerate NURBS knot span"; }
+                let factor=basis.Get(k)/(right-left);
+                basis.Set(k,carry+(right-u)*factor);
+                carry=(u-left)*factor;
+            }
+            basis.Set(degree,carry);
+        }
+        var sum=0.0; var radius=0.0; var point=core.v3(0,0,0);
+        for k in 0..order {
+            let c=cp.Get((span+1-order+k)%cp.Len());
+            let w=basis.Get(k)*c.weight;
+            sum+=w; radius+=w*c.radius;
+            point=core.vAdd(point,core.vMul(c.point,w));
+        }
+        if (!(sum>1e-12) || !path.append(core.vMul(point,1.0/sum),radius/sum)) { return "invalid rational NURBS sample"; }
+    }
+    return "";
+}
+
+// A shortest-arc swing preserves the existing pose roll. For an exact
+// reversal choose a stable transverse axis rather than normalizing zero.
+fn swing(from_axis:core.V3,to_axis:core.V3,weight:float64) -> rig.Xf {
+    let cross=core.vCross(from_axis,to_axis);
+    let sine=core.vLen(cross);
+    let cosine=core.vDot(from_axis,to_axis);
+    var axis=core.vNorm(cross);
+    if (sine<1e-12) {
+        if (cosine>=0) { return rig.xf_identity(); }
+        var ref=core.v3(1,0,0);
+        if (Math.Abs(to_axis.x)>0.9) { ref=core.v3(0,1,0); }
+        axis=core.vNorm(core.vCross(ref,to_axis));
+    }
+    let angle=0.5*weight*Math.Atan2(sine,cosine);
+    let v=core.vMul(axis,Math.Sin(angle));
+    return rig.xf_from_quat(Math.Cos(angle),v.x,v.y,v.z).xf;
+}
+
+class Settings {
+    flags:int32; y_mode:int32; xz_mode:int32;
+    bulge:float64; minimum:float64; maximum:float64; smooth:float64;
+    chain:List<int32>; fractions:List<float64>;
+
+    fn bind(a:file.Archive,ex:catalog.DnaExtra,arm:int32,sk:rig.Skeleton,tip:int32,data:int32) -> string {
+        let count=number(a,ex,data,"bSplineIKConstraint.chainlen",-1);
+        if (count<1 || count>255 || tip<0 || tip>=sk.poses.Len()) { return "invalid chain length"; }
+        if (self.flags<0 || self.flags>255 || self.y_mode<0 || self.y_mode>2 || self.xz_mode<0 || self.xz_mode>3 ||
+            !pose.finite(self.bulge) || !pose.finite(self.minimum) || !pose.finite(self.maximum) ||
+            !(self.smooth>=0 && self.smooth<=1)) { return "invalid scale settings"; }
+        var total=0.0;
+        var bone=tip;
+        for i in 0..count {
+            if (bone<0) { break; }
+            if (bone>=sk.parents.Len() || self.chain.Contains(bone)) { return "invalid or cyclic chain"; }
+            let length=sk.lengths.Get(bone);
+            if (!(length>1e-9 && length<=1.0e12)) { return "invalid rest length"; }
+            total+=length;
+            self.chain.Push(bone);
+            bone=sk.parents.Get(bone);
+        }
+        let n=self.chain.Len();
+        if (self.flags%2==1) {
+            let num=number(a,ex,data,"bSplineIKConstraint.numpoints",-1);
+            let ptr=field(ex,data,"bSplineIKConstraint.points",a.ptr);
+            let p=a.array(a.resolve(arm,ptr),num,4);
+            if (p<0 || num<n+1 || num>256) { return "missing joint bindings"; }
+            for i in 0..n {
+                let hi=a.real(p+4*i); let lo=a.real(p+4*(i+1));
+                if (!(hi>lo && hi<=1.00001 && lo>=-0.00001)) { return "invalid joint bindings"; }
+                self.fractions.Push(Math.Min(hi,1.0)-Math.Max(lo,0.0));
+            }
+        } else {
+            for i in 0..n {
+                if (self.flags/8%2==1) { self.fractions.Push(1.0/(n as float64)); }
+                else { self.fractions.Push(sk.lengths.Get(self.chain.Get(i))/total); }
+            }
+        }
+        return "";
+    }
+
+    fn thickness(stretch:float64) -> float64 {
+        if (self.xz_mode==2) { return Math.Max(0.0001,Math.Min(100000.0,1.0/stretch)); }
+        if (self.xz_mode!=3) { return 1.0; }
+        let volume=Math.Pow(1.0/stretch,self.bulge);
+        var sign=1.0; var width=0.0;
+        if (volume>1 && self.flags/64%2==1) { width=Math.Max(0.0,self.maximum-1.0); }
+        else if (volume<1 && self.flags/32%2==1) {
+            sign=-1.0;
+            width=Math.Max(0.0,Math.Min(1.0,1.0-self.minimum));
+        } else { return Math.Sqrt(volume); }
+        if (width==0.0) { return 1.0; }
+        let delta=Math.Abs(volume-1.0);
+        let hard=Math.Min(delta,width);
+        let soft=width*2.0*Math.Atan2(delta,width)/Math.Pi();
+        return Math.Sqrt(1.0+sign*(hard+self.smooth*(soft-hard)));
+    }
+
+    fn evaluate(sk:rig.Skeleton,path:Path,space:rig.Xf,influence:float64) -> string {
+        let n=self.chain.Len();
+        let solved:List<rig.Xf> = List.New();
+        var offset=rig.xf_identity();
+        var head=path.at(0,0.0);
+        // Solve root-to-tip against the original FK matrices. Carry only
+        // rotation and translation, not each bone's imposed stretch.
+        for i in 0..n {
+            let index=n-1-i;
+            let bone=self.chain.Get(index);
+            let rest=sk.lengths.Get(bone);
+            let original=sk.poses.Get(bone);
+            let base=rig.xf_mul(offset,original);
+            if (head.distance>=path.length) { solved.Push(base); continue; }
+            let sx=core.vLen(base.x); let sy=core.vLen(base.y); let sz=core.vLen(base.z);
+            if (!(sx>1e-12 && sy>1e-12 && sz>1e-12)) { return "degenerate input pose"; }
+            var tail=path.at(head.segment,head.distance);
+            if (self.y_mode==1) {
+                let distance=head.distance+self.fractions.Get(index)*path.length;
+                tail=path.at(head.segment,Math.Min(path.length,distance));
+            } else {
+                var size=rest;
+                if (self.y_mode==2) { size*=sy; }
+                tail=path.fixed(head,size);
+            }
+            if (!(tail.distance>head.distance)) { return "collapsed joint interval"; }
+            let weight=influence*Math.Min(1.0,(path.length-head.distance)/(tail.distance-head.distance));
+            let direction=rig.xf_dir(space,core.vSub(tail.point,head.point));
+            let scale_y=core.vLen(direction)/rest;
+            if (!(scale_y>1e-12 && pose.finite(scale_y))) { return "collapsed curve span"; }
+            let delta=swing(core.vNorm(base.y),core.vNorm(direction),weight);
+            var scale_x=1.0; var scale_z=1.0; var stretch=scale_y;
+            if (self.xz_mode==1 || (self.xz_mode!=0 && self.flags/128%2==1)) {
+                scale_x=sx; scale_z=sz; stretch/=sy;
+            }
+            var width=self.thickness(stretch);
+            if (self.flags/16%2==0) { width*=(head.radius+tail.radius)*0.5; }
+            if (!pose.finite(width)) { return "invalid X/Z scale"; }
+            let result=rig.xf_mul(delta,base);
+            result.x=core.vMul(result.x,1.0+weight*(scale_x*width/sx-1.0));
+            result.y=core.vMul(result.y,1.0+weight*(scale_y/sy-1.0));
+            result.z=core.vMul(result.z,1.0+weight*(scale_z*width/sz-1.0));
+            result.pos=rig.vcopy(base.pos);
+            if (self.flags/2%2==0 && (i==0 || influence==1)) {
+                result.pos=core.vLerp(base.pos,rig.xf_apply(space,head.point),influence);
+            }
+            if (!valid(result.pos) || !rig.xf_inv(result).ok) { return "invalid solved bone transform"; }
+            solved.Push(result);
+            offset=rig.xf_mul(delta,offset);
+            let old_tail=core.vAdd(original.pos,core.vMul(original.y,rest));
+            let new_tail=core.vAdd(result.pos,core.vMul(result.y,rest));
+            offset.pos=core.vSub(new_tail,rig.xf_dir(offset,old_tail));
+            head=tail;
+        }
+        let ids:List<int32> = List.New();
+        for i in 0..n { ids.Push(self.chain.Get(n-1-i)); }
+        if (!sk.update_chain(ids,solved)) { return "failed to propagate solved pose"; }
+        return "";
+    }
+}
+
+pub fn solve(a:file.Archive,ex:catalog.DnaExtra,arm:int32,sk:rig.Skeleton,tip:int32,data:int32,influence:float64,receipt:json) -> string {
+    if (!(influence>0.0 && influence<=1.0)) { return "Spline IK: invalid influence"; }
+    let target=a.resolve(-1,field(ex,data,"bSplineIKConstraint.tar",a.ptr));
+    let ob=a.typed(target,"Object");
+    if (ob<0 || a.blocks.Get(target).code!="OB" || a.short(a.field(ob,"Object.type",2))!=2) {
+        return "Spline IK: target must be a Curve object";
+    }
+    if (a.list_nonempty_field(ob,"Object.modifiers") || a.list_nonempty_field(ob,"Object.constraints")) {
+        return "Spline IK: evaluated target modifiers or constraints are unavailable";
+    }
+    let flags=number(a,ex,data,"bSplineIKConstraint.flag",0);
+    var legacy=1;
+    if (flags/4%2==1) { legacy=0; }
+    let settings=new Settings {flags:flags,y_mode:number(a,ex,data,"bSplineIKConstraint.yScaleMode",legacy),
+        xz_mode:number(a,ex,data,"bSplineIKConstraint.xzScaleMode",0),
+        bulge:scalar(a,ex,data,"bSplineIKConstraint.bulge",1.0),
+        minimum:scalar(a,ex,data,"bSplineIKConstraint.bulge_min",0.0),
+        maximum:scalar(a,ex,data,"bSplineIKConstraint.bulge_max",1.0),
+        smooth:scalar(a,ex,data,"bSplineIKConstraint.bulge_smooth",0.0),
+        chain:List.New(),fractions:List.New()};
+    let bind_error=settings.bind(a,ex,arm,sk,tip,data);
+    if (bind_error!="") { return "Spline IK: "+bind_error; }
+    let path=new Path {kind:"",points:List.New(),radii:List.New(),arcs:List.New(),length:0.0,cyclic:false};
+    let curve=a.resolve(-1,a.field(ob,"Object.data",a.ptr));
+    let path_error=path.read(a,ex,curve);
+    if (path_error!="") { return "Spline IK: "+path_error; }
+    let arm_base=a.typed(arm,"Object");
+    if (arm_base<0) { return "Spline IK: missing armature object"; }
+    let armature=pose.world(a,arm_base);
+    let inverse=rig.xf_inv(rig.xf_from_pose(armature));
+    if (armature.error!="" || !inverse.ok) { return "Spline IK: invalid armature world transform"; }
+    var space=inverse.xf;
+    if (flags/2%2==0) {
+        let target_world=pose.world(a,ob);
+        space=rig.xf_mul(space,rig.xf_from_pose(target_world));
+        if (target_world.error!="" || !rig.xf_inv(space).ok) { return "Spline IK: invalid target world transform"; }
+    }
+    let why=settings.evaluate(sk,path,space,influence);
+    if (why!="") { return "Spline IK: "+why; }
+    Json.Set(receipt,"curve_type",Json.FromString(path.kind));
+    Json.Set(receipt,"curve_block",j.idx(curve));
+    Json.Set(receipt,"target_block",j.idx(target));
+    Json.Set(receipt,"path_length",Json.FromF64(path.length));
+    Json.Set(receipt,"path_samples",j.idx(path.points.Len()));
+    Json.Set(receipt,"chain_length",j.idx(settings.chain.Len()));
+    Json.Set(receipt,"y_scale_mode",j.idx(settings.y_mode));
+    Json.Set(receipt,"xz_scale_mode",j.idx(settings.xz_mode));
+    Json.Set(receipt,"use_radius",Json.FromBool(flags/16%2==0));
+    Json.Set(receipt,"bound",Json.FromBool(flags%2==1));
+    Json.Set(receipt,"cyclic",Json.FromBool(path.cyclic));
+    return "";
+}
