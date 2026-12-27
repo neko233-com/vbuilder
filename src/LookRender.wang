@@ -3,6 +3,7 @@
 import "Core.wang" as c;
 import "D3DCompute.wang" as compute;
 import "LookBuffer.wang" as packed;
+import "LookLimits.wang" as limits;
 import "TextureBake.wang" as bake;
 import "MaterialGraph.wang" as mg;
 import "EditJson.wang" as j;
@@ -45,7 +46,7 @@ fn check(q:json) -> string {
         return "adapter requires device gpu and a DXGI index 0..63";
     }
     let keys=["width","height","samples","bounces","seed"];
-    let low=[16,16,1,0,1]; let high=[2048,2048,128,8,2147483646];
+    let low=[16,16,1,0,1]; let high=[4096,4096,128,8,2147483646];
     for i in 0..keys.Len() {
         let k=keys.Get(i);
         if (Json.Has(q,k) && !j.integer(Json.Get(q,k),low.Get(i),high.Get(i))) { return "invalid "+k; }
@@ -295,7 +296,7 @@ pub class Frame {
         if (self.error!="") { return self.error; }
         if (!Json.Has(self.report,"rgba_sha256")) { return "render not complete"; }
         if (files.ext_lower(path)!=".png" || files.exists(path)) { return "expected a new .png path"; }
-        let data=png.encode_rgba8(self.px,0,self.w,self.h,self.w*4,32*1024*1024);
+        let data=png.encode_rgba8(self.px,0,self.w,self.h,self.w*4,64*1024*1024);
         if (!data.ok || data.data.Len()==0 || !writer.write_new_bytes(path,data.data)) { return "unable to create PNG"; }
         Json.Set(self.report,"sha256",Json.FromString(frames.signature(data.data)));
         return "";
@@ -360,7 +361,7 @@ pub class Job {
         for k in 0..count*4 { out[start*4+k]=Ptr.LoadU8(Ptr.Add(data,k)) as int32; }
     }
     fn gpu_pixels(limit:int32,preview:bool) -> string {
-        let scene=self.scene.Get(0);
+        let scene=self.scene.Get(0); let cap=limits.gpu();
         while (self.done<limit) {
             var n=limit-self.done;
             if (n>4096/self.spp) { n=4096/self.spp; }
@@ -378,7 +379,7 @@ pub class Job {
                 scene.hits+=hits; scene.continuations+=secondary; scene.shadows+=shadows;
             }
             scene.rays.rays+=n*self.spp;
-            if (scene.rays.rays>12000000 || scene.rays.candidates>120000000) {
+            if (scene.rays.rays>cap.rays || scene.rays.candidates>cap.tests) {
                 return "ray or intersection budget exceeded; reduce samples, geometry or resolution";
             }
             if (preview) { self.copy_rgba(Ptr.Add(data,1024),self.done,n); }
@@ -389,6 +390,9 @@ pub class Job {
     pub fn progress() -> int32 {
         if (!self.active) { return 0; }
         return self.done*100/(self.frame.w*self.frame.h);
+    }
+    pub fn finish() {
+        if (self.active) { self.advance(self.frame.w*self.frame.h*self.spp); }
     }
     pub fn advance(samples:int32) {
         if (!self.active) { return; }
@@ -450,7 +454,14 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
     let job=idle(); let out=job.frame; out.error=check(q);
     if (out.error!="") { return job; }
     let w=j.get_int(q,"width",192); let h=j.get_int(q,"height",160); let spp=j.get_int(q,"samples",4); let b=j.get_int(q,"bounces",2);
-    if (w*h>4000000/spp) { out.error="limit is 4000000 camera samples"; return job; }
+    let device=option(q,"device","cpu");
+    let pass=option(q,"pass","beauty"); let seed=j.get_int(q,"seed",7331);
+    let smooth=j.flag(q,"denoise") && pass=="beauty";
+    let cpu=limits.cpu(); let gpu=limits.gpu();
+    let cpu_error=cpu.check(w,h,spp,smooth);
+    if (device=="cpu") { out.error=cpu_error; }
+    else { out.error=gpu.check(w,h,spp,smooth); }
+    if (out.error!="") { return job; }
     let palette=new Palette {items:List.New()}; out.error=palette.collect(parts,q);
     if (out.error!="") { return job; }
     let ids:List<int32> = List.New(); let mesh=c.new_mesh("world");
@@ -479,22 +490,19 @@ pub fn start(parts:List<c.Mesh>,q:json) -> Job {
         extent=Math.Max(extent,Math.Max(Math.Abs(c.vDot(p,side))*h as float64/w as float64,Math.Abs(c.vDot(p,up))));
     }
     let scale=Math.Max(0.00001,extent*2.36)/h as float64;
-    let pass=option(q,"pass","beauty"); let seed=j.get_int(q,"seed",7331);
-    let smooth=j.flag(q,"denoise") && pass=="beauty";
-    if (smooth && w*h>1048576) { out.error="denoising requires at most 1048576 pixels"; return job; }
     let scene=new Scene {guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
         ground:(!Json.Has(q,"ground") || j.flag(q,"ground")) && pitch>0,floor:(lo.z-mid.z)/diagonal-0.00005,
         pass:pass,intensity:num(q,"light",9),continuations:0,hits:0,shadows:0};
     job.scale=scale; job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
     job.eye=c.vMul(back,3.0); job.side=side; job.up=up; job.dir=dir;
     out.w=w; out.h=h; out.px=Bytes.New(w*h*4);
-    let device=option(q,"device","cpu");
     let r=out.report; Json.Set(r,"requested_device",Json.FromString(device));
     if (device!="cpu") {
         job.hardware=job.setup_gpu(scene);
         if (!job.hardware) {
             job.gpu.close();
             if (device=="gpu") { job.abort(job.gpu.error); return job; }
+            if (cpu_error!="") { job.abort(job.gpu.error+"; CPU fallback: "+cpu_error); return job; }
             Json.Set(r,"fallback_reason",Json.FromString(job.gpu.error));
         }
     }
@@ -514,5 +522,5 @@ pub fn devices() -> json {
 }
 
 pub fn render(parts:List<c.Mesh>,q:json) -> Frame {
-    let job=start(parts,q); job.advance(4000000); return job.frame;
+    let job=start(parts,q); job.finish(); return job.frame;
 }
