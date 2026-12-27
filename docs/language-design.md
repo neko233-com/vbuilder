@@ -431,7 +431,7 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Local refinement
 
-`refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. Refinement and its optional brush form one replayable edit.
+`refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. An optional Agent-only `collapse_ratio` contracts an independent set of short interior edges onto existing endpoints. The old-to-new map applies to skin and interpolated morphs before the brush. All three stages form one replayable edit.
 
 ## Authoring data versus pipe operations
 

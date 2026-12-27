@@ -237,9 +237,11 @@ Use one standard vertex selector. The full part defines the source axial extent,
 
 ## Adaptive sculpt
 
-`{"op":"mesh.dyntopo","part":"panel","region":{"center":[0,0,2],"radius":6},"edge_length":1,"passes":2,"stroke":{"mode":"raise","strength":0.5,"distance":0.4}}`
+`{"op":"mesh.dyntopo","part":"panel","region":{"center":[0,0,2],"radius":6},"edge_length":1,"passes":2,"collapse_ratio":0.35,"stroke":{"mode":"raise","strength":0.5,"distance":0.4}}`
 
-Choose one vertex selector as for `mesh.brush` (including optional explicit `amounts`). Refine edges touching positive influence, then optionally sculpt the refined mesh in the same operation. Put only brush parameters, including symmetry if needed, inside `stroke`. Midpoints inherit averaged influence, interpolated skin and morph deltas, and are locked only if both parents are locked. UVs interpolate per corner. Receipt: `passes` actually performed, `new_vertices`, `output_faces`, `stroke_vertices` (positive influences before mirroring). See [limits](spec.md#local-refinement).
+Choose one vertex selector as for `mesh.brush` (including optional explicit `amounts`). Refine edges touching positive influence, optionally collapse short edges, then sculpt in the same operation. Put only brush parameters, including symmetry if needed, inside `stroke`. Midpoints inherit averaged influence, interpolated skin and morph deltas, and are locked only if both parents are locked. UVs interpolate per corner. Receipt: `passes` actually performed, `new_vertices`, `output_faces`, `stroke_vertices` (positive influences before mirroring). See [limits](spec.md#local-refinement).
+
+`collapse_ratio` is a number in [0, 0.5], default 0. A positive ratio excludes `stroke.symmetry`. One deterministic pass contracts independent edges strictly shorter than `edge_length * collapse_ratio`. Both endpoints must have positive influence and unlocked, smooth interior fans without UV seams. Reject nonmanifold links, face or UV flips, new overlong edges and renumbering of locked vertices. The existing survivor keeps its attributes and the larger influence. The receipt reports `collapsed_edges`; when nonzero, `collapse_pairs` ([removed, survivor] after splits) and `moved_vertices` ([old, compacted]) show up to 128 pairs each. Vertex count changes by `new_vertices - collapsed_edges`. Re-probe before referring to new IDs.
 
 ## Loop tools
 

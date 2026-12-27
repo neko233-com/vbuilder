@@ -19,7 +19,7 @@ four-influence skinning, pose constraints, timeline corrections and verified GLB
 
 **[Bend an existing mesh](examples/curve_deform.vbuilder)** with a weighted guide, roll and taper. Studio → Curves → Bend previews the selected part before applying a modifier.
 
-**[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. The Agent edit carries UV seams, skin and morphs through each split.
+**[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. Enable **Short edges** or set Agent `mesh.dyntopo` → `collapse_ratio: 0.35` for local contraction without mirroring. UV seams, skin and morphs are carried through edits.
 
 **[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches and paintable skin weights. In **Render** choose Auto, CPU or GPU. Both backends support [perspective and thin-lens focus](examples/lens.look.json). The GPU runs tracing, guided denoising, bloom and display grading up to 4K UHD within the scene budget. List compatible hardware with `vbuilder-cli agent devices --json`. Windows uses D3D11 compute; the new macOS arm64 Metal backend awaits hardware validation. Use **Nodes → Bake PBR** or [`material.bake_pbr`](docs/agent.md#bake-graph-factors) to keep graph color, metallic and roughness in GLB exports.
 
