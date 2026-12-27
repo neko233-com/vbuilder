@@ -1,0 +1,254 @@
+// Desktop sequence strip model shared by the VSE panel. Edits match the
+// vbuilder.sequence/1 strip language resolved by VideoSequence at splice time.
+import "EditJson.wang" as j;
+import "StudioPacks.wang" as packs;
+
+fn copy(q:json) -> json { return Json.Parse(Json.Stringify(q)); }
+
+pub class Desk {
+    sources:json; strips:json; fps:json; num:int32; den:int32;
+    selected:string; playhead:int32; undo:List<json>; redo:List<json>;
+    notice:string; loaded:bool; gesture:json;
+
+    pub fn load(text:string) -> bool {
+        self.loaded=false; self.notice="";
+        if (text.Len()>1048576 || !j.object(text)) { self.notice="Sequence JSON must be an object up to 1 MiB"; return false; }
+        let q=Json.Parse(text);
+        let bad=j.fields(q,"schema fps sources strips edits");
+        if (bad!="" || j.text(q,"schema")!="vbuilder.sequence/1") { self.notice="Expected vbuilder.sequence/1: "+bad; return false; }
+        let rate=Json.Get(q,"fps"); var num=j.get_int(q,"fps",0); var den=1;
+        if (Json.Type(rate)=="array" && Json.Len(rate)==2) { num=j.get_int(rate,"[0]",0); den=j.get_int(rate,"[1]",0); }
+        if (den<1 || den>1001 || num<den || num>120*den || num>120000) { self.notice="Invalid sequence fps"; return false; }
+        let list=Json.Get(q,"sources"); let rows=Json.Get(q,"strips");
+        if (Json.Type(list)!="array" || Json.Len(list)<1 || Json.Len(list)>64 || Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>512) {
+            self.notice="Expected 1..64 sources and 1..512 strips"; return false;
+        }
+        let ids:List<string> = List.New();
+        for i in 0..Json.Len(list) {
+            let row=j.row(list,i);
+            let id=j.text(row,"id"); let path=j.text(row,"path");
+            if (!packs.safe_id(id) || ids.Contains(id) || path=="" || path.Contains("..")) { self.notice="Invalid source id or path at "+ToString(i); return false; }
+            let rb=j.fields(row,"id path expect_sha256");
+            if (rb!="") { self.notice="source"+ToString(i)+": "+rb; return false; }
+            ids.Push(id);
+        }
+        let built=Json.Array();
+        var strip_ids:List<string> = List.New();
+        for i in 0..Json.Len(rows) {
+            let row=j.row(rows,i); let id=j.text(row,"id"); let src=j.text(row,"source");
+            if (!packs.safe_id(id) || strip_ids.Contains(id) || !ids.Contains(src)) { self.notice="Invalid strip at "+ToString(i); return false; }
+            let rb=j.fields(row,"id source in out repeat muted");
+            if (rb!="") { self.notice="strip"+ToString(i)+": "+rb; return false; }
+            if (!Json.Has(row,"out")) { self.notice="Desktop sequence editor needs explicit strip out at "+ToString(i); return false; }
+            let sin=j.get_int(row,"in",0); let sout=j.get_int(row,"out",-1);
+            let rep=j.get_int(row,"repeat",1); var muted=false;
+            if (Json.Has(row,"muted")) { if (Json.Type(Json.Get(row,"muted"))!="bool") { self.notice="strip"+ToString(i)+": muted must be boolean"; return false; } muted=j.flag(row,"muted"); }
+            if (sin<0 || sout<=sin || rep<1 || rep>128) { self.notice="Invalid strip bounds at "+ToString(i); return false; }
+            let out=Json.Object();
+            Json.Set(out,"id",Json.FromString(id)); Json.Set(out,"source",Json.FromString(src));
+            Json.Set(out,"in",j.idx(sin)); Json.Set(out,"out",j.idx(sout));
+            Json.Set(out,"repeat",j.idx(rep)); Json.Set(out,"muted",Json.FromBool(muted));
+            Json.Push(built,out); strip_ids.Push(id);
+        }
+        self.sources=copy(list); self.strips=built; self.fps=copy(rate); self.num=num; self.den=den;
+        self.undo=List.New(); self.redo=List.New(); self.selected=j.text(j.row(built,0),"id"); self.playhead=0; self.gesture=Json.Null(); self.loaded=true;
+        if (Json.Has(q,"edits")) {
+            let edits=Json.Get(q,"edits");
+            if (Json.Type(edits)!="array" || Json.Len(edits)>256) { self.notice="Expected up to 256 edits"; self.loaded=false; return false; }
+            for ei in 0..Json.Len(edits) {
+                let op=j.row(edits,ei);
+                let err=self.apply_internal(op,true);
+                if (err!="") { self.notice="edits"+ToString(ei)+": "+err; self.loaded=false; return false; }
+            }
+        }
+        return true;
+    }
+    fn find(id:string) -> int32 {
+        for i in 0..Json.Len(self.strips) {
+            if (j.text(j.row(self.strips,i),"id")==id) { return i; }
+        }
+        return -1;
+    }
+    fn valid_rows(rows:json) -> string {
+        let ids:List<string> = List.New();
+        let srcs:List<string> = List.New();
+        for si in 0..Json.Len(self.sources) { srcs.Push(j.text(j.row(self.sources,si),"id")); }
+        for i in 0..Json.Len(rows) {
+            let r=j.row(rows,i); let id=j.text(r,"id"); let src=j.text(r,"source");
+            if (!packs.safe_id(id) || ids.Contains(id)) { return "duplicate or invalid strip id"; }
+            if (!srcs.Contains(src)) { return "unknown strip source"; }
+            let sin=j.get_int(r,"in",-1); let sout=j.get_int(r,"out",-1); let rep=j.get_int(r,"repeat",0);
+            if (sin<0 || sout<=sin || rep<1 || rep>128) { return "invalid strip range or repeat"; }
+            ids.Push(id);
+        }
+        return "";
+    }
+    fn apply_internal(op:json,record:bool) -> string {
+        let name=j.text(op,"op");
+        if (name=="undo") {
+            if (j.fields(op,"op")!="") { return "unexpected undo field"; }
+            if (self.undo.Len()==0) { return "nothing to undo"; }
+            if (record) { self.redo.Push(copy(self.strips)); }
+            self.strips=self.undo.Pop(); self.notice="Sequence undone"; return "";
+        }
+        if (name=="redo") {
+            if (j.fields(op,"op")!="") { return "unexpected redo field"; }
+            if (self.redo.Len()==0) { return "nothing to redo"; }
+            if (record) { self.undo.Push(copy(self.strips)); }
+            self.strips=self.redo.Pop(); self.notice="Sequence redone"; return "";
+        }
+        let index=self.find(j.text(op,"id"));
+        if (index<0) { return "unknown strip id"; }
+        let allowed="op id";
+        if (name=="trim") { allowed+=" in out"; }
+        else if (name=="move") { allowed+=" index"; }
+        else if (name=="split") { allowed+=" at new_id"; }
+        else if (name=="duplicate") { allowed+=" new_id"; }
+        else if (name=="mute") { allowed+=" muted"; }
+        else if (name=="repeat") { allowed+=" count"; }
+        else if (name!="delete") { return "unknown strip edit"; }
+        let bad=j.fields(op,allowed); if (bad!="") { return bad; }
+        let next=copy(self.strips); var sel=self.selected;
+        if (record) { self.gesture=copy(next); }
+        let item=j.row(next,index);
+        if (name=="delete") {
+            if (Json.Len(next)<=1) { return "cannot delete the last strip"; }
+            let removed=j.text(item,"id");
+            let kept=Json.Array();
+            for i in 0..Json.Len(next) { if (i!=index) { Json.Push(kept,j.row(next,i)); } }
+            next=kept;
+            if (self.selected==removed) { self.selected=j.text(j.row(next,0),"id"); }
+        } else if (name=="move") {
+            let target=j.get_int(op,"index",-1);
+            if (target<0 || target>=Json.Len(next)) { return "invalid destination index"; }
+            let copy_item=copy(item);
+            let kept=Json.Array();
+            for i in 0..Json.Len(next) { if (i!=index) { Json.Push(kept,j.row(next,i)); } }
+            let out=Json.Array(); var k=0;
+            for i in 0..Json.Len(next) {
+                if (i==target) { Json.Push(out,copy_item); }
+                else { Json.Push(out,j.row(kept,k)); k+=1; }
+            }
+            next=out;
+        } else if (name=="split" || name=="duplicate") {
+            let nid=j.text(op,"new_id");
+            if (Json.Len(next)>=512 || !packs.safe_id(nid) || self.find(nid)>=0) { return "expected unique new_id and at most 512 strips"; }
+            let cp=copy(item);
+            Json.Set(cp,"id",Json.FromString(nid));
+            if (name=="split") {
+                let at=j.get_int(op,"at",-1);
+                if (j.get_int(item,"repeat",1)!=1 || at<=j.get_int(item,"in",0) || at>=j.get_int(item,"out",0)) { return "split needs an interior source frame on a non-repeated strip"; }
+                Json.Set(cp,"in",j.idx(at));
+                Json.Set(item,"out",j.idx(at));
+                let later=copy(next); Json.Set(later,j.at(index),item); next=later;
+            }
+            let out=Json.Array();
+            for i in 0..Json.Len(next) {
+                Json.Push(out,j.row(next,i));
+                if (i==index) { Json.Push(out,cp); }
+            }
+            next=out; sel=nid;
+        } else if (name=="mute") {
+            if (Json.Type(Json.Get(op,"muted"))!="bool") { return "expected boolean muted"; }
+            Json.Set(item,"muted",Json.FromBool(j.flag(op,"muted")));
+            let later=copy(next); Json.Set(later,j.at(index),item); next=later;
+        } else if (name=="repeat") {
+            Json.Set(item,"repeat",j.idx(j.get_int(op,"count",0)));
+            let later=copy(next); Json.Set(later,j.at(index),item); next=later;
+        } else if (name=="trim") {
+            if (!Json.Has(op,"in") && !Json.Has(op,"out")) { return "trim needs in or out"; }
+            if (Json.Has(op,"in")) { Json.Set(item,"in",j.idx(j.get_int(op,"in",-1))); }
+            if (Json.Has(op,"out")) { Json.Set(item,"out",j.idx(j.get_int(op,"out",-1))); }
+            let later=copy(next); Json.Set(later,j.at(index),item); next=later;
+        }
+        let err=self.valid_rows(next); if (err!="") { return err; }
+        if (record) {
+            self.undo.Push(copy(self.strips));
+            if (self.undo.Len()>64) { self.undo.Remove(0); }
+            self.redo=List.New();
+        }
+        self.strips=next; self.selected=sel; self.notice=""; return "";
+    }
+    pub fn edit(op:json) -> bool {
+        if (!self.loaded) { return false; }
+        let err=self.apply_internal(op,true);
+        if (err!="") { self.notice=err; return false; }
+        self.loaded=true; return true;
+    }
+    pub fn select(id:string) -> bool {
+        if (self.find(id)<0) { return false; }
+        self.selected=id; return true;
+    }
+    pub fn set_playhead(frame:int32) -> bool {
+        var total=0;
+        for i in 0..Json.Len(self.strips) {
+            let s=j.row(self.strips,i);
+            if (!j.flag(s,"muted")) { total+=(j.get_int(s,"out",0)-j.get_int(s,"in",0))*j.get_int(s,"repeat",1); }
+        }
+        if (total<1) { self.playhead=0; return true; }
+        if (frame<0 || frame>=total) { return false; }
+        self.playhead=frame; return true;
+    }
+    pub fn begin_gesture() { self.gesture=copy(self.strips); }
+    pub fn update_bounds(id:string,inp:int32,outp:int32) -> bool {
+        let index=self.find(id); if (index<0) { return false; }
+        let item=j.row(self.strips,index);
+        let sin=inp; let sout=outp;
+        if (sin<0 || sout<=sin) { return false; }
+        Json.Set(item,"in",j.idx(sin)); Json.Set(item,"out",j.idx(sout));
+        let next=copy(self.strips); Json.Set(next,j.at(index),item); self.strips=next; return true;
+    }
+    pub fn end_gesture(commit:bool) -> bool {
+        if (Json.Type(self.gesture)!="object" && Json.Type(self.gesture)!="array") { return false; }
+        if (!commit) { self.strips=copy(self.gesture); self.gesture=Json.Null(); return false; }
+        let changed=Json.Stringify(self.gesture)!=Json.Stringify(self.strips);
+        if (changed) {
+            self.undo.Push(copy(self.gesture));
+            if (self.undo.Len()>64) { self.undo.Remove(0); }
+            self.redo=List.New();
+        }
+        self.gesture=Json.Null(); return changed;
+    }
+    pub fn record() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.sequence/1"));
+        Json.Set(out,"fps",copy(self.fps));
+        Json.Set(out,"sources",copy(self.sources));
+        Json.Set(out,"strips",copy(self.strips));
+        Json.Set(out,"edits",Json.Array());
+        return out;
+    }
+    pub fn panel() -> json {
+        let out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.sequence.panel/1"));
+        Json.Set(out,"ok",Json.FromBool(self.loaded)); Json.Set(out,"loaded",Json.FromBool(self.loaded));
+        Json.Set(out,"notice",Json.FromString(self.notice)); Json.Set(out,"selected",Json.FromString(self.selected));
+        Json.Set(out,"playhead",j.idx(self.playhead)); Json.Set(out,"undo",j.idx(self.undo.Len())); Json.Set(out,"redo",j.idx(self.redo.Len()));
+        Json.Set(out,"fps_num",j.idx(self.num)); Json.Set(out,"fps_den",j.idx(self.den));
+        let rows=Json.Array(); var cursor=0; var active_total=0;
+        for i in 0..Json.Len(self.strips) { let s=j.row(self.strips,i); if (!j.flag(s,"muted")) { active_total+=(j.get_int(s,"out",0)-j.get_int(s,"in",0))*j.get_int(s,"repeat",1); } }
+        for i in 0..Json.Len(self.strips) {
+            let s=j.row(self.strips,i); let frames=(j.get_int(s,"out",0)-j.get_int(s,"in",0))*j.get_int(s,"repeat",1);
+            let muted=j.flag(s,"muted"); let row=Json.Object();
+            Json.Set(row,"id",Json.FromString(j.text(s,"id"))); Json.Set(row,"source",Json.FromString(j.text(s,"source")));
+            Json.Set(row,"in",Json.FromI64(j.get_int(s,"in",0) as int64)); Json.Set(row,"out",Json.FromI64(j.get_int(s,"out",0) as int64));
+            Json.Set(row,"repeat",Json.FromI64(j.get_int(s,"repeat",1) as int64)); Json.Set(row,"muted",Json.FromBool(muted));
+            Json.Set(row,"frame_count",j.idx(frames));
+            Json.Set(row,"selected",Json.FromBool(j.text(s,"id")==self.selected));
+            if (muted) { Json.Set(row,"first",Json.FromI64(-1)); Json.Set(row,"last",Json.FromI64(-1)); }
+            else {
+                Json.Set(row,"first",j.idx(cursor)); Json.Set(row,"last",j.idx(cursor+frames-1)); cursor+=frames;
+            }
+            Json.Push(rows,row);
+        }
+        Json.Set(out,"strips",rows);
+        Json.Set(out,"frames",j.idx(active_total));
+        Json.Set(out,"duration",Json.FromF64(active_total as float64*self.den as float64/self.num as float64));
+        return out;
+    }
+}
+
+pub fn desk() -> Desk {
+    return new Desk {sources:Json.Array(),strips:Json.Array(),fps:Json.FromI64(24),num:24,den:1,
+        selected:"",playhead:0,undo:List.New(),redo:List.New(),notice:"",loaded:false,gesture:Json.Null()};
+}
