@@ -224,6 +224,16 @@ Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-
 
 `{"op":"uv.stitch","part":"tile","edges":[[1,4],[4,7]],"anchor_face":0}` holds the island containing face 0 fixed and fits the other island by translation, rotation and uniform scale. Use only two-sided seams between the same two islands, with matching orientation and similar shapes. Incompatible chains fail instead of warping the shell. Omit `anchor_face` for legacy corner averaging. Check UV overlaps separately. The Studio UV context exposes `edges` and `active_face`; for `uv.seam` that face identifies the **moving** side, for anchored `uv.stitch` it identifies the **fixed** side.
 
+## Built-in kits and Auto LOD
+
+`agent spec` exposes `builtins`. Invoke MCP `addon_builtin` with e.g. `{"id":"character","args":{"style":"human","height_cm":180}}`, or [use the CLI](cli.md). The response contains editable source, measured part sizes and socket names; no external code runs.
+
+For an **existing** static closed part use this op in an unbound Agent plan:
+`{"op":"model.lod","source":"body","name":"hero","ratios":[0.5,0.2]}`.
+The original stays LOD0. The operation appends independent snapshots `hero_LOD1`, `hero_LOD2`, etc. and reports `detail.levels` plus a `detail.lod_group` suitable for runtime selection. Distances use model units, with starter coverage and hysteresis thresholds; export levels separately rather than drawing overlapping copies.
+
+Supply 1..5 strictly decreasing ratios in [0.05,1), relative to the original triangle count. Default 50%, 20%. Up to 250k input vertices, 500k triangles, 24 contraction rounds per level. Seams, sharp corners or topology constraints can leave a level above budget (`target_met:false`). A duplicate name, unsafe contraction or inability to reduce a level rejects the chain before appending any parts. Geometry and per-mesh material factors are copied; no propagation of external layer bindings.
+
 ## Surface scatter
 
 `{"op":"model.scatter","name":"rocks","source":"stone","surface":"terrain","count":40,"seed":31,"min_up":0.6,"min_distance":2,"transforms":true}`

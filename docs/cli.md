@@ -675,9 +675,16 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
 
-## 14. `vbuilder-cli addon <list|info|run|enable|disable|catalog>` (Blender-style add-ons)
+## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
 
-Add-ons are `plugin.json` manifests with a `blenderAddon` block (category, panel, hotkey, templates)
+**No-plugin path**: `vbuilder-cli addon builtin lod --args '{"radius":8,"segments":32,"lod1":50,"lod2":20}' --json`. Omit `--json` for source only. `addon catalog` lists `builtins` with defaults. MCP `addon_builtin` takes `id` and optional `args`. No grants, plugin directories or writes are needed. For [selected mesh LOD](agent.md#built-in-kits-and-auto-lod), use `agent apply`.
+
+- `bevel`: width, depth, height, bevel (mm), segments 1..16, material.
+- `lod`: sphere radius (cm), segments 12..192, decreasing lod1 / lod2 percentages 5..99, material. Segment counts approximate the triangle ratios; the report includes the actual sizes.
+- `character`: style human / 8head (80..300 cm) or heroine (120..200 cm), height_cm.
+- `modifier`: preset vase / handle / hollow_box, scale in percent, material.
+
+External add-ons are `plugin.json` manifests with a `blenderAddon` block (category, panel, hotkey, templates)
 discovered under `examples/addons/`, `examples/plugins/`, `plugins/` and `.vbuilder/plugins/`.
 
 | Subcommand | Notes |

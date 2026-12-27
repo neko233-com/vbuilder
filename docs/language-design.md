@@ -427,6 +427,8 @@ The optional `anchor_face` on `uv.stitch` selects a stationary island before any
 
 ## Curve deformation
 
+The built-in kit dispatcher constructs source only from bounded values and known presets; it never invokes the plugin host. `model.lod` reuses short-edge contraction and appends the completed levels through the existing mesh snapshot replay path. LOD groups refer to the original and generated names and carry actual triangle counts.
+
 Path arrays copy geometry; `curve_deform` instead moves each existing vertex in a transported orthonormal frame. Both use the same arc-length sampling and reject undefined frames. Studio binds a private copy of the selected mesh for stage preview, then inserts the operation into the named part's modifier stack.
 
 ## Local refinement

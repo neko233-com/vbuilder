@@ -31,7 +31,7 @@ Blender capability vs vbuilder (native | partial | missing)
 | Audio / Video editing | Sequencer strips, audio | partial | IDR-aligned lossless trimming and assembly of silent AVC strips | No audio mixing or general-purpose video decoding |
 | Scripting API | In-process scripting | native | .wang generators and add-ons, vbuilder-pipe scene data | No separate DCC runtime required |
 | Plugin system | Python add-ons | native | OpenIDEA-inspired .wang / WASM plugins, capability consent ledger, git/HTTP install | 4 bundled Blender-style add-ons + plugin install/update/uninstall + enable/disable |
-| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | partial | Native loop tools, cable braiding, path arrays, UV packing, skin tools plus four bundled add-ons | Comparison concerns built-in tool functions, not plugin file formats |
+| Blender add-on parity | Bevel Kit / Auto LOD / Character generator / Modifier presets | native | Compiled bevel kit, selected-mesh and sphere LOD, socket characters and modifier stacks via Studio, CLI and MCP | Covers the four named tool families without plugin loading, not the third-party ecosystem |
 | Agent CLI | blender --background --python script.py | native | eval/verify/trace/inspect/convert/patch/session/plugin/addon --json; deterministic exit codes + schemas | First-class headless contract |
 | Agent MCP | third-party bridges | native | built-in stdio MCP (NDJSON), scene_state, precise patch, addon_* + plugin tools + contributed mcpTools | Native, no bridge process |
 | Precise modification | Data lookup by name | native | semantic locators (let/part/stage/check/line) + base_rev CAS + exact diff + GUI line hints | Pick a named part to locate its source |
