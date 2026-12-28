@@ -174,6 +174,15 @@ An agent with an older `base_rev` receives `E_CONFLICT` after session sync. Desk
 compares the on-disk scene with its last saved contents. Divergent edits are written to a draft
 in `build/recovery/`, not merged or applied over the agent's work.
 
+For [live character work](../skills/skill-character-3d/SKILL.md), keep the editor on
+the same project and patch its active saved pipe entry, not the manifest. Patches and
+desktop saves recheck the saved text inside a short directory lock
+(`.vbuilder/scene-write.lock` beside the script). Session and journal updates use a
+separate lock under the CLI working directory. On a busy writer or conflict, stop and
+read the latest state; never retry by dropping the base. These locks coordinate
+participating writers, not arbitrary external programs. A clean editor keeps the
+selected part by name on reload and retains the last valid scene if evaluation fails.
+
 ## 7. Remote plugin installation (git / HTTP)
 
 ```powershell
