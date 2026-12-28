@@ -1,0 +1,282 @@
+// Deterministic secondary motion, metres, seconds, Z up. A caller drives
+// kinematic goals and capsule transforms at the actual substep times. No
+// wall-clock state, frame-number units or scene/global scratch.
+import "Core.wang" as c;
+
+fn copy(v:c.V3) -> c.V3 { return c.v3(v.x,v.y,v.z); }
+fn set(dst:c.V3,src:c.V3) { dst.set(src.x,src.y,src.z); }
+fn clamp(x:float64) -> float64 { return Math.Max(0,Math.Min(1,x)); }
+fn norm2(x:float64,y:float64,z:float64) -> float64 { return x*x+y*y+z*z; }
+
+pub class Air {
+    velocity:c.V3; gust:float64; phase:float64; offset:float64;
+    // Smooth periodic field: a travelling gust front and a smaller rolling
+    // eddy. Zero base speed produces still air, even with turbulence enabled.
+    pub fn sample(p:c.V3,v:c.V3) {
+        let wind=self.velocity;
+        if (self.gust==0) { set(v,wind); return; }
+        let angle=self.phase+self.offset;
+        let a=angle-2.3*p.x-1.7*p.y+1.6*p.z;
+        let b=angle*2+3.1*p.y-0.7*p.x+2.7*p.z;
+        let scale=1+self.gust*(0.61*Math.Sin(a)+0.28*Math.Sin(b));
+        let turn=self.gust*0.49*Math.Cos(2*angle+p.z*4.2-p.y*1.4);
+        let len=Math.Sqrt(wind.x*wind.x+wind.y*wind.y);
+        v.set(scale*wind.x-turn*wind.y,scale*wind.y+turn*wind.x,
+            scale*wind.z+len*self.gust*(0.25*Math.Cos(a+b)+0.16*Math.Sin(b-p.x*2)));
+    }
+}
+pub fn air() -> Air { return new Air {velocity:c.v3(0,0,0),gust:0,phase:0,offset:0}; }
+
+pub class Point {
+    rest:c.V3; goal:c.V3; p:c.V3; old:c.V3;
+    inv:float64; radius:float64; follow:float64; drag:float64; gravity:float64;
+    // The position predictor uses a damped backwards velocity update.
+    // 'follow' is a recovery frequency squared, not a per-frame lerp.
+    pub fn advance(dt:float64,gravity:float64,loss:float64,wind:c.V3) {
+        if (self.inv==0) { set(self.old,self.p); set(self.p,self.goal); return; }
+        let p=self.p; let o=self.old; let goal=self.goal;
+        let d=self.drag*dt*dt; let k=self.follow*dt*dt;
+        let inv=1.0/(1.0+dt*(self.drag+loss)+k);
+        let x=(p.x-o.x+(goal.x-p.x)*k+d*wind.x)*inv;
+        let y=(p.y-o.y+(goal.y-p.y)*k+d*wind.y)*inv;
+        let z=(p.z-o.z+(goal.z-p.z)*k+d*wind.z-dt*dt*gravity*self.gravity)*inv;
+        set(o,p);
+        // Bound velocity only for discontinuities in imported poses.
+        let scale=Math.Min(1,12*dt/Math.Max(1e-10,Math.Sqrt(norm2(x,y,z))));
+        p.set(p.x+x*scale,p.y+y*scale,p.z+z*scale);
+    }
+    pub fn ground(height:float64,friction:float64) {
+        let z=height+self.radius; let p=self.p;
+        if (p.z>=z || self.inv==0) { return; }
+        p.set(p.x,p.y,z);
+        self.old.set(self.old.x+(p.x-self.old.x)*friction,self.old.y+(p.y-self.old.y)*friction,z);
+    }
+}
+
+// XPBD distance multiplier is persistent across *iterations*, reset on
+// the next timestep. Stretch, shear and two-hop bend have separate compliance.
+pub class Link {
+    i:int32; j:int32; length:float64; compliance:float64; lambda:float64; kind:int32;
+    pub fn project(a:Point,b:Point,rate2:float64) {
+        let mass=a.inv+b.inv; if (mass==0) { return; }
+        let x=b.p.x-a.p.x; let y=b.p.y-a.p.y; let z=b.p.z-a.p.z;
+        let len=Math.Sqrt(norm2(x,y,z));
+        if (len<1e-10) {
+            // A completely folded link has no current direction. Its rest
+            // tangent is a deterministic direction in which to separate it.
+            let d=c.vSub(b.rest,a.rest);
+            a.p.set(a.p.x-d.x*a.inv/mass,a.p.y-d.y*a.inv/mass,a.p.z-d.z*a.inv/mass);
+            b.p.set(b.p.x+d.x*b.inv/mass,b.p.y+d.y*b.inv/mass,b.p.z+d.z*b.inv/mass);
+            return;
+        }
+        let alpha=self.compliance*rate2;
+        let update=(self.length-len-self.lambda*alpha)/(mass+alpha);
+        self.lambda+=update;
+        let u=a.inv*update/len; let v=b.inv*update/len;
+        if (a.inv>0) { a.p.set(a.p.x-u*x,a.p.y-u*y,a.p.z-u*z); }
+        if (b.inv>0) { b.p.set(b.p.x+v*x,b.p.y+v*y,b.p.z+v*z); }
+    }
+    pub fn strain(a:Point,b:Point) -> float64 {
+        let len=Math.Sqrt(norm2(b.p.x-a.p.x,b.p.y-a.p.y,b.p.z-a.p.z));
+        return Math.Abs(len/self.length-1.0);
+    }
+}
+
+pub class Capsule {
+    a:c.V3; b:c.V3; old_a:c.V3; old_b:c.V3; ra:float64; rb:float64; started:bool;
+    pub fn place(start:c.V3,end:c.V3) {
+        set(self.old_a,self.a); set(self.old_b,self.b);
+        set(self.a,start); set(self.b,end);
+        if (!self.started) { set(self.old_a,start); set(self.old_b,end); self.started=true; }
+    }
+    // Project against the union of linearly tapered spheres. The closest
+    // point of the spine alone is NOT the closest point on a taper; minimize
+    // |p-a-t*(b-a)| - (r0+t*(r1-r0)) along the segment.
+    pub fn contact(q:Point,resolve:bool,friction:float64) -> float64 {
+        if (q.inv==0 || !self.started) { return 0; }
+        let p=q.p; let a=self.a; let b=self.b;
+        let ux=b.x-a.x; let uy=b.y-a.y; let uz=b.z-a.z;
+        var x=p.x-a.x; var y=p.y-a.y; var z=p.z-a.z;
+        let r=self.ra+q.radius; let dr=self.rb-self.ra;
+        let broad=Math.Max(self.ra,self.rb)+q.radius;
+        if (z<Math.Min(0,uz)-broad || z>Math.Max(0,uz)+broad ||
+            x<Math.Min(0,ux)-broad || x>Math.Max(0,ux)+broad ||
+            y<Math.Min(0,uy)-broad || y>Math.Max(0,uy)+broad) { return 0; }
+        let l2=norm2(ux,uy,uz); let div=l2-dr*dr; var t=0.0;
+        if (div>1e-14) {
+            let u=(x*ux+y*uy+z*uz)/l2;
+            let radial2=norm2(x-ux*u,y-uy*u,z-uz*u);
+            t=clamp(u+dr*Math.Sqrt(radial2/(l2*div)));
+        }
+        else if (dr>0) { t=1; }
+        x-=ux*t; y-=uy*t; z-=uz*t;
+        let limit=r+t*dr; let dist2=norm2(x,y,z);
+        if (dist2>=limit*limit) { return 0; }
+        let len=Math.Sqrt(dist2); let depth=limit-len;
+        if (!resolve) { return depth; }
+        // Prefer the exterior side of an incoming point when exactly on
+        // the centre line. At rest, choose a normal perpendicular to it.
+        if (len<1e-9) {
+            let axis=c.v3(ux,uy,uz); var n=c.vCross(axis,c.v3(0,0,1));
+            if (c.vLen(n)<1e-9) { n=c.vCross(axis,c.v3(1,0,0)); }
+            if (c.vLen(n)<1e-9) { n=c.v3(0,1,0); }
+            n=c.vNorm(n);
+            if (c.vDot(c.vSub(q.old,p),n)<0) { n=c.vMul(n,-1); }
+            if (div>1e-14) {
+                let tangent=Math.Sqrt(div/l2); let tilt=dr/l2;
+                x=tangent*n.x-tilt*ux; y=tangent*n.y-tilt*uy; z=tangent*n.z-tilt*uz;
+            } else { x=n.x; y=n.y; z=n.z; }
+        } else { x/=len; y/=len; z/=len; }
+        p.set(p.x+depth*x,p.y+depth*y,p.z+depth*z);
+        if (friction>0) {
+            let dx=(a.x-self.old_a.x)*(1-t)+(b.x-self.old_b.x)*t;
+            let dy=(a.y-self.old_a.y)*(1-t)+(b.y-self.old_b.y)*t;
+            let dz=(a.z-self.old_a.z)*(1-t)+(b.z-self.old_b.z)*t;
+            let old=q.old;
+            let vx=p.x-old.x-dx; let vy=p.y-old.y-dy; let vz=p.z-old.z-dz;
+            let along=vx*x+vy*y+vz*z;
+            let loss=Math.Min(0,along)-friction*along;
+            old.set(old.x+friction*vx+loss*x,old.y+friction*vy+loss*y,old.z+friction*vz+loss*z);
+        }
+        return depth;
+    }
+}
+
+fn separate(a:Point,b:Point,resolve:bool) -> float64 {
+    let mass=a.inv+b.inv; if (mass==0) { return 0; }
+    let r=a.radius+b.radius; if (r<=0) { return 0; }
+    var x=b.p.x-a.p.x; var y=b.p.y-a.p.y; var z=b.p.z-a.p.z;
+    let d2=norm2(x,y,z); if (d2>=r*r) { return 0; }
+    let dx=b.rest.x-a.rest.x; let dy=b.rest.y-a.rest.y; let dz=b.rest.z-a.rest.z;
+    let original=Math.Sqrt(norm2(dx,dy,dz));
+    // Respect intentionally narrow spacing at a seam or in a braid.
+    let gap=Math.Min(r,0.9*original);
+    let len=Math.Sqrt(d2); let depth=gap-len;
+    if (depth<=0) { return 0; }
+    if (!resolve) { return depth; }
+    if (len<1e-10) { x=dx/original; y=dy/original; z=dz/original; }
+    else { x/=len; y/=len; z/=len; }
+    let u=a.inv*depth/mass; let v=b.inv*depth/mass;
+    if (u>0) { a.p.set(a.p.x-u*x,a.p.y-u*y,a.p.z-u*z); }
+    if (v>0) { b.p.set(b.p.x+v*x,b.p.y+v*y,b.p.z+v*z); }
+    return depth;
+}
+
+pub class World {
+    points:List<Point>; links:List<Link>; bodies:List<Capsule>; air:Air;
+    order:List<int32>; widest:float64; floor_z:float64; gravity:float64; damping:float64;
+    iterations:int32; self_contact:bool; friction:float64; contacts:int64; pairs:int64; steps:int64;
+    local_wind:c.V3;
+    pub fn node(rest:c.V3,mobility:float64,radius:float64,follow:float64,drag:float64) -> int32 {
+        let index=self.points.Len();
+        self.points.Push(new Point {rest:copy(rest),goal:copy(rest),p:copy(rest),old:copy(rest),
+            inv:mobility,radius:radius,follow:follow,drag:drag,gravity:1});
+        self.widest=Math.Max(self.widest,radius); self.order.Push(index); return index;
+    }
+    pub fn capsule(ra:float64,rb:float64) -> int32 {
+        self.bodies.Push(new Capsule {a:c.v3(0,0,0),b:c.v3(0,0,0),old_a:c.v3(0,0,0),old_b:c.v3(0,0,0),ra:ra,rb:rb,started:false});
+        return self.bodies.Len()-1;
+    }
+    pub fn link(i:int32,j:int32,compliance:float64,kind:int32) {
+        let len=c.vLen(c.vSub(self.points.Get(j).rest,self.points.Get(i).rest));
+        if (len<1e-9) { return; }
+        self.links.Push(new Link {i:i,j:j,length:len,compliance:compliance,lambda:0,kind:kind});
+    }
+    // Row-major grid. A single column is a strand. Diagonals resist shear
+    // in either direction; second neighbours independently resist curling.
+    pub fn grid(first:int32,width:int32,rows:int32,stretch:float64,shear:float64,bend:float64) {
+        for y in 0..rows {
+            for x in 0..width {
+                let i=first+y*width+x;
+                if (y>0) { self.link(i-width,i,stretch,0); }
+                if (x>0) { self.link(i-1,i,stretch,0); }
+                if (x>0 && y>0) {
+                    self.link(i-width-1,i,shear,1); self.link(i-width,i-1,shear,1);
+                }
+                if (y>1) { self.link(i-width*2,i,bend,2); }
+                if (x>1) { self.link(i-2,i,bend,2); }
+            }
+        }
+    }
+    pub fn home() {
+        for i in 0..self.points.Len() {
+            let q=self.points.Get(i); set(q.p,q.goal); set(q.old,q.goal);
+        }
+        // Make the starting configuration feasible before assigning any
+        // velocity. Moving the pins of a rest drape is not an initial kick.
+        self.project(14400,6*self.iterations);
+        for i in 0..self.points.Len() { let q=self.points.Get(i); set(q.old,q.p); }
+    }
+    // Temporal coherence makes an insertion-sorted vertical sweep cheap
+    // for long chains. Narrow phase uses the actual pair radii.
+    pub fn contacts_between(resolve:bool) -> float64 {
+        let order=self.order; let list=self.points; var peak=0.0;
+        for i in 1..order.Len() {
+            let a=order.Get(i); let z=list.Get(a).p.z; var k=i;
+            while (k>0 && list.Get(order.Get(k-1)).p.z>z) { order.Set(k,order.Get(k-1)); k-=1; }
+            order.Set(k,a);
+        }
+        for i in 0..order.Len() {
+            let a=list.Get(order.Get(i)); let up=a.p.z+a.radius+self.widest;
+            for j in i+1..order.Len() {
+                let b=list.Get(order.Get(j)); if (b.p.z>up) { break; }
+                let d=separate(a,b,resolve);
+                if (d>0) { peak=Math.Max(peak,d); if (resolve) { self.pairs+=1; } }
+            }
+        }
+        return peak;
+    }
+    pub fn body_contacts(resolve:bool,friction:float64) -> float64 {
+        var peak=0.0;
+        for i in 0..self.points.Len() {
+            let q=self.points.Get(i); if (q.inv==0) { continue; }
+            for k in 0..self.bodies.Len() {
+                let d=self.bodies.Get(k).contact(q,resolve,friction);
+                if (d>0) { peak=Math.Max(peak,d); if (resolve) { self.contacts+=1; } }
+            }
+            if (q.p.z<self.floor_z+q.radius) {
+                peak=Math.Max(peak,self.floor_z+q.radius-q.p.z);
+                if (resolve) { q.ground(self.floor_z,friction); self.contacts+=1; }
+            }
+        }
+        return peak;
+    }
+    pub fn strain() -> float64 {
+        var peak=0.0;
+        for i in 0..self.links.Len() {
+            let b=self.links.Get(i); if (b.kind!=0) { continue; }
+            peak=Math.Max(peak,b.strain(self.points.Get(b.i),self.points.Get(b.j)));
+        }
+        return peak;
+    }
+    fn project(rate2:float64,passes:int32) {
+        let list=self.points;
+        for i in 0..self.links.Len() { self.links.Get(i).lambda=0; }
+        let n=self.links.Len();
+        for k in 0..passes {
+            for i in 0..n {
+                var idx=i; if (k%2==1) { idx=n-1-i; }
+                let b=self.links.Get(idx);
+                b.project(list.Get(b.i),list.Get(b.j),rate2);
+            }
+            if (self.self_contact && (k==0 || k==passes-1)) { self.contacts_between(true); }
+            var f=0.0; if (k+1==passes) { f=self.friction; }
+            self.body_contacts(true,f);
+        }
+    }
+    pub fn step(dt:float64) {
+        if (dt<=0) { return; }
+        let list=self.points; self.steps+=1;
+        for i in 0..list.Len() {
+            let q=list.Get(i); self.air.sample(q.p,self.local_wind);
+            q.advance(dt,self.gravity,self.damping,self.local_wind);
+        }
+        self.project(1/(dt*dt),self.iterations);
+    }
+}
+
+pub fn world() -> World {
+    return new World {points:List.New(),links:List.New(),bodies:List.New(),air:air(),order:List.New(),widest:0,
+        floor_z:0,gravity:9.81,damping:1.4,iterations:8,self_contact:true,friction:0.25,
+        contacts:0,pairs:0,steps:0,local_wind:c.v3(0,0,0)};
+}
