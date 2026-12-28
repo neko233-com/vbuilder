@@ -523,6 +523,12 @@ Each pack requires a nonempty name and schema. Filenames supply the IDs.
 
 See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/).
 
+### Creatures
+
+`anim creature list --json` returns `vbuilder.creature/1` with `ok`, `fps`, and `creatures[]`. Each entry has `species`, default `span_mm` and `actions[]` with short `id`, exact strip `key`, duration in `frames` and `loop`. The last frame is the boundary of the interval. Generation returns the same schema with `species`, actual `span_mm`, `parts`, `vertices`, `triangles`, `bones`, `motions[]` and `output`. Projects add `project` and `frames`; GLBs add `channels` and `checked_vertices` from readback. Invalid input uses `E_CREATURE`.
+
+The root joint `beast_<species>` selects a compatible preset family. Its built-in keys `beast_<species>_<action>` resolve on that rig only. Portable groups use independent identifiers such as `fauna_dragon/fly`. No new primitive or script-side I/O. See [examples](cli.md#rigged-creatures).
+
 ### Motion groups
 
 Explicit `anim library import` returns `vbuilder.anim.library/1` with `transport` (local, http, git), `source_sha256` of the original JSON, and `group` metadata including the local `sha256`. Git also reports the resolved `commit` and relative `path`. A preview sets `dry_run:true` and reports `exists`. No source URL, credentials, repository hooks or remote assets are embedded. See [CLI](cli.md#motion-import).

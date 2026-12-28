@@ -6,6 +6,10 @@ Studio sends the same projected triangles used by the software viewport into a b
 
 A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
 
+## Rigged creatures
+
+[Creature templates](cli.md#rigged-creatures) expand once to ordinary named `mesh_snapshot` parts, authored vertex weights, custom bones and a keyed take. No live dependency on the generator, network or a second scene evaluator. Timeline strips may reference matching family keys; converting the result to independent keys freezes it. A portable motion group normalizes translations using the rest span and shares the same single rescaling step as human retargeting.
+
 ## Motion identities
 
 Only a user-requested import may contact an HTTP(S) endpoint or fetch Git objects. Git reads a regular blob from a single commit without checking out a working tree; a directory, symlink or script is not a manifest. HTTP reads one response without following links. A preview does not publish. A confirmed import validates the whole group and can pin the source digest separately from the current installed revision.

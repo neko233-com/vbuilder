@@ -670,6 +670,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | Command | What it does |
 |---|---|
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
+| `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
 | `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
 | `anim library add FILE --group ID --id CLIP [--name NAME --tags CSV --dry-run]` | append or create a group from a motion pack, timeline, BVH or character .vproject. Use the project for authored skeletons; bare timelines and BVH use a standard humanoid. Skeletal takes only; keep shape animation in the project. |
@@ -697,6 +698,24 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
 ./build/bin/vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
+
+### Rigged creatures
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+& $cli anim creature list --json
+& $cli anim creature dragon --motion roar --size 4200 -o build/roar.vproject
+& $cli anim creature cobra --motion strike -o build/strike.glb
+& $cli anim creature snake -o build/serpent/motions.json
+& $cli anim library import build/serpent/motions.json
+```
+
+Choose a **new** path. Size is the longest rest-pose bounding-box extent in millimetres (100–100000), not body-path length. Open the project in the desktop editor: it holds a standalone keyed take (default: the first action), weights, rest bones and editable parts. The actor's other presets appear automatically. GLB and motion group exports include all actions unless filtered. A manifest contains motion data, not geometry. Use matching skeletons: importing a group does not infer anatomy from differently named joints.
+
+| Species | Actions at 30 fps |
+|---|---|
+| `snake`, `cobra` | slither, watch, coil, strike, flick |
+| `dragon` (four legs), `wyvern` (two) | fly, glide, walk, run, roar, breathe, land |
 
 ### Motion import
 

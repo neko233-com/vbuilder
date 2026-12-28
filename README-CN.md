@@ -114,6 +114,9 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 条内置 clip
+& .\build\bin\vbuilder-cli anim creature list --json                      # 动物与可用动作
+& .\build\bin\vbuilder-cli anim creature dragon --motion fly -o build/fly.vproject # 可编辑西方龙
+& .\build\bin\vbuilder-cli anim creature cobra -o build/cobra.glb         # 眼镜蛇蒙皮 + 全部动作
 & .\build\bin\vbuilder-cli anim library import examples/motions/motions.json # 一库一组，跨组可同名
 & .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
 & .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo

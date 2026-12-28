@@ -128,6 +128,9 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 built-in clips
+& .\build\bin\vbuilder-cli anim creature list --json                      # rigged species and their actions
+& .\build\bin\vbuilder-cli anim creature dragon --motion fly -o build/fly.vproject
+& .\build\bin\vbuilder-cli anim creature cobra -o build/cobra.glb         # all actions in a skinned GLB
 & .\build\bin\vbuilder-cli anim library import examples/motions/motions.json # one repository, one group
 & .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
 & .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
