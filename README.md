@@ -67,7 +67,7 @@ The desktop uses a floating tool rail, scene-sampled glass and adjustable tint. 
 
 The bottom workspace switch opens a UV island editor (unwrap, pick, transform, [UDIM packing](docs/uv-tools.md#udim), undo) and a rig inspector with pose and two-bone IK skin previews. These are focused built-ins, not full DCC or plug-in compatibility.
 In Weights, use Hammer (Agent `skin.hammer`) to rebuild damaged patches from healthy neighbors.
-Graph Editor → Euler XYZ repairs rotation flips. Apply values writes edited keys back to an unchanged timeline before saving. [Curve operations](docs/curve-edit.md).
+Motion → Graph: choose a joint and axis, drag keys or gold tangent handles, then Apply curves and save with Ctrl+S. Euler XYZ repairs synchronized rotation flips. [Curve operations](docs/curve-edit.md).
 
 [Timeline graph tracks](docs/timeline.md) keep sparse per-axis keys, stepped holds and Bézier tangents in the same action file. Preview and export sample the same curves.
 

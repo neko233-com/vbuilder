@@ -1,0 +1,157 @@
+// Reversible mapping between the editor's scalar curves (seconds) and a
+// timeline's ordered joint layers (frames). No dependency on GUI state.
+import "Anim.wang" as anim;
+import "Timeline.wang" as tl;
+import "TrackGraph.wang" as tg;
+import "EditJson.wang" as j;
+import "CurveEdit.wang" as ce;
+
+// Json.Set interprets '.' and brackets as paths. Channel IDs (notably
+// left_upper_leg.rotation_x_13) are opaque IDs, never JSON selectors.
+pub class Groups {
+    ids:List<string>; indices:List<json>;
+    pub fn add_key(id:string,index:int32) {
+        for i in 0..self.ids.Len() {
+            if (self.ids.Get(i)!=id) { continue; }
+            let rows=self.indices.Get(i);
+            for k in 0..Json.Len(rows) { if (Json.AsI64(j.row(rows,k))==index as int64) { return; } }
+            Json.Push(rows,j.idx(index)); return;
+        }
+        let row=Json.Array(); Json.Push(row,j.idx(index));
+        self.ids.Push(id); self.indices.Push(row);
+    }
+}
+
+pub fn groups() -> Groups {
+    return new Groups { ids:List.New(),indices:List.New() };
+}
+
+fn value(k:anim.Key,slot:int32) -> float64 {
+    if (slot==1) { return k.rx; } if (slot==2) { return k.ry; } if (slot==3) { return k.rz; }
+    if (slot==4) { return k.tx; } if (slot==5) { return k.ty; } return k.tz;
+}
+
+fn points(tr:tl.Curve,slot:int32,rate:tl.Rate) -> json {
+    if (tr.curve=="graph") { return Json.Parse(Json.Stringify(tr.graph.points.Get(slot-1))); }
+    let keys=Json.Array();
+    for i in 0..tr.keys.Len() {
+        let k=tr.keys.Get(i); let p=Json.Object();
+        Json.Set(p,"t",Json.FromF64(tl.seconds_at(k.u as int32,rate)));
+        Json.Set(p,"value",Json.FromF64(value(k,slot)));
+        var kind=tr.curve;
+        if (kind=="cubic" || kind=="smooth") {
+            // Match timeline Hermite derivatives, not an approximation of the
+            // shape. A smoothstep segment has zero slope at both ends.
+            var slope=0.0;
+            if (kind=="cubic" && tr.keys.Len()>1) {
+                var before=i; var after=i;
+                if (i>0) { before-=1; } if (i+1<tr.keys.Len()) { after+=1; }
+                let a=tr.keys.Get(before); let b=tr.keys.Get(after);
+                slope=(value(b,slot)-value(a,slot))*rate.value()/(b.u-a.u);
+            }
+            Json.Set(p,"handle",Json.FromString("broken"));
+            Json.Set(p,"in_tangent",Json.FromF64(slope)); Json.Set(p,"out_tangent",Json.FromF64(slope));
+            kind="bezier";
+        }
+        Json.Set(p,"interp",Json.FromString(kind)); Json.Push(keys,p);
+    }
+    return keys;
+}
+
+pub fn from_take(seq:tl.Sequence) -> json {
+    let doc=Json.Object(); let channels=Json.Array(); let rate=tl.rate_of(seq);
+    Json.Set(doc,"fps",Json.Parse(tl.rate_json(rate)));
+    let comps=["x","y","z"];
+    for ti in 0..seq.tracks.Len() {
+        let tr=seq.tracks.Get(ti);
+        var count=3; if (tr.translate) { count=6; }
+        for axis in 0..count {
+            let ch=Json.Object(); var group=tr.bone;
+            let ci=axis%3; var slot=ci+1;
+            if (tr.translate && axis<3) { slot+=3; }
+            if (axis>=3) { group+=".rotation"; }
+            Json.Set(ch,"id",Json.FromString(group+"_"+comps.Get(ci)+"_"+ToString(ti)));
+            Json.Set(ch,"group",Json.FromString(group));
+            if (slot<=3) { Json.Set(ch,"rotation_group",Json.FromString("track:"+ToString(ti))); }
+            Json.Set(ch,"take_track",j.idx(ti)); Json.Set(ch,"take_slot",j.idx(slot));
+            Json.Set(ch,"component",Json.FromString(comps.Get(ci)));
+            Json.Set(ch,"keys",points(tr,slot,rate));
+            Json.Push(channels,ch);
+        }
+    }
+    Json.Set(doc,"channels",channels); Json.Set(doc,"markers",Json.Array());
+    return doc;
+}
+
+pub fn scope(data:json,track:int32,position:bool,axis:int32) -> json {
+    let out=Json.Object(); let visible=Json.Array(); let channels=Json.Get(data,"channels");
+    for i in 0..Json.Len(channels) {
+        let ch=j.row(channels,i);
+        if (j.get_int(ch,"take_track",-1)!=track) { continue; }
+        let slot=j.get_int(ch,"take_slot",-1);
+        if ((slot>3)!=position || (axis>0 && (slot-1)%3+1!=axis)) { continue; }
+        Json.Push(visible,ch);
+    }
+    Json.Set(out,"channels",visible); Json.Set(out,"fps",Json.Get(data,"fps"));
+    return out;
+}
+
+// The action loop endpoint aliases frame 0. Mirror a changed seam on that
+// axis only. Do not touch authored offsets on independently authored layers.
+fn keep_loop(keys:json,old:json,duration:float64) -> string {
+    let last=Json.Len(old)-1;
+    if (last<1 || Json.AsF64(Json.Get(j.row(old,0),"t"))!=0 ||
+        Math.Abs(Json.AsF64(Json.Get(j.row(old,last),"t"))-duration)>1e-8) { return ""; }
+    let original=Json.AsF64(Json.Get(j.row(old,0),"value"));
+    if (original!=Json.AsF64(Json.Get(j.row(old,last),"value"))) { return ""; }
+    let n=Json.Len(keys)-1;
+    if (n<1 || Json.AsF64(Json.Get(j.row(keys,0),"t"))!=0 ||
+        Math.Abs(Json.AsF64(Json.Get(j.row(keys,n),"t"))-duration)>1e-8) { return "Keep the last key or loop seam"; }
+    let a=j.row(keys,0); let b=j.row(keys,n);
+    let first=Json.AsF64(Json.Get(a,"value")); let end=Json.AsF64(Json.Get(b,"value"));
+    if (first==end) { return ""; }
+    if (first!=original && end!=original) { return "Loop endpoints must match"; }
+    if (first==original) { Json.Set(a,"value",Json.FromF64(end)); Json.Set(keys,"[0]",a); }
+    else { Json.Set(b,"value",Json.FromF64(first)); Json.Set(keys,j.at(n),b); }
+    return "";
+}
+
+pub fn commit(doc:json,seq:tl.Sequence,base:json,data:json) -> string {
+    let channels=Json.Get(data,"channels"); let original=Json.Get(base,"channels");
+    let tracks=Json.Get(doc,"tracks"); let rate=tl.rate_of(seq);
+    let err="Timeline changed or not active; reload curves";
+    if (Json.Len(channels)!=Json.Len(original) || Json.Len(tracks)!=seq.tracks.Len()) { return err; }
+    let invalid=ce.validate_curve(data);
+    if (invalid!="") { return invalid; }
+    var offset=0; var changes=0;
+    for ti in 0..seq.tracks.Len() {
+        let tr=seq.tracks.Get(ti); var count=3; if (tr.translate) { count=6; }
+        let axes:List<json> = List.New(); var dirty=false;
+        for i in 0..count { axes.Push(Json.Null()); }
+        for i in 0..count {
+            if (offset>=Json.Len(channels)) { return err; }
+            let ch=j.row(channels,offset); let src=j.row(original,offset); offset+=1;
+            let slot=j.get_int(ch,"take_slot",-1);
+            if (slot<1 || slot>count || slot!=j.get_int(src,"take_slot",-1) ||
+                j.get_int(ch,"take_track",-1)!=ti || j.text(ch,"id")!=j.text(src,"id")) { return err; }
+            let old=Json.Get(src,"keys"); let keys=Json.Parse(Json.Stringify(Json.Get(ch,"keys")));
+            if (Json.Stringify(old)!=Json.Stringify(keys)) {
+                dirty=true;
+                if (seq.clip.loop && tr.id.StartsWith("vb_keys_")) {
+                    let bad=keep_loop(keys,old,seq.clip.duration);
+                    if (bad!="") { return bad; }
+                }
+            }
+            axes.Set(slot-1,keys);
+        }
+        if (dirty) {
+            let row=j.row(tracks,ti);
+            let bad=tg.write(row,axes,rate.num,rate.den,seq.frames);
+            if (bad!="") { return bad; }
+            Json.Set(tracks,j.at(ti),row); changes+=1;
+        }
+    }
+    if (offset!=Json.Len(channels)) { return err; }
+    if (changes==0) { return "No changed key values"; }
+    Json.Set(doc,"tracks",tracks); return "";
+}
