@@ -670,6 +670,10 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | Command | What it does |
 |---|---|
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
+| `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
+| `anim library import motions.json [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
+| `anim library add FILE --group ID --id CLIP [--name NAME --tags CSV --dry-run]` | append or create a group from a motion pack, timeline, BVH or character .vproject. Use the project for authored skeletons; bare timelines and BVH use a standard humanoid. Skeletal takes only; keep shape animation in the project. |
+| `anim library export GROUP -o NEW.json` | write the installed group to a new manifest, e.g. a repository's motions.json. Never overwrites a file. |
 | `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
 | `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip (or `.fbx` with exactly one clip; see [fbx-skel](fbx-skel.md)) |
 | `anim pose <file.vbuilder> --anim walk --time 0.4 --render out.png --view iso [--size WxH]` | CPU-skin one frame and render it with the built-in rasterizer (`--render` only accepts `.png`) |
@@ -682,6 +686,10 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 
 ```powershell
 ./build/bin/vbuilder-cli anim spec
+./build/bin/vbuilder-cli anim library import examples/motions/motions.json --group blue --json
+./build/bin/vbuilder-cli anim library search "acting head" --group blue --json
+./build/bin/vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id routine --tags dance,stage
+./build/bin/vbuilder-cli anim bake examples/characters/lune.vbuilder --scene --anim blue/look_back,mine/routine -o build/show.glb
 ./build/bin/vbuilder-cli anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o build/hero.glb --scene
 ./build/bin/vbuilder-cli anim pose examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim run --time 0.3 --render build/beast_run.png --view iso
 ./build/bin/vbuilder-cli anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json

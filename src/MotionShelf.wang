@@ -1,0 +1,226 @@
+// Shared library operations for the Studio, CLI and read-only agent queries.
+// The local store is the sole discovery path. Only explicit imports may fetch.
+import "MotionGroups.wang" as groups;
+import "StudioPacks.wang" as packs;
+import "Rig.wang" as rig;
+import "Timeline.wang" as tl;
+import "Anim.wang" as anim;
+import "EditJson.wang" as j;
+import "AgentPublish.wang" as publish;
+import "AgentDoc.wang" as docs;
+import "BvhImport.wang" as bvh;
+import "FsUtil.wang" as files;
+
+pub class Receipt {
+    error:string; report:json; summary:string; key:string;
+}
+pub fn failure(reason:string) -> Receipt {
+    let result=Json.Parse(r#"{"schema":"vbuilder.anim.library/1","ok":false}"#);
+    Json.Set(result,"error",Json.FromString(reason));
+    return new Receipt {error:reason,report:result,summary:reason,key:""};
+}
+pub fn result(op:string) -> Receipt {
+    let report=Json.Parse(r#"{"schema":"vbuilder.anim.library/1","ok":true}"#);
+    Json.Set(report,"operation",Json.FromString(op));
+    return new Receipt {error:"",report:report,summary:"",key:""};
+}
+pub fn group_of(c:anim.Clip) -> string {
+    if (c.source.StartsWith("library:")) { return groups.group_name(c.name); }
+    if (c.source=="vbuilder:builtin") { return "builtin"; }
+    return "custom";
+}
+pub fn title(store:packs.Store,c:anim.Clip) -> string {
+    if (c.source.StartsWith("library:")) { return store.library.caption(c.name); }
+    if (c.source=="pack:motion" && c.name.StartsWith("custom_")) {
+        let i=store.lookup("motion",c.name.Substr(7,c.name.Len()-7));
+        if (i>=0) { return store.items.Get(i).name; }
+    }
+    return c.name;
+}
+pub fn match_clip(store:packs.Store,c:anim.Clip,label:string,query:string) -> bool {
+    if (query.Trim()=="") { return true; }
+    var hay=group_of(c)+" "+c.name+" "+label+" "+c.target;
+    let slot=store.library.find(group_of(c));
+    if (slot>=0) { hay+=" "+store.library.groups.Get(slot).name; }
+    for i in 0..c.tags.Len() { hay+=" "+c.tags.Get(i); }
+    for i in 0..c.tracks.Len() { hay+=" "+c.tracks.Get(i).bone; }
+    if (c.loop) { hay+=" loop 循环"; } else { hay+=" once 单次"; }
+    return groups.matches(hay,query);
+}
+fn record(id:string,name:string,n:int32,sha:string,version:string) -> json {
+    let row=Json.Object();
+    Json.Set(row,"id",Json.FromString(id)); Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"count",j.idx(n)); Json.Set(row,"sha256",Json.FromString(sha));
+    Json.Set(row,"version",Json.FromString(version)); return row;
+}
+pub fn info(g:groups.Group) -> json { return record(g.id,g.name,g.items.Len(),g.sha,g.version); }
+fn metadata(key:string,label:string,group:string,t:List<string>,duration:float64,loop:bool,target:string,n:int32,num:int32,den:int32) -> json {
+    let row=Json.Object(); let tags=Json.Array();
+    for k in 0..t.Len() { Json.Push(tags,Json.FromString(t.Get(k))); }
+    Json.Set(row,"key",Json.FromString(key)); Json.Set(row,"name",Json.FromString(label));
+    Json.Set(row,"group",Json.FromString(group)); Json.Set(row,"tags",tags);
+    Json.Set(row,"duration",Json.FromF64(duration)); Json.Set(row,"loop",Json.FromBool(loop));
+    Json.Set(row,"rig",Json.FromString(target)); Json.Set(row,"tracks",j.idx(n));
+    Json.Set(row,"fps_num",j.idx(num)); Json.Set(row,"fps_den",j.idx(den));
+    return row;
+}
+pub fn search(store:packs.Store,group:string,query:string,offset:int32,limit:int32) -> Receipt {
+    if (offset<0 || limit<1 || limit>4096) { return failure("expected offset >= 0 and limit 1..4096"); }
+    if (group!="" && group!="builtin" && group!="custom" && store.library.find(group)<0) { return failure("Unknown motion group"); }
+    let items=Json.Array(); let bins=Json.Array(); let r=result("search");
+    // Filter imported metadata without decoding the pose of every frame.
+    var built=0; var loose=0; var total=0; let lib=anim.base_library(store);
+    for i in 0..lib.Len() {
+        let c=lib.Get(i); let source=group_of(c);
+        if (source=="builtin") { built+=1; }
+        if (source=="custom") { loose+=1; }
+        if (group!="" && group!=source) { continue; }
+        let label=title(store,c);
+        if (!match_clip(store,c,label,query)) { continue; }
+        total+=1;
+        if (total<=offset || Json.Len(items)>=limit) { continue; }
+        Json.Push(items,metadata(c.name,label,source,c.tags,c.duration,c.loop,c.target,c.tracks.Len(),c.fps_num,c.fps_den));
+        r.summary+=c.name+"    "+label+"    "+ToString(c.duration)+"s\n";
+    }
+    Json.Push(bins,record("builtin","Built in",built,"","1"));
+    Json.Push(bins,record("custom","Local clips",loose,"","1"));
+    for i in 0..store.library.groups.Len() {
+        let g=store.library.groups.Get(i); Json.Push(bins,info(g));
+        if (group!="" && group!=g.id) { continue; }
+        for k in 0..g.items.Len() {
+            let m=g.items.Get(k);
+            if (query.Trim()!="" && !groups.matches(m.search,query)) { continue; }
+            total+=1;
+            if (total<=offset || Json.Len(items)>=limit) { continue; }
+            Json.Push(items,metadata(m.key,m.name,g.id,m.tags,m.duration,m.loop,m.rig,m.tracks.Len(),m.num,m.den));
+            r.summary+=m.key+"    "+m.name+"    "+ToString(m.duration)+"s\n";
+        }
+    }
+    let invalid=Json.Array();
+    for i in 0..store.library.invalid.Len() { Json.Push(invalid,Json.FromString(store.library.invalid.Get(i))); }
+    Json.Set(r.report,"groups",bins); Json.Set(r.report,"clips",items); Json.Set(r.report,"invalid",invalid);
+    Json.Set(r.report,"total",j.idx(total)); Json.Set(r.report,"offset",j.idx(offset));
+    r.summary+=ToString(Json.Len(items))+" / "+ToString(total)+" matches"; return r;
+}
+
+pub fn manifest(id:string,name:string) -> json {
+    let data=Json.Parse(r#"{"schema":"vbuilder.motion-library/1","clips":[]}"#);
+    Json.Set(data,"id",Json.FromString(id)); Json.Set(data,"name",Json.FromString(name)); return data;
+}
+fn store_locked(path:string,text:string,base:string) -> string {
+    if (base=="") {
+        if (files.exists(path)) { return "Motion group already exists"; }
+        if (!publish.write_new(path,text)) { return "Cannot create motion group"; }
+    } else {
+        let prior=groups.read(path);
+        if (prior=="" || Crypto.Sha256(prior)!=base) { return "Motion group changed on disk"; }
+        let res=Sys.FsWriteTextAtomic(files.to_fs_path(path),text); files.restore_cwd_root();
+        if (!j.flag(res,"ok")) { return "Could not save motion group"; }
+    }
+    if (groups.read(path)!=text) { return "Motion group readback failed"; }
+    return "";
+}
+
+// A missing expected digest means CREATE, never unguarded replacement.
+pub fn commit(store:packs.Store,data:json,expected:string,op:string,preview:bool) -> Receipt {
+    let text=Json.Stringify(data)+"\n"; let group=groups.parse(text);
+    if (group.error!="") { return failure(group.error); }
+    if (store.dir=="") { return failure("Missing library home"); }
+    let key=group.id; let path=groups.path(store.dir,key);
+    let r=result(op); r.key=group.items.Get(0).key;
+    Json.Set(r.report,"group",info(group)); Json.Set(r.report,"dry_run",Json.FromBool(preview));
+    r.summary=group.name+"    "+ToString(group.items.Len())+" motions    "+group.sha;
+    if (preview) {
+        Json.Set(r.report,"exists",Json.FromBool(files.exists(path))); return r;
+    }
+    let lock=publish.lock(store.dir+"/motion-groups/.writer.lock");
+    if (lock<0) { return failure("Motion library busy"); }
+    let err=store_locked(path,text,expected); publish.release(lock);
+    if (err!="") { return failure(err); }
+    store.refresh(); let slot=store.library.find(key);
+    if (slot<0 || store.library.groups.Get(slot).sha!=group.sha) { return failure("Motion group changed on disk"); }
+    return r;
+}
+
+// A group manifest can be installed under a different local ID. The digest
+// of the unmodified input remains separate from the local revision digest.
+pub fn install(store:packs.Store,raw:string,id:string,sha:string,expected:string,preview:bool) -> Receipt {
+    if (raw=="" || raw.AsBytes().Len()>groups.limit()) { return failure("Expected motion library JSON up to 16 MiB"); }
+    let digest=Crypto.Sha256(raw);
+    if (sha!="" && digest!=sha.ToLower()) { return failure("Motion source SHA-256 mismatch"); }
+    if (!j.object(raw)) { return failure("Invalid motion library JSON"); }
+    let data=Json.Parse(raw);
+    if (id!="") { Json.Set(data,"id",Json.FromString(id)); }
+    let r=commit(store,data,expected,"import",preview);
+    Json.Set(r.report,"source_sha256",Json.FromString(digest)); return r;
+}
+
+pub fn append(store:packs.Store,group:string,row:json,preview:bool) -> Receipt {
+    if (!groups.valid_id(group)) { return failure("Invalid motion group ID"); }
+    let idx=store.library.find(group); var base="";
+    var data=manifest(group,group);
+    if (idx>=0) {
+        let old=store.library.groups.Get(idx);
+        data=Json.Parse(old.raw); base=old.sha;
+    }
+    let items=Json.Get(data,"clips"); Json.Push(items,row); Json.Set(data,"clips",items);
+    let r=commit(store,data,base,"add",preview);
+    if (r.error=="") {
+        r.key=group+"/"+j.text(row,"id"); Json.Set(r.report,"key",Json.FromString(r.key));
+        r.summary=r.key+"    "+r.summary;
+    }
+    return r;
+}
+
+pub fn add_take(store:packs.Store,group:string,id:string,name:string,tags:json,seq:tl.Sequence,r:rig.Rig,preview:bool) -> Receipt {
+    if (!seq.ok || seq.clip.tracks.Len()==0 || seq.frames<1) { return failure("Open a skeletal action first"); }
+    if (seq.clip.shapes.items.Len()>0) { return failure("Save shape animation as a character project"); }
+    if (r.height<=0 || r.count()<=0) { return failure("Invalid source rig"); }
+    if (seq.clip.tracks.Len()*(seq.frames+1)>262144) { return failure("Too many keys in one motion"); }
+    let clip=seq.clip; let row=Json.Object(); let tracks=Json.Array();
+    Json.Set(row,"id",Json.FromString(id)); Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"loop",Json.FromBool(clip.loop)); Json.Set(row,"duration",Json.FromF64(clip.duration));
+    Json.Set(row,"tags",tags); Json.Set(row,"fps",Json.Parse(tl.rate_json(tl.rate_of(seq))));
+    Json.Set(row,"height",Json.FromF64(r.height)); Json.Set(row,"rig",Json.FromString(r.kind));
+    for i in 0..clip.tracks.Len() {
+        let src=clip.tracks.Get(i); let tr=Json.Object(); let keys=Json.Array();
+        Json.Set(tr,"bone",Json.FromString(src.bone));
+        for k in 0..src.keys.Len() {
+            let key=src.keys.Get(k); let point=Json.Array();
+            Json.Push(point,Json.FromF64(key.u)); Json.Push(point,Json.FromF64(key.rx));
+            Json.Push(point,Json.FromF64(key.ry)); Json.Push(point,Json.FromF64(key.rz));
+            if (key.tx!=0 || key.ty!=0 || key.tz!=0) {
+                Json.Push(point,Json.FromF64(key.tx)); Json.Push(point,Json.FromF64(key.ty)); Json.Push(point,Json.FromF64(key.tz));
+            }
+            Json.Push(keys,point);
+        }
+        Json.Set(tr,"keys",keys); Json.Push(tracks,tr);
+    }
+    Json.Set(row,"tracks",tracks);
+    return append(store,group,row,preview);
+}
+
+pub fn add_file(store:packs.Store,group:string,id:string,name:string,tags:json,path:string,preview:bool) -> Receipt {
+    if (files.ext_lower(path)==".vproject") {
+        let source=docs.read(path); if (source.error!="") { return failure(source.error); }
+        return add_take(store,group,id,name,tags,source.seq,source.r,preview);
+    }
+    var text=groups.read(path); if (text=="") { return failure("Cannot read motion input"); }
+    if (files.ext_lower(path)==".bvh") {
+        let imported=bvh.import_text(text,0,1,"library_action");
+        if (!imported.ok) { return failure(imported.error); }
+        text=imported.text;
+    }
+    if (!j.object(text)) { return failure("Expected a motion, timeline, BVH or character project"); }
+    let data=Json.Parse(text);
+    if (j.text(data,"schema")=="vbuilder.motion/1") {
+        let row=Json.Object();
+        Json.Set(row,"id",Json.FromString(id)); Json.Set(row,"name",Json.FromString(name)); Json.Set(row,"tags",tags);
+        Json.Set(row,"duration",Json.Get(data,"duration")); Json.Set(row,"loop",Json.Get(data,"loop"));
+        Json.Set(row,"tracks",Json.Get(data,"tracks")); return append(store,group,row,preview);
+    }
+    let r=rig.humanoid(1800);
+    let seq=tl.compile_with(text,r,store);
+    if (!seq.ok) { return failure(seq.error); }
+    return add_take(store,group,id,name,tags,seq,r,preview);
+}

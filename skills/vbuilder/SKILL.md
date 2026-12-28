@@ -101,6 +101,7 @@ For game work prioritize character, building and level workflows. For a greybox,
   `studio template locale|keymap|motion` exports JSON; never change a user's choices or
   remove a pack without permission. See [pack contracts](../../docs/spec.md#studio-data-contracts).
 - `vbuilder-cli anim names --json` lists 128 built-ins and installed motion packs.
+- Search with read-only MCP `motion_library` (query, group, offset, limit 1–256, default 64) or `anim library search "acting head" --json`. Use exact returned keys such as `atlas/look_back` for strips. `anim library import examples/motions/motions.json --dry-run --json` previews a group. Use an explicit alias `--group mine` for a collision; do not replace without confirming its current digest. `anim library add TAKE --group mine --id pose` saves a skeletal take, and `anim library export mine -o NEW.json` shares it.
   Prefer GLB or glTF + BIN for skinned characters; BVH takes one clip only.
   For a static asset, try `vbuilder-cli export examples/bracket.vbuilder --target godot --out build/part.gltf --json`.
   Deliver every path in written. Do not advertise a full FBX pipeline: ASCII mesh export only.

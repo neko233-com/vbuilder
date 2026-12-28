@@ -523,6 +523,14 @@ Each pack requires a nonempty name and schema. Filenames supply the IDs.
 
 See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/).
 
+### Motion groups
+
+One portable [motions.json](../examples/motions/motions.json) represents one independent group. It is UTF-8 data, never a plug-in. The strict root fields are `schema:"vbuilder.motion-library/1"`, `id`, `name`, optional string `version` and `clips` (1–512). Use lowercase alphanumeric IDs up to 48 characters, with optional non-initial underscores and dashes. Group IDs exclude `builtin`, `custom`, `all` and reserved device names. Both clip IDs and display names must be unique within that group; names cannot have surrounding whitespace or differ only in case. Different groups may have identical names and clips. Use `group/clip` as the exact timeline and export key; the existing unqualified built-ins and `custom_*` packs retain their names.
+
+- Required clip fields: `id`, `name`, `duration` in seconds (0.01 exclusive to 600 inclusive), boolean `loop`, `tracks`. Optional: string array `tags` (up to 32), source `height` (default 1800), `rig` label (default humanoid), `fps` (1–120 integer or rational pair, default 30), `map` (pairs of source and destination joint names).
+- Tracks: object from joint to keys, or rows `{"bone":"Head.001","keys":[…]}` for arbitrary names. 1–1024 tracks. Each holds 2–3601 tuples `[phase,rx,ry,rz]` or `[phase,rx,ry,rz,tx,ty,tz]`. Phases increase strictly from 0 through 1. Local XYZ angles are in degrees. Translation uses the source height's units, scaled by target/source height. Map sources must exist; duplicate sources or resulting destinations are invalid. Incompatible strips fail instead of silently selecting a same-named clip.
+- Maximum 16 MiB per group, 262144 keys per clip, 524288 per group. Validate the complete group before publishing to `motion-groups/<id>.json` under the configured home. A malformed refresh never partially replaces a loaded group.
+
 ## 11. Source of truth
 
 `docs/spec.md` documents the language; `vbuilder-cli spec` summarizes it. When grammar, primitives,

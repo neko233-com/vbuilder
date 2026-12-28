@@ -135,6 +135,8 @@
 
 ## 动作与导出
 
+**分组动作。** 用 `anim library import examples/motions/motions.json` 安装到同一用户目录，搜 `atlas/look_back`。用 `anim library add 角色.vproject --group mine --id turn --name 转身` 把角色工程的骨骼动作单独入库，用 `anim library export mine -o motions.json` 分享该组。每组单独校验，重名时换组或改名，不静默覆盖已有动作。
+
 - 在「动画」加载角色，或绑定当前站立的 Z-up 人形。点击动作直接播放，点分类筛选，滚轮翻页。点「搜索」输入中文名称（如「行走」）或原始 ID（如 `walk`），回车确认，「清除」返回全部动作。Space 暂停，左右箭头步进，B 显示骨架，拖动时间轴定位，关节切换器显示角度和轨道键。播放快捷键依预设而变。
 - 内置 128 段程序化动作：20 核心、32 移动（8 套步态 × 4 方向）、32 战斗（16 对左右镜像）、24 社交和 20 交互。不是 128 段独立动捕；自动绑定采用命名和比例启发式，内置动作库本身不包含 IK 或足底锁定；曲线编辑由桌面 Graph Editor 与 CurveEdit 单独提供。
 - 点击 Bake clip 左边的格式按钮循环 GLB、glTF、BVH，烘焙当前片段。Bake all GLB 烘焙全部并回读检查关节、权重、四元数和动作数。GLB/glTF 包含网格、蒙皮和动画，BVH 只含单段骨架动作（Y-up、厘米、接近 30 fps，循环不重复最后一帧）。CLI 的 `--height` 以毫米计，默认 1800，绑定前换算为场景单位。

@@ -128,6 +128,9 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 built-in clips
+& .\build\bin\vbuilder-cli anim library import examples/motions/motions.json # one repository, one group
+& .\build\bin\vbuilder-cli anim library search "acting head" --json       # use atlas/look_back in strips
+& .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim spec                                    # naming spec + per-clip intent
 & .\build\bin\vbuilder-cli anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
 & .\build\bin\vbuilder-cli anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png

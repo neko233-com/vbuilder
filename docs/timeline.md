@@ -93,7 +93,7 @@ $hero = 'examples/characters/lune.vbuilder'
 
 | 字段 | 含义 |
 |---|---|
-| `clip`、`start`、`duration` | 必填。用 `anim names` 查动作名，含已安装的 `custom_*` 动作包。动作条覆盖开始到结束帧，含端点。 |
+| `clip`、`start`、`duration` | 必填。`anim library search` 查准确的动作键，含内置、`custom_*` 与 `组名/动作ID`。动作条覆盖开始到结束帧，含端点。 |
 | `offset`、`limit` | 源裁剪入点和出点，默认为 0 和源时长。 |
 | `speed`、`reverse`、`repeat` | 速度倍率 (0,16]，默认 1；反放从裁剪出点开始；重复默认跟随源动作的循环设置。非重复时播放长度 × 速度不能超过裁剪区间。 |
 | `phase`、`fadeWindow`、`openEnd` | 切分时自动填写。循环源相位为源秒数（0 到 `limit-offset` 之间，不含上限，默认 0）。`fadeWindow:[已过秒数,原总时长]` 为整数帧对应的秒数，让截取的过渡仍从原曲线上同一点继续。主动重设淡入淡出后用当前片段自身的长度。`openEnd:true` 表示不含结束帧，避免切点被两段重复加权。 |
@@ -124,6 +124,8 @@ $hero = 'examples/characters/lune.vbuilder'
 例如要修第 60 帧视线，先分别 `sample --bone head` 采样 54、60、66 帧并保存基线。新增 `mode:add` 的头部轨道，键为 `[[1.8,0,0,0],[2,0,0,5],[2.2,0,0,0]]`。重采样验证 54 和 66 帧未变，60 帧只增加 5° 局部 Z 转角。导出后再用 `anim preview` 复查 GLB，不要只看 JSON。
 
 ### 已有动作的导入
+
+用 `anim library import examples/motions/motions.json --group blue` 安装示例。组内 ID、显示名都不能重复；原有 `idle` 和另一个组的 `red/idle` 都不会被 `blue/idle` 覆盖。重定向时 `map` 把来源关节指向目标骨架，平移按身高调整。时间轴引用缺失时会报错。要脱离原库，编辑稀疏键副本或将合成动作烘焙成独立关键帧，再用 `anim library add FILE --group mine --id run` 入库。见[格式](spec.md#motion-groups)。
 
 [导入现有 GLB/glTF](skin-import.md) 可选择动作名或下标、帧率与原生单位，按联合矩阵重新采样本地轨道；支持只导入动作、只导入骨架或只导入网格，重名动作会按版本保留为不同的时间轴名称。`timeline bake --allow-open` 可烘焙刻意保留开边的干净薄片，不放宽退化面或非流形门禁。
 

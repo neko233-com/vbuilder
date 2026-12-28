@@ -6,6 +6,10 @@ Studio sends the same projected triangles used by the software viewport into a b
 
 A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
 
+## Motion identities
+
+A repository is a data namespace, not an executable package. A strip stores the exact `group/clip` key; its slash is not a file lookup or a new token in vbuilder-pipe. Installing another library cannot shadow unqualified clips. Loading timelines never imports from the network. [Motion groups](spec.md#motion-groups) preserve subframe phases, rational rates, and source scale; a new action saved from a compiled take is independent of its original strips.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the
