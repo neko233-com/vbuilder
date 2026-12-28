@@ -1,0 +1,169 @@
+// Import source-native skeletal captures as portable library rows, not
+// timelines compiled against a hard-coded human. No file reads in decode.
+import "BvhImport.wang" as bvh;
+import "Core.wang" as core;
+import "Rig.wang" as rig;
+import "EditJson.wang" as j;
+import "MotionMap.wang" as maps;
+import "MotionGroups.wang" as groups;
+import "MotionShelf.wang" as shelf;
+import "PoseWriter.wang" as writer;
+import "FsUtil.wang" as files;
+
+pub class Result { error:string; data:string; }
+pub fn failure(why:string) -> Result { return new Result {error:why,data:""}; }
+
+pub fn title(path:string) -> string {
+    let leaf=files.normalize_sep(path).Split("/").Last();
+    let ext=files.ext_lower(leaf);
+    if (ext!="" && ext.Len()<leaf.Len()) { return leaf.Substr(0,leaf.Len()-ext.Len()).Trim(); }
+    return leaf.Trim();
+}
+// Preserve non-ASCII display names. A stable suffix distinguishes names
+// which would otherwise collapse to a single sanitized slug.
+pub fn slug(name:string) -> string {
+    let s=name.ToLower(); var id=""; var hash=false; var gap=false;
+    for i in 0..s.Len() {
+        let ch=s.Substr(i,1);
+        if (id.Len()>=48) { hash=true; break; }
+        if ("abcdefghijklmnopqrstuvwxyz0123456789".Contains(ch) || (id!="" && "_-".Contains(ch))) {
+            if (gap && id!="") { id+="_"; }
+            gap=false; id+=ch;
+        } else { gap=true; hash=true; }
+    }
+    if (id=="") { id="clip"; hash=true; }
+    if (hash || !groups.valid_id(id)) {
+        if (id.Len()>35) { id=id.Substr(0,35); }
+        id+="_"+Crypto.Sha256(name).Substr(0,12);
+    }
+    return id;
+}
+
+fn frame_rate(dt:float64) -> json {
+    let source=1.0/dt; let out=Json.Array();
+    if (source<0.9999 || source>120.001) { return out; }
+    let common=[24000,30000,48000,60000,120000];
+    for i in 0..common.Len() {
+        let n=common.Get(i);
+        if (Math.Abs(source-n as float64/1001)<0.0001) {
+            Json.Push(out,j.idx(n)); Json.Push(out,j.idx(1001)); return out;
+        }
+    }
+    var num=1; var den=1; var gap=1e12;
+    for d in 1..1002 {
+        let n=Math.Round(source*d as float64) as int32;
+        if (n<d || n>d*120 || n>120000) { continue; }
+        let delta=Math.Abs(source-n as float64/d as float64);
+        if (delta<gap) { gap=delta; num=n; den=d; }
+        if (delta<0.0001) { break; }
+    }
+    Json.Push(out,j.idx(num)); Json.Push(out,j.idx(den)); return out;
+}
+
+fn reference(doc:bvh.BvhDoc) -> float64 {
+    let heads:List<core.V3> = List.New();
+    var minx=1e15; var maxx= -1e15; var miny=1e15; var maxy= -1e15; var minz=1e15; var maxz= -1e15;
+    var person=false;
+    for i in 0..doc.joints.Len() {
+        let node=doc.joints.Get(i); let head=core.v3(node.ox,node.oy,node.oz);
+        if (node.parent>=0) { let p=heads.Get(node.parent); head.set(head.x+p.x,head.y+p.y,head.z+p.z); }
+        heads.Push(head);
+        if (node.name.ToLower().EndsWith("hips")) { person=true; }
+        for k in 0..(node.endings.Len()/3+1) {
+            var x=head.x; var y=head.y; var z=head.z;
+            if (k>0) {
+                let start=(k-1)*3;
+                x+=node.endings.Get(start); y+=node.endings.Get(start+1); z+=node.endings.Get(start+2);
+            }
+            minx=Math.Min(minx,x); maxx=Math.Max(maxx,x); miny=Math.Min(miny,y); maxy=Math.Max(maxy,y);
+            minz=Math.Min(minz,z); maxz=Math.Max(maxz,z);
+        }
+    }
+    // Native humanoid BVH encodes a 50% pelvis and a 6% spine offset.
+    let root=doc.joints.Get(0);
+    if (root.name=="hips" && root.oy>0 && doc.joints.Len()>1) {
+        let spine=doc.joints.Get(1);
+        if (spine.name=="spine" && Math.Abs(spine.oy/root.oy-0.12)<1e-6) { return root.oy*2; }
+    }
+    if (person && maxy>miny) { return maxy-miny; }
+    let span=Math.Max(Math.Max(maxx-minx,maxy-miny),maxz-minz);
+    if (span<0.0001) { return 180; }
+    return span;
+}
+
+fn offset(doc:bvh.BvhDoc,node:bvh.Joint) -> core.V3 {
+    // Some exporters (including BvhMotion) include OFFSET in position
+    // channels, others encode a delta. Decide once per joint, not per frame.
+    let values=doc.values; var dx=0.0; var dy=0.0; var dz=0.0;
+    let o=core.v3(0,0,0);
+    if (node.tx_col>=0) { dx=values.Get(node.start+node.tx_col); o.x=node.ox; }
+    if (node.ty_col>=0) { dy=values.Get(node.start+node.ty_col); o.z=node.oy; }
+    if (node.tz_col>=0) { dz=values.Get(node.start+node.tz_col); o.y= -node.oz; }
+    if (2*(dx*o.x+dy*o.z-dz*o.y)<o.x*o.x+o.y*o.y+o.z*o.z) { o.set(0,0,0); }
+    return o;
+}
+
+fn channel(doc:bvh.BvhDoc,node:bvh.Joint,index:int32) -> json {
+    let layer=new writer.Curve {keys:List.New(),nonzero:false,translate:false,prior:core.v3(0,0,0),
+        offset:offset(doc,node),name:node.name,id:"joint_"+ToString(index)};
+    let op=rig.matrix(); let out=rig.matrix(); let prev=rig.matrix();
+    for f in 0..doc.frames {
+        let start=f*doc.channel_total+node.start;
+        // Postmultiply each elementary transform in declared order. A BVH
+        // X,Y,Z axis becomes native X,Z,-Y respectively (proper rotation).
+        for k in 0..node.width {
+            let value=doc.values.Get(start+k);
+            if (k==node.rx_col) { op.transform(value,0,0,0,0,0); }
+            else if (k==node.ry_col) { op.transform(0,0,value,0,0,0); }
+            else if (k==node.rz_col) { op.transform(0,-value,0,0,0,0); }
+            else if (k==node.tx_col) { op.transform(0,0,0,value,0,0); }
+            else if (k==node.ty_col) { op.transform(0,0,0,0,0,value); }
+            else { op.transform(0,0,0,0,-value,0); }
+            if (k==0) { out.copy(op.m); }
+            else { prev.copy(out.m); out.product(prev.m,op.m); }
+        }
+        layer.sample(out.m);
+    }
+    // record divides by the supplied value. For a library row use phase,
+    // not elapsed seconds. Only exactly linear interiors are elided.
+    let row=layer.record(doc.frames-1); let result=Json.Object();
+    Json.Set(result,"bone",Json.FromString(node.name)); Json.Set(result,"keys",Json.Get(row,"keys"));
+    return result;
+}
+
+pub fn decode(label:string,raw:string) -> Result {
+    if (!j.label(label) || label.Len()>96) { return failure("Expected a BVH file name up to 96 characters"); }
+    let parsed=bvh.parse(raw);
+    if (!parsed.ok) { return failure(parsed.error); }
+    let doc=parsed.doc; let duration=(doc.frames-1) as float64*doc.frame_time;
+    if (doc.frames<2 || duration<=0.01 || duration>600) { return failure("Expected 2..3601 frames and up to 600 seconds"); }
+    let fps=frame_rate(doc.frame_time);
+    if (Json.Len(fps)==0) { return failure("BVH frame rate must be 1..120"); }
+    let tracks=Json.Array(); let names:List<string> = List.New(); let used:Map<string,bool> = Map.New();
+    var samples=0;
+    for i in 0..doc.joints.Len() {
+        let node=doc.joints.Get(i);
+        if (!j.label(node.name) || used.Has(node.name)) { return failure("Invalid or duplicate BVH joint: "+node.name); }
+        used.Set(node.name,true);
+        if (node.width==0) { continue; }
+        samples+=doc.frames;
+        if (samples>262144) { return failure("BVH exceeds 262144 joint samples; split the take"); }
+        names.Push(node.name); Json.Push(tracks,channel(doc,node,i));
+    }
+    if (names.Len()==0) { return failure("BVH has no motion channels"); }
+    let data=Json.Object(); let tags=Json.Array(); Json.Push(tags,Json.FromString("BVH"));
+    Json.Set(data,"id",Json.FromString(slug(label))); Json.Set(data,"name",Json.FromString(label));
+    Json.Set(data,"duration",Json.FromF64(duration)); Json.Set(data,"fps",fps); Json.Set(data,"loop",Json.FromBool(false));
+    Json.Set(data,"height",Json.FromF64(reference(doc))); Json.Set(data,"rig",Json.FromString("BVH"));
+    Json.Set(data,"tags",tags); Json.Set(data,"tracks",tracks);
+    if (!doc.joints.Get(0).name.StartsWith("beast_")) { Json.Set(data,"map",maps.capture_aliases(names)); }
+    let text=Json.Stringify(data);
+    if (text.AsBytes().Len()>groups.limit()) { return failure("Converted BVH exceeds 16 MiB"); }
+    return new Result {error:"",data:text};
+}
+
+pub fn single(label:string,clip:string) -> string {
+    let group=shelf.manifest(slug(label),label);
+    let rows=Json.Array(); Json.Push(rows,Json.Parse(clip)); Json.Set(group,"clips",rows);
+    return Json.Stringify(group)+"\n";
+}

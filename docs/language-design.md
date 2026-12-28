@@ -32,6 +32,8 @@ A repository is a data namespace, not an executable package. A strip stores the 
 
 [Joint maps](cli.md#joint-mapping) operate on the effective track names of one group or one clip, not on global aliases. Keep the authored sample units and height together; apply scale only at playback. A derivative publishes new per-clip maps and leaves existing strip keys untouched.
 
+BVH library intake resolves each joint's declared channel order in the source basis before deriving continuous native XYZ angles. It does not flatten into a human timeline, discard unknown joint names or use a rounded frame rate to retime the keys.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the

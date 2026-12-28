@@ -673,7 +673,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
 | `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
-| `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
+| `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) or skeletal BVH per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
 | `anim library add FILE --group ID --id CLIP [--name NAME --tags CSV --dry-run]` | append or create a group from a motion pack, timeline, BVH or character .vproject. Use the project for authored skeletons; bare timelines and BVH use a standard humanoid. Skeletal takes only; keep shape animation in the project. |
 | `anim library map GROUP[/CLIP] --target RIG [--map FILE] [--partial] [--group NEW] [--dry-run]` | [Match joint names](#joint-mapping) against a humanoid, creature species or bound project. Preview first. Writing always needs a fresh group ID. |
 | `anim library export GROUP -o NEW.json` | write the installed group to a new manifest, e.g. a repository's motions.json. Never overwrites a file. |
@@ -747,6 +747,8 @@ Choose a **new** path. Size is the longest rest-pose bounding-box extent in mill
 
 ### Motion import
 
+A source may also be [one BVH capture](../examples/motions/capture/wave.bvh) instead of a hand-written manifest. Run `anim library import examples/motions/capture/wave.bvh --group mocap`, or point a direct HTTP(S) URL or Git `--path` at a `.bvh` file. This creates `mocap/wave`; the filename provides the default group and motion ID. Use `import` to keep nonhuman and custom channels for later pairing; `add` on BVH still targets the standard human timeline. Receipts distinguish `source_format` (`json` or `bvh`) and the source digest from the installed group digest.
+
 ```powershell
 $cli = './build/bin/vbuilder-cli'
 $url = 'https://github.com/neko233-com/vbuilder.git'
@@ -758,7 +760,7 @@ $plan = & $cli anim library import --git $url --path $path --group trip --dry-ru
 & $cli anim library search "acting head"  # trip/look_back and remote/look_back
 ```
 
-For your own repo, commit an exported `motions.json` at its root. Use `--git` with a local repository directory or an anonymous HTTP(S) Git URL. Defaults: `HEAD`, `motions.json`. Remote `.git` URLs and `git+https://…` imply Git. Other HTTP(S) addresses are direct manifest downloads. Use simple URL paths without queries, credentials, escapes or redirects. Prefer HTTPS. Branch, tag and JSON file path segments accept letters, numbers, underscores, dots and dashes; nested paths are fine, traversal is not. Requires a host Git or curl installation respectively, does not check out a working tree or run hooks. A shallow Git fetch may transfer more than the 16 MiB manifest limit. No automatic updates. For replacement use `--expect-group` with the previously installed digest from `anim library search --json`; a new alias keeps both copies.
+For your own repo, commit an exported `motions.json` at its root. Use `--git` with a local repository directory or an anonymous HTTP(S) Git URL. Defaults: `HEAD`, `motions.json`. Remote `.git` URLs and `git+https://…` imply Git. Other HTTP(S) addresses are direct JSON or BVH downloads. Use simple URL paths without queries, credentials, escapes or redirects. Prefer HTTPS. Branch, tag and motion file path segments accept letters, numbers, underscores, dots and dashes; nested paths are fine, traversal is not. Requires a host Git or curl installation respectively, does not check out a working tree or run hooks. A shallow Git fetch may transfer more than the 16 MiB manifest limit. No automatic updates. For replacement use `--expect-group` with the previously installed digest from `anim library search --json`; a new alias keeps both copies.
 
 MCP `motion_library` only searches the local index, accepts `query`, `group`, `offset` and `limit` (1–256, default 64). It cannot fetch or install anything. Test transfers without public network access with `pwsh -File scripts/test-motion-import.ps1`.
 

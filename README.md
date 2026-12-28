@@ -143,6 +143,7 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 & .\build\bin\vbuilder-cli anim library search "acting head" --json       # use atlas/look_back in strips
 & .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
+& .\build\bin\vbuilder-cli anim library import examples/motions/capture/wave.bvh --group mocap # mocap/wave, original joint names retained
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --dry-run --json # inspect unmatched joints
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --map examples/motions/stage-to-human.json --group player
 & .\build\bin\vbuilder-cli anim spec                                    # naming spec + per-clip intent

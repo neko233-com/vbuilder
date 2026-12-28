@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$WangExe = '',
-    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','group-http','group-cancel','group-wait','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
+    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','group-bvh','group-http','group-cancel','group-wait','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
     [ValidateSet('zh-CN','en')][string]$Language = 'zh-CN',
     [switch]$SkipBuild
 )
@@ -46,7 +46,7 @@ try {
         $process = $null
         $server = $null
         try {
-            if ($item -in 'group-http','group-wait','group-cancel') {
+            if ($item -in 'group-http','group-wait','group-cancel','group-bvh') {
                 $server = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
                 $server.Start(1)
                 $accept = $server.AcceptTcpClientAsync()
@@ -64,7 +64,8 @@ try {
                     $stream = $client.GetStream()
                     $stream.ReadTimeout = 5000
                     $reader = [IO.StreamReader]::new($stream)
-                    if ($reader.ReadLine() -notlike 'GET /motions.json HTTP/*') { throw 'Unexpected motion request.' }
+                    $file = if ($item -eq 'group-bvh') { 'wave.bvh' } else { 'motions.json' }
+                    if ($reader.ReadLine() -notlike "GET /$file HTTP/*") { throw 'Unexpected motion request.' }
                     while ($reader.ReadLine()) {}
                     if (!$signal.Wait(15000)) { throw 'The editor blocked waiting for HTTP.' }
                     $line = $signal.GetAwaiter().GetResult()
@@ -74,7 +75,8 @@ try {
                             throw 'No active cancel button while the server withheld the response.'
                         }
                     } elseif ($line -ne 'ready for response') { throw "Preview failed: $line" }
-                    $bytes = [IO.File]::ReadAllBytes("$root/examples/motions/motions.json")
+                    $source = if ($item -eq 'group-bvh') { 'capture/wave.bvh' } else { 'motions.json' }
+                    $bytes = [IO.File]::ReadAllBytes("$root/examples/motions/$source")
                     $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nConnection: close`r`nContent-Length: $($bytes.Length)`r`n`r`n")
                     $stream.Write($head)
                     $stream.Write($bytes)
