@@ -1,0 +1,183 @@
+// Portable orchestration only. Native vbuilder-cli performs geometry, projection,
+// and revision-checked publication. Never import or start a window here.
+import os;
+import fs;
+
+fn stop(why:string) {
+    os.stdio_write("stderr",why+"\n"); os.exit(1);
+}
+
+fn text(j:json,key:string) -> string {
+    let v=Json.Get(j,key);
+    if (Json.Type(v)=="string") { return Json.AsString(v); }
+    return "";
+}
+
+fn read(path:string) -> string {
+    let r=fs.read_text_record(path);
+    if (!r.ok || r.data.Trim()=="") { stop("Cannot read "+path); }
+    return r.data;
+}
+
+class Round {
+    cli:string; dir:string;
+
+    pub fn run(name:string,args:List<string>,isolated:bool) -> json {
+        var cwd=os.cwd();
+        if (isolated) { cwd+="/"+self.dir; }
+        let child=os.exec(self.cli,args,cwd);
+        let raw=text(child,"stdout").Trim();
+        let path=self.dir+"/"+name+".json";
+        if (!raw.StartsWith(r#"{"#)) { stop("No CLI result for "+name+"; check CLI path and execution permissions"); }
+        fs.write_text(path,raw+"\n");
+        let result=Json.Parse(raw);
+        if (Json.AsI64(Json.Get(child,"code"))!=0 || !Json.AsBool(Json.Get(result,"ok"))) {
+            stop(name+" failed: "+text(result,"error.code")+" "+text(result,"code")+" / "+path);
+        }
+        return result;
+    }
+
+    pub fn measure(views:string,expected:string,sha:string,focus:string,overlay:bool,prior:json) -> json {
+        let args:List<string> = ["views","compare",views,"--model",self.dir+"/draft.vbuilder","--expect-model",sha,"--json"];
+        if (expected!="") { args.Push("--expect"); args.Push(expected); }
+        if (focus!="") { args.Push("--focus"); args.Push(focus); }
+        if (overlay) { args.Push("-o"); args.Push(self.dir+"/overlay.png"); }
+        let r=self.run("compare",args,false);
+        if (Json.AsBool(Json.Get(r,"clipped"))) { stop("Clipped projection: check calibration before publishing"); }
+        if (Json.Type(prior)=="object" && text(prior,"fingerprint")!=text(r,"fingerprint")) {
+            stop("Reference changed; start a new baseline");
+        }
+        let result=Json.Object();
+        Json.Set(result,"fingerprint",Json.Get(r,"fingerprint"));
+        let names=["front","side","back"];
+        for i in 0..names.Len() {
+            let key=names.Get(i);
+            let view=Json.Get(r,"projection."+key);
+            if (text(view,"source")!="observed") { continue; }
+            let metrics=Json.Object();
+            Json.Set(metrics,"iou",Json.Get(view,"silhouette.iou"));
+            if (Json.Type(prior)=="object" && Json.Has(prior,key)) {
+                let delta=Json.AsF64(Json.Get(view,"silhouette.iou"))-Json.AsF64(Json.Get(prior,key+".iou"));
+                Json.Set(metrics,"delta_iou",Json.FromF64(delta));
+            }
+            let worst=Json.Get(r,"error_regions."+key+".groups[0]");
+            if (Json.Type(worst)=="object") {
+                Json.Set(metrics,"part",Json.Get(worst,"part"));
+                Json.Set(metrics,"kind",Json.Get(worst,"kind"));
+                Json.Set(metrics,"pixels",Json.Get(worst,"pixels"));
+            }
+            Json.Set(result,key,metrics);
+        }
+        if (focus!="") { Json.Set(result,"focus",Json.Get(r,"focus")); }
+        return result;
+    }
+}
+
+fn main() {
+    let args=os.args();
+    if (args.Len()!=9) { stop("Use loop.ps1"); return; }
+    let dir=args.Get(1);
+    let job=new Round { cli:args.Get(0),dir:dir };
+    let input=args.Get(2);
+    let patch=args.Get(3);
+    let publish=args.Get(4);
+    let focus=args.Get(5).Substr(6,args.Get(5).Len()-6);
+    var views=args.Get(6);
+    let image=args.Get(7);
+    var entry=input; var manifest=""; var expected="";
+    if (publish!="-" && patch=="-") { stop("Publish requires a reviewed patch"); }
+    if (input.ToLower().EndsWith(".vproject")) {
+        manifest=read(input);
+        let status=job.run("project",["project","status",input,"--json"],false);
+        entry=text(status,"entry");
+        if (text(status,"referenceViews.state")!="not_configured") {
+            if (views!="-") { stop("Use the project's own referenceViews"); }
+            views=text(status,"referenceViews.path");
+            expected=text(status,"referenceViews.fingerprint");
+            if (expected=="") { stop("Repair project referenceViews before comparing"); }
+        }
+        if (publish!="-" && text(status,"binding.state")!="not_configured") {
+            stop("Bound character: use a guarded agent plan and publish a new project");
+        }
+    }
+    if (!entry.ToLower().EndsWith(".vbuilder")) { stop("Expected a saved .vbuilder entry"); }
+    if (views=="-" && (image=="overlay" || focus!="")) { stop("Overlay and focus require calibrated views"); }
+    let source=read(entry);
+    let base=Crypto.Sha256(source);
+    var previous=Json.Null();
+    if (args.Get(8)!="-") {
+        let last=Json.Parse(read(args.Get(8)));
+        if (text(last,"entry")!=entry || text(last,"views.fingerprint")=="" || views=="-") {
+            stop("Previous summary requires the same entry and calibrated views");
+        }
+        previous=Json.Get(last,"views");
+    }
+    let draft=dir+"/draft.vbuilder";
+    fs.write_text(draft,source);
+    var after=base;
+    var live="";
+    if (patch!="-") {
+        let spec=Json.Parse(read(patch));
+        if (text(spec,"base_sha256")!=base) { stop("E_CONFLICT: missing or stale base_sha256; rebase the edit"); }
+        if (Json.Has(spec,"dry_run") || Json.Has(spec,"base_rev")) {
+            stop("Provide base_sha256 and edits only; dry runs and live revisions are handled separately");
+        }
+        let edits=Json.Get(spec,"edits");
+        if (Json.Type(edits)!="array" || Json.Len(edits)==0) { stop("Expected non-empty edits"); }
+        let plan=Json.Object();
+        Json.Set(plan,"base_sha256",Json.FromString(base));
+        Json.Set(plan,"edits",edits);
+        Json.Set(plan,"actor",Json.FromString("character-agent"));
+        live=Json.Stringify(plan);
+        fs.write_text(dir+"/edit.json",live);
+        let staged=job.run("patch",["patch","draft.vbuilder","--apply","edit.json","--json"],true);
+        after=text(staged,"after_sha256");
+        if (after==base || after!=Crypto.Sha256(read(draft))) { stop("No change or inconsistent draft"); }
+    }
+    let scope=Crypto.Sha256(input+"\n"+manifest);
+    var reviewed=Json.Null();
+    if (publish!="-") {
+        reviewed=Json.Parse(read(publish));
+        if (text(reviewed,"entry")!=entry || text(reviewed,"scope")!=scope || text(reviewed,"base_sha256")!=base || text(reviewed,"after_sha256")!=after) {
+            stop("E_CONFLICT: project or candidate differs from preview");
+        }
+    }
+    let check=job.run("verify",["verify",draft,"--scene","--json"],false);
+    let result=Json.Object();
+    Json.Set(result,"scope",Json.FromString(scope));
+    Json.Set(result,"entry",Json.FromString(entry));
+    Json.Set(result,"base_sha256",Json.FromString(base));
+    Json.Set(result,"after_sha256",Json.FromString(after));
+    Json.Set(result,"parts",Json.FromI64(Json.Keys(Json.Get(check,"parts")).Len() as int64));
+    Json.Set(result,"reports",Json.FromString(dir));
+    if (views!="-") {
+        Json.Set(result,"views",job.measure(views,expected,after,focus,image=="overlay",previous));
+    }
+    if (image=="front") {
+        let frame=job.run("frame",["eval",draft,"--scene","--view","front","--size","512x896","--render",dir+"/front.png","--json"],false);
+    }
+    if (image!="none") {
+        let path=dir+"/"+image+".png";
+        if (!fs.exists(path)) { stop("No preview written: "+path); }
+        Json.Set(result,"image",Json.FromString(path));
+    }
+    if ((manifest!="" && read(input)!=manifest) || read(entry)!=source || Crypto.Sha256(read(draft))!=after) {
+        stop("E_CONFLICT: input changed during verification");
+    }
+    if (publish!="-") {
+        if (text(reviewed,"views.fingerprint")!=text(result,"views.fingerprint")) {
+            stop("E_CONFLICT: reference differs from preview");
+        }
+        // Same immutable edit payload and source digest. No source write before
+        // all checks pass, no implicit retry or second overwrite on conflict.
+        let receipt=job.run("publish",["patch",entry,"--apply",live,"--json"],false);
+        if (text(receipt,"after_sha256")!=after || Crypto.Sha256(read(entry))!=after) {
+            stop("Post-commit mismatch: inspect publish.json and the current scene; do not retry");
+        }
+        Json.Set(result,"rev",Json.Get(receipt,"rev"));
+    }
+    Json.Set(result,"published",Json.FromBool(publish!="-"));
+    let out=Json.Stringify(result);
+    fs.write_text(dir+"/summary.json",out+"\n");
+    Io.Println(out);
+}

@@ -71,6 +71,7 @@ For game work prioritize character, building and level workflows. For a greybox,
 
 ## Character work
 
+- Use [skill-character-3d](../skill-character-3d/SKILL.md) for [headless character iteration](../skill-character-3d/references/loop.md). Open a desktop only on explicit request. A human can watch the project while the agent previews and commits guarded edits to its active source via CLI.
 - Keep **Lune** as the full-size official hero. Read [anime-character](../anime-character/SKILL.md) and [the handoff contract](../../docs/lune.md) before changing its style or rig.
 - `atelier("lune_head_porcelain")` is a closed mm layer. Preserve pattern IDs in [the source](../../examples/characters/lune.vbuilder); no external file lookup is permitted. Never replace Lune with the optional `--preset chibi`.
 - Verify with `vbuilder-cli verify examples/characters/lune.vbuilder --scene --json`. Use `anim bake` rather than static `eval` to export the skin and motions.
