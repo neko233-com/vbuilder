@@ -675,6 +675,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
 | `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
 | `anim library add FILE --group ID --id CLIP [--name NAME --tags CSV --dry-run]` | append or create a group from a motion pack, timeline, BVH or character .vproject. Use the project for authored skeletons; bare timelines and BVH use a standard humanoid. Skeletal takes only; keep shape animation in the project. |
+| `anim library map GROUP[/CLIP] --target RIG [--map FILE] [--partial] [--group NEW] [--dry-run]` | [Match joint names](#joint-mapping) against a humanoid, creature species or bound project. Preview first. Writing always needs a fresh group ID. |
 | `anim library export GROUP -o NEW.json` | write the installed group to a new manifest, e.g. a repository's motions.json. Never overwrites a file. |
 | `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
 | `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip (or `.fbx` with exactly one clip; see [fbx-skel](fbx-skel.md)) |
@@ -760,6 +761,19 @@ $plan = & $cli anim library import --git $url --path $path --group trip --dry-ru
 For your own repo, commit an exported `motions.json` at its root. Use `--git` with a local repository directory or an anonymous HTTP(S) Git URL. Defaults: `HEAD`, `motions.json`. Remote `.git` URLs and `git+https://…` imply Git. Other HTTP(S) addresses are direct manifest downloads. Use simple URL paths without queries, credentials, escapes or redirects. Prefer HTTPS. Branch, tag and JSON file path segments accept letters, numbers, underscores, dots and dashes; nested paths are fine, traversal is not. Requires a host Git or curl installation respectively, does not check out a working tree or run hooks. A shallow Git fetch may transfer more than the 16 MiB manifest limit. No automatic updates. For replacement use `--expect-group` with the previously installed digest from `anim library search --json`; a new alias keeps both copies.
 
 MCP `motion_library` only searches the local index, accepts `query`, `group`, `offset` and `limit` (1–256, default 64). It cannot fetch or install anything. Test transfers without public network access with `pwsh -File scripts/test-motion-import.ps1`.
+
+### Joint mapping
+
+```powershell
+./build/bin/vbuilder-cli anim library import examples/motions/stage.json
+./build/bin/vbuilder-cli anim library map stage --target humanoid --dry-run --json
+./build/bin/vbuilder-cli anim library map stage --target humanoid --map examples/motions/stage-to-human.json --group player
+./build/bin/vbuilder-cli anim library map stage/reach --target build/actor.vproject --dry-run --json
+```
+
+The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joints` for the original `source`, effective `joint`, `target`, `method` and number of clips using the joint. Save the returned `map` object (not the wrapper), edit `pairs` or `skip`, then preview with `--map`. [The file](../examples/motions/stage-to-human.json) replaces the proposal. `--target` also takes a species ID like `dragon`. Only name mapping and reference-height translation are applied, not changes of rest axes or body proportions.
+
+`--dry-run` succeeds on a valid but incomplete proposal: check `ready` and per-motion track counts under `motions`. Omitted rows block publishing unless `--partial` explicitly allows dropping them. Every included motion still needs at least one mapped track. The source never changes. MCP `motion_map` is preview-only: pass `source`, `target`, optionally inline `map` and boolean `partial`, never an output group or import URL.
 
 ## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
 

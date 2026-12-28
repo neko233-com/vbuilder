@@ -128,6 +128,9 @@ pwsh -NoProfile -File ./scripts/build.ps1
 & .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
 & .\build\bin\vbuilder-cli anim library search "转身 head" --json        # 动作条用 atlas/look_back
 & .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
+& .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
+& .\build\bin\vbuilder-cli anim library map stage --target humanoid --dry-run --json # 查未配对的骨骼
+& .\build\bin\vbuilder-cli anim library map stage --target humanoid --map examples/motions/stage-to-human.json --group player
 & .\build\bin\vbuilder-cli anim spec                                    # 命名规范 + 每条 clip 意图
 & .\build\bin\vbuilder-cli anim bake examples/hero_champion.vbuilder --rig humanoid --anim all -o hero.glb --scene
 & .\build\bin\vbuilder-cli anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --render attack.png

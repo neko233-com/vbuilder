@@ -30,6 +30,8 @@ Only a user-requested import may contact an HTTP(S) endpoint or fetch Git object
 
 A repository is a data namespace, not an executable package. A strip stores the exact `group/clip` key; its slash is not a file lookup or a new token in vbuilder-pipe. Installing another library cannot shadow unqualified clips. Loading timelines never imports from the network. [Motion groups](spec.md#motion-groups) preserve subframe phases, rational rates, and source scale; a new action saved from a compiled take is independent of its original strips.
 
+[Joint maps](cli.md#joint-mapping) operate on the effective track names of one group or one clip, not on global aliases. Keep the authored sample units and height together; apply scale only at playback. A derivative publishes new per-clip maps and leaves existing strip keys untouched.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the

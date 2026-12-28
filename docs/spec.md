@@ -564,6 +564,8 @@ One portable [motions.json](../examples/motions/motions.json) represents one ind
 - Tracks: object from joint to keys, or rows `{"bone":"Head.001","keys":[…]}` for arbitrary names. 1–1024 tracks. Each holds 2–3601 tuples `[phase,rx,ry,rz]` or `[phase,rx,ry,rz,tx,ty,tz]`. Phases increase strictly from 0 through 1. Local XYZ angles are in degrees. Translation uses the source height's units, scaled by target/source height. Map sources must exist; duplicate sources or resulting destinations are invalid. Incompatible strips fail instead of silently selecting a same-named clip.
 - Maximum 16 MiB per group, 262144 keys per clip, 524288 per group. Validate the complete group before publishing to `motion-groups/<id>.json` under the configured home. A malformed refresh never partially replaces a loaded group.
 
+The [joint assignment file](../examples/motions/stage-to-human.json) for `anim library map` has `schema:"vbuilder.motion-map/1"`, `pairs:[[effectiveSource,target],…]` and optional `skip:[effectiveSource,…]`. Effective means **after** each clip's existing map. Up to 4096 distinct effective sources. All entries must exist, with unique sources across both arrays and unique targets. A file replaces all suggestions. Without a file, exact names outrank normalized names (namespace, common prefixes, punctuation and case), then common anatomy aliases; equal priority collisions stay unassigned. Output preserves original spellings, sample phases, FPS, translations and source height. It stores the composed mapping in ordinary group data. No runtime map file, rig modification or implicit import is needed.
+
 ## 11. Source of truth
 
 `docs/spec.md` documents the language; `vbuilder-cli spec` summarizes it. When grammar, primitives,
