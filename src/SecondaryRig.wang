@@ -20,6 +20,15 @@ pub class Sample {
     pos:List<c.V3>;
 }
 
+// One deterministic cursor for headless baking and interruptible preview.
+// A yield can occur after any substep; the original order and dt never
+// depend on frame rendering speed.
+pub class Sweep {
+    player:anim.Sampler; a:List<Sample>; b:List<Sample>;
+    first:int32; substeps:int32; cursor:int32; total:int32;
+    pub fn active() -> bool { return self.cursor<self.total; }
+}
+
 fn apply(m:rig.Matrix,v:c.V3,scale:float64,out:c.V3) {
     m.point(v.x/scale,v.y/scale,v.z/scale,out);
     out.set(out.x*scale,out.y*scale,out.z*scale);
@@ -45,7 +54,7 @@ fn arc(a:c.V3,b:c.V3,out:rig.Matrix) {
 }
 
 pub class Stage {
-    actor:shape.Actor; source:anim.Clip; clip:anim.Clip; world:solve.World;
+    actor:shape.Actor; driver:rig.Rig; source:anim.Clip; clip:anim.Clip; world:solve.World; sweep:Sweep;
     controls:List<Controller>; colliders:List<Collider>;
     base_parts:int32; base_bones:int32; frames:int32; unit:float64; dt:float64;
     peak_strain:float64; penetration:float64; overlap:float64; error:string;
@@ -102,7 +111,7 @@ pub class Stage {
     }
     fn drive(player:anim.Sampler,u:float64) {
         let w=self.world; let unit=self.unit;
-        player.tick(self.actor.r,self.source,u*self.source.duration);
+        player.tick(self.driver,self.source,u*self.source.duration);
         w.air.phase=u*2*c.pi();
         for i in 0..self.controls.Len() {
             let ctrl=self.controls.Get(i); let point=w.points.Get(i);
@@ -160,48 +169,61 @@ pub class Stage {
         self.penetration=Math.Max(self.penetration,w.body_contacts(false,0));
         if (w.self_contact) { self.overlap=Math.Max(self.overlap,w.contacts_between(false)); }
     }
-    pub fn bake() -> string {
+    pub fn start() -> string {
         if (self.error!="") { return self.error; }
+        let run=self.sweep;
+        if (run.total>0) { return ""; }
         let bad=binding.rest_error(self.actor.r); if (bad!="") { return bad; }
         if (self.controls.Len()==0) { return ""; }
         if (self.frames<1 || self.frames>1200 || (self.frames+1)*self.controls.Len()>140000 || self.source.duration>60) {
             return "Split this shot into takes of up to 60 s / 1200 frames";
         }
-        let first=self.clip.tracks.Len(); let r=self.actor.r;
+        run.first=self.clip.tracks.Len(); let r=self.actor.r;
         for i in 0..self.controls.Len() {
             let idx=self.control(i);
             if (idx<0 || idx>=r.count()) { return "Invalid control joint"; }
             self.clip.tracks.Push(anim.track(r.bones.Get(idx).name));
         }
-        let player=anim.sampler(r,self.source);
         let w=self.world; let frame_dt=self.source.duration/self.frames as float64;
-        let steps=Math.Max(1,Math.Ceil(120*frame_dt-1e-9)) as int32; self.dt=frame_dt/steps as float64;
-        self.drive(player,0); w.home();
-        for step in 0..32 { w.step(self.dt); }
-        // Two consecutive cycles overlap. Crossfade the later one into
-        // the earlier one: end of A == start of B by construction. Blend
-        // positions, not wrapped Euler angles, and re-project constraints.
-        let a:List<Sample> = List.New(); let b:List<Sample> = List.New();
-        var passes=1; if (self.source.loop) { passes=2; }
-        for pass in 0..passes {
-            for f in 0..self.frames+1 {
-                if (f>0) {
-                    for sub in 0..steps {
-                        let u=((f-1) as float64+(sub+1) as float64/steps as float64)/self.frames as float64;
-                        self.drive(player,u); w.step(self.dt);
-                    }
-                }
-                if (passes==1) { self.record(player,f as float64/self.frames as float64,first); }
-                else if (pass==0) { a.Push(self.capture()); } else { b.Push(self.capture()); }
-            }
-        }
-        if (passes==2) {
-            for f in 0..self.frames+1 {
-                let u=f as float64/self.frames as float64;
-                self.drive(player,u); self.mix(a.Get(f),b.Get(f),u); self.record(player,u,first);
-            }
-        }
+        run.substeps=Math.Max(1,Math.Ceil(120*frame_dt-1e-9)) as int32;
+        self.dt=frame_dt/run.substeps as float64;
+        self.drive(run.player,0); w.home();
+        let span=run.substeps*self.frames+1;
+        run.total=32+span;
+        if (self.source.loop) { run.total+=span+self.frames+1; }
         return "";
+    }
+    pub fn advance(count:int32) {
+        let job=self.sweep; let player=job.player;
+        let steps=job.substeps; let span=steps*self.frames+1;
+        for k in 0..count {
+            if (!job.active()) { break; }
+            let offset=job.cursor-32; job.cursor+=1;
+            if (offset<0) { self.world.step(self.dt); continue; }
+            // Crossfade the second cycle into the first, blending
+            // positions rather than wrapped Euler angles, then reproject.
+            if (offset>=2*span) {
+                let f=offset-2*span;
+                let u=f as float64/self.frames as float64;
+                self.drive(player,u); self.mix(job.a.Get(f),job.b.Get(f),u); self.record(player,u,job.first);
+                continue;
+            }
+            let n=offset%span;
+            if (n>0) {
+                let frame=(n-1)/steps; let sub=(n-1)%steps;
+                let u=(frame as float64+(sub+1) as float64/steps as float64)/self.frames as float64;
+                self.drive(player,u); self.world.step(self.dt);
+            }
+            if (n%steps!=0) { continue; }
+            if (!self.source.loop) { let frame=n/steps; self.record(player,frame as float64/self.frames as float64,job.first); }
+            else if (offset<span) { job.a.Push(self.capture()); }
+            else { job.b.Push(self.capture()); }
+        }
+        if (!job.active()) { job.a.Clear(); job.b.Clear(); }
+    }
+    pub fn bake() -> string {
+        let why=self.start(); if (why!="") { return why; }
+        self.advance(self.sweep.total); return "";
     }
 }
 
@@ -227,6 +249,10 @@ pub fn stage(parts:List<c.Mesh>,skeleton:rig.Rig,clip:anim.Clip,unit:float64) ->
             } else if (skeleton.skin_index(m.name)!=i || skeleton.skins.Get(i).weights.Len()!=m.vcount()) { bad="Incomplete skin: "+m.name; }
         }
     }
-    return new Stage {actor:a,source:source,clip:out,world:solve.world(),controls:List.New(),colliders:List.New(),
+    // Only the original skeleton drives constraints. Never sample the
+    // generated guides, particle bones or shape drivers at each substep.
+    let driver=rig.from_bones(skeleton.kind,skeleton.height,skeleton.bones);
+    let job=new Sweep {player:anim.sampler(driver,source),a:List.New(),b:List.New(),first:0,substeps:0,cursor:0,total:0};
+    return new Stage {actor:a,driver:driver,source:source,clip:out,world:solve.world(),sweep:job,controls:List.New(),colliders:List.New(),
         base_parts:parts.Len(),base_bones:skeleton.count(),frames:frames,unit:unit,dt:0,peak_strain:0,penetration:0,overlap:0,error:bad};
 }
