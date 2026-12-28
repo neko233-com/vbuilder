@@ -11,7 +11,7 @@ measured, and the last stage deletes code.
 | 1 | `Mesh` is a **triangle soup**: `x/y/z` + `tris`, no edge or face object | inset, bevel, loop cut, edge slide, quad-friendly subdivision, seam-aware booleans — all of them need faces and edges as first-class elements | `subdivide` on boolean output ripples (fan triangles); `pipe_tee` needs a global T-junction repair pass |
 | 2 | No **attribute layers**; a mesh is geometry + one material | UV, vertex colour, skin weights beyond the rig path, shape keys / morph targets | `uv()` had to add fields to `Mesh` before it could exist at all |
 | 3 | Every operator **rebuilds** the mesh (new lists, re-weld everywhere) | stable element IDs for incremental edits, selection sets, modifier caching, per-op invalidation | `repair_mesh` runs 40-90% of boolean time; `pegboard` 2047 ms |
-| 4 | Booleans have **two kernels** (BSP + BVH) with sticky fallback | deterministic behaviour per input, one code path to profile, cross-platform hash stability | `VB_CSG_KERNEL=bsp` still exists; sticky `force_bsp` flips a whole session |
+| 4 | Booleans have **two kernels** (BSP + BVH) with sticky fallback | deterministic behaviour per input, one code path to profile, cross-platform hash stability | `VB_CSG_KERNEL=bsp` still exists; sticky `force_bsp` lasts until the next script evaluation |
 | 5 | Scene = flat list of parts, no instance/reference/modifier stack | production assembly (change a bolt size without re-running the tree), LOD, prefab variants | `part "x" = ...` evaluates eagerly, end to end, every run |
 
 Anything that looks like "just add one more op" hits #1 or #3 within a release or two. That is the

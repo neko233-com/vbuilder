@@ -3,7 +3,7 @@
 Status: **BVH is the default boolean path with a verified BSP fallback
 (`VB_CSG_KERNEL=bsp` forces the legacy BSP).** Every kernel result is diagnosed before it
 leaves the library: it must be watertight and stay inside the triangle budget the BSP path
-holds, otherwise that operation and every later one in the process run on BSP. The legacy
+holds, otherwise that operation and every later one in the same script evaluation run on BSP. The legacy
 BSP path and its repair cascade are **not retired**: the current gate report below fails
 its retirement criteria (fallbacks, volume parity and performance are not yet met).
 
@@ -47,7 +47,9 @@ last 4 trigger `events` (reason, op, input triangle counts, output tris, mesh_st
 ceiling, human-readable detail), and the last kernel `seam` stats. `VB_CSG_DEBUG=1`
 stderr lines still exist and now include the same reason name. An input-ceiling fallback
 also sets `force_bsp`, matching the documented “one fallback switches the rest of the
-process to BSP” rule.
+evaluation to BSP” rule. Each new script evaluation starts with a fresh kernel state and
+diagnostic log. This keeps a procedural part identical on initial load, patch replay,
+undo/redo and a fresh CLI read. Direct library calls still share state until reset.
 
 Note: the headless CLI dispatch in `src/main.wang` is outside this change's ownership, so
 the log is accessible through the public `Csg` API and the gate script's JSON report/CLI
