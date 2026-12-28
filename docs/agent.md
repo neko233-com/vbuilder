@@ -317,7 +317,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `anim.create`, `anim.replace` | `name`, `fps`, `frames` (intervals), optional `loop`; replace explicitly takes a complete [timeline](timeline.md) in `timeline`. |
 | `anim.key` | `id`, `bone`, `frame`, XYZ `rotation` and/or `translation`, optional `mode` add/replace and `curve` linear/smooth. Keep channel width/mode on existing tracks. Neighbor interpolation can change. |
 | `anim.correct`, `anim.erase` | Isolated additive layer `id`, `bone`, `frame`, rotation and/or translation; optional `radius` adds zero anchors. Reusing the ID replaces that layer. Erase takes `id` and optional `frame`, otherwise removes the layer. |
-| `anim.marker`, `anim.strip` | Marker `name` and `frame`; strips take `clip`, `start` and `frames` with optional `fade_in`/`fade_out` in frames, `offset`/`limit` in seconds, `speed`, `weight`, `mask`, `repeat`, `reverse` and replacement `index`. Remove via `remove:true`. |
+| `anim.marker`, `anim.strip` | Marker `name` and `frame`; strips take `clip`, `start` and `frames` with optional `fade_in`/`fade_out` in frames, `offset`/`limit` in seconds, `speed`, `weight`, `mask`, `repeat`, `reverse` and replacement `index`. For split clips, `phase` is source seconds; `fade_window:[elapsed,span]` uses frames and `open_end:true` excludes the last frame. Remove via `remove:true`. |
 | `anim.ik` | `root`, `mid`, `end`, `pole` and `keys:[[frame,x,y,z,weight],...]`. Replaces the chain with this root; root + `remove:true` removes it. |
 | `anim.flatten` | Bake a keyed copy, optionally trim `start`/`end`, retime to `frames`, `reverse` and set `loop`. Markers resample as well. Removes live IK and strips. |
 

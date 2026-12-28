@@ -26,6 +26,7 @@ For game work prioritize character, building and level workflows. For a greybox,
 - To remove skin spikes, select damaged vertices only and apply `skin.hammer`. Leave healthy boundary neighbors unselected. Inspect `detail.rings` and sample poses before saving.
 - For Euler flips use `anim.unwrap` with `joint_xyz:true` on named tracks or `euler_filter` on three synchronized XYZ degree channels. Check in-between frames. Avoid intentional long turns.
 - For independent joint axes use `curve:"graph"` in a timeline. Keep row timestamps on whole frames, use null for an unkeyed axis, numeric cells for linear and `{"value":5,"interp":"bezier","handle":"auto"}` for eased motion. Every axis needs a key. Read back the baked poses.
+- Keep `phase`, `fadeWindow` and `openEnd` when moving a sliced motion strip. Verify the cut frame and any repeat wraps.
 - To sew two similar UV seams without moving the fixed shell, pass `anchor_face` to `uv.stitch`; omit it to average matched corners. Studio UV context uses geometric vertex pairs under `edges`.
 - For [animated textures](../../docs/texture-tools.md#flipbook), attach a grid to a pinned PNG via `material.flipbook`. Pass `time` in seconds to `agent texture` or `agent look` with an `image_slot` override. For engine delivery retain the PNG and the returned `flipbook` object together.
 - To resample static solids without mutating them use `{"op":"model.remesh","name":"shell","sources":["body"],"method":"quad","grid":32,"relax":2}`. Use `"method":"voxel"` without relax for triangle output. Rebuild UVs on the copy.

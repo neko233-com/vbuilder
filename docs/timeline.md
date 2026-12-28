@@ -11,7 +11,7 @@
 - 桌面 **Motion → Timeline** 打开工程时间轴或选 JSON；**New take** 把库里的单条动作存为保留动作条的序列，**Clips → + Clip** 追加当前动作。也可启动 `vbuilder scene.vproject --timeline shots/main.timeline.json --time 1.5`。下方显示时间尺、重叠动作条、遮罩、淡入淡出、事件及当前关节的编辑键；超出三行的动作条共享最后一行，可以用右侧箭头逐条选。拖动定位，点事件或关键点跳转，步进、局部插键和拆分使用原始帧率（含 30000/1001 等分数帧率）。
 - **Motion strip** 改起始帧、长度、速度、倒放或移除。**Pose layer** 用关节箭头、XYZ、角度步长和影响半径编辑。每个新键有独立加法层及两侧零值保护键；Key 插点，Erase 删除当前局部层；已有键保留原半径。Undo/Redo 保留 32 次，默认自动保存。外部合法改动热加载，解析失败保留上次有效版本。有本地未保存改动时不重载，写入前会比较磁盘原文，有冲突请 Save copy。IK 在姿态层之后求解，可能覆盖关节调整。
 - **Engine** 切到固定 BlackEngine 检查机位，不显示网格、操控器或骨架。它只用于验证交接，不代替[首帧美术评审](art-review.md)。
-- **TakeEdit 非破坏动作条 API**：`Take.strip_edit(op, p0, p1, skeleton, store, automatic)` 支持 `split`（绝对整帧切分，左右两段保持播放相位）、`slice`（从选中动作条移除 [from,to) 区间并保留左右片段）、`crop`（拖拽裁剪到保留区间）、`crossfade`（按帧设置 `fadeIn`/`fadeOut` 渐变）、`mute`/`solo`/`lock`（`p0>0` 开、`p0<0` 关、`0` 切换）。分裂/切片/裁剪克隆原动作条并保留 `muted`/`solo`/`locked`、`mask`、`weight`、`speed`、`reverse` 等字段；锁定动作条拒绝除静音/独奏/解锁外的编辑，解锁后可继续编辑。重复动作条跨循环回绕的片段会被拒绝直到切在周期边界上。`edit` 也可用当前帧调用 `split` 以及切换 `mute`/`solo`/`lock`。`Take.panel_json()` 返回 `vbuilder.take-panel/1`（动作条起止帧、长度、渐变帧数、标志、遮罩及 `controls` 可编辑/可切分/可裁剪/可交叉淡化状态），供 Studio 面板数据消费；保存后重新打开同一 `.timeline.json` 会恢复这些编辑状态。当前 Studio 的 `take_panel` 按钮尚未全部接到新增 API（本次未修改 `StudioUi.wang`）。
+- **TakeEdit 非破坏动作条 API**：`Take.strip_edit(op, p0, p1, skeleton, store, automatic)` 支持 `split`（绝对整帧切分，左右两段保持播放相位）、`slice`（从选中动作条移除 [from,to) 区间并保留左右片段）、`crop`（拖拽裁剪到保留区间）、`crossfade`（按帧设置 `fadeIn`/`fadeOut` 渐变）、`mute`/`solo`/`lock`（`p0>0` 开、`p0<0` 关、`0` 切换）。分裂/切片/裁剪克隆原动作条并保留 `muted`/`solo`/`locked`、`mask`、`weight`、`speed`、`reverse` 等字段；锁定动作条拒绝除静音/独奏/解锁外的编辑，解锁后可继续编辑。切分可跨多次循环回绕，支持在加权淡入、淡出和倒放中切分。`edit` 也可用当前帧调用 `split` 以及切换 `mute`/`solo`/`lock`。`Take.panel_json()` 返回 `vbuilder.take-panel/1`（动作条起止帧、长度、渐变帧数、标志、遮罩及 `controls` 可编辑/可切分/可裁剪/可交叉淡化状态），供 Studio 面板数据消费；保存后重新打开同一 `.timeline.json` 会恢复这些编辑状态。当前 Studio 的 `take_panel` 按钮尚未全部接到新增 API（本次未修改 `StudioUi.wang`）。
 
 ### Agent 局部改键
 
@@ -93,6 +93,7 @@ $hero = 'examples/characters/lune.vbuilder'
 | `clip`、`start`、`duration` | 必填。用 `anim names` 查动作名，含已安装的 `custom_*` 动作包。动作条覆盖开始到结束帧，含端点。 |
 | `offset`、`limit` | 源裁剪入点和出点，默认为 0 和源时长。 |
 | `speed`、`reverse`、`repeat` | 速度倍率 (0,16]，默认 1；反放从裁剪出点开始；重复默认跟随源动作的循环设置。非重复时播放长度 × 速度不能超过裁剪区间。 |
+| `phase`、`fadeWindow`、`openEnd` | 切分时自动填写。循环源相位为源秒数（0 到 `limit-offset` 之间，不含上限，默认 0）。`fadeWindow:[已过秒数,原总时长]` 为整数帧对应的秒数，让截取的过渡仍从原曲线上同一点继续。主动重设淡入淡出后用当前片段自身的长度。`openEnd:true` 表示不含结束帧，避免切点被两段重复加权。 |
 | `weight`、`fadeIn`、`fadeOut` | 混合权重 [0,1]，默认 1。入出淡化默认 0，使用平滑 S 曲线，二者总和不得超过动作条长度。 |
 | `mask` | 可选的非空骨骼名称数组。未指定则作用于所有骨骼，源动作缺失的通道使用绑定姿势。仅掩码中的局部变换被混合，子骨骼仍继承父级世界变换。 |
 

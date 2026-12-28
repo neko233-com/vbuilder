@@ -435,6 +435,8 @@ The XYZ filter is opt-in because preserving orientation at keys is not the same 
 
 The timeline's `graph` interpolation stores the union of authored frames with independent scalar cells. Missing axis keys use JSON null rather than a fabricated zero. Loaded graph tracks and the graph editor share a prepared sampler; the ordinary compiled clip remains the export boundary. No pipe grammar changes.
 
+Cut strips retain a separate source phase and fade window. Source playback can loop and run backwards while the envelope advances only once. A split uses a half-open left segment, so both layers never contribute the same sample twice.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.
