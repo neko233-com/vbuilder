@@ -21,6 +21,7 @@
 
 ```powershell
 ./build/bin/vbuilder --preset dragon --anim fly
+./build/bin/vbuilder --preset manta --anim swim
 ./build/bin/vbuilder --preset parrot --anim glide
 ./build/bin/vbuilder --preset deer --anim watch
 ./build/bin/vbuilder --preset cobra --anim strike --bones --time 0.36

@@ -117,6 +117,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 & .\build\bin\vbuilder-cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject # 长发、披风、飘絮同场，可继续改键
 & .\build\bin\vbuilder-cli anim creature list --json                      # 动物与可用动作
 & .\build\bin\vbuilder --preset dragon --anim fly                         # 桌面也可点顶栏爪印预览，Enter 创建
+& .\build\bin\vbuilder --preset manta --anim swim                        # 蝠鲼翼鳍逐段波动
 & .\build\bin\vbuilder --preset eagle --anim seize                       # 猛禽抓取，逐根飞羽可改
 & .\build\bin\vbuilder --preset wolf --anim howl                         # 四足动物：长嚎、潜行、奔跑、跳跃等
 & .\build\bin\vbuilder-cli anim creature dragon --motion fly -o build/fly.vproject # 可编辑西方龙

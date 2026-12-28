@@ -546,6 +546,8 @@ The optional desktop accepts a listed species as `--preset` and the short action
 
 The root joint `beast_<species>` selects a compatible preset family. Its built-in keys `beast_<species>_<action>` resolve on that rig only. Portable groups use independent identifiers such as `fauna_dragon/fly`. No new primitive or script-side I/O. See [examples](cli.md#rigged-creatures).
 
+The fish and cetacean rigs `shark`, `koi`, `dolphin`, `orca` contain `axial_00` … `_07`; `manta` extends through `_11` with paired `left_fin_00` … `_04` and `right_fin_00` … `_04`.
+
 The avian rigs `eagle`, `owl`, `raven`, `parrot` include `left_primary_00` … `_09`, `left_secondary_00` … `_11` (mirrored on the right), `fan_00` … `fan_10`, articulated wing joints, talons and bill.
 
 Four-legged mammals use `left_` / `right_` + `fore_` / `hind_` + `upper`, `lower`, `heel`, `paw`; e.g. `beast_horse_trot` has a `left_fore_paw` track. Actions are in place, not world trajectories.
