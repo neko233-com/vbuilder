@@ -704,6 +704,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ```powershell
 $cli = './build/bin/vbuilder-cli'
 & $cli anim creature list --json
+./build/bin/vbuilder --preset dragon --anim fly  # desktop preview, optional GUI build
 & $cli anim creature dragon --motion roar --size 4200 -o build/roar.vproject
 & $cli anim creature cobra --motion strike -o build/strike.glb
 & $cli anim creature snake -o build/serpent/motions.json

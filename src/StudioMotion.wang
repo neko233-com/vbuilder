@@ -13,7 +13,40 @@ import "GlbRig.wang" as writer;
 import "BvhMotion.wang" as bvh;
 import "GlbSkin.wang" as skin;
 import "Diagnostics.wang" as diag;
+import "Viewport.wang" as vp;
 import "FsUtil.wang" as files;
+
+// Sparklines display one real local channel, not the norm of mixed
+// translations and Euler angles. Scale displacement only for comparing
+// angular and linear excursions, never for the reported value.
+pub fn component(k:anim.Key,axis:int32) -> float64 {
+    if (axis==0) { return k.rx; } if (axis==1) { return k.ry; } if (axis==2) { return k.rz; }
+    if (axis==3) { return k.tx; } if (axis==4) { return k.ty; } return k.tz;
+}
+pub class Trace {
+    axis:int32; low:float64; high:float64; stride:int32;
+    pub fn value(v:float64) -> string {
+        let names=["X","Y","Z","ΔX","ΔY","ΔZ"]; var unit="°"; if (self.axis>=3) { unit=""; }
+        return names.Get(self.axis)+" "+ToString(Math.Round(v) as int64)+unit;
+    }
+}
+pub fn trace(row:anim.Track,height:float64) -> Trace {
+    let result=new Trace {axis:0,low:0,high:0,stride:1}; let n=row.keys.Len();
+    if (n==0) { return result; }
+    result.stride=(n+39)/40;
+    var best= -1.0;
+    for axis in 0..6 {
+        var high=component(row.keys.Last(),axis); var low=high; var i=0;
+        while (i<n) {
+            let v=component(row.keys.Get(i),axis);
+            high=Math.Max(high,v); low=Math.Min(low,v); i+=result.stride;
+        }
+        var score=high-low;
+        if (axis>=3) { score*=180/Math.Max(1e-6,height); }
+        if (score>best) { result.low=low; result.high=high; result.axis=axis; best=score; }
+    }
+    return result;
+}
 
 pub class Transport {
     playing: bool; last: int64; time: float64; speed: float64;
@@ -82,6 +115,23 @@ pub class Transport {
             self.weights.Push(rig.bind_weights(self.skeleton,m,bone));
         }
         self.refresh_library(store);
+    }
+
+    // The isolated template picker has its own pose cache and plays only
+    // candidate actions. Negative generations never alias the live document
+    // when both use the same GPU upload packet.
+    pub fn preview(parts:List<core.Mesh>,r:rig.Rig,clips:List<anim.Clip>) -> string {
+        if (clips.Len()==0 || r.skins.Len()!=parts.Len()) { return "No preview"; }
+        let next=binding.copy_for_parts(r,parts); if (next.error!="") { return next.error; }
+        self.skeleton=next.r; self.bound-=1; self.skin_revision+=1;
+        self.weights.Clear(); self.playback.Clear(); self.buffer.Clear();
+        for i in 0..parts.Len() {
+            let m=parts.Get(i);
+            self.weights.Push(rig.bind_weights(self.skeleton,m,rig.part_bone(self.skeleton,m.name,m)));
+        }
+        self.clips.Clear();
+        for i in 0..clips.Len() { self.clips.Push(anim.time_scale(clips.Get(i),1)); }
+        self.slot= -1; self.active=0; self.choose(0); self.playing=false; return "";
     }
 
     // Materialize the exact influences used on screen, including the
@@ -229,6 +279,40 @@ pub class Transport {
             +"     Z  "+ToString(Math.Round(k.rz) as int64)+"    deg";
     }
 
+    // Frame a sampled swept silhouette once per action, not every frame:
+    // a tail whipping out of the rest AABB must not induce camera pumping.
+    pub fn frame_action(parts:List<core.Mesh>,view:vp.View,width:int64,height:int64) {
+        view.fit();
+        if (width<96 || height<96 || parts.Len()!=self.weights.Len() || view.solo || self.clips.Len()==0) { return; }
+        let clip=self.clips.Get(self.active); let r=self.skeleton;
+        if (clip.duration<=0 || clip.tracks.Len()==0 || r.count()>1024) { return; }
+        let lens=vp.projection(parts,view,width as int32,height as int32,1);
+        let player=anim.sampler(r,clip); let pt=core.v3(0,0,0); let original=core.v3(0,0,0); let out=core.v3(0,0,0);
+        var left=1e15; var right= -1e15; var top=1e15; var bottom= -1e15;
+        var n=0;
+        for i in 0..parts.Len() { n+=parts.Get(i).vcount(); }
+        let stride=n/2600+1;
+        for f in 0..25 {
+            player.tick(r,clip,clip.duration*f as float64/24.0);
+            for i in 0..parts.Len() {
+                let m=parts.Get(i); let weights=self.weights.Get(i);
+                if (weights.Len()!=m.vcount()) { return; }
+                var index=0;
+                while (index<m.vcount()) {
+                    player.rest_point(r,m,index,-1,original);
+                    player.deform_point(weights.Get(index),original.x,original.y,original.z,pt);
+                    lens.project_into(pt.x,pt.y,pt.z,out);
+                    left=Math.Min(left,out.x); right=Math.Max(right,out.x);
+                    top=Math.Min(top,out.y); bottom=Math.Max(bottom,out.y); index+=stride;
+                }
+            }
+        }
+        let w=width as float64; let h=height as float64;
+        if (right<=left || bottom<=top) { return; }
+        let z=Math.Max(0.05,Math.Min(8,0.828*Math.Min(w/(right-left),h/(bottom-top))));
+        view.reframe(z,(w-left-right)*0.5*z,(0.98*h-top-bottom)*0.5*z);
+    }
+
     pub fn segments() -> List<core.V3> {
         let pairs: List<core.V3> = List.New();
         let world = anim.pose_worlds(self.skeleton,self.clips.Get(self.active),self.time);
@@ -334,8 +418,11 @@ pub class Transport {
     }
 }
 
-pub fn create() -> Transport {
-    return new Transport { playing: false, last: 0, time: 0, speed: 1, clips: anim.library(), active: 1,
+pub fn preview_transport() -> Transport {
+    return new Transport { playing: false, last: 0, time: 0, speed: 1, clips: List.New(), active: 0,
         skeleton: rig.humanoid(1800.0), weights: List.New(), skin_revision:0, bound: -1, failed_bind:-1, binding_digest:"", track: 0, show_rig: false, document:take.create(), slot:-1,
         resume_frame:0,resume_track:0,buffer:List.New(),playback:List.New(),point:core.v3(0,0,0) };
+}
+pub fn create() -> Transport {
+    let t=preview_transport(); t.clips=anim.library(); t.active=1; return t;
 }

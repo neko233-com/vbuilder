@@ -8,6 +8,8 @@ A second dispatch mode deforms one vertex per lane, using three affine rows per 
 
 ## Rigged creatures
 
+A desktop preview is a separate actor and playback cache, not a script mutation. Only accepting it populates the active scene. The CLI, preset and group use the same rig and clip builders.
+
 [Creature templates](cli.md#rigged-creatures) expand once to ordinary named `mesh_snapshot` parts, authored vertex weights, custom bones and a keyed take. No live dependency on the generator, network or a second scene evaluator. Timeline strips may reference matching family keys; converting the result to independent keys freezes it. A portable motion group normalizes translations using the rest span and shares the same single rescaling step as human retargeting.
 
 ## Motion identities

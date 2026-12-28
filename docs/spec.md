@@ -525,6 +525,8 @@ See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/
 
 ### Creatures
 
+The optional desktop accepts a listed species as `--preset` and the short action ID as `--anim`. The window reports the full key; the short form does not shadow a key on other skeletons. Without `--anim`, the first preset action is selected. See [desktop workflow](studio.md#动物工作台).
+
 `anim creature list --json` returns `vbuilder.creature/1` with `ok`, `fps`, and `creatures[]`. Each entry has `species`, default `span_mm` and `actions[]` with short `id`, exact strip `key`, duration in `frames` and `loop`. The last frame is the boundary of the interval. Generation returns the same schema with `species`, actual `span_mm`, `parts`, `vertices`, `triangles`, `bones`, `motions[]` and `output`. Projects add `project` and `frames`; GLBs add `channels` and `checked_vertices` from readback. Invalid input uses `E_CREATURE`.
 
 The root joint `beast_<species>` selects a compatible preset family. Its built-in keys `beast_<species>_<action>` resolve on that rig only. Portable groups use independent identifiers such as `fauna_dragon/fly`. No new primitive or script-side I/O. See [examples](cli.md#rigged-creatures).
