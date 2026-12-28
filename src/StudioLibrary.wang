@@ -1,0 +1,331 @@
+// Non-destructive animation browser. Catalog selection, preview clock and
+// import bytes are independent from the open take and the scene's transport.
+import "StudioMotion.wang" as motion;
+import "StudioPacks.wang" as packs;
+import "MotionGroups.wang" as groups;
+import "MotionRemote.wang" as transfer;
+import "MotionShelf.wang" as shelf;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "Anim.wang" as anim;
+
+pub class Entry {
+    key:string; name:string; group:string; tags:string; terms:string; slot:int32;
+    duration:float64; loop:bool; tracks:int32; rig_name:string; fps:float64;
+}
+pub class Bin { id:string; name:string; count:int32; }
+
+pub fn title(p:packs.Preferences,c:anim.Clip) -> string {
+    if (c.source=="vbuilder:builtin") { return p.named("clip",c.name); }
+    return shelf.title(p.packs,c);
+}
+fn next_group(store:packs.Store,id:string) -> string {
+    if (store.library.find(id)<0) { return id; }
+    var stem=id; if (stem.Len()>40) { stem=stem.Substr(0,40); }
+    var n=2;
+    while (store.library.find(stem+"_"+ToString(n))>=0) { n+=1; }
+    return stem+"_"+ToString(n);
+}
+fn tags_of(csv:string) -> json {
+    let result=Json.Array(); let items=csv.Replace("，",",").Split(",");
+    for i in 0..items.Len() {
+        let label=items.Get(i).Trim();
+        if (label!="") { Json.Push(result,Json.FromString(label)); }
+    }
+    return result;
+}
+
+pub class Field {
+    id:string; value:string; cursor:int32; anchor:int32;
+    pub fn set(s:string,highlight:bool) {
+        self.value=s; self.cursor=s.Len(); self.anchor=self.cursor;
+        if (highlight) { self.anchor=0; }
+    }
+    pub fn selected() -> string {
+        var a=self.anchor; var b=self.cursor; if (a>b) { a=self.cursor; b=self.anchor; }
+        if (a==b) { return self.value; }
+        return self.value.Substr(a,b-a);
+    }
+    pub fn edit(code:int64,ctrl:bool,shift:bool,input:string) -> bool {
+        let text=self.value; let n=text.Len();
+        if (ctrl && code==65) { self.cursor=n; self.anchor=0; return false; }
+        var a=self.anchor; var b=self.cursor;
+        if (a>b) { a=self.cursor; b=self.anchor; }
+        if (code==37 || code==39 || code==36 || code==35) {
+            if (code==36 || (ctrl && code==37)) { self.cursor=0; }
+            else if (code==35 || (ctrl && code==39)) { self.cursor=n; }
+            else if (code==37) {
+                if (!shift && a!=b) { self.cursor=a; }
+                else if (self.cursor>0) { self.cursor-=1; }
+            } else {
+                if (!shift && a!=b) { self.cursor=b; }
+                else if (self.cursor<n) { self.cursor+=1; }
+            }
+            if (!shift) { self.anchor=self.cursor; }
+            return false;
+        }
+        var paste=input.Replace("\r","").Replace("\n","").Replace("\t"," ");
+        if (code==8 || code==46) {
+            paste="";
+            if (a==b) {
+                if (code==8 && a>0) { a-=1; }
+                else if (code==46 && b<n) { b+=1; }
+            }
+        } else if (paste=="" || (ctrl && code!=86)) { return false; }
+        if (n-b+a+paste.Len()>2048) { return false; }
+        self.value=text.Substr(0,a)+paste+text.Substr(b,n-b);
+        self.cursor=a+paste.Len(); self.anchor=self.cursor;
+        return true;
+    }
+}
+
+pub class Browser {
+    mode:string; method:string; group:string; recent_group:string;
+    fields:List<Field>; focus:int32; notice:string; problem:bool; query:string;
+    rows:List<Entry>; bins:List<Bin>; matches:List<int32>; stars:List<string>;
+    chosen:int32; top:int32; group_top:int32; filter:int32; fit_only:bool;
+    sort:int32; backwards:bool; view:int32;
+    seconds:float64; last:int64; playing:bool;
+    input:transfer.Input; reviewed:groups.Group; review_slot:int32; preview:anim.Clip;
+    review_top:int32; digest:string; revision:int64; bind:int64; track:int32;
+    resume:bool; committed:bool;
+
+    pub fn bin(id:string) -> int32 {
+        for i in 0..self.bins.Len() { if (self.bins.Get(i).id==id) { return i; } }
+        return -1;
+    }
+    fn bucket(id:string,name:string,count:int32) {
+        self.bins.Push(new Bin {id:id,name:name,count:count});
+    }
+    pub fn field(id:string,value:string) {
+        self.fields.Push(new Field {id:id,value:value,cursor:value.Len(),anchor:value.Len()});
+    }
+    pub fn tab(index:int32) {
+        if (self.fields.Len()==0) { return; }
+        self.focus=(index+self.fields.Len())%self.fields.Len();
+        let f=self.fields.Get(self.focus); f.anchor=0; f.cursor=f.value.Len();
+    }
+    pub fn get(id:string) -> string {
+        for i in 0..self.fields.Len() { if (self.fields.Get(i).id==id) { return self.fields.Get(i).value.Trim(); } }
+        return "";
+    }
+    pub fn message(s:string,bad:bool) { self.notice=s; self.problem=bad; }
+    pub fn browse() {
+        self.mode="browse"; self.fields.Clear(); self.field("Search motions",self.query); self.focus=0;
+        self.input=transfer.fail(""); self.reviewed=groups.parse(""); self.digest="";
+        self.preview=anim.blank_clip("",1,false);
+        self.message("",false); self.last=0; self.playing=true;
+    }
+    pub fn open(p:packs.Preferences,t:motion.Transport) {
+        self.resume=t.playing; self.committed=false;
+        self.query=""; self.filter=0; self.group=""; self.group_top=0; self.browse();
+        self.stars.Clear();
+        let pins=files.read_text_record(p.packs.dir+"/motion-stars.txt");
+        if (pins.ok && pins.data.Len()<1048576) {
+            let lines=pins.data.Split("\n");
+            for i in 0..lines.Len() { let key=lines.Get(i).Trim(); if (key!="") { self.stars.Push(key); } }
+        }
+        self.index(p,t,t.clips.Get(t.active).name);
+    }
+    pub fn index(p:packs.Preferences,t:motion.Transport,select:string) {
+        self.revision=p.packs.revision; self.bind=t.bound; self.track=t.slot;
+        self.rows.Clear(); self.bins.Clear();
+        self.bucket("",p.tr("All"),0); self.bucket("*",p.tr("Favorites"),0);
+        self.bucket("builtin",p.tr("Built in"),0); self.bucket("custom",p.tr("Local clips"),0);
+        let slots:Map<string,int32> = Map.New();
+        for i in 0..t.clips.Len() {
+            let c=t.clips.Get(i); if (i==t.slot || c.name=="bind_pose") { continue; }
+            if (c.source.StartsWith("library:")) { slots.Set(c.name,i); continue; }
+            let group=shelf.group_of(c); let bucket=self.bins.Get(self.bin(group)); bucket.count+=1;
+            let label=title(p,c); let tags=c.tags.Join("  ");
+            var search=c.name+" "+group+" "+bucket.name+" "+label+" "+tags+" "+c.target;
+            if (c.loop) { search+=" loop 循环"; } else { search+=" once 单次"; }
+            for k in 0..c.tracks.Len() { search+=" "+c.tracks.Get(k).bone; }
+            var rate=30.0; if (c.fps_den>0 && c.fps_num>0) { rate=c.fps_num as float64/c.fps_den as float64; }
+            self.rows.Push(new Entry {key:c.name,name:label,group:group,tags:tags,terms:search.ToLower(),slot:i,
+                duration:c.duration,loop:c.loop,tracks:c.tracks.Len(),rig_name:c.target,fps:rate});
+        }
+        for i in 0..p.packs.library.groups.Len() {
+            let g=p.packs.library.groups.Get(i); self.bucket(g.id,g.name,g.items.Len());
+            for k in 0..g.items.Len() {
+                let m=g.items.Get(k); var slot= -1; if (slots.Has(m.key)) { slot=slots.Get(m.key); }
+                self.rows.Push(new Entry {key:m.key,name:m.name,group:g.id,tags:m.tags.Join("  "),terms:m.search,slot:slot,
+                    duration:m.duration,loop:m.loop,tracks:m.tracks.Len(),rig_name:m.rig,fps:m.num as float64/m.den as float64});
+            }
+        }
+        let all=self.bins.Get(0); all.count=self.rows.Len();
+        if (self.bin(self.group)<0) { self.group=""; }
+        self.find(select);
+    }
+    pub fn key() -> string {
+        if (self.chosen<0 || self.chosen>=self.matches.Len()) { return ""; }
+        return self.rows.Get(self.matches.Get(self.chosen)).key;
+    }
+    pub fn choose(i:int32) {
+        if (i<0 || i>=self.matches.Len()) { return; }
+        self.chosen=i; self.seconds=0; self.playing=true; self.last=0;
+    }
+    pub fn bookmark(p:packs.Preferences,key:string) {
+        if (key=="") { return; }
+        let out:List<string> = List.New();
+        for i in 0..self.stars.Len() { let id=self.stars.Get(i); if (id!=key) { out.Push(id); } }
+        if (!self.stars.Contains(key)) { out.Push(key); }
+        let path=p.packs.dir+"/motion-stars.txt"; files.ensure_parent(path);
+        let saved=Sys.FsWriteTextAtomic(files.to_fs_path(path),out.Join("\n")+"\n"); files.restore_cwd_root();
+        if (!j.flag(saved,"ok")) { self.message("Cannot save favorites",true); return; }
+        self.stars=out; self.find(self.key());
+    }
+    fn after(a:Entry,b:Entry) -> bool {
+        if (self.sort==1) { return a.duration>b.duration; }
+        if (self.sort==2) { return a.tracks>b.tracks; }
+        return false;
+    }
+    pub fn order(col:int32) {
+        if (self.sort!=col) { self.sort=col; self.backwards=false; }
+        else if (!self.backwards) { self.backwards=true; }
+        else { self.sort=0; self.backwards=false; }
+        self.find(self.key());
+    }
+    pub fn find(select:string) {
+        self.matches.Clear(); self.chosen= -1; self.top=0;
+        let star=self.bins.Get(1); star.count=0;
+        let query=self.query.Trim().ToLower();
+        for i in 0..self.rows.Len() {
+            let r=self.rows.Get(i); let fav=self.stars.Contains(r.key); if (fav) { star.count+=1; }
+            if (self.group=="*") { if (!fav) { continue; } }
+            else if (self.group!="" && self.group!=r.group) { continue; }
+            if ((self.fit_only && r.slot<0) || (self.filter==1 && !r.loop) || (self.filter==2 && r.loop)) { continue; }
+            if (query!="" && !groups.matches(r.terms,query)) { continue; }
+            self.matches.Push(i);
+        }
+        if (self.sort>0) {
+            // Stable bottom-up merge: never sort or renumber transport slots.
+            var stride=1; let n=self.matches.Len();
+            while (stride<n) {
+                let ordered:List<int32> = List.New(); var first=0;
+                while (first<n) {
+                    var lo=first; var hi=first+stride; var end=first+2*stride;
+                    let mid=hi; if (end>n) { end=n; }
+                    while (lo<mid && lo<n || hi<end) {
+                        var take_right=lo>=mid;
+                        if (!take_right && hi<end) {
+                            let a=self.rows.Get(self.matches.Get(lo)); let b=self.rows.Get(self.matches.Get(hi));
+                            take_right=self.after(a,b); if (self.backwards) { take_right=self.after(b,a); }
+                        }
+                        if (take_right) { ordered.Push(self.matches.Get(hi)); hi+=1; }
+                        else { ordered.Push(self.matches.Get(lo)); lo+=1; }
+                    }
+                    first+=2*stride;
+                }
+                self.matches=ordered; stride*=2;
+            }
+        }
+        self.choose(0);
+        for k in 0..self.matches.Len() {
+            if (self.rows.Get(self.matches.Get(k)).key==select) { self.choose(k); self.top=k-4; break; }
+        }
+    }
+    pub fn scope(group:string) {
+        self.group=group; self.message("",false); self.find(self.key());
+    }
+    pub fn edit(code:int64,ctrl:bool,shift:bool,text:string) {
+        if (self.fields.Len()==0) { return; }
+        if (code==9) { if (shift) { self.tab(self.focus-1); } else { self.tab(self.focus+1); } return; }
+        let f=self.fields.Get(self.focus);
+        if (!f.edit(code,ctrl,shift,text)) { return; }
+        self.message("",false);
+        if (self.mode=="browse") { self.query=f.value; self.find(self.key()); }
+    }
+    pub fn import_form() {
+        self.mode="source"; self.fields.Clear(); self.field("Motion source","");
+        self.field("Group alias",""); self.field("Git ref",""); self.field("Manifest path","");
+        self.method=""; self.message("",false); self.tab(0);
+    }
+    pub fn review(p:packs.Preferences,t:motion.Transport) -> bool {
+        var branch=""; var path="";
+        if (self.method=="git" || self.method=="") { branch=self.get("Git ref"); path=self.get("Manifest path"); }
+        self.input=transfer.fetch(p.packs.dir,self.get("Motion source"),self.method,branch,path);
+        if (self.input.error!="") { self.message(self.input.error,true); return false; }
+        self.reviewed=groups.parse(self.input.data);
+        if (self.reviewed.error!="") { self.message(self.reviewed.error,true); return false; }
+        self.digest=self.reviewed.sha;
+        self.mode="review"; self.review_top=0; self.message("",false);
+        self.sample(t,0); self.tab(1); return true;
+    }
+    pub fn sample(t:motion.Transport,i:int32) {
+        if (i<0 || i>=self.reviewed.items.Len()) { return; }
+        self.review_slot=i; self.last=0; self.seconds=0; self.playing=true;
+        let c=anim.group_clip(self.reviewed,self.reviewed.items.Get(i));
+        self.preview=anim.retarget(c,t.skeleton);
+    }
+    pub fn save_form(t:motion.Transport,label:string) {
+        self.mode="save"; self.fields.Clear(); self.message("",false);
+        var group=self.recent_group; if (group=="") { group="mine"; }
+        let c=t.clips.Get(t.active); var id=c.name;
+        if (id.Contains("/")) { id=id.Split("/").Get(1); }
+        else if (id.StartsWith("custom_")) { id=id.Substr(7,id.Len()-7); }
+        self.field("Group ID",group); self.field("Motion ID",id); self.field("Motion name",label);
+        self.field("Tags",c.tags.Join(", ")); self.tab(1);
+    }
+    pub fn share_form() {
+        self.mode="share"; self.fields.Clear(); self.message("",false);
+        self.field("Manifest path","motions.json"); self.tab(0);
+    }
+    pub fn commit(p:packs.Preferences,t:motion.Transport) -> bool {
+        if (self.mode=="source") {
+            if (!self.review(p,t)) { return false; }
+            let alias=self.fields.Get(1);
+            if (alias.value.Trim()=="") { alias.set(next_group(p.packs,self.reviewed.id),true); }
+            return true;
+        }
+        if (self.mode=="share") {
+            let exported=shelf.export_group(p.packs,self.group,self.get("Manifest path"));
+            if (exported.error!="") { self.message(exported.error,true); return false; }
+            self.browse(); self.message(exported.summary,false); return true;
+        }
+        var r=shelf.failure("Select an animation");
+        if (self.mode=="review") {
+            let id=self.get("Group alias");
+            if (!groups.valid_id(id)) { self.message("Invalid motion group ID",true); return false; }
+            if (p.packs.library.find(id)>=0) { self.message("Motion group already exists",true); return false; }
+            r=transfer.install(p.packs,self.input,id,self.digest,"",false);
+            if (r.error=="") { r.key=id+"/"+self.reviewed.items.Get(self.review_slot).id; }
+        } else if (self.mode=="save") {
+            let group=self.get("Group ID"); let id=self.get("Motion ID"); let label=self.get("Motion name");
+            if (!groups.valid_id(group)) { self.message("Invalid motion group ID",true); return false; }
+            if (!groups.slug(id)) { self.message("Invalid motion ID",true); return false; }
+            if (label=="") { self.message("Enter a motion name",true); return false; }
+            let tags=tags_of(self.get("Tags"));
+            r=shelf.add_clip(p.packs,group,id,label,tags,t.clips.Get(t.active),t.skeleton,false);
+            if (r.error=="") { self.recent_group=group; }
+        }
+        if (r.error!="") { self.message(r.error,true); return false; }
+        self.committed=true; t.refresh_library(p.packs);
+        self.query=""; self.group=groups.group_name(r.key); self.browse();
+        self.fit_only=false; self.filter=0; self.index(p,t,r.key);
+        self.group_top=self.bin(self.group)-3; self.message(r.key,false); return true;
+    }
+    pub fn tick(now:int64) -> bool {
+        if (!self.playing) { return false; }
+        var d=0.0;
+        if (self.mode=="browse" && self.key()!="") {
+            let entry=self.rows.Get(self.matches.Get(self.chosen));
+            if (entry.slot>=0) { d=entry.duration; }
+        } else if (self.mode=="review" && self.preview.tracks.Len()>0) { d=self.preview.duration; }
+        if (d<=0) { return false; }
+        if (self.last==0) { self.last=now; }
+        let elapsed=now-self.last;
+        if (elapsed<33) { return false; }
+        self.last=now; self.seconds+=Math.Min(elapsed as float64/1000.0,0.15);
+        if (self.seconds>d) { self.seconds=0; }
+        return true;
+    }
+}
+
+pub fn create() -> Browser {
+    return new Browser {mode:"browse",method:"",group:"",recent_group:"",focus:0,fields:List.New(),notice:"",problem:false,
+        rows:List.New(),bins:List.New(),matches:List.New(),stars:List.New(),chosen: -1,top:0,group_top:0,query:"",
+        filter:0,fit_only:false,sort:0,backwards:false,view:0,seconds:0,last:0,playing:false,input:transfer.fail(""),
+        reviewed:groups.parse(""),review_slot:0,preview:anim.blank_clip("",1,false),review_top:0,digest:"",
+        revision: -1,bind: -1,track: -1,resume:false,committed:false};
+}
