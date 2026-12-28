@@ -66,6 +66,7 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 The desktop uses a floating tool rail, scene-sampled glass and adjustable tint. In **Edit mesh → Modify**, reshape a single path with **Circle**, **Space evenly** or **Straighten**. The same operations are available through [agent plans](docs/agent.md#loop-tools). **Agent** copies a local context or read-only request; `vbuilder-cli gui --capture build/layout.bmp --json --ui-map` returns hit rectangles for that frame.
 
 The bottom workspace switch opens a UV island editor (unwrap, pick, transform, [UDIM packing](docs/uv-tools.md#udim), undo) and a rig inspector with pose and two-bone IK skin previews. These are focused built-ins, not full DCC or plug-in compatibility.
+In Weights, use Hammer (Agent `skin.hammer`) to rebuild damaged patches from healthy neighbors.
 
 ![Native layout](demo/screenshots/studio.png)
 

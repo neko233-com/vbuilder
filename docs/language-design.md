@@ -429,6 +429,8 @@ The optional `anchor_face` on `uv.stitch` selects a stationary island before any
 
 UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. Only corner coordinates persist. UV probes opt into tile bounds explicitly, never relaxing lightmap validation.
 
+Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity. Only the previous ring supplies samples, so input selection order and nearby unattached garments cannot affect the repair.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.

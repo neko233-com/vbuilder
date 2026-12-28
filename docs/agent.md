@@ -310,6 +310,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `skin.set` | `weights:["bone",fraction,...]`, or one such list per selected vertex in `rows`. 1..4 unique positive influences, normalized sum. |
 | `skin.paint` | Target `bone`, `value` in 0..1, `fallback` for reducing a rigid row. Retains the target slot and redistributes the remainder. |
 | `skin.smooth`, `skin.auto` | One-ring `strength` with optional `iterations`, or nearest segment weights with optional `slots`. |
+| `skin.hammer` | Repair a selected patch, e.g. `{"op":"skin.hammer","part":"coat","vertices":[8,9,10]}`. Starting at intact neighbors, average equal-weight contributions from the preceding topological ring, retaining four normalized influences per vertex. Only blend in selection falloff after reconstruction. Returns `detail.rings`. Rejects locked targets or any selected component without an outside neighbor. |
 | `skin.lock`, `skin.unlock` | Any selection; subsequent painting, transfer or fitting on a locked row fails, not silently skipped. |
 | `skin.transfer`, `skin.mirror` | Destination selection, optional `source` part, optional `map:[[from,to],...]`, mandatory matching `tolerance`. Transfer can give exact `source_vertices` instead of a tolerance. Mirror takes `axis` and optional `origin`. |
 | `skin.solve` | Explicit `vertices`, 1..4 candidate `bones`, `samples:[{frame,positions:[[x,y,z],...]}]` and `tolerance`. Constrained least squares over the weight simplex; rejects peak residual above tolerance. |

@@ -59,6 +59,7 @@
 原生桌面采用悬浮工具栏、实时背景采样和可调玻璃浓度。**编辑网格 → 修改** 支持成环、等距和拉直，与 [Agent 计划](docs/agent.md#loop-tools) 共用实现。点 **Agent** 可复制本地上下文或只读请求；`vbuilder-cli gui --capture build/layout.bmp --json --ui-map` 同时返回该帧控件位置。
 
 左下角切换 UV 岛编辑（展开、点选、变换、[UDIM 多格打包](docs/uv-tools.md#udim)、撤销）和骨架工作区（骨骼检查、姿势、双骨 IK 蒙皮预览）。这些是原生内置工具，不代表已兼容全部 DCC 功能或插件。
+权重工作区的「修复权重」（Agent `skin.hammer`）可从周围正常顶点向内重建成片坏点。
 
 ![深色工作区与角色视图](demo/screenshots/studio.png)
 

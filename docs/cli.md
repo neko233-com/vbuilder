@@ -17,6 +17,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[UDIM layout](uv-tools.md#udim)**: use `agent spec --json` → `uv_udim`, then pass the same `tiles` to `uv.pack` and `agent probe --uv`.
 
+**[Skin repair](agent.md)**: use `skin.hammer` in an `agent apply` plan for a damaged vertex patch with an intact boundary.
+
 **[Anchored UV sewing](agent.md#anchored-uv-sewing)**: inspect `agent spec --json` → `uv_stitch`, then use `agent apply --dry-run` with a pinned plan.
 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.
