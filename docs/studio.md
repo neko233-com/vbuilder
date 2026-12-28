@@ -1,5 +1,13 @@
 # 工作区、动作与扩展
 
+## 紧凑桌面
+
+默认以紧凑密度显示。1280 × 840 窗口中，顶部两栏共 65 px，场景树行高约 19 px。悬停显示名称和快捷键。要放大文字、图标和命中区可用 `vbuilder --ui-scale 1.25`。视口保持设备分辨率独立渲染，图标按最终尺寸重画，字体由系统按目标像素大小栅格化；并非缩放整张窗口截图。截图的 `ui_map` 返回物理像素坐标。
+
+- 场景树每行：点名称选物体，点 UV 小格直接打开其 UV 工作区（蓝色表示已有 UV），点色点选中名称、颜色、金属度和粗糙度都相同的材质部件。Shift 点名称连续多选仍可用。
+- 点列头三角形切换全列面数 / 顶点数。未选择对象时，属性栏按可用高度列出场景顶点数、三角面数、带 UV 件数和面数最多的部件；条长相对最大件，百分比为全场占比。点击直接定位。
+
+
 ## 关卡地编
 
 用 `vbuilder --workspace level` 进入，或在建模工作区右侧的「游戏 → 关卡地编」进入当前场景。无输入文件时默认生成 3×3 开顶房间及 175 cm 角色。「新建关卡」改用 3×3 空地板，并遵循文档切换保护。
@@ -257,7 +265,7 @@ $cli = './build/bin/vbuilder-cli'
 
 测试从 `StudioDefaults.chinese()` 提取全部 288 个英文消息键，在 0.875/1.0/1.25/1.5/2.0 多档缩放下验证全部标签无截断、无单词溢出；按钮/标签组按多档缩放打包验证零重叠；长句换行不超过 `hint_max_lines=4` 且行高预算一致；所有重点前景/背景对比度通过。
 
-**接入状态（本批已接线）**：`StudioUi` 创建时加载 `DesignTokens.at_scale(1.0)`，通过 `color_token()` 将 header/footer/panel/panel_alt/surface/accent/selection/warning/danger 等令牌实际用于标题栏、工具栏、侧栏、标签页、按钮、场景树和新增面板的绘制；`ui_scale_set(scale)`（`GuiApp --ui-scale N`，范围 0.5..4.0）重建缩放的排版/间距/布局视图，侧栏宽度、footer 高度和 viewport header 由缩放后的 `layout` 令牌驱动。`design_snapshot()` 暴露实际应用的 scale、颜色、侧栏/页脚尺寸与 label 字号。原生端 `StudioInk` 缓存系统字形，`GlassRaster` 在悬浮层下采样、模糊并混合背景；`glass_tint=100` 改用不透明底色。部分固定像素控件尚未按缩放后的排版角色自动重排，模糊半径和阴影仍由合成器实现控制。
+**接入状态（本批已接线）**：`StudioUi` 创建时加载 `DesignTokens.at_scale(1.0)`，通过 `color_token()` 将 header/footer/panel/panel_alt/surface/accent/selection/warning/danger 等令牌实际用于标题栏、工具栏、侧栏、标签页、按钮、场景树和新增面板的绘制；`ui_scale_set(scale)`（`GuiApp --ui-scale N`，范围 0.5..4.0）重建缩放的排版/间距/布局视图，原生窗口用未缩放的逻辑布局加统一像素网格，避免侧栏二次放大。`design_snapshot()` 暴露实际应用的 scale、颜色、侧栏/页脚尺寸与 label 字号。原生端 `StudioInk` 缓存系统字形，`GlassRaster` 在悬浮层下采样、模糊并混合背景；`glass_tint=100` 改用不透明底色。模糊半径和阴影仍由合成器实现控制。
 
 ## 过时能力说明更正（VB-050）
 
