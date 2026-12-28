@@ -50,27 +50,27 @@ fn same_mask(a:tl.Strip,b:tl.Strip) -> bool {
     for i in 0..a.mask.Len() { if (!b.mask.Contains(a.mask.Get(i))) { return false; } }
     return true;
 }
+fn lane_at(s:tl.Strip,rate:tl.Rate) -> Lane {
+    let first=tl.frame_at(s.start,rate); let length=tl.frame_at(s.duration,rate);
+    return new Lane {first:first,last:first+length,a:first+fade_in(s,rate),b:first+length-fade_out(s,rate),
+        offset:tl.frame_at(s.fade_start,rate),span:tl.frame_at(s.fade_span,rate),
+        rise:tl.frame_at(s.fade_in,rate),fall:tl.frame_at(s.fade_out,rate),weight:s.weight};
+}
 fn retime(row:json,s:tl.Strip,new_length:int32,rate:tl.Rate) -> json {
     let next=without(row,"fadeWindow");
-    let length=tl.frame_at(s.duration,rate);
-    let ratio=new_length as float64/length as float64;
-    // Proportionally stretch the original envelope, not just its visible
-    // remainder. This keeps an inherited half-fade from restarting at zero.
-    let start=Math.Round(tl.frame_at(s.fade_start,rate) as float64*ratio) as int32;
-    let window=clamp(Math.Round(tl.frame_at(s.fade_span,rate) as float64*ratio) as int32,start+new_length,3600);
-    let fade_a=clamp(Math.Round(tl.frame_at(s.fade_in,rate) as float64*ratio) as int32,0,window);
-    let fade_b=clamp(Math.Round(tl.frame_at(s.fade_out,rate) as float64*ratio) as int32,0,window-fade_a);
-    if (start!=0 || window!=new_length) {
+    let bar=lane_at(s,rate); let length=bar.last-bar.first;
+    bar.stretch(new_length);
+    if (bar.span>3600) { return Json.Null(); }
+    if (bar.offset!=0 || bar.span!=new_length) {
         let bounds=Json.Array();
-        Json.Push(bounds,Json.FromF64(tl.seconds_at(start,rate))); Json.Push(bounds,Json.FromF64(tl.seconds_at(window,rate)));
+        Json.Push(bounds,Json.FromF64(tl.seconds_at(bar.offset,rate))); Json.Push(bounds,Json.FromF64(tl.seconds_at(bar.span,rate)));
         Json.Set(next,"fadeWindow",bounds);
     }
     set_time(next,"duration",new_length,rate);
-    set_time(next,"fadeIn",fade_a,rate); set_time(next,"fadeOut",fade_b,rate);
-    Json.Set(next,"speed",Json.FromF64(s.speed/ratio));
+    set_time(next,"fadeIn",bar.rise,rate); set_time(next,"fadeOut",bar.fall,rate);
+    Json.Set(next,"speed",Json.FromF64(s.speed*length as float64/new_length as float64));
     return next;
 }
-
 pub class Desk {
     // Display state is local to the editor. All authored information lives in
     // the original JSON (including user metadata, markers, shapes and IK).
@@ -115,6 +115,30 @@ pub class Desk {
     }
     pub fn cancel() {
         self.drag=""; self.original=""; self.original_path=""; self.index= -1; self.delta=0;
+    }
+    pub fn x(frame:int32,left:int64,w:int64) -> int64 {
+        if (self.span<=0) { return left; }
+        return left+Math.Round((frame-self.start) as float64*w as float64/self.span as float64) as int64;
+    }
+    pub fn frame(x:int64,left:int64,w:int64) -> int32 {
+        if (w<1) { return self.start; }
+        return self.start+clamp(Math.Round((x-left) as float64*self.span as float64/w as float64) as int32,0,self.span);
+    }
+    pub fn lane(s:tl.Strip,idx:int32,rate:tl.Rate) -> Lane {
+        let bar=lane_at(s,rate); let length=bar.last-bar.first;
+        if (self.drag=="" || self.index!=idx || self.delta==0) { return bar; }
+        let d=self.delta;
+        if (self.drag=="move") { bar.first+=d; bar.last+=d; bar.a+=d; bar.b+=d; }
+        else if (self.drag=="left") { bar.first+=d; bar.offset+=d; }
+        else if (self.drag=="right") { bar.last+=d; }
+        else if (self.drag=="stretch") { bar.stretch(length+d); }
+        else {
+            if (self.drag=="fade_in") { bar.a+=d; }
+            if (self.drag=="fade_out") { bar.b+=d; }
+            bar.offset=0; bar.span=length; bar.rise=bar.a-bar.first; bar.fall=bar.last-bar.b;
+        }
+        bar.a=clamp(bar.a,bar.first,bar.last); bar.b=clamp(bar.b,bar.first,bar.last);
+        return bar;
     }
     fn reject(s:string) -> bool { self.notice=s; self.error=true; return false; }
     pub fn begin(t:motion.Transport,idx:int32,handle:string,x:int64) -> bool {
@@ -246,7 +270,9 @@ pub class Desk {
         } else if (op=="stretch") {
             let n=length+d;
             if (n<=0 || first+n>3600) { return self.reject("Invalid strip length"); }
-            row=retime(row,s,n,rate); extend(obj,seq,first+n);
+            row=retime(row,s,n,rate);
+            if (Json.Type(row)!="object") { return self.reject("Timeline exceeds 3600 frames"); }
+            extend(obj,seq,first+n);
         } else if (op=="reverse") {
             Json.Set(row,"reverse",Json.FromBool(!s.reverse));
         } else if (op=="repeat") {
@@ -258,12 +284,27 @@ pub class Desk {
             let next=clamp(Math.Round(s.weight*100) as int32+d,0,100);
             if (Math.Abs(s.weight-next as float64/100)<1e-8) { return self.reject("Weight is at the limit"); }
             Json.Set(row,"weight",Json.FromF64(next as float64/100));
-        } else if (op=="mask") {
+        } else if (op=="mask" || op=="branch") {
             if (root=="") { row=without(row,"mask"); }
             else {
-                let mask=branch(t.skeleton,root);
+                var mask=branch(t.skeleton,root);
                 if (Json.Len(mask)==0) { return self.reject("Unknown branch root"); }
-                Json.Set(row,"mask",mask);
+                if (op=="branch") {
+                    let remove=s.mask.Len()==0 || s.mask.Contains(root);
+                    let next=Json.Array();
+                    for i in 0..t.skeleton.count() {
+                        let name=t.skeleton.bones.Get(i).name;
+                        var active=s.mask.Len()==0 || s.mask.Contains(name);
+                        for k in 0..Json.Len(mask) {
+                            if (Json.AsString(j.row(mask,k))==name) { active=!remove; break; }
+                        }
+                        if (active) { Json.Push(next,Json.FromString(name)); }
+                    }
+                    if (Json.Len(next)==0) { return self.reject("Keep at least one bone"); }
+                    mask=next;
+                }
+                if (Json.Len(mask)==t.skeleton.count()) { row=without(row,"mask"); }
+                else { Json.Set(row,"mask",mask); }
             }
         } else if (op=="order") {
             let next=sel+d;
@@ -305,6 +346,28 @@ pub class Desk {
         if (index==Json.Len(rows)) { Json.Push(rows,row); } else { Json.Set(rows,j.at(index),row); }
         Json.Set(obj,"strips",rows);
         return self.commit(t,obj,index,cursor,store,automatic);
+    }
+}
+pub class Lane {
+    first:int32; last:int32; a:int32; b:int32; offset:int32; span:int32; rise:int32; fall:int32; weight:float64;
+    // Round visible handles relative to the trimmed boundaries. Scaling the
+    // envelope as one absolute time can move a handle by an extra frame.
+    pub fn stretch(n:int32) {
+        let old=self.last-self.first;
+        let k=n as float64/old as float64;
+        let tail=self.span-self.offset-old;
+        let start=Math.Round(self.offset as float64*k) as int32;
+        let end=Math.Round(tail as float64*k) as int32;
+        self.span=start+n+end; self.last=self.first+n;
+        self.rise=clamp(start+Math.Round((self.rise-self.offset) as float64*k) as int32,0,self.span);
+        self.fall=clamp(end+Math.Round((self.fall-tail) as float64*k) as int32,0,self.span-self.rise);
+        self.offset=start;
+        self.a=clamp(self.first+self.rise-start,self.first,self.last);
+        self.b=clamp(self.last-self.fall+end,self.first,self.last);
+    }
+    pub fn influence(frame:float64) -> float64 {
+        let t=frame-self.first as float64+self.offset as float64;
+        return tl.envelope(self.weight,Math.Max(0,Math.Min(self.span as float64,t)),self.span as float64,self.rise as float64,self.fall as float64);
     }
 }
 pub fn create() -> Desk {

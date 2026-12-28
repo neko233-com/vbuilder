@@ -87,6 +87,8 @@ $hero = 'examples/characters/lune.vbuilder'
 - `ik` 在有理帧率文档上会明确拒绝（`ik requires an integer fps`），整数 fps 的 IK 行为不变。
 - 诚实限制：未改动的 `TimelineCli`（`timeline check/sample/bake/render`）仍是旧的整数 `seq.fps` 接口，其中 BVH/FBX 写出与逐帧渲染以四舍五入后的整数 fps 近似有理帧率；GLB 动作通道使用归一化时间并保留精确 duration。精确有理帧率检查、采样、标记、循环闭帧与转换请用本节的模块 API / `anim fps-convert`；新原生测试覆盖了这些路径。
 
+在桌面[片段编排](studio.md#片段编排)中，拖动和属性面板共用同一份时间轴。裁剪与切分继承原相位和权重窗口，切口帧仅由右片段贡献。拉伸等比调整速度与淡入淡出，手柄相对裁剪边界取整。替换素材时保留开始、时长、权重、遮罩和渐变，以新素材的完整时长重新定速。交叉过渡由后片段逐步混入前片段，不对两条同时衰减。锁定、撤销、重做、磁盘冲突检查在提交时统一处理。
+
 ### 动作条 `strips`
 
 | 字段 | 含义 |
