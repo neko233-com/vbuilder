@@ -731,6 +731,8 @@ Choose a **new** path. Size is the longest rest-pose bounding-box extent in mill
 |---|---|
 | `snake`, `cobra` | slither, watch, coil, strike, flick |
 | `dragon` (four legs), `wyvern` (two) | fly, glide, walk, run, roar, breathe, land |
+| `spider` | crawl, skitter, sidestep, pounce, bite, threat, spin, watch |
+| `scorpion` | crawl, skitter, sidestep, sting, pinch, threat, watch |
 | `shark`, `dolphin`, `orca` | swim, burst, veer, dive, drift, roll, snap, breach |
 | `koi`, `manta` | swim, burst, veer, dive, drift, roll, forage |
 | `eagle`, `owl`, `raven`, `parrot` | fly, glide, bank, dive, takeoff, land, perch, call; also seize (eagle), scan (owl), peck (raven), dance (parrot) |

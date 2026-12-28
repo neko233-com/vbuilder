@@ -12,6 +12,8 @@ A second dispatch mode deforms one vertex per lane, using three affine rows per 
 
 ## Rigged creatures
 
+Arachnids alternate two groups of four feet. The solver uses shortest azimuth plus analytic elevation and bend angles in each leg plane. A counter-rotation keeps the tarsus vertical. The exported clip contains only ordinary joint keys.
+
 Aquatic clips use horizontal spinal curvature for fish, vertical curvature for whales and a wave with a spanwise phase delay for manta fins. These are authored kinematics, not a fluid simulation.
 
 Birds have independent primary, secondary and tail feathers. Rest-space pivots travel with their parent wing segments. The perch, takeoff, flight and landing clips meet at matching pose matrices.

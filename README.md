@@ -131,6 +131,7 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 & .\build\bin\vbuilder-cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject # editable hair, cape and fluff
 & .\build\bin\vbuilder-cli anim creature list --json                      # rigged species and their actions
 & .\build\bin\vbuilder --preset dragon --anim fly                         # desktop: paw button, then Enter
+& .\build\bin\vbuilder --preset spider --anim skitter                   # eight radial IK chains
 & .\build\bin\vbuilder --preset orca --anim breach                      # cetacean flukes and a keyed breach
 & .\build\bin\vbuilder --preset owl --anim scan                         # feathered flyers with articulated wing and tail fans
 & .\build\bin\vbuilder --preset wolf --anim howl                        # also fox, dog, cat, tiger, horse, deer, rabbit, bear
