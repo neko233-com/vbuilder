@@ -105,6 +105,8 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 ## 骨骼与动画（v0.3.0）
 
+[角色绑定](docs/agent.md)可用 `retarget_height` 保留模型单位下的动作参考身高，保存重开或增减骨骼不再按骨架半径改变动作库位移。
+
 任意场景都能在 CLI 内直接变成**带蒙皮、带动画的 glTF 角色**：骨架由一个数字（`--height`）生成，
 内置动画库开箱可用，动作可在人形骨架与兽人骨架之间重定向，导出的是真正的
 `JOINTS_0` / `WEIGHTS_0` / `inverseBindMatrices` + 每条 clip 一组动画采样器。

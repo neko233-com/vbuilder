@@ -4,6 +4,8 @@ Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `b
 
 ## Binding and morph host contract
 
+`vbuilder.binding/1` accepts optional numeric `retarget_height` in (0, 1e9] **model units**. It preserves reference height for retargeting library translations, not mesh scale. Omitted values retain the legacy maximum distance from the root head to a bone head or tail, with minimum 1e-6. It is not a pipe argument.
+
 [Shapes](morph.md) are optional in `vbuilder.binding/1` and `vbuilder.timeline/1`:
 a unique `(part,name)`, sparse XYZ offsets on original IDs, optional default and
 local joint drivers in a binding; frame/weight pairs in a timeline. Evaluate

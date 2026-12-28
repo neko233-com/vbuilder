@@ -341,6 +341,7 @@ Euclidean distance, `tolerance` and a `target` unless noted:
   `corner` and a UV target. A failed postcondition prevents publication.
 
 `vbuilder.binding/1` uses `unit`, `kind`, ordered `bones` and `skins`.
+An optional `retarget_height` in (0, 1e9] model units retains the reference height when the distance from root to furthest bone endpoint is not the intended stature. Legacy files without it use that distance (minimum 1e-6). Bone edits keep the reference scale.
 Each skin carries `part`, `geometry_sha256` (little-endian u32 vertex/triangle
 counts, f64 XYZ positions, u32 triangle indices), `rigid` or dense `rows`,
 and optional `locked` vertex IDs. A mismatched digest fails rather than

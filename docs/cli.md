@@ -41,6 +41,8 @@ Use `agent inspect` to acquire the complete revision before any exact edit. A pr
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.
 
+`agent spec` → `binding_options.retarget_height` documents optional reference height in model units. Keep this value when moving a binding between projects with the same units; it is not the export scale.
+
 [Shape edits](morph.md) use the Agent plan, not a new script dialect. Probe `--part NAME --shape NAME`;
 sample evaluated weights at `--frame N`. `delivery audit FILE.glb --max-morph-targets N --max-morph-bytes N`
 bounds per-primitive width and total decoded position/normal delta bytes.

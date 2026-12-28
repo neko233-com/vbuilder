@@ -33,7 +33,8 @@ while publication separately checks whole-film identity and first-frame evidence
 [Agent transactions](agent.md) preserve procedural source. Exact corrections append a pure
 `mesh_patch` operator, checking its upstream fingerprint before using any vertex IDs. A separate
 `vbuilder.binding/1` data document pins rest geometry and stores named joints, locks and four-slot
-weights. Mesh, bind and take are staged together and replayed before a new manifest becomes visible.
+weights. Its optional `retarget_height` decouples library translation scale from changes in bone extent.
+Mesh, bind and take are staged together and replayed before a new manifest becomes visible.
 No GUI, Python host, Blender installation or executable script is needed.
 
 [Loop reshaping](agent.md#loop-tools) resolves explicit vertex order or a single unbranched selection before writing positions. The desktop and headless editor share this code path. Studio's `--ui-map` describes presentation in pixels, never model coordinates; surface targets are not edit authority. The glass compositor is linked only by the native editor.

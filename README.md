@@ -421,6 +421,8 @@ Preview output conflicts with `project build FILE.vproject --dry-run --json`. [P
 
 ### Editing and delivery tools
 
+[Character bindings](docs/agent.md) can retain `retarget_height` in model units so that a saved rig or an added bone does not change library motion distances.
+
 Start with the [CLI workflow](docs/cli.md#planning-history-and-direct-editing). Use `project import --static` for editable OBJ/GLB/glTF snapshots; JSON glTF needs explicit BIN paths. [Assets](docs/assets.md) lists references. [Agent](docs/agent.md) covers scene operations, measurement, [rig editing](docs/rig-edit.md), [pose baking](docs/pose-constraints.md) and static export. [Studio](docs/studio.md) has command search, per-preset bindings and a pipeline stack. [View fusion](docs/view-tools.md), [offline viewport](docs/viewport.md), geometry diagnostics and [delivery](docs/delivery.md) do not certify an engine import. [Extension inspection](docs/extensions.md) and [reproduction packs](docs/repro.md) are opt-in.
 
 For tracked builds, use `project build P --job ID` and `project progress OUT_DIR ID`. [Cancellation and continuation](docs/project-flow.md) apply at source boundaries. [Proxy binding](docs/surface-bind.md), [face attributes](docs/face-attributes.md) and [geometry diagnostics](docs/geometry.md) have distinct topology requirements.
