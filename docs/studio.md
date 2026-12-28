@@ -25,6 +25,12 @@
 
 默认进入[露弥 · 星图](lune.md)，可从“物体”面板切换全身、肖像、背面或预览待机。若当前已选中部件，先点视口空白处。打开 Q 版是显式切换，不改变下次默认角色。露弥使用专用关节位置，不受通用人形身高参数影响。
 
+### 另存角色工程
+
+打开可编辑角色，在顶部点「人物文件夹」，回车即可用建议的新文件名。工程保存当前脚本、实际蒙皮（含锁定权重）、骨架与稳定关节 ID，以及已编辑或打开的时间轴。动作库中仅预览的素材不会变成新动作；先点「编辑此动作」再保存。姿势或 IK 尚未打键时先打键或重置。
+
+保存会重建并核对动作，再创建同名的 `.vbuilder`、`.binding.json`、可选 `.timeline.json`，最后写 `.vproject`。目录内文件同名或源版本过期时停止，不会覆盖。已有工程需另存到原目录以保留相对引用。成功后自动打开新版本，保留视角和当前帧，可直接交给 `vbuilder-cli agent inspect` 或 `timeline bake`。权重绘制后也可按 Ctrl+S 保存整套角色，不必单独导出再手工关联。
+
 ## 参考与动作编排
 
 **Reference** 打开独立 PNG，支持 Wipe、Ghost、Only、Off、Shift 拖动和 Shift 滚轮。先做[单帧评审](art-review.md)，未通过不继续。进入「动画」点「编辑此动作」或「新建空白动作」，拖到目标帧，调关节旋转或位移，按 Ctrl+S 保存，点「导出当前」生成单动作文件。需要拼接素材时用「新建序列」。片段叠加、自动关键帧、撤销重做、热加载、引擎检查机位见[时间轴](timeline.md)；手脚目标见[双骨 IK](ik.md)。
@@ -81,7 +87,7 @@
 
 顶部 Agent 按钮打开本地交接面板，不连接网络。点「复制上下文」或 Ctrl+C 复制当前状态；「复制请求」为可检查的已保存文件生成含文件路径的只读 inspect 请求，其余情况生成 spec。发送前自行核对内容。也可用 `--agent-panel` 打开，截图加 `--json --ui-map` 可得到[控件坐标与状态](agent.md#desktop-context)。
 
-显式验证编辑器时，在 PowerShell 7 执行 `./scripts/test-studio-window.ps1 -Scene layout,hover,dock,edit,rig,uv,library,action,graph,dope,strips,mask,sources,baked,save`。测试入口按控件标识查找中心并走桌面命中与快捷键处理，随后把同一编辑器状态交给正式原生窗口绘制和截图。`hover`、`dock`、`mask` 固定悬停坐标，其余截图不受真实鼠标位置影响。截图和设备回执在 `build/test-out/studio-window/`，不操作用户工程。不注入操作系统鼠标事件，也不把有截图等同于人工视觉检查。可选 `-Language en`。
+显式验证编辑器时，在 PowerShell 7 执行 `./scripts/test-studio-window.ps1 -Scene layout,hover,dock,edit,rig,uv,library,action,graph,dope,strips,mask,sources,baked,save,project,project-open`。测试入口按控件标识查找中心并走桌面命中与快捷键处理，随后把同一编辑器状态交给正式原生窗口绘制和截图。`hover`、`dock`、`mask` 固定悬停坐标，其余截图不受真实鼠标位置影响。截图和设备回执在 `build/test-out/studio-window/`，不操作用户工程。不注入操作系统鼠标事件，也不把有截图等同于人工视觉检查。可选 `-Language en`。
 
 ### UV 和骨架工作区
 
