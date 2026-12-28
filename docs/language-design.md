@@ -12,6 +12,8 @@ A second dispatch mode deforms one vertex per lane, using three affine rows per 
 
 ## Rigged creatures
 
+Birds have independent primary, secondary and tail feathers. Rest-space pivots travel with their parent wing segments. The perch, takeoff, flight and landing clips meet at matching pose matrices.
+
 Quadruped gaits reuse sagittal inverse kinematics with species-sized leg lengths and scapula travel. Contact advances at constant speed in place. Lift is zero at touchdown, and ears, jaw, tail and paws use ordinary independent tracks. An unmapped human clip is not an ear animation.
 
 A desktop preview is a separate actor and playback cache, not a script mutation. Only accepting it populates the active scene. The CLI, preset and group use the same rig and clip builders.
