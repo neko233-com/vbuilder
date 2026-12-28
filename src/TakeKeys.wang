@@ -1,0 +1,146 @@
+// Editable character actions use the same tracks as timeline bake.  Never pass a
+// retargeted library clip back through retarget: translations are in scene units.
+import "Anim.wang" as anim;
+import "Timeline.wang" as tl;
+import "Rig.wang" as rig;
+import "EditJson.wang" as j;
+
+fn row(t:float64, k:anim.Key, translation:bool) -> json {
+    let result=Json.Array();
+    Json.Push(result,Json.FromF64(t));
+    Json.Push(result,Json.FromF64(k.rx)); Json.Push(result,Json.FromF64(k.ry)); Json.Push(result,Json.FromF64(k.rz));
+    if (translation) {
+        Json.Push(result,Json.FromF64(k.tx)); Json.Push(result,Json.FromF64(k.ty)); Json.Push(result,Json.FromF64(k.tz));
+    }
+    return result;
+}
+
+// A normalized linear key between frames changes the slope on BOTH sides of
+// that interval. Keep the two neighbouring samples, not a rounded key. This
+// preserves every whole-frame pose without filling the graph with baked keys.
+fn make_track(c:anim.Clip,bone:rig.Bone,index:int32,blank:bool,rate:tl.Rate,last:int32) -> json {
+    let frames:List<int32> = List.New(); frames.Push(0);
+    var translation=bone.parent<0;
+    if (!blank) {
+        for i in 0..c.tracks.Len() {
+            let track=c.tracks.Get(i);
+            if (track.bone!=bone.name) { continue; }
+            for k in 0..track.keys.Len() {
+                let key=track.keys.Get(k);
+                if (key.tx!=0 || key.ty!=0 || key.tz!=0) { translation=true; }
+                let f=key.u*(last as float64);
+                let before=Math.Floor(f+1e-8) as int32; let after=Math.Ceil(f-1e-8) as int32;
+                if (before>frames.Get(frames.Len()-1) && before<last) { frames.Push(before); }
+                if (after>frames.Get(frames.Len()-1) && after<last) { frames.Push(after); }
+            }
+            if (c.loop && track.keys.Len()>1) {
+                let a=track.keys.Get(0); let b=track.keys.Get(track.keys.Len()-1);
+                if (a.rx!=b.rx || a.ry!=b.ry || a.rz!=b.rz || a.tx!=b.tx || a.ty!=b.ty || a.tz!=b.tz) {
+                    if (last-1>frames.Get(frames.Len()-1)) { frames.Push(last-1); }
+                }
+            }
+            break;
+        }
+    }
+    frames.Push(last);
+    let keys=Json.Array();
+    for k in 0..frames.Len() {
+        let f=frames.Get(k);
+        var pose=anim.rot_key(0,0,0,0);
+        if (!blank) {
+            var u=(f as float64)/(last as float64);
+            if (f==last && c.loop) { u=0; }
+            pose=anim.sample(c,bone.name,u*c.duration);
+        }
+        Json.Push(keys,row(tl.seconds_at(f,rate),pose,translation));
+    }
+    let out=Json.Object();
+    Json.Set(out,"bone",Json.FromString(bone.name));
+    Json.Set(out,"id",Json.FromString("vb_keys_"+ToString(index)));
+    Json.Set(out,"keys",keys); Json.Set(out,"curve",Json.FromString("linear"));
+    return out;
+}
+
+pub fn draft(c:anim.Clip,r:rig.Rig,blank:bool) -> string {
+    var rate=new tl.Rate { num:30,den:1 };
+    var last:int32=60; var name="new_action";
+    if (!blank) {
+        if (c.fps_num>0 && c.fps_den>0) { rate=new tl.Rate { num:c.fps_num,den:c.fps_den }; }
+        last=Math.Max(1,Math.Round(c.duration*rate.value())) as int32;
+        name=c.name.ToLower().Replace("-","_");
+        if (name.StartsWith("custom_")) { name=name.Substr(7,name.Len()-7); }
+        if (name.Len()>43) { name=name.Substr(0,43); }
+        name+="_edit";
+    }
+    if (last>3600 || r.count()>1024 || r.count()<1 || r.count()>1048576/(last+1)) { return ""; }
+    let doc=Json.Object(); let tracks=Json.Array();
+    Json.Set(doc,"schema",Json.FromString("vbuilder.timeline/1"));
+    Json.Set(doc,"name",Json.FromString(name));
+    Json.Set(doc,"fps",Json.Parse(tl.rate_json(rate)));
+    Json.Set(doc,"duration",Json.FromF64(tl.seconds_at(last,rate)));
+    Json.Set(doc,"loop",Json.FromBool(!blank && c.loop));
+    for i in 0..r.count() { Json.Push(tracks,make_track(c,r.bones.Get(i),i,blank,rate,last)); }
+    Json.Set(doc,"tracks",tracks);
+    return Json.Pretty(doc);
+}
+
+pub fn track_for(seq:tl.Sequence,bone:string) -> int32 {
+    for i in 0..seq.tracks.Len() {
+        let tr=seq.tracks.Get(i);
+        if (tr.bone==bone && tr.mode=="replace" && tr.id.StartsWith("vb_keys_")) { return i; }
+    }
+    return -1;
+}
+
+pub fn find(tr:tl.Curve,frame:int32) -> int32 {
+    for k in 0..tr.keys.Len() {
+        if (tr.keys.Get(k).u==frame as float64) { return k; }
+    }
+    return -1;
+}
+
+// Insert or replace one local XYZ key. A new key inherits the sampled rotation
+// and offset; a translation promotes the whole row to seven columns, once.
+pub fn put(doc:json,seq:tl.Sequence,ti:int32,frame:int32,pose:anim.Key,erase:bool) -> string {
+    if (ti<0 || ti>=seq.tracks.Len() || frame<0 || frame>seq.frames) { return "Choose a track and frame"; }
+    let tr=seq.tracks.Get(ti); let rate=tl.rate_of(seq);
+    let first=tr.keys.Get(0).u as int32; let last=tr.keys.Get(tr.keys.Len()-1).u as int32;
+    let linked=seq.clip.loop && first==0 && last==seq.frames;
+    var target=frame;
+    if (linked && target==last) { target=0; }
+    if (erase) {
+        if (find(tr,target)<0) { return "No local key on this frame"; }
+        if (tr.keys.Len()==1 || (linked && target==0)) { return "Keep the last key or loop seam"; }
+    }
+    let translation=tr.translate || pose.tx!=0 || pose.ty!=0 || pose.tz!=0;
+    let tracks=Json.Get(doc,"tracks"); let track=j.row(tracks,ti);
+    let keys=Json.Array(); var added=false;
+    for i in 0..tr.keys.Len() {
+        let k=tr.keys.Get(i); let f=k.u as int32;
+        if (!added && !erase && f>=target) {
+            Json.Push(keys,row(tl.seconds_at(target,rate),pose,translation)); added=true;
+        }
+        if (f==target) { continue; }
+        if (linked && target==0 && f==last) { Json.Push(keys,row(tl.seconds_at(f,rate),pose,translation)); }
+        else { Json.Push(keys,row(tl.seconds_at(f,rate),k,translation)); }
+    }
+    if (!added && !erase) { Json.Push(keys,row(tl.seconds_at(target,rate),pose,translation)); }
+    Json.Set(track,"keys",keys); Json.Set(tracks,j.at(ti),track); Json.Set(doc,"tracks",tracks);
+    return "";
+}
+
+pub fn adjust(doc:json,seq:tl.Sequence,ti:int32,frame:int32,op:string,delta:float64) -> string {
+    let tr=seq.tracks.Get(ti); var f=frame;
+    if (seq.clip.loop && f==seq.frames) { f=0; }
+    var pose=anim.rot_key(0,0,0,0);
+    if (f as float64>=tr.keys.Get(0).u && f as float64<=tr.keys.Get(tr.keys.Len()-1).u) {
+        pose=tl.layer_key(tr,f as float64);
+    }
+    if (op=="x") { pose.rx+=delta; }
+    if (op=="y") { pose.ry+=delta; }
+    if (op=="z") { pose.rz+=delta; }
+    if (op=="tx") { pose.tx+=delta; }
+    if (op=="ty") { pose.ty+=delta; }
+    if (op=="tz") { pose.tz+=delta; }
+    return put(doc,seq,ti,f,pose,op=="erase");
+}

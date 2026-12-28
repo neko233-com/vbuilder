@@ -27,7 +27,7 @@
 
 ## 参考与动作编排
 
-**Reference** 打开独立 PNG，支持 Wipe、Ghost、Only、Off、Shift 拖动和 Shift 滚轮。先做[单帧评审](art-review.md)，未通过不继续。Motion 的 **Timeline** 打开工程内或自选时间轴，**New take** 从动作库新建独立文件。片段叠加、自动关键帧、撤销重做、热加载、引擎检查机位见[时间轴](timeline.md)；手脚目标见[双骨 IK](ik.md)。
+**Reference** 打开独立 PNG，支持 Wipe、Ghost、Only、Off、Shift 拖动和 Shift 滚轮。先做[单帧评审](art-review.md)，未通过不继续。进入「动画」点「编辑此动作」或「新建空白动作」，拖到目标帧，调关节旋转或位移，按 Ctrl+S 保存，点「导出当前」生成单动作文件。需要拼接素材时用「新建序列」。片段叠加、自动关键帧、撤销重做、热加载、引擎检查机位见[时间轴](timeline.md)；手脚目标见[双骨 IK](ik.md)。
 
 ## 曲线、雕刻、权重、节点与渲染
 
