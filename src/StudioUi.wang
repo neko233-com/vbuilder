@@ -41,6 +41,8 @@ import "Binding.wang" as binding;
 import "PoseConstraints.wang" as constraints;
 import "MotionBlend.wang" as motionblend;
 import "Timeline.wang" as timeline;
+import "TakeKeys.wang" as direct;
+import "TakeIk.wang" as take_ik;
 import "QuadView.wang" as quad;
 import "ViewportCache.wang" as vcache;
 
@@ -135,6 +137,7 @@ pub class Studio {
     pose: rigedit.PoseSession; pose_ready: bool; pose_dragging: bool; pose_drag_x: int64; pose_drag_y: int64; pose_drag_bone: int32;
     rot_gizmo: handles.BoneRotationGizmo;
     ik: rigedit.IkSession; ik_ready: bool; ik_notice: string; ik_dragging: bool; ik_drag_x: int64; ik_drag_y: int64; ik_pick_id: string;
+    ik_frame:int32; ik_dirty:bool; animation_rig:bool;
     blend_doc: json; blend_loaded: bool; blend_state: string; blend_frame: int32; blend_elapsed: int32;
     blend_params: json; blend_triggers: json; blend_space: string; blend_time: float64;
     blend_notice: string; blend_last: json; blend_event_sel: int32; blend_interaction: string;
@@ -378,6 +381,7 @@ pub class Studio {
         return out;
     }
     pub fn apply_workspace(name:string) -> bool {
+        if (self.animation_rig && name!="animation" && !self.leave_animation_rig()) { return false; }
         var base=name;
         if (workshop.modes().Contains(name) || name=="level") { base="modeling"; }
         let err=ws.select_layout(self.layouts,base);
@@ -2259,6 +2263,34 @@ pub class Studio {
     }
     fn onion_overlay() {
         if (!self.onion_on || Json.Type(self.onion_data)!="object") { return; }
+        if (self.motion_ready()) {
+            self.refresh_onion_data();
+            // Draw two reference skeletons and the path of the active joint.
+            // A dot alone is invisible for a stationary root or head.
+            let t=self.transport;
+            for side in 0..2 {
+                var offset= -self.onion_before; var tint:int64=0x59cde4;
+                if (side==1) { offset=self.onion_after; tint=0xf2b365; }
+                if (offset==0) { continue; }
+                let when=timeline.seconds_at(t.frame_number()+offset,t.rate());
+                let c=t.clips.Get(t.active);
+                if (!c.loop && (when<0 || when>c.duration)) { continue; }
+                let world=anim.pose_worlds(t.skeleton,c,when); let pts:List<core.V3> = List.New();
+                for i in 0..t.skeleton.count() {
+                    let b=t.skeleton.bones.Get(i); let mat=anim.mat_at(world,i);
+                    pts.Push(rig.mat_apply(mat,core.v3(0,0,0)));
+                    pts.Push(rig.mat_apply(mat,core.vSub(b.tail,b.head)));
+                }
+                let projected=self.project_window(pts);
+                for i in 0..t.skeleton.count() {
+                    let a=projected.Get(2*i); let b=projected.Get(2*i+1);
+                    if (a.y<self.view_y as float64 || b.y<self.view_y as float64 ||
+                        a.y>self.view_y as float64+self.view_h as float64 || b.y>self.view_y as float64+self.view_h as float64 ||
+                        a.x<0 || b.x<0 || a.x>=self.view_w as float64 || b.x>=self.view_w as float64) { continue; }
+                    self.line(Math.Round(a.x) as int64,Math.Round(a.y) as int64,Math.Round(b.x) as int64,Math.Round(b.y) as int64,1,tint);
+                }
+            }
+        }
         let frames=Json.Get(self.onion_data,"frames");
         if (Json.Type(frames)!="array" || Json.Len(frames)==0) { return; }
         let before_c=self.color_token("accent_soft");
@@ -2579,6 +2611,10 @@ pub class Studio {
         if (!self.pose_ready) { self.reset_pose_session(); }
         let err=self.pose.select_name(name);
         if (err!="") { self.rig_notice=err; return false; }
+        if (self.animation_rig) {
+            let tracks=self.transport.document.seq.clip.tracks;
+            for i in 0..tracks.Len() { if (tracks.Get(i).bone==name) { self.transport.track=i; break; } }
+        }
         self.pose_gizmo_prepare();
         self.rig_notice=""; self.st.dirty=true; return true;
     }
@@ -2760,19 +2796,41 @@ pub class Studio {
     }
 
     fn replace_timeline_text(text:string,frame:int32) -> bool {
-        let seq=timeline.compile_with(text,self.transport.skeleton,self.prefs.packs);
-        if (!seq.ok) { self.rig_notice="Timeline: "+seq.error; return false; }
-        let old=self.transport.document.text;
-        if (self.transport.document.undo.Len()>=32) { self.transport.document.undo.Remove(0); }
-        self.transport.document.undo.Push(old);
-        self.transport.document.redo.Clear();
-        self.transport.document.text=text;
-        self.transport.document.seq=seq;
-        self.transport.document.notice="Timeline edited";
+        let doc=self.transport.document;
+        let automatic=self.animation_rig && self.st.autosave;
+        if (!doc.replace(text,self.transport.skeleton,self.prefs.packs,automatic)) {
+            self.rig_notice=doc.notice; return false;
+        }
         self.transport.present(true);
         self.transport.go(frame);
+        self.ik_frame= -1;
         self.st.dirty=true;
         return true;
+    }
+
+    // A direct action has a real XYZ row for each bone. Key the underlying
+    // channels in one transaction, not an invisible one-frame additive layer.
+    fn commit_action_pose(frame:int32) -> bool {
+        let t=self.transport; let doc=t.document; let seq=doc.seq; let data=Json.Parse(doc.text);
+        let f=take_ik.at_frame(seq,frame);
+        for i in 0..self.pose.r.count() {
+            let e=self.pose.rotation_euler(i);
+            let x=self.pose.tx.Get(i); let y=self.pose.ty.Get(i); let z=self.pose.tz.Get(i);
+            if (core.vLen(e)<1e-9 && x==0 && y==0 && z==0) { continue; }
+            let ti=doc.direct_track(self.pose.r.bones.Get(i).name);
+            if (ti<0) { self.rig_notice="Choose an editable action"; return false; }
+            let tr=seq.tracks.Get(ti);
+            var k=anim.rot_key(0,0,0,0);
+            if (f as float64>=tr.keys.Get(0).u && f as float64<=tr.keys.Get(tr.keys.Len()-1).u) {
+                k=timeline.layer_key(tr,f as float64);
+            }
+            let pose=anim.key(0,k.rx+e.x,k.ry+e.y,k.rz+e.z,k.tx+x,k.ty+y,k.tz+z);
+            let err=direct.put(data,seq,ti,f,pose,false);
+            if (err!="") { self.rig_notice=err; return false; }
+        }
+        if (!self.replace_timeline_text(Json.Pretty(data),frame)) { return false; }
+        self.pose.clear_all(); self.rot_gizmo.clear();
+        self.rig_notice="Pose keyed"; self.st.status=self.rig_notice; return true;
     }
 
     pub fn pose_commit() -> bool {
@@ -2782,11 +2840,12 @@ pub class Studio {
         }
         if (self.pose.delta_count()==0) { self.rig_notice="No pose edits to commit"; return false; }
         let frame=self.transport.frame_number();
+        if (self.transport.document.direct_track(self.transport.joint())>=0) { return self.commit_action_pose(frame); }
         let d=agent_doc.empty();
         d.r=rig.from_bones(self.transport.skeleton.kind,self.transport.skeleton.height,self.transport.skeleton.bones);
         for i in 0..self.st.parts.Len() { d.parts.Push(self.st.parts.Get(i).clone()); }
         let source_text=self.transport.document.text;
-        let seq=timeline.compile(source_text,d.r);
+        let seq=timeline.compile_with(source_text,d.r,self.prefs.packs);
         if (!seq.ok) { self.rig_notice="Timeline: "+seq.error; return false; }
         d.take_text=source_text; d.seq=seq; d.unit=self.st.unit; d.source=self.st.src;
         let data=Json.Parse(source_text);
@@ -2845,6 +2904,7 @@ pub class Studio {
     pub fn ik_begin() -> bool {
         self.ensure_ik_session();
         self.rig_mode="ik"; self.ik_notice=""; self.rig_notice="";
+        self.ik_frame= -1; self.ik_dirty=false;
         self.rot_gizmo.cancel(); self.pose_dragging=false; self.ik_dragging=false;
         self.st.dirty=true; return true;
     }
@@ -2858,7 +2918,37 @@ pub class Studio {
         self.ensure_ik_session();
         let err=self.ik.create(limb,weight);
         if (err!="") { self.ik_notice=err; return false; }
+        if (self.transport.on_timeline()) { self.ik_follow(self.ik.limb_index(limb)); }
         self.ik_notice=""; self.st.dirty=true; return true;
+    }
+
+    fn ik_follow(index:int32) {
+        let t=self.transport;
+        if (index<0 || index>=self.ik.chains.Len() || !t.on_timeline()) { return; }
+        let c=self.ik.chains.Get(index);
+        let f=take_ik.at_frame(t.document.seq,t.frame_number()); let at=timeline.seconds_at(f,t.rate());
+        let row=take_ik.chain(Json.Parse(t.document.text),c.root);
+        if (Json.Type(row)=="object") { c.pole=j.point(Json.Get(row,"pole")); }
+        let key=take_ik.sample(row,at);
+        if (Json.Type(key)=="array") {
+            c.target=core.v3(Json.AsF64(j.row(key,1)),Json.AsF64(j.row(key,2)),Json.AsF64(j.row(key,3)));
+            c.weight=Json.AsF64(j.row(key,4));
+        } else {
+            // Start at the animated hand/foot, not the rest pose.
+            let w=anim.pose_worlds(t.skeleton,t.document.seq.clip,at);
+            let end=t.skeleton.index_of(c.end); let mid=t.skeleton.index_of(c.mid); let root=t.skeleton.index_of(c.root);
+            if (end>=0 && mid>=0 && root>=0) {
+                let zero=core.v3(0,0,0);
+                c.target=rig.mat_apply(anim.mat_at(w,end),zero);
+                if (Json.Type(row)!="object") {
+                    let a=rig.mat_apply(anim.mat_at(w,root),zero); let b=rig.mat_apply(anim.mat_at(w,mid),zero);
+                    let axis=core.vNorm(core.vSub(c.target,a)); let ab=core.vSub(b,a);
+                    let normal=core.vSub(ab,core.vMul(axis,core.vDot(ab,axis)));
+                    if (core.vLen(normal)>0.00001) { c.pole=core.vAdd(b,core.vMul(core.vNorm(normal),core.vLen(ab)*0.5)); }
+                }
+            }
+        }
+        self.ik_frame=t.frame_number();
     }
 
     pub fn ik_create_default(limb:string) -> bool { return self.ik_create(limb,1.0); }
@@ -2883,21 +2973,21 @@ pub class Studio {
         self.ensure_ik_session();
         let err=self.ik.translate_handle(handle_id,dx,dy,dz);
         if (err!="") { self.ik_notice=err; return false; }
-        self.ik_pick_id=handle_id; self.ik_notice=""; self.st.dirty=true; return true;
+        self.ik_dirty=true; self.ik_pick_id=handle_id; self.ik_notice=""; self.st.dirty=true; return true;
     }
 
     pub fn ik_move_to(handle_id:string,pos:core.V3) -> bool {
         self.ensure_ik_session();
         let err=self.ik.move_handle(handle_id,pos);
         if (err!="") { self.ik_notice=err; return false; }
-        self.ik_pick_id=handle_id; self.ik_notice=""; self.st.dirty=true; return true;
+        self.ik_dirty=true; self.ik_pick_id=handle_id; self.ik_notice=""; self.st.dirty=true; return true;
     }
 
     pub fn ik_set_weight(limb:string,weight:float64) -> bool {
         self.ensure_ik_session();
         let err=self.ik.set_weight(limb,weight);
         if (err!="") { self.ik_notice=err; return false; }
-        self.ik_notice=""; self.st.dirty=true; return true;
+        self.ik_dirty=true; self.ik_notice=""; self.st.dirty=true; return true;
     }
 
     pub fn ik_handles() -> json {
@@ -2967,7 +3057,7 @@ pub class Studio {
         let delta=core.vAdd(core.vMul(right,mx),core.vMul(up,my));
         let err=self.ik.translate_handle(self.ik.selected,delta.x,delta.y,delta.z);
         if (err!="") { self.ik_notice=err; return false; }
-        self.ik_pick_id=self.ik.selected; self.ik_notice=""; self.st.dirty=true; return true;
+        self.ik_dirty=true; self.ik_pick_id=self.ik.selected; self.ik_notice=""; self.st.dirty=true; return true;
     }
 
     pub fn ik_rows() -> json {
@@ -2975,7 +3065,7 @@ pub class Studio {
         var fps=30; var frame=0;
         if (self.transport.clips.Len()>0) {
             fps=self.transport.fps();
-            if (self.transport.on_timeline()) { frame=self.transport.frame_number(); }
+            if (self.transport.on_timeline()) { frame=take_ik.at_frame(self.transport.document.seq,self.transport.frame_number()); }
         }
         return self.ik.ik_rows(fps,frame);
     }
@@ -2987,25 +3077,25 @@ pub class Studio {
         }
         let frame=self.transport.frame_number();
         let data=Json.Parse(self.transport.document.text);
-        let new_rows=self.ik_rows();
-        let roots:List<string> = List.New();
-        for i in 0..Json.Len(new_rows) { roots.Push(j.text(j.row(new_rows,i),"root")); }
-        let merged=Json.Array();
-        if (Json.Has(data,"ik")) {
-            let old=Json.Get(data,"ik");
-            if (Json.Type(old)=="array") {
-                for i in 0..Json.Len(old) {
-                    let row=j.row(old,i);
-                    if (!roots.Contains(j.text(row,"root"))) { Json.Push(merged,Json.Parse(Json.Stringify(row))); }
-                }
-            }
-        }
-        for i in 0..Json.Len(new_rows) { Json.Push(merged,Json.Parse(Json.Stringify(j.row(new_rows,i)))); }
-        Json.Set(data,"ik",merged);
+        if (self.transport.rate().den!=1) { self.ik_notice="IK needs an integer frame rate"; return false; }
+        let err=take_ik.merge(data,self.ik_rows(),self.transport.rate());
+        if (err!="") { self.ik_notice=err; return false; }
         let text=Json.Pretty(data)+"\n";
         let ok=self.replace_timeline_text(text,frame);
-        if (ok) { self.ik_notice="IK rows applied"; } else { self.ik_notice=self.rig_notice; }
+        if (ok) { self.ik_dirty=false; self.ik_notice="IK rows applied"; self.st.status=self.ik_notice; }
+        else { self.ik_notice=self.rig_notice; }
         return ok;
+    }
+
+    pub fn erase_ik_key() -> bool {
+        let t=self.transport; let index=self.ik.limb_index(self.ik_selected_limb());
+        if (index<0 || !t.on_timeline()) { return false; }
+        let data=Json.Parse(t.document.text); let frame=t.frame_number();
+        if (!take_ik.erase(data,self.ik.chains.Get(index).root,take_ik.at_frame(t.document.seq,frame),t.rate())) {
+            self.ik_notice="No IK key on this frame"; return false;
+        }
+        if (!self.replace_timeline_text(Json.Pretty(data),frame)) { self.ik_notice=self.rig_notice; return false; }
+        self.ik_dirty=false; self.ik_notice="IK key removed"; return true;
     }
 
     fn timeline_agent_doc() -> agent_doc.Document {
@@ -3013,7 +3103,7 @@ pub class Studio {
         d.r=rig.from_bones(self.transport.skeleton.kind,self.transport.skeleton.height,self.transport.skeleton.bones);
         for i in 0..self.st.parts.Len() { d.parts.Push(self.st.parts.Get(i).clone()); }
         let source_text=self.transport.document.text;
-        let seq=timeline.compile(source_text,d.r);
+        let seq=timeline.compile_with(source_text,d.r,self.prefs.packs);
         d.take_text=source_text; d.seq=seq; d.unit=self.st.unit; d.source=self.st.src;
         return d;
     }
@@ -3965,6 +4055,7 @@ pub class Studio {
     }
 
     fn can_change_scene() -> bool {
+        if (!self.may_leave_frame()) { return false; }
         if (self.transport.document.pending()) {
             self.st.status="Save this timeline before switching";
             if (self.transport.document.path=="") { self.action_dialog(false); }
@@ -3986,7 +4077,7 @@ pub class Studio {
             if (self.tab(tabs.Get(i),129+i*65,5,65,self.st.workspace == tabs.Get(i))) {
                 if (i==1) { self.apply_workspace("animation"); }
                 else if (i==0 && self.workspace_preset=="animation") { self.apply_workspace("modeling"); }
-                else { self.st.workspace=tabs.Get(i); }
+                else if (self.leave_animation_rig()) { self.st.workspace=tabs.Get(i); }
                 self.st.focus_code = false; self.st.dirty = true;
                 self.layout(self.w,self.h);
             }
@@ -4079,12 +4170,72 @@ pub class Studio {
         }
     }
 
+    fn rig_changed() -> bool {
+        if (!self.animation_rig) { return false; }
+        return (self.rig_mode=="pose" && self.pose.delta_count()>0) || (self.rig_mode=="ik" && self.ik_dirty);
+    }
+
+    fn may_leave_frame() -> bool {
+        if (!self.rig_changed()) { return true; }
+        self.st.status="Key or reset this preview first"; return false;
+    }
+    fn leave_animation_rig() -> bool {
+        if (!self.animation_rig) { return true; }
+        if (!self.may_leave_frame()) { return false; }
+        self.rig_stop(); self.animation_rig=false; self.st.dirty=true; return true;
+    }
+
+    pub fn animation_tool(mode:string) -> bool {
+        let t=self.transport; let st=self.st;
+        if (!self.motion_ready() || !t.on_timeline() || !self.leave_animation_rig()) { return false; }
+        t.go(t.frame_number()); self.game_view=false; st.dirty=true;
+        if (mode=="keys") { return true; }
+        if (mode=="pose" || mode=="ik") {
+            if (self.rig_generation!=st.generation) {
+                self.rig_has_edit=false; self.pose_ready=false; self.ik_ready=false; self.bone_scroll=0;
+            }
+            self.animation_rig=true; self.rig_generation=st.generation;
+            if (mode=="pose") { self.pose_begin(); self.pose_gizmo_prepare(); st.status="Choose a bone and drag to rotate"; }
+            else { self.ik_ready=false; self.ik_begin(); st.status="Choose a limb, drag the gold target"; }
+            return true;
+        }
+        if (mode=="graph" || mode=="dope_sheet") {
+            if (self.curve_take_base!=t.document.text && self.curve_undo.Len()==0) {
+                if (!self.motion_curve_from_take()) { st.status=self.motion_notice; return false; }
+            }
+        }
+        if (!self.motion_open(mode)) { st.status=self.motion_notice; return false; }
+        self.click=false; return true;
+    }
+
+    fn animation_toolbar() {
+        let st=self.st;
+        let ids=["keys","pose","ik","graph","dope_sheet","take"];
+        let labels=["Transforms","Pose","IK","Graph","Dope sheet","Clip strips"];
+        let step=bound(((self.view_w-20)/7) as int32,46,101);
+        for i in 0..ids.Len() {
+            let id=ids.Get(i);
+            let active=(self.animation_rig && self.rig_mode==id) || (!self.animation_rig && i==0);
+            if (self.segment(labels.Get(i),10+i*step,52,step-3,active) && !active) { self.animation_tool(id); }
+        }
+        if (self.segment("Onion skin",10+6*step,52,step-3,self.onion_on)) {
+            self.motion_onion_set(!self.onion_on,4,4);
+            if (self.onion_on) { st.status="Blue is earlier, gold is later"; }
+        }
+        if (self.view_w>7*step+156) {
+            if (self.segment("Fit",self.view_w-139,52,58,false)) { st.view.fit(); st.dirty=true; }
+            if (self.segment("Grid",self.view_w-78,52,68,st.view.grid)) { st.view.grid=!st.view.grid; st.dirty=true; }
+        }
+    }
     fn toolbar() {
         let v = self.st.view;
         let width = self.view_w;
         self.rect(0,46,self.w,1,0x303c52);
         self.rect(0,47,width,self.view_y-47,self.color_token("panel_alt"));
         self.rect(0,self.view_y-1,width,1,0x313f56);
+        if (width>=384 && self.motion_ready() && self.transport.on_timeline() && !self.overlay.visible() && !self.engine_view()) {
+            self.animation_toolbar(); return;
+        }
         if (self.work_active() && !self.overlay.visible()) { self.work_bar(); return; }
         if (self.uv_panel_active() && !self.overlay.visible()) {
             self.icon("mesh",16,55,21,0x94ceff);
@@ -5280,8 +5431,26 @@ pub class Studio {
             clip=self.pose.preview_clip(self.pose_base_clip(),self.pose_base_time());
         } else if (self.rig_mode=="ik" && self.ik_ready && self.ik.chains.Len()>0) {
             if (t.on_timeline()) {
+                if (self.animation_rig && !self.ik_dirty) { return false; }
                 let base=rigedit.pose_from(t.skeleton);
-                clip=base.preview_clip(self.pose_base_clip(),self.pose_base_time());
+                // Do not blend influence twice when re-keying an existing target.
+                let data=Json.Parse(t.document.text); let old=Json.Get(data,"ik");
+                var source=self.pose_base_clip();
+                if (Json.Len(old)>0) {
+                    let rows=Json.Array();
+                    for i in 0..Json.Len(old) {
+                        let row=j.row(old,i); var active=false;
+                        for k in 0..self.ik.chains.Len() {
+                            if (self.ik.chains.Get(k).root==j.text(row,"root")) { active=true; break; }
+                        }
+                        if (!active) { Json.Push(rows,row); }
+                    }
+                    Json.Set(data,"ik",rows);
+                    let original=timeline.compile_with(Json.Stringify(data),t.skeleton,self.prefs.packs);
+                    if (!original.ok) { self.ik_notice=original.error; return false; }
+                    source=original.clip;
+                }
+                clip=base.preview_clip(source,self.pose_base_time());
             }
             let solved=two.solve(self.ik.ik_rows(1,0),t.skeleton,clip,1,1);
             if (solved.error!="") { self.ik_notice=solved.error; return false; }
@@ -5297,7 +5466,10 @@ pub class Studio {
         let left=x+15; let w=self.side-30; let half=(w-8)/2;
         self.rect(x,47,self.side,39,self.color_token("panel_alt"));
         self.icon("mesh",x+15,55,22,0x98daff);
-        self.letter(p.tr("Rig workspace"),x+44,52,w-44,28,0xe6f2ff,-4);
+        if (self.animation_rig) {
+            self.letter(p.tr("Animation pose")+"   ·   "+ToString(t.frame_number())+" "+p.tr("frames"),x+44,52,w-115,28,0xe6f2ff,-4);
+            if (self.button("Done",left+w-75,52,75,false)) { self.leave_animation_rig(); return; }
+        } else { self.letter(p.tr("Rig workspace"),x+44,52,w-44,28,0xe6f2ff,-4); }
         if (!self.panel_visible("rig_panel")) { return; }
         if (self.rig_generation!=st.generation) {
             self.bone_scroll=0;
@@ -5317,18 +5489,24 @@ pub class Studio {
         }
         let r=t.skeleton; let n=r.count();
         self.letter(ToString(n)+" "+p.tr("joints")+"   /   "+p.tr(r.kind),left,100,w,24,0xa5c9ec,-4);
-        let modes=["off","edit","pose","ik"]; let labels=["Rest","Bones","Pose","IK"];
-        self.plate("round",left-3,136,w+6,34,17,0x0f1727);
-        for i in 0..4 {
-            let mode=modes.Get(i);
-            if (self.segment(labels.Get(i),left+72*i,139,70,self.rig_mode==mode) && self.rig_mode!=mode) {
-                self.rig_stop(); self.activate("select");
-                if (mode=="edit") { self.rig_edit_begin(); }
-                if (mode=="pose") {
-                    if (!self.pose_ready) { self.pose_begin(); } else { self.rig_mode="pose"; }
-                    self.pose_gizmo_prepare();
+        if (self.animation_rig) {
+            var hint="Choose a bone and drag to rotate";
+            if (self.rig_mode=="ik") { hint="Choose a limb, drag the gold target"; }
+            self.letter(p.tr(hint),left,137,w,32,0xc8d7ee,-5);
+        } else {
+            let modes=["off","edit","pose","ik"]; let labels=["Rest","Bones","Pose","IK"];
+            self.plate("round",left-3,136,w+6,34,17,0x0f1727);
+            for i in 0..4 {
+                let mode=modes.Get(i);
+                if (self.segment(labels.Get(i),left+72*i,139,70,self.rig_mode==mode) && self.rig_mode!=mode) {
+                    self.rig_stop(); self.activate("select");
+                    if (mode=="edit") { self.rig_edit_begin(); }
+                    if (mode=="pose") {
+                        if (!self.pose_ready) { self.pose_begin(); } else { self.rig_mode="pose"; }
+                        self.pose_gizmo_prepare();
+                    }
+                    if (mode=="ik") { self.ik_begin(); }
                 }
-                if (mode=="ik") { self.ik_begin(); }
             }
         }
         if (self.rig_mode=="off") {
@@ -5361,12 +5539,19 @@ pub class Studio {
                 if (self.button("Clear bone",left,365,half,false)) { self.pose_clear_bone(); }
                 if (self.button("Clear pose",left+half+8,365,half,false)) { self.pose_clear(); }
                 if (t.on_timeline() && self.button("Key pose",left,409,w,true)) { self.pose_commit(); }
+                if (!t.on_timeline() && self.button("Create action from pose",left,409,w,true)) {
+                    if (self.start_action(false) && self.pose.delta_count()>0) { self.pose_commit(); }
+                    return;
+                }
             } else {
                 var parent="—"; if (b.parent>=0) { parent=p.named("bone",r.bones.Get(b.parent).name); }
                 self.letter(p.tr("Parent")+"    "+parent,left,241,w,24,0xc5d6ee,0);
                 self.letter(p.tr("Length")+"    "+ToString(core.vLen(core.vSub(b.tail,b.head)))+" "+st.unit,left,270,w,24,0xc5d6ee,0);
             }
         } else if (self.rig_mode=="ik") {
+            if (t.on_timeline() && !self.ik_dirty && self.ik_frame!=t.frame_number()) {
+                for i in 0..self.ik.chains.Len() { self.ik_follow(i); }
+            }
             let limbs=["left_arm","right_arm","left_leg","right_leg"];
             let titles=["Left arm","Right arm","Left leg","Right leg"];
             for i in 0..4 {
@@ -5378,7 +5563,10 @@ pub class Studio {
             }
             let limb=self.ik_selected_limb(); let index=self.ik.limb_index(limb);
             if (index>=0) {
-                self.letter(self.ik.selected,left,267,w,24,0xb8d6fb,0);
+                let chain=self.ik.chains.Get(index);
+                var pos=chain.target; if (self.ik.selected.EndsWith("_pole")) { pos=chain.pole; }
+                let coords="X "+ToString(Math.Round(pos.x*10)/10.0)+"    Y "+ToString(Math.Round(pos.y*10)/10.0)+"    Z "+ToString(Math.Round(pos.z*10)/10.0);
+                self.letter(coords,left,267,w,24,0xb8d6fb,-1);
                 let target="ik_"+limb+"_target"; let pole="ik_"+limb+"_pole";
                 if (self.segment("Target",left,301,half,self.ik.selected==target)) { self.ik_select(target); }
                 if (self.segment("Pole",left+half+8,301,half,self.ik.selected==pole)) { self.ik_select(pole); }
@@ -5390,11 +5578,30 @@ pub class Studio {
                         self.ik_set_weight(limb,v);
                     }
                 }
-                if (self.button("Remove IK",left,384,half,false)) { self.ik_delete(limb); }
+                if (self.control_label("Remove IK",p.tr("Hide handle"),"",left,384,half,false,false)) {
+                    self.ik_delete(limb); if (self.ik.chains.Len()==0) { self.ik_dirty=false; }
+                    return;
+                }
                 if (t.on_timeline() && self.ik.chains.Len()>0 && self.button("Key IK",left+half+8,384,half,true)) { self.ik_apply_timeline(); }
+                if (!t.on_timeline() && self.button("Edit a copy",left+half+8,384,half,true)) {
+                    if (self.start_action(false)) { self.ik_apply_timeline(); }
+                    return;
+                }
+                if (t.on_timeline() && self.h>=585) {
+                    if (self.button("Reset handle",left,492,half,false)) {
+                        self.ik_dirty=false;
+                        for k in 0..self.ik.chains.Len() { self.ik_follow(k); }
+                        self.ik_notice=""; self.st.dirty=true;
+                    }
+                    if (self.button("Erase IK key",left+half+8,492,half,false)) { self.erase_ik_key(); }
+                    if (self.h>=630) {
+                        self.letter(p.tr("Pole applies to the whole chain"),left,536,w,24,0xb8cce6,-5);
+                    }
+                }
             }
         }
         var hint="Preview only"; if (t.on_timeline()) { hint="Timeline"; }
+        if (self.rig_changed()) { hint="Key or reset this preview first"; }
         if (self.rig_notice!="") { hint=self.rig_notice; }
         if (self.ik_notice!="") { hint=self.ik_notice; }
         var base:int64=453;
@@ -6466,7 +6673,10 @@ pub class Studio {
     }
 
     pub fn uv_panel_active() -> bool { return self.workspace_preset=="uv" && self.st.workspace=="Layout"; }
-    fn rig_panel_active() -> bool { return self.workspace_preset=="rig" && self.st.workspace=="Layout"; }
+    fn rig_panel_active() -> bool {
+        if (self.animation_rig && self.motion_ready() && self.transport.on_timeline()) { return true; }
+        return self.workspace_preset=="rig" && self.st.workspace=="Layout";
+    }
 
     fn meter(x: int64, y: int64, label: string, value: float64) {
         self.text(label,x,y,82,0xb0bbc9,0x28282c);
@@ -6930,6 +7140,7 @@ pub class Studio {
 
     fn bake_selection(single: bool) {
         let st = self.st;
+        if (!self.may_leave_frame()) { return; }
         if (!self.motion_ready()) { st.status = "Bind a humanoid in Motion before baking"; return; }
         let blocked=art.gate(st.review_path,st.src);
         if (blocked!="") { st.status=blocked; return; }
@@ -6986,6 +7197,7 @@ pub class Studio {
 
     pub fn timeline_action(action:string,path:string) -> bool {
         let t=self.transport; let doc=t.document;
+        if (!self.may_leave_frame()) { return false; }
         var ok=false;
         if (action=="save" && path=="" && doc.seq.ok) { self.action_dialog(false); return false; }
         if (action=="save") { ok=doc.save_as(path); }
@@ -7010,18 +7222,21 @@ pub class Studio {
 
     pub fn poll_timeline() {
         let t=self.transport;
+        if (self.rig_changed()) { return; }
         if (t.document.poll(t.skeleton,self.prefs.packs)) {
+            self.ik_frame= -1;
             t.present(t.on_timeline()); self.st.status=t.document.notice; self.st.dirty=true;
         }
     }
 
     pub fn revise(op:string, delta:float64) -> bool {
         let t=self.transport; let doc=t.document;
+        if (!self.may_leave_frame()) { return false; }
         if (!self.motion_ready() || (!t.on_timeline() && op!="append")) { return false; }
         let frame=t.frame_number();
         let ok=doc.edit(op,delta,t.joint(),frame,t.clips.Get(t.active),t.skeleton,self.prefs.packs,self.st.autosave);
         if (ok) {
-            t.present(true); t.go(frame);
+            t.present(true); t.go(frame); self.ik_frame= -1;
             if ((op=="append" || op=="slip") && doc.selected<doc.seq.strips.Len()) {
                 t.seek(doc.seq.strips.Get(doc.selected).start);
             }
@@ -7393,6 +7608,16 @@ pub class Studio {
             self.text("Choose a character to preview skeletal animation.",16,y+34,self.view_w-30,0xb8b8c4,0x1b1b1e);
             return;
         }
+        if (self.rig_changed()) {
+            t.playing=false; self.scrubbing=false;
+            self.letter(self.prefs.tr("Key or reset this preview first"),16,y+7,self.view_w-32,30,0xffce8b,-4);
+            if (expanded) {
+                let span=self.view_w-44;
+                let head=22+Math.Round((span as float64)*t.time/t.document.seq.clip.duration) as int64;
+                self.click=false; self.sequence_lanes(y,span,head);
+            }
+            return;
+        }
         let c = t.clips.Get(t.active);
         var label = "Play"; if (t.playing) { label = "Pause"; }
         if (self.button("-1f",16,y+8,46,false)) { t.go(t.frame_number()-1); st.dirty = true; }
@@ -7459,11 +7684,15 @@ pub class Studio {
         if (!self.engine_view() && !self.overlay.visible()) {
             if (self.work_active()) { self.work_overlay(); self.layout_switch(); }
             else if (self.uv_panel_active()) { self.uv_workspace_overlay(); self.layout_switch(); }
-            else if (self.rig_panel_active()) { self.gizmo(); self.layout_switch(); }
+            else if (self.rig_panel_active()) {
+                self.gizmo();
+                if (!self.animation_rig) { self.layout_switch(); }
+                else if (self.onion_on) { self.onion_overlay(); }
+            }
             else {
                 if (self.level_active()) { self.level_outline(); }
                 self.quad_overlay(); self.component_overlay(); self.gizmo(); self.handles(); self.tools();
-                if (self.onion_on) { self.onion_overlay(); }
+                if (self.onion_on && self.motion_ready()) { self.onion_overlay(); }
             }
         }
         self.reference_bar();
@@ -7478,6 +7707,7 @@ pub class Studio {
             let x = self.view_w;
             self.rect(x,47,self.side,self.h-76,self.color_token("panel"));
             if (st.workspace == "Script") { self.script_panel(x); }
+            else if (st.workspace == "Motion" && self.animation_rig && self.rig_panel_active()) { self.rig_side_panel(x); }
             else if (st.workspace == "Motion") { self.clips_panel(x); }
             else if (self.work_active()) { self.work_side(x); }
             else if (self.level_active()) { self.level_side(x); }
@@ -7510,7 +7740,7 @@ pub class Studio {
         }
         if (st.workspace == "Motion") {
             if (self.panel_visible("timeline") || self.workspace_preset=="animation") { self.timeline(); }
-            if (self.motion_ready() && self.transport.show_rig && !self.engine_view()) { self.rig_overlay(); }
+            if (self.motion_ready() && self.transport.show_rig && !self.animation_rig && !self.engine_view()) { self.rig_overlay(); }
         }
         if (!self.engine_view() && !self.uv_panel_active() && !self.overlay.visible()) {
             if (self.rig_mode=="edit") { self.rig_edit_overlay(); }
@@ -7875,7 +8105,8 @@ pub class Studio {
             return;
         }
         if (code==27 && self.boolean_op!="") { self.boolean_op=""; st.status="Ready"; return; }
-        if (code == 27) { st.focus_code = false; st.workspace = "Layout"; self.tool = "select"; st.dirty = true; return; }
+        if (code==27 && self.animation_rig) { self.leave_animation_rig(); return; }
+        if (code == 27) { st.focus_code = false; self.apply_workspace("modeling"); self.tool = "select"; st.dirty = true; return; }
         let a = self.prefs.action(defaults.chord(code,ctrl,shift));
         let typing = st.focus_code && st.workspace == "Script" && st.model_path == "";
         if (typing && !ctrl && (code < 112 || code > 123)) {
@@ -7905,6 +8136,7 @@ pub class Studio {
         if (a == "open" && self.can_change_scene()) { self.path = ""; self.dialog = "Open"; return; }
         if (a == "new" && self.can_change_scene()) { self.path = ""; self.dialog = "New project"; return; }
         if (a=="save_as" && self.motion_ready() && self.transport.on_timeline()) {
+            if (!self.may_leave_frame()) { return; }
             self.action_dialog(false); return;
         }
         if (a=="save_as" && Json.Has(st.blend_info,"source_sha256")) {
@@ -7932,6 +8164,7 @@ pub class Studio {
         if (a == "duplicate") { st.add_object("duplicate"); return; }
         let t = self.transport;
         if (self.motion_ready()) {
+            if ((a=="play" || a=="prev_frame" || a=="next_frame") && !self.may_leave_frame()) { return; }
             if (a == "play") { t.toggle(); st.dirty = true; return; }
             if (a == "bones") { self.game_view=false; t.show_rig = !t.show_rig; st.dirty = true; return; }
             if (a == "prev_frame" || a == "next_frame") {
@@ -7939,6 +8172,7 @@ pub class Studio {
                 t.go(t.frame_number()+step); st.dirty = true; return;
             }
             if (a == "prev_clip" || a == "next_clip") {
+                if (!self.leave_animation_rig()) { return; }
                 var delta: int32 = 1; if (a == "prev_clip") { delta = -1; }
                 t.choose(t.active+delta); t.playing = true; self.page = -1; self.group = -1; self.query = "";
                 st.dirty = true; return;
@@ -7964,9 +8198,10 @@ pub class Studio {
         else if (a == "isolate" && v.selected >= 0) { v.solo = !v.solo; v.fit(); }
         else if (a == "wire" || a == "material" || a == "solid" || a == "studio") { v.mode = a; }
         else if (a == "motion") { self.apply_workspace("animation"); }
-        else if (a == "script") { st.workspace = "Script"; }
+        else if (a == "script") { if (self.leave_animation_rig()) { st.workspace = "Script"; } }
         else if (a == "layout") { self.apply_workspace("modeling"); }
         else if (a == "focus") {
+            if (!self.leave_animation_rig()) { return; }
             if (st.workspace == "Focus") { st.workspace = "Layout"; } else { st.workspace = "Focus"; }
         }
         else if (a == "shade") {
@@ -8007,6 +8242,7 @@ pub fn create() -> Studio {
         pose: rigedit.pose_empty(), pose_ready: false, pose_dragging: false, pose_drag_x: 0, pose_drag_y: 0, pose_drag_bone: -1,
         rot_gizmo: handles.rotation_gizmo(),
         ik: rigedit.ik_empty(), ik_ready: false, ik_notice: "", ik_dragging: false, ik_drag_x: 0, ik_drag_y: 0, ik_pick_id: "",
+        ik_frame: -1, ik_dirty:false,animation_rig:false,
         blend_doc: Json.Null(), blend_loaded: false, blend_state: "", blend_frame: 0, blend_elapsed: 0,
         blend_params: Json.Object(), blend_triggers: Json.Array(), blend_space: "", blend_time: 0.0,
         blend_notice: "", blend_last: Json.Object(), blend_event_sel: -1, blend_interaction: "",

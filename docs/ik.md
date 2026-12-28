@@ -54,6 +54,10 @@ $model = 'examples/characters/lune.vbuilder'
 
 ## 桌面目标与极向手柄（K03）
 
+在「动画」选一个可编辑动作，定位到目标帧，点顶部 **IK**，选左臂、右臂、左腿或右腿。拖金色目标点决定手脚位置，绿色极向点决定肘膝弯向。调权重，点「写入 IK」记录当前打开的控制点。换帧后重复操作即可插值。对同一帧再写入只更新这一帧的目标与权重，不会覆盖其他帧；极向作用于整条链。循环末帧对应首帧。IK 目前要求整数帧率。
+
+「关闭控制点」只关掉当前手柄，不删除已经写入的键。「删除此帧 IK」删除所选链的当前键；删掉最后一键后移除该链。未写入的手柄改动可用「还原全部」放弃，未写入前禁止换帧、保存或导出。点「完成」回到同一帧。
+
 `StudioUi` 与 `RigEditor.IkSession` 提供桌面双骨 IK 手柄状态，不改变既有时间轴文件格式：
 
 - 入口：`ik_begin/ik_end` 进入 IK 模式；`ik_create(limb, weight)` / `ik_create_default` 创建角色肢体链，支持 `left_arm/right_arm/left_leg/right_leg` 及别名 `left_hand/left_foot/left_elbow/left_knee/right_*`，自动映射到 `upper_arm→lower_arm→hand` 或 `upper_leg→lower_leg→foot`。每链生成两个把手：`ik_<limb>_target`（手/脚目标）与 `ik_<limb>_pole`（肘/膝极向），字段含 `role`（hand/elbow/foot/knee）、`root/mid/end`、位置、权重与屏幕坐标。

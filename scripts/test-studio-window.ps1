@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$WangExe = '',
-    [ValidateSet('uv','action','save')][string[]]$Scene = @('uv','action','save'),
+    [ValidateSet('uv','action','save','pose','ik','graph','dope','strips','onion')][string[]]$Scene = @('uv','action','save'),
     [ValidateSet('zh-CN','en')][string]$Language = 'zh-CN',
     [switch]$SkipBuild
 )
