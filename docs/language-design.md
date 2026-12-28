@@ -6,6 +6,10 @@ Studio sends the same projected triangles used by the software viewport into a b
 
 A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
 
+## Preview shading is not surface authoring
+
+The cel preview carries view-space normals in the existing raster color channels. After visibility is known, a CPU pass maps normals to light bands and uses depth and part IDs for tinted contours, before selection overlays. IDs, depth and skin weights stay intact. The windowless PNG path shares this pass and the studio renderer's camera fit. It uses 2×2 sampling on tiles up to 1.6 million pixels with neither side over 2048; larger tiles use native resolution to bound memory. The option is never serialized to a project or glTF. An artist who needs an actual runtime cel material must author it separately.
+
 ## Secondary motion
 
 [Dynamics](cli.md#secondary-motion) consumes a **posed** actor. A CPU solver samples the drivers at ≥120 Hz in metres, projects distance, shear, bending and contact constraints, then converts guide positions and transported frames back to local keys. Looping shots crossfade two simulation cycles and reproject; time uses the exact rational frame rate. Hair follows tapered guide chains, cloth uses a four-weight control grid. Seeded airborne pieces use independent gust paths with root motion removed, not the cloth solver. The GPU can skin these results without knowing the recipe. Body capsules and point self-contact do not provide triangle-level continuous collision detection. Existing authored body tracks and strip references remain intact unless the user asks for another action.

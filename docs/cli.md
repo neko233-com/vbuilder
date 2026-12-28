@@ -223,6 +223,7 @@ must not contain blank lines — prefer a file or `--script` for multi-line scri
 | `--size WxH` | `1200x900` | Preview resolution. |
 | `--width N`, `--height N` | int | Preview resolution; used alongside or instead of `--size WxH`. |
 | `--view` | `iso` | One of `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad`. Invalid value exits 2; never silently falls back. |
+| `--shading` | `studio` | PNG only: `studio` preserves legacy shading, `cel` uses banded light, tinted contours and material highlights. Does not bake a style into the mesh. |
 | `--preview` | bool | Sets size `400x300`; requires `--render PATH.png` else exit 2. |
 | `--ascii` | bool | ASCII output for STL/PLY. |
 | `--format glb\|gltf\|fbx\|dae\|usda\|obj\|stl\|ply` | — | Override output format from extension inference; unsupported formats like `3mf` exit 2. |
@@ -269,7 +270,7 @@ Stage element fields:
 | `--size WxH`, `--width N`, `--height N` | Preview resolution for the dumped quad PNG. |
 | `--view` | One of `iso`, `front`, `back`, `left`, `right`, `top`, `bottom`, `quad`. |
 
-`trace` rejects `--render`, `--preview`, `--full`, `--quiet`/`-q`, `--ascii`, `--format`,
+`trace` rejects `--render`, `--shading`, `--preview`, `--full`, `--quiet`/`-q`, `--ascii`, `--format`,
 `--export-scale`, `--trace` with exit 2 (unknown/unsupported flag); do not pass them to
 `trace`.
 
@@ -342,6 +343,7 @@ one `-o` is required (exit 2 otherwise).
 | `--json` | Emit report JSON. |
 | `--size WxH` | Preview resolution for `.png`. |
 | `--view V` | Preview view. |
+| `--shading studio` or `--shading cel` | PNGs only. A GLB written in the same invocation retains the original PBR materials. |
 | `--format glb\|gltf\|fbx\|dae\|usda\|obj\|stl\|ply` | Format override. |
 | `--set k=v` | Binding override. |
 | `--export-scale F` | Export scale override. |
@@ -355,7 +357,7 @@ vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|w
          [--lang ID] [--keymap ID] [--preferences] [--tool select|move|rotate|scale]
          [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
          [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
-         [--shading studio|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
+         [--shading studio|cel|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
          [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|level|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
          [--quad] [--no-quad] [--pane front|side|top|perspective] [--quad-maximize PANE] [--quad-restore]
          [--quad-bookmark NAME] [--quad-bookmark-restore NAME] [--viewport-cache] [--no-viewport-cache] [--no-viewport-gpu]
@@ -371,6 +373,15 @@ vbuilder-cli run TRUSTED.wang [eval options]
 Desktop single-view rasterization prefers GPU unless `--no-viewport-gpu` is set. Capture JSON `viewport_gpu` reports the actual last backend, fallback reason, GPU frame count and submitted faces/tile references. Read `viewport_gpu.skinning` separately for animation and rig previews. Top-level `backend` describes window presentation only. [Limits](studio.md#gpu-viewport).
 
 Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part with `--select NAME`), or `--workspace rig` for bone inspection, pose and four-limb IK previews. See the [desktop workflows](studio.md).
+
+### Cel preview without changing an export
+
+```powershell
+vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading cel --render build/cel.png -o build/hero.glb
+vbuilder-cli convert build/hero.glb --view iso --shading cel -o build/turn.png
+```
+
+For comparison, render the same source again with `--shading studio`, the same view and size, and a different PNG path. MCP `render` also accepts `"shading":"cel"`. In the editor use the **Cel** viewport segment or cycle with the default **Z** binding. Choose **Studio** to return. This is a live material-color approximation, not the texture-graph viewport, a baked outline shell or a guarantee of the downstream engine's lighting. Existing authored material extensions are not stripped. Headless PNGs use software rasterization; desktop GPU visibility and the CPU ink pass are separate.
 
 ### Settings and data packs
 
