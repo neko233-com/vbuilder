@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory,Position=0)][string]$Scene,
     [ValidateSet('Headless','Gui')][string]$Mode='Headless',
     [string]$Patch, [string]$Publish, [string]$Focus, [string]$Views, [string]$Previous,
-    [ValidateSet('None','Overlay','Front')][string]$Image='None',
+    [ValidateSet('None','Overlay','Front','Back','Left','Right','Iso','Quad')][string]$Image='None',
+    [ValidateSet('Studio','Cel')][string]$Shading='Studio',
     [string]$Binary, [string]$Editor, [string]$WangExe=$env:WANG_EXE
 )
 $ErrorActionPreference='Stop'
@@ -24,9 +25,10 @@ if ($Mode -eq 'Gui') {
     $path=(Resolve-Path -LiteralPath $Scene).Path
     if ($path.Contains('"')) { throw 'Invalid editor path' }
     # Explicit interactive window; return the terminal to the headless worker.
-    Start-Process -FilePath $app -ArgumentList ('"'+$path+'"') -WorkingDirectory $PWD.Path
+    Start-Process -FilePath $app -ArgumentList ('"'+$path+'" --shading '+$Shading.ToLowerInvariant()) -WorkingDirectory $PWD.Path
     return
 }
+if ($Shading -eq 'Cel' -and $Image -in 'None','Overlay') { throw 'Choose a shaded -Image such as Front; measurements and overlays have no style.' }
 if (!$WangExe) { $WangExe='../wang/target/release/wang'+$(if ($IsWindows) {'.exe'} else {''}) }
 $w=(Resolve-Path -LiteralPath $WangExe).Path
 $cli=Resolve-Tool $Binary 'vbuilder-cli'
@@ -40,5 +42,5 @@ function Project-File([string]$Path) {
 }
 $inputs=@((Project-File $Scene),(Project-File $Patch),(Project-File $Publish),("focus="+$Focus),(Project-File $Views),$Image.ToLowerInvariant(),(Project-File $Previous))
 New-Item -ItemType Directory -Path $folder | Out-Null
-& $w run "$PSScriptRoot/loop.wang" -- $cli $folder @inputs
+& $w run "$PSScriptRoot/loop.wang" -- $cli $folder @inputs $Shading.ToLowerInvariant()
 if ($LASTEXITCODE) { throw "Character loop stopped. Check $folder" }

@@ -53,12 +53,34 @@ $done | Select-Object published,entry,rev,after_sha256
 
 提交时用相同输入选项（如显式 -Views），无需重复出图。助手重新试算，核对入口、工程内容、原文摘要、候选摘要与参考指纹，再由 CLI 在源文件写锁下复核内容并写入，读回确认。下一轮从磁盘新基线开始。已绑定工程使用 agent inspect、agent apply --dry-run 与新工程交付流程，不用独立脚本绕开绑定保护。改动会使旧评审失效。工程文件、时间轴和素材不是一次多文件事务；跨文件修改另走工程版本流程。
 
+## 赛璐璐预览
+
+参考图为动漫风格时，优先检查头发高光、面部阴影、虹膜和衣层边缘。保留原材质。下面只看一张工作图；有候选时同时传 `-Patch $edit`。只需要轮廓、几何或提交时不要传图片和着色选项。
+
+```powershell
+$look = & $loop $scene -Image Front -Shading Cel | ConvertFrom-Json
+$look.image
+```
+
+- 单图可选 Front、Back、Left、Right、Iso；Quad 为正、右、顶、斜的拼图，不是标定三视图。Overlay 是数据视图，不能叠加风格。普通工作图默认 Studio。对照时只改 Shading，核对 after_sha256 一致。旧 CLI 不支持 Cel 时应升级，不要把普通预览当成赛璐璐。
+- 这条路径按分件底色、材质参数与语义名称区分皮肤、发丝、眼睛、织物和金属，用深度和部件边界描线。角色分件用清楚的名称（如 face、hair、iris），不要把高光或影线涂死到源贴图。它不是贴图、透明混合及目标引擎光照的完整复现。
+- 如果 Studio 和 Cel 都露出裙摆黑斑，先用侧面查衣壳是否相交。优先调内衬的局部深度而不是把内衬和外裙涂成同色。回到[材质与返修](revision.md)。
+- 有权交付静态模型时，可用同一份已验收源同时渲染赛璐璐 PNG 和导出原始材质 GLB。提前检查新文件名；正式绑定和评审工程仍走自己的交付门禁。
+
+```powershell
+vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading cel --render build/look.png -o build/hero.glb
+vbuilder-cli inspect build/hero.glb --json
+```
+
+只导出模型时省略 `--render` 和 `--shading`。已有材质里明确写入的参数不会被开关清除。可用同版 CLI 对相同源分别导出两次，比较 Get-FileHash；风格不应改变 GLB。
+
 ## Gui：人看，Agent 仍无头
 
 **仅用户明确要编辑器时**使用。没有窗口才执行；已打开就保持现有视角。-Editor 可指定已构建的 vbuilder 桌面程序，不能拿它替换 -Binary。不要加 --no-reload 或 --capture。
 
 ```powershell
 & $loop $scene -Mode Gui
+# 也可在首次启动时加 -Shading Cel。已有窗口点 Cel / Studio 切换，不重启。
 # 人留在当前工程；Agent 继续使用上面的默认模式。
 ```
 

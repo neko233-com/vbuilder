@@ -30,6 +30,10 @@ try {
     $edit | ConvertTo-Json -Depth 5 | Set-Content edit.json
     $try=& $loop $project @call -Patch edit.json -Image Front | ConvertFrom-Json
     Check ((Get-Item -LiteralPath $try.image).Length -gt 0 -and @(Get-ChildItem $try.reports -Filter '*.png').Count -eq 1) 'one requested preview'
+    $cel=& $loop $project @call -Patch edit.json -Image Front -Shading Cel | ConvertFrom-Json
+    Check ($cel.shading -eq 'cel' -and $try.shading -eq 'studio' -and $cel.after_sha256 -eq $try.after_sha256 -and
+        (Get-FileHash $cel.image).Hash -ne (Get-FileHash $try.image).Hash) 'same draft, different look'
+    Reject @{Shading='Cel'} 'never request implicit image'
     $review="$($try.reports)/summary.json"
     Check (!$try.published -and ($try.after_sha256 -ne $base.base_sha256) -and
         (Get-FileHash -LiteralPath $scene).Hash -eq $base.base_sha256 -and
