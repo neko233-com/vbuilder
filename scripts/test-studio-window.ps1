@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$WangExe = '',
-    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','group-bvh','group-http','group-cancel','group-wait','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
+    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','group-folder','group-git-folder','group-filter','group-bvh','group-http','group-cancel','group-wait','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
     [ValidateSet('zh-CN','en')][string]$Language = 'zh-CN',
     [switch]$SkipBuild
 )

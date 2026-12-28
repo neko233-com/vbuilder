@@ -84,7 +84,31 @@ try {
     if ($found.total -ne 2 -or $found.clips.key -notcontains 'git_group/look_back' -or $found.clips.key -notcontains 'http_group/look_back' -or
         (Get-ChildItem -Force -LiteralPath "$homeDir/motion-transfer") -or
         @(Get-ChildItem -LiteralPath "$homeDir/motion-groups" -Filter '*.json').Count -ne 2) { throw 'Failed isolation or cleanup.' }
-    [pscustomobject]@{ Commit=$git.commit; Matches=$found.clips.key; Root=$homeDir }
+    # A repository without a root manifest. Use an independent index so staged changes
+    # in vbuilder itself and the caller's autocrlf preference cannot affect the receipt.
+    $repo = (New-Item -ItemType Directory -Path "$homeDir/captures").FullName
+    Copy-Item -LiteralPath "$root/examples/motions/capture" -Destination "$repo/moves" -Recurse
+    $cfg = @('-C',$repo,'-c','core.hooksPath=no-hooks','-c','core.autocrlf=false','-c','core.fsmonitor=false')
+    git @cfg init --quiet --template= .
+    if ($LASTEXITCODE) { throw 'Failed to initialize the motion fixture.' }
+    git @cfg add -- moves
+    if ($LASTEXITCODE) { throw 'Failed to stage motion fixtures.' }
+    git @cfg -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -q -m 'Motion samples'
+    if ($LASTEXITCODE) { throw 'Failed to commit motion fixtures.' }
+    $local = Invoke-Fixture @('import',"$repo/moves",'--dry-run')
+    $entire = Invoke-Fixture @('import','--git',$repo,'--dry-run')
+    if ($entire.sources[0].path -ne 'moves/greetings/bow.bvh' -or $entire.group.count -ne 2 -or
+        $local.sources[1].id -ne 'wave' -or $entire.source_sha256 -eq $local.source_sha256) { throw 'Git folder discovery failed.' }
+    $set = @('import','--git',$repo,'--ref',$entire.commit,'--path','moves/','--group','team')
+    $null = Invoke-Fixture ($set + @('--sha256',$entire.source_sha256)) -Fail
+    $batch = Invoke-Fixture ($set + @('--sha256',$local.source_sha256))
+    $group = Invoke-Fixture @('search','--group','team')
+    if ($batch.source_format -ne 'bvh-folder' -or $batch.sources[0].path -ne 'greetings/bow.bvh' -or
+        $batch.sources[0].sha256 -ne (Get-FileHash "$repo/moves/greetings/bow.bvh").Hash -or
+        $batch.sources[1].sha256 -ne (Get-FileHash "$repo/moves/wave.bvh").Hash -or
+        $group.clips.key -notcontains 'team/wave' -or $group.total -ne 2 -or
+        (Get-ChildItem -Force -LiteralPath "$homeDir/motion-transfer")) { throw 'Batch import or transfer cleanup mismatch.' }
+    [pscustomobject]@{ Commit=$git.commit; Matches=$found.clips.key; Batch=$group.clips.key; Root=$homeDir }
 } finally {
     foreach ($k in $old.Keys) { [Environment]::SetEnvironmentVariable($k,$old[$k]) }
     Pop-Location

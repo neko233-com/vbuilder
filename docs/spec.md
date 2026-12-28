@@ -556,6 +556,10 @@ Four-legged mammals use `left_` / `right_` + `fore_` / `hind_` + `upper`, `lower
 
 ### Motion groups
 
+BVH folder intake produces one group of 1–512 clips. The display name is the relative path without the extension (forward slashes, up to 96 characters); use the returned ID when it is not a simple slug. Skip dot-prefixed paths and non-BVH files. Reject ambiguous names or IDs, unsafe paths, unreadable captures or invalid content as a unit. Source content and converted group each have a 16 MiB limit.
+
+For `source_format:"bvh-folder"` the receipt's `sources` list contains `{path,id,sha256}` ordered by UTF-8 path bytes. The source pin is the SHA-256 of `vbuilder.bvh-folder/1` and an LF, followed by each lowercase file SHA-256, **two spaces**, path including extension and LF. Paths are relative to the selected root, independent of the local alias or absolute repository path. File hashes cover unmodified bytes, including line endings.
+
 Explicit `anim library import` returns `vbuilder.anim.library/1` with `transport` (local, http, git), `source_sha256` of the original JSON, and `group` metadata including the local `sha256`. Git also reports the resolved `commit` and relative `path`. A preview sets `dry_run:true` and reports `exists`. No source URL, credentials, repository hooks or remote assets are embedded. See [CLI](cli.md#motion-import).
 
 One portable [motions.json](../examples/motions/motions.json) represents one independent group. It is UTF-8 data, never a plug-in. The strict root fields are `schema:"vbuilder.motion-library/1"`, `id`, `name`, optional string `version` and `clips` (1–512). Use lowercase alphanumeric IDs up to 48 characters, with optional non-initial underscores and dashes. Group IDs exclude `builtin`, `custom`, `all` and reserved device names. Both clip IDs and display names must be unique within that group; names cannot have surrounding whitespace or differ only in case. Different groups may have identical names and clips. Use `group/clip` as the exact timeline and export key; the existing unqualified built-ins and `custom_*` packs retain their names.

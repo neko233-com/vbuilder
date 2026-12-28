@@ -6,6 +6,7 @@ import "TransferTools.wang" as tools;
 import "MotionGroups.wang" as groups;
 import "MotionShelf.wang" as shelf;
 import "MotionCapture.wang" as capture;
+import "MotionFolder.wang" as folders;
 import "StudioPacks.wang" as packs;
 import "FsUtil.wang" as files;
 import "MovieFile.wang" as native;
@@ -13,15 +14,15 @@ import "EditJson.wang" as j;
 
 pub class Input {
     kind:string; data:string; revision:string; error:string; path:string;
-    format:string; original:string; converted:string;
+    format:string; original:string; converted:string; sources:json;
     pub fn digest() -> string { if (self.original!="") { return self.original; } return Crypto.Sha256(self.data); }
 }
 pub fn fail(msg:string) -> Input {
-    return new Input {kind:"",data:"",revision:"",error:msg,path:"",format:"",original:"",converted:""};
+    return new Input {kind:"",data:"",revision:"",error:msg,path:"",format:"",original:"",converted:"",sources:Json.Array()};
 }
 fn source(kind:string,data:string,revision:string,path:string) -> Input {
     if (data=="" || data.AsBytes().Len()>groups.limit()) { return fail("Expected motion data up to 16 MiB"); }
-    return new Input {kind:kind,data:data,revision:revision,error:"",path:path,format:"json",original:"",converted:""};
+    return new Input {kind:kind,data:data,revision:revision,error:"",path:path,format:"json",original:"",converted:"",sources:Json.Array()};
 }
 fn web(s:string) -> bool { return s.StartsWith("https://") || s.StartsWith("http://"); }
 
@@ -67,7 +68,7 @@ pub fn git_name(s:string) -> bool {
 pub class Request {
     exe:string; url:string; dir:string; local:bool; branch:string; path:string;
     stage:string; revision:string; size:int64; output:Input;
-    label:string;
+    label:string; batch:folders.Batch; fallback:bool;
 
     pub fn pending() -> bool { return self.stage!=""; }
     fn flags(args:List<string>) -> List<string> {
@@ -75,7 +76,7 @@ pub class Request {
             "-c","core.hooksPath="+self.dir+"/no-hooks","-c","core.fsmonitor=false","-c","credential.helper=",
             "-c","credential.interactive=false","-c","protocol.allow=never","-c","http.followRedirects=false",
             "-c","http.lowSpeedLimit=64","-c","http.lowSpeedTime=20","-c","http.extraHeader=",
-            "-c","fetch.recurseSubmodules=false","-c","fetch.fsckObjects=true",
+            "-c","fetch.recurseSubmodules=false","-c","fetch.fsckObjects=true","-c","core.quotePath=false",
             "-c","remote.origin.url="+self.url];
         if (self.local) { opts.Push("-c"); opts.Push("protocol.file.allow=always"); }
         else {
@@ -101,6 +102,13 @@ pub class Request {
             return self.flags(args);
         }
         if (self.stage=="commit") { return self.flags(["rev-parse","--verify",r#"FETCH_HEAD^{commit}"#]); }
+        if (self.stage=="tree") {
+            let args:List<string> = ["ls-tree","-r","--full-tree",self.revision,"--"];
+            if (self.path!="./") { args.Push(self.path); }
+            return self.flags(args);
+        }
+        if (self.stage=="size") { return self.flags(["cat-file","-s",self.batch.object_id()]); }
+        if (self.stage=="capture") { return self.flags(["cat-file","blob",self.batch.object_id()]); }
         if (self.stage=="entry") { return self.flags(["ls-tree","-l",self.revision,"--",self.path]); }
         if (self.stage=="blob") { return self.flags(["cat-file","blob",self.revision+":"+self.path]); }
         return List.New();
@@ -112,8 +120,35 @@ pub class Request {
             self.output.original=Crypto.Sha256(raw);
         }
     }
+    fn decode_file(raw:string) -> string {
+        let err=self.batch.note(raw); if (err!="") { return err; }
+        self.output.data=raw; self.label=self.batch.entries.Get(self.batch.index).label; self.stage="bvh";
+        return "";
+    }
+    fn next_file() -> string {
+        if (self.batch.active()) {
+            if (self.output.kind=="git") { self.stage="size"; return ""; }
+            return self.decode_file(self.batch.local_bytes());
+        }
+        if (self.batch.count()==0) { return "No BVH files in folder"; }
+        self.output.data=self.batch.data();
+        if (self.output.data.AsBytes().Len()>groups.limit()) { return "Converted BVH group exceeds 16 MiB"; }
+        self.output.converted=Crypto.Sha256(self.output.data);
+        self.output.original=self.batch.sha(); self.output.sources=self.batch.receipt();
+        self.stage=""; return "";
+    }
+    fn open_folder(kind:string) -> string {
+        self.output=fail(""); self.output.kind=kind; self.output.format="bvh-folder";
+        self.output.revision=self.revision; self.output.path=self.path;
+        return self.next_file();
+    }
     fn process(success:bool,raw:string) -> string {
         if (self.stage=="bvh") {
+            if (self.batch.active()) {
+                if (!success) { return self.batch.current()+": "+raw; }
+                let issue=self.batch.append(raw); if (issue!="") { return issue; }
+                return self.next_file();
+            }
             if (!success) { return "BVH: "+raw; }
             self.output.data=capture.single(self.label,raw);
             self.output.converted=Crypto.Sha256(self.output.data);
@@ -133,11 +168,28 @@ pub class Request {
         }
         if (self.stage=="commit") {
             let sha=raw.Trim();
-            if (!success || (sha.Len()!=40 && sha.Len()!=64)) { return "Git ref is not a commit"; }
-            for i in 0..sha.Len() { if (!"0123456789abcdef".Contains(sha.Substr(i,1))) { return "Git ref is not a commit"; } }
-            self.revision=sha; self.stage="entry"; return "";
+            if (!success || !folders.oid(sha)) { return "Git ref is not a commit"; }
+            self.revision=sha; self.stage="entry";
+            if (self.path.EndsWith("/")) { self.stage="tree"; }
+            return "";
+        }
+        if (self.stage=="tree") {
+            if (!success) { return "Cannot list Git capture folder"; }
+            let err=self.batch.tree(self.url,self.path,raw); if (err!="") { return err; }
+            return self.open_folder("git");
+        }
+        if (self.stage=="size") {
+            if (!success) { return "Cannot read BVH size: "+self.batch.current(); }
+            self.size=raw.Trim().ToI64();
+            if (self.size<=0 || self.size>groups.limit()-self.batch.total) { return "Git captures exceed the 16 MiB folder budget"; }
+            self.stage="capture"; return "";
+        }
+        if (self.stage=="capture") {
+            if (!success || raw.AsBytes().Len()!=self.size) { return "Git BVH size or encoding mismatch: "+self.batch.current(); }
+            return self.decode_file(raw);
         }
         if (self.stage=="entry") {
+            if (success && self.fallback && raw.Trim()=="") { self.path="./"; self.stage="tree"; return ""; }
             let row=raw.Trim(); let cols=row.Split("\t");
             if (!success || cols.Len()!=2 || cols.Get(1)!=self.path ||
                 (!row.StartsWith("100644 blob ") && !row.StartsWith("100755 blob "))) {
@@ -167,7 +219,8 @@ pub class Request {
 }
 
 pub fn idle() -> Request {
-    return new Request {exe:"",url:"",dir:"",local:false,branch:"",path:"",stage:"",revision:"",size:0,output:fail(""),label:""};
+    return new Request {exe:"",url:"",dir:"",local:false,branch:"",path:"",stage:"",revision:"",size:0,output:fail(""),label:"",
+        batch:folders.empty(),fallback:false};
 }
 fn rejected(message:string) -> Request {
     let job=idle(); job.output=fail(message); return job;
@@ -217,7 +270,9 @@ fn git(home:string,url:string,revision:string,filename:string) -> Request {
     var branch=revision; if (branch=="") { branch="HEAD"; }
     var path=filename; if (path=="") { path="motions.json"; }
     let ext=files.ext_lower(path);
-    if (!git_name(branch) || !git_name(path) || (ext!=".json" && ext!=".bvh")) { return rejected("Invalid Git ref or motion path"); }
+    var valid=git_name(path) && (ext==".json" || ext==".bvh");
+    if (path.EndsWith("/") && path.Len()>1) { valid=path=="./" || git_name(path.Substr(0,path.Len()-1)); }
+    if (!git_name(branch) || !valid) { return rejected("Invalid Git ref or motion path"); }
     var remote=url; let local=!web(url);
     if (local) {
         if (url.Contains("://") || url.Contains("@") || url.StartsWith("-") || url.StartsWith("//") || url.StartsWith(r#"\\"#) ||
@@ -234,7 +289,7 @@ fn git(home:string,url:string,revision:string,filename:string) -> Request {
     let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
     if (!j.flag(made,"ok")) { return rejected("Cannot create isolated Git workspace"); }
     let job=idle(); job.exe=exe; job.url=remote; job.dir=dir; job.local=local;
-    job.branch=branch; job.path=path; job.stage="init"; return job;
+    job.branch=branch; job.path=path; job.stage="init"; job.fallback=filename==""; return job;
 }
 
 pub fn prepare(home:string,src:string,method:string,revision:string,filename:string) -> Request {
@@ -258,7 +313,12 @@ pub fn prepare(home:string,src:string,method:string,revision:string,filename:str
         let job=idle(); job.url=url; job.exe=exe; job.stage="http"; return job;
     }
     if (kind!="local" || src.Contains("://")) { return rejected("Unsupported motion source"); }
-    let job=idle(); job.received("local",groups.read(src),src); return job;
+    let job=idle();
+    if (folders.directory(src)) {
+        let err=job.batch.scan(src); if (err!="") { return rejected(err); }
+        let issue=job.open_folder("local"); if (issue!="") { return rejected(issue); }
+    } else { job.received("local",groups.read(src),src); }
+    return job;
 }
 
 pub fn fetch(home:string,src:string,method:string,revision:string,filename:string) -> Input {
@@ -290,6 +350,7 @@ pub fn install(store:packs.Store,input:Input,id:string,sha:string,expected:strin
     if (r.error=="") {
         Json.Set(r.report,"source_format",Json.FromString(input.format));
         if (input.original!="") { Json.Set(r.report,"source_sha256",Json.FromString(input.original)); }
+        if (input.format=="bvh-folder") { Json.Set(r.report,"sources",input.sources); }
     }
     Json.Set(r.report,"transport",Json.FromString(input.kind));
     if (input.kind=="git") {

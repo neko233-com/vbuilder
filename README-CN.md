@@ -130,6 +130,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 & .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture/wave.bvh --group mocap # mocap/wave，保留原骨名
+& .\build\bin\vbuilder-cli anim library import examples/motions/capture --group studio # 整目录（含子目录）作为一个可搜索的组
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --dry-run --json # 查未配对的骨骼
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --map examples/motions/stage-to-human.json --group player
 & .\build\bin\vbuilder-cli anim spec                                    # 命名规范 + 每条 clip 意图

@@ -34,6 +34,8 @@ A repository is a data namespace, not an executable package. A strip stores the 
 
 BVH library intake resolves each joint's declared channel order in the source basis before deriving continuous native XYZ angles. It does not flatten into a human timeline, discard unknown joint names or use a rounded frame rate to retime the keys.
 
+Directory intake creates the same flat group, using relative stems as labels, not nested namespaces. A Git folder is a snapshot of regular blobs at one commit. Both paths share a deterministic receipt over ordered paths and source byte digests, then publish only after every capture and the combined manifest pass validation.
+
 ## Animation offsets do not rewrite script geometry
 
 [Shape targets](morph.md) live on bound vertex IDs. A timeline overrides the
