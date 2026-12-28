@@ -14,7 +14,15 @@ try {
     $failures = New-Object System.Collections.Generic.List[string]
     $files = @(git ls-files --cached --others --exclude-standard)
     if ($LASTEXITCODE) { throw 'Cannot enumerate repository files' }
-    $localState = @($files | Where-Object { $_ -match '(^|/)(\.vbuilder/|\.vbuilder-film\.lock$|\.env(\..+)?\.local$|\.env$)|\.partial-\d' })
+    # Tracked files bypass ignore rules (e.g. git add -f). Check repository
+    # rules only: a developer's global excludes must not affect this gate.
+    $ignoredTracked = @(git ls-files --cached --ignored --exclude-per-directory=.gitignore)
+    if ($LASTEXITCODE) { throw 'Cannot check tracked files against .gitignore' }
+    if ($ignoredTracked.Count) { $failures.Add("tracked files matching repository ignore rules: " + ($ignoredTracked -join ', ')) }
+    $localState = @($files | Where-Object {
+        $_ -match '(^|/)(\.vbuilder/|\.vbuilder-film\.lock$)|\.partial-\d' -or
+        ($_ -match '(^|/)\.env($|\.)' -and $_ -notmatch '\.(example|sample|template)$')
+    })
     if ($localState.Count) { $failures.Add("project state or local settings in repository: " + ($localState -join ', ')) }
     $privateData = @($files | Where-Object { $_ -match '\.(particles\.jsonl|zdict|zstd\.dict|zstd-dict)$' })
     if ($privateData.Count) { $failures.Add("particle caches or private dictionaries in repository: " + ($privateData -join ', ')) }
