@@ -169,6 +169,8 @@
 
 - **导入**：库内 Ctrl+I，选择本地、Git 或 HTTP，填清单路径或仓库地址。Git 默认取 HEAD 的 `motions.json`，也可以指定分支、提交和子路径。预览会取回并核验数据，不写入动作组；确认直接用预览时的字节，绝不重新拉取。已有同名组时预填新组名，不覆盖。使用公开 HTTPS 直链，不要粘贴凭据。详见 [Git 与 HTTP](cli.md#motion-import)。
 - **使用**：回车在主视口播放；用编辑图标制作关键帧副本；已有时间轴可追加片段。灰色断链表示没有匹配的关节，可用骨架图标只看有匹配的动作；有匹配不等于所有关节都已映射。
+- **配对**：选已导入的动作，点链条 **Ctrl+M** 处理整组，点分支 **Ctrl+Shift+M** 只处理本条。左边点源骨骼，中间按中文或原名搜索目标，或直接点右边预览的骨头。蓝点表示当前动作有这条轨道；点左下进度行切换试播。橙色待处理，锁定的目标须先解除原配对。左、右漏斗分别只看未配对和空闲骨骼。
+- **另存新组**：未使用的轨道要逐个点禁止符号跳过，每个动作至少保留一条。Ctrl+Z / Ctrl+Y 撤销或重做，Ctrl+Shift+C 复制[映射 JSON](cli.md#joint-mapping)，Ctrl+Shift+V 粘贴整份替换。Ctrl+Enter 写入独立新组，Esc 放弃。示例：导入 [stage.json](../examples/motions/stage.json)，把 `Look_CTRL` 配到「头部」，其余五项可自动配对。按名称和身高重定向，不自动纠正不同骨架的局部坐标轴。
 - **创建**：左下新建空白动作。编辑后点书架加号，填组名、组内编号、显示名和可选标签，保存当前骨骼动作。组不存在会创建；已有组只追加不覆盖。此操作不代替保存当前工程。选自定义组后点导出，写到一个新的 JSON，可提交到自己的 Git 仓库。
 
 **分组动作。** 用 `anim library import examples/motions/motions.json` 安装到同一用户目录，搜 `atlas/look_back`。用 `anim library add 角色.vproject --group mine --id turn --name 转身` 把角色工程的骨骼动作单独入库，用 `anim library export mine -o motions.json` 分享该组。每组单独校验，重名时换组或改名，不静默覆盖已有动作。
