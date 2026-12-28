@@ -19,6 +19,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Skin repair](agent.md)**: use `skin.hammer` in an `agent apply` plan for a damaged vertex patch with an intact boundary.
 
+**[XYZ rotation filtering](curve-edit.md)**: `anim curve-edit CURVE.json OPS.json --out FILE --json` accepts `[{"op":"euler_filter","channels":["rx","ry","rz"]}]`. For timeline tracks use Agent `anim.unwrap` with `joint_xyz:true`.
+
 **[Anchored UV sewing](agent.md#anchored-uv-sewing)**: inspect `agent spec --json` → `uv_stitch`, then use `agent apply --dry-run` with a pinned plan.
 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.

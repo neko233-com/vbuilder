@@ -10,6 +10,7 @@
 - 关键帧清理：`jitter` 操作按相邻键线性期望抑制抖动（`strength`、`threshold`、`iterations`），跳过 `protected/locked/contact/event` 键及保护时间；`reduce` 和 `resample` 同样保护标记、`events`、`contacts`、`protected/protect` 列表与关键键标记；`resample` 保留受保护原始键行并补齐事件时刻采样。任一操作可带 `max_pose_error` 上限，超过则拒绝。
 - 最大姿势误差：`curve_pose_deviation(a, b, frames)` 按组（`group` + `component x/y/z`）计算欧氏误差、未分组通道按绝对值，输出 `vbuilder.curve-pose-deviation/1`（`max_pose_error`、`max_pose_deviation`、通道/组明细与发生帧）。`edit_curve` 始终返回相对输入曲线的 `max_pose_deviation`/`max_pose_error`。
 - 旋转连续性：`unwrap_euler` 对每轴选择最近代表，`shortest_quat` / `slerp_quat` 走四元数最短弧，显式多圈旋转可保留。
+- 三轴联合修复：`[{"op":"euler_filter","channels":["arm.rx","arm.ry","arm.rz"]}]` 按 X、Y、Z 顺序传入三个不同的角度通道 ID，整组键时间必须相同。以首键为基准，后续键比较两组等价 XYZ 表示与前键的角度差绝对值之和，选变化较小者；Y 为 ±90° 时沿用前键 Z。反射分支同时翻转 Y 显式切线的斜率或 dv。若须改写保护键或锁定通道则拒绝。关键帧姿态不变，插值路径可能改变；不用于保留刻意的大幅旋转。`max_pose_error` 在曲线域按通道数值衡量，不是旋转矩阵误差。
 - 辅助视图与世界轨迹：`dope_sheet_summary` 汇总各通道关键帧范围；`trajectory_samples` 输出指定帧的通道值及分组空间轨迹，附带 `velocities`、`speeds` 与每个源关键帧的 `key_positions`；`onion_frames` 生成前后帧叠影数据（值、位置、速度）。
 - 曲线编辑器面板契约：`graph_panel(curve, view)` 返回 `vbuilder.graph-panel/1`，可被 Studio/CLI 共用，包含 `groups`、`channels`、每组 `keys`（时间/帧/值/插值/手柄/切线/自动斜率/保护/接触/事件/选中状态）、`handles`（入出切线点与斜率）、`selection`、`box`、`collapsed_groups`，以及可选 `sample_frames` 采样曲线。`view` 支持 `collapsed_groups`/`collapsed`、`box`（矩形框选）、`selection`、`channels`、`group`、`panel` 与 `sample_frames`。
 - 纯曲线模式的世界轨迹：带 `group/component` 的曲线会聚合为空间轨迹；时间轴骨骼/挂点的真实世界空间轨迹由 `anim curve-trajectory` 的时间轴模式提供（`--bone`/`--socket NAME@BONE[:dx,dy,dz]`，含速度、源关键帧位置及 onion 前后帧位置）。

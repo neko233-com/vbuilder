@@ -431,6 +431,8 @@ UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates ar
 
 Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity. Only the previous ring supplies samples, so input selection order and nearby unattached garments cannot affect the repair.
 
+The XYZ filter is opt-in because preserving orientation at keys is not the same as preserving the path between them. Graph channels use explicit rotation groups; take-derived channels bind to the original track and key slot. Applying values requires an unchanged source take and sample grid, not just a matching bone name.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.
