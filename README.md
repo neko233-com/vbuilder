@@ -69,6 +69,8 @@ The bottom workspace switch opens a UV island editor (unwrap, pick, transform, [
 In Weights, use Hammer (Agent `skin.hammer`) to rebuild damaged patches from healthy neighbors.
 Graph Editor → Euler XYZ repairs rotation flips. Apply values writes edited keys back to an unchanged timeline before saving. [Curve operations](docs/curve-edit.md).
 
+[Timeline graph tracks](docs/timeline.md) keep sparse per-axis keys, stepped holds and Bézier tangents in the same action file. Preview and export sample the same curves.
+
 ![Native layout](demo/screenshots/studio.png)
 
 | Edit the path | Sculpt the mesh | Mix a material |

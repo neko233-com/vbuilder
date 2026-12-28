@@ -13,6 +13,7 @@ Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
 The [UDIM layout](uv-tools.md#udim) option `tiles` belongs to Agent `uv.pack` and UV probes, not the pipe `uv()` stage.
 Agent `skin.hammer` rebuilds selected skin rows from the surrounding mesh and reports `detail.rings` without changing topology.
 For XYZ rotation continuity use [timeline](timeline.md) `anim.unwrap` with optional boolean `joint_xyz` (default false), or [curve-edit](curve-edit.md) `euler_filter` with three synchronized channels. Neither adds a pipe operator.
+Timeline joint tracks with `curve:"graph"` support independent axis keys: a numeric cell is linear, `null` skips that axis and a point object carries `value`, interpolation and tangent handles. See [timeline](timeline.md) for the sparse row format.
 
 ## Production host contract
 

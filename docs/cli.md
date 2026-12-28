@@ -21,6 +21,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[XYZ rotation filtering](curve-edit.md)**: `anim curve-edit CURVE.json OPS.json --out FILE --json` accepts `[{"op":"euler_filter","channels":["rx","ry","rz"]}]`. For timeline tracks use Agent `anim.unwrap` with `joint_xyz:true`.
 
+`timeline check`, `sample` and `bake` read [graph tracks](timeline.md) directly. No conversion flag is needed for per-axis step, linear or Bézier keys. Check frames on both sides of a held key.
+
 **[Anchored UV sewing](agent.md#anchored-uv-sewing)**: inspect `agent spec --json` → `uv_stitch`, then use `agent apply --dry-run` with a pinned plan.
 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.

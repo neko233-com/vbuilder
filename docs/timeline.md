@@ -105,6 +105,17 @@ $hero = 'examples/characters/lune.vbuilder'
 - `[秒,rx,ry,rz]` 只写局部角度，不改位移。
 - `[秒,rx,ry,rz,tx,ty,tz]` 另写局部位移，可给 `hips` 增加根运动。位移用模型单位，不是导出后的米。
 - `mode` 默认 `replace` 直接覆盖；`add` 在之前的结果上叠加。`curve` 默认 `linear`，也可用 `smooth` 做缓入缓出。轨道只作用于首末键之间（含端点）；一个键只影响一帧。叠加轨首尾写零可避免突变。
+- 关节轨道的 `curve:"graph"` 允许每个轴独立设键。仍用 `[秒,rx,ry,rz]` 或 `[秒,rx,ry,rz,tx,ty,tz]`。普通数值是线性键；`null` 表示此轴**不打键**，按该轴自己的邻键插值，超出该轴范围时保持边界值；对象键用 `value` 和可选的 `interp:step|linear|bezier`、`handle:auto|free|vector|aligned|broken`、`in_tangent`、`out_tangent`。切线是每秒的斜率或 `[秒差,值差]`，与[曲线编辑](curve-edit.md)共享采样器。每行和每轴都要至少一个有效键。时间按帧严格递增，换帧率时若所有键仍在整数帧则保留手柄，否则按新帧率逐帧重采样为线性键。导出的动作按帧采样，不要求引擎认识手柄。
+
+例如把 X 轴从 0° 缓动到 90°，Y 轴在半秒处单独打键，Z 轴保持到下一键：
+
+```json
+{"bone":"head","curve":"graph","keys":[
+  [0,{"value":0,"interp":"bezier","out_tangent":0},0,{"value":0,"interp":"step"}],
+  [0.5,null,12,null],
+  [1,{"value":90,"in_tangent":0},0,10]
+]}
+```
 
 例如要修第 60 帧视线，先分别 `sample --bone head` 采样 54、60、66 帧并保存基线。新增 `mode:add` 的头部轨道，键为 `[[1.8,0,0,0],[2,0,0,5],[2.2,0,0,0]]`。重采样验证 54 和 66 帧未变，60 帧只增加 5° 局部 Z 转角。导出后再用 `anim preview` 复查 GLB，不要只看 JSON。
 

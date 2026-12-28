@@ -433,6 +433,8 @@ Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity.
 
 The XYZ filter is opt-in because preserving orientation at keys is not the same as preserving the path between them. Graph channels use explicit rotation groups; take-derived channels bind to the original track and key slot. Applying values requires an unchanged source take and sample grid, not just a matching bone name.
 
+The timeline's `graph` interpolation stores the union of authored frames with independent scalar cells. Missing axis keys use JSON null rather than a fabricated zero. Loaded graph tracks and the graph editor share a prepared sampler; the ordinary compiled clip remains the export boundary. No pipe grammar changes.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.
