@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param(
     [string]$WangExe = '',
-    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
+    [ValidateSet('layout','hover','dock','rig','edit','library','settings','uv','action','value','save','project','project-open','pose','ik','graph','dope','strips','sources','mask','baked','onion','groups','group-import','group-preview','group-save','group-git','creatures','creature-orbit','group-http','group-cancel','group-wait','map','map-assign','map-save','map-edit','animal-spider','animal-scorpion','animal-shark','animal-koi','animal-manta','animal-orca','animal-eagle','animal-owl','animal-parrot','animal-raven','stag','foxtrot','horse','cat','tiger','snake','dragon','dragon-edit','dragon-open','wind','wind-progress','braid','gust','dynamics-edit','dynamics-save','dynamics-source')][string[]]$Scene = @('uv','action','save'),
     [ValidateSet('zh-CN','en')][string]$Language = 'zh-CN',
     [switch]$SkipBuild
 )
@@ -43,14 +43,55 @@ try {
         $info.RedirectStandardOutput = $info.RedirectStandardError = $true
         $info.ArgumentList.Add($item)
         $info.ArgumentList.Add($Language)
-        $process = [Diagnostics.Process]::Start($info)
+        $process = $null
+        $server = $null
         try {
-            $stdout = $process.StandardOutput.ReadToEndAsync()
+            if ($item -in 'group-http','group-wait','group-cancel') {
+                $server = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+                $server.Start(1)
+                $accept = $server.AcceptTcpClientAsync()
+                $info.Environment['VBUILDER_TEST_PORT'] = $server.LocalEndpoint.Port.ToString()
+                $info.Environment['NO_PROXY'] = $info.Environment['no_proxy'] = '127.0.0.1'
+            }
+            $process = [Diagnostics.Process]::Start($info)
             $stderr = $process.StandardError.ReadToEndAsync()
+            $prefix = ''
+            if ($server) {
+                $signal = $process.StandardOutput.ReadLineAsync()
+                if (!$accept.Wait(10000)) { throw 'No preview request on the loopback port.' }
+                $client = $accept.GetAwaiter().GetResult()
+                try {
+                    $stream = $client.GetStream()
+                    $stream.ReadTimeout = 5000
+                    $reader = [IO.StreamReader]::new($stream)
+                    if ($reader.ReadLine() -notlike 'GET /motions.json HTTP/*') { throw 'Unexpected motion request.' }
+                    while ($reader.ReadLine()) {}
+                    if (!$signal.Wait(15000)) { throw 'The editor blocked waiting for HTTP.' }
+                    $line = $signal.GetAwaiter().GetResult()
+                    if ($item -eq 'group-wait') {
+                        $prefix = $line
+                        if ('Stop transfer' -notin ($prefix | ConvertFrom-Json -Depth 96).ui_map.targets.id) {
+                            throw 'No active cancel button while the server withheld the response.'
+                        }
+                    } elseif ($line -ne 'ready for response') { throw "Preview failed: $line" }
+                    $bytes = [IO.File]::ReadAllBytes("$root/examples/motions/motions.json")
+                    $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nConnection: close`r`nContent-Length: $($bytes.Length)`r`n`r`n")
+                    $stream.Write($head)
+                    $stream.Write($bytes)
+                    $stream.Flush()
+                } finally { $client.Dispose() }
+            }
+            $stdout = $process.StandardOutput.ReadToEndAsync()
             if (!$process.WaitForExit(90000)) { $process.Kill($true); throw "Capture timed out: $item" }
-            $raw = $stdout.GetAwaiter().GetResult()
+            $raw = $prefix + $stdout.GetAwaiter().GetResult()
             if ($process.ExitCode -ne 0 -or !$raw) { throw "$item failed ($($process.ExitCode)): $raw $($stderr.GetAwaiter().GetResult())" }
-        } finally { $process.Dispose() }
+        } finally {
+            if ($server) { $server.Stop() }
+            if ($process) {
+                if (!$process.HasExited) { $process.Kill($true) }
+                $process.Dispose()
+            }
+        }
         $receipt = $raw | ConvertFrom-Json -Depth 96
         if (!$receipt.ok -or $receipt.language -ne $Language -or !$receipt.ui_map.targets.Count -or
             !(Test-Path -LiteralPath "$base.bmp") -or (Get-Item -LiteralPath "$base.bmp").Length -lt 1024) {

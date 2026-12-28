@@ -58,21 +58,15 @@ pub fn git_name(s:string) -> bool {
     return true;
 }
 
-fn ok(res:json) -> bool { return Json.Has(res,"code") && Json.AsI64(Json.Get(res,"code"))==0; }
-fn http(url:string) -> Input {
-    if (!url_ok(url)) { return fail("Use a direct HTTP(S) URL without credentials, fragments or queries"); }
-    let exe=tools.curl_exe(); if (exe=="") { return fail("curl is required for HTTP import"); }
-    files.restore_cwd_root();
-    let r=os.exec(exe,["-q","--silent","--fail","--globoff","--proto","=http,https",
-        "--connect-timeout","8","--max-time","30","--max-filesize","16777216",
-        "--location","--max-redirs","0","--",url],os.cwd());
-    if (!ok(r)) { return fail("HTTP download failed; check URL, size and connection"); }
-    return source("http",j.text(r,"stdout"),"","");
-}
+// Both synchronous callers and the editor drive this same bounded
+// sequence. Only one external command can be outstanding. The owner
+// prepares paths, verifies each result, and releases the private tree.
+pub class Request {
+    exe:string; url:string; dir:string; local:bool; branch:string; path:string;
+    stage:string; revision:string; size:int64; output:Input;
 
-class Reader {
-    exe:string; dir:string; url:string; local:bool;
-    fn run(args:List<string>) -> json {
+    pub fn pending() -> bool { return self.stage!=""; }
+    fn flags(args:List<string>) -> List<string> {
         let opts:List<string> = ["--no-pager","--no-optional-locks","-C",self.dir,
             "-c","core.hooksPath="+self.dir+"/no-hooks","-c","core.fsmonitor=false","-c","credential.helper=",
             "-c","credential.interactive=false","-c","protocol.allow=never","-c","http.followRedirects=false",
@@ -87,32 +81,79 @@ class Reader {
             opts.Push("-c"); opts.Push("remote.origin.partialclonefilter=blob:none");
         }
         for i in 0..args.Len() { opts.Push(args.Get(i)); }
-        files.restore_cwd_root();
-        return os.exec(self.exe,opts,os.cwd());
+        return opts;
     }
-
-    fn read(branch:string,path:string) -> Input {
-        if (!ok(self.run(["init","--bare","--template=","."]))) { return fail("Cannot initialize isolated Git import"); }
-        let args:List<string> = ["fetch","--quiet","--no-auto-maintenance","--no-tags","--no-recurse-submodules","--depth=1"];
-        if (!self.local) { args.Push("--filter=blob:none"); }
-        args.Push("--"); args.Push("origin"); args.Push(branch);
-        if (!ok(self.run(args))) { return fail("Git fetch failed; check repository, ref and connection"); }
-        let head=self.run(["rev-parse","--verify",r#"FETCH_HEAD^{commit}"#]);
-        let sha=j.text(head,"stdout").Trim();
-        if (!ok(head) || (sha.Len()!=40 && sha.Len()!=64)) { return fail("Git ref is not a commit"); }
-        let meta=self.run(["ls-tree","-l",sha,"--",path]);
-        let row=j.text(meta,"stdout").Trim();
-        let cols=row.Split("\t");
-        if (!ok(meta) || cols.Len()!=2 || cols.Get(1)!=path ||
-            (!row.StartsWith("100644 blob ") && !row.StartsWith("100755 blob "))) {
-            return fail("Expected a regular JSON file in Git: "+path);
+    pub fn arguments() -> List<string> {
+        if (self.stage=="http") {
+            return ["-q","--silent","--fail","--globoff","--proto","=http,https",
+                "--connect-timeout","8","--max-time","30","--max-filesize","16777216",
+                "--location","--max-redirs","0","--",self.url];
         }
-        let words=cols.Get(0).Split(" "); let size=words.Get(words.Len()-1).ToI64();
-        if (size<=0 || size>groups.limit()) { return fail("Git motion file must be 1 byte to 16 MiB"); }
-        let body=self.run(["cat-file","blob",sha+":"+path]); let raw=j.text(body,"stdout");
-        if (!ok(body) || raw.AsBytes().Len()!=size) { return fail("Git blob size or encoding mismatch"); }
-        return source("git",raw,sha,path);
+        if (self.stage=="init") { return self.flags(["init","--bare","--template=","."]); }
+        if (self.stage=="fetch") {
+            let args:List<string> = ["fetch","--quiet","--no-auto-maintenance","--no-tags","--no-recurse-submodules","--depth=1"];
+            if (!self.local) { args.Push("--filter=blob:none"); }
+            args.Push("--"); args.Push("origin"); args.Push(self.branch);
+            return self.flags(args);
+        }
+        if (self.stage=="commit") { return self.flags(["rev-parse","--verify",r#"FETCH_HEAD^{commit}"#]); }
+        if (self.stage=="entry") { return self.flags(["ls-tree","-l",self.revision,"--",self.path]); }
+        if (self.stage=="blob") { return self.flags(["cat-file","blob",self.revision+":"+self.path]); }
+        return List.New();
     }
+    fn process(success:bool,raw:string) -> string {
+        if (self.stage=="http") {
+            if (!success) { return "HTTP download failed; check URL, size and connection"; }
+            self.output=source("http",raw,"",""); self.stage=""; return "";
+        }
+        if (self.stage=="init") {
+            if (!success) { return "Cannot initialize isolated Git import"; }
+            self.stage="fetch"; return "";
+        }
+        if (self.stage=="fetch") {
+            if (!success) { return "Git fetch failed; check repository, ref and connection"; }
+            self.stage="commit"; return "";
+        }
+        if (self.stage=="commit") {
+            let sha=raw.Trim();
+            if (!success || (sha.Len()!=40 && sha.Len()!=64)) { return "Git ref is not a commit"; }
+            for i in 0..sha.Len() { if (!"0123456789abcdef".Contains(sha.Substr(i,1))) { return "Git ref is not a commit"; } }
+            self.revision=sha; self.stage="entry"; return "";
+        }
+        if (self.stage=="entry") {
+            let row=raw.Trim(); let cols=row.Split("\t");
+            if (!success || cols.Len()!=2 || cols.Get(1)!=self.path ||
+                (!row.StartsWith("100644 blob ") && !row.StartsWith("100755 blob "))) {
+                return "Expected a regular JSON file in Git: "+self.path;
+            }
+            let words=cols.Get(0).Split(" "); self.size=words.Get(words.Len()-1).ToI64();
+            if (self.size<=0 || self.size>groups.limit()) { return "Git motion file must be 1 byte to 16 MiB"; }
+            self.stage="blob"; return "";
+        }
+        if (self.stage=="blob") {
+            if (!success || raw.AsBytes().Len()!=self.size) { return "Git blob size or encoding mismatch"; }
+            self.output=source("git",raw,self.revision,self.path); self.stage=""; return "";
+        }
+        return "Invalid import state";
+    }
+    pub fn accept(success:bool,data:string,cancelled:bool) {
+        if (!self.pending()) { return; }
+        var issue="Import cancelled";
+        if (!cancelled) { issue=self.process(success,data); }
+        if (issue!="") { self.stage=""; self.output=fail(issue); }
+        if (!self.pending() && self.dir!="") {
+            let reason=cleanup(self.dir);
+            if (reason!="") { self.output=fail(reason); }
+            self.dir="";
+        }
+    }
+}
+
+pub fn idle() -> Request {
+    return new Request {exe:"",url:"",dir:"",local:false,branch:"",path:"",stage:"",revision:"",size:0,output:fail("")};
+}
+fn rejected(message:string) -> Request {
+    let job=idle(); job.output=fail(message); return job;
 }
 
 // A bare Git repository stores read-only object files on Windows. Remove
@@ -137,32 +178,7 @@ fn writable_objects(dir:string) {
     }
 }
 
-fn git(home:string,url:string,revision:string,filename:string) -> Input {
-    if (home=="") { return fail("Missing library home"); }
-    if (os.env("GIT_DIR")!="" || os.env("GIT_WORK_TREE")!="" || os.env("GIT_COMMON_DIR")!="" ||
-        os.env("GIT_OBJECT_DIRECTORY")!="" || os.env("GIT_INDEX_FILE")!="") {
-        return fail("Use Git import outside a Git hook or redirected worktree environment");
-    }
-    var branch=revision; if (branch=="") { branch="HEAD"; }
-    var path=filename; if (path=="") { path="motions.json"; }
-    if (!git_name(branch) || !git_name(path) || !path.EndsWith(".json")) { return fail("Invalid Git ref or relative JSON path"); }
-    var remote=url; let local=!web(url);
-    if (local) {
-        if (url.Contains("://") || url.Contains("@") || url.StartsWith("-") || url.StartsWith("//") || url.StartsWith(r#"\\"#) ||
-            !j.label(url) || !files.exists(url)) { return fail("Expected a Git HTTP(S) URL or local repository"); }
-        remote=files.abs_path(url);
-    } else if (!url_ok(url)) { return fail("Use an anonymous Git HTTP(S) URL without credentials or queries"); }
-    let exe=tools.git_exe(); if (exe=="") { return fail("Git executable not found"); }
-    // The directory is exclusively created here; never clean up an existing
-    // path, the user repository, or any directory named by the manifest.
-    let base=files.abs_path(home)+"/motion-transfer";
-    let leaf="fetch-"+ToString(Time.NowMs())+"-"+Crypto.Sha256(remote).Substr(0,12);
-    let dir=base+"/"+leaf;
-    files.ensure_parent(dir);
-    let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
-    if (!j.flag(made,"ok")) { return fail("Cannot create isolated Git workspace"); }
-    let reader=new Reader {exe:exe,dir:dir,url:remote,local:local};
-    let result=reader.read(branch,path);
+fn cleanup(dir:string) -> string {
     // Git marks loose objects and packs read-only on Windows. Limit the
     // attribute change to this newly created bare database's object tree.
     writable_objects(dir);
@@ -171,17 +187,45 @@ fn git(home:string,url:string,revision:string,filename:string) -> Input {
     let removed=Sys.FsRemoveAll(files.to_fs_path(dir));
     if (!had) { Sys.FsRevoke("delete"); }
     files.restore_cwd_root();
-    if (!j.flag(removed,"ok") || files.exists(dir)) { return fail("Cannot clean isolated Git workspace"); }
-    return result;
+    if (!j.flag(removed,"ok") || files.exists(dir)) { return "Cannot clean isolated Git workspace"; }
+    return "";
 }
 
-pub fn fetch(home:string,src:string,method:string,revision:string,filename:string) -> Input {
-    if (src=="" || src!=src.Trim()) { return fail("Expected a file, Git repository or HTTP(S) address"); }
+fn git(home:string,url:string,revision:string,filename:string) -> Request {
+    if (home=="") { return rejected("Missing library home"); }
+    if (os.env("GIT_DIR")!="" || os.env("GIT_WORK_TREE")!="" || os.env("GIT_COMMON_DIR")!="" ||
+        os.env("GIT_OBJECT_DIRECTORY")!="" || os.env("GIT_INDEX_FILE")!="") {
+        return rejected("Use Git import outside a Git hook or redirected worktree environment");
+    }
+    var branch=revision; if (branch=="") { branch="HEAD"; }
+    var path=filename; if (path=="") { path="motions.json"; }
+    if (!git_name(branch) || !git_name(path) || !path.EndsWith(".json")) { return rejected("Invalid Git ref or relative JSON path"); }
+    var remote=url; let local=!web(url);
+    if (local) {
+        if (url.Contains("://") || url.Contains("@") || url.StartsWith("-") || url.StartsWith("//") || url.StartsWith(r#"\\"#) ||
+            !j.label(url) || !files.exists(url)) { return rejected("Expected a Git HTTP(S) URL or local repository"); }
+        remote=files.abs_path(url);
+    } else if (!url_ok(url)) { return rejected("Use an anonymous Git HTTP(S) URL without credentials or queries"); }
+    let exe=tools.git_exe(); if (exe=="") { return rejected("Git executable not found"); }
+    // The directory is exclusively created here; never clean up an existing
+    // path, the user repository, or any directory named by the manifest.
+    let base=files.abs_path(home)+"/motion-transfer";
+    let leaf="fetch-"+ToString(Time.NowMs())+"-"+Crypto.Sha256(remote).Substr(0,12);
+    let dir=base+"/"+leaf;
+    files.ensure_parent(dir);
+    let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
+    if (!j.flag(made,"ok")) { return rejected("Cannot create isolated Git workspace"); }
+    let job=idle(); job.exe=exe; job.url=remote; job.dir=dir; job.local=local;
+    job.branch=branch; job.path=path; job.stage="init"; return job;
+}
+
+pub fn prepare(home:string,src:string,method:string,revision:string,filename:string) -> Request {
+    if (src=="" || src!=src.Trim()) { return rejected("Expected a file, Git repository or HTTP(S) address"); }
     var kind=method; var url=src;
     if (src.StartsWith("git+")) {
-        if (method!="" && method!="git") { return fail("Conflicting motion import protocols"); }
+        if (method!="" && method!="git") { return rejected("Conflicting motion import protocols"); }
         kind="git"; url=src.Substr(4,src.Len()-4);
-        if (!web(url)) { return fail("Expected git+https:// or git+http://"); }
+        if (!web(url)) { return rejected("Expected git+https:// or git+http://"); }
     }
     if (kind=="") {
         if (web(src) && (src.EndsWith(".git") || revision!="" || filename!="")) { kind="git"; }
@@ -189,10 +233,24 @@ pub fn fetch(home:string,src:string,method:string,revision:string,filename:strin
         else { kind="local"; }
     }
     if (kind=="git") { return git(home,url,revision,filename); }
-    if (revision!="" || filename!="") { return fail("--ref and --path require Git"); }
-    if (kind=="http") { return http(url); }
-    if (kind!="local" || src.Contains("://")) { return fail("Unsupported motion source"); }
-    return source("local",groups.read(src),"","");
+    if (revision!="" || filename!="") { return rejected("--ref and --path require Git"); }
+    if (kind=="http") {
+        if (!url_ok(url)) { return rejected("Use a direct HTTP(S) URL without credentials, fragments or queries"); }
+        let exe=tools.curl_exe(); if (exe=="") { return rejected("curl is required for HTTP import"); }
+        let job=idle(); job.url=url; job.exe=exe; job.stage="http"; return job;
+    }
+    if (kind!="local" || src.Contains("://")) { return rejected("Unsupported motion source"); }
+    let job=idle(); job.output=source("local",groups.read(src),"",""); return job;
+}
+
+pub fn fetch(home:string,src:string,method:string,revision:string,filename:string) -> Input {
+    let job=prepare(home,src,method,revision,filename);
+    while (job.pending()) {
+        files.restore_cwd_root();
+        let value=os.exec(job.exe,job.arguments(),os.cwd());
+        job.accept(Json.Has(value,"code") && Json.AsI64(Json.Get(value,"code"))==0,j.text(value,"stdout"),false);
+    }
+    return job.output;
 }
 
 // Preview and confirmation use the same object, so a concurrent remote
