@@ -1,0 +1,313 @@
+// A montage is an editing surface over the active timeline, never a second
+// sequence. The only commit path recompiles the whole candidate, then applies
+// Take's external-write check and history semantics.
+import "StudioMotion.wang" as motion;
+import "Timeline.wang" as tl;
+import "Rig.wang" as rig;
+import "StudioPacks.wang" as packs;
+import "EditJson.wang" as j;
+
+fn clamp(v:int32,lo:int32,hi:int32) -> int32 {
+    if (v<lo || hi<lo) { return lo; }
+    if (v>hi) { return hi; }
+    return v;
+}
+fn without(src:json,field:string) -> json {
+    let out=Json.Object(); let ids=Json.Keys(src);
+    for i in 0..ids.Len() {
+        let id=ids.Get(i);
+        if (id!=field) { Json.Set(out,id,Json.Get(src,id)); }
+    }
+    return out;
+}
+fn set_time(row:json,field:string,f:int32,rate:tl.Rate) {
+    Json.Set(row,field,Json.FromF64(tl.seconds_at(f,rate)));
+}
+fn extend(doc:json,seq:tl.Sequence,end:int32) {
+    if (end>seq.frames) { set_time(doc,"duration",end,tl.rate_of(seq)); }
+}
+pub fn fade_in(s:tl.Strip,rate:tl.Rate) -> int32 {
+    return tl.frame_at(Math.Max(0,Math.Min(s.duration,s.fade_in-s.fade_start)),rate);
+}
+pub fn fade_out(s:tl.Strip,rate:tl.Rate) -> int32 {
+    return tl.frame_at(Math.Max(0,Math.Min(s.duration,s.fade_out-(s.fade_span-s.fade_start-s.duration))),rate);
+}
+fn branch(r:rig.Rig,root:string) -> json {
+    let result=Json.Array(); let parent=r.index_of(root);
+    if (parent<0) { return result; }
+    for i in 0..r.count() {
+        var bone=i;
+        for depth in 0..r.count() {
+            if (bone<0 || bone>=r.count()) { break; }
+            if (bone==parent) { Json.Push(result,Json.FromString(r.bones.Get(i).name)); break; }
+            bone=r.bones.Get(bone).parent;
+        }
+    }
+    return result;
+}
+fn same_mask(a:tl.Strip,b:tl.Strip) -> bool {
+    if (a.mask.Len()!=b.mask.Len()) { return false; }
+    for i in 0..a.mask.Len() { if (!b.mask.Contains(a.mask.Get(i))) { return false; } }
+    return true;
+}
+fn retime(row:json,s:tl.Strip,new_length:int32,rate:tl.Rate) -> json {
+    let next=without(row,"fadeWindow");
+    let length=tl.frame_at(s.duration,rate);
+    let ratio=new_length as float64/length as float64;
+    // Proportionally stretch the original envelope, not just its visible
+    // remainder. This keeps an inherited half-fade from restarting at zero.
+    let start=Math.Round(tl.frame_at(s.fade_start,rate) as float64*ratio) as int32;
+    let window=clamp(Math.Round(tl.frame_at(s.fade_span,rate) as float64*ratio) as int32,start+new_length,3600);
+    let fade_a=clamp(Math.Round(tl.frame_at(s.fade_in,rate) as float64*ratio) as int32,0,window);
+    let fade_b=clamp(Math.Round(tl.frame_at(s.fade_out,rate) as float64*ratio) as int32,0,window-fade_a);
+    if (start!=0 || window!=new_length) {
+        let bounds=Json.Array();
+        Json.Push(bounds,Json.FromF64(tl.seconds_at(start,rate))); Json.Push(bounds,Json.FromF64(tl.seconds_at(window,rate)));
+        Json.Set(next,"fadeWindow",bounds);
+    }
+    set_time(next,"duration",new_length,rate);
+    set_time(next,"fadeIn",fade_a,rate); set_time(next,"fadeOut",fade_b,rate);
+    Json.Set(next,"speed",Json.FromF64(s.speed/ratio));
+    return next;
+}
+
+pub class Desk {
+    // Display state is local to the editor. All authored information lives in
+    // the original JSON (including user metadata, markers, shapes and IK).
+    first:int32; start:int32; span:int32; page:int32; library:bool; pick:int32;
+    blend:int32; drag:string; index:int32; anchor:int64; delta:int32;
+    original:string; original_path:string; notice:string; error:bool;
+
+    pub fn reset(t:motion.Transport) {
+        let doc=t.document;
+        self.start=0; self.span=doc.seq.frames; self.first=0; self.page=0;
+        self.cancel(); self.notice=""; self.error=false;
+        self.library=doc.seq.strips.Len()==0; self.pick= -1;
+        for i in 0..t.clips.Len() {
+            if (i!=t.slot && t.clips.Get(i).name!="bind_pose") {
+                if (self.pick<0) { self.pick=i; }
+                if (t.clips.Get(i).name=="walk") { self.pick=i; break; }
+            }
+        }
+    }
+    pub fn zoom(frames:int32,pivot:int32,factor:float64) {
+        let old=self.span;
+        self.span=clamp(Math.Round(old as float64*factor) as int32,1,frames);
+        if (frames>=12 && self.span<12) { self.span=12; }
+        if (old>0 && pivot>=self.start && pivot<=self.start+old) {
+            self.start=pivot-(pivot-self.start)*self.span/old;
+        } else { self.start=pivot-self.span/2; }
+        self.start=clamp(self.start,0,frames-self.span);
+    }
+    pub fn ensure(t:motion.Transport,rows:int32) {
+        let doc=t.document; let n=doc.seq.strips.Len();
+        // An undo or reload can shorten the sequence without going through
+        // commit(). Never map the next gesture into that discarded range.
+        if (self.span<1 || self.span>doc.seq.frames) { self.span=doc.seq.frames; }
+        self.start=clamp(self.start,0,doc.seq.frames-self.span);
+        if (n>0 && doc.selected>=0 && doc.selected<n) {
+            if (doc.selected<self.first) { self.first=doc.selected; }
+            if (doc.selected>=self.first+rows) { self.first=doc.selected-rows+1; }
+        }
+        self.first=clamp(self.first,0,n-rows);
+        let f=t.frame_number();
+        if (f<self.start || f>self.start+self.span) { self.zoom(doc.seq.frames,f,1); }
+    }
+    pub fn cancel() {
+        self.drag=""; self.original=""; self.original_path=""; self.index= -1; self.delta=0;
+    }
+    fn reject(s:string) -> bool { self.notice=s; self.error=true; return false; }
+    pub fn begin(t:motion.Transport,idx:int32,handle:string,x:int64) -> bool {
+        let doc=t.document;
+        if (!t.on_timeline() || idx<0 || idx>=doc.seq.strips.Len()) { return false; }
+        self.cancel(); self.notice=""; self.error=false;
+        t.select_strip(idx); self.library=false;
+        if (doc.seq.strips.Get(idx).locked) { return self.reject("Strip is locked"); }
+        self.index=idx; self.anchor=x; self.original=doc.text; self.original_path=doc.path;
+        self.drag=handle; return true;
+    }
+    pub fn track(t:motion.Transport,x:int64,width:int64) -> bool {
+        if (self.drag=="" || width<1) { return false; }
+        let doc=t.document;
+        if (!t.on_timeline() || doc.path!=self.original_path || doc.text!=self.original ||
+            doc.selected!=self.index || self.index<0 || self.index>=doc.seq.strips.Len()) {
+            self.cancel(); return self.reject("Timeline changed during drag");
+        }
+        let s=doc.seq.strips.Get(self.index); let rate=tl.rate_of(doc.seq);
+        let left=tl.frame_at(s.start,rate); let n=tl.frame_at(s.duration,rate);
+        var d=Math.Round((x-self.anchor) as float64*self.span as float64/width as float64) as int32;
+        if (self.drag=="move") { d=clamp(d,-left,doc.seq.frames-left-n); }
+        else if (self.drag=="left") { d=clamp(d,0,n-1); }
+        else if (self.drag=="right") { d=clamp(d,1-n,0); }
+        else if (self.drag=="stretch") { d=clamp(d,1-n,3600-left-n); }
+        else if (self.drag=="fade_in") {
+            let a=fade_in(s,rate);
+            d=clamp(d,-a,n-a-fade_out(s,rate));
+        } else if (self.drag=="fade_out") {
+            let b=fade_out(s,rate);
+            d=clamp(d,fade_in(s,rate)+b-n,b);
+        } else { self.cancel(); return self.reject("Unknown strip edit"); }
+        self.delta=d; return true;
+    }
+    pub fn end(t:motion.Transport,x:int64,width:int64,store:packs.Store,automatic:bool) -> bool {
+        if (!self.track(t,x,width)) { return false; }
+        let op=self.drag; let d=self.delta; self.cancel();
+        if (d==0) { return true; }
+        return self.edit(t,op,d,"",store,automatic);
+    }
+
+    fn commit(t:motion.Transport,obj:json,selected:int32,frame:int32,store:packs.Store,automatic:bool) -> bool {
+        let doc=t.document; let total=doc.seq.frames;
+        if (!doc.replace(Json.Stringify(obj),t.skeleton,store,automatic)) { return self.reject(doc.notice); }
+        t.select_strip(selected);
+        t.present(true); t.go(frame);
+        if (self.span>=total) { self.start=0; self.span=doc.seq.frames; }
+        self.library=false; self.notice=doc.notice; return true;
+    }
+    // For non-integer rates a non-looping clip may end between display
+    // frames. Retime it to the nearest frame instead of overrunning its tail.
+    fn place(t:motion.Transport,op:string,store:packs.Store,automatic:bool) -> bool {
+        let doc=t.document; let seq=doc.seq; let rate=tl.rate_of(seq);
+        if (self.pick<0 || self.pick>=t.clips.Len() || self.pick==t.slot) { return self.reject("Choose a source motion"); }
+        let clip=t.clips.Get(self.pick);
+        if (clip.name=="bind_pose" || clip.duration<=0) { return self.reject("Choose a source motion"); }
+        let obj=Json.Parse(doc.text); var rows=Json.Get(obj,"strips");
+        if (Json.Type(rows)!="array") { rows=Json.Array(); }
+        var start=seq.frames; var fade=0;
+        var length=Math.Round(clip.duration*rate.value()) as int32;
+        if (length<1) { length=1; }
+        var row=Json.Object(); var index=seq.strips.Len();
+        if (op=="replace") {
+            index=doc.selected;
+            if (index<0 || index>=seq.strips.Len()) { return self.reject("Select a strip"); }
+            let s=seq.strips.Get(index);
+            if (s.locked) { return self.reject("Strip is locked"); }
+            start=tl.frame_at(s.start,rate); length=tl.frame_at(s.duration,rate);
+            let src=j.row(rows,index);
+            let keep=["mask","muted","solo","weight","fadeIn","fadeOut","fadeWindow","openEnd"];
+            for k in 0..keep.Len() {
+                let name=keep.Get(k); if (Json.Has(src,name)) { Json.Set(row,name,Json.Get(src,name)); }
+            }
+        } else if (op=="at_frame") {
+            start=t.frame_number();
+            if (doc.direct_track(t.joint())>=0 && start<seq.frames) { return self.reject("Append after the editable keys"); }
+        } else if (op=="append" && self.blend>0) {
+            for i in 0..seq.strips.Len() {
+                let prev=seq.strips.Get(i);
+                if (prev.muted || prev.mask.Len()>0 || prev.fade_out>0) { continue; }
+                let n=tl.frame_at(prev.duration,rate);
+                if (tl.frame_at(prev.start,rate)+n!=start) { continue; }
+                fade=clamp(self.blend,0,clamp(n-fade_in(prev,rate),0,length-1));
+            }
+            start-=fade;
+        }
+        if (start+length>3600) { return self.reject("Timeline exceeds 3600 frames"); }
+        Json.Set(row,"clip",Json.FromString(clip.name)); set_time(row,"start",start,rate); set_time(row,"duration",length,rate);
+        if (fade>0) { set_time(row,"fadeIn",fade,rate); }
+        if (!clip.loop || op=="replace") { Json.Set(row,"speed",Json.FromF64(clip.duration/tl.seconds_at(length,rate))); }
+        if (op=="replace") { Json.Set(rows,j.at(index),row); } else { Json.Push(rows,row); }
+        Json.Set(obj,"strips",rows); extend(obj,seq,start+length);
+        return self.commit(t,obj,index,start,store,automatic);
+    }
+
+    pub fn edit(t:motion.Transport,op:string,d:int32,root:string,store:packs.Store,automatic:bool) -> bool {
+        self.error=false; self.notice="";
+        if (!t.on_timeline() || !t.document.seq.ok) { return self.reject("Open a timeline"); }
+        if (op=="append" || op=="at_frame" || op=="replace") { return self.place(t,op,store,automatic); }
+        let doc=t.document; let seq=doc.seq; let sel=doc.selected; let rate=tl.rate_of(seq);
+        if (sel<0 || sel>=seq.strips.Len()) { return self.reject("Select a strip"); }
+        let s=seq.strips.Get(sel);
+        let frame=t.frame_number(); let first=tl.frame_at(s.start,rate); let length=tl.frame_at(s.duration,rate);
+        let last=first+length;
+        if (s.locked && op!="mute" && op!="solo" && op!="lock") { return self.reject("Strip is locked"); }
+        if (op=="split" || op=="left" || op=="right" || op=="fade_in" || op=="fade_out" || op=="mute" || op=="solo" || op=="lock") {
+            var what=op; var u=0; var v=0;
+            if (op=="split") { u=frame; }
+            if (op=="left") { what="crop"; u=first+d; v=last; }
+            if (op=="right") { what="crop"; u=first; v=last+d; }
+            if (op=="fade_in" || op=="fade_out") {
+                what="crossfade"; u=fade_in(s,rate); v=fade_out(s,rate);
+                if (op=="fade_in") { u+=d; } else { v-=d; }
+                if (u<0 || v<0 || u+v>length) { return self.reject("Fades must fit in the strip"); }
+            }
+            if (!doc.strip_edit(what,u as float64,v as float64,t.skeleton,store,automatic)) { return self.reject(doc.notice); }
+            t.present(true); t.go(frame);
+            if (op=="split") { t.select_strip(sel+1); }
+            self.notice=doc.notice; return true;
+        }
+        let obj=Json.Parse(doc.text); let rows=Json.Get(obj,"strips");
+        var index=sel; var row=j.row(rows,sel); var cursor=frame;
+        if (op=="move" || op=="duplicate") {
+            var next=first+d;
+            if (op=="duplicate") { next=last; index=seq.strips.Len(); }
+            if (next<0 || next+length>3600) { return self.reject("Move outside timeline"); }
+            if (op=="duplicate") { row=Json.Parse(Json.Stringify(row)); }
+            set_time(row,"start",next,rate); extend(obj,seq,next+length); cursor=next;
+        } else if (op=="stretch") {
+            let n=length+d;
+            if (n<=0 || first+n>3600) { return self.reject("Invalid strip length"); }
+            row=retime(row,s,n,rate); extend(obj,seq,first+n);
+        } else if (op=="reverse") {
+            Json.Set(row,"reverse",Json.FromBool(!s.reverse));
+        } else if (op=="repeat") {
+            if (s.repeat && (s.phase>0 || s.duration*s.speed>s.limit-s.offset+1e-9)) {
+                return self.reject("Trim to one cycle first");
+            }
+            Json.Set(row,"repeat",Json.FromBool(!s.repeat));
+        } else if (op=="weight") {
+            let next=clamp(Math.Round(s.weight*100) as int32+d,0,100);
+            if (Math.Abs(s.weight-next as float64/100)<1e-8) { return self.reject("Weight is at the limit"); }
+            Json.Set(row,"weight",Json.FromF64(next as float64/100));
+        } else if (op=="mask") {
+            if (root=="") { row=without(row,"mask"); }
+            else {
+                let mask=branch(t.skeleton,root);
+                if (Json.Len(mask)==0) { return self.reject("Unknown branch root"); }
+                Json.Set(row,"mask",mask);
+            }
+        } else if (op=="order") {
+            let next=sel+d;
+            if (next<0 || next>=seq.strips.Len() || (d!=1 && d!= -1)) { return self.reject("End of stack"); }
+            if (seq.strips.Get(next).locked) { return self.reject("Strip is locked"); }
+            Json.Set(rows,j.at(sel),j.row(rows,next)); index=next;
+        } else if (op=="join") {
+            // Later strips mix over earlier ones. Ramp only the incoming strip:
+            // fading both would blend through the rest pose at mid transition.
+            var prior= -1;
+            for i in 0..sel {
+                let p=seq.strips.Get(i);
+                if (!p.muted && same_mask(p,s)) { prior=i; }
+            }
+            if (prior<0) { return self.reject("Choose the later strip with the same mask"); }
+            let prev=seq.strips.Get(prior);
+            let n=tl.frame_at(prev.duration,rate); let end=tl.frame_at(prev.start,rate)+n;
+            if (d<1 || d>=length || d>n-fade_in(prev,rate) || d+fade_out(s,rate)>length) {
+                return self.reject("Fades must fit in the strip");
+            }
+            if (fade_out(prev,rate)>0) {
+                if (prev.locked) { return self.reject("Strip is locked"); }
+                let earlier=j.row(rows,prior); set_time(earlier,"fadeOut",0,rate);
+                Json.Set(rows,j.at(prior),earlier);
+            }
+            cursor=end-d; row=without(row,"fadeWindow");
+            set_time(row,"start",cursor,rate); set_time(row,"fadeIn",d,rate);
+            set_time(row,"fadeOut",fade_out(s,rate),rate);
+            extend(obj,seq,cursor+length);
+        } else if (op=="remove") {
+            if (seq.strips.Len()==1 && seq.tracks.Len()==0 && seq.clip.shapes.items.Len()==0) {
+                return self.reject("Keep one motion or add another first");
+            }
+            let remaining=Json.Array();
+            for i in 0..Json.Len(rows) { if (i!=sel) { Json.Push(remaining,j.row(rows,i)); } }
+            Json.Set(obj,"strips",remaining);
+            return self.commit(t,obj,sel,frame,store,automatic);
+        } else { return self.reject("Unknown strip edit"); }
+        if (index==Json.Len(rows)) { Json.Push(rows,row); } else { Json.Set(rows,j.at(index),row); }
+        Json.Set(obj,"strips",rows);
+        return self.commit(t,obj,index,cursor,store,automatic);
+    }
+}
+pub fn create() -> Desk {
+    return new Desk {first:0,start:0,span:0,page:0,library:false,pick:0,blend:6,drag:"",index: -1,
+        anchor:0,delta:0,original:"",original_path:"",notice:"",error:false};
+}
