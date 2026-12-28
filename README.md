@@ -128,6 +128,7 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 built-in clips
+& .\build\bin\vbuilder-cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject # editable hair, cape and fluff
 & .\build\bin\vbuilder-cli anim creature list --json                      # rigged species and their actions
 & .\build\bin\vbuilder --preset dragon --anim fly                         # desktop: paw button, then Enter
 & .\build\bin\vbuilder-cli anim creature dragon --motion fly -o build/fly.vproject

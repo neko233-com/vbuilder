@@ -114,6 +114,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 条内置 clip
+& .\build\bin\vbuilder-cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject # 长发、披风、飘絮同场，可继续改键
 & .\build\bin\vbuilder-cli anim creature list --json                      # 动物与可用动作
 & .\build\bin\vbuilder --preset dragon --anim fly                         # 桌面也可点顶栏爪印预览，Enter 创建
 & .\build\bin\vbuilder-cli anim creature dragon --motion fly -o build/fly.vproject # 可编辑西方龙

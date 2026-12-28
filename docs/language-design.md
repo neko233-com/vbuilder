@@ -6,6 +6,10 @@ Studio sends the same projected triangles used by the software viewport into a b
 
 A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
 
+## Secondary motion
+
+[Dynamics](cli.md#secondary-motion) consumes a **posed** actor. A CPU solver samples the drivers at ≥120 Hz in metres, projects distance, shear, bending and contact constraints, then converts guide positions and transported frames back to local keys. Looping shots crossfade two simulation cycles and reproject; time uses the exact rational frame rate. Hair follows tapered guide chains, cloth uses a four-weight control grid. Seeded airborne pieces use independent gust paths with root motion removed, not the cloth solver. The GPU can skin these results without knowing the recipe. Body capsules and point self-contact do not provide triangle-level continuous collision detection. Existing authored body tracks and strip references remain intact unless the user asks for another action.
+
 ## Rigged creatures
 
 A desktop preview is a separate actor and playback cache, not a script mutation. Only accepting it populates the active scene. The CLI, preset and group use the same rig and clip builders.

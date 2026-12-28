@@ -523,6 +523,21 @@ Each pack requires a nonempty name and schema. Filenames supply the IDs.
 
 See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/).
 
+### Secondary motion
+
+`anim dynamics list --json` returns `vbuilder.dynamics-result/1`, `ok` and `choices` (arrays for `hair`, `color`, `cloth`, `fabric`, `drift`). Generation returns the same schema with `settings`, `stats`, `output`, resolved `motion`, `frames`, and either `project` (published revision) or `proof` (GLB stream and whole-frame pose readback). Invalid inputs use `E_DYNAMICS`. The [example recipe](../examples/characters/summer-breeze.json) is a **host data file**, not executable pipe syntax.
+
+`vbuilder.dynamics/1` requires `schema` and at least one enabled layer. Unknown keys and parameters of disabled layers are rejected. Defaults below; lengths, thickness and spawn radius are fractions of the rig reference height.
+
+| Layer | Settings |
+|---|---|
+| `hair` | `none`, `loose`, `ponytail`, `twintails`, `braid`. `color`: moon, ink, chestnut, honey, rose. `hair_length` 0.55 (0.16–0.85), `volume` 1 (0.5–1.65), `wave` 1 (0–2), `stiffness` 1 (0.1–4), `locks` 9 (5–18, braid uses a single plait), `nodes` 9 (5–16 per guide). Two extra temple guides. |
+| `cloth` | `none`, `cape`, `scarf`, `skirt`. `fabric`: linen, silk, wool, leather. `cloth_length` 0.12–0.86, `width` 0.45–1.8, `folds` 0–12, `columns` 2–21, `rows` 4–18, `thickness` 0.0005–0.008. Defaults: cape 0.61/7×10/5 folds, scarf 0.54/two 3×10 silk panels/1 fold, skirt 0.39/15×7/11 folds. |
+| `drift` | `none`, `fluff`, `seed`, `petal`, `feather`. `count` 24 (1–96), `size` 1 (0.35–4), `radius` 0.68 (0.12–3), `lift` 0.015 (−0.5–0.5), `seed` 31 (0–2147483645). |
+| Environment | `wind` [1.4,1.6,0.48] m/s, magnitude ≤30; `gust` 0.65 (0–1), `floor` 0 m (±1000), `gravity` 9.81 m/s² (0–30), `damping` 1.4 (0–18), `friction` 0.25 (0–1), `iterations` 8 (2–32), booleans `body` and `self_contact` true. Optional `colliders`: up to 64 objects `{"bone":"chest","radii":[0.08,0.07]}` following the named segment, radii in (0,0.5] of height. |
+
+`stats`: `solver` (cpu-xpbd, cpu-drift or cpu-xpbd+drift), `controls`, `particles`, `capsules`, `links`, `steps`, projection counts `contacts` and `pairs`, `peak_strain` (relative stretch), `max_body_penetration_m`, `max_guide_overlap_m`, `new_joints`, `bones`, `new_parts`, `parts`, `triangles` and `vertices`. Residuals refer to simulated guide points at sampled frames, **not** surface intersections. Joint limit 1024; up to 1200 frame intervals, 140000 joint samples and 60 s of constraint simulation. See [usage](cli.md#secondary-motion).
+
 ### Creatures
 
 The optional desktop accepts a listed species as `--preset` and the short action ID as `--anim`. The window reports the full key; the short form does not shadow a key on other skeletons. Without `--anim`, the first preset action is selected. See [desktop workflow](studio.md#动物工作台).

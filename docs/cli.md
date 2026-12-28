@@ -670,6 +670,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | Command | What it does |
 |---|---|
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
+| `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
 | `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
 | `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
@@ -698,6 +699,19 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
 ./build/bin/vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
+
+### Secondary motion
+
+```powershell
+& $cli anim dynamics list --json
+& $cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject
+& $cli anim dynamics --hair braid --color chestnut --cloth scarf --fabric silk --drift petal --wind -1,2,0.6 --motion run -o build/silk.glb --json
+& $cli anim dynamics build/fly.vproject --drift feather --count 32 --seed 123 -o build/feathers.vproject
+```
+
+Without input, start with Lune. A new hairstyle replaces the starter curtain and can recolor the fringe. With a `.vbuilder` or `.vproject`, append layers instead of erasing existing geometry. Input mesh and joint names must not collide with generated names. Use named joints `head` for hair, `chest` for a cape, `neck` for scarves and `hips` for a skirt. Drift only requires a root. Unbound scenes use the fitted humanoid. A new project must be beside its source project; no overwrites.
+
+Keep the input timeline by default (or walk / first animal motion without a take). `--motion` explicitly replaces the body action with a built-in, installed `group/name`, compatible creature action or `rest`. CLI options override [recipe fields](spec.md#secondary-motion) in any order: `--hair`, `--hair-length`, `--color`, `--cloth`, `--cloth-length`, `--fabric`, `--drift`, `--count`, `--size`, `--seed`, `--wind X,Y,Z`, `--gust`. For example `--hair-length 0.6` means 60% of the reference height. Re-run against the pre-effect project to vary the recipe. The output is a regular weight-painted rig with editable curves, not a live simulation; wind changes require rebaking. GLB checks include every whole frame and the final boundary.
 
 ### Rigged creatures
 

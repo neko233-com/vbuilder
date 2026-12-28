@@ -1,0 +1,232 @@
+// Sample a body clip in its own rig space, simulate in metres and turn
+// control-point trajectories back into local skeletal keys. The resulting
+// skin is portable: players need no cloth solver, plug-in or scene script.
+import "Core.wang" as c;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "Binding.wang" as binding;
+import "FaunaMesh.wang" as shape;
+import "PoseMath.wang" as pm;
+import "SecondarySolve.wang" as solve;
+
+pub class Controller {
+    owner:int32; bone:int32; previous:int32; next:int32;
+    world:rig.Matrix; prior:c.V3;
+}
+pub class Collider {
+    bone:int32; start:c.V3; end:c.V3;
+}
+pub class Sample {
+    pos:List<c.V3>;
+}
+
+fn apply(m:rig.Matrix,v:c.V3,scale:float64,out:c.V3) {
+    m.point(v.x/scale,v.y/scale,v.z/scale,out);
+    out.set(out.x*scale,out.y*scale,out.z*scale);
+}
+
+// Shortest arc from one world tangent to another. Composing it with
+// the transported parent frame avoids an arbitrary roll on a vertical lock.
+fn arc(a:c.V3,b:c.V3,out:rig.Matrix) {
+    let u=c.vNorm(a); let v=c.vNorm(b); let dot=c.vDot(u,v);
+    if (dot>0.999999999999 || c.vLen(u)<1e-10 || c.vLen(v)<1e-10) {
+        out.transform(0,0,0,0,0,0); return;
+    }
+    let axis=c.vCross(u,v);
+    var qw=1+dot; var x=axis.x; var y=axis.y; var z=axis.z;
+    if (qw<1e-10) {
+        let perp=shape.normal_to(u,c.v3(1,0,0));
+        x=perp.x; y=perp.y; z=perp.z; qw=0;
+    }
+    let k=2.0/(x*x+y*y+z*z+qw*qw);
+    out.set_rigid(1-k*(y*y+z*z),k*(x*y+z*qw),k*(z*x-y*qw),
+        k*(x*y-z*qw),1-k*(x*x+z*z),k*(y*z+x*qw),
+        k*(z*x+y*qw),k*(y*z-x*qw),1-k*(x*x+y*y),0,0,0);
+}
+
+pub class Stage {
+    actor:shape.Actor; source:anim.Clip; clip:anim.Clip; world:solve.World;
+    controls:List<Controller>; colliders:List<Collider>;
+    base_parts:int32; base_bones:int32; frames:int32; unit:float64; dt:float64;
+    peak_strain:float64; penetration:float64; overlap:float64; error:string;
+    pub fn node(owner:int32,p:c.V3,mobility:float64,radius:float64,follow:float64,drag:float64) -> int32 {
+        let index=self.world.node(c.vMul(p,self.unit),mobility,radius*self.unit,follow,drag);
+        self.controls.Push(new Controller {owner:owner,bone: -1,previous: -1,next: -1,world:rig.matrix(),prior:c.v3(0,0,0)});
+        return index;
+    }
+    pub fn control(i:int32) -> int32 { return self.controls.Get(i).bone; }
+    pub fn rest(i:int32) -> c.V3 { return c.vMul(self.world.points.Get(i).rest,1.0/self.unit); }
+    pub fn grid(tag:string,first:int32,width:int32,rows:int32,stretch:float64,shear:float64,bend:float64) {
+        if (self.error!="") { return; }
+        if (first<0 || width<1 || rows<2 || first+width*rows!=self.controls.Len()) { self.error="Bad guide grid"; return; }
+        let a=self.actor; self.world.grid(first,width,rows,stretch,shear,bend);
+        for y in 0..rows {
+            for x in 0..width {
+                let n=first+y*width+x; let pt=self.controls.Get(n);
+                if (pt.owner<0 || pt.owner>=self.base_bones) { self.error="Missing guide anchor"; return; }
+                let head=self.rest(n); var parent=pt.owner;
+                if (y>0) { pt.previous=n-width; parent=self.control(n-width); }
+                var tail=shape.copy(head);
+                if (y<rows-1) { pt.next=n+width; tail=self.rest(n+width); }
+                else { tail=c.vAdd(head,c.vMul(c.vSub(head,self.rest(n-width)),0.33)); }
+                if (c.vLen(c.vSub(tail,head))<1e-8) { self.error="Zero-length guide segment"; return; }
+                var stem=tag+"_"; if (width>1) { stem=shape.numbered(stem,x)+"_"; }
+                pt.bone=a.bone(shape.numbered(stem,y),parent,head,tail);
+            }
+        }
+    }
+    pub fn capsule(bone:int32,start:c.V3,end:c.V3,ra:float64,rb:float64) {
+        if (bone<0 || bone>=self.base_bones || ra<=0 || rb<=0) { return; }
+        self.world.capsule(ra*self.unit,rb*self.unit);
+        self.colliders.Push(new Collider {bone:bone,start:c.vMul(start,self.unit),end:c.vMul(end,self.unit)});
+    }
+    pub fn body(id:string,ra:float64,rb:float64) {
+        let r=self.actor.r; let i=r.index_of(id);
+        if (i<0) { return; }
+        let b=r.bones.Get(i); let h=r.height;
+        self.capsule(i,b.head,b.tail,ra*h,rb*h);
+    }
+    pub fn humanoid() {
+        self.body("hips",0.083,0.070); self.body("spine",0.070,0.072);
+        self.body("chest",0.079,0.074); self.body("neck",0.048,0.038);
+        let r=self.actor.r; let i=r.index_of("head");
+        if (i>=0) {
+            let b=r.bones.Get(i); self.capsule(i,c.vLerp(b.head,b.tail,0.2),c.vLerp(b.head,b.tail,0.65),0.051*r.height,0.062*r.height);
+        }
+        for k in 0..2 {
+            let side=shape.side(k);
+            self.body(side+"shoulder",0.048,0.050); self.body(side+"upper_arm",0.049,0.034);
+            self.body(side+"lower_arm",0.035,0.026); self.body(side+"hand",0.025,0.03);
+            self.body(side+"upper_leg",0.059,0.045); self.body(side+"lower_leg",0.044,0.028);
+        }
+    }
+    fn drive(player:anim.Sampler,u:float64) {
+        let w=self.world; let unit=self.unit;
+        player.tick(self.actor.r,self.source,u*self.source.duration);
+        w.air.phase=u*2*c.pi();
+        for i in 0..self.controls.Len() {
+            let ctrl=self.controls.Get(i); let point=w.points.Get(i);
+            apply(player.skin.Get(ctrl.owner),point.rest,unit,point.goal);
+        }
+        let a=c.v3(0,0,0); let b=c.v3(0,0,0);
+        for i in 0..self.colliders.Len() {
+            let col=self.colliders.Get(i); let m=player.skin.Get(col.bone);
+            apply(m,col.start,unit,a); apply(m,col.end,unit,b);
+            w.bodies.Get(i).place(a,b);
+        }
+    }
+    fn capture() -> Sample {
+        let s=new Sample {pos:List.New()};
+        for i in 0..self.controls.Len() { s.pos.Push(shape.copy(self.world.points.Get(i).p)); }
+        return s;
+    }
+    fn mix(a:Sample,b:Sample,u:float64) {
+        let w=self.world; let t=u*u*(3-2*u);
+        for i in 0..self.controls.Len() {
+            let p=w.points.Get(i);
+            if (p.inv==0) { p.p.set(p.goal.x,p.goal.y,p.goal.z); }
+            else { p.p=c.vLerp(b.pos.Get(i),a.pos.Get(i),t); }
+            p.old.set(p.p.x,p.p.y,p.p.z);
+        }
+        w.relax(self.dt);
+    }
+    // One joint at every guide node. The child displacement includes
+    // elastic extension and the parent rotation is removed exactly once.
+    fn record(player:anim.Sampler,u:float64,first:int32) {
+        let points=self.world.points; let r=self.actor.r;
+        let swing=rig.matrix(); let local=rig.matrix();
+        for i in 0..self.controls.Len() {
+            let ctrl=self.controls.Get(i); let b=r.bones.Get(ctrl.bone);
+            let pos=points.Get(i).p; let w=ctrl.world;
+            var parent=player.worlds.Get(ctrl.owner);
+            if (ctrl.previous>=0) { parent=self.controls.Get(ctrl.previous).world; }
+            if (ctrl.next<0) { w.copy(parent.m); }
+            else {
+                let direction=rig.mat_apply_dir(parent.m,c.vSub(b.tail,b.head));
+                arc(direction,c.vSub(points.Get(ctrl.next).p,pos),swing);
+                w.product(swing.m,parent.m);
+            }
+            w.m.Set(12,pos.x/self.unit); w.m.Set(13,pos.y/self.unit); w.m.Set(14,pos.z/self.unit);
+            local.relative(parent.m,w.m); pm.euler(local.m,ctrl.prior);
+            let delta=c.vSub(b.head,r.bones.Get(b.parent).head);
+            let k=anim.rot_key(u,ctrl.prior.x,ctrl.prior.y,ctrl.prior.z);
+            k.tx=local.m.Get(12)-delta.x; k.ty=local.m.Get(13)-delta.y; k.tz=local.m.Get(14)-delta.z;
+            let tr=self.clip.tracks.Get(first+i);
+            if (u==1 && self.source.loop) { k.set_from(tr.keys.Get(0)); k.u=1; }
+            tr.keys.Push(k);
+        }
+        let w=self.world;
+        self.peak_strain=Math.Max(self.peak_strain,w.strain());
+        self.penetration=Math.Max(self.penetration,w.body_contacts(false,0));
+        if (w.self_contact) { self.overlap=Math.Max(self.overlap,w.contacts_between(false)); }
+    }
+    pub fn bake() -> string {
+        if (self.error!="") { return self.error; }
+        let bad=binding.rest_error(self.actor.r); if (bad!="") { return bad; }
+        if (self.controls.Len()==0) { return ""; }
+        if (self.frames<1 || self.frames>1200 || (self.frames+1)*self.controls.Len()>140000 || self.source.duration>60) {
+            return "Split this shot into takes of up to 60 s / 1200 frames";
+        }
+        let first=self.clip.tracks.Len(); let r=self.actor.r;
+        for i in 0..self.controls.Len() {
+            let idx=self.control(i);
+            if (idx<0 || idx>=r.count()) { return "Invalid control joint"; }
+            self.clip.tracks.Push(anim.track(r.bones.Get(idx).name));
+        }
+        let player=anim.sampler(r,self.source);
+        let w=self.world; let frame_dt=self.source.duration/self.frames as float64;
+        let steps=Math.Max(1,Math.Ceil(120*frame_dt-1e-9)) as int32; self.dt=frame_dt/steps as float64;
+        self.drive(player,0); w.home();
+        for step in 0..32 { w.step(self.dt); }
+        // Two consecutive cycles overlap. Crossfade the later one into
+        // the earlier one: end of A == start of B by construction. Blend
+        // positions, not wrapped Euler angles, and re-project constraints.
+        let a:List<Sample> = List.New(); let b:List<Sample> = List.New();
+        var passes=1; if (self.source.loop) { passes=2; }
+        for pass in 0..passes {
+            for f in 0..self.frames+1 {
+                if (f>0) {
+                    for sub in 0..steps {
+                        let u=((f-1) as float64+(sub+1) as float64/steps as float64)/self.frames as float64;
+                        self.drive(player,u); w.step(self.dt);
+                    }
+                }
+                if (passes==1) { self.record(player,f as float64/self.frames as float64,first); }
+                else if (pass==0) { a.Push(self.capture()); } else { b.Push(self.capture()); }
+            }
+        }
+        if (passes==2) {
+            for f in 0..self.frames+1 {
+                let u=f as float64/self.frames as float64;
+                self.drive(player,u); self.mix(a.Get(f),b.Get(f),u); self.record(player,u,first);
+            }
+        }
+        return "";
+    }
+}
+
+pub fn stage(parts:List<c.Mesh>,skeleton:rig.Rig,clip:anim.Clip,unit:float64) -> Stage {
+    let a=shape.actor("secondary"); let result=binding.copy_for_parts(skeleton,parts);
+    a.r=result.r; a.size=skeleton.height;
+    var bad=result.error;
+    if (unit<=0 || unit>1000 || clip.duration<=0 || clip.duration>1200) { bad="Invalid scale or shot length"; }
+    var num=clip.fps_num; var den=clip.fps_den;
+    if (num<=0 || den<=0) { num=30; den=1; }
+    let frames=Math.Max(1,Math.Round(clip.duration*num as float64/den as float64)) as int32;
+    let ratio=frames as float64*den as float64/num as float64/Math.Max(1e-12,clip.duration);
+    let source=anim.time_scale(clip,ratio); source.fps_num=num; source.fps_den=den;
+    let out=anim.time_scale(source,1); out.source="vbuilder:secondary"; out.name="custom_secondary";
+    if (frames>1200 || skeleton.count()==0) { bad="Expected a bound shot of at most 1200 frames"; }
+    if (bad=="") {
+        for i in 0..parts.Len() {
+            let m=parts.Get(i); a.parts.Push(m.clone());
+            if (skeleton.skins.Len()==0) {
+                let weights=rig.bind_weights(skeleton,m,rig.part_bone(skeleton,m.name,m)); let s=rig.skin(m.name);
+                for k in 0..weights.Len() { s.append(weights.Get(k),false); }
+                a.r.skins.Push(s);
+            } else if (skeleton.skin_index(m.name)!=i || skeleton.skins.Get(i).weights.Len()!=m.vcount()) { bad="Incomplete skin: "+m.name; }
+        }
+    }
+    return new Stage {actor:a,source:source,clip:out,world:solve.world(),controls:List.New(),colliders:List.New(),
+        base_parts:parts.Len(),base_bones:skeleton.count(),frames:frames,unit:unit,dt:0,peak_strain:0,penetration:0,overlap:0,error:bad};
+}
