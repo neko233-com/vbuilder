@@ -15,6 +15,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 
+**[UDIM layout](uv-tools.md#udim)**: use `agent spec --json` → `uv_udim`, then pass the same `tiles` to `uv.pack` and `agent probe --uv`.
+
 **[Anchored UV sewing](agent.md#anchored-uv-sewing)**: inspect `agent spec --json` → `uv_stitch`, then use `agent apply --dry-run` with a pinned plan.
 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.

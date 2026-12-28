@@ -427,6 +427,8 @@ The human report and JSON compute percentages from the same domain rows, without
 
 The optional `anchor_face` on `uv.stitch` selects a stationary island before any cuts are applied. A single 2D similarity preserves the rest of the other shell; exact snapping of matched corner groups restores adjacency. No geometry or new pipe syntax is involved.
 
+UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. Only corner coordinates persist. UV probes opt into tile bounds explicitly, never relaxing lightmap validation.
+
 ## Surface scatter
 
 `scatter` realizes one triangle mesh rather than adding a second instance format. A seeded area CDF and barycentric rejection implement continuous vertex density. A spatial hash checks distances between final origins. The Agent can additionally return the sampled coordinate frames for runtime instancing. Studio pins the two inputs as embedded meshes so later source changes cannot silently redistribute an accepted scatter.

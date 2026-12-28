@@ -10,6 +10,7 @@ local joint drivers in a binding; frame/weight pairs in a timeline. Evaluate
 the default or keyed value times all gains, sum offsets and then skin. One
 skin row encoding per part: `rigid`, `rows`, `uniform` or checksummed `packed`.
 Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
+The [UDIM layout](uv-tools.md#udim) option `tiles` belongs to Agent `uv.pack` and UV probes, not the pipe `uv()` stage.
 
 ## Production host contract
 
