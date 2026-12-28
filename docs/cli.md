@@ -671,7 +671,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 |---|---|
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
-| `anim library import motions.json [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
+| `anim library import FILE\|URL [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups) per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
 | `anim library add FILE --group ID --id CLIP [--name NAME --tags CSV --dry-run]` | append or create a group from a motion pack, timeline, BVH or character .vproject. Use the project for authored skeletons; bare timelines and BVH use a standard humanoid. Skeletal takes only; keep shape animation in the project. |
 | `anim library export GROUP -o NEW.json` | write the installed group to a new manifest, e.g. a repository's motions.json. Never overwrites a file. |
 | `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
@@ -697,6 +697,23 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 ./build/bin/vbuilder-cli anim inject hero.glb -o hero-rigged.glb --anim all --json
 ./build/bin/vbuilder-cli anim preview hero-rigged.glb --anim walk --time 0.3 --render build/walk.png
 ```
+
+### Motion import
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+$url = 'https://github.com/neko233-com/vbuilder.git'
+$path = 'examples/motions/motions.json'
+$plan = & $cli anim library import --git $url --path $path --group trip --dry-run --json | ConvertFrom-Json
+# Inspect $plan, especially the resolved commit, count, group name and digest before confirming:
+& $cli anim library import --git $url --path $path --ref $plan.commit --group trip --sha256 $plan.source_sha256
+& $cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group remote
+& $cli anim library search "acting head"  # trip/look_back and remote/look_back
+```
+
+For your own repo, commit an exported `motions.json` at its root. Use `--git` with a local repository directory or an anonymous HTTP(S) Git URL. Defaults: `HEAD`, `motions.json`. Remote `.git` URLs and `git+https://…` imply Git. Other HTTP(S) addresses are direct manifest downloads. Use simple URL paths without queries, credentials, escapes or redirects. Prefer HTTPS. Branch, tag and JSON file path segments accept letters, numbers, underscores, dots and dashes; nested paths are fine, traversal is not. Requires a host Git or curl installation respectively, does not check out a working tree or run hooks. A shallow Git fetch may transfer more than the 16 MiB manifest limit. No automatic updates. For replacement use `--expect-group` with the previously installed digest from `anim library search --json`; a new alias keeps both copies.
+
+MCP `motion_library` only searches the local index, accepts `query`, `group`, `offset` and `limit` (1–256, default 64). It cannot fetch or install anything. Test transfers without public network access with `pwsh -File scripts/test-motion-import.ps1`.
 
 ## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
 

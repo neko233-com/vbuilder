@@ -1,0 +1,209 @@
+// An explicit import reads one data blob. No checkout, plug-in discovery,
+// submodules, embedded links, commands from the manifest or background sync.
+import os;
+import fs;
+import "TransferTools.wang" as tools;
+import "MotionGroups.wang" as groups;
+import "MotionShelf.wang" as shelf;
+import "StudioPacks.wang" as packs;
+import "FsUtil.wang" as files;
+import "MovieFile.wang" as native;
+import "EditJson.wang" as j;
+
+pub class Input {
+    kind:string; data:string; revision:string; error:string; path:string;
+}
+pub fn fail(msg:string) -> Input {
+    return new Input {kind:"",data:"",revision:"",error:msg,path:""};
+}
+fn source(kind:string,data:string,revision:string,path:string) -> Input {
+    if (data=="" || data.AsBytes().Len()>groups.limit()) { return fail("Expected motion JSON up to 16 MiB"); }
+    return new Input {kind:kind,data:data,revision:revision,error:"",path:path};
+}
+fn web(s:string) -> bool { return s.StartsWith("https://") || s.StartsWith("http://"); }
+
+// Anonymous data endpoints only. Do not put secrets in process arguments,
+// error messages, library manifests or receipts.
+pub fn url_ok(url:string) -> bool {
+    if (!web(url) || url.Len()>2048) { return false; }
+    let tail=url.Split("://"); if (tail.Len()!=2) { return false; }
+    let text=tail.Get(1); if (text=="" || text.StartsWith("/")) { return false; }
+    let host=text.Split("/").Get(0);
+    if (host.StartsWith(".") || host.StartsWith("-") || host.Contains("..")) { return false; }
+    let server=host.Split(":");
+    if (server.Len()>2 || server.Get(0).Len()==0) { return false; }
+    if (server.Len()==2) {
+        let port=server.Get(1);
+        if (port.Len()==0 || port.Len()>5) { return false; }
+        for i in 0..port.Len() { if (!"0123456789".Contains(port.Substr(i,1))) { return false; } }
+        if (port.ToI64()<1 || port.ToI64()>65535) { return false; }
+    }
+    for k in 0..text.Len() {
+        let c=text.Substr(k,1);
+        if (k<host.Len() && c==":") { continue; }
+        if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/".Contains(c)) { return false; }
+    }
+    return !text.Contains("/../") && !text.EndsWith("/..");
+}
+pub fn git_name(s:string) -> bool {
+    if (s.Len()==0 || s.Len()>250 || s.StartsWith("-") || s.Contains("..")) { return false; }
+    let names=s.Split("/");
+    for i in 0..names.Len() {
+        let n=names.Get(i);
+        if (n=="" || n.StartsWith(".") || n.EndsWith(".lock") || n.EndsWith(".")) { return false; }
+        for k in 0..n.Len() {
+            if (!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._".Contains(n.Substr(k,1))) { return false; }
+        }
+    }
+    return true;
+}
+
+fn ok(res:json) -> bool { return Json.Has(res,"code") && Json.AsI64(Json.Get(res,"code"))==0; }
+fn http(url:string) -> Input {
+    if (!url_ok(url)) { return fail("Use a direct HTTP(S) URL without credentials, fragments or queries"); }
+    let exe=tools.curl_exe(); if (exe=="") { return fail("curl is required for HTTP import"); }
+    files.restore_cwd_root();
+    let r=os.exec(exe,["-q","--silent","--fail","--globoff","--proto","=http,https",
+        "--connect-timeout","8","--max-time","30","--max-filesize","16777216",
+        "--location","--max-redirs","0","--",url],os.cwd());
+    if (!ok(r)) { return fail("HTTP download failed; check URL, size and connection"); }
+    return source("http",j.text(r,"stdout"),"","");
+}
+
+class Reader {
+    exe:string; dir:string; url:string; local:bool;
+    fn run(args:List<string>) -> json {
+        let opts:List<string> = ["--no-pager","--no-optional-locks","-C",self.dir,
+            "-c","core.hooksPath="+self.dir+"/no-hooks","-c","core.fsmonitor=false","-c","credential.helper=",
+            "-c","credential.interactive=false","-c","protocol.allow=never","-c","http.followRedirects=false",
+            "-c","http.lowSpeedLimit=64","-c","http.lowSpeedTime=20","-c","http.extraHeader=",
+            "-c","fetch.recurseSubmodules=false","-c","fetch.fsckObjects=true",
+            "-c","remote.origin.url="+self.url];
+        if (self.local) { opts.Push("-c"); opts.Push("protocol.file.allow=always"); }
+        else {
+            opts.Push("-c"); opts.Push("protocol.http.allow=always");
+            opts.Push("-c"); opts.Push("protocol.https.allow=always");
+            opts.Push("-c"); opts.Push("remote.origin.promisor=true");
+            opts.Push("-c"); opts.Push("remote.origin.partialclonefilter=blob:none");
+        }
+        for i in 0..args.Len() { opts.Push(args.Get(i)); }
+        files.restore_cwd_root();
+        return os.exec(self.exe,opts,os.cwd());
+    }
+
+    fn read(branch:string,path:string) -> Input {
+        if (!ok(self.run(["init","--bare","--template=","."]))) { return fail("Cannot initialize isolated Git import"); }
+        let args:List<string> = ["fetch","--quiet","--no-auto-maintenance","--no-tags","--no-recurse-submodules","--depth=1"];
+        if (!self.local) { args.Push("--filter=blob:none"); }
+        args.Push("--"); args.Push("origin"); args.Push(branch);
+        if (!ok(self.run(args))) { return fail("Git fetch failed; check repository, ref and connection"); }
+        let head=self.run(["rev-parse","--verify",r#"FETCH_HEAD^{commit}"#]);
+        let sha=j.text(head,"stdout").Trim();
+        if (!ok(head) || (sha.Len()!=40 && sha.Len()!=64)) { return fail("Git ref is not a commit"); }
+        let meta=self.run(["ls-tree","-l",sha,"--",path]);
+        let row=j.text(meta,"stdout").Trim();
+        let cols=row.Split("\t");
+        if (!ok(meta) || cols.Len()!=2 || cols.Get(1)!=path ||
+            (!row.StartsWith("100644 blob ") && !row.StartsWith("100755 blob "))) {
+            return fail("Expected a regular JSON file in Git: "+path);
+        }
+        let words=cols.Get(0).Split(" "); let size=words.Get(words.Len()-1).ToI64();
+        if (size<=0 || size>groups.limit()) { return fail("Git motion file must be 1 byte to 16 MiB"); }
+        let body=self.run(["cat-file","blob",sha+":"+path]); let raw=j.text(body,"stdout");
+        if (!ok(body) || raw.AsBytes().Len()!=size) { return fail("Git blob size or encoding mismatch"); }
+        return source("git",raw,sha,path);
+    }
+}
+
+// A bare Git repository stores read-only object files on Windows. Remove
+// just the read-only bit on regular objects in our exclusive scratch tree.
+fn writable_objects(dir:string) {
+    if (os.platform()!="windows" || !files.exists(dir+"/objects")) { return; }
+    let root=dir+"/objects";
+    let walk=Sys.FsWalk(files.to_fs_path(root)); files.restore_cwd_root();
+    if (!j.flag(walk,"ok")) { return; }
+    let items=Json.Get(walk,"value");
+    let get_attr=Ptr.Resolve("kernel32.dll","GetFileAttributesW");
+    let set_attr=Ptr.Resolve("kernel32.dll","SetFileAttributesW");
+    for i in 0..Json.Len(items) {
+        let sub=files.normalize_sep(j.text(items,j.at(i)));
+        if (!git_name(sub)) { continue; }
+        let path=native.wide((root+"/"+sub).Replace("/",r#"\"#));
+        let attr=Ptr.CallI32(get_attr,path);
+        if (attr>0 && attr%2==1 && (attr/16)%2==0 && (attr/1024)%2==0) {
+            Ptr.CallI32(set_attr,path,attr-1);
+        }
+        Ptr.Free(path);
+    }
+}
+
+fn git(home:string,url:string,revision:string,filename:string) -> Input {
+    if (home=="") { return fail("Missing library home"); }
+    if (os.env("GIT_DIR")!="" || os.env("GIT_WORK_TREE")!="" || os.env("GIT_COMMON_DIR")!="" ||
+        os.env("GIT_OBJECT_DIRECTORY")!="" || os.env("GIT_INDEX_FILE")!="") {
+        return fail("Use Git import outside a Git hook or redirected worktree environment");
+    }
+    var branch=revision; if (branch=="") { branch="HEAD"; }
+    var path=filename; if (path=="") { path="motions.json"; }
+    if (!git_name(branch) || !git_name(path) || !path.EndsWith(".json")) { return fail("Invalid Git ref or relative JSON path"); }
+    var remote=url; let local=!web(url);
+    if (local) {
+        if (url.Contains("://") || url.Contains("@") || url.StartsWith("-") || url.StartsWith("//") || url.StartsWith(r#"\\"#) ||
+            !j.label(url) || !files.exists(url)) { return fail("Expected a Git HTTP(S) URL or local repository"); }
+        remote=files.abs_path(url);
+    } else if (!url_ok(url)) { return fail("Use an anonymous Git HTTP(S) URL without credentials or queries"); }
+    let exe=tools.git_exe(); if (exe=="") { return fail("Git executable not found"); }
+    // The directory is exclusively created here; never clean up an existing
+    // path, the user repository, or any directory named by the manifest.
+    let base=files.abs_path(home)+"/motion-transfer";
+    let leaf="fetch-"+ToString(Time.NowMs())+"-"+Crypto.Sha256(remote).Substr(0,12);
+    let dir=base+"/"+leaf;
+    files.ensure_parent(dir);
+    let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
+    if (!j.flag(made,"ok")) { return fail("Cannot create isolated Git workspace"); }
+    let reader=new Reader {exe:exe,dir:dir,url:remote,local:local};
+    let result=reader.read(branch,path);
+    // Git marks loose objects and packs read-only on Windows. Limit the
+    // attribute change to this newly created bare database's object tree.
+    writable_objects(dir);
+    let had=fs.caps().Contains("delete");
+    if (!had) { Sys.FsGrant("delete"); }
+    let removed=Sys.FsRemoveAll(files.to_fs_path(dir));
+    if (!had) { Sys.FsRevoke("delete"); }
+    files.restore_cwd_root();
+    if (!j.flag(removed,"ok") || files.exists(dir)) { return fail("Cannot clean isolated Git workspace"); }
+    return result;
+}
+
+pub fn fetch(home:string,src:string,method:string,revision:string,filename:string) -> Input {
+    if (src=="" || src!=src.Trim()) { return fail("Expected a file, Git repository or HTTP(S) address"); }
+    var kind=method; var url=src;
+    if (src.StartsWith("git+")) {
+        if (method!="" && method!="git") { return fail("Conflicting motion import protocols"); }
+        kind="git"; url=src.Substr(4,src.Len()-4);
+        if (!web(url)) { return fail("Expected git+https:// or git+http://"); }
+    }
+    if (kind=="") {
+        if (web(src) && (src.EndsWith(".git") || revision!="" || filename!="")) { kind="git"; }
+        else if (web(src)) { kind="http"; }
+        else { kind="local"; }
+    }
+    if (kind=="git") { return git(home,url,revision,filename); }
+    if (revision!="" || filename!="") { return fail("--ref and --path require Git"); }
+    if (kind=="http") { return http(url); }
+    if (kind!="local" || src.Contains("://")) { return fail("Unsupported motion source"); }
+    return source("local",groups.read(src),"","");
+}
+
+// Preview and confirmation use the same object, so a concurrent remote
+// change cannot replace the data the artist actually reviewed.
+pub fn install(store:packs.Store,input:Input,id:string,sha:string,expected:string,preview:bool) -> shelf.Receipt {
+    if (input.error!="") { return shelf.failure(input.error); }
+    let r=shelf.install(store,input.data,id,sha,expected,preview);
+    Json.Set(r.report,"transport",Json.FromString(input.kind));
+    if (input.kind=="git") {
+        Json.Set(r.report,"commit",Json.FromString(input.revision));
+        Json.Set(r.report,"path",Json.FromString(input.path));
+    }
+    return r;
+}

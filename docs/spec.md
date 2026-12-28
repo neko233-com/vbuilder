@@ -525,6 +525,8 @@ See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/
 
 ### Motion groups
 
+Explicit `anim library import` returns `vbuilder.anim.library/1` with `transport` (local, http, git), `source_sha256` of the original JSON, and `group` metadata including the local `sha256`. Git also reports the resolved `commit` and relative `path`. A preview sets `dry_run:true` and reports `exists`. No source URL, credentials, repository hooks or remote assets are embedded. See [CLI](cli.md#motion-import).
+
 One portable [motions.json](../examples/motions/motions.json) represents one independent group. It is UTF-8 data, never a plug-in. The strict root fields are `schema:"vbuilder.motion-library/1"`, `id`, `name`, optional string `version` and `clips` (1–512). Use lowercase alphanumeric IDs up to 48 characters, with optional non-initial underscores and dashes. Group IDs exclude `builtin`, `custom`, `all` and reserved device names. Both clip IDs and display names must be unique within that group; names cannot have surrounding whitespace or differ only in case. Different groups may have identical names and clips. Use `group/clip` as the exact timeline and export key; the existing unqualified built-ins and `custom_*` packs retain their names.
 
 - Required clip fields: `id`, `name`, `duration` in seconds (0.01 exclusive to 600 inclusive), boolean `loop`, `tracks`. Optional: string array `tags` (up to 32), source `height` (default 1800), `rig` label (default humanoid), `fps` (1–120 integer or rational pair, default 30), `map` (pairs of source and destination joint names).

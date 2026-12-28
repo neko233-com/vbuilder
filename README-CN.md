@@ -115,6 +115,8 @@ pwsh -NoProfile -File ./scripts/build.ps1
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 条内置 clip
 & .\build\bin\vbuilder-cli anim library import examples/motions/motions.json # 一库一组，跨组可同名
+& .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
+& .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
 & .\build\bin\vbuilder-cli anim library search "转身 head" --json        # 动作条用 atlas/look_back
 & .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim spec                                    # 命名规范 + 每条 clip 意图

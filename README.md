@@ -129,6 +129,8 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 ```powershell
 & .\build\bin\vbuilder-cli anim names                                   # 128 built-in clips
 & .\build\bin\vbuilder-cli anim library import examples/motions/motions.json # one repository, one group
+& .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
+& .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
 & .\build\bin\vbuilder-cli anim library search "acting head" --json       # use atlas/look_back in strips
 & .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim spec                                    # naming spec + per-clip intent

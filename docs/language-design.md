@@ -8,6 +8,8 @@ A second dispatch mode deforms one vertex per lane, using three affine rows per 
 
 ## Motion identities
 
+Only a user-requested import may contact an HTTP(S) endpoint or fetch Git objects. Git reads a regular blob from a single commit without checking out a working tree; a directory, symlink or script is not a manifest. HTTP reads one response without following links. A preview does not publish. A confirmed import validates the whole group and can pin the source digest separately from the current installed revision.
+
 A repository is a data namespace, not an executable package. A strip stores the exact `group/clip` key; its slash is not a file lookup or a new token in vbuilder-pipe. Installing another library cannot shadow unqualified clips. Loading timelines never imports from the network. [Motion groups](spec.md#motion-groups) preserve subframe phases, rational rates, and source scale; a new action saved from a compiled take is independent of its original strips.
 
 ## Animation offsets do not rewrite script geometry
