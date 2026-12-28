@@ -147,6 +147,7 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 & .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture/wave.bvh --group mocap # mocap/wave, original joint names retained
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture --group studio # one searchable group, including nested BVHs
+& .\build\bin\vbuilder-cli anim library import examples/motions/gestures.gltf --group gestures # all skeletal actions in one GLB or glTF
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --dry-run --json # inspect unmatched joints
 & .\build\bin\vbuilder-cli anim library map stage --target humanoid --map examples/motions/stage-to-human.json --group player
 & .\build\bin\vbuilder-cli anim spec                                    # naming spec + per-clip intent

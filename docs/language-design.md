@@ -34,6 +34,8 @@ A repository is a data namespace, not an executable package. A strip stores the 
 
 BVH library intake resolves each joint's declared channel order in the source basis before deriving continuous native XYZ angles. It does not flatten into a human timeline, discard unknown joint names or use a rounded frame rate to retime the keys.
 
+glTF motion intake merges source knots with a sampling grid (explicit rate, animation `extras.fps`, or 30 fps). STEP uses a hold at the preceding binary32 instant. LINEAR and CUBICSPLINE resolve in the source graph before conversion to local XYZ keys. The result preserves elapsed seconds, not continuous spline handles. Split takes above 3601 combined sample times.
+
 Directory intake creates the same flat group, using relative stems as labels, not nested namespaces. A Git folder is a snapshot of regular blobs at one commit. Both paths share a deterministic receipt over ordered paths and source byte digests, then publish only after every capture and the combined manifest pass validation.
 
 ## Animation offsets do not rewrite script geometry

@@ -556,6 +556,8 @@ Four-legged mammals use `left_` / `right_` + `fore_` / `hind_` + `upper`, `lower
 
 ### Motion groups
 
+`source_format` can also be `glb` or `gltf`. The importer validates the default TRS hierarchy, dense float streams and samplers for 1–512 animations. It uses one skin or derives the rest transforms of an unskinned hierarchy (up to 1024 joints). Skin deltas must be rigid. GLB export writes `asset.extras.motion_height_m` for translation retargeting; import estimates height when absent. `sources` rows contain `index`, `source_name`, `name`, `id`, `samples`, `fps` and `omitted_weights`. Missing names become `action_N`; collisions gain numeric suffixes in file order. Mixed takes import only skeletal motion; shape-only actions reject the group. The source pin covers the original file, or the glTF composite fingerprint for explicit external buffers. The converted manifest still has a 16 MiB limit.
+
 BVH folder intake produces one group of 1–512 clips. The display name is the relative path without the extension (forward slashes, up to 96 characters); use the returned ID when it is not a simple slug. Skip dot-prefixed paths and non-BVH files. Reject ambiguous names or IDs, unsafe paths, unreadable captures or invalid content as a unit. Source content and converted group each have a 16 MiB limit.
 
 For `source_format:"bvh-folder"` the receipt's `sources` list contains `{path,id,sha256}` ordered by UTF-8 path bytes. The source pin is the SHA-256 of `vbuilder.bvh-folder/1` and an LF, followed by each lowercase file SHA-256, **two spaces**, path including extension and LF. Paths are relative to the selected root, independent of the local alias or absolute repository path. File hashes cover unmodified bytes, including line endings.

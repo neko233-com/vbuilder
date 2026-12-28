@@ -1,4 +1,4 @@
-// An explicit import reads one data blob. No checkout, plug-in discovery,
+// An explicit import reads inert motion data. No checkout, plug-in discovery,
 // submodules, embedded links, commands from the manifest or background sync.
 import os;
 import fs;
@@ -7,6 +7,8 @@ import "MotionGroups.wang" as groups;
 import "MotionShelf.wang" as shelf;
 import "MotionCapture.wang" as capture;
 import "MotionFolder.wang" as folders;
+import "MotionGltf.wang" as motion;
+import "GltfContainer.wang" as container;
 import "StudioPacks.wang" as packs;
 import "FsUtil.wang" as files;
 import "MovieFile.wang" as native;
@@ -25,6 +27,24 @@ fn source(kind:string,data:string,revision:string,path:string) -> Input {
     return new Input {kind:kind,data:data,revision:revision,error:"",path:path,format:"json",original:"",converted:"",sources:Json.Array()};
 }
 fn web(s:string) -> bool { return s.StartsWith("https://") || s.StartsWith("http://"); }
+pub fn gltf(file:string) -> bool {
+    let ext=files.ext_lower(file); return ext==".glb" || ext==".gltf";
+}
+fn scene_limit(path:string) -> int32 {
+    if (files.ext_lower(path)==".glb") { return 134217728; }
+    return 16777216;
+}
+
+fn staging(home:string,remote:string) -> string {
+    if (home=="") { return ""; }
+    let base=files.abs_path(home)+"/motion-transfer";
+    let leaf="fetch-"+ToString(Time.NowMs())+"-"+Crypto.Sha256(remote).Substr(0,12);
+    let dir=base+"/"+leaf;
+    files.ensure_parent(dir);
+    let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
+    if (!j.flag(made,"ok")) { return ""; }
+    return dir;
+}
 
 // Anonymous data endpoints only. Do not put secrets in process arguments,
 // error messages, library manifests or receipts.
@@ -69,6 +89,7 @@ pub class Request {
     exe:string; url:string; dir:string; local:bool; branch:string; path:string;
     stage:string; revision:string; size:int64; output:Input;
     label:string; batch:folders.Batch; fallback:bool;
+    scene:bytes; fps:int32; blob:string;
 
     pub fn pending() -> bool { return self.stage!=""; }
     fn flags(args:List<string>) -> List<string> {
@@ -90,6 +111,11 @@ pub class Request {
     }
     pub fn arguments() -> List<string> {
         if (self.stage=="http") {
+            if (gltf(self.url)) {
+                return ["-q","--silent","--fail","--globoff","--proto","=http,https",
+                    "--connect-timeout","8","--max-time","60","--max-filesize",ToString(scene_limit(self.url)),
+                    "--location","--max-redirs","0","--output",self.dir+"/payload","--",self.url];
+            }
             return ["-q","--silent","--fail","--globoff","--proto","=http,https",
                 "--connect-timeout","8","--max-time","30","--max-filesize","16777216",
                 "--location","--max-redirs","0","--",self.url];
@@ -110,6 +136,9 @@ pub class Request {
         if (self.stage=="size") { return self.flags(["cat-file","-s",self.batch.object_id()]); }
         if (self.stage=="capture") { return self.flags(["cat-file","blob",self.batch.object_id()]); }
         if (self.stage=="entry") { return self.flags(["ls-tree","-l",self.revision,"--",self.path]); }
+        // os.exec returns text. For binary streams use Git's blob-only
+        // plumbing in the exclusive bare database. No checkout or filters.
+        if (self.stage=="unpack") { return self.flags(["unpack-file",self.blob]); }
         if (self.stage=="blob") { return self.flags(["cat-file","blob",self.revision+":"+self.path]); }
         return List.New();
     }
@@ -119,6 +148,15 @@ pub class Request {
             self.label=capture.title(file); self.stage="bvh"; self.output.format="bvh";
             self.output.original=Crypto.Sha256(raw);
         }
+    }
+    fn scene_input(kind:string,filename:string,local_path:string,q:json) -> string {
+        let ext=files.ext_lower(filename); var cap=scene_limit(filename);
+        if (kind=="local") { cap=536870912; }
+        let pkg=container.empty(); let bad=pkg.load_typed(local_path,q,ext==".glb",cap);
+        if (bad!="") { return bad; }
+        self.output=fail(""); self.output.kind=kind; self.output.format=ext.Substr(1,ext.Len()-1);
+        self.output.original=pkg.digest; self.output.revision=self.revision; self.output.path=self.path;
+        self.label=capture.title(filename); self.scene=pkg.data; self.stage="gltf"; return "";
     }
     fn decode_file(raw:string) -> string {
         let err=self.batch.note(raw); if (err!="") { return err; }
@@ -143,6 +181,14 @@ pub class Request {
         return self.next_file();
     }
     fn process(success:bool,raw:string) -> string {
+        if (self.stage=="gltf") {
+            self.scene=Bytes.New(0);
+            if (!success) { return "glTF: "+raw; }
+            let parts=raw.Split("\n");
+            if (parts.Len()!=2) { return "Invalid glTF transfer result"; }
+            self.output.sources=Json.Parse(parts.Get(0)); self.output.data=parts.Get(1)+"\n";
+            self.output.converted=Crypto.Sha256(self.output.data); self.stage=""; return "";
+        }
         if (self.stage=="bvh") {
             if (self.batch.active()) {
                 if (!success) { return self.batch.current()+": "+raw; }
@@ -156,6 +202,7 @@ pub class Request {
         }
         if (self.stage=="http") {
             if (!success) { return "HTTP download failed; check URL, size and connection"; }
+            if (gltf(self.url)) { return self.scene_input("http",self.url,self.dir+"/payload",Json.Object()); }
             self.received("http",raw,self.url); return "";
         }
         if (self.stage=="init") {
@@ -196,8 +243,26 @@ pub class Request {
                 return "Expected a regular motion file in Git: "+self.path;
             }
             let words=cols.Get(0).Split(" "); self.size=words.Get(words.Len()-1).ToI64();
+            if (gltf(self.path)) {
+                if (self.size<=0 || self.size>scene_limit(self.path) || words.Len()<4 || !folders.oid(words.Get(2))) {
+                    return "Invalid glTF blob or input exceeds transfer limit";
+                }
+                self.blob=words.Get(2); self.stage="unpack"; return "";
+            }
             if (self.size<=0 || self.size>groups.limit()) { return "Git motion file must be 1 byte to 16 MiB"; }
             self.stage="blob"; return "";
+        }
+        if (self.stage=="unpack") {
+            let leaf=raw.Trim();
+            if (!success || !leaf.StartsWith(".merge_file_") || leaf.Contains("/") || !git_name("x"+leaf)) {
+                return "Cannot read Git glTF object";
+            }
+            let path=self.dir+"/"+leaf;
+            let stat=Sys.FsStat(files.to_fs_path(path),false); files.restore_cwd_root();
+            if (!j.flag(stat,"value.is_file") || j.flag(stat,"value.is_symlink") || Json.AsI64(Json.Get(stat,"value.size"))!=self.size) {
+                return "Git glTF size mismatch";
+            }
+            return self.scene_input("git",self.path,path,Json.Object());
         }
         if (self.stage=="blob") {
             if (!success || raw.AsBytes().Len()!=self.size) { return "Git blob size or encoding mismatch"; }
@@ -220,7 +285,7 @@ pub class Request {
 
 pub fn idle() -> Request {
     return new Request {exe:"",url:"",dir:"",local:false,branch:"",path:"",stage:"",revision:"",size:0,output:fail(""),label:"",
-        batch:folders.empty(),fallback:false};
+        batch:folders.empty(),fallback:false,scene:Bytes.New(0),fps:0,blob:""};
 }
 fn rejected(message:string) -> Request {
     let job=idle(); job.output=fail(message); return job;
@@ -270,7 +335,7 @@ fn git(home:string,url:string,revision:string,filename:string) -> Request {
     var branch=revision; if (branch=="") { branch="HEAD"; }
     var path=filename; if (path=="") { path="motions.json"; }
     let ext=files.ext_lower(path);
-    var valid=git_name(path) && (ext==".json" || ext==".bvh");
+    var valid=git_name(path) && (ext==".json" || ext==".bvh" || gltf(path));
     if (path.EndsWith("/") && path.Len()>1) { valid=path=="./" || git_name(path.Substr(0,path.Len()-1)); }
     if (!git_name(branch) || !valid) { return rejected("Invalid Git ref or motion path"); }
     var remote=url; let local=!web(url);
@@ -282,17 +347,17 @@ fn git(home:string,url:string,revision:string,filename:string) -> Request {
     let exe=tools.git_exe(); if (exe=="") { return rejected("Git executable not found"); }
     // The directory is exclusively created here; never clean up an existing
     // path, the user repository, or any directory named by the manifest.
-    let base=files.abs_path(home)+"/motion-transfer";
-    let leaf="fetch-"+ToString(Time.NowMs())+"-"+Crypto.Sha256(remote).Substr(0,12);
-    let dir=base+"/"+leaf;
-    files.ensure_parent(dir);
-    let made=Sys.FsMkdir(files.to_fs_path(dir)); files.restore_cwd_root();
-    if (!j.flag(made,"ok")) { return rejected("Cannot create isolated Git workspace"); }
+    let dir=staging(home,remote);
+    if (dir=="") { return rejected("Cannot create isolated Git workspace"); }
     let job=idle(); job.exe=exe; job.url=remote; job.dir=dir; job.local=local;
     job.branch=branch; job.path=path; job.stage="init"; job.fallback=filename==""; return job;
 }
 
 pub fn prepare(home:string,src:string,method:string,revision:string,filename:string) -> Request {
+    return configure(home,src,method,revision,filename,Json.Object());
+}
+
+pub fn configure(home:string,src:string,method:string,revision:string,filename:string,q:json) -> Request {
     if (src=="" || src!=src.Trim()) { return rejected("Expected a file, Git repository or HTTP(S) address"); }
     var kind=method; var url=src;
     if (src.StartsWith("git+")) {
@@ -305,25 +370,50 @@ pub fn prepare(home:string,src:string,method:string,revision:string,filename:str
         else if (web(src)) { kind="http"; }
         else { kind="local"; }
     }
-    if (kind=="git") { return git(home,url,revision,filename); }
+    var key=src; if (kind=="git") { key=filename; }
+    if (Json.Has(q,"buffers") && (kind!="local" || files.ext_lower(src)!=".gltf" || Json.Type(Json.Get(q,"buffers"))!="array")) {
+        return rejected("--buffers requires a local .gltf and explicit .bin paths");
+    }
+    if (Json.Has(q,"fps") && (!gltf(key) || !j.integer(Json.Get(q,"fps"),1,120))) {
+        return rejected("--fps requires glTF or GLB and a rate from 1 to 120");
+    }
+    let fps=j.get_int(q,"fps",0);
+    if (kind=="git") { let task=git(home,url,revision,filename); task.fps=fps; return task; }
     if (revision!="" || filename!="") { return rejected("--ref and --path require Git"); }
     if (kind=="http") {
         if (!url_ok(url)) { return rejected("Use a direct HTTP(S) URL without credentials, fragments or queries"); }
         let exe=tools.curl_exe(); if (exe=="") { return rejected("curl is required for HTTP import"); }
-        let job=idle(); job.url=url; job.exe=exe; job.stage="http"; return job;
+        let job=idle(); job.url=url; job.exe=exe; job.stage="http"; job.fps=fps;
+        if (gltf(url)) {
+            job.dir=staging(home,url); if (job.dir=="") { return rejected("Cannot create isolated HTTP workspace"); }
+        }
+        return job;
     }
     if (kind!="local" || src.Contains("://")) { return rejected("Unsupported motion source"); }
     let job=idle();
     if (folders.directory(src)) {
         let err=job.batch.scan(src); if (err!="") { return rejected(err); }
         let issue=job.open_folder("local"); if (issue!="") { return rejected(issue); }
+    } else if (gltf(src)) {
+        job.fps=fps;
+        let issue=job.scene_input("local",src,src,q); if (issue!="") { return rejected(issue); }
     } else { job.received("local",groups.read(src),src); }
     return job;
 }
 
 pub fn fetch(home:string,src:string,method:string,revision:string,filename:string) -> Input {
-    let job=prepare(home,src,method,revision,filename);
+    return fetch_options(home,src,method,revision,filename,Json.Object());
+}
+
+pub fn fetch_options(home:string,src:string,method:string,revision:string,filename:string,q:json) -> Input {
+    let job=configure(home,src,method,revision,filename,q);
     while (job.pending()) {
+        if (job.stage=="gltf") {
+            let clip=motion.decode(job.label,job.scene,job.fps);
+            if (clip.error!="") { job.accept(false,clip.error,false); }
+            else { job.accept(true,clip.data,false); }
+            continue;
+        }
         if (job.stage=="bvh") {
             let clip=capture.decode(job.label,job.output.data);
             if (clip.error!="") { job.accept(false,clip.error,false); }
@@ -350,7 +440,7 @@ pub fn install(store:packs.Store,input:Input,id:string,sha:string,expected:strin
     if (r.error=="") {
         Json.Set(r.report,"source_format",Json.FromString(input.format));
         if (input.original!="") { Json.Set(r.report,"source_sha256",Json.FromString(input.original)); }
-        if (input.format=="bvh-folder") { Json.Set(r.report,"sources",input.sources); }
+        if (Json.Len(input.sources)>0) { Json.Set(r.report,"sources",input.sources); }
     }
     Json.Set(r.report,"transport",Json.FromString(input.kind));
     if (input.kind=="git") {
