@@ -546,6 +546,8 @@ The optional desktop accepts a listed species as `--preset` and the short action
 
 The root joint `beast_<species>` selects a compatible preset family. Its built-in keys `beast_<species>_<action>` resolve on that rig only. Portable groups use independent identifiers such as `fauna_dragon/fly`. No new primitive or script-side I/O. See [examples](cli.md#rigged-creatures).
 
+Four-legged mammals use `left_` / `right_` + `fore_` / `hind_` + `upper`, `lower`, `heel`, `paw`; e.g. `beast_horse_trot` has a `left_fore_paw` track. Actions are in place, not world trajectories.
+
 ### Motion groups
 
 Explicit `anim library import` returns `vbuilder.anim.library/1` with `transport` (local, http, git), `source_sha256` of the original JSON, and `group` metadata including the local `sha256`. Git also reports the resolved `commit` and relative `path`. A preview sets `dry_run:true` and reports `exists`. No source URL, credentials, repository hooks or remote assets are embedded. See [CLI](cli.md#motion-import).
