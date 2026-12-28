@@ -1,0 +1,259 @@
+// A dope sheet edits the *authored* key rows. A diamond represents a joint
+// key at a frame, not a baked pose or six independently movable UI widgets.
+import "Timeline.wang" as tl;
+import "TakeKeys.wang" as direct;
+import "TrackGraph.wang" as tg;
+import "RigEditor.wang" as bones;
+import "EditJson.wang" as j;
+import "Anim.wang" as anim;
+
+fn address(track:int32,frame:int32) -> int32 { return track*4096+frame; }
+
+pub class Selection {
+    marked:Map<int32,bool>; count:int32;
+
+    pub fn has(ti:int32,f:int32) -> bool {
+        let id=address(ti,f);
+        return self.marked.Has(id) && self.marked.Get(id);
+    }
+    pub fn set(ti:int32,f:int32,on:bool) {
+        if (on==self.has(ti,f)) { return; }
+        self.marked.Set(address(ti,f),on);
+        if (on) { self.count+=1; } else { self.count-=1; }
+    }
+    pub fn dup() -> Selection {
+        let out=empty(); let ids=self.marked.Keys();
+        for i in 0..ids.Len() {
+            let id=ids.Get(i); if (self.marked.Get(id)) { out.set(id/4096,id%4096,true); }
+        }
+        return out;
+    }
+    pub fn range(seq:tl.Sequence,lo:int32,hi:int32,first:int32,last:int32) {
+        for ti in 0..seq.tracks.Len() {
+            if (ti<lo || ti>hi) { continue; }
+            let keys=seq.tracks.Get(ti).keys;
+            for k in 0..keys.Len() {
+                let f=keys.Get(k).u as int32;
+                if (f>=first && f<=last) { self.set(ti,f,true); }
+            }
+        }
+    }
+}
+
+pub fn empty() -> Selection {
+    return new Selection { marked:Map.New(),count:0 };
+}
+
+class Cell {
+    ti:int32; frame:int32; id:string; bone:string; mode:string; kind:string; raw:json;
+}
+
+fn collect(doc:json,seq:tl.Sequence,sel:Selection) -> List<Cell> {
+    let result:List<Cell> =List.New();
+    let rows=Json.Get(doc,"tracks");
+    for ti in 0..seq.tracks.Len() {
+        let tr=seq.tracks.Get(ti); let keys=Json.Get(j.row(rows,ti),"keys");
+        for i in 0..tr.keys.Len() {
+            let f=tr.keys.Get(i).u as int32;
+            if (!sel.has(ti,f)) { continue; }
+            result.Push(new Cell {ti:ti,frame:f,id:tr.id,bone:tr.bone,mode:tr.mode,kind:tr.curve,
+                raw:Json.Parse(Json.Stringify(j.row(keys,i)))});
+        }
+    }
+    return result;
+}
+
+pub class Change {
+    text:string; error:string; selection:Selection; frame:int32; active:int32;
+}
+
+fn reject(reason:string) -> Change {
+    return new Change { text:"",error:reason,selection:empty(),frame:0,active:0 };
+}
+
+fn opposite(seq:tl.Sequence,src:Cell) -> int32 {
+    let target=bones.swap_side(src.bone);
+    if (target=="") { return src.ti; }
+    var hit:int32= -1;
+    for ti in 0..seq.tracks.Len() {
+        let tr=seq.tracks.Get(ti);
+        if (tr.bone.ToLower()!=target.ToLower() || tr.mode!=src.mode) { continue; }
+        if (hit>=0) { return -1; }
+        hit=ti;
+    }
+    return hit;
+}
+
+fn moved(raw:json,time:float64,scale:float64,mirror:bool) -> json {
+    let result=Json.Parse(Json.Stringify(raw));
+    Json.Set(result,"[0]",Json.FromF64(time));
+    for s in 1..Json.Len(raw) {
+        let point=j.row(result,s);
+        if (Json.Type(point)=="null") { continue; }
+        var sign=1.0;
+        if (mirror && (s==2 || s==3 || s==4)) { sign= -1; }
+        if (Json.Type(point)=="object") {
+            Json.Set(point,"value",Json.FromF64(sign*Json.AsF64(Json.Get(point,"value"))));
+            tg.tangent_scale(point,scale,sign); Json.Set(result,j.at(s),point);
+        } else if (sign<0) { Json.Set(result,j.at(s),Json.FromF64(-Json.AsF64(point))); }
+    }
+    return result;
+}
+
+pub class State {
+    bound:bool; source:string; active:int32; first:int32; start:int32; span:int32;
+    selection:Selection; clipboard:List<Cell>;
+    drag:string; anchor_x:int64; anchor_y:int64; anchor_frame:int32; anchor_track:int32; delta:int32;
+
+    pub fn sync(text:string,seq:tl.Sequence,track:int32,current:int32) {
+        self.source=text; self.bound=true; self.active=track;
+        if (self.active<0 || self.active>=seq.tracks.Len()) { self.active=0; }
+        self.first=self.active-5; if (self.first<0) { self.first=0; }
+        self.selection=empty(); self.start=0; self.span=seq.frames;
+        self.drag=""; self.delta=0;
+        if (self.active<seq.tracks.Len() && direct.find(seq.tracks.Get(self.active),current)>=0) {
+            self.selection.set(self.active,current,true);
+        }
+    }
+
+    pub fn zoom(seq:tl.Sequence,frame:int32,factor:float64) {
+        let before=self.span;
+        var n=Math.Ceil(self.span as float64*factor) as int32;
+        if (n<8) { n=8; } if (n>seq.frames) { n=seq.frames; }
+        var mid=frame;
+        if (mid<self.start || mid>self.start+before) { mid=self.start+before/2; }
+        self.start=mid-n/2;
+        if (self.start<0) { self.start=0; }
+        if (self.start+n>seq.frames) { self.start=seq.frames-n; }
+        self.span=n;
+    }
+
+    pub fn frame_at(x:int64,left:int64,width:int64) -> int32 {
+        let dx=x-left;
+        let f=Math.Round(dx as float64*self.span as float64/width as float64) as int32;
+        if (f<0) { return self.start; }
+        if (f>self.span) { return self.start+self.span; }
+        return self.start+f;
+    }
+    pub fn x_at(f:int32,left:int64,width:int64) -> int64 {
+        let n=f-self.start;
+        return left+Math.Round(n as float64*width as float64/self.span as float64) as int64;
+    }
+
+    pub fn copy(seq:tl.Sequence) -> bool {
+        if (self.selection.count==0) { return false; }
+        let cells=collect(Json.Parse(self.source),seq,self.selection);
+        if (cells.Len()!=self.selection.count) { return false; }
+        self.clipboard=cells; return true;
+    }
+
+    pub fn change(seq:tl.Sequence,op:string,current:int32,offset:int32,scale:float64) -> Change {
+        let paste=op=="paste" || op=="mirror"; let erase=op=="delete";
+        if (op!="move" && !paste && !erase && op!="insert") { return reject("Unknown key edit"); }
+        if (!self.bound || !seq.ok || self.active<0 || self.active>=seq.tracks.Len()) { return reject("Choose a track and frame"); }
+        if (current<0 || current>seq.frames || !(scale>0 && scale<=100)) { return reject("Keep keys on whole frames inside the take"); }
+        let doc=Json.Parse(self.source); let tracks=Json.Get(doc,"tracks");
+        let next=empty();
+        if (op=="insert") {
+            let tr=seq.tracks.Get(self.active);
+            if (direct.find(tr,current)>=0) { return reject("Key already here; drag it or change its value"); }
+            var pose=anim.rot_key(0,0,0,0);
+            if (current as float64>=tr.keys.Get(0).u && current as float64<=tr.keys.Get(tr.keys.Len()-1).u) {
+                pose=tl.layer_key(tr,current as float64);
+            } else if (tr.mode=="replace") {
+                let sample=anim.sample(seq.clip,tr.bone,tl.seconds_at(current,tl.rate_of(seq)));
+                pose=anim.rot_key(0,sample.rx,sample.ry,sample.rz);
+                if (tr.translate) { pose.tx=sample.tx; pose.ty=sample.ty; pose.tz=sample.tz; }
+            }
+            let why=direct.put(doc,seq,self.active,current,pose,false);
+            if (why!="") { return reject(why); }
+            next.set(self.active,current,true);
+            return new Change {text:Json.Pretty(doc),error:"",selection:next,frame:current,active:self.active};
+        }
+        var items:List<Cell> = List.New();
+        if (paste) {
+            if (self.clipboard.Len()==0) { return reject("Copy some keys first"); }
+            for i in 0..self.clipboard.Len() {
+                let cell=self.clipboard.Get(i);
+                items.Push(new Cell {ti:cell.ti,frame:cell.frame,id:cell.id,bone:cell.bone,mode:cell.mode,kind:cell.kind,
+                    raw:Json.Parse(Json.Stringify(cell.raw))});
+            }
+        } else {
+            if (self.selection.count==0) { return reject("Select a key first"); }
+            items=collect(doc,seq,self.selection);
+            if (items.Len()!=self.selection.count) { return reject("Timeline changed or not active; reload curves"); }
+        }
+        var origin=seq.frames;
+        for i in 0..items.Len() { if (items.Get(i).frame<origin) { origin=items.Get(i).frame; } }
+        var dest=origin+offset; if (paste) { dest=current; }
+        let changes:Map<int32,int32> =Map.New();
+        let touched:Map<int32,bool> =Map.New(); let translated:Map<int32,bool> =Map.New();
+        let graph:Map<int32,bool> =Map.New();
+        var active=self.active;
+        for i in 0..items.Len() {
+            let cell=items.Get(i); var ti=cell.ti;
+            if (ti<0 || ti>=seq.tracks.Len() || seq.tracks.Get(ti).bone!=cell.bone || seq.tracks.Get(ti).id!=cell.id) {
+                return reject("Tracks changed; copy the keys again");
+            }
+            if (op=="mirror") { ti=opposite(seq,cell); }
+            if (ti<0) { return reject("Choose one matching track on each side"); }
+            let tr=seq.tracks.Get(ti);
+            if (i==0 && paste) { active=ti; }
+            touched.Set(ti,true);
+            let seam=seq.clip.loop && tr.id.StartsWith("vb_keys_");
+            if (!paste && seam && (cell.frame==0 || cell.frame==seq.frames)) { return reject("Keep the last key or loop seam"); }
+            if (erase) { continue; }
+            let f=dest+Math.Round((cell.frame-origin) as float64*scale) as int32;
+            if (f<0 || f>seq.frames) { return reject("Keep keys on whole frames inside the take"); }
+            if (seam && (f==0 || f==seq.frames)) { return reject("Keep the last key or loop seam"); }
+            if (tr.curve!=cell.kind) {
+                if ((tr.curve!="linear" && tr.curve!="graph") || (cell.kind!="linear" && cell.kind!="graph")) {
+                    return reject("Paste between matching interpolation types");
+                }
+                graph.Set(ti,true);
+            }
+            if (tr.mode!=cell.mode) { return reject("Tracks changed; copy the keys again"); }
+            if (Json.Len(cell.raw)==7) { translated.Set(ti,true); }
+            let id=address(ti,f);
+            if (changes.Has(id)) { return reject("Key collision; no frames changed"); }
+            changes.Set(id,i); next.set(ti,f,true);
+        }
+        // Assemble original and incoming rows in frame order. No file or state
+        // is touched unless every destination, including all other bones, fits.
+        for ti in 0..seq.tracks.Len() {
+            if (!touched.Has(ti)) { continue; }
+            let tr=seq.tracks.Get(ti); let row=j.row(tracks,ti); let old=Json.Get(row,"keys");
+            let keys=Json.Array(); var k=0; let wide=tr.translate || translated.Has(ti);
+            for f in 0..seq.frames+1 {
+                let original=k<tr.keys.Len() && tr.keys.Get(k).u==f as float64;
+                let keep=original && (paste || !self.selection.has(ti,f));
+                let id=address(ti,f); let add=changes.Has(id);
+                if (keep && add) { return reject("Key collision; no frames changed"); }
+                if (keep || add) {
+                    var item=Json.Null();
+                    if (keep) { item=j.row(old,k); }
+                    else { item=moved(items.Get(changes.Get(id)).raw,tl.seconds_at(f,tl.rate_of(seq)),scale,op=="mirror"); }
+                    if (wide && Json.Len(item)==4) { for axis in 0..3 { Json.Push(item,Json.FromF64(0)); } }
+                    Json.Push(keys,item);
+                }
+                if (original) { k+=1; }
+            }
+            if (Json.Len(keys)==0) { return reject("Keep the last key or loop seam"); }
+            if (graph.Has(ti)) { Json.Set(row,"curve",Json.FromString("graph")); }
+            Json.Set(row,"keys",keys); Json.Set(tracks,j.at(ti),row);
+        }
+        Json.Set(doc,"tracks",tracks);
+        if (erase) { dest=current; }
+        return new Change {text:Json.Pretty(doc),error:"",selection:next,frame:dest,active:active};
+    }
+
+    pub fn accept(change:Change) {
+        self.source=change.text; self.selection=change.selection.dup(); self.active=change.active;
+        self.drag=""; self.delta=0;
+    }
+}
+
+pub fn create() -> State {
+    return new State { bound:false,source:"",active:0,first:0,start:0,span:1,
+        selection:empty(),clipboard:List.New(),drag:"",anchor_x:0,anchor_y:0,anchor_frame:0,anchor_track:0,delta:0 };
+}

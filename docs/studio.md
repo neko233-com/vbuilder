@@ -35,7 +35,13 @@
 
 权重工作区的「修复权重」（Hammer）用于成片尖刺：刷过所有坏点，留一圈正常邻点。工具从边界向内重建，不采样选区内的旧值；最后才按笔刷强度和衰减混合。锁定目标或刷满整个连通块会拒绝整笔，成功可撤销、重做并另存绑定。
 
-动画 → 编辑此动作 → 曲线：默认只显示当前关节的旋转。用左右箭头切关节，带位移的轨道可以切换到「位移」。红、绿、蓝分别对应 X、Y、Z；点单轴可以分开重叠的键。点击上方帧标尺定位，按方向键左右逐帧移动；滚轮缩放，「适配」恢复全景。
+动画 → 编辑此动作 → **关键帧表**：每行是一条关节轨道，一个菱形是这一帧的整组键，空心方块是循环首尾。点左侧名称切换关节，点帧标尺定位。滚轮滚动关节，Shift+滚轮缩放时间。点击空白处定位后按 I 插键。
+
+- 拖动菱形挪帧，拖空白处框选，Shift+单击加选或减选，Ctrl+A 全选。Shift+左右键整组挪一帧。缩短或拉长时间以最早的选中键为中心，显式切线斜率同步调整。
+- Ctrl+C 复制，点标尺，再 Ctrl+V 粘贴。Ctrl+Shift+V 左右镜像粘贴，按对称关节名配对，反转 X 位移及 Y/Z 旋转与对应切线。已有键、越界、破坏循环首尾或缺少对应轨道不会覆盖原动作。按 Delete 删除。整次修改只占一个时间轴撤销步骤。
+- 点「编辑曲线」细调当前行。选择「保存」或 Ctrl+S 保存整个动作；新动作需指定文件名，外部改动不会被静默覆盖。
+
+动画 → 编辑此动作 → **曲线**：默认只显示当前关节的旋转。用左右箭头切关节，带位移的轨道可以切换到「位移」。红、绿、蓝分别对应 X、Y、Z；点单轴可以分开重叠的键。点击上方帧标尺定位，按方向键左右逐帧移动；滚轮缩放，「适配」恢复全景。
 
 拖键时自动对齐整数帧。空白处框选，Shift 加选，上下键微调数值，Shift+左右键前后挪一帧。选「阶梯」让动作停住再跳变，「线性」匀速过渡，「贝塞尔」用金色手柄调整速度。选中同一旋转组的键后，「欧拉修复」处理整组三轴曲线（需同步键时间；导入曲线用相同的 `rotation_group` 和各自的 `component: x/y/z`）。
 
@@ -257,7 +263,7 @@ $cli = './build/bin/vbuilder-cli'
   - `motion_curve_load(json)` 接受合法曲线；`motion_curve_from_take()` 从当前 timeline track 或活动 clip 生成曲线数据；`motion_dope_sheet()` 消费 `CurveEdit.dope_sheet_summary` 与 `CurveEdit.graph_panel(panel=dope_sheet)`；`motion_graph_panel()` 返回 `vbuilder.graph-panel/1`；`motion_toggle_group` 折叠组，`motion_box_select` 框选写入 view selection，`motion_select_key` 选择键，`motion_move_selected` / `motion_set_interp_selected` / 通用 `motion_edit_ops` 调用 `CurveEdit.edit_curve`，`motion_curve_undo/redo` 维护 64 步曲线撤销栈。Graph 面板把同一数据画成坐标画布：按可见通道采样绘制曲线、关键帧与选中 Bezier 手柄，支持点击/拖拽关键帧（Shift 吸附帧）、框选、Step/Linear/Bezier 切换、Auto/Free/Aligned/Vector/Broken 手柄与入/出切线拖拽、添加/删除键、Fit、滚轮以光标为中心缩放；拖拽结束合并为一条撤销记录，新选择会清除旧框选范围。
   - Take 面板直接消费 `TakeEdit.Take.panel_json()`（`motion_take_panel`）；`motion_take_select` 切换动作条，`motion_take_edit(op,p0,p1)` 调用 `TakeEdit.strip_edit` 支持 mute/solo/lock/split/slice/crop/crossfade 等，`motion_take_undo/redo` 复用 `Take.edit`。
   - 洋葱皮 `motion_onion_set(enabled,before,after)` 同时生成 CurveEdit `onion_frames` 与绑定骨架选中关节的世界空间前后帧位置（`vbuilder.onion-panel/1`）；`onion_on` 为真且 Motion 就绪时 `StudioUi.draw` 在视口叠加半透明色标记（before=accent_soft，after=warning），不动默认捕获与旧测试。
-  - 打开这些面板（`motion_open`）受活动 WorkspaceLayout 面板可见性约束；面板以统一 sheet 绘制（标题、图表/通道/动作条/帧列表、Undo/Redo/Close 按钮），Esc 或 Close 关闭，Ctrl+Z/Ctrl+Y 在面板内撤销重做。诚实边界：Graph Editor 是二维曲线/关键帧/切线画布，Dope Sheet/Take/Onion 仍为列表式面板；没有 Blender 式独立 NLA 图形轨道编辑器、驱动器或任意第三方约束插件。
+  - 面板打开受当前工作区布局约束，Esc 或「关闭」返回，Ctrl+Z/Ctrl+Y 撤销和重做。带关节轨的动画使用可编辑关键帧表；独立曲线数据仍提供摘要。Take/Onion 面板仍是列表，不代表独立 NLA 编辑器、驱动器或任意第三方约束插件。
 - **Agent/桌面区域选择语义适配（VB-090）**：`StudioComponents` 新增统一适配 API：`normalize_region`（`vbuilder.selection.region/1` 校验）、`local_selection`（复用 AgentSelect/LocalEdit 球面欧氏 falloff，与 RegionCli 一致）、`geodesic_selection`（复用 ComponentSelect 表面测地 falloff，`Mode.refresh` 的软选区走同一实现）、`equivalence_report`（逐顶点比较权重，报告 `equivalent`、`max_weight_delta`、双方语义名与显式映射说明）以及 `unified_selection(policy=local|geodesic|require_equivalent)`。测试在同一盒体角点上验证 core=0/半径 2.5 时两种语义等价、core=0.4 时明确不等价且 `require_equivalent` 拒绝，并验证 RegionCli probe/apply --dry-run 的选中顶点数与局部重放（移动/未变顶点数、未写源文件）与适配器一致。`LocalEdit.wang`/`RegionCli.wang` 未修改。
 
 验证命令：
