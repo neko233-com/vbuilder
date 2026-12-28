@@ -5,14 +5,25 @@ import "StudioMotion.wang" as motion;
 import "StudioPacks.wang" as packs;
 import "AgentDoc.wang" as docs;
 import "AgentPublish.wang" as publish;
+import "AgentRig.wang" as agentrig;
+import "AgentSkin.wang" as skin;
+import "Rig.wang" as rig;
 import "RigJoints.wang" as joints;
 import "Timeline.wang" as timeline;
 import "TakeBake.wang" as bake;
-import "FsUtil.wang" as files;
 import "EditJson.wang" as j;
+
+// A joint index is not a durable ID. Store the actual skin, shape drivers,
+// catalogue, keys and selected joint together, not a list of inverse drags.
+pub class Revision {
+    r:rig.Rig; metadata:string; text:string; path:string; saved:string;
+    selected:string; dirty:bool;
+}
 
 pub class Book {
     base:docs.Document; generation:int64; metadata:string; dirty:bool; notice:string;
+    picked:string; undo:List<Revision>; redo:List<Revision>;
+    observed_skin:int64; observed_text:string; observed_path:string;
 
     pub fn prepare(st:editor.EditorState,t:motion.Transport,store:packs.Store) -> string {
         if (st.model_path!="" || !st.ok || st.src=="" || st.src!=st.evaluated || st.planned) {
@@ -40,6 +51,7 @@ pub class Book {
         if (src.animated() && t.document.path==src.links.timeline && t.document.saved!=src.take_text) {
             return "Timeline changed on disk. Save a copy.";
         }
+        self.undo.Clear(); self.redo.Clear();
         self.base=src; self.generation=st.generation;
         self.metadata=Json.Stringify(self.base.links.doc);
         return "";
@@ -67,6 +79,80 @@ pub class Book {
         }
         return d;
     }
+
+    fn observe(st:editor.EditorState,t:motion.Transport) {
+        self.observed_skin=t.skin_revision;
+        self.observed_text=t.document.text; self.observed_path=t.document.path;
+        st.protect_binding(self.dirty,false);
+    }
+
+    fn current(t:motion.Transport) -> bool {
+        return self.generation==t.bound && self.observed_skin==t.skin_revision &&
+            self.observed_text==t.document.text && self.observed_path==t.document.path;
+    }
+
+    pub fn available(t:motion.Transport,forward:bool) -> bool {
+        if (!self.current(t)) { return false; }
+        if (forward) { return self.redo.Len()>0; }
+        return self.undo.Len()>0;
+    }
+
+    // The draft is private until both joint metadata and the new motion
+    // validate. Never partially publish a rename, weight map or axis drag.
+    pub fn edit(st:editor.EditorState,t:motion.Transport,store:packs.Store,bone:string,op:json) -> string {
+        let reason=self.prepare(st,t,store); if (reason!="") { return reason; }
+        let d=self.snapshot(st,t,store); if (d.error!="") { return d.error; }
+        let name=j.text(op,"op"); var selected=bone;
+        if (name.StartsWith("skin.")) {
+            let i=j.part_index(d.parts,j.text(op,"part"));
+            if (i<0) { return "Select a part first"; }
+            let changes=skin.edit(d,i,op); if (changes.error!="") { return changes.error; }
+            d.r.skins.Set(i,changes.skin);
+            let ids=joints.load(d); if (ids.error!="") { return ids.error; }
+            let err=ids.save(d); if (err!="") { return err; }
+        } else {
+            let changes=agentrig.edit(d,op); if (changes.error!="") { return changes.error; }
+            let focus=j.text(Json.Get(changes.receipt,"joint"),"name");
+            if (focus!="") { selected=focus; }
+            if (name=="bone.remove") { selected=j.text(op,"fallback"); }
+            if (name=="bone.mirror") { selected=j.text(op,"bone"); }
+            if (name=="bone.mirror_chain") { selected=j.text(j.row(Json.Get(changes.receipt,"pairs"),0),"[1]"); }
+            d.r=changes.r; d.take_text=changes.take;
+        }
+        if (d.r.index_of(selected)<0) { selected=d.r.bones.Get(0).name; }
+        let previous=t.authored(st.parts); if (previous.error!="") { return previous.error; }
+        let old=new Revision {r:previous.r,metadata:self.metadata,text:t.document.text,path:t.document.path,
+            saved:t.document.saved,selected:bone,dirty:self.dirty || st.paint_pending};
+        let fresh=self.current(t);
+        // A new rest pose is an unsaved project, never let timeline
+        // autosave overwrite a file that belongs to the old hierarchy.
+        let bad=t.adopt(st.parts,st.generation,store,d.r,d.take_text,"",t.binding_digest);
+        if (bad!="") { return bad; }
+        if (!fresh) { self.undo.Clear(); }
+        if (self.undo.Len()>=16) { self.undo.Remove(0); }
+        self.undo.Push(old); self.redo.Clear();
+        self.picked=selected; self.metadata=Json.Stringify(d.links.doc);
+        self.dirty=true; self.observe(st,t); self.notice=name; return "";
+    }
+
+    // A later paint stroke or timeline edit owns its own history. Do not
+    // overwrite it with an earlier snapshot from a different editor.
+    pub fn history(st:editor.EditorState,t:motion.Transport,store:packs.Store,bone:string,forward:bool) -> string {
+        if (st.generation!=self.generation || !self.available(t,forward)) { return "No matching character edit"; }
+        let previous=t.authored(st.parts); if (previous.error!="") { return previous.error; }
+        let old=new Revision {r:previous.r,metadata:self.metadata,text:t.document.text,path:t.document.path,
+            saved:t.document.saved,selected:bone,dirty:self.dirty};
+        var stack=self.undo; if (forward) { stack=self.redo; }
+        let i=stack.Len()-1; let target=stack.Get(i);
+        let err=t.adopt(st.parts,st.generation,store,target.r,target.text,target.path,t.binding_digest);
+        if (err!="") { return err; }
+        t.restore_take_origin(target.path,target.saved);
+        self.metadata=target.metadata; self.picked=target.selected; self.dirty=target.dirty;
+        if (forward) { self.undo.Push(old); self.redo.Remove(i); self.notice="Redo"; }
+        else { self.redo.Push(old); self.undo.Remove(i); self.notice="Undo"; }
+        self.observe(st,t); return "";
+    }
+
 
     // New project path only. The writer acquires its normal directory lock,
     // rejects sidecar collisions and reads the output back before switching.
@@ -96,10 +182,12 @@ pub class Book {
         let applied=t.adopt(st.parts,st.generation,store,fresh.r,fresh.take_text,fresh.links.timeline,Crypto.Sha256(fresh.bind_text));
         if (applied!="") { return applied; }
         self.base=fresh; self.generation=st.generation; self.metadata=Json.Stringify(self.base.links.doc);
+        self.undo.Clear(); self.redo.Clear();
         self.dirty=false; self.notice="Character project saved"; return "";
     }
 }
 
 pub fn create() -> Book {
-    return new Book {base:docs.empty(),generation: -1,metadata:r#"{}"#,dirty:false,notice:""};
+    return new Book {base:docs.empty(),generation: -1,metadata:r#"{}"#,dirty:false,notice:"",picked:"",
+        undo:List.New(),redo:List.New(),observed_skin: -1,observed_text:"",observed_path:""};
 }
