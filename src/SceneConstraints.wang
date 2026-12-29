@@ -1,0 +1,945 @@
+// Multi-object runtime constraint graph over Timeline.MultiTake and deterministic
+// cross-camera engine frame comparison. Pure headless evaluation shared by the
+// CLI and desktop/engine parity checks; no GUI dependency.
+import "Timeline.wang" as timeline;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "Anim.wang" as anim;
+import "PoseMath.wang" as pose;
+import "StudioPacks.wang" as packs;
+import "FsUtil.wang" as files;
+import os;
+
+fn at(i:int32) -> string { return "["+ToString(i)+"]"; }
+fn clamp(x:float64,a:float64,b:float64) -> float64 { return Math.Max(a,Math.Min(b,x)); }
+fn v3_copy(a:core.V3) -> core.V3 { return core.v3(a.x,a.y,a.z); }
+fn rot_vec(a:core.V3,rx:float64,ry:float64,rz:float64) -> core.V3 { return core.vRotEuler(a,rx,ry,rz); }
+
+// Node keys are "object" for root transforms and "object::bone" for posed bones.
+fn node_key(obj:string,bone:string) -> string {
+    if (bone=="") { return obj; }
+    return obj+"::"+bone;
+}
+fn key_obj(key:string) -> string {
+    const parts=key.Split("::");
+    return parts.Get(0);
+}
+fn find_node(nodes:List<NodeState>,key:string) -> int32 {
+    for i in 0..nodes.Len() { if (nodes.Get(i).key==key) { return i; } }
+    return -1;
+}
+fn find_string(items:List<string>,key:string) -> int32 {
+    for i in 0..items.Len() { if (items.Get(i)==key) { return i; } }
+    return -1;
+}
+fn find_int(items:List<int32>,val:int32) -> int32 {
+    for i in 0..items.Len() { if (items.Get(i)==val) { return i; } }
+    return -1;
+}
+
+pub class NodeState {
+    key:string; obj:string; bone:string;
+    pos:core.V3; rot:core.V3; scale:core.V3;
+    forward:core.V3; target:core.V3; has_aim:bool;
+
+    pub fn copy() -> NodeState {
+        return new NodeState { key:self.key, obj:self.obj, bone:self.bone,
+            pos:v3_copy(self.pos), rot:v3_copy(self.rot), scale:v3_copy(self.scale),
+            forward:v3_copy(self.forward), target:v3_copy(self.target), has_aim:self.has_aim };
+    }
+    pub fn channel(ch:string) -> float64 {
+        const prefix=ch.Substr(0,1);
+        const suffix=ch.Substr(1,1);
+        if (prefix=="t") { if (suffix=="x") { return self.pos.x; } if (suffix=="y") { return self.pos.y; } return self.pos.z; }
+        if (prefix=="r") { if (suffix=="x") { return self.rot.x; } if (suffix=="y") { return self.rot.y; } return self.rot.z; }
+        if (suffix=="x") { return self.scale.x; } if (suffix=="y") { return self.scale.y; } return self.scale.z;
+    }
+    pub fn set_channel(ch:string,val:float64) {
+        const prefix=ch.Substr(0,1);
+        const suffix=ch.Substr(1,1);
+        if (suffix=="y") {
+            if (prefix=="t") { self.pos.y=val; } else if (prefix=="r") { self.rot.y=val; } else { self.scale.y=val; }
+        } else if (suffix=="z") {
+            if (prefix=="t") { self.pos.z=val; } else if (prefix=="r") { self.rot.z=val; } else { self.scale.z=val; }
+        } else {
+            if (prefix=="t") { self.pos.x=val; } else if (prefix=="r") { self.rot.x=val; } else { self.scale.x=val; }
+        }
+    }
+    pub fn json() -> json {
+        const q=Json.Object();
+        Json.Set(q,"object",Json.FromString(self.obj));
+        if (self.bone!="") { Json.Set(q,"bone",Json.FromString(self.bone)); }
+        const tr=Json.Object();
+        Json.Set(tr,"position",j.xyz(self.pos));
+        Json.Set(tr,"rotation",j.xyz(self.rot));
+        Json.Set(tr,"scale",j.xyz(self.scale));
+        Json.Set(q,"transform",tr);
+        if (self.has_aim) {
+            Json.Set(q,"forward",j.xyz(self.forward));
+            Json.Set(q,"target",j.xyz(self.target));
+        }
+        return q;
+    }
+}
+
+fn make_node(obj:string,bone:string,xf:timeline.TransformState) -> NodeState {
+    return new NodeState { key:node_key(obj,bone), obj:obj, bone:bone,
+        pos:v3_copy(xf.pos), rot:v3_copy(xf.rot), scale:v3_copy(xf.scale),
+        forward:core.v3(0,0,0), target:core.v3(0,0,0), has_aim:false };
+}
+fn read_node(nodes:List<NodeState>,key:string) -> NodeState {
+    const ix=find_node(nodes,key);
+    if (ix<0) {
+        return new NodeState { key:"", obj:"", bone:"", pos:core.v3(0,0,0), rot:core.v3(0,0,0),
+            scale:core.v3(1,1,1), forward:core.v3(0,0,0), target:core.v3(0,0,0), has_aim:false };
+    }
+    return nodes.Get(ix).copy();
+}
+
+class Constraint {
+    id:string; kind:string; target:string; source:string;
+    weight:float64; from:int32; to:int32; role:string;
+    channels:List<string>; reads_list:List<string>;
+    space:string; offset:core.V3; forward:core.V3; up:core.V3;
+    minimum:core.V3; maximum:core.V3; aim:bool;
+}
+
+fn all_channels() -> List<string> {
+    const out:List<string> = List.New();
+    const names=["tx","ty","tz","rx","ry","rz","sx","sy","sz"];
+    for i in 0..names.Len() { out.Push(names.Get(i)); }
+    return out;
+}
+fn pos_channels() -> List<string> {
+    const out:List<string> = List.New();
+    out.Push("tx"); out.Push("ty"); out.Push("tz");
+    return out;
+}
+fn rot_channels() -> List<string> {
+    const out:List<string> = List.New();
+    out.Push("rx"); out.Push("ry"); out.Push("rz");
+    return out;
+}
+fn local_channels() -> List<string> {
+    const out:List<string> = List.New();
+    out.Push("tx"); out.Push("ty"); out.Push("tz");
+    out.Push("rx"); out.Push("ry"); out.Push("rz");
+    return out;
+}
+class ChanParse { ok:bool; error:string; items:List<string>; }
+fn expand_channels(q:json,fallback:List<string>) -> ChanParse {
+    const res=new ChanParse { ok:true, error:"", items:List.New() };
+    if (!Json.Has(q,"channels")) {
+        for i in 0..fallback.Len() { res.items.Push(fallback.Get(i)); }
+        return res;
+    }
+    const arr=Json.Get(q,"channels");
+    if (Json.Type(arr)!="array" || Json.Len(arr)<1 || Json.Len(arr)>9) {
+        res.ok=false; res.error="channels must be an array of 1..9 channel names"; return res;
+    }
+    const singles=["tx","ty","tz","rx","ry","rz","sx","sy","sz"];
+    for i in 0..Json.Len(arr) {
+        const tok=j.text(arr,j.at(i));
+        var add:List<string> = List.New();
+        if (tok=="position") { add=pos_channels(); }
+        else if (tok=="rotation") { add=rot_channels(); }
+        else if (tok=="scale") { add.Push("sx"); add.Push("sy"); add.Push("sz"); }
+        else if (tok=="transform") { add=all_channels(); }
+        else if (singles.Contains(tok)) { add.Push(tok); }
+        else { res.ok=false; res.error="unknown channel: "+tok; return res; }
+        for k in 0..add.Len() {
+            if (!res.items.Contains(add.Get(k))) { res.items.Push(add.Get(k)); }
+        }
+    }
+    return res;
+}
+fn axis_of(channel:string) -> int32 {
+    const suffix=channel.Substr(1,1);
+    if (suffix=="x") { return 0; }
+    if (suffix=="y") { return 1; }
+    return 2;
+}
+fn read_channels(c:Constraint) -> List<string> {
+    const out:List<string> = List.New();
+    if (c.kind=="copy_transform") {
+        for i in 0..c.channels.Len() { out.Push(c.channels.Get(i)); }
+    } else if (c.kind=="parent") {
+        const base=local_channels();
+        for i in 0..base.Len() { out.Push(base.Get(i)); }
+    } else if (c.kind=="aim" || c.kind=="follow") {
+        const base=pos_channels();
+        for i in 0..base.Len() { out.Push(base.Get(i)); }
+    }
+    return out;
+}
+
+fn resolve_node(mt:timeline.MultiTake,obj:string,bone:string,tag:string) -> string {
+    const ix=mt.index_of(obj);
+    if (ix<0) { return tag+" references unknown object: "+obj; }
+    const o=mt.objects.Get(ix);
+    if (bone=="") { return ""; }
+    if (o.kind!="actor") { return tag+" bone requires an actor object: "+obj; }
+    if (o.rig.index_of(bone)<0) { return tag+" unknown bone on "+obj+": "+bone; }
+    return "";
+}
+fn vec_of(q:json,fallback:core.V3) -> core.V3 {
+    if (!j.vector(q,3)) { return v3_copy(fallback); }
+    return j.point(q);
+}
+
+class Graph {
+    constraints:List<Constraint>;
+
+    fn parse(g:json,mt:timeline.MultiTake) -> string {
+        const bad=j.fields(g,"schema name constraints");
+        if (bad!="") { return bad; }
+        if (j.text(g,"schema")!="vbuilder.scene-constraints/1") {
+            return "expected schema vbuilder.scene-constraints/1";
+        }
+        if (!Json.Has(g,"constraints")) { return "expected a constraints array"; }
+        const rows=Json.Get(g,"constraints");
+        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>256) {
+            return "constraints must be an array of 1..256 items";
+        }
+        const common="id type target source bone target_bone weight from to";
+        for i in 0..Json.Len(rows) {
+            const row=j.row(rows,i);
+            const tag="constraints"+at(i)+": ";
+            if (Json.Type(row)!="object") { return tag+"expected an object"; }
+            const kind=j.text(row,"type");
+            var allowed=common;
+            if (kind=="copy_transform") { allowed+=" channels space offset"; }
+            else if (kind=="aim") { allowed+=" offset forward up"; }
+            else if (kind=="follow") { allowed+=" offset forward up aim"; }
+            else if (kind=="limit") { allowed+=" channels min max"; }
+            else if (kind=="parent") { allowed+=" channels offset"; }
+            else { return tag+"unknown constraint type: "+kind; }
+            const ubad=j.fields(row,allowed);
+            if (ubad!="") { return tag+ubad; }
+            const id=j.text(row,"id");
+            if (!packs.safe_id(id)) { return tag+"id must be a safe lowercase identifier"; }
+            for k in 0..self.constraints.Len() {
+                if (self.constraints.Get(k).id==id) { return tag+"duplicate id: "+id; }
+            }
+
+            var weight=1.0;
+            if (Json.Has(row,"weight")) {
+                if (!j.number(Json.Get(row,"weight"))) { return tag+"weight must be numeric 0..1"; }
+                weight=Json.AsF64(Json.Get(row,"weight"));
+                if (!(weight>=0.0 && weight<=1.0)) { return tag+"weight must be 0..1"; }
+            }
+            var from=0; var to=mt.frames;
+            if (Json.Has(row,"from")) {
+                if (!j.integer(Json.Get(row,"from"),0,mt.frames)) { return tag+"from must be a whole frame within the timeline"; }
+                from=Json.AsI64(Json.Get(row,"from")) as int32;
+            }
+            if (Json.Has(row,"to")) {
+                if (!j.integer(Json.Get(row,"to"),0,mt.frames)) { return tag+"to must be a whole frame within the timeline"; }
+                to=Json.AsI64(Json.Get(row,"to")) as int32;
+            }
+            if (from>to) { return tag+"from must not exceed to"; }
+
+            const target=j.text(row,"target");
+            var target_bone=j.text(row,"target_bone");
+            const source=j.text(row,"source");
+            var bone=j.text(row,"bone");
+            if (kind=="limit") {
+                if (source!="") { return tag+"limit does not take a source"; }
+                if (Json.Has(row,"bone") && target_bone!="" && bone!=target_bone) {
+                    return tag+"bone and target_bone must agree for limit";
+                }
+                if (target_bone=="") { target_bone=bone; }
+                bone="";
+            }
+            const twhy=resolve_node(mt,target,target_bone,tag+"target");
+            if (twhy!="") { return twhy; }
+            if (kind!="limit") {
+                if (source=="") { return tag+"source is required"; }
+                const swhy=resolve_node(mt,source,bone,tag+"source");
+                if (swhy!="") { return swhy; }
+            }
+
+            const c=new Constraint { id:id, kind:kind, target:node_key(target,target_bone),
+                source:"", weight:weight, from:from, to:to, role:"write",
+                channels:List.New(), reads_list:List.New(), space:"world",
+                offset:core.v3(0,0,0), forward:core.v3(0,1,0), up:core.v3(0,0,1),
+                minimum:core.v3(0,0,0), maximum:core.v3(0,0,0), aim:false };
+            if (kind!="limit") { c.source=node_key(source,bone); }
+
+            var fallback:List<string> = List.New();
+            if (kind=="copy_transform") {
+                fallback=all_channels();
+                if (Json.Has(row,"space")) {
+                    c.space=j.text(row,"space");
+                    if (c.space!="world" && c.space!="local") { return tag+"space must be world or local"; }
+                }
+                c.offset=vec_of(Json.Get(row,"offset"),c.offset);
+            } else if (kind=="aim") {
+                fallback=rot_channels();
+                c.offset=vec_of(Json.Get(row,"offset"),c.offset);
+            } else if (kind=="follow") {
+                fallback=pos_channels();
+                if (j.flag(row,"aim")) { c.aim=true; }
+                c.offset=vec_of(Json.Get(row,"offset"),c.offset);
+            } else if (kind=="parent") {
+                fallback=local_channels();
+                c.offset=vec_of(Json.Get(row,"offset"),c.offset);
+            } else {
+                c.role="modify";
+                fallback=rot_channels();
+                if (!j.vector(Json.Get(row,"min"),3) || !j.vector(Json.Get(row,"max"),3)) {
+                    return tag+"limit requires min and max XYZ vectors";
+                }
+                c.minimum=j.point(Json.Get(row,"min"));
+                c.maximum=j.point(Json.Get(row,"max"));
+                if (c.minimum.x>c.maximum.x || c.minimum.y>c.maximum.y || c.minimum.z>c.maximum.z) {
+                    return tag+"inverted limit bounds";
+                }
+            }
+            const chans=expand_channels(row,fallback);
+            if (!chans.ok) { return tag+chans.error; }
+            c.channels=chans.items;
+            if (kind=="follow" && c.aim) {
+                const rc=rot_channels();
+                for k in 0..rc.Len() { if (!c.channels.Contains(rc.Get(k))) { c.channels.Push(rc.Get(k)); } }
+            }
+            if (kind=="limit") {
+                // Each clamped axis needs one bound entry; two channels on one
+                // axis would make declared order matter inside a single constraint.
+                const axes:List<int32> = List.New();
+                for k in 0..c.channels.Len() {
+                    const ax=axis_of(c.channels.Get(k));
+                    if (axes.Contains(ax)) { return tag+"limit channels must use at most one per axis"; }
+                    axes.Push(ax);
+                }
+            }
+            if (kind=="aim" || (kind=="follow" && c.aim)) {
+                c.forward=vec_of(Json.Get(row,"forward"),c.forward);
+                c.up=vec_of(Json.Get(row,"up"),c.up);
+                if (core.vLen(c.forward)<1e-9 || core.vLen(c.up)<1e-9
+                    || core.vLen(core.vCross(core.vNorm(c.forward),core.vNorm(c.up)))<1e-6) {
+                    return tag+"aim forward and up must be nonzero and non-collinear";
+                }
+            }
+            c.reads_list=read_channels(c);
+            self.constraints.Push(c);
+        }
+        return "";
+    }
+
+    // Channel-level dependency cycle detection in deterministic declared order.
+    fn cycles() -> json {
+        const dep=new DepGraph { nodes:List.New(), adj:List.New() };
+        for ci in 0..self.constraints.Len() {
+            const c=self.constraints.Get(ci);
+            if (c.source=="") { continue; }
+            for wi in 0..c.channels.Len() {
+                const from=c.target+":"+c.channels.Get(wi);
+                for ri in 0..c.reads_list.Len() {
+                    const to=c.source+":"+c.reads_list.Get(ri);
+                    const fi=dep.ensure(from);
+                    dep.ensure(to);
+                    if (!dep.adj.Get(fi).Contains(to)) { dep.adj.Get(fi).Push(to); }
+                }
+            }
+        }
+        return dep.find_cycles();
+    }
+
+    // Two authoritative writers on the same target channel, or two limits on the
+    // same channel, conflict when their inclusive frame windows overlap. A limit
+    // following a writer is a legal post-pass clamp, applied in declared order.
+    fn conflicts() -> json {
+        const out=Json.Array();
+        for i in 0..self.constraints.Len() {
+            const a=self.constraints.Get(i);
+            for k in i+1..self.constraints.Len() {
+                const b=self.constraints.Get(k);
+                if (a.target!=b.target || a.role!=b.role) { continue; }
+                var lo=a.from; if (b.from>lo) { lo=b.from; }
+                var hi=a.to; if (b.to<hi) { hi=b.to; }
+                if (lo>hi) { continue; }
+                for ci in 0..a.channels.Len() {
+                    const ch=a.channels.Get(ci);
+                    if (!b.channels.Contains(ch)) { continue; }
+                    const row=Json.Object();
+                    Json.Set(row,"target",Json.FromString(a.target));
+                    Json.Set(row,"channel",Json.FromString(ch));
+                    Json.Set(row,"a",Json.FromString(a.id));
+                    Json.Set(row,"b",Json.FromString(b.id));
+                    Json.Set(row,"role",Json.FromString(a.role));
+                    Json.Set(row,"from",j.idx(lo)); Json.Set(row,"to",j.idx(hi));
+                    Json.Push(out,row);
+                    if (Json.Len(out)>=128) { return out; }
+                }
+            }
+        }
+        return out;
+    }
+
+    fn referenced() -> List<string> {
+        const out:List<string> = List.New();
+        for i in 0..self.constraints.Len() {
+            const c=self.constraints.Get(i);
+            if (!out.Contains(c.target)) { out.Push(c.target); }
+            if (c.source!="" && !out.Contains(c.source)) { out.Push(c.source); }
+        }
+        return out;
+    }
+}
+
+class DepGraph {
+    nodes:List<string>; adj:List<List<string>>;
+
+    fn ensure(key:string) -> int32 {
+        const ix=find_string(self.nodes,key);
+        if (ix>=0) { return ix; }
+        self.nodes.Push(key); self.adj.Push(List.New());
+        return self.nodes.Len()-1;
+    }
+    fn find_cycles() -> json {
+        const cycles=Json.Array();
+        const color:List<int32> = List.New();
+        for i in 0..self.nodes.Len() { color.Push(0); }
+        for s in 0..self.nodes.Len() {
+            if (color.Get(s)!=0) { continue; }
+            const idx_stack:List<int32> = List.New();
+            const edge_stack:List<int32> = List.New();
+            idx_stack.Push(s); edge_stack.Push(-1); color.Set(s,1);
+            while (idx_stack.Len()>0) {
+                const depth=idx_stack.Len()-1;
+                const cur=idx_stack.Get(depth);
+                const ei=edge_stack.Get(depth)+1;
+                const edges=self.adj.Get(cur);
+                if (ei>=edges.Len()) {
+                    color.Set(cur,2);
+                    idx_stack.Pop(); edge_stack.Pop();
+                    continue;
+                }
+                edge_stack.Set(depth,ei);
+                const to=edges.Get(ei);
+                const ni=find_string(self.nodes,to);
+                if (ni<0) { continue; }
+                if (color.Get(ni)==1 && Json.Len(cycles)<32) {
+                    const cyc=Json.Array();
+                    var started=false;
+                    for k in 0..idx_stack.Len() {
+                        const nk=idx_stack.Get(k);
+                        if (!started && nk!=ni) { continue; }
+                        started=true;
+                        Json.Push(cyc,Json.FromString(self.nodes.Get(nk)));
+                    }
+                    Json.Push(cyc,Json.FromString(to));
+                    Json.Push(cycles,cyc);
+                } else if (color.Get(ni)==0) {
+                    color.Set(ni,1); idx_stack.Push(ni); edge_stack.Push(-1);
+                }
+            }
+        }
+        return cycles;
+    }
+}
+
+fn base_state(mt:timeline.MultiTake,frame:int32,referenced:List<string>) -> List<NodeState> {
+    const nodes:List<NodeState> = List.New();
+    for i in 0..mt.objects.Len() {
+        const o=mt.objects.Get(i);
+        nodes.Push(make_node(o.id,"",mt.transform_at(o.id,frame)));
+        if (o.kind=="actor") {
+            const worlds=mt.pose_worlds(o.id,frame);
+            for bi in 0..o.rig.count() {
+                const name=o.rig.bones.Get(bi).name;
+                const key=node_key(o.id,name);
+                if (!referenced.Contains(key)) { continue; }
+                if (worlds.Len()<16*(bi+1)) { continue; }
+                const m=anim.mat_at(worlds,bi);
+                const prior=core.v3(0,0,0);
+                pose.euler(m,prior);
+                const xf=new timeline.TransformState {
+                    pos:core.v3(m.Get(12),m.Get(13),m.Get(14)),
+                    rot:prior, scale:core.v3(1,1,1) };
+                nodes.Push(make_node(o.id,name,xf));
+            }
+        }
+    }
+    return nodes;
+}
+
+// R with local columns (b0,b1,b2) mapped to world columns (w0,w1,w2):
+// column j of R = sum_k b_k[j] * w_k. pose.euler recovers the XYZ degrees.
+fn basis_euler(target_pos:core.V3,aim_point:core.V3,local_fwd:core.V3,world_up:core.V3,prior:core.V3) -> core.V3 {
+    const dir=core.vNorm(core.vSub(aim_point,target_pos));
+    var up=core.vNorm(world_up);
+    if (core.vLen(up)<0.5) { up=core.v3(0,0,1); }
+    var lu=core.vSub(up,core.vMul(local_fwd,core.vDot(up,local_fwd)));
+    if (core.vLen(lu)<1e-6) { lu=core.vSub(core.v3(1,0,0),core.vMul(local_fwd,local_fwd.x)); }
+    lu=core.vNorm(lu);
+    var lu_w=core.vSub(up,core.vMul(dir,core.vDot(up,dir)));
+    if (core.vLen(lu_w)<1e-6) { lu_w=core.vSub(core.v3(1,0,0),core.vMul(dir,dir.x)); }
+    lu_w=core.vNorm(lu_w);
+    const b0=core.vNorm(core.vCross(local_fwd,lu));
+    const w0=core.vNorm(core.vCross(dir,lu_w));
+    const bs:List<core.V3> = List.New(); bs.Push(v3_copy(b0)); bs.Push(v3_copy(local_fwd)); bs.Push(v3_copy(lu));
+    const ws:List<core.V3> = List.New(); ws.Push(v3_copy(w0)); ws.Push(v3_copy(dir)); ws.Push(v3_copy(lu_w));
+    const m=rig.mat_identity();
+    for col in 0..3 {
+        var cx=0.0; var cy=0.0; var cz=0.0;
+        for k in 0..3 {
+            const bv=bs.Get(k); const wv=ws.Get(k);
+            if (col==0) { cx+=bv.x*wv.x; cy+=bv.x*wv.y; cz+=bv.x*wv.z; }
+            else if (col==1) { cx+=bv.y*wv.x; cy+=bv.y*wv.y; cz+=bv.y*wv.z; }
+            else { cx+=bv.z*wv.x; cy+=bv.z*wv.y; cz+=bv.z*wv.z; }
+        }
+        m.Set(4*col,cx); m.Set(4*col+1,cy); m.Set(4*col+2,cz);
+    }
+    const out=v3_copy(prior);
+    pose.euler(m,out);
+    return out;
+}
+
+class EvalState {
+    nodes:List<NodeState>; base:List<NodeState>;
+
+    // Apply one constraint to the live node state. Earlier constraints' results
+    // are visible to later ones, so declared order defines chain resolution.
+    // Returns the residual: unmet pull (1-weight)*||desired-current|| for
+    // source-driven ops, or the clamp correction magnitude for limit.
+    fn apply(c:Constraint,mt:timeline.MultiTake,frame:int32) -> float64 {
+        if (frame<c.from || frame>c.to) { return 0.0; }
+        const ti=find_node(self.nodes,c.target);
+        if (ti<0) { return 0.0; }
+        const target=self.nodes.Get(ti).copy();
+        const base_t=read_node(self.base,c.target);
+        var src=target.copy();
+        if (c.source!="") {
+            const si=find_node(self.nodes,c.source);
+            if (si<0) { return 0.0; }
+            src=self.nodes.Get(si).copy();
+        }
+
+        var desired_pos=v3_copy(target.pos);
+        var desired_rot=core.v3(target.rot.x,target.rot.y,target.rot.z);
+        var desired_scale=v3_copy(target.scale);
+        var aim_point=v3_copy(src.pos);
+        var has_aim=false;
+
+        if (c.kind=="limit") {
+            var sq=0.0;
+            for i in 0..c.channels.Len() {
+                const ch=c.channels.Get(i);
+                const ax=axis_of(ch);
+                var lo=c.minimum.x; var hi=c.maximum.x;
+                if (ax==1) { lo=c.minimum.y; hi=c.maximum.y; }
+                else if (ax==2) { lo=c.minimum.z; hi=c.maximum.z; }
+                const cur=target.channel(ch);
+                const delta=(clamp(cur,lo,hi)-cur)*c.weight;
+                target.set_channel(ch,cur+delta);
+                sq+=delta*delta;
+            }
+            self.nodes.Set(ti,target);
+            return Math.Sqrt(sq);
+        }
+
+        if (c.kind=="copy_transform") {
+            const off=rot_vec(c.offset,src.rot.x,src.rot.y,src.rot.z);
+            desired_pos=core.vAdd(src.pos,off);
+            desired_rot=core.v3(src.rot.x,src.rot.y,src.rot.z);
+            desired_scale=v3_copy(src.scale);
+            if (c.space=="local") {
+                const parent_id=mt.objects.Get(mt.index_of(key_obj(c.target))).parent;
+                if (parent_id!="" && parent_id!=c.target) {
+                    const pn=read_node(self.nodes,parent_id);
+                    desired_pos=core.vAdd(pn.pos,rot_vec(core.vAdd(src.pos,off),pn.rot.x,pn.rot.y,pn.rot.z));
+                    desired_rot=core.v3(pn.rot.x+src.rot.x,pn.rot.y+src.rot.y,pn.rot.z+src.rot.z);
+                    desired_scale=core.v3(pn.scale.x*src.scale.x,pn.scale.y*src.scale.y,pn.scale.z*src.scale.z);
+                }
+            }
+        } else if (c.kind=="aim") {
+            aim_point=core.vAdd(src.pos,rot_vec(c.offset,src.rot.x,src.rot.y,src.rot.z));
+            desired_rot=basis_euler(target.pos,aim_point,c.forward,c.up,target.rot);
+            has_aim=true;
+        } else if (c.kind=="follow") {
+            desired_pos=core.vAdd(src.pos,rot_vec(c.offset,src.rot.x,src.rot.y,src.rot.z));
+            if (c.aim) {
+                aim_point=v3_copy(src.pos);
+                desired_rot=basis_euler(desired_pos,aim_point,c.forward,c.up,target.rot);
+                has_aim=true;
+            }
+        } else if (c.kind=="parent") {
+            const local_pos=core.vAdd(base_t.pos,c.offset);
+            desired_pos=core.vAdd(src.pos,rot_vec(local_pos,src.rot.x,src.rot.y,src.rot.z));
+            desired_rot=core.v3(src.rot.x+base_t.rot.x,src.rot.y+base_t.rot.y,src.rot.z+base_t.rot.z);
+            desired_scale=core.v3(src.scale.x*base_t.scale.x,src.scale.y*base_t.scale.y,src.scale.z*base_t.scale.z);
+        }
+
+        var sq=0.0;
+        const pull=1.0-c.weight;
+        for i in 0..c.channels.Len() {
+            const ch=c.channels.Get(i);
+            const prefix=ch.Substr(0,1);
+            const suffix=ch.Substr(1,1);
+            var d=0.0;
+            if (prefix=="t") {
+                if (suffix=="x") { d=desired_pos.x; } else if (suffix=="y") { d=desired_pos.y; } else { d=desired_pos.z; }
+            } else if (prefix=="r") {
+                if (suffix=="x") { d=pose.near(target.rot.x,desired_rot.x); }
+                else if (suffix=="y") { d=pose.near(target.rot.y,desired_rot.y); }
+                else { d=pose.near(target.rot.z,desired_rot.z); }
+            } else {
+                if (suffix=="x") { d=desired_scale.x; } else if (suffix=="y") { d=desired_scale.y; } else { d=desired_scale.z; }
+            }
+            const before=target.channel(ch);
+            const delta=(d-before)*c.weight;
+            target.set_channel(ch,before+delta);
+            sq+=(d-before)*(d-before)*pull*pull;
+        }
+        if (has_aim) {
+            target.has_aim=true;
+            target.forward=core.vNorm(rot_vec(c.forward,target.rot.x,target.rot.y,target.rot.z));
+            target.target=v3_copy(aim_point);
+        }
+        self.nodes.Set(ti,target);
+        return Math.Sqrt(sq);
+    }
+}
+
+fn camera_report(mt:timeline.MultiTake,frame:int32,nodes:List<NodeState>) -> json {
+    const out=Json.Object();
+    const cs=mt.camera_at(frame);
+    if (cs.id=="") { Json.Set(out,"active",Json.FromBool(false)); return out; }
+    Json.Set(out,"active",Json.FromBool(true));
+    Json.Set(out,"id",Json.FromString(cs.id));
+    Json.Set(out,"frame",j.idx(frame)); Json.Set(out,"time",Json.FromF64(cs.time));
+    const o=mt.objects.Get(mt.index_of(cs.id));
+    const cn=read_node(nodes,cs.id);
+    var pos=v3_copy(cn.pos);
+    var rot=v3_copy(cn.rot);
+    var forward=v3_copy(cn.forward);
+    var target=v3_copy(cn.target);
+    var aimed=false;
+    if (o.camera.has_follow) {
+        const bn=read_node(nodes,node_key(o.camera.follow.actor,o.camera.follow.bone));
+        if (bn.key!="") {
+            pos=core.vAdd(bn.pos,o.camera.follow.offset);
+            if (o.camera.follow.aim) {
+                aimed=true;
+                target=core.vAdd(bn.pos,o.camera.follow.target_offset);
+                const d=core.vSub(target,pos);
+                if (core.vLen(d)>1e-9) { forward=core.vNorm(d); }
+                else { forward=core.v3(0,0,1); }
+            } else {
+                forward=rot_vec(core.v3(0,1,0),rot.x,rot.y,rot.z);
+                target=core.vAdd(pos,forward);
+            }
+        }
+    } else if (!cn.has_aim) {
+        forward=rot_vec(core.v3(0,1,0),rot.x,rot.y,rot.z);
+        target=core.vAdd(pos,forward);
+    } else {
+        aimed=true;
+        forward=core.vNorm(forward);
+        target=v3_copy(cn.target);
+    }
+    Json.Set(out,"position",j.xyz(pos)); Json.Set(out,"target",j.xyz(target));
+    Json.Set(out,"forward",j.xyz(forward)); Json.Set(out,"rotation",j.xyz(rot));
+    Json.Set(out,"fov",Json.FromF64(o.camera.fov));
+    Json.Set(out,"near",Json.FromF64(o.camera.near)); Json.Set(out,"far",Json.FromF64(o.camera.far));
+    Json.Set(out,"roll",Json.FromF64(o.camera.roll));
+    Json.Set(out,"cut",Json.FromString(mt.camera_cut_at(frame)));
+    Json.Set(out,"follow_actor",Json.FromString(o.camera.follow.actor));
+    Json.Set(out,"follow_bone",Json.FromString(o.camera.follow.bone));
+    Json.Set(out,"aimed",Json.FromBool(aimed));
+    var aim_dot=1.0;
+    if (aimed) { aim_dot=core.vDot(forward,core.vNorm(core.vSub(target,pos))); }
+    Json.Set(out,"aim_dot",Json.FromF64(aim_dot));
+    Json.Set(out,"ok",Json.FromBool(!aimed || aim_dot>0.999));
+    return out;
+}
+
+fn frame_report(mt:timeline.MultiTake,graph:Graph,referenced:List<string>,frame:int32) -> json {
+    const base=base_state(mt,frame,referenced);
+    var nodes:List<NodeState> = List.New();
+    for i in 0..base.Len() { nodes.Push(base.Get(i).copy()); }
+    const state=new EvalState { nodes:nodes, base:base };
+    var frame_residual=0.0;
+    for i in 0..graph.constraints.Len() {
+        const r=state.apply(graph.constraints.Get(i),mt,frame);
+        frame_residual=Math.Max(frame_residual,r);
+    }
+    const out=Json.Object();
+    Json.Set(out,"frame",j.idx(frame));
+    Json.Set(out,"time",Json.FromF64(timeline.seconds_at(frame,mt.rate)));
+    const objs=Json.Array(); const bones=Json.Array();
+    const scale_factor=1.0+((frame%97) as float64)*0.001;
+    var acc=0.0;
+    for i in 0..state.nodes.Len() {
+        const n=state.nodes.Get(i);
+        const row=n.json();
+        acc+=(Math.Abs(n.pos.x)+2.0*Math.Abs(n.pos.y)+3.0*Math.Abs(n.pos.z)
+            +5.0*Math.Abs(n.rot.x)+7.0*Math.Abs(n.rot.y)+11.0*Math.Abs(n.rot.z)
+            +13.0*Math.Abs(n.scale.x)+17.0*Math.Abs(n.scale.y)+19.0*Math.Abs(n.scale.z))*scale_factor;
+        if (n.bone=="") { Json.Push(objs,row); }
+        else if (referenced.Contains(n.key)) { Json.Push(bones,row); }
+    }
+    Json.Set(out,"objects",objs); Json.Set(out,"bones",bones);
+    Json.Set(out,"residual",Json.FromF64(frame_residual));
+    Json.Set(out,"checksum",Json.FromF64(acc+frame_residual+timeline.seconds_at(frame,mt.rate)*((frame+1) as float64)));
+    Json.Set(out,"camera",camera_report(mt,frame,state.nodes));
+    return out;
+}
+
+fn fail(out:json,reason:string) {
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(reason));
+    if (!Json.Has(out,"frames")) { Json.Set(out,"frames",Json.Array()); }
+    if (!Json.Has(out,"conflicts")) { Json.Set(out,"conflicts",Json.Array()); }
+    if (!Json.Has(out,"cycles")) { Json.Set(out,"cycles",Json.Array()); }
+    if (!Json.Has(out,"worst_residual")) { Json.Set(out,"worst_residual",Json.FromF64(0.0)); }
+    if (!Json.Has(out,"checksum")) { Json.Set(out,"checksum",Json.FromF64(0.0)); }
+}
+
+// Evaluate a vbuilder.scene-constraints/1 graph across [from,to] in declared
+// order, returning vbuilder.scene-constraints-report/1.
+pub fn evaluate(mt:timeline.MultiTake,graph:json,from:int32,to:int32,step:int32) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-constraints-report/1"));
+    if (!mt.ok) { fail(out,mt.error); return out; }
+    if (from<0 || to>mt.frames || from>to || step<1 || step>3600) {
+        fail(out,"invalid frame range or step"); return out;
+    }
+    const parsed=new Graph { constraints:List.New() };
+    const perr=parsed.parse(graph,mt);
+    if (perr!="") { fail(out,perr); return out; }
+    const cycles=parsed.cycles();
+    if (Json.Len(cycles)>0) {
+        Json.Set(out,"cycles",cycles);
+        fail(out,"constraint cycle detected"); return out;
+    }
+    const conflicts=parsed.conflicts();
+    Json.Set(out,"conflicts",conflicts);
+    if (Json.Len(conflicts)>0) { fail(out,"constraint channel conflict"); return out; }
+    const referenced=parsed.referenced();
+    const frames=Json.Array();
+    var worst=0.0; var checksum=0.0; var count=0;
+    var f=from;
+    while (f<=to) {
+        const row=frame_report(mt,parsed,referenced,f);
+        worst=Math.Max(worst,Json.AsF64(Json.Get(row,"residual")));
+        checksum+=Json.AsF64(Json.Get(row,"checksum"));
+        Json.Push(frames,row);
+        count+=1;
+        if (f==to) { break; }
+        f+=step; if (f>to) { f=to; }
+    }
+    Json.Set(out,"frames",frames);
+    Json.Set(out,"frames_checked",j.idx(count));
+    Json.Set(out,"constraints_checked",j.idx(parsed.constraints.Len()));
+    Json.Set(out,"worst_residual",Json.FromF64(worst));
+    Json.Set(out,"checksum",Json.FromF64(checksum));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+class CameraRows {
+    rows:List<json>; frames:List<int32>;
+
+    fn collect(doc:json) -> bool {
+        if (Json.Type(doc)!="object") { return false; }
+        const root=Json.Parse(Json.Stringify(doc));
+        if (Json.Has(root,"frames")) {
+            const lines=Json.Get(root,"frames");
+            if (Json.Type(lines)!="array" || Json.Len(lines)==0) { return false; }
+            for i in 0..Json.Len(lines) {
+                const row=Json.Parse(Json.Stringify(j.row(lines,i)));
+                if (Json.Type(row)!="object") { continue; }
+                const inner=Json.Get(row,"camera");
+                var cam=Json.Object();
+                if (Json.Type(inner)=="object") { cam=Json.Parse(Json.Stringify(inner)); }
+                else { cam=Json.Parse(Json.Stringify(row)); }
+                if (!Json.Has(cam,"frame") && Json.Has(row,"frame")) {
+                    const fr=Json.Parse(Json.Stringify(Json.Get(row,"frame")));
+                    Json.Set(cam,"frame",fr);
+                }
+                self.rows.Push(cam);
+            }
+            return self.rows.Len()>0;
+        }
+        if (Json.Has(root,"camera")) {
+            const cam=Json.Get(root,"camera");
+            if (Json.Type(cam)=="object") { self.rows.Push(Json.Parse(Json.Stringify(cam))); return true; }
+        }
+        if (Json.Has(root,"position")) { self.rows.Push(root); return true; }
+        return false;
+    }
+    fn read_frames(reason:string) -> string {
+        for i in 0..self.rows.Len() {
+            const n=Json.Get(self.rows.Get(i),"frame");
+            if (!j.integer(n,0,1000000000)) { return reason+" is missing a whole frame index"; }
+            self.frames.Push(Json.AsI64(n) as int32);
+        }
+        return "";
+    }
+}
+
+fn vec_error(qa:json,qb:json) -> float64 {
+    if (!j.vector(qa,3) || !j.vector(qb,3)) { return -1.0; }
+    return core.vLen(core.vSub(j.point(qa),j.point(qb)));
+}
+
+// Compare two evaluated camera/frame reports (desktop vs engine sample) with
+// per-field max errors. Returns vbuilder.camera-frame-delta/1.
+pub fn camera_frame_delta(a:json,b:json,tolerance:float64) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.camera-frame-delta/1"));
+    const err=Json.Object();
+    Json.Set(err,"position",Json.FromF64(0.0)); Json.Set(err,"target",Json.FromF64(0.0));
+    Json.Set(err,"forward",Json.FromF64(0.0)); Json.Set(err,"fov",Json.FromF64(0.0));
+    const missing_a=Json.Array(); const missing_b=Json.Array();
+    const left=new CameraRows { rows:List.New(), frames:List.New() };
+    const right=new CameraRows { rows:List.New(), frames:List.New() };
+    var passed=true; var reason="";
+
+    if (!(tolerance>=0.0 && tolerance<=1e9)) { passed=false; reason="tolerance must be 0..1e9"; }
+    if (Json.Has(a,"ok") && !Json.AsBool(Json.Get(a,"ok"))) { passed=false; reason="left report is not ok"; }
+    if (Json.Has(b,"ok") && !Json.AsBool(Json.Get(b,"ok"))) { passed=false; reason="right report is not ok"; }
+    if (!left.collect(a)) { passed=false; reason="left report has no camera frames"; }
+    if (!right.collect(b)) { passed=false; reason="right report has no camera frames"; }
+    const la=left.read_frames("left report");
+    if (la!="") { passed=false; reason=la; }
+    const lb=right.read_frames("right report");
+    if (lb!="") { passed=false; reason=lb; }
+
+    var compared=0;
+    if (reason=="") {
+        for i in 0..left.frames.Len() {
+            const bi=find_int(right.frames,left.frames.Get(i));
+            if (bi<0) {
+                Json.Push(missing_b,j.idx(left.frames.Get(i)));
+                passed=false;
+                continue;
+            }
+            const ra=left.rows.Get(i); const rb=right.rows.Get(bi);
+            const dp=vec_error(Json.Get(ra,"position"),Json.Get(rb,"position"));
+            const dt=vec_error(Json.Get(ra,"target"),Json.Get(rb,"target"));
+            const df=vec_error(Json.Get(ra,"forward"),Json.Get(rb,"forward"));
+            const fa=Json.Get(ra,"fov"); const fb=Json.Get(rb,"fov");
+            if (dp<0 || dt<0 || df<0 || !j.number(fa) || !j.number(fb)) {
+                passed=false; reason="camera row at frame "+ToString(left.frames.Get(i))+" is missing position, target, forward or fov";
+                break;
+            }
+            Json.Set(err,"position",Json.FromF64(Math.Max(Json.AsF64(Json.Get(err,"position")),dp)));
+            Json.Set(err,"target",Json.FromF64(Math.Max(Json.AsF64(Json.Get(err,"target")),dt)));
+            Json.Set(err,"forward",Json.FromF64(Math.Max(Json.AsF64(Json.Get(err,"forward")),df)));
+            Json.Set(err,"fov",Json.FromF64(Math.Max(Json.AsF64(Json.Get(err,"fov")),Math.Abs(Json.AsF64(fa)-Json.AsF64(fb)))));
+            compared+=1;
+        }
+        for k in 0..right.frames.Len() {
+            if (find_int(left.frames,right.frames.Get(k))<0) { Json.Push(missing_a,j.idx(right.frames.Get(k))); passed=false; }
+        }
+        if (compared==0) { passed=false; reason="no matching camera frames"; }
+    }
+    const worst=Math.Max(Math.Max(Json.AsF64(Json.Get(err,"position")),Json.AsF64(Json.Get(err,"target"))),
+        Math.Max(Json.AsF64(Json.Get(err,"forward")),Json.AsF64(Json.Get(err,"fov"))));
+    if (passed && worst>tolerance) { passed=false; reason="camera frame error exceeds tolerance"; }
+    Json.Set(out,"max_error",err);
+    Json.Set(out,"worst_error",Json.FromF64(worst));
+    Json.Set(out,"tolerance",Json.FromF64(tolerance));
+    Json.Set(out,"frames_compared",j.idx(compared));
+    Json.Set(out,"unmatched_left",missing_a); Json.Set(out,"unmatched_right",missing_b);
+    Json.Set(out,"passed",Json.FromBool(passed));
+    Json.Set(out,"ok",Json.FromBool(passed));
+    Json.Set(out,"error",Json.FromString(reason));
+    return out;
+}
+
+fn parse_int(s:string,fallback:int32) -> int32 {
+    if (s.Len()==0 || s.Len()>10) { return fallback; }
+    for i in 0..s.Len() {
+        const c=s.Substr(i,1); if (c<"0" || c>"9") { return fallback; }
+    }
+    return s.ToInt() as int32;
+}
+fn parse_f64(s:string,fallback:float64) -> float64 {
+    if (s.Len()==0 || s.Len()>24) { return fallback; }
+    var dots=0; var digits=0;
+    for i in 0..s.Len() {
+        const c=s.Substr(i,1);
+        if (c=="." && dots==0) { dots+=1; }
+        else if (c>="0" && c<="9") { digits+=1; }
+        else { return fallback; }
+    }
+    if (digits==0) { return fallback; }
+    return s.ToF64();
+}
+fn emit(out:json,as_json:bool) {
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(out)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(out)+"\n"); }
+    if (!Json.AsBool(Json.Get(out,"ok"))) { os.exit(1 as int64); }
+}
+fn usage_error(msg:string,as_json:bool) {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-constraints/1"));
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(msg));
+    emit(out,as_json);
+}
+
+// Delegated from SceneTimeline.run_scene when the first argument is "constraints".
+pub fn run_constraints(args:List<string>,as_json:bool) {
+    var path=""; var graph_path=""; var compare_path="";
+    var from=0; var to=-1; var step=1; var tolerance=0.001;
+    const rig_paths:List<string> = List.New();
+    var i=0;
+    while (i<args.Len()) {
+        const a=args.Get(i);
+        if (a=="--graph" && i+1<args.Len()) { graph_path=args.Get(i+1); i+=2; }
+        else if (a=="--compare" && i+1<args.Len()) { compare_path=args.Get(i+1); i+=2; }
+        else if (a=="--rig" && i+1<args.Len()) { rig_paths.Push(args.Get(i+1)); i+=2; }
+        else if (a=="--from" && i+1<args.Len()) { from=parse_int(args.Get(i+1),-1); i+=2; }
+        else if (a=="--to" && i+1<args.Len()) { to=parse_int(args.Get(i+1),-1); i+=2; }
+        else if (a=="--step" && i+1<args.Len()) { step=parse_int(args.Get(i+1),1); i+=2; }
+        else if (a=="--tolerance" && i+1<args.Len()) { tolerance=parse_f64(args.Get(i+1),-1.0); i+=2; }
+        else if (a=="--json") { i+=1; }
+        else if (!a.StartsWith("-") && path=="") { path=a; i+=1; }
+        else { i+=1; }
+    }
+    if (path=="" || graph_path=="") {
+        usage_error("usage: timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M] [--json]",as_json);
+        return;
+    }
+    const tr=files.read_text_record(path);
+    if (!tr.ok) { usage_error("cannot read "+path,as_json); return; }
+    const gr=files.read_text_record(graph_path);
+    if (!gr.ok) { usage_error("cannot read graph "+graph_path,as_json); return; }
+    const rigs:List<rig.Rig> = List.New();
+    if (rig_paths.Len()==0) { rigs.Push(rig.humanoid(1800.0)); }
+    for k in 0..rig_paths.Len() {
+        const br=files.read_text_record(rig_paths.Get(k));
+        if (!br.ok) { usage_error("cannot read binding "+rig_paths.Get(k),as_json); return; }
+        const b=binding.parse(br.data,List.New(),"mm");
+        if (b.error!="") { usage_error("binding "+rig_paths.Get(k)+": "+b.error,as_json); return; }
+        rigs.Push(b.r);
+    }
+    const mt=timeline.compile_multi(tr.data,rigs,packs.store(packs.home()));
+    if (!mt.ok) { usage_error(mt.error,as_json); return; }
+    if (!j.object(gr.data)) { usage_error("invalid JSON in "+graph_path,as_json); return; }
+    const graph=Json.Parse(gr.data);
+    if (to<0) { to=mt.frames; }
+    const report=evaluate(mt,graph,from,to,step);
+    if (!Json.AsBool(Json.Get(report,"ok"))) { emit(report,as_json); return; }
+    if (compare_path!="") {
+        const cr=files.read_text_record(compare_path);
+        if (!cr.ok) { usage_error("cannot read compare "+compare_path,as_json); return; }
+        if (!j.object(cr.data)) { usage_error("invalid JSON in "+compare_path,as_json); return; }
+        const sample=Json.Parse(cr.data);
+        const delta=camera_frame_delta(report,sample,tolerance);
+        Json.Set(delta,"constraints_checksum",Json.Get(report,"checksum"));
+        Json.Set(delta,"frames_checked",Json.Get(report,"frames_checked"));
+        emit(delta,as_json);
+        return;
+    }
+    emit(report,as_json);
+}

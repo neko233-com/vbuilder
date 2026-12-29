@@ -874,6 +874,12 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 camera cuts and follow aim on the rational clock; `vbuilder-cli studio scene-timeline`
 exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md).
 
+`vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M]`
+evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim`, `follow`,
+`limit`, `parent`) over the same MultiTake with channel conflict/cycle detection, and
+compares desktop vs engine camera frames via `vbuilder.camera-frame-delta/1`. See
+[scene constraints](scene-constraints.md).
+
 ### Event-driven equipment sockets
 
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates

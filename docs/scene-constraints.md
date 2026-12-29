@@ -1,0 +1,158 @@
+# Multi-object runtime constraints and cross-camera frame comparison
+
+`SceneConstraints` adds a deterministic runtime constraint graph on top of
+`Timeline.MultiTake` (`vbuilder.timeline/1`) and a numeric comparison of
+evaluated camera/frame reports across desktop and engine samples. It is pure
+headless Wang and does not depend on the GUI.
+
+## Graph schema (`vbuilder.scene-constraints/1`)
+
+```json
+{
+  "schema": "vbuilder.scene-constraints/1",
+  "constraints": [
+    {"id": "c1", "type": "copy_transform", "source": "anchor", "target": "relay",
+     "weight": 1.0, "channels": ["tx", "ty", "tz"]},
+    {"id": "c2", "type": "follow", "source": "relay", "target": "drone",
+     "offset": [0, -200, 50], "aim": true, "weight": 1.0},
+    {"id": "c3", "type": "aim", "source": "anchor", "target": "cam_a",
+     "forward": [0, 1, 0], "up": [0, 0, 1], "weight": 1.0},
+    {"id": "l1", "type": "limit", "target": "relay",
+     "channels": ["rx"], "min": [-10, -10, -10], "max": [10, 10, 10]}
+  ]
+}
+```
+
+Top-level fields: `schema` (required), optional `name`, `constraints` (required
+array of 1..256 objects). Every constraint declares a unique safe lowercase `id`,
+a `type`, and a `target` object id. Optional `target_bone` addresses a bone on an
+`actor` target; node keys are `object` for root transforms and `object::bone`
+for posed actor bones. Sources use `source` plus optional `bone` (source bone);
+`limit` has no source and treats optional `bone` as an alias for `target_bone`.
+
+Common fields: `weight` (numeric 0..1, default 1), `from` and `to` (inclusive
+whole frames within the timeline, default `0..frames`).
+
+| Type | Extra fields | Written channels |
+|---|---|---|
+| `copy_transform` | `channels` (default all 9), `space` (`world` default / `local`), `offset` (source-local XYZ) | `channels` |
+| `aim` | `offset` (source-local aim target offset), `forward` (default `[0,1,0]`), `up` (default `[0,0,1]`) | `rx, ry, rz` |
+| `follow` | `offset` (source-local XYZ), `aim` (bool, default false), `forward`, `up` | `tx, ty, tz` plus `rx, ry, rz` when `aim` is true |
+| `parent` | `channels` (default `tx,ty,tz,rx,ry,rz`), `offset` | `channels` |
+| `limit` | `min`, `max` (XYZ vectors, `min <= max`), `channels` (default `rx,ry,rz`, at most one per axis) | clamps `channels` (role `modify`) |
+
+Channel tokens are single channels (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`, `sx`,
+`sy`, `sz`) or groups (`position`, `rotation`, `scale`, `transform`). `offset`
+is rotated by the source Euler XYZ frame for `copy_transform`, `follow` and
+`aim`. `copy_transform` in `space: "local"` composes the copied transform with
+the target object's parent root transform; `parent` composes the target's
+authored base transform under the source transform. `aim`/`follow.aim` build a
+shortest-arc rigid basis that maps `forward` onto the direction to the aim
+point while aligning its up axis with `up`; Euler XYZ degrees are recovered
+with `PoseMath.euler`.
+
+## Evaluation order and report
+
+`evaluate(mt, graph, from, to, step)` returns
+`vbuilder.scene-constraints-report/1`:
+
+1. Validate graph fields, object/bone references, weights, windows and bounds.
+2. Detect channel-level dependency cycles (DFS over `(node, channel)` edges in
+   declared order). Self-dependencies and multi-hop cycles return `ok: false`,
+   `error: "constraint cycle detected"` and a `cycles` path list.
+3. Detect channel conflicts (below); conflicts return `ok: false`,
+   `error: "constraint channel conflict"` and a `conflicts` list.
+4. For each sampled frame `f` (`from..to` by `step`, with the last sample
+   clamped to `to`): build the authored base state from `mt.transform_at` for
+   all objects and `mt.pose_worlds` for every referenced actor bone, then apply
+   constraints **in declared array order**. Each constraint reads the currently
+   resolved state, so earlier results feed later constraints in a chain.
+5. Emit per-frame `objects`, referenced `bones`, `camera`, `residual` and
+   `checksum`; top-level `frames_checked`, `constraints_checked`,
+   `worst_residual`, `checksum`, `conflicts`, `cycles`, `ok`, `error`.
+
+Weight blending is linear per channel (rotation uses the shortest Euler
+representative). For source-driven constraints the per-frame residual is
+`(1 - weight) * ||desired - current||` over the written channels; for `limit`
+it is `||clamped - current|| * weight`. `worst_residual` is the maximum across
+all sampled frames and constraints. The deterministic `checksum` is an additive
+weighted sum of absolute node channel values with a per-frame factor
+`1 + (frame % 97) * 0.001`, plus per-frame residual and time / `(frame + 1)`;
+the top-level value is the sum over sampled frame checksums.
+
+The per-frame `camera` object carries `active`, `id`, `frame`, `time`,
+`position`, `target`, `forward`, `rotation`, `fov`, `near`, `far`, `roll`,
+`cut`, `follow_actor`, `follow_bone`, `aimed`, `aim_dot` and `ok`. If the
+timeline camera has a built-in `camera.follow` binding, that binding takes
+precedence and reads the **resolved** `actor::bone` node, so constraints on
+actor bones propagate into the camera. Otherwise an `aim` constraint on the
+camera sets its forward/target, and with no aim the forward is the resolved
+Euler rotation applied to `[0,1,0]`.
+
+## Conflict rules
+
+Two constraints conflict when all of the following hold:
+
+- they write the same `(target node, channel)` with the same role (`write` for
+  `copy_transform`/`aim`/`follow`/`parent`, `modify` for `limit`);
+- their inclusive `from..to` windows overlap.
+
+Conflicts list `target`, `channel`, `a`, `b`, `role`, `from`, `to` and make the
+report fail. Use disjoint `channels`, disjoint `from`/`to` windows, or separate
+targets to resolve them. A `limit` declared after a writer is a legal post-pass
+clamp (declared order decides whether the clamp sees the driven value); two
+`limit` constraints on the same channel still conflict.
+
+## Cross-camera frame delta (`vbuilder.camera-frame-delta/1`)
+
+`camera_frame_delta(a, b, tolerance)` compares two evaluated camera/frame
+reports (desktop vs engine sample). Each argument may be a full report with
+`frames[].camera`, a single frame with `camera`, or a bare camera object.
+Rows are matched by their whole `frame` index; the output reports
+`frames_compared`, `unmatched_left`, `unmatched_right`, `max_error` (Euclidean
+distance for `position`, `target`, `forward`; absolute difference for `fov`),
+`worst_error`, `tolerance`, `passed`, `ok` and `error`. Any unmatched frame,
+missing required field, non-ok input report, or `worst_error > tolerance`
+fails.
+
+## CLI
+
+```text
+vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json
+  [--from A --to B --step N] [--compare FILE.json --tolerance M]
+  [--rig FILE.binding.json] [--json]
+```
+
+`--rig` is repeatable for multi-rig actor indices (mirroring `timeline scene`).
+Without `--compare`, the evaluator emits
+`vbuilder.scene-constraints-report/1`. With `--compare`, it emits
+`vbuilder.camera-frame-delta/1` augmented with `constraints_checksum` and
+`frames_checked`. Any evaluation or comparison failure writes the JSON report
+and exits with status 1.
+
+## Honest limitations
+
+- **Stateless per frame.** Every frame starts from authored `MultiTake` values;
+  constraints do not integrate velocity, carry over the previous frame's solved
+  transform, or model springs/damping.
+- **Euler XYZ world channels.** No quaternion blending, joint-cone limits or
+  iterative IK. `aim` uses a single rigid basis with explicit up and falls back
+  to a perpendicular axis on collinear singularities.
+- **Report-only bone writes.** Bone constraints read and write resolved bone
+  world transforms inside the report; they do not mutate `Timeline.MultiTake`
+  or bake keyframes back into the timeline.
+- **Single-pass DAG.** Cycle detection prevents circular dependencies; there is
+  no iterative constraint solver, so conflicting but acyclic writers are
+  rejected rather than averaged.
+- **Whole-frame camera numeric parity.** Comparison matches integer frames by
+  index only: no temporal resampling, sub-frame interpolation, pixel/image
+  comparison, or coordinate-unit conversion between desktop and engine samples.
+  Only `position`, `target`, `forward` and `fov` are compared (not `near`,
+  `far`, `roll`, or object/bone transforms).
+- **Camera follow precedence.** A timeline camera with `camera.follow` ignores
+  an `aim` constraint targeted at the camera object itself; constrain the
+  followed actor/bone instead.
+- **Static limit bounds.** `limit` uses constant per-axis bounds, not animated
+  bounds or controller-space switching.
+- **JSON graph only.** There is no GUI constraint-graph editor or `.vbuilder`
+  script verb yet; graphs are authored as JSON and passed with `--graph`.
