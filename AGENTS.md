@@ -32,6 +32,11 @@ plus PNG previews.
 - Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
 - During the current rapid-build phase the owner authorizes phased commits and fast-forward pushes directly to `main` for requested work. Do not push unrelated work or force-push. Development pushes never imply release permission; the conditional release gate below applies.
 
+## Owner native toolchain policy
+
+- Every ordinary Wang build, check, test, CI, packaging and target validation explicitly uses CWANG=0 (PowerShell: $env:CWANG = 0; POSIX: CWANG=0 wang ...). Default native is Wang-owned standalone code generation/linking; do not require the user external C/C++ toolchain, SDK or toolchain environment.
+- Never silently fall back to CWANG=1. Optional external bridge mode 1 is only an explicit separate experiment, not normal CI or substitute evidence. A stock backend that is unavailable remains an open gate. Preserve prior hosted receipts with their actual mode; do not relabel them as stock. Keep the supported Windows/macOS scope unchanged.
+
 ## Build and test commands
 
 Use the latest user-wide Wang toolchain on PATH for builds, tests, editor tooling and packaging.
