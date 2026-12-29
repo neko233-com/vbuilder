@@ -1,0 +1,1166 @@
+// Cross-skeleton custom joint mapping and body-variation penetration evaluation
+// for rigged creatures. Pure data evaluation: no GUI, no network, no global state.
+//
+// Wire schemas:
+//   input  : vbuilder.fauna-cross-rig/1
+//   output : vbuilder.fauna-cross-rig-report/1
+//
+// Every loop is ordered and bounded so identical requests produce byte-identical
+// reports. Model space is Z-up millimetres (same as Rig/Anim/SelfCollision).
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "SelfCollision.wang" as collision;
+import "FsUtil.wang" as files;
+import os;
+
+const SCHEMA_MAP: string = "vbuilder.fauna-cross-rig/1";
+const SCHEMA_REPORT: string = "vbuilder.fauna-cross-rig-report/1";
+const REQUEST_FIELDS: string = "schema name source target source_rig target_rig mirror_axis height_scale max_angle max_translation pairs clip parts body_variation tolerance step limit frames fps";
+const PAIR_FIELDS: string = "source target mirror max_angle max_translation angle_limits";
+const MAX_FILE_BYTES: int64 = 16777216;
+
+fn at(i: int32) -> string { return "[" + ToString(i) + "]"; }
+fn row(a: json, i: int32) -> json { return Json.Get(a, at(i)); }
+fn txt(doc: json, key: string) -> string {
+    const v = Json.Get(doc, key);
+    if (Json.Type(v) != "string") { return ""; }
+    return Json.AsString(v);
+}
+fn is_num(v: json) -> bool {
+    const t = Json.Type(v);
+    if (t != "int" && t != "float") { return false; }
+    const f = Json.AsF64(v);
+    return Math.Abs(f) <= 1e9;
+}
+fn finite(v: float64) -> bool { return Math.Abs(v) <= 1e9; }
+fn num(doc: json, key: string, fallback: float64) -> float64 {
+    if (!Json.Has(doc, key)) { return fallback; }
+    const v = Json.Get(doc, key);
+    if (!is_num(v)) { return fallback; }
+    return Json.AsF64(v);
+}
+fn integer(v: json, lo: int32, hi: int32) -> bool {
+    if (Json.Type(v) != "int") { return false; }
+    const n = Json.AsI64(v);
+    return n >= lo as int64 && n <= hi as int64;
+}
+fn fail(code: string, msg: string) -> json {
+    const out = Json.Object();
+    Json.Set(out, "schema", Json.FromString(SCHEMA_REPORT));
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "passed", Json.FromBool(false));
+    Json.Set(out, "code", Json.FromString(code));
+    Json.Set(out, "error", Json.FromString(msg));
+    const errs = Json.Array(); Json.Push(errs, Json.FromString(msg));
+    Json.Set(out, "errors", errs);
+    return out;
+}
+fn arr3(v: json) -> core.V3 {
+    return core.v3(Json.AsF64(row(v, 0)), Json.AsF64(row(v, 1)), Json.AsF64(row(v, 2)));
+}
+fn vec3(v: core.V3) -> json {
+    const a = Json.Array();
+    Json.Push(a, Json.FromF64(v.x)); Json.Push(a, Json.FromF64(v.y)); Json.Push(a, Json.FromF64(v.z));
+    return a;
+}
+fn str_arr(items: List<string>) -> json {
+    const out = Json.Array();
+    for i in 0..items.Len() { Json.Push(out, Json.FromString(items.Get(i))); }
+    return out;
+}
+
+// ---------- 1. Map contract ----------
+
+pub class Pair {
+    source: string;
+    target: string;
+    mirror: bool;
+    has_mirror: bool;
+    max_angle: float64;
+    has_max_angle: bool;
+    max_translation: float64;
+    has_max_translation: bool;
+    angle_limits: List<float64>;
+    src_index: int32;
+    dst_index: int32;
+}
+
+pub class Map {
+    error: string;
+    name: string;
+    source: string;
+    target: string;
+    mirror_axis: string;
+    height_scale: float64;
+    has_height_scale: bool;
+    max_angle: float64;
+    has_max_angle: bool;
+    max_translation: float64;
+    has_max_translation: bool;
+    pairs: List<Pair>;
+}
+
+pub fn blank_map() -> Map {
+    return new Map {
+        error: "", name: "", source: "", target: "", mirror_axis: "none",
+        height_scale: 1.0, has_height_scale: false,
+        max_angle: 0.0, has_max_angle: false,
+        max_translation: 0.0, has_max_translation: false,
+        pairs: List.New()
+    };
+}
+
+// Validate every pair before returning a map; an invalid map is never applied.
+// Empty source_names/target_names skip bone existence checks (standalone lint).
+pub fn parse_map(doc: json, source_names: List<string>, target_names: List<string>) -> Map {
+    const m = blank_map();
+    if (Json.Type(doc) != "object") { m.error = "expected a cross-rig map object"; return m; }
+    if (txt(doc, "schema") != SCHEMA_MAP) { m.error = "expected " + SCHEMA_MAP; return m; }
+    m.name = txt(doc, "name"); m.source = txt(doc, "source"); m.target = txt(doc, "target");
+    if (m.name != "" && !j.label(m.name)) { m.error = "invalid map name"; return m; }
+    if (m.source != "" && !j.label(m.source)) { m.error = "invalid source label"; return m; }
+    if (m.target != "" && !j.label(m.target)) { m.error = "invalid target label"; return m; }
+    m.mirror_axis = "none";
+    if (Json.Has(doc, "mirror_axis")) {
+        m.mirror_axis = txt(doc, "mirror_axis");
+        if (!["none", "x", "y", "z"].Contains(m.mirror_axis)) { m.error = "mirror_axis must be none, x, y or z"; return m; }
+    }
+    if (Json.Has(doc, "height_scale")) {
+        const v = Json.Get(doc, "height_scale");
+        if (!is_num(v)) { m.error = "height_scale must be finite"; return m; }
+        m.height_scale = Json.AsF64(v); m.has_height_scale = true;
+        if (m.height_scale < 0.01 || m.height_scale > 1000.0) { m.error = "height_scale must be within 0.01..1000"; return m; }
+    }
+    if (Json.Has(doc, "max_angle")) {
+        const v = Json.Get(doc, "max_angle");
+        if (!is_num(v)) { m.error = "max_angle must be finite"; return m; }
+        m.max_angle = Json.AsF64(v); m.has_max_angle = true;
+        if (m.max_angle < 0.0 || m.max_angle > 3600.0) { m.error = "max_angle must be within 0..3600"; return m; }
+    }
+    if (Json.Has(doc, "max_translation")) {
+        const v = Json.Get(doc, "max_translation");
+        if (!is_num(v)) { m.error = "max_translation must be finite"; return m; }
+        m.max_translation = Json.AsF64(v); m.has_max_translation = true;
+        if (m.max_translation < 0.0 || m.max_translation > 1e7) { m.error = "max_translation must be within 0..10000000"; return m; }
+    }
+    if (!Json.Has(doc, "pairs")) { m.error = "missing pairs"; return m; }
+    const rows = Json.Get(doc, "pairs");
+    if (Json.Type(rows) != "array" || Json.Len(rows) < 1 || Json.Len(rows) > 512) {
+        m.error = "pairs must contain 1..512 entries"; return m;
+    }
+    const seen_src: Map<string, bool> = Map.New();
+    const seen_dst: Map<string, bool> = Map.New();
+    for i in 0..Json.Len(rows) {
+        const r = row(rows, i);
+        const why = j.fields(r, PAIR_FIELDS);
+        if (why != "") { m.error = "pairs" + at(i) + ": " + why; return m; }
+        const src = txt(r, "source"); const dst = txt(r, "target");
+        if (!j.label(src) || !j.label(dst)) { m.error = "pairs" + at(i) + ": expected source and target bone labels"; return m; }
+        if (seen_src.Has(src)) { m.error = "duplicate source bone: " + src; return m; }
+        if (seen_dst.Has(dst)) { m.error = "duplicate target bone: " + dst; return m; }
+        if (source_names.Len() > 0 && !source_names.Contains(src)) { m.error = "unknown source bone: " + src; return m; }
+        if (target_names.Len() > 0 && !target_names.Contains(dst)) { m.error = "unknown target bone: " + dst; return m; }
+        seen_src.Set(src, true); seen_dst.Set(dst, true);
+        const p = new Pair {
+            source: src, target: dst, mirror: false, has_mirror: false,
+            max_angle: 0.0, has_max_angle: false,
+            max_translation: 0.0, has_max_translation: false,
+            angle_limits: List.New(), src_index: -1, dst_index: -1
+        };
+        if (Json.Has(r, "mirror")) {
+            const mv = Json.Get(r, "mirror");
+            if (Json.Type(mv) != "bool") { m.error = "pairs" + at(i) + ": mirror must be boolean"; return m; }
+            p.mirror = Json.AsBool(mv); p.has_mirror = true;
+        }
+        if (Json.Has(r, "max_angle")) {
+            const av = Json.Get(r, "max_angle");
+            if (!is_num(av)) { m.error = "pairs" + at(i) + ": max_angle must be finite"; return m; }
+            p.max_angle = Json.AsF64(av); p.has_max_angle = true;
+            if (p.max_angle < 0.0 || p.max_angle > 3600.0) { m.error = "pairs" + at(i) + ": max_angle must be within 0..3600"; return m; }
+        }
+        if (Json.Has(r, "max_translation")) {
+            const tv = Json.Get(r, "max_translation");
+            if (!is_num(tv)) { m.error = "pairs" + at(i) + ": max_translation must be finite"; return m; }
+            p.max_translation = Json.AsF64(tv); p.has_max_translation = true;
+            if (p.max_translation < 0.0 || p.max_translation > 1e7) { m.error = "pairs" + at(i) + ": max_translation must be within 0..10000000"; return m; }
+        }
+        if (Json.Has(r, "angle_limits")) {
+            const lim = Json.Get(r, "angle_limits");
+            if (Json.Type(lim) != "array" || Json.Len(lim) != 3) {
+                m.error = "pairs" + at(i) + ": angle_limits needs 3 [min,max] pairs"; return m;
+            }
+            for axis in 0..3 {
+                const span = row(lim, axis);
+                if (Json.Type(span) != "array" || Json.Len(span) != 2 || !is_num(row(span, 0)) || !is_num(row(span, 1))) {
+                    m.error = "pairs" + at(i) + ": angle_limits needs finite [min,max] pairs"; return m;
+                }
+                const lo = Json.AsF64(row(span, 0)); const hi = Json.AsF64(row(span, 1));
+                if (lo < -3600.0 || lo > 3600.0 || hi < -3600.0 || hi > 3600.0 || lo > hi) {
+                    m.error = "pairs" + at(i) + ": invalid angle_limits range"; return m;
+                }
+                p.angle_limits.Push(lo); p.angle_limits.Push(hi);
+            }
+        }
+        m.pairs.Push(p);
+    }
+    return m;
+}
+
+fn pair_mirror_axis(m: Map, p: Pair) -> string {
+    if (p.has_mirror && !p.mirror) { return "none"; }
+    if (p.has_mirror && p.mirror) {
+        if (m.mirror_axis == "none") { return "x"; }
+        return m.mirror_axis;
+    }
+    return m.mirror_axis;
+}
+fn pair_max_angle(m: Map, p: Pair) -> float64 {
+    if (p.has_max_angle) { return p.max_angle; }
+    if (m.has_max_angle) { return m.max_angle; }
+    return 3600.0;
+}
+fn pair_max_translation(m: Map, p: Pair) -> float64 {
+    if (p.has_max_translation) { return p.max_translation; }
+    if (m.has_max_translation) { return m.max_translation; }
+    return 1e9;
+}
+
+// ---------- 2. Rig descriptor ----------
+
+pub class RigDoc {
+    ok: bool;
+    error: string;
+    rig: rig.Rig;
+}
+
+pub fn parse_rig_doc(v: json, label: string) -> RigDoc {
+    const bad = new RigDoc { ok: false, error: "", rig: rig.by_kind("humanoid", 1800.0) };
+    if (Json.Type(v) == "string") {
+        const kind = Json.AsString(v);
+        if (kind == "humanoid" || kind == "animal_humanoid") {
+            return new RigDoc { ok: true, error: "", rig: rig.by_kind(kind, 1800.0) };
+        }
+        bad.error = label + ": unknown built-in rig kind " + kind; return bad;
+    }
+    if (Json.Type(v) != "object") { bad.error = label + ": expected a rig object"; return bad; }
+    const why = j.fields(v, "kind height bones");
+    if (why != "") { bad.error = label + ": " + why; return bad; }
+    const kind = txt(v, "kind");
+    if (kind != "" && !j.label(kind)) { bad.error = label + ": invalid kind"; return bad; }
+    var height = 0.0;
+    if (Json.Has(v, "height")) {
+        const hv = Json.Get(v, "height");
+        if (!is_num(hv)) { bad.error = label + ": height must be finite"; return bad; }
+        height = Json.AsF64(hv);
+        if (height <= 0.0 || height > 1e7) { bad.error = label + ": height must be within (0,10000000]"; return bad; }
+    }
+    if (!Json.Has(v, "bones")) { bad.error = label + ": missing bones"; return bad; }
+    const rows = Json.Get(v, "bones");
+    if (Json.Type(rows) != "array" || Json.Len(rows) < 1 || Json.Len(rows) > 512) {
+        bad.error = label + ": bones must contain 1..512 entries"; return bad;
+    }
+    const bones: List<rig.Bone> = List.New();
+    const names: Map<string, bool> = Map.New();
+    var max_z = 0.0;
+    for i in 0..Json.Len(rows) {
+        const r = row(rows, i);
+        const bw = j.fields(r, "name parent head tail");
+        if (bw != "") { bad.error = label + ".bones" + at(i) + ": " + bw; return bad; }
+        const nm = txt(r, "name");
+        if (!j.label(nm) || names.Has(nm)) { bad.error = label + ".bones" + at(i) + ": invalid or duplicate bone name"; return bad; }
+        if (!Json.Has(r, "parent") || !integer(Json.Get(r, "parent"), -1, i - 1)) {
+            bad.error = label + ".bones" + at(i) + ": parent must be -1 or an earlier bone index"; return bad;
+        }
+        const parent = Json.AsI64(Json.Get(r, "parent")) as int32;
+        if (!Json.Has(r, "head") || !j.vector(Json.Get(r, "head"), 3) ||
+            !Json.Has(r, "tail") || !j.vector(Json.Get(r, "tail"), 3)) {
+            bad.error = label + ".bones" + at(i) + ": head and tail need finite XYZ arrays"; return bad;
+        }
+        const head = arr3(Json.Get(r, "head")); const tail = arr3(Json.Get(r, "tail"));
+        if (core.vLen(core.vSub(tail, head)) < 1e-9) {
+            bad.error = label + ".bones" + at(i) + ": zero-length bone"; return bad;
+        }
+        names.Set(nm, true);
+        bones.Push(rig.make_bone(nm, parent, head.x, head.y, head.z, tail.x, tail.y, tail.z));
+        max_z = Math.Max(max_z, Math.Max(head.z, tail.z));
+    }
+    if (height <= 0.0) { height = Math.Max(max_z, 1.0); }
+    var rig_kind = kind;
+    if (rig_kind == "") { rig_kind = label; }
+    return new RigDoc { ok: true, error: "", rig: rig.from_bones(rig_kind, height, bones) };
+}
+
+// Uniform body factor with optional anisotropic Z-up proportions.
+pub fn scale_rig(r: rig.Rig, factor: float64, sx: float64, sy: float64, sz: float64) -> rig.Rig {
+    const root = r.bones.Get(0).head;
+    const bones: List<rig.Bone> = List.New();
+    for i in 0..r.count() {
+        const b = r.bones.Get(i);
+        const hx = root.x + (b.head.x - root.x) * factor * sx;
+        const hy = root.y + (b.head.y - root.y) * factor * sy;
+        const hz = root.z + (b.head.z - root.z) * factor * sz;
+        const tx = root.x + (b.tail.x - root.x) * factor * sx;
+        const ty = root.y + (b.tail.y - root.y) * factor * sy;
+        const tz = root.z + (b.tail.z - root.z) * factor * sz;
+        bones.Push(rig.make_bone(b.name, b.parent, hx, hy, hz, tx, ty, tz));
+    }
+    return rig.from_bones(r.kind, r.height * factor * sz, bones);
+}
+
+// ---------- 3. Clip descriptor and deterministic sampling ----------
+
+pub class ClipDoc {
+    ok: bool;
+    error: string;
+    clip: anim.Clip;
+}
+
+fn read_key_rows(keys: json, bone: string, c: anim.Clip) -> string {
+    if (Json.Type(keys) != "array" || Json.Len(keys) < 2 || Json.Len(keys) > 3601) {
+        return "expected 2..3601 keys at " + bone;
+    }
+    const tr = c.new_track(bone);
+    var prev = -1.0;
+    for i in 0..Json.Len(keys) {
+        const r = row(keys, i);
+        const len = Json.Len(r);
+        if (Json.Type(r) != "array" || (len != 4 && len != 7)) {
+            return "expected [u,rx,ry,rz,tx?,ty?,tz?] at " + bone + at(i);
+        }
+        for k in 0..len { if (!is_num(row(r, k))) { return "non-finite key at " + bone + at(i); } }
+        const u = Json.AsF64(row(r, 0));
+        if (u <= prev || u > 1.0 || (i == 0 && u != 0.0)) { return "keys must increase from 0 to 1 at " + bone; }
+        prev = u;
+        var tx = 0.0; var ty = 0.0; var tz = 0.0;
+        if (len == 7) {
+            tx = Json.AsF64(row(r, 4)); ty = Json.AsF64(row(r, 5)); tz = Json.AsF64(row(r, 6));
+        }
+        if (Math.Abs(Json.AsF64(row(r, 1))) > 36000.0 || Math.Abs(Json.AsF64(row(r, 2))) > 36000.0 ||
+            Math.Abs(Json.AsF64(row(r, 3))) > 36000.0) {
+            return "rotation exceeds +/-36000 degrees at " + bone;
+        }
+        tr.keys.Push(anim.key(u, Json.AsF64(row(r, 1)), Json.AsF64(row(r, 2)), Json.AsF64(row(r, 3)), tx, ty, tz));
+    }
+    if (prev != 1.0) { return "last key must be at 1: " + bone; }
+    return "";
+}
+
+pub fn parse_clip_doc(v: json, fallback_duration: float64) -> ClipDoc {
+    const bad = new ClipDoc { ok: false, error: "", clip: anim.blank_clip("", 1.0, false) };
+    var duration = fallback_duration;
+    var loop = false;
+    var tracks: List<json> = List.New();
+    var keys_by_name: List<string> = List.New();
+    var key_source: json = Json.Null();
+    if (Json.Type(v) == "array") {
+        tracks = List.New();
+        for i in 0..Json.Len(v) { tracks.Push(row(v, i)); }
+    } else if (Json.Type(v) == "object") {
+        if (Json.Has(v, "duration")) {
+            const dv = Json.Get(v, "duration");
+            if (!is_num(dv)) { bad.error = "clip duration must be finite"; return bad; }
+            duration = Json.AsF64(dv);
+        }
+        if (Json.Has(v, "loop")) {
+            if (Json.Type(Json.Get(v, "loop")) != "bool") { bad.error = "clip loop must be boolean"; return bad; }
+            loop = Json.AsBool(Json.Get(v, "loop"));
+        }
+        if (Json.Has(v, "tracks")) {
+            const t = Json.Get(v, "tracks");
+            if (Json.Type(t) == "array") {
+                for i in 0..Json.Len(t) { tracks.Push(row(t, i)); }
+            } else if (Json.Type(t) == "object") {
+                const names = Json.Keys(t);
+                key_source = t;
+                for i in 0..names.Len() { keys_by_name.Push(names.Get(i)); }
+            } else { bad.error = "clip tracks must be an array or an object"; return bad; }
+        } else if (!Json.Has(v, "duration") && !Json.Has(v, "loop") && !Json.Has(v, "schema")) {
+            key_source = v;
+            const names = Json.Keys(v);
+            for i in 0..names.Len() { keys_by_name.Push(names.Get(i)); }
+        } else { bad.error = "clip has no tracks"; return bad; }
+    } else { bad.error = "expected a clip object or track array"; return bad; }
+    if (duration <= 0.0 || duration > 600.0) { bad.error = "clip duration must lie in (0,600]"; return bad; }
+    const c = anim.blank_clip("cross_rig", duration, loop);
+    const seen: Map<string, bool> = Map.New();
+    for i in 0..tracks.Len() {
+        const r = tracks.Get(i);
+        const why = j.fields(r, "bone keys");
+        if (why != "") { bad.error = "clip.tracks" + at(i) + ": " + why; return bad; }
+        const bone = txt(r, "bone");
+        if (!j.label(bone) || seen.Has(bone)) { bad.error = "invalid or duplicate clip track: " + bone; return bad; }
+        seen.Set(bone, true);
+        const err = read_key_rows(Json.Get(r, "keys"), bone, c);
+        if (err != "") { bad.error = err; return bad; }
+    }
+    for i in 0..keys_by_name.Len() {
+        const bone = keys_by_name.Get(i);
+        if (!j.label(bone) || seen.Has(bone)) { bad.error = "invalid or duplicate clip track: " + bone; return bad; }
+        seen.Set(bone, true);
+        const err = read_key_rows(Json.Get(key_source, bone), bone, c);
+        if (err != "") { bad.error = err; return bad; }
+    }
+    if (c.tracks.Len() < 1) { bad.error = "expected 1..1024 clip tracks"; return bad; }
+    if (c.tracks.Len() > 1024) { bad.error = "expected 1..1024 clip tracks"; return bad; }
+    return new ClipDoc { ok: true, error: "", clip: c };
+}
+
+fn sample_track_u(tr: anim.Track, u: float64, out: anim.Key) {
+    const n = tr.keys.Len();
+    if (n == 0) { out.rest(); return; }
+    if (n == 1 || u < tr.keys.Get(0).u) { out.set_from(tr.keys.Get(0)); return; }
+    if (u > tr.keys.Get(n - 1).u) { out.set_from(tr.keys.Get(n - 1)); return; }
+    var lo = 1; var hi = n - 1;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (tr.keys.Get(mid).u < u) { lo = mid + 1; } else { hi = mid; }
+    }
+    const a = tr.keys.Get(lo - 1); const b = tr.keys.Get(lo);
+    const span = b.u - a.u; var f = 0.0;
+    if (span > 1e-9) { f = (u - a.u) / span; }
+    out.interpolate(a, b, f);
+}
+
+fn sample_bone(c: anim.Clip, slots: Map<string, int32>, bone: string, u: float64, out: anim.Key) {
+    if (slots.Has(bone)) {
+        const idx = slots.Get(bone);
+        if (idx >= 0 && idx < c.tracks.Len()) { sample_track_u(c.tracks.Get(idx), u, out); return; }
+    }
+    out.rest();
+}
+
+// ---------- 4. Retarget core ----------
+
+class ClampOut { key: anim.Key; angle_delta: float64; translation_delta: float64; }
+
+fn clamp_key(k: anim.Key, p: Pair, m: Map) -> ClampOut {
+    const out = anim.key(k.u, k.rx, k.ry, k.rz, k.tx, k.ty, k.tz);
+    const r: List<float64> = List.New();
+    r.Push(k.rx); r.Push(k.ry); r.Push(k.rz);
+    const lim = pair_max_angle(m, p);
+    for axis in 0..3 {
+        var v = r.Get(axis);
+        if (p.angle_limits.Len() == 6) {
+            const lo = p.angle_limits.Get(2 * axis); const hi = p.angle_limits.Get(2 * axis + 1);
+            v = Math.Max(lo, Math.Min(hi, v));
+        } else {
+            v = Math.Max(-lim, Math.Min(lim, v));
+        }
+        r.Set(axis, v);
+    }
+    out.rx = r.Get(0); out.ry = r.Get(1); out.rz = r.Get(2);
+    const ad = Math.Sqrt(Math.Pow(out.rx - k.rx, 2) + Math.Pow(out.ry - k.ry, 2) + Math.Pow(out.rz - k.rz, 2));
+    const tlen = Math.Sqrt(k.tx * k.tx + k.ty * k.ty + k.tz * k.tz);
+    const tmax = pair_max_translation(m, p);
+    var scale = 1.0;
+    if (tlen > tmax && tlen > 1e-12) { scale = tmax / tlen; }
+    out.tx = k.tx * scale; out.ty = k.ty * scale; out.tz = k.tz * scale;
+    return new ClampOut { key: out, angle_delta: ad, translation_delta: tlen - tlen * scale };
+}
+
+// Conjugating the local TRS delta by a plane reflection gives the exact
+// deterministic Euler/translation mirror (same convention as Anim.mirror):
+//   x -> (rx, -ry, -rz), (-tx, ty, tz)
+//   y -> (-rx, ry, -rz), (tx, -ty, tz)
+//   z -> (-rx, -ry, rz), (tx, ty, -tz)
+fn mirror_key(k: anim.Key, axis: string) -> anim.Key {
+    if (axis == "x") { return anim.key(k.u, k.rx, -k.ry, -k.rz, -k.tx, k.ty, k.tz); }
+    if (axis == "y") { return anim.key(k.u, -k.rx, k.ry, -k.rz, k.tx, -k.ty, k.tz); }
+    if (axis == "z") { return anim.key(k.u, -k.rx, -k.ry, k.rz, k.tx, k.ty, -k.tz); }
+    return anim.key(k.u, k.rx, k.ry, k.rz, k.tx, k.ty, k.tz);
+}
+fn mirror_point(v: core.V3, axis: string) -> core.V3 {
+    if (axis == "x") { return core.v3(-v.x, v.y, v.z); }
+    if (axis == "y") { return core.v3(v.x, -v.y, v.z); }
+    if (axis == "z") { return core.v3(v.x, v.y, -v.z); }
+    return core.v3(v.x, v.y, v.z);
+}
+
+class BuildOut {
+    clip: anim.Clip;
+    clamped_angle: List<float64>;
+    clamped_translation: List<float64>;
+}
+
+fn build_retarget(m: Map, src: rig.Rig, dst: rig.Rig, c: anim.Clip, frames: int32, h_scale: float64, do_clamp: bool) -> BuildOut {
+    const out = anim.blank_clip(c.name, c.duration, c.loop);
+    const slots: Map<string, int32> = Map.New();
+    for i in 0..c.tracks.Len() { slots.Set(c.tracks.Get(i).bone, i); }
+    const clamped_angle: List<float64> = List.New();
+    const clamped_translation: List<float64> = List.New();
+    const k = anim.rot_key(0, 0, 0, 0);
+    for pi in 0..m.pairs.Len() {
+        const p = m.pairs.Get(pi);
+        const axis = pair_mirror_axis(m, p);
+        const tr = out.new_track(p.target);
+        var worst_a = 0.0; var worst_t = 0.0;
+        for f in 0..frames + 1 {
+            const u = f as float64 / frames as float64;
+            sample_bone(c, slots, p.source, u, k);
+            var nk = mirror_key(k, axis);
+            nk.tx *= h_scale; nk.ty *= h_scale; nk.tz *= h_scale;
+            if (do_clamp) {
+                const cl = clamp_key(nk, p, m);
+                nk = cl.key;
+                worst_a = Math.Max(worst_a, cl.angle_delta);
+                worst_t = Math.Max(worst_t, cl.translation_delta);
+            }
+            nk.u = u;
+            tr.keys.Push(anim.key(u, nk.rx, nk.ry, nk.rz, nk.tx, nk.ty, nk.tz));
+        }
+        clamped_angle.Push(worst_a); clamped_translation.Push(worst_t);
+    }
+    return new BuildOut { clip: out, clamped_angle: clamped_angle, clamped_translation: clamped_translation };
+}
+
+fn clip_to_json(c: anim.Clip) -> json {
+    const out = Json.Object();
+    Json.Set(out, "name", Json.FromString(c.name));
+    Json.Set(out, "duration", Json.FromF64(c.duration));
+    Json.Set(out, "loop", Json.FromBool(c.loop));
+    const tracks = Json.Array();
+    for ti in 0..c.tracks.Len() {
+        const tr = c.tracks.Get(ti);
+        const trow = Json.Object();
+        Json.Set(trow, "bone", Json.FromString(tr.bone));
+        const keys = Json.Array();
+        for ki in 0..tr.keys.Len() {
+            const k = tr.keys.Get(ki);
+            const kr = Json.Array();
+            Json.Push(kr, Json.FromF64(k.u)); Json.Push(kr, Json.FromF64(k.rx));
+            Json.Push(kr, Json.FromF64(k.ry)); Json.Push(kr, Json.FromF64(k.rz));
+            Json.Push(kr, Json.FromF64(k.tx)); Json.Push(kr, Json.FromF64(k.ty));
+            Json.Push(kr, Json.FromF64(k.tz));
+            Json.Push(keys, kr);
+        }
+        Json.Set(trow, "keys", keys);
+        Json.Push(tracks, trow);
+    }
+    Json.Set(out, "tracks", tracks);
+    return out;
+}
+
+// Pose a bind-space point through the world matrix and the inverse bind:
+// posed_head == m[12..14], and posed_tail == posed_head + R * (tail - head).
+fn posed_point(worlds: List<float64>, r: rig.Rig, bi: int32, p: core.V3) -> core.V3 {
+    const skin = rig.mat_mul(anim.mat_at(worlds, bi), anim.bind_inv(r.bones.Get(bi)));
+    return rig.mat_apply(skin, p);
+}
+
+class CoreOut {
+    error: string;
+    report: json;
+    clip: anim.Clip;
+    frames: int32;
+}
+
+fn evaluate_core(m: Map, src: rig.Rig, dst: rig.Rig, c: anim.Clip, frames: int32,
+                 samples: List<int32>, tolerance: float64, h_scale: float64) -> CoreOut {
+    if (src.count() < 1 || dst.count() < 1) {
+        return new CoreOut { error: "empty rig", report: Json.Object(), clip: anim.blank_clip("", 1.0, false), frames: frames };
+    }
+    const built = build_retarget(m, src, dst, c, frames, h_scale, true);
+    const ideal = build_retarget(m, src, dst, c, frames, h_scale, false);
+    const clip = built.clip;
+    const slots: Map<string, int32> = Map.New();
+    const ideal_slots: Map<string, int32> = Map.New();
+    for i in 0..clip.tracks.Len() { slots.Set(clip.tracks.Get(i).bone, i); }
+    for i in 0..ideal.clip.tracks.Len() { ideal_slots.Set(ideal.clip.tracks.Get(i).bone, i); }
+    const src_slots: Map<string, int32> = Map.New();
+    for i in 0..src.count() { src_slots.Set(src.bones.Get(i).name, i); }
+    const dst_slots: Map<string, int32> = Map.New();
+    for i in 0..dst.count() { dst_slots.Set(dst.bones.Get(i).name, i); }
+    const p_slots: Map<string, int32> = Map.New();
+    for i in 0..m.pairs.Len() {
+        p_slots.Set(m.pairs.Get(i).target, i);
+    }
+    var max_angle_error = 0.0; var max_reach_error = 0.0;
+    var worst_frame = 0; var worst_bone = ""; var worst_score = -1.0;
+    var worst_frame_angle = 0.0; var worst_frame_reach = 0.0;
+    const pairs_json = Json.Array();
+    var clamped_count = 0;
+    const pair_angle: List<float64> = List.New();
+    const pair_reach: List<float64> = List.New();
+    const pair_frame: List<int32> = List.New();
+    for pi in 0..m.pairs.Len() {
+        pair_angle.Push(0.0); pair_reach.Push(0.0); pair_frame.Push(0);
+        if (built.clamped_angle.Get(pi) > 1e-12 || built.clamped_translation.Get(pi) > 1e-12) { clamped_count += 1; }
+    }
+    const ka = anim.rot_key(0, 0, 0, 0); const ki = anim.rot_key(0, 0, 0, 0);
+    // One pose evaluation per sampled frame, ordered over pairs for exact determinism.
+    for sfi in 0..samples.Len() {
+        const f = samples.Get(sfi);
+        const u = f as float64 / frames as float64;
+        const t = u * c.duration;
+        const sw = anim.pose_worlds(src, c, t);
+        const dw = anim.pose_worlds(dst, clip, t);
+        for pi in 0..m.pairs.Len() {
+            const p = m.pairs.Get(pi);
+            const axis = pair_mirror_axis(m, p);
+            const si = src_slots.Get(p.source); const di = dst_slots.Get(p.target);
+            const sb = src.bones.Get(si); const db = dst.bones.Get(di);
+            const s_tail = posed_point(sw, src, si, sb.tail);
+            const d_tail = posed_point(dw, dst, di, db.tail);
+            const want = mirror_point(core.vMul(s_tail, h_scale), axis);
+            const reach = core.vLen(core.vSub(d_tail, want));
+            sample_bone(clip, slots, p.target, u, ka);
+            sample_bone(ideal.clip, ideal_slots, p.target, u, ki);
+            const angle = Math.Sqrt(Math.Pow(ka.rx - ki.rx, 2) + Math.Pow(ka.ry - ki.ry, 2) + Math.Pow(ka.rz - ki.rz, 2));
+            if (angle > pair_angle.Get(pi)) { pair_angle.Set(pi, angle); pair_frame.Set(pi, f); }
+            if (reach > pair_reach.Get(pi)) { pair_reach.Set(pi, reach); pair_frame.Set(pi, f); }
+            const score = Math.Max(angle, reach);
+            if (score > worst_score) {
+                worst_score = score; worst_frame = f; worst_bone = p.target;
+                worst_frame_angle = angle; worst_frame_reach = reach;
+            }
+        }
+    }
+    for pi in 0..m.pairs.Len() {
+        const p = m.pairs.Get(pi);
+        const pa = pair_angle.Get(pi); const pr = pair_reach.Get(pi);
+        max_angle_error = Math.Max(max_angle_error, pa);
+        max_reach_error = Math.Max(max_reach_error, pr);
+        const prow = Json.Object();
+        Json.Set(prow, "source", Json.FromString(p.source));
+        Json.Set(prow, "target", Json.FromString(p.target));
+        Json.Set(prow, "mirror_axis", Json.FromString(pair_mirror_axis(m, p)));
+        Json.Set(prow, "angle_error", Json.FromF64(pa));
+        Json.Set(prow, "reach_error", Json.FromF64(pr));
+        Json.Set(prow, "clamped_angle", Json.FromF64(built.clamped_angle.Get(pi)));
+        Json.Set(prow, "clamped_translation", Json.FromF64(built.clamped_translation.Get(pi)));
+        Json.Set(prow, "worst_frame", j.idx(pair_frame.Get(pi)));
+        Json.Push(pairs_json, prow);
+    }
+    const unmapped_bones: List<string> = List.New();
+    for bi in 0..dst.count() {
+        const nm = dst.bones.Get(bi).name;
+        if (!p_slots.Has(nm)) { unmapped_bones.Push(nm); }
+    }
+    const mapped_src: Map<string, bool> = Map.New();
+    for pi in 0..m.pairs.Len() { mapped_src.Set(m.pairs.Get(pi).source, true); }
+    const unmapped_tracks: List<string> = List.New();
+    for ti in 0..c.tracks.Len() {
+        const nm = c.tracks.Get(ti).bone;
+        if (!mapped_src.Has(nm)) { unmapped_tracks.Push(nm); }
+    }
+    const report = Json.Object();
+    Json.Set(report, "height_scale", Json.FromF64(h_scale));
+    Json.Set(report, "mirror_axis", Json.FromString(m.mirror_axis));
+    Json.Set(report, "mapped_pairs", j.idx(m.pairs.Len()));
+    Json.Set(report, "clamped_pairs", j.idx(clamped_count));
+    Json.Set(report, "max_angle_error", Json.FromF64(max_angle_error));
+    Json.Set(report, "max_reach_error", Json.FromF64(max_reach_error));
+    Json.Set(report, "tolerance", Json.FromF64(tolerance));
+    Json.Set(report, "unmapped_bones", str_arr(unmapped_bones));
+    Json.Set(report, "unmapped_tracks", str_arr(unmapped_tracks));
+    Json.Set(report, "worst_frame", j.idx(worst_frame));
+    Json.Set(report, "worst_time", Json.FromF64(worst_frame as float64 / frames as float64 * c.duration));
+    Json.Set(report, "worst_bone", Json.FromString(worst_bone));
+    Json.Set(report, "worst_angle_error", Json.FromF64(worst_frame_angle));
+    Json.Set(report, "worst_reach_error", Json.FromF64(worst_frame_reach));
+    Json.Set(report, "bones", pairs_json);
+    Json.Set(report, "target_clip", clip_to_json(clip));
+    return new CoreOut { error: "", report: report, clip: clip, frames: frames };
+}
+
+// ---------- 5. Body variation and penetration ----------
+
+fn segment_distance(a: core.V3, b: core.V3, c: core.V3, d: core.V3) -> float64 {
+    const u = core.vSub(b, a); const v = core.vSub(d, c); const w = core.vSub(a, c);
+    const a11 = core.vDot(u, u); const a12 = core.vDot(u, v); const a22 = core.vDot(v, v);
+    const b1 = core.vDot(u, w); const b2 = core.vDot(v, w);
+    const denom = a11 * a22 - a12 * a12;
+    var s = 0.0; var t = 0.0;
+    if (denom > 1e-14) { s = Math.Max(0.0, Math.Min(1.0, (a12 * b2 - a22 * b1) / denom)); }
+    if (a22 > 1e-14) { t = Math.Max(0.0, Math.Min(1.0, (b2 + a12 * s) / a22)); }
+    if (a11 > 1e-14) { s = Math.Max(0.0, Math.Min(1.0, (a12 * t - b1) / a11)); }
+    if (a22 > 1e-14) { t = Math.Max(0.0, Math.Min(1.0, (b2 + a12 * s) / a22)); }
+    return core.vLen(core.vSub(core.vAdd(a, core.vMul(u, s)), core.vAdd(c, core.vMul(v, t))));
+}
+
+fn adjacent(r: rig.Rig, i: int32, j: int32) -> bool {
+    const bi = r.bones.Get(i); const bj = r.bones.Get(j);
+    if (bi.parent == j || bj.parent == i) { return true; }
+    return bi.parent >= 0 && bi.parent == bj.parent;
+}
+
+pub class PartsDoc {
+    ok: bool;
+    error: string;
+    parts: List<core.Mesh>;
+}
+
+pub fn parse_parts(v: json) -> PartsDoc {
+    const bad = new PartsDoc { ok: false, error: "", parts: List.New() };
+    const rows = v;
+    if (Json.Type(rows) == "object" && Json.Has(rows, "parts")) { return parse_parts(Json.Get(rows, "parts")); }
+    if (Json.Type(rows) != "array" || Json.Len(rows) < 1 || Json.Len(rows) > 64) {
+        bad.error = "parts must contain 1..64 meshes"; return bad;
+    }
+    const out: List<core.Mesh> = List.New();
+    const names: Map<string, bool> = Map.New();
+    var total_faces: int32 = 0;
+    for i in 0..Json.Len(rows) {
+        const r = row(rows, i);
+        const why = j.fields(r, "name verts tris");
+        if (why != "") { bad.error = "parts" + at(i) + ": " + why; return bad; }
+        const name = txt(r, "name");
+        if (!j.label(name) || names.Has(name)) { bad.error = "parts" + at(i) + ": invalid or duplicate part name"; return bad; }
+        names.Set(name, true);
+        const verts = Json.Get(r, "verts"); const tris = Json.Get(r, "tris");
+        if (Json.Type(verts) != "array" || Json.Len(verts) < 3 || Json.Len(verts) > 65536) {
+            bad.error = "parts" + at(i) + ": verts must contain 3..65536 XYZ rows"; return bad;
+        }
+        if (Json.Type(tris) != "array" || Json.Len(tris) < 1 || Json.Len(tris) > 4096) {
+            bad.error = "parts" + at(i) + ": tris must contain 1..4096 index rows"; return bad;
+        }
+        total_faces += Json.Len(tris);
+        if (total_faces > 16384) { bad.error = "parts exceed 16384 triangles"; return bad; }
+        const m = core.new_mesh(name);
+        for k in 0..Json.Len(verts) {
+            const p = row(verts, k);
+            if (Json.Type(p) != "array" || Json.Len(p) != 3 || !is_num(row(p, 0)) || !is_num(row(p, 1)) || !is_num(row(p, 2))) {
+                bad.error = "parts" + at(i) + ".verts" + at(k) + ": expected finite XYZ"; return bad;
+            }
+            const v = arr3(p);
+            m.add_vert(v.x, v.y, v.z);
+        }
+        for k in 0..Json.Len(tris) {
+            const t = row(tris, k);
+            if (Json.Type(t) != "array" || Json.Len(t) != 3 ||
+                !integer(row(t, 0), 0, m.vcount() - 1) ||
+                !integer(row(t, 1), 0, m.vcount() - 1) ||
+                !integer(row(t, 2), 0, m.vcount() - 1)) {
+                bad.error = "parts" + at(i) + ".tris" + at(k) + ": invalid vertex indices"; return bad;
+            }
+            m.add_tri(Json.AsI64(row(t, 0)) as int32, Json.AsI64(row(t, 1)) as int32, Json.AsI64(row(t, 2)) as int32);
+        }
+        out.Push(m);
+    }
+    return new PartsDoc { ok: true, error: "", parts: out };
+}
+
+fn mesh_bounds(m: core.Mesh, lo: core.V3, hi: core.V3) {
+    lo.set(1e300, 1e300, 1e300); hi.set(-1e300, -1e300, -1e300);
+    for i in 0..m.vcount() {
+        const p = m.pt(i);
+        lo.set(Math.Min(lo.x, p.x), Math.Min(lo.y, p.y), Math.Min(lo.z, p.z));
+        hi.set(Math.Max(hi.x, p.x), Math.Max(hi.y, p.y), Math.Max(hi.z, p.z));
+    }
+}
+fn tri_bounds(m: core.Mesh, f: int32, lo: core.V3, hi: core.V3) {
+    lo.set(1e300, 1e300, 1e300); hi.set(-1e300, -1e300, -1e300);
+    for k in 0..3 {
+        const p = m.pt(m.tris.Get(3 * f + k));
+        lo.set(Math.Min(lo.x, p.x), Math.Min(lo.y, p.y), Math.Min(lo.z, p.z));
+        hi.set(Math.Max(hi.x, p.x), Math.Max(hi.y, p.y), Math.Max(hi.z, p.z));
+    }
+}
+fn boxes_hit(a: core.V3, b: core.V3, c: core.V3, d: core.V3) -> bool {
+    return a.x <= d.x && b.x >= c.x && a.y <= d.y && b.y >= c.y && a.z <= d.z && b.z >= c.z;
+}
+
+// Cross-mesh triangle scan using SelfCollision.tri_tri with mesh/triangle AABB
+// culling and an explicit bounded pair budget. Adjacent parts are still scanned;
+// only triangle pairs from different named meshes are tested.
+fn cross_mesh_scan(parts: List<core.Mesh>, r: rig.Rig, c: anim.Clip, samples: List<int32>,
+                   frames: int32, limit: int32) -> json {
+    const out = Json.Object();
+    Json.Set(out, "enabled", Json.FromBool(true));
+    Json.Set(out, "hits", j.idx(0));
+    Json.Set(out, "pairs_tested", j.idx(0));
+    Json.Set(out, "triangles_tested", j.idx(0));
+    Json.Set(out, "worst_frame", j.idx(-1));
+    Json.Set(out, "worst_part_pair", Json.Array());
+    Json.Set(out, "budget_exceeded", Json.FromBool(false));
+    Json.Set(out, "passed", Json.FromBool(true));
+    const witnesses = Json.Array();
+    const alo = core.v3(0, 0, 0); const ahi = core.v3(0, 0, 0);
+    const blo = core.v3(0, 0, 0); const bhi = core.v3(0, 0, 0);
+    const flo = core.v3(0, 0, 0); const fhi = core.v3(0, 0, 0);
+    const glo = core.v3(0, 0, 0); const ghi = core.v3(0, 0, 0);
+    const hit = core.v3(0, 0, 0);
+    var tested: int32 = 0; var tri_tested: int32 = 0; var total_hits: int32 = 0;
+    var worst_frame = -1; var worst_hits = 0; var worst_a = ""; var worst_b = "";
+    var budget = false;
+    for si in 0..samples.Len() {
+        const f = samples.Get(si);
+        const t = f as float64 / frames as float64 * c.duration;
+        const worlds = anim.pose_worlds(r, c, t);
+        const posed: List<core.Mesh> = List.New();
+        const lo: List<core.V3> = List.New(); const hi: List<core.V3> = List.New();
+        for pi in 0..parts.Len() {
+            const src = parts.Get(pi);
+            const forced = rig.part_bone(r, src.name, src);
+            const w = rig.bind_weights(r, src, forced);
+            const m = anim.skin_part(src, r, w, worlds);
+            posed.Push(m);
+            const p_lo = core.v3(0, 0, 0); const p_hi = core.v3(0, 0, 0);
+            mesh_bounds(m, p_lo, p_hi);
+            lo.Push(p_lo); hi.Push(p_hi);
+        }
+        var frame_hits = 0;
+        for a in 0..posed.Len() {
+            for b in a + 1..posed.Len() {
+                const ma = posed.Get(a); const mb = posed.Get(b);
+                if (!boxes_hit(lo.Get(a), hi.Get(a), lo.Get(b), hi.Get(b))) { continue; }
+                for fa in 0..ma.tcount() {
+                    tri_bounds(ma, fa, flo, fhi);
+                    if (!boxes_hit(flo, fhi, lo.Get(b), hi.Get(b))) { continue; }
+                    for fb in 0..mb.tcount() {
+                        tri_bounds(mb, fb, glo, ghi);
+                        if (!boxes_hit(flo, fhi, glo, ghi)) { continue; }
+                        tested += 1;
+                        if (tested > limit) { budget = true; break; }
+                        tri_tested += 1;
+                        if (collision.tri_tri(ma, fa, mb, fb, hit)) {
+                            frame_hits += 1; total_hits += 1;
+                            if (Json.Len(witnesses) < 16) {
+                                const w = Json.Object();
+                                Json.Set(w, "frame", j.idx(f));
+                                Json.Set(w, "part", Json.FromString(ma.name));
+                                Json.Set(w, "other_part", Json.FromString(mb.name));
+                                Json.Set(w, "point", vec3(hit));
+                                Json.Push(witnesses, w);
+                            }
+                        }
+                    }
+                    if (budget) { break; }
+                }
+                if (budget) { break; }
+            }
+            if (budget) { break; }
+        }
+        if (frame_hits > worst_hits) {
+            worst_hits = frame_hits; worst_frame = f;
+            worst_a = ""; worst_b = "";
+            for wi in 0..Json.Len(witnesses) {
+                const w = row(witnesses, wi);
+                if (Json.AsI64(Json.Get(w, "frame")) == f as int64 && worst_a == "") {
+                    worst_a = txt(w, "part"); worst_b = txt(w, "other_part");
+                }
+            }
+        }
+        if (budget) { break; }
+    }
+    const pair = Json.Array();
+    Json.Push(pair, Json.FromString(worst_a)); Json.Push(pair, Json.FromString(worst_b));
+    Json.Set(out, "hits", j.idx(total_hits));
+    Json.Set(out, "pairs_tested", j.idx(tested));
+    Json.Set(out, "triangles_tested", j.idx(tri_tested));
+    Json.Set(out, "worst_frame", j.idx(worst_frame));
+    Json.Set(out, "worst_part_pair", pair);
+    Json.Set(out, "budget_exceeded", Json.FromBool(budget));
+    Json.Set(out, "passed", Json.FromBool(total_hits == 0 && !budget));
+    Json.Set(out, "witnesses", witnesses);
+    return out;
+}
+
+fn body_variation(m: Map, src: rig.Rig, dst: rig.Rig, c: anim.Clip, v: json,
+                  frames: int32, samples: List<int32>, pair_limit: int32, parts_doc: PartsDoc) -> json {
+    const out = Json.Object();
+    if (Json.Type(v) != "object") { Json.Set(out, "error", Json.FromString("body_variation must be an object")); Json.Set(out, "passed", Json.FromBool(false)); return out; }
+    const why = j.fields(v, "enabled factor axis_scale clearance check_mesh pair_limit");
+    if (why != "") { Json.Set(out, "error", Json.FromString(why)); Json.Set(out, "passed", Json.FromBool(false)); return out; }
+    if (Json.Has(v, "enabled") && Json.Type(Json.Get(v, "enabled")) != "bool") {
+        Json.Set(out, "error", Json.FromString("enabled must be boolean")); Json.Set(out, "passed", Json.FromBool(false)); return out;
+    }
+    const enabled = !Json.Has(v, "enabled") || Json.AsBool(Json.Get(v, "enabled"));
+    const factor = num(v, "factor", 1.0);
+    const clearance = num(v, "clearance", 1.0);
+    const check_mesh = j.flag(v, "check_mesh");
+    var pair_limit_local = pair_limit;
+    if (Json.Has(v, "pair_limit")) {
+        if (!integer(Json.Get(v, "pair_limit"), 1, 2000000)) {
+            Json.Set(out, "error", Json.FromString("pair_limit must be 1..2000000")); Json.Set(out, "passed", Json.FromBool(false)); return out;
+        }
+        pair_limit_local = Json.AsI64(Json.Get(v, "pair_limit")) as int32;
+    }
+    var sx = 1.0; var sy = 1.0; var sz = 1.0;
+    if (Json.Has(v, "axis_scale")) {
+        const ax = Json.Get(v, "axis_scale");
+        if (Json.Type(ax) != "array" || Json.Len(ax) != 3) {
+            Json.Set(out, "error", Json.FromString("axis_scale needs 3 finite factors")); Json.Set(out, "passed", Json.FromBool(false)); return out;
+        }
+        for k in 0..3 {
+            const f = row(ax, k);
+            if (!is_num(f)) { Json.Set(out, "error", Json.FromString("axis_scale needs finite factors")); Json.Set(out, "passed", Json.FromBool(false)); return out; }
+            const fv = Json.AsF64(f);
+            if (fv < 0.5 || fv > 2.0) { Json.Set(out, "error", Json.FromString("axis_scale factors must be within 0.5..2.0")); Json.Set(out, "passed", Json.FromBool(false)); return out; }
+            if (k == 0) { sx = fv; } else if (k == 1) { sy = fv; } else { sz = fv; }
+        }
+    }
+    Json.Set(out, "enabled", Json.FromBool(enabled));
+    Json.Set(out, "factor", Json.FromF64(factor));
+    Json.Set(out, "axis_scale", j.xyz(core.v3(sx, sy, sz)));
+    Json.Set(out, "clearance", Json.FromF64(clearance));
+    Json.Set(out, "check_mesh", Json.FromBool(check_mesh));
+    if (!enabled) { Json.Set(out, "passed", Json.FromBool(true)); return out; }
+    if (factor < 0.5 || factor > 2.0 || !finite(factor)) {
+        Json.Set(out, "error", Json.FromString("factor must be within 0.5..2.0"));
+        Json.Set(out, "passed", Json.FromBool(false)); return out;
+    }
+    if (clearance < 0.0 || !finite(clearance)) {
+        Json.Set(out, "error", Json.FromString("clearance must be non-negative and finite"));
+        Json.Set(out, "passed", Json.FromBool(false)); return out;
+    }
+    if (check_mesh && !parts_doc.ok) {
+        Json.Set(out, "error", Json.FromString(parts_doc.error));
+        Json.Set(out, "passed", Json.FromBool(false)); return out;
+    }
+    const varied = scale_rig(dst, factor, sx, sy, sz);
+    var h_scale = 1.0;
+    if (m.has_height_scale) { h_scale = m.height_scale; }
+    else if (src.height > 0.0) { h_scale = varied.height / src.height; }
+    const core_out = evaluate_core(m, src, varied, c, frames, samples, clearance, h_scale);
+    if (core_out.error != "") {
+        Json.Set(out, "error", Json.FromString(core_out.error));
+        Json.Set(out, "passed", Json.FromBool(false)); return out;
+    }
+    Json.Set(out, "variant_height", Json.FromF64(varied.height));
+    Json.Set(out, "variant_scale", Json.FromF64(h_scale));
+    Json.Set(out, "retarget", core_out.report);
+    var min_dist = 1e300; var worst_frame = -1; var worst_a = ""; var worst_b = "";
+    var violations: int32 = 0; var max_deficit = 0.0; var pairs_checked: int32 = 0;
+    for si in 0..samples.Len() {
+        const f = samples.Get(si);
+        const t = f as float64 / frames as float64 * c.duration;
+        const worlds = anim.pose_worlds(varied, core_out.clip, t);
+        const heads: List<core.V3> = List.New(); const tails: List<core.V3> = List.New();
+        for bi in 0..varied.count() {
+            const b = varied.bones.Get(bi);
+            heads.Push(posed_point(worlds, varied, bi, b.head));
+            tails.Push(posed_point(worlds, varied, bi, b.tail));
+        }
+        for i in 0..varied.count() {
+            for k in i + 1..varied.count() {
+                if (adjacent(varied, i, k)) { continue; }
+                pairs_checked += 1;
+                const d = segment_distance(heads.Get(i), tails.Get(i), heads.Get(k), tails.Get(k));
+                if (d < clearance) { violations += 1; max_deficit = Math.Max(max_deficit, clearance - d); }
+                if (d < min_dist) {
+                    min_dist = d; worst_frame = f;
+                    worst_a = varied.bones.Get(i).name; worst_b = varied.bones.Get(k).name;
+                }
+            }
+        }
+    }
+    const worst_pair = Json.Array();
+    Json.Push(worst_pair, Json.FromString(worst_a)); Json.Push(worst_pair, Json.FromString(worst_b));
+    Json.Set(out, "pairs_checked", j.idx(pairs_checked));
+    Json.Set(out, "min_segment_distance", Json.FromF64(min_dist));
+    Json.Set(out, "clearance_violations", j.idx(violations));
+    Json.Set(out, "max_clearance_deficit", Json.FromF64(max_deficit));
+    Json.Set(out, "worst_frame", j.idx(worst_frame));
+    Json.Set(out, "worst_pair", worst_pair);
+    var passed = violations == 0;
+    if (check_mesh) {
+        const scan = cross_mesh_scan(parts_doc.parts, varied, core_out.clip, samples, frames, pair_limit_local);
+        Json.Set(out, "cross_mesh", scan);
+        passed = passed && Json.AsBool(Json.Get(scan, "passed"));
+    }
+    Json.Set(out, "passed", Json.FromBool(passed));
+    return out;
+}
+
+// ---------- 6. Pure evaluation entry ----------
+
+pub fn evaluate(request: json) -> json {
+    if (Json.Type(request) != "object") { return fail("E_INPUT", "request must be a JSON object"); }
+    const unknown = j.fields(request, REQUEST_FIELDS);
+    if (unknown != "") { return fail("E_INPUT", unknown); }
+    if (txt(request, "schema") != SCHEMA_MAP) { return fail("E_MAP", "expected " + SCHEMA_MAP); }
+    if (!Json.Has(request, "source_rig") || !Json.Has(request, "target_rig")) {
+        return fail("E_INPUT", "source_rig and target_rig are required");
+    }
+    const sr = parse_rig_doc(Json.Get(request, "source_rig"), "source_rig");
+    if (!sr.ok) { return fail("E_RIG", sr.error); }
+    const tr = parse_rig_doc(Json.Get(request, "target_rig"), "target_rig");
+    if (!tr.ok) { return fail("E_RIG", tr.error); }
+    const m = parse_map(request, sr.rig.names(), tr.rig.names());
+    if (m.error != "") { return fail("E_MAP", m.error); }
+    if (!Json.Has(request, "clip")) { return fail("E_INPUT", "missing source clip"); }
+    const cd = parse_clip_doc(Json.Get(request, "clip"), 1.0);
+    if (!cd.ok) { return fail("E_CLIP", cd.error); }
+    var tolerance = 1.0;
+    if (Json.Has(request, "tolerance")) {
+        const tv = Json.Get(request, "tolerance");
+        if (!is_num(tv)) { return fail("E_INPUT", "tolerance must be finite"); }
+        tolerance = Json.AsF64(tv);
+        if (tolerance < 0.0 || tolerance > 1e9) { return fail("E_INPUT", "tolerance must be within 0..1000000000"); }
+    }
+    var step = 1;
+    if (Json.Has(request, "step")) {
+        if (!integer(Json.Get(request, "step"), 1, 120)) { return fail("E_INPUT", "step must be 1..120"); }
+        step = Json.AsI64(Json.Get(request, "step")) as int32;
+    }
+    var limit = 200000;
+    if (Json.Has(request, "limit")) {
+        if (!integer(Json.Get(request, "limit"), 1, 2000000)) { return fail("E_INPUT", "limit must be 1..2000000"); }
+        limit = Json.AsI64(Json.Get(request, "limit")) as int32;
+    }
+    var fps = 30;
+    if (Json.Has(request, "fps")) {
+        if (!integer(Json.Get(request, "fps"), 1, 120)) { return fail("E_INPUT", "fps must be 1..120"); }
+        fps = Json.AsI64(Json.Get(request, "fps")) as int32;
+    }
+    var frames = Math.Round(cd.clip.duration * fps as float64) as int32;
+    if (frames < 2) { frames = 2; }
+    if (frames > 600) { frames = 600; }
+    if (Json.Has(request, "frames")) {
+        if (!integer(Json.Get(request, "frames"), 2, 600)) { return fail("E_INPUT", "frames must be 2..600"); }
+        frames = Json.AsI64(Json.Get(request, "frames")) as int32;
+    }
+    var parts_doc = new PartsDoc { ok: true, error: "", parts: List.New() };
+    if (Json.Has(request, "parts")) {
+        parts_doc = parse_parts(Json.Get(request, "parts"));
+        if (!parts_doc.ok) { return fail("E_PARTS", parts_doc.error); }
+    }
+    const samples: List<int32> = List.New();
+    var f: int32 = 0;
+    while (f < frames) {
+        samples.Push(f);
+        f += step;
+    }
+    if (samples.Get(samples.Len() - 1) != frames) { samples.Push(frames); }
+    var h_scale = 1.0;
+    if (m.has_height_scale) { h_scale = m.height_scale; }
+    else if (sr.rig.height > 0.0) { h_scale = tr.rig.height / sr.rig.height; }
+    const core_out = evaluate_core(m, sr.rig, tr.rig, cd.clip, frames, samples, tolerance, h_scale);
+    if (core_out.error != "") { return fail("E_EVAL", core_out.error); }
+    const report = core_out.report;
+    Json.Set(report, "schema", Json.FromString(SCHEMA_REPORT));
+    Json.Set(report, "ok", Json.FromBool(true));
+    Json.Set(report, "map_schema", Json.FromString(SCHEMA_MAP));
+    Json.Set(report, "name", Json.FromString(m.name));
+    var source_label = sr.rig.kind;
+    if (m.source != "") { source_label = m.source; }
+    var target_label = tr.rig.kind;
+    if (m.target != "") { target_label = m.target; }
+    Json.Set(report, "source", Json.FromString(source_label));
+    Json.Set(report, "target", Json.FromString(target_label));
+    Json.Set(report, "source_height", Json.FromF64(sr.rig.height));
+    Json.Set(report, "target_height", Json.FromF64(tr.rig.height));
+    Json.Set(report, "duration", Json.FromF64(cd.clip.duration));
+    Json.Set(report, "frames", j.idx(frames));
+    Json.Set(report, "step", j.idx(step));
+    Json.Set(report, "samples", j.idx(samples.Len()));
+    Json.Set(report, "limit", j.idx(limit));
+    var passed = Json.AsF64(Json.Get(report, "max_angle_error")) <= tolerance &&
+                 Json.AsF64(Json.Get(report, "max_reach_error")) <= tolerance;
+    if (Json.Has(request, "body_variation")) {
+        const vr = body_variation(m, sr.rig, tr.rig, cd.clip, Json.Get(request, "body_variation"),
+                                  frames, samples, limit, parts_doc);
+        Json.Set(report, "body_variation", vr);
+        passed = passed && Json.AsBool(Json.Get(vr, "passed"));
+    }
+    Json.Set(report, "passed", Json.FromBool(passed));
+    return report;
+}
+
+// ---------- 7. CLI-style entry (no main.wang wiring) ----------
+
+fn read_json_file(path: string) -> json {
+    if (path == "") { return Json.Null(); }
+    const rec = files.read_text_record(path);
+    if (!rec.ok || rec.data.Len() as int64 > MAX_FILE_BYTES || !guard.valid(rec.data)) { return Json.Null(); }
+    return Json.Parse(rec.data);
+}
+fn parse_flag_num(raw: string, lo: float64, hi: float64) -> float64 {
+    const t = raw.Trim();
+    if (!guard.valid(t)) { return -1e300; }
+    const v = Json.Parse(t);
+    if (Json.Type(v) != "int" && Json.Type(v) != "float") { return -1e300; }
+    const f = Json.AsF64(v);
+    if (!finite(f) || f < lo || f > hi) { return -1e300; }
+    return f;
+}
+fn overlay(dst: json, src: json) {
+    if (Json.Type(src) != "object") { return; }
+    const keys = Json.Keys(src);
+    for i in 0..keys.Len() {
+        const k = keys.Get(i);
+        Json.Set(dst, k, Json.Parse(Json.Stringify(Json.Get(src, k))));
+    }
+}
+
+pub fn command(args: List<string>) -> json {
+    var map_path = ""; var source_path = ""; var binding_path = ""; var clip_path = "";
+    var tol_raw = ""; var step_raw = ""; var limit_raw = "";
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        const a = args.Get(i);
+        if (a == "--json") { i += 1; }
+        else if (a.StartsWith("--map=")) { map_path = a.Substr(7, a.Len() - 7); i += 1; }
+        else if (a.StartsWith("--source-json=")) { source_path = a.Substr(14, a.Len() - 14); i += 1; }
+        else if (a.StartsWith("--binding=")) { binding_path = a.Substr(10, a.Len() - 10); i += 1; }
+        else if (a.StartsWith("--clip=")) { clip_path = a.Substr(7, a.Len() - 7); i += 1; }
+        else if (a.StartsWith("--tolerance=")) { tol_raw = a.Substr(12, a.Len() - 12); i += 1; }
+        else if (a.StartsWith("--step=")) { step_raw = a.Substr(7, a.Len() - 7); i += 1; }
+        else if (a.StartsWith("--limit=")) { limit_raw = a.Substr(8, a.Len() - 8); i += 1; }
+        else if (a == "--map" || a == "--source-json" || a == "--binding" || a == "--clip" ||
+                 a == "--tolerance" || a == "--step" || a == "--limit") {
+            if (i + 1 >= args.Len()) { return fail("E_USAGE", "missing value for " + a); }
+            if (a == "--map") { map_path = args.Get(i + 1); }
+            else if (a == "--source-json") { source_path = args.Get(i + 1); }
+            else if (a == "--binding") { binding_path = args.Get(i + 1); }
+            else if (a == "--clip") { clip_path = args.Get(i + 1); }
+            else if (a == "--tolerance") { tol_raw = args.Get(i + 1); }
+            else if (a == "--step") { step_raw = args.Get(i + 1); }
+            else { limit_raw = args.Get(i + 1); }
+            i += 2;
+        } else { return fail("E_USAGE", "unknown argument: " + a); }
+    }
+    const request = Json.Object();
+    Json.Set(request, "schema", Json.FromString(SCHEMA_MAP));
+    if (binding_path != "") {
+        const b = read_json_file(binding_path);
+        if (Json.Type(b) != "object") { return fail("E_READ", "cannot read binding JSON: " + binding_path); }
+        overlay(request, b);
+    }
+    if (map_path != "") {
+        const m = read_json_file(map_path);
+        if (Json.Type(m) != "object") { return fail("E_READ", "cannot read map JSON: " + map_path); }
+        overlay(request, m);
+    }
+    if (source_path != "") {
+        const s = read_json_file(source_path);
+        if (Json.Type(s) != "object" && Json.Type(s) != "array") { return fail("E_READ", "cannot read source JSON: " + source_path); }
+        if (Json.Type(s) == "object" && (Json.Has(s, "source_rig") || Json.Has(s, "clip") || Json.Has(s, "parts"))) {
+            overlay(request, s);
+        } else { Json.Set(request, "clip", Json.Parse(Json.Stringify(s))); }
+    }
+    if (clip_path != "") {
+        const c = read_json_file(clip_path);
+        if (Json.Type(c) != "object" && Json.Type(c) != "array") { return fail("E_READ", "cannot read clip JSON: " + clip_path); }
+        Json.Set(request, "clip", Json.Parse(Json.Stringify(c)));
+    }
+    if (tol_raw != "") {
+        const v = parse_flag_num(tol_raw, 0.0, 1e9);
+        if (v < 0.0) { return fail("E_USAGE", "--tolerance must be 0..1000000000"); }
+        Json.Set(request, "tolerance", Json.FromF64(v));
+    }
+    if (step_raw != "") {
+        const v = parse_flag_num(step_raw, 1.0, 120.0);
+        if (v < 0.0 || Math.Round(v) != v) { return fail("E_USAGE", "--step must be an integer 1..120"); }
+        Json.Set(request, "step", Json.FromI64(v as int64));
+    }
+    if (limit_raw != "") {
+        const v = parse_flag_num(limit_raw, 1.0, 2000000.0);
+        if (v < 0.0 || Math.Round(v) != v) { return fail("E_USAGE", "--limit must be an integer 1..2000000"); }
+        Json.Set(request, "limit", Json.FromI64(v as int64));
+    }
+    return evaluate(request);
+}
+
+// Prints the deterministic JSON report to stdout. Exits with status 1 on any
+// validation failure or failed production gate; returns normally on success.
+pub fn run(args: List<string>, as_json: bool) {
+    const report = command(args);
+    os.stdio_write("stdout", Json.Stringify(report) + "\n");
+    const ok = Json.AsBool(Json.Get(report, "ok")) && Json.AsBool(Json.Get(report, "passed"));
+    if (!ok) { os.exit(1 as int64); }
+}

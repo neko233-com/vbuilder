@@ -880,6 +880,14 @@ evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim
 compares desktop vs engine camera frames via `vbuilder.camera-frame-delta/1`. See
 [scene constraints](scene-constraints.md).
 
+### Cross-rig creature mapping
+
+`vbuilder-cli fauna-cross-rig --map FILE.json --binding FILE.json [--clip FILE.json] [--tolerance M] [--json]`
+evaluates `vbuilder.fauna-cross-rig/1` explicit bone-pair maps (mirror, height ratio,
+joint limits) into a deterministic `vbuilder.fauna-cross-rig-report/1`, and can check
+body-size variation (`0.5..2.0`) for posed bone-segment clearance and bounded
+cross-mesh triangle penetration. See [cross-rig fauna mapping](fauna-cross-rig.md).
+
 ### Event-driven equipment sockets
 
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
