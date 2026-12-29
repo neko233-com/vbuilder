@@ -160,6 +160,12 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 
 ## Wang language and ownership gotchas (battle-tested)
 
+- **No GC**: Wang has no garbage collector. Do not introduce inner/nested class instances,
+  hidden closures, or long-lived references into short-lived owner graphs; they create
+  dangling pointers and native AOT crashes. Keep classes top-level with explicit single-owner
+  lifetimes, prefer flat fields/value structs for synchronous locals, release `ptr` buffers
+  explicitly, and never let returned child references outlive their parent container.
+  `wang check` must report `ownership: ok (single-owner model)` on every target.
 - Methods have no explicit `self` parameter; `self` is implicit.
 - In Wang source, use `const` for a fixed binding and `var` for reassignment. A list
   bound with `const` can still be mutated. Write PascalCase annotations such as `@Test`.
