@@ -1,0 +1,529 @@
+// Event-driven rigid equipment socket switching during playback, plus
+// cross-part penetration QA across the sampled take. Event tracks are inert
+// data links on the project manifest; every frame evaluates deterministically
+// from the authored binding, socket anchors and timeline.
+import "AgentDoc.wang" as doc;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "SocketAnchors.wang" as sockets;
+import "SelfCollision.wang" as collision;
+
+pub class Target {
+    bone:string; anchor:string; rest:List<float64>; error:string;
+}
+
+pub class Track {
+    part:string; index:int32; reference:List<float64>;
+    states:List<string>; targets:List<Target>;
+    frames:List<int32>; event_states:List<string>;
+    pub fn state_at(frame:int32) -> int32 {
+        var found = -1;
+        for i in 0..self.frames.Len() {
+            if (self.frames.Get(i)>frame) { break; }
+            found=i;
+        }
+        if (found<0) { found=0; }
+        return found;
+    }
+    pub fn target_at(frame:int32) -> Target {
+        const i=self.state_at(frame);
+        if (i<0 || i>=self.event_states.Len()) { return new Target {bone:"",anchor:"",rest:List.New(),error:"empty event track"}; }
+        var found=-1;
+        for k in 0..self.states.Len() { if (self.states.Get(k)==self.event_states.Get(i)) { found=k; break; } }
+        if (found<0) { return new Target {bone:"",anchor:"",rest:List.New(),error:"unknown event state"}; }
+        const src=self.targets.Get(found);
+        const copy:List<float64> = List.New();
+        for k in 0..src.rest.Len() { copy.Push(src.rest.Get(k)); }
+        return new Target {bone:src.bone,anchor:src.anchor,rest:copy,error:src.error};
+    }
+}
+
+pub class Plan {
+    tracks:List<Track>; error:string;
+}
+
+fn mat_identity() -> List<float64> {
+    const m:List<float64> = List.New();
+    for i in 0..16 { m.Push(0.0); }
+    m.Set(0,1.0); m.Set(5,1.0); m.Set(10,1.0); m.Set(15,1.0);
+    return m;
+}
+
+pub fn mat_mul(a:List<float64>,b:List<float64>) -> List<float64> {
+    const out:List<float64> = List.New();
+    for k in 0..16 { out.Push(0.0); }
+    for col in 0..4 {
+        for row in 0..4 {
+            var s=0.0;
+            for k in 0..4 { s+=a.Get(4*k+row)*b.Get(4*col+k); }
+            out.Set(4*col+row,s);
+        }
+    }
+    return out;
+}
+
+// All rig and socket transforms are rigid (orthonormal rotation plus
+// translation), so the inverse is the transposed rotation and moved origin.
+pub fn mat_inv(a:List<float64>) -> List<float64> {
+    const out=mat_identity();
+    for row in 0..3 {
+        for col in 0..3 { out.Set(4*col+row,a.Get(4*row+col)); }
+    }
+    const x=a.Get(12); const y=a.Get(13); const z=a.Get(14);
+    out.Set(12,-(x*out.Get(0)+y*out.Get(4)+z*out.Get(8)));
+    out.Set(13,-(x*out.Get(1)+y*out.Get(5)+z*out.Get(9)));
+    out.Set(14,-(x*out.Get(2)+y*out.Get(6)+z*out.Get(10)));
+    return out;
+}
+
+pub fn mat_point(m:List<float64>,p:core.V3,out:core.V3) {
+    out.set(p.x*m.Get(0)+p.y*m.Get(4)+p.z*m.Get(8)+m.Get(12),
+            p.x*m.Get(1)+p.y*m.Get(5)+p.z*m.Get(9)+m.Get(13),
+            p.x*m.Get(2)+p.y*m.Get(6)+p.z*m.Get(10)+m.Get(14));
+}
+
+fn flat_of(arr:json) -> List<float64> {
+    const m:List<float64> = List.New();
+    if (Json.Type(arr)!="array" || Json.Len(arr)!=16) { return m; }
+    for k in 0..16 { m.Push(Json.AsF64(j.row(arr,k))); }
+    return m;
+}
+
+fn find_anchor(rows:json,name:string) -> List<float64> {
+    if (Json.Type(rows)!="array") { return List.New(); }
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i);
+        if (j.text(row,"name")==name) { return flat_of(Json.Get(row,"matrix")); }
+    }
+    return List.New();
+}
+
+fn rest_bone(r:rig.Rig,bi:int32) -> List<float64> {
+    const m=mat_identity();
+    const b=r.bones.Get(bi);
+    m.Set(12,b.head.x); m.Set(13,b.head.y); m.Set(14,b.head.z);
+    return m;
+}
+
+fn resolve_target(d:doc.Document,anchors:json,rest_anchors:json,name:string) -> Target {
+    const bi=d.r.index_of(name);
+    if (bi>=0) {
+        return new Target {bone:name,anchor:"",rest:rest_bone(d.r,bi),error:""};
+    }
+    const am=find_anchor(rest_anchors,name);
+    if (am.Len()==16) {
+        return new Target {bone:"",anchor:name,rest:am,error:""};
+    }
+    return new Target {bone:"",anchor:"",rest:List.New(),error:"unknown bone or socket anchor: "+name};
+}
+
+fn data_of(d:doc.Document) -> json {
+    if (!Json.Has(d.links.doc,"equipEvents")) { return Json.Object(); }
+    return Json.Get(d.links.doc,"equipEvents");
+}
+
+pub fn has_events(d:doc.Document) -> bool {
+    const data=data_of(d);
+    return Json.Type(data)=="object" && Json.Has(data,"tracks") && Json.Len(Json.Get(data,"tracks"))>0;
+}
+
+pub fn validate(d:doc.Document) -> string {
+    if (!Json.Has(d.links.doc,"equipEvents")) { return ""; }
+    const data=data_of(d);
+    if (Json.Type(data)!="object") { return "expected equipEvents object"; }
+    const bad=j.fields(data,"schema tracks");
+    if (bad!="") { return "equipEvents: unexpected field "+bad; }
+    if (Json.Has(data,"schema") && j.text(data,"schema")!="vbuilder.equip-events/1") { return "expected vbuilder.equip-events/1"; }
+    if (!d.bound()) { return "equip events require an authored binding"; }
+    const tracks=Json.Get(data,"tracks");
+    if (Json.Type(tracks)!="array" || Json.Len(tracks)>64) { return "expected up to 64 equip event tracks"; }
+    const anchors=sockets.load(d);
+    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),core.unit_scale(d.unit));
+    if (j.text(rest_anchors,"error")!="") { return "socket anchors: "+j.text(rest_anchors,"error"); }
+    const parts:List<string> = List.New();
+    var total_events=0;
+    for i in 0..Json.Len(tracks) {
+        const t=j.row(tracks,i);
+        if (Json.Type(t)!="object") { return "equip event track must be an object"; }
+        const eb=j.fields(t,"part states events");
+        if (eb!="") { return "equip track"+j.at(i)+" unexpected field "+eb; }
+        const part=j.text(t,"part");
+        if (!j.label(part) || parts.Contains(part)) { return "invalid or duplicate equip track part: "+part; }
+        if (j.part_index(d.parts,part)<0) { return "equip track part missing from document: "+part; }
+        parts.Push(part);
+        const states=Json.Get(t,"states");
+        if (Json.Type(states)!="object" || Json.Len(states)<1 || Json.Len(states)>32) { return "expected 1..32 states on "+part; }
+        const keys=Json.Keys(states);
+        for k in 0..keys.Len() {
+            const name=keys.Get(k);
+            if (!j.label(name)) { return "invalid equip state name: "+name; }
+            const target=resolve_target(d,anchors,Json.Get(rest_anchors,"anchors"),j.text(states,name));
+            if (target.error!="") { return "equip state "+name+": "+target.error; }
+        }
+        const events=Json.Get(t,"events");
+        if (Json.Type(events)!="array" || Json.Len(events)<1 || Json.Len(events)>4096) { return "expected 1..4096 events on "+part; }
+        total_events+=Json.Len(events);
+        var last=-1;
+        for k in 0..Json.Len(events) {
+            const e=j.row(events,k);
+            if (Json.Type(e)!="object" || j.fields(e,"frame state")!="") { return "invalid equip event on "+part; }
+            const frame=j.get_int(e,"frame",-1);
+            const state=j.text(e,"state");
+            if (!j.integer(Json.Get(e,"frame"),0,d.frames())) { return "equip event frame outside the timeline on "+part; }
+            if (frame<=last) { return "equip event frames must ascend on "+part; }
+            if (!Json.Has(states,state)) { return "unknown equip state on "+part+": "+state; }
+            last=frame;
+        }
+    }
+    if (total_events>4096) { return "equip event limit exceeded"; }
+    return "";
+}
+
+pub fn read(d:doc.Document) -> Plan {
+    const out=new Plan {tracks:List.New(),error:""};
+    out.error=validate(d);
+    if (out.error!="") { return out; }
+    if (!has_events(d)) { return out; }
+    const data=data_of(d);
+    const anchors=sockets.load(d);
+    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),core.unit_scale(d.unit));
+    const tracks=Json.Get(data,"tracks");
+    for i in 0..Json.Len(tracks) {
+        const row=j.row(tracks,i); const part=j.text(row,"part");
+        const tr=new Track {part:part,index:j.part_index(d.parts,part),reference:List.New(),
+            states:List.New(),targets:List.New(),frames:List.New(),event_states:List.New()};
+        const states=Json.Get(row,"states"); const keys=Json.Keys(states);
+        for k in 0..keys.Len() {
+            const name=keys.Get(k);
+            tr.states.Push(name);
+            tr.targets.Push(resolve_target(d,anchors,Json.Get(rest_anchors,"anchors"),j.text(states,name)));
+        }
+        const events=Json.Get(row,"events");
+        for k in 0..Json.Len(events) {
+            const e=j.row(events,k);
+            tr.frames.Push(j.get_int(e,"frame",0));
+            tr.event_states.Push(j.text(e,"state"));
+        }
+        const first_state=j.text(j.row(events,0),"state");
+        for k in 0..tr.states.Len() {
+            if (tr.states.Get(k)==first_state) { tr.reference=tr.targets.Get(k).rest; break; }
+        }
+        out.tracks.Push(tr);
+    }
+    return out;
+}
+
+// Bind-pose alignment from the first authored state to the active target
+// lets a rigid part snap cleanly between sockets without changing its rest
+// mesh or baking a second bind pose into the project.
+fn motion_matrix(d:doc.Document,plan:Plan,tr:Track,target:Target,frame:int32,sample:anim.Sampler,worlds:List<float64>,anchors:json) -> List<float64> {
+    var current=target.rest;
+    if (target.anchor!="") {
+        const ev=sockets.evaluate(d.r,anchors,worlds,core.unit_scale(d.unit));
+        current=find_anchor(Json.Get(ev,"anchors"),target.anchor);
+        if (current.Len()!=16) { return mat_identity(); }
+    } else {
+        const bi=d.r.index_of(target.bone);
+        if (bi<0) { return mat_identity(); }
+        current=sample.skin.Get(bi).m;
+    }
+    const align=mat_mul(target.rest,mat_inv(tr.reference));
+    return mat_mul(current,align);
+}
+
+pub fn posed(d:doc.Document,frame:int32) -> List<core.Mesh> {
+    const base=d.posed(frame);
+    const plan=read(d);
+    if (plan.error!="" || plan.tracks.Len()==0) { return base; }
+    const sample=d.player(frame);
+    const worlds=d.worlds(frame);
+    const anchors=sockets.load(d);
+    for t in 0..plan.tracks.Len() {
+        const tr=plan.tracks.Get(t);
+        const target=tr.target_at(frame);
+        if (target.error!="") { continue; }
+        const m=motion_matrix(d,plan,tr,target,frame,sample,worlds,anchors);
+        const rest=d.parts.Get(tr.index); const out=base.Get(tr.index).clone();
+        const point=core.v3(0,0,0); const moved=core.v3(0,0,0);
+        for i in 0..out.vcount() {
+            sample.rest_point(d.r,rest,i,-1,point);
+            mat_point(m,point,moved);
+            out.set_pt(i,moved);
+        }
+        base.Set(tr.index,out);
+    }
+    return base;
+}
+
+fn segment_row(plan:Plan,from:int32,to:int32) -> json {
+    const row=Json.Object();
+    Json.Set(row,"from",j.idx(from)); Json.Set(row,"to",j.idx(to));
+    const states=Json.Array(); const targets=Json.Array();
+    for t in 0..plan.tracks.Len() {
+        const tr=plan.tracks.Get(t); const at=tr.target_at(from); const name=tr.event_states.Get(tr.state_at(from));
+        Json.Push(states,Json.FromString(name));
+        var chosen=at.bone;
+        if (at.anchor!="") { chosen=at.anchor; }
+        Json.Push(targets,Json.FromString(chosen));
+    }
+    Json.Set(row,"states",states); Json.Set(row,"targets",targets);
+    return row;
+}
+
+pub fn timeline(d:doc.Document) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.equip-timeline/1"));
+    const segments=Json.Array();
+    const plan=read(d);
+    if (plan.error!="") { Json.Set(out,"error",Json.FromString(plan.error)); Json.Set(out,"ok",Json.FromBool(false)); return out; }
+    Json.Set(out,"frames",j.idx(d.frames())); Json.Set(out,"fps",j.idx(d.fps()));
+    var switches=0;
+    if (plan.tracks.Len()==0 || d.frames()<0) {
+        Json.Set(out,"segments",segments); Json.Set(out,"switches",j.idx(0));
+        Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString("")); return out;
+    }
+    var from=0;
+    for f in 1..d.frames()+1 {
+        var changed=false;
+        for t in 0..plan.tracks.Len() {
+            const tr=plan.tracks.Get(t);
+            if (tr.state_at(f)!=tr.state_at(f-1)) { changed=true; break; }
+        }
+        if (changed) {
+            Json.Push(segments,segment_row(plan,from,f-1));
+            switches+=1; from=f;
+        }
+    }
+    Json.Push(segments,segment_row(plan,from,d.frames()));
+    Json.Set(out,"segments",segments); Json.Set(out,"switches",j.idx(switches));
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+fn face_box(m:core.Mesh,f:int32,lo:core.V3,hi:core.V3) {
+    lo.set(1e300,1e300,1e300); hi.set(-1e300,-1e300,-1e300);
+    for k in 0..3 {
+        const p=m.pt(m.tris.Get(3*f+k));
+        lo.set(Math.Min(lo.x,p.x),Math.Min(lo.y,p.y),Math.Min(lo.z,p.z));
+        hi.set(Math.Max(hi.x,p.x),Math.Max(hi.y,p.y),Math.Max(hi.z,p.z));
+    }
+}
+
+fn box_hit(a:core.V3,b:core.V3,c:core.V3,d:core.V3) -> bool {
+    return a.x<=d.x && b.x>=c.x && a.y<=d.y && b.y>=c.y && a.z<=d.z && b.z>=c.z;
+}
+
+fn pair_key(a:string,b:string) -> string {
+    if (a<=b) { return a+"|"+b; }
+    return b+"|"+a;
+}
+
+fn part_names(d:doc.Document) -> List<string> {
+    const names:List<string> = List.New();
+    for i in 0..d.parts.Len() { names.Push(d.parts.Get(i).name); }
+    return names;
+}
+
+// Scan posed part pairs across the sampled take. The optional spec accepts
+// {"pairs":[["garment","body"]],"limit":N}; omit pairs to check every pair.
+pub fn scan(d:doc.Document,spec:json,step:int32,limit:int32) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.equip-check/1"));
+    if (step<1 || step>3600 || limit<1 || limit>2000000) {
+        Json.Set(out,"error",Json.FromString("step must be 1..3600 and limit 1..2000000"));
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"passed",Json.FromBool(false)); return out;
+    }
+    const plan=read(d);
+    if (plan.error!="") { Json.Set(out,"error",Json.FromString(plan.error)); Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"passed",Json.FromBool(false)); return out; }
+    const names=part_names(d);
+    const pairs:List<string> = List.New();
+    if (Json.Has(spec,"pairs")) {
+        const rows=Json.Get(spec,"pairs");
+        if (Json.Type(rows)!="array" || Json.Len(rows)>4096) {
+            Json.Set(out,"error",Json.FromString("expected up to 4096 part pairs")); Json.Set(out,"ok",Json.FromBool(false)); return out;
+        }
+        for i in 0..Json.Len(rows) {
+            const r=j.row(rows,i);
+            if (Json.Type(r)!="array" || Json.Len(r)!=2) { Json.Set(out,"error",Json.FromString("invalid part pair")); Json.Set(out,"ok",Json.FromBool(false)); return out; }
+            const a=Json.AsString(j.row(r,0)); const b=Json.AsString(j.row(r,1));
+            if (a==b || !names.Contains(a) || !names.Contains(b)) { Json.Set(out,"error",Json.FromString("unknown or duplicate part pair: "+a+"/"+b)); Json.Set(out,"ok",Json.FromBool(false)); return out; }
+            const key=pair_key(a,b); if (!pairs.Contains(key)) { pairs.Push(key); }
+        }
+    } else {
+        for i in 0..names.Len() {
+            for k in i+1..names.Len() { pairs.Push(pair_key(names.Get(i),names.Get(k))); }
+        }
+    }
+    const indices:List<int32> = List.New();
+    for p in 0..pairs.Len() {
+        const split=pairs.Get(p).Split("|");
+        indices.Push(j.part_index(d.parts,split.Get(0))); indices.Push(j.part_index(d.parts,split.Get(1)));
+    }
+    const frames=Json.Array(); const cols=Json.Array();
+    const alo=core.v3(0,0,0); const ahi=core.v3(0,0,0);
+    const blo=core.v3(0,0,0); const bhi=core.v3(0,0,0);
+    const witness=core.v3(0,0,0);
+    var tested:int64=0; var total=0; var worst_hits=0; var worst_frame=-1; var worst_pair="";
+    var checked=0;
+    var f=0;
+    while (f<=d.frames()) {
+        const posed=posed(d,f);
+        var frame_hits=0;
+        for p in 0..indices.Len()/2 {
+            var pair_hits=0;
+            const a=posed.Get(indices.Get(2*p)); const b=posed.Get(indices.Get(2*p+1));
+            for fa in 0..a.tcount() {
+                face_box(a,fa,alo,ahi);
+                for fb in 0..b.tcount() {
+                    tested+=1;
+                    if (tested>limit as int64) {
+                        Json.Set(out,"error",Json.FromString("triangle-pair limit exceeded"));
+                        Json.Set(out,"pairs_tested",Json.FromI64(tested)); Json.Set(out,"ok",Json.FromBool(false)); return out;
+                    }
+                    face_box(b,fb,blo,bhi);
+                    if (!box_hit(alo,ahi,blo,bhi)) { continue; }
+                    if (!collision.tri_tri(a,fa,b,fb,witness)) { continue; }
+                    frame_hits+=1; pair_hits+=1; total+=1;
+                    if (Json.Len(cols)<256) {
+                        const row=Json.Object();
+                        Json.Set(row,"frame",j.idx(f));
+                        Json.Set(row,"part_a",Json.FromString(a.name)); Json.Set(row,"part_b",Json.FromString(b.name));
+                        Json.Set(row,"face_a",j.idx(fa)); Json.Set(row,"face_b",j.idx(fb));
+                        Json.Set(row,"point",j.xyz(witness));
+                        Json.Push(cols,row);
+                    }
+                }
+            }
+            if (pair_hits>0 && frame_hits>worst_hits) { worst_pair=pairs.Get(p); }
+        }
+        if (frame_hits>0) {
+            const count=Json.Object(); Json.Set(count,"frame",j.idx(f)); Json.Set(count,"hits",j.idx(frame_hits));
+            Json.Push(frames,count);
+            if (frame_hits>worst_hits) {
+                worst_hits=frame_hits; worst_frame=f;
+            }
+        }
+        checked+=1;
+        if (f==d.frames()) { break; }
+        f+=step; if (f>d.frames()) { f=d.frames(); }
+    }
+    Json.Set(out,"frames_checked",j.idx(checked)); Json.Set(out,"pairs",j.idx(pairs.Len()));
+    Json.Set(out,"pairs_tested",Json.FromI64(tested)); Json.Set(out,"hits",j.idx(total));
+    Json.Set(out,"worst_frame",j.idx(worst_frame)); Json.Set(out,"worst_hits",j.idx(worst_hits));
+    Json.Set(out,"worst_pair",Json.FromString(worst_pair));
+    Json.Set(out,"per_frame",frames); Json.Set(out,"collisions",cols);
+    Json.Set(out,"passed",Json.FromBool(total==0)); Json.Set(out,"ok",Json.FromBool(true));
+    return out;
+}
+
+pub class PoseState {
+    parts:List<core.Mesh>; weights:List<List<rig.Weight>>;
+}
+
+// GPU/CPU desktop playback path: update rigid weight rows for the active
+// socket state at a frame and return bind-aligned rest meshes. Callers pass
+// the same returned meshes to GameSkin's GPU packet packer and the CPU pose.
+pub fn transport_pose(r:rig.Rig,events:json,anchors:json,parts:List<core.Mesh>,
+                      weights:List<List<rig.Weight>>,frame:int32,scale:float64) -> PoseState {
+    const result=new PoseState {parts:List.New(),weights:List.New()};
+    for i in 0..parts.Len() { result.parts.Push(parts.Get(i).clone()); }
+    for i in 0..weights.Len() {
+        const rows:List<rig.Weight> = List.New();
+        for k in 0..weights.Get(i).Len() { rows.Push(weights.Get(i).Get(k).clone()); }
+        result.weights.Push(rows);
+    }
+    if (Json.Type(events)!="object" || Json.Len(Json.Get(events,"tracks"))==0 || parts.Len()!=weights.Len()) { return result; }
+    const anchor_eval=sockets.evaluate(r,anchors,sockets.rest_worlds(r),scale);
+    const rest_rows=Json.Get(anchor_eval,"anchors");
+    const tracks=Json.Get(events,"tracks");
+    for i in 0..Json.Len(tracks) {
+        const row=j.row(tracks,i); const part=j.text(row,"part");
+        const idx=j.part_index(parts,part);
+        if (idx<0 || idx>=weights.Len()) { continue; }
+        const states=Json.Get(row,"states"); const evs=Json.Get(row,"events");
+        if (Json.Type(states)!="object" || Json.Type(evs)!="array" || Json.Len(evs)==0) { continue; }
+        var active=-1; var first=-1;
+        for k in 0..Json.Len(evs) {
+            const e=j.row(evs,k);
+            if (first<0) { first=k; }
+            if (j.get_int(e,"frame",0)<=frame) { active=k; }
+        }
+        if (active<0) { active=0; }
+        const state=j.text(j.row(evs,active),"state");
+        const ref_state=j.text(j.row(evs,first),"state");
+        if (!Json.Has(states,state) || !Json.Has(states,ref_state)) { continue; }
+        const target_name=j.text(states,state); const ref_name=j.text(states,ref_state);
+        const target=resolve_anchor_target(r,rest_rows,target_name);
+        const reference=resolve_anchor_target(r,rest_rows,ref_name);
+        if (target.error!="" || reference.error!="") { continue; }
+        const align=mat_mul(target.rest,mat_inv(reference.rest));
+        const moved=core.v3(0,0,0);
+        const mesh=result.parts.Get(idx);
+        for v in 0..mesh.vcount() {
+            mat_point(align,mesh.pt(v),moved);
+            mesh.set_pt(v,moved);
+        }
+        result.parts.Set(idx,mesh);
+        var owner=target.bone;
+        if (target.anchor!="") {
+            owner=anchor_bone_of(anchors,target.anchor);
+        }
+        const bi=r.index_of(owner);
+        if (bi<0) { continue; }
+        const rows:List<rig.Weight> = List.New();
+        for v in 0..result.parts.Get(idx).vcount() { rows.Push(rig.one(bi)); }
+        result.weights.Set(idx,rows);
+    }
+    return result;
+}
+
+fn anchor_bone_of(anchors:json,name:string) -> string {
+    const list=Json.Get(anchors,"anchors");
+    if (Json.Type(list)!="array") { return ""; }
+    for i in 0..Json.Len(list) {
+        const row=j.row(list,i);
+        if (j.text(row,"name")==name) { return j.text(row,"bone"); }
+    }
+    return "";
+}
+
+fn resolve_anchor_target(r:rig.Rig,rest_rows:json,name:string) -> Target {
+    const bi=r.index_of(name);
+    if (bi>=0) { return new Target {bone:name,anchor:"",rest:rest_bone(r,bi),error:""}; }
+    const m=find_anchor(rest_rows,name);
+    if (m.Len()==16) { return new Target {bone:"",anchor:name,rest:m,error:""}; }
+    return new Target {bone:"",anchor:"",rest:List.New(),error:"unknown bone or socket anchor: "+name};
+}
+
+// Persist canonical socket anchors into the rigJoints link on a transaction.
+pub fn apply_anchors(d:doc.Document,op:json) -> string {
+    const bad=j.fields(op,"op anchors");
+    if (bad!="") { return "equip.anchors: unexpected field "+bad; }
+    if (!d.bound()) { return "equip anchors require an authored binding"; }
+    return sockets.save(d,Json.Get(op,"anchors"));
+}
+
+// Parse and canonicalize an equip.events edit op for the Agent transaction.
+pub fn apply_edit(d:doc.Document,op:json) -> string {
+    const bad=j.fields(op,"op action tracks");
+    if (bad!="") { return "equip.events: unexpected field "+bad; }
+    const action=j.text(op,"action");
+    const next=Json.Object();
+    Json.Set(next,"schema",Json.FromString("vbuilder.equip-events/1"));
+    if (action=="clear") {
+        if (Json.Has(op,"tracks")) { return "equip.events clear does not accept tracks"; }
+        Json.Set(next,"tracks",Json.Array());
+        d.set_link("equipEvents",next);
+        return validate(d);
+    }
+    if (action!="set") { return "expected equip.events action set or clear"; }
+    const tracks=Json.Get(op,"tracks");
+    if (Json.Type(tracks)!="array") { return "equip.events: expected tracks array"; }
+    Json.Set(next,"tracks",tracks);
+    d.set_link("equipEvents",next);
+    const why=validate(d);
+    if (why!="") { d.set_link("equipEvents",Json.Object()); return why; }
+    return "";
+}

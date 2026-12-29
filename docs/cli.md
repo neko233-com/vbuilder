@@ -859,4 +859,15 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `studio props probe STATE.json SELECTION.json PROPERTIES.json [UNITS.json]` | Multi-selection property probe with mixed values and unit conversion. |
 | `studio props apply STATE.json REQUEST.json` | All-or-nothing multi-selection absolute/relative/reset/copy property transaction. |
 
+### Event-driven equipment sockets
+
+`vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
+`vbuilder.equip-events/1` tracks stored on the project manifest. `timeline` lists contiguous
+state segments and switches; `anchors` lists canonical socket anchors; `eval` reports one
+frame's active state, bounds and pose checksum; `check` scans posed part pairs across the take
+for triangle intersections and reports the worst frame and pair; `export` writes one verified,
+revision-pinned segment GLB per state combination plus a `vbuilder.equip-delivery/1` manifest
+mapping frame ranges, active states, targets and owner bones. See
+[event-driven equipment sockets](equip-events.md).
+
 Run `studio ops --json` or `studio ops query <term>` to discover these operations through the unified registry; they are also exposed as `cli` and `menu` channels in `vbuilder.operations/1`.

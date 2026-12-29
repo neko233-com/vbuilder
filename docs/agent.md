@@ -194,12 +194,14 @@ The nested weight operation inherits the part and captures the changed rows as t
 
 Use `action:"set"` with a name and `opacity` (0 mutes, 1 fully applies), a zero-based `index` (bottom first), or both. Use `remove` with a name to drop one layer. Removing the last layer restores the base. Use `flatten` without a name to keep the evaluated result and discard the stack in the new revision. A change affecting a locked row fails. Flatten before editing weights directly, renaming palette bones or changing topology. Existing bindings and GLB exports carry evaluated weights.
 
-For rigid equipment already aligned to the skeleton in the bind pose, bind the part to the back and add a hand layer. Set its opacity to 0 to stow it or 1 to equip it. This changes the attachment for the entire take. Each exported GLB contains one evaluated state. An event marker alone does not switch the binding during playback.
+For rigid equipment already aligned to the skeleton in the bind pose, bind the part to the back and add a hand layer. Set its opacity to 0 to stow it or 1 to equip it. This changes the attachment for the entire take. Each exported GLB contains one evaluated state.
 
 ```json
 {"op":"skin.layer","part":"bar","action":"add","name":"held",
  "edit":{"op":"skin.set","all":true,"weights":["right_hand",1]}}
 ```
+
+To switch sockets **during** playback (for example stow on the back at frame 0, draw in the right hand at frame 8, stow again at frame 18), author `equip.anchors` and `equip.events` in a normal transaction. Unlike a static weight layer, events evaluate per frame in desktop playback, headless viewport rendering and `equip check`, and `equip export` delivers one verified GLB per state segment plus the frame-range manifest. See [event-driven equipment sockets](equip-events.md).
 
 ## Bake graph factors
 
