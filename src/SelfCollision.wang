@@ -3,6 +3,7 @@
 // seams do not report noise; callers can request include_shared.
 import "Core.wang" as core;
 import "EditJson.wang" as j;
+import "TriangleSweep.wang" as motion;
 
 pub class Hit {
     pairs:List<int32>; points:List<core.V3>; samples:List<int32>; pairs_tested:int64; error:string;
@@ -47,7 +48,19 @@ fn point_in_tri(p:core.V3,a:core.V3,b:core.V3,c:core.V3) -> bool {
     return !((c1 < -1e-12 || c2 < -1e-12 || c3 < -1e-12) && (c1 > 1e-12 || c2 > 1e-12 || c3 > 1e-12));
 }
 
-// Returns intersection t on a->b for first hit, or -1.
+// Coplanar triangles can cross with no vertex inside the opposite face.
+fn edge_hit(a:core.V3,b:core.V3,p:core.V3,q:core.V3,out:core.V3) -> bool {
+    const x=core.vSub(b,a); const y=core.vSub(q,p);
+    const axis=core.vCross(x,y); const denom=core.vDot(axis,axis);
+    if (denom<=1e-26*core.vDot(x,x)*core.vDot(y,y)) { return false; }
+    const offset=core.vSub(p,a);
+    const u=core.vDot(core.vCross(offset,y),axis)/denom;
+    const v=core.vDot(core.vCross(offset,x),axis)/denom;
+    if (u< -1e-10 || u>1.0+1e-10 || v< -1e-10 || v>1.0+1e-10) { return false; }
+    const first=core.vLerp(a,b,u); const other=core.vLerp(p,q,v);
+    if (core.vLen(core.vSub(first,other))>1e-9*Math.Max(core.vLen(x),core.vLen(y))) { return false; }
+    out.set(first.x,first.y,first.z); return true;
+}
 pub fn tri_tri(a:core.Mesh,f:int32,b:core.Mesh,h:int32,out:core.V3) -> bool {
     for k in 0..3 {
         const p=pt(a,f,k); const q=pt(a,f,(k+1)%3);
@@ -70,6 +83,11 @@ pub fn tri_tri(a:core.Mesh,f:int32,b:core.Mesh,h:int32,out:core.V3) -> bool {
     if (point_in_tri(p0,u0,v0,w0)) { out.set(p0.x,p0.y,p0.z); return true; }
     if (point_in_tri(q0,u0,v0,w0)) { out.set(q0.x,q0.y,q0.z); return true; }
     if (point_in_tri(r0,u0,v0,w0)) { out.set(r0.x,r0.y,r0.z); return true; }
+    for k in 0..3 {
+        for n in 0..3 {
+            if (edge_hit(pt(a,f,k),pt(a,f,(k+1)%3),pt(b,h,n),pt(b,h,(n+1)%3),out)) { return true; }
+        }
+    }
     return false;
 }
 
@@ -83,7 +101,11 @@ fn shares_vertex(m:core.Mesh,a:int32,b:int32) -> bool {
 }
 
 fn valid_mesh(m:core.Mesh) -> bool {
-    if (m.tcount()<1) { return false; }
+    if (m.tcount()<1 || m.tris.Len()%3!=0 || m.y.Len()!=m.vcount() || m.z.Len()!=m.vcount()) { return false; }
+    for i in 0..m.tris.Len() {
+        const id=m.tris.Get(i);
+        if (id<0 || id>=m.vcount()) { return false; }
+    }
     for i in 0..m.tcount() {
         if (core.vLen(m.fnormal(i))<0.5) { return false; }
     }
@@ -134,8 +156,69 @@ fn lerp_mesh(a:core.Mesh,b:core.Mesh,t:float64) -> core.Mesh {
     return m;
 }
 
-// Linear-morph swept self collision over consecutive mesh samples. substeps is
-// the number of intermediate fractions between frames (1 means only endpoints).
+fn bounds_over_time(a:core.Mesh,b:core.Mesh,f:int32,lo:core.V3,hi:core.V3) {
+    aabb(a,f,lo,hi);
+    for i in 0..3 {
+        const p=pt(b,f,i);
+        lo.set(Math.Min(lo.x,p.x),Math.Min(lo.y,p.y),Math.Min(lo.z,p.z));
+        hi.set(Math.Max(hi.x,p.x),Math.Max(hi.y,p.y),Math.Max(hi.z,p.z));
+    }
+}
+
+fn contact_time(a:core.Mesh,b:core.Mesh,f:int32,h:int32,witness:core.V3) -> float64 {
+    const pos:List<core.V3> = List.New(); const vel:List<core.V3> = List.New();
+    var moves=false;
+    for face in [f,h] {
+        for i in 0..3 {
+            const p=pt(a,face,i); const v=core.vSub(pt(b,face,i),p);
+            pos.Push(p); vel.Push(v);
+            if (core.vLen(core.vSub(v,vel.Get(0)))>0) { moves=true; }
+        }
+    }
+    if (!moves) { return 1; }
+    const times=motion.candidates(pos,vel);
+    if (times.Len()==0) { return 1; }
+    const m=core.new_mesh("");
+    for k in 0..6 { m.add_vert(0,0,0); }
+    m.add_tri(0,1,2); m.add_tri(3,4,5);
+    var earliest=1.0;
+    for k in 0..times.Len() {
+        const t=times.Get(k); if (t>=earliest) { continue; }
+        for i in 0..6 { m.set_pt(i,core.vAdd(pos.Get(i),core.vMul(vel.Get(i),t))); }
+        if (tri_tri(m,0,m,1,witness)) { earliest=t; }
+    }
+    return earliest;
+}
+
+// Both endpoint scans already checked the same topology and pair budget.
+// Record one witness for an interval that otherwise would have passed.
+fn missed_contact(a:core.Mesh,b:core.Mesh,frame:int32,steps:int32,cols:json) -> int64 {
+    const lo=core.v3(0,0,0); const hi=core.v3(0,0,0);
+    const low=core.v3(0,0,0); const high=core.v3(0,0,0);
+    const witness=core.v3(0,0,0); var count:int64=0;
+    for f in 0..a.tcount() {
+        bounds_over_time(a,b,f,lo,hi);
+        for h in f+1..a.tcount() {
+            if (shares_vertex(a,f,h)) { continue; }
+            count+=1; bounds_over_time(a,b,h,low,high);
+            if (!boxes_hit(lo,hi,low,high)) { continue; }
+            const t=contact_time(a,b,f,h,witness);
+            if (t>=1) { continue; }
+            const row=Json.Object(); const pairs=Json.Array(); const pair=Json.Object();
+            Json.Set(pair,"face",j.idx(f)); Json.Set(pair,"other_face",j.idx(h));
+            Json.Set(pair,"point",j.xyz(witness)); Json.Push(pairs,pair);
+            const step=Math.Floor(t*(steps as float64));
+            Json.Set(row,"frame",j.idx(frame)); Json.Set(row,"substep",j.idx(step as int32));
+            Json.Set(row,"fraction",Json.FromF64(t)); Json.Set(row,"count",j.idx(1));
+            Json.Set(row,"pairs",pairs); Json.Push(cols,row);
+            return count;
+        }
+    }
+    return count;
+}
+
+// 0 and 1 inspect just the supplied frames. From two subdivisions on,
+// keep the regular samples and check any apparently clear interval.
 pub fn sweep(frames:List<core.Mesh>,substeps:int32,limit:int32) -> json {
     const out=Json.Object();
     Json.Set(out,"schema",Json.FromString("vbuilder.self-collision/1"));
@@ -143,12 +226,17 @@ pub fn sweep(frames:List<core.Mesh>,substeps:int32,limit:int32) -> json {
     if (frames.Len()<1 || frames.Len()>4096) { Json.Set(out,"error",Json.FromString("expected 1..4096 frames")); return out; }
     if (substeps<0 || substeps>64) { Json.Set(out,"error",Json.FromString("substeps must be 0..64")); return out; }
     if (limit<1 || limit>2000000) { Json.Set(out,"error",Json.FromString("limit must be 1..2000000")); return out; }
-    const base=frames.Get(0).vcount();
+    const reference=frames.Get(0);
     for i in 0..frames.Len() {
         if (!valid_mesh(frames.Get(i))) { Json.Set(out,"error",Json.FromString("invalid or empty mesh at frame "+ToString(i))); return out; }
-        if (frames.Get(i).vcount()!=base) { Json.Set(out,"error",Json.FromString("frame topology differs at "+ToString(i))); return out; }
+        const m=frames.Get(i);
+        if (m.vcount()!=reference.vcount() || m.tris.Len()!=reference.tris.Len()) { Json.Set(out,"error",Json.FromString("frame topology differs at "+ToString(i))); return out; }
+        for k in 0..m.tris.Len() {
+            if (m.tris.Get(k)!=reference.tris.Get(k)) { Json.Set(out,"error",Json.FromString("frame topology differs at "+ToString(i))); return out; }
+        }
     }
     const cols=Json.Array(); var total=0; var tested:int64=0;
+    var prior_count=0;
     for f in 0..frames.Len() {
         const current=frames.Get(f);
         const hit=scan(current,limit,false); tested+=hit.pairs_tested;
@@ -158,7 +246,8 @@ pub fn sweep(frames:List<core.Mesh>,substeps:int32,limit:int32) -> json {
             const row=Json.Object(); Json.Set(row,"frame",j.idx(f)); Json.Set(row,"substep",j.idx(0));
             Json.Set(row,"count",j.idx(count)); Json.Set(row,"pairs",hits_json(hit,64)); Json.Push(cols,row);
         }
-        if (f==0) { continue; }
+        if (f==0) { prior_count=count; continue; }
+        const initial=total;
         const prev=frames.Get(f-1);
         for s in 1..substeps {
             const t=s as float64/(substeps as float64);
@@ -172,6 +261,12 @@ pub fn sweep(frames:List<core.Mesh>,substeps:int32,limit:int32) -> json {
                 Json.Set(row,"pairs",hits_json(mh,64)); Json.Push(cols,row);
             }
         }
+        if (substeps>=2 && count==0 && prior_count==0 && total==initial) {
+            const before=Json.Len(cols);
+            tested+=missed_contact(prev,current,f,substeps,cols);
+            total+=Json.Len(cols)-before;
+        }
+        prior_count=count;
     }
     Json.Set(out,"frames",j.idx(frames.Len())); Json.Set(out,"substeps",j.idx(substeps));
     Json.Set(out,"pairs_tested",Json.FromI64(tested)); Json.Set(out,"hits",j.idx(total));
