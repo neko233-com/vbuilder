@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param([string]$WangExe, [switch]$Optional)
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 if (!$WangExe) { $WangExe = $env:WANG_EXE }
 if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
 if ($WangExe) {

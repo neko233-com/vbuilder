@@ -6,6 +6,7 @@ param(
     [string]$BlackEngineRoot = (Join-Path $PSScriptRoot '../../BlackEngine')
 )
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 if (!$ReviewedFixture) { throw 'Only run this multi-frame engine regression on an art-reviewed fixture (-ReviewedFixture).' }
 if (!$IsWindows -and !$IsMacOS) { throw 'Use Windows x64 or macOS arm64.' }
 $ext = if ($IsWindows) { '.exe' } else { '' }

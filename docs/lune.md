@@ -4,7 +4,7 @@
 
 **固定演示角色：成年领航员露弥。** 无参数桌面、角色预设、[示例工程](../examples/game.vproject)、动作库和引擎交接测试均以同一角色为基线。继续迭代拓扑、布料、表情或渲染时保留身份与比例，除非用户明确要求换角。旧角色脚本只留作兼容性测试。Q 版只在用户主动选择时打开。
 
-![从烘焙 GLB 读回的露弥，待机脸部、正面和行走背面](../demo/screenshots/lune.png)
+![从烘焙 GLB 读回的露弥，待机脸部、正面和行走背面](../demo/screenshots/lune.jpg)
 
 [游戏模型](../demo/models/lune.glb) · [可编辑分层](../examples/characters/lune.vbuilder) · [Wang 生成器](../examples/characters/lune.wang) · [造型 Skill](../skills/anime-character/SKILL.md)
 

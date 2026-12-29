@@ -29,6 +29,7 @@ param(
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $exeExt = if ($IsWindows) { '.exe' } else { '' }

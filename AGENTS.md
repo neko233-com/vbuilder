@@ -39,14 +39,29 @@ plus PNG previews.
 
 ## Build and test commands
 
-Use the latest user-wide Wang toolchain on PATH for builds, tests, editor tooling and packaging.
-Install the compiler, matching host library and reference docs together when setting up Wang.
+Use the **latest user-wide formal Wang release on PATH** and the **latest published
+`wang-gui` release** for all builds, checks, tests, editor tooling, packaging and target
+validation. This is a hard requirement, not an optional upgrade:
+
+- Verify the compiler with `wang --version` and `wang update --list`; select the newest
+  stable formal release (currently `v1.0.10`, never older cached/preview builds for
+  ordinary work). Install the compiler, matching host library and reference docs together.
+- Verify the newest `wang-gui` tag with
+  `git ls-remote --tags https://github.com/neko233-com/wang-gui`, pin that tag and its
+  commit together in `wang.toml` and `wang.lock` (currently `v0.7.0` /
+  `946c36be976a566874c49dea9a332193668d8904`), and refresh both files on every upgrade.
+  Do not keep a stale `wang-gui` pin while upgrading Wang or vice versa.
+- After any toolchain or `wang-gui` upgrade re-run `wang check src/main.wang`,
+  `wang check src/gui.wang`, pure AOT CLI+GUI builds, `scripts/check-ownership.ps1`,
+  and a real desktop capture (GPU backend must report Metal on macOS arm64 or D3D12 on
+  Windows x64, not a silent CPU fallback). Do not relabel earlier receipts from older
+  versions as verified against the latest pair.
+
 On macOS use `~/.local/share/wang/versions/<version>`, the managed `current` link and
 `~/.local/bin/wang`. Keep build intermediates in `build/`. Never select a sibling checkout,
 debug binary or project-local compiler automatically. An explicit `-WangExe` or `WANG_EXE`
 pin takes priority and must fail if invalid. Resolve via `scripts/resolve-wang.ps1`.
-Use a stable Wang tag (v1.0.10 or newer). Check `wang --version` and `wang update --list`.
-See [platforms](docs/platforms.md).
+Use a stable Wang tag (v1.0.10 or newer). See [platforms](docs/platforms.md).
 
 ```powershell
 $w = & ./scripts/resolve-wang.ps1

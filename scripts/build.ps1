@@ -17,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $wang = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe

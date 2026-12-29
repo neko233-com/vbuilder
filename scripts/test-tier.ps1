@@ -21,6 +21,7 @@ param(
     [switch]$ReviewedFixture
 )
 $ErrorActionPreference='Stop'
+$env:CWANG = '0'
 $arch=[Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
 if (!(($IsWindows -and $arch -eq 'X64') -or ($IsMacOS -and $arch -eq 'Arm64'))) { throw 'Use Windows x64 or macOS arm64.' }
 if ($Tier -eq 'Engine' -and !$ReviewedFixture) { throw 'Engine requires explicit authorization for the reviewed character fixture (-ReviewedFixture).' }

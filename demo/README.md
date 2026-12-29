@@ -4,13 +4,13 @@
 
 [Animated glTF 2.0 GLB](models/lune.glb) · [Source layers](../examples/characters/lune.vbuilder) · [Project](../examples/game.vproject) · [Rebuild and inspect](../docs/lune.md)
 
-![Lune — generated from the exported GLB](screenshots/lune.png)
+![Lune — generated from the exported GLB](screenshots/lune.jpg)
 
 The permanent official character is full-size Lune. The GLB contains 56,420 triangles,
 32 material batches, a 25-joint skin and 128 animations. Source and output are original
 Wang geometry. The studio cel preview shader is not embedded in the PBR file.
 
-The built-in [curve tools](screenshots/curves.png), [sculpt brushes](screenshots/sculpt.png) and [shader graph](screenshots/nodes.png) are captured in Simplified Chinese. These are live editor views; the cable/chain source and a separate headless render recipe are in [examples](../examples/curve_studio.vbuilder).
+The built-in [curve tools](screenshots/curves.jpg), [sculpt brushes](screenshots/sculpt.jpg) and [shader graph](screenshots/nodes.jpg) are captured in Simplified Chinese. These are live editor views; the cable/chain source and a separate headless render recipe are in [examples](../examples/curve_studio.vbuilder).
 
 ```powershell
 & ./build/bin/vbuilder examples/curve_studio.vbuilder --lang zh-CN --workspace curves --capture build/curves.bmp
@@ -19,9 +19,9 @@ The built-in [curve tools](screenshots/curves.png), [sculpt brushes](screenshots
 ```
 
 Native Windows desktop captures (PNG, no external renderer). The floating rail, glass sheets and axis compass are part of the editor, not overlaid after capture:
-[Layout](screenshots/studio.png), [Axis handles](screenshots/handles.png),
-[First run](screenshots/preferences.png), [Game export](screenshots/game.png)
-and [Motion](screenshots/motion.png). Reproduce in English:
+[Layout](screenshots/studio.jpg), [Axis handles](screenshots/handles.jpg),
+[First run](screenshots/preferences.jpg), [Game export](screenshots/game.jpg)
+and [Motion](screenshots/motion.jpg). Reproduce in English:
 
 ```powershell
 $vb = './build/bin/vbuilder'
@@ -64,7 +64,7 @@ Metal/DX12 context required.
 - `models/level-blockout.glb` (~0.91 MB) — full terrain/level blockout scene.
 - `models/bracket.glb` (~0.15 MB) — boolean through-hole bracket.
 - `models/gear-spur.glb` (~0.03 MB) — parametric involute-style spur gear.
-- `models/hero-champion.glb` (~1.75 MB) — skinned champion: 42 meshes, 1 skin, 21 joints, **20 animation clips**.
+- `models/hero-champion.glb` (~3.05 MB) — freshly baked skinned champion: 42 meshes, 1 skin, 21 joints, **128 animation clips**.
 - `models/mixamo-named-hero.glb` (~1.75 MB) — the same champion with every joint renamed to Mixamo spelling (import test fixture).
 - `models/beastfolk-scout.glb` (~1.04 MB) — skinned beastfolk: 27 joints including `tail_01..03`, `left_ear`,
   `right_ear`, `jaw`, **20 animation clips** (secondary bones derived by retargeting).
@@ -77,6 +77,7 @@ All models below pass `vbuilder verify` (strict watertightness, finite coordinat
 Always pass `--scene` so every `part` in the script is exported (default exports only the last `part`).
 
 ```powershell
+$env:CWANG = 0
 pwsh -NoProfile -File scripts/build.ps1
 $vb = "./build/bin/vbuilder"
 & $vb verify examples/anime_character.vbuilder --scene --json
@@ -86,7 +87,7 @@ $vb = "./build/bin/vbuilder"
 & $vb eval examples/bracket.vbuilder --scene -o demo/models/bracket.glb
 & $vb eval examples/bracket.vbuilder --scene --render demo/screenshots/bracket-iso.png --view iso --size 1200x900
 
-# rigged characters: skinned GLB with 20 clips, plus a CPU-skinned pose frame
+# rigged characters: skinned GLB with 128 clips, plus a CPU-skinned pose frame
 & $vb anim bake examples/hero_champion.vbuilder --rig humanoid --anim all --scene -o demo/models/hero-champion.glb
 & $vb anim bake examples/beastfolk_scout.vbuilder --rig animal_humanoid --height 1700 --anim all --scene -o demo/models/beastfolk-scout.glb
 & $vb anim pose examples/hero_champion.vbuilder --anim attack --time 0.44 --view iso --size 700x900 --render demo/screenshots/hero-champion-attack.png
@@ -120,7 +121,7 @@ pwsh -NoProfile -File scripts/fetch-assets.ps1 -Json
 imported character can be inspected without a DCC tool. Reproduce:
 
 ```powershell
-& $vb anim preview demo/models/hero-champion.glb --anim walk --time 0.3 --view iso --size 700x900 --render demo/screenshots/hero-imported-walk.png
-& $vb anim preview demo/models/hero-champion.glb --view iso --size 700x900 --render demo/screenshots/hero-bind-pose.png
+& $vb anim preview demo/models/hero-champion.glb --anim walk --time 0.3 --view iso --size 700x900 --render build/hero-imported-walk.png
+& $vb anim preview demo/models/hero-champion.glb --view iso --size 700x900 --render build/hero-bind-pose.png
 & $vb anim inject demo/models/hero-champion.glb -o build/hero-rigged.glb --anim all --json
 ```

@@ -61,10 +61,12 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 - **Animation**: [timeline check/sample/key/bake/render](docs/timeline.md), masked strips, transitions, markers, [two-bone IK](docs/ik.md), undoable local key layers, GLB/glTF/BVH and single-frame-first preview. **Delivery**: [audit budgets and compare frames](docs/delivery.md).
 - Headless editor checks without model generation: `pwsh -NoProfile -File scripts/test-editor-core.ps1`.
 
-![Lune: GLB readback, idle portrait and walk](demo/screenshots/lune.png)
+![Lune: GLB readback, idle portrait and walk](demo/screenshots/lune.jpg)
 
 **Lune / Star Atlas** is the permanent full-size demo. [Animated GLB](demo/models/lune.glb) · [Editable scene](examples/characters/lune.vbuilder) · [Character guide](docs/lune.md) · [Modeling skill](skills/anime-character/SKILL.md).
 74 UV-mapped layers, 56,420 triangles, 25 joints, 128 baked clips. Use `--preset chibi` only to open the optional miniature.
+
+All embedded model and desktop images below are freshly rendered from the latest `CWANG=0` AOT bake of `demo/models/lune.glb`, `demo/models/hero-champion.glb` and `examples/level_blockout.vbuilder`, plus live Metal captures of the current `build/bin/vbuilder`; the historical fixtures in `demo/README.md` remain for regression only.
 
 Copy [skill-character-3d](skills/skill-character-3d/SKILL.md) into your project's `.agents/skills/` for [headless iteration](skills/skill-character-3d/references/loop.md). The default output is a compact report. A human can watch the same project in the optional editor while the agent checks and commits CLI patches.
 
@@ -79,18 +81,19 @@ Motion → Graph: choose a joint and axis, drag keys or gold tangent handles, th
 [Timeline graph tracks](docs/timeline.md) keep sparse per-axis keys, stepped holds and Bézier tangents in the same action file. Preview and export sample the same curves.
 Splitting a repeated strip preserves the source phase and the original fade, including on reversed playback.
 
-![Native layout](demo/screenshots/studio.png)
+![Native layout](demo/screenshots/studio.jpg)
 
 | Edit the path | Sculpt the mesh | Mix a material |
 |---|---|---|
-| ![Curve control cage](demo/screenshots/curves.png) | ![Sculpt workspace](demo/screenshots/sculpt.png) | ![Material wiring](demo/screenshots/nodes.png) |
+| ![Curve control cage](demo/screenshots/curves.jpg) | ![Sculpt workspace](demo/screenshots/sculpt.jpg) | ![Material wiring](demo/screenshots/nodes.jpg) |
 
 **macOS installation** Open `build/dist/VBuilder-<version>-macos-arm64.dmg` and drag `VBuilder.app` to Applications. The editor and CLI run without a compiler. The [build scripts](docs/platforms.md) use the global `wang` on PATH by default.
 
-Building from source requires [global Wang v1.0.10 or newer](docs/platforms.md) with `const` bindings and PascalCase annotations. Use `wang refactor migrate-syntax File.wang` to preview changes to older Wang code. Scene scripts (`.vbuilder`) still use `let`.
+Building from source requires [global Wang v1.0.10 or newer](docs/platforms.md) with `const` bindings and PascalCase annotations. Use `wang refactor migrate-syntax File.wang` to preview changes to older Wang code. Scene scripts (`.vbuilder`) still use `let`. All ordinary builds, checks, tests and packaging explicitly use `CWANG=0` (Wang-owned standalone native codegen/linking; no external C/C++ toolchain or SDK).
 
 ```powershell
 # PowerShell 7; set WANG_EXE to a verified Wang release compiler if needed
+$env:CWANG = 0
 pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder
 ./build/bin/vbuilder --anim run --time 0.33 --bones
@@ -99,7 +102,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json
 ```
 
-[Motion workspace screenshot](demo/screenshots/motion.png) · [Example project](examples/game.vproject)
+[Motion workspace screenshot](demo/screenshots/motion.jpg) · [Example project](examples/game.vproject)
 
 - **First launch**: Simplified Chinese by default. Press Tab for English, then 1–7 and Enter
   to choose vbuilder, Blender, Maya, 3ds Max, Cinema 4D, Unity or Unreal shortcuts.
@@ -117,7 +120,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 - Use `-CliOnly` for a headless build. No external DCC or scripting runtime is needed for ordinary
   editing and export. See the [desktop and CLI manual](docs/cli.md#7-desktop-editor).
 
-[Axis drag](demo/screenshots/handles.png) · [First run](demo/screenshots/preferences.png) · [JSON examples](examples/studio/)
+[Axis drag](demo/screenshots/handles.jpg) · [First run](demo/screenshots/preferences.jpg) · [JSON examples](examples/studio/)
 
 ## Showcase
 
@@ -126,7 +129,7 @@ Rendered directly by the built-in zero-GPU software rasterizer. Source scripts a
 
 | [Lune](examples/characters/lune.vbuilder) · Motion | Terrain blockout |
 |---|---|
-| ![Lune in Motion](demo/screenshots/motion.png) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
+| ![Lune in Motion](demo/screenshots/motion.jpg) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
 
 The earlier blockouts remain [regression fixtures](demo/README.md), not alternate lead characters.
 

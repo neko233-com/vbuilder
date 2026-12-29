@@ -24,6 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 $SkipGui = $SkipGui -or !$WithGui
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 

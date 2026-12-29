@@ -13,6 +13,7 @@ param(
     [switch]$SkipGui
 )
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 if (!$IsWindows -and !$IsMacOS) { throw 'Use Windows x64 or macOS arm64.' }
 
 $root = Split-Path -Parent $PSScriptRoot

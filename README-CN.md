@@ -55,7 +55,9 @@
 - [时间轴](docs/timeline.md)：非线性混合、骨骼遮罩、事件、可撤销的局部关键帧、[双骨 IK](docs/ik.md)、GLB/glTF/BVH 烘焙；[交付检查](docs/delivery.md) 支持 GLB 预算及像素差。
 - 纯工具验证：`pwsh -NoProfile -File scripts/test-editor-core.ps1`，不求值模型、不出图。
 
-![露弥：从 GLB 回读的待机近景、全身与行走背面](demo/screenshots/lune.png)
+![露弥：从 GLB 回读的待机近景、全身与行走背面](demo/screenshots/lune.jpg)
+
+下方嵌入的全部模型与桌面图片均由最新 `CWANG=0` 纯 AOT 构建的 `demo/models/lune.glb`、`demo/models/hero-champion.glb`、`examples/level_blockout.vbuilder` 重新烘焙渲染，以及当前 `build/bin/vbuilder` 的真实 Metal 桌面捕获生成；`demo/README.md` 中的旧图仅作回归夹具。
 
 官方演示固定为成年长身角色 **露弥 · 星图**。[动画 GLB](demo/models/lune.glb) · [分层源场景](examples/characters/lune.vbuilder) · [角色档案与复现](docs/lune.md) · [建模 Skill](skills/anime-character/SKILL.md)。
 74 个带 UV 的编辑层、56,420 个三角形、25 个关节、128 段烘焙动作。Q 版仅通过 `--preset chibi` 或手动选择打开。
@@ -73,18 +75,19 @@
 [时间轴曲线轨](docs/timeline.md)把各轴独立的关键帧、阶梯保持和贝塞尔手柄保存在同一个动作文件中。预览、导出共用同一套采样。
 切分循环片段时保留原播放相位和淡入淡出曲线，倒放也能连续衔接。
 
-![深色工作区与角色视图](demo/screenshots/studio.png)
+![深色工作区与角色视图](demo/screenshots/studio.jpg)
 
 | 曲线控制点 | 网格雕刻 | 材质节点 |
 |---|---|---|
-| ![曲线控制点](demo/screenshots/curves.png) | ![雕刻笔刷](demo/screenshots/sculpt.png) | ![材质接线](demo/screenshots/nodes.png) |
+| ![曲线控制点](demo/screenshots/curves.jpg) | ![雕刻笔刷](demo/screenshots/sculpt.jpg) | ![材质接线](demo/screenshots/nodes.jpg) |
 
 **macOS 安装** 打开 `build/dist/VBuilder-<版本>-macos-arm64.dmg`，将 `VBuilder.app` 拖到“应用程序”。[构建和验证安装包](docs/platforms.md#macos-安装包)时默认使用全局 `wang`。运行时无需编译器。
 
-源码构建需要[全局 Wang v1.0.10 或更高版本](docs/platforms.md)，支持 `const` 和 PascalCase 注解。用 `wang refactor migrate-syntax File.wang` 可预览旧 Wang 源码的迁移结果。场景脚本 `.vbuilder` 仍用 `let`。
+源码构建需要[全局 Wang v1.0.10 或更高版本](docs/platforms.md)，支持 `const` 和 PascalCase 注解。用 `wang refactor migrate-syntax File.wang` 可预览旧 Wang 源码的迁移结果。场景脚本 `.vbuilder` 仍用 `let`。所有常规构建、检查、测试与打包均显式使用 `CWANG=0`（Wang 自带独立原生代码生成/链接，不依赖外部 C/C++ 工具链或 SDK）。
 
 ```powershell
 # PowerShell 7；可用 WANG_EXE 指向已验证的 Wang Release 编译器
+$env:CWANG = 0
 pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder
 ./build/bin/vbuilder --anim run --time 0.33 --bones
@@ -93,13 +96,13 @@ pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json
 ```
 
-[骨骼动画工作区截图](demo/screenshots/motion.png) · [游戏资产示例工程](examples/game.vproject)
+[骨骼动画工作区截图](demo/screenshots/motion.jpg) · [游戏资产示例工程](examples/game.vproject)
 
 - **首次启动**：默认简体中文，Tab 可切换 English，按 1–7 选键位后回车。内置 vbuilder、Blender、Maya、3ds Max、Cinema 4D、Unity、Unreal 常用操作子集，随时可在设置（Ctrl+,）切换。
 - **布局**：可搜索、复制、添加物体。拖动 X/Y/Z 手柄预览变换，Ctrl 吸附、Shift 微调，Esc 取消，松开仅生成一次可撤销的编辑。
 - **动画**：载入角色后可筛选 **128 段程序化动作**，点击播放、时间轴拖动、逐帧查看。可烘焙当前 GLB、glTF + BIN、纯动作 BVH，或烘焙完整 GLB 后回读验证。
 - **游戏导出**：支持 BlackEngine、Unity、UE5、Godot、glTF 预设和资产清单。静态网格另支持 ASCII FBX、DAE、USDA、OBJ、STL、PLY。
-- **数据扩展**：用 JSON 扩展界面语言、键位与人形动作，支持安装、热加载、删除。[中文操作手册](docs/studio.md) · [示例包](examples/studio/) · [首次使用](demo/screenshots/preferences.png) · [视口手柄](demo/screenshots/handles.png)
+- **数据扩展**：用 JSON 扩展界面语言、键位与人形动作，支持安装、热加载、删除。[中文操作手册](docs/studio.md) · [示例包](examples/studio/) · [首次使用](demo/screenshots/preferences.jpg) · [视口手柄](demo/screenshots/handles.jpg)
 - **Script**：编辑 `.vbuilder` 场景数据。**自动保存默认开启**，停止编辑 1.2 秒后保存。
   语法错误或磁盘冲突时写入 `build/recovery/` 草稿。工程为 `.vproject` JSON，打开工程不会执行代码。
   生成器和扩展使用 `.wang`，仅运行可信来源。
@@ -111,7 +114,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 | 露弥的动作工作区 | 地编沙盘 |
 |---|---|
-| ![露弥待机](demo/screenshots/motion.png) | ![地编沙盘斜视图](demo/screenshots/level-iso.jpg) |
+| ![露弥待机](demo/screenshots/motion.jpg) | ![地编沙盘斜视图](demo/screenshots/level-iso.jpg) |
 
 旧造型仅用作[兼容测试样本](demo/README.md)，不替代正式演示。
 
