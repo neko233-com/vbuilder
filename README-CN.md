@@ -3,8 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
-角色制作可用[桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)调整权重、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场](docs/cli.md#secondary-motion)。
-关卡支持[嵌套模块、门窗替换和已放置批次的变体重载](docs/game-assets.md#nested-modules)。
+角色制作可用[桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)调整权重、[按事件切换挂点与服装显隐](docs/equip-events.md)、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场与连续碰撞响应](docs/cli.md#secondary-motion)。动画支持[多对象控制器空间与相机联动时间轴](docs/scene-timeline.md)，并可用 `vbuilder gpu audit` 核对[真实 GPU 后端与蒙皮一致性](docs/gpu-audit.md)。
+关卡支持[嵌套模块、门窗替换和共享柱/板归属拆分后的独立实例重载](docs/game-assets.md#nested-modules)。
 材质支持[按 UDIM 格绑定图片、跨格绘制和逐像素节点烘焙](docs/texture-tools.md#udim)，桌面和命令行都能输出 PNG。
 
 **[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯和整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。

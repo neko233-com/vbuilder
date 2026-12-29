@@ -5,7 +5,7 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
-Try [editable weight layers](docs/agent.md#weight-layers), [joint-axis correction](docs/cli.md#joint-mapping), [wind guides on an existing mesh](docs/cli.md#secondary-motion) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
+Try [editable weight layers](docs/agent.md#weight-layers), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth collision response](docs/cli.md#secondary-motion), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
 For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
 
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
