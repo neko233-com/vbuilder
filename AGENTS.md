@@ -160,6 +160,13 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 
 ## Wang language and ownership gotchas (battle-tested)
 
+- **Module-level type declarations only**: Declare every `class`, `struct`, `interface` and
+  `enum` at module top level. Never declare an inner type inside a class, method, function,
+  closure or local block. A field may reference a separately declared top-level type only
+  within the checked ownership/lifetime contract; this is composition, not an inner type
+  declaration, and must not create unchecked self-references, aliases or dangling graphs.
+  Follow the canonical [Wang language design and code guide](https://github.com/neko233-com/wang-mig/blob/main/docs/style-guide.md);
+  do not invent syntax or bypass compiler rejection.
 - **No GC**: Wang has no garbage collector. Do not introduce inner/nested class instances,
   hidden closures, or long-lived references into short-lived owner graphs; they create
   dangling pointers and native AOT crashes. Keep classes top-level with explicit single-owner
