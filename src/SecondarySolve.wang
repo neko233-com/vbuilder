@@ -83,6 +83,27 @@ pub class Link {
     }
 }
 
+// Signed clearance between a point and a linearly tapered capsule spine.
+// Negative means penetration; used for continuous time-of-impact search.
+fn taper_gap(p:c.V3,a:c.V3,b:c.V3,ra:float64,rb:float64,r:float64) -> float64 {
+    const ux=b.x-a.x; const uy=b.y-a.y; const uz=b.z-a.z;
+    var x=p.x-a.x; var y=p.y-a.y; var z=p.z-a.z;
+    const l2=norm2(ux,uy,uz); const dr=rb-ra; const base=ra+r;
+    const broad=Math.Max(ra,rb)+r;
+    if (z<Math.Min(0,uz)-broad || z>Math.Max(0,uz)+broad ||
+        x<Math.Min(0,ux)-broad || x>Math.Max(0,ux)+broad ||
+        y<Math.Min(0,uy)-broad || y>Math.Max(0,uy)+broad) { return broad; }
+    const div=l2-dr*dr; var t=0.0;
+    if (div>1e-14 && l2>1e-14) {
+        const u=(x*ux+y*uy+z*uz)/l2;
+        const radial2=norm2(x-ux*u,y-uy*u,z-uz*u);
+        t=clamp(u+dr*Math.Sqrt(radial2/(l2*div)));
+    }
+    else if (dr>0) { t=1; }
+    x-=ux*t; y-=uy*t; z-=uz*t;
+    return Math.Sqrt(norm2(x,y,z))-(base+t*dr);
+}
+
 pub class Capsule {
     a:c.V3; b:c.V3; old_a:c.V3; old_b:c.V3; ra:float64; rb:float64; started:bool;
     lower:c.V3; upper:c.V3;
@@ -144,6 +165,17 @@ pub class Capsule {
         }
         return depth;
     }
+    // Evaluate the same tapered contact against the capsule at an interpolated
+    // time within the current substep, preserving the start-of-step motion for
+    // friction while resolving at the exact time of impact.
+    pub fn contact_at(q:Point,resolve:bool,friction:float64,at:float64) -> float64 {
+        const sa=self.a; const sb=self.b;
+        self.a.set(self.old_a.x+(sa.x-self.old_a.x)*at,self.old_a.y+(sa.y-self.old_a.y)*at,self.old_a.z+(sa.z-self.old_a.z)*at);
+        self.b.set(self.old_b.x+(sb.x-self.old_b.x)*at,self.old_b.y+(sb.y-self.old_b.y)*at,self.old_b.z+(sb.z-self.old_b.z)*at);
+        const depth=self.contact(q,resolve,friction);
+        self.a.set(sa.x,sa.y,sa.z); self.b.set(sb.x,sb.y,sb.z);
+        return depth;
+    }
 }
 
 fn separate(a:Point,b:Point,resolve:bool) -> float64 {
@@ -170,6 +202,7 @@ pub class World {
     points:List<Point>; links:List<Link>; bodies:List<Capsule>; air:Air;
     order:List<int32>; widest:float64; floor_z:float64; gravity:float64; damping:float64;
     iterations:int32; self_contact:bool; friction:float64; contacts:int64; pairs:int64; steps:int64;
+    ccd:int64; ccd_peak:float64;
     local_wind:c.V3;
     pub fn configure(wind:c.V3,gust:float64,gravity:float64,damping:float64,friction:float64,floor:float64,iterations:int32,collide:bool) {
         self.air.velocity.set(wind.x,wind.y,wind.z); self.air.gust=gust;
@@ -310,6 +343,81 @@ pub class World {
     pub fn relax(dt:float64) {
         if (dt>0) { self.project(1/(dt*dt),self.iterations); }
     }
+    // Time-of-impact response for linearly moving cloth points and body
+    // capsules within one substep. A crossing is bisected, the point is
+    // projected out at the exact impact time, and its remaining relative
+    // motion continues from that surface instead of tunneling through.
+    pub fn continuous_contacts(resolve:bool,friction:float64) -> float64 {
+        var peak=0.0;
+        const list=self.points; const bodies=self.bodies;
+        const slices=8;
+        for i in 0..list.Len() {
+            const q=list.Get(i); if (q.inv==0) { continue; }
+            const start=copy(q.old); const end=copy(q.p);
+            var earliest=2.0; var hit_body=-1; var floor_hit=false;
+            const z0=start.z; const z1=end.z; const floor_floor=self.floor_z+q.radius;
+            if (z0>floor_floor && z1<floor_floor) {
+                earliest=(z0-floor_floor)/(z0-z1); floor_hit=true;
+            }
+            for k in 0..bodies.Len() {
+                const b=bodies.Get(k); if (!b.started) { continue; }
+                // Broadphase over the swept point and swept capsule bounds.
+                if (!swept_overlap(start,end,q.radius,b)) { continue; }
+                var prev=taper_gap(start,b.old_a,b.old_b,b.ra,b.rb,q.radius);
+                if (prev<=0) { continue; }
+                var worst_gap=0.0;
+                for s in 1..slices+1 {
+                    const u=s as float64/slices as float64;
+                    const pt=c.v3(start.x+(end.x-start.x)*u,start.y+(end.y-start.y)*u,start.z+(end.z-start.z)*u);
+                    const a=c.v3(b.old_a.x+(b.a.x-b.old_a.x)*u,b.old_a.y+(b.a.y-b.old_a.y)*u,b.old_a.z+(b.a.z-b.old_a.z)*u);
+                    const bb=c.v3(b.old_b.x+(b.b.x-b.old_b.x)*u,b.old_b.y+(b.b.y-b.old_b.y)*u,b.old_b.z+(b.b.z-b.old_b.z)*u);
+                    const gap=taper_gap(pt,a,bb,b.ra,b.rb,q.radius);
+                    if (gap<worst_gap) { worst_gap=gap; }
+                    const slice_start=(s-1) as float64/slices as float64;
+                    if (gap<=0 && slice_start<earliest) {
+                        var lo=slice_start; var hi=u;
+                        for n in 0..24 {
+                            const mid=(lo+hi)*0.5;
+                            const m=c.v3(start.x+(end.x-start.x)*mid,start.y+(end.y-start.y)*mid,start.z+(end.z-start.z)*mid);
+                            const ma=c.v3(b.old_a.x+(b.a.x-b.old_a.x)*mid,b.old_a.y+(b.a.y-b.old_a.y)*mid,b.old_a.z+(b.a.z-b.old_a.z)*mid);
+                            const mb=c.v3(b.old_b.x+(b.b.x-b.old_b.x)*mid,b.old_b.y+(b.b.y-b.old_b.y)*mid,b.old_b.z+(b.b.z-b.old_b.z)*mid);
+                            if (taper_gap(m,ma,mb,b.ra,b.rb,q.radius)>0) { lo=mid; } else { hi=mid; }
+                        }
+                        earliest=hi; hit_body=k; floor_hit=false;
+                        break;
+                    }
+                    prev=gap;
+                }
+                if (-worst_gap>peak) { peak=-worst_gap; }
+            }
+            if (earliest>1) { continue; }
+            if (floor_hit) {
+                const depth=Math.Max(0.0,floor_floor-z1);
+                if (depth>peak) { peak=depth; }
+            }
+            if (!resolve) { self.ccd+=1; continue; }
+            const t=earliest;
+            q.p.set(start.x+(end.x-start.x)*t,start.y+(end.y-start.y)*t,start.z+(end.z-start.z)*t);
+            if (floor_hit) {
+                q.ground(self.floor_z,friction);
+                q.p.set(q.p.x+(end.x-start.x)*(1-t),q.p.y+(end.y-start.y)*(1-t),q.p.z);
+            } else {
+                if (hit_body>=0) { bodies.Get(hit_body).contact_at(q,true,friction,t); }
+                q.p.set(q.p.x+(end.x-start.x)*(1-t),q.p.y+(end.y-start.y)*(1-t),q.p.z+(end.z-start.z)*(1-t));
+            }
+            self.ccd+=1;
+        }
+        if (peak>self.ccd_peak) { self.ccd_peak=peak; }
+        if (resolve && self.ccd>0) { self.contacts_pass(true,friction,true); }
+        return peak;
+    }
+    pub fn continuous_report() -> json {
+        const out=Json.Object();
+        Json.Set(out,"schema",Json.FromString("vbuilder.secondary.ccd/1"));
+        Json.Set(out,"events",Json.FromI64(self.ccd));
+        Json.Set(out,"peak_prevented_m",Json.FromF64(self.ccd_peak));
+        return out;
+    }
     pub fn step(dt:float64) {
         if (dt<=0) { return; }
         const list=self.points; self.steps+=1;
@@ -317,12 +425,26 @@ pub class World {
             const q=list.Get(i); self.air.sample(q.p,self.local_wind);
             q.advance(dt,self.gravity,self.damping,self.local_wind);
         }
+        self.continuous_contacts(true,self.friction);
         self.project(1/(dt*dt),self.iterations);
     }
+}
+
+fn swept_overlap(start:c.V3,end:c.V3,pr:float64,b:Capsule) -> bool {
+    const pad=pr+0.01;
+    const old_lo_x=Math.Min(b.old_a.x-b.ra,b.old_b.x-b.rb); const old_hi_x=Math.Max(b.old_a.x+b.ra,b.old_b.x+b.rb);
+    const old_lo_y=Math.Min(b.old_a.y-b.ra,b.old_b.y-b.rb); const old_hi_y=Math.Max(b.old_a.y+b.ra,b.old_b.y+b.rb);
+    const old_lo_z=Math.Min(b.old_a.z-b.ra,b.old_b.z-b.rb); const old_hi_z=Math.Max(b.old_a.z+b.ra,b.old_b.z+b.rb);
+    return !(Math.Min(start.x,end.x)>Math.Max(b.upper.x,old_hi_x)+pad ||
+        Math.Max(start.x,end.x)<Math.Min(b.lower.x,old_lo_x)-pad ||
+        Math.Min(start.y,end.y)>Math.Max(b.upper.y,old_hi_y)+pad ||
+        Math.Max(start.y,end.y)<Math.Min(b.lower.y,old_lo_y)-pad ||
+        Math.Min(start.z,end.z)>Math.Max(b.upper.z,old_hi_z)+pad ||
+        Math.Max(start.z,end.z)<Math.Min(b.lower.z,old_lo_z)-pad);
 }
 
 pub fn world() -> World {
     return new World {points:List.New(),links:List.New(),bodies:List.New(),air:air(),order:List.New(),widest:0,
         floor_z:0,gravity:9.81,damping:1.4,iterations:8,self_contact:true,friction:0.25,
-        contacts:0,pairs:0,steps:0,local_wind:c.v3(0,0,0)};
+        contacts:0,pairs:0,steps:0,ccd:0,ccd_peak:0,local_wind:c.v3(0,0,0)};
 }

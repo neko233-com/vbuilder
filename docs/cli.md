@@ -729,6 +729,8 @@ Without input, start with Lune. A new hairstyle replaces the starter curtain and
 
 To rebind an existing mesh, edit `guides[].points` in the [ribbon recipe](../examples/characters/ribbon.json). Re-run on the original asset with a fresh output name. Inspect `stats.rebound_vertices` and the contact metrics.
 
+Each substep resolves **continuous collisions** before the XPBD constraint pass: moving cloth points and tapered body capsules are sampled over the substep, the first time of impact is bisected, the point is projected out at impact, and its remaining relative motion continues from that surface. Floor crossings are clamped at the time of impact instead of tunneling through the ground. `stats.continuous_contacts` and `stats.peak_prevented_m` report how many impacts were resolved and the deepest crossing prevented; `stats.max_body_penetration_m` still reports the discrete residual after projection.
+
 Keep the input timeline by default (or walk / first animal motion without a take). `--motion` explicitly replaces the body action with a built-in, installed `group/name`, compatible creature action or `rest`. CLI options override [recipe fields](spec.md#secondary-motion) in any order: `--hair`, `--hair-length`, `--color`, `--cloth`, `--cloth-length`, `--fabric`, `--drift`, `--count`, `--size`, `--seed`, `--wind X,Y,Z`, `--gust`. For example `--hair-length 0.6` means 60% of the reference height. Re-run against the pre-effect project to vary the recipe. The output is a regular weight-painted rig with editable curves, not a live simulation; wind changes require rebaking. GLB checks include every whole frame and the final boundary.
 
 ### Rigged creatures
