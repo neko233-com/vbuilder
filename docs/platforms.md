@@ -99,6 +99,12 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 - Unity `7000.0.0a21` + 官方 Pipeline 1.2.0 和 Editor 自带 URP 17.7.0：在隔离工程的 D3D12 Play Mode 加载同一动作的 FBX，读回 21 骨、23 个蒙皮渲染器和 4 个材质，Mesh.bounds 合并高 1.9638 m。walk 长 1.1 秒，髋部 Y 键 0.89–0.9 m，AnimationClip 事件数 0。首帧轮廓 IoU 0.960290、色差 MAE 10.1555（`within_profile=false`）。未验证独立 Player。
 - Unreal Editor 在此主机未检测到；仅通过夹具解析自检，未验证真实导入及游戏帧。macOS arm64 本轮未测。
 
+### 2026-12-29 macOS arm64 全量原生回归与已知限制
+
+- Wang `1.0.10` 全局正式版、锁定 wang-gui `0.7.0`；纯 AOT CLI/GUI 构建与 Windows x64 交叉编译通过。全量原生测试循环 225 个 `*.test.wang` 中 224 个通过，新增/修改功能对应测试全部通过；真实 Metal 计算后端 `Apple M4` 与 CPU 蒙皮最大位置误差 4.4e-6 m（`vbuilder gpu audit --json`）。
+- **既有失败（非本轮功能）**：`tests/assets_import_cli.test.wang` 的 5 个用例各自单独通过，但同时在一个 macOS arm64 原生 AOT 进程中执行时触发 `SIGSEGV`（在 `HEAD` 原始文件上复现），属 Wang 1.0.10 AOT 代码布局/运行时问题；`ExchangeImport` 与 `ResourceIndex` 本轮未改动。未通过改动测试文件来掩盖该问题。
+- Windows x64 仅完成纯 AOT 交叉编译，本宿主为 macOS arm64，未执行 Windows 实机、DX12 真机窗口或引擎运行时验收；不将交叉编译算作双平台通过。
+
 ### 2026-12-27 Windows x64 历史记录（引擎适配前）
 
 - `compare-platform-samples.ps1`：19/19 样例通过；报告 `build/release-fixtures/platform-samples-windows-x64.json`，未提供 macOS arm64 基线，`unverified_environment` 明确包含 `macos-arm64`；`-SelfTest` 7/7。
