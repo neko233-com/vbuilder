@@ -276,8 +276,8 @@
 JSON 往返：
 
 ```wang
-let text = dm.save_text(model);
-let loaded = dm.load_text(text);
+const text = dm.save_text(model);
+const loaded = dm.load_text(text);
 // loaded.ok == true, loaded.digest == dm.digest(model),
 // loaded.model 通过 validate 且 to_json(loaded.model) == dm.to_json(model)
 ```
@@ -296,9 +296,9 @@ let loaded = dm.load_text(text);
 验证命令（仓库根目录）：
 
 ```powershell
-.\build\wang-toolchain\release\wang.exe check src\DeliveryModel.wang
-.\build\wang-toolchain\release\wang.exe check tests\delivery_model.test.wang
-.\build\wang-toolchain\release\wang.exe test tests\delivery_model.test.wang --native
+wang check src\DeliveryModel.wang
+wang check tests\delivery_model.test.wang
+wang test tests\delivery_model.test.wang --native
 ```
 
 `wang check` 必须输出 `ownership: ok (single-owner model)`；本模块不修改调用方传入的 JSON 或 `Core.Mesh`。

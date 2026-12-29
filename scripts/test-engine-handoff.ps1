@@ -9,9 +9,7 @@ $ErrorActionPreference = 'Stop'
 if (!$ReviewedFixture) { throw 'Only run this multi-frame engine regression on an art-reviewed fixture (-ReviewedFixture).' }
 if (!$IsWindows -and !$IsMacOS) { throw 'Use Windows x64 or macOS arm64.' }
 $ext = if ($IsWindows) { '.exe' } else { '' }
-if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-if (!$WangExe) { $WangExe = Join-Path $PSScriptRoot ("../../wang/target/release/wang" + $ext) }
-$wang = (Resolve-Path -LiteralPath $WangExe).Path
+$wang = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 $engine = (Resolve-Path -LiteralPath $BlackEngineRoot).Path
 $previousHome = $env:VBUILDER_HOME
 Push-Location (Split-Path -Parent $PSScriptRoot)

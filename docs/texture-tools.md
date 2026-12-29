@@ -17,11 +17,30 @@
 
 - 新建槽必须提供非空面列表；在同一版本内同面不可分属两槽。未指定的面沿用原部件材质。已有槽按字段更新；`copy` 只用于新建，生成独立副本，不会随原槽再次变化。`material.remove` 需要 `part,name`。每个槽以原材质为缺省（同时读取扩展 PBR 的 `emission`/`emission_strength`、`alpha`、`alpha_mode`/`alpha_cutoff` 与 `double_sided`），可指定线性 `color`、`emission`、`metallic`、`roughness`、`alpha`、`mode:opaque|mask|blend`、`cutoff`、`two_sided`、`invert_back`。透明度为基色 Alpha、独立 Alpha 红通道与 alpha 常量的乘积，opaque 忽略，mask 按 cutoff 二值化。
 - `material.image` 可以同时携带下方的 `flipbook`。重新导入不带此字段时恢复为单张图片。
-- `material.image` 还需 `channel,file,sha256`，文件是工程或脚本目录下的相对 PNG 路径；用 `(Get-FileHash .\paint.png -Algorithm SHA256).Hash` 获取原件摘要。仅接受非交错 RGB8/RGBA8，文件 ≤8 MiB、解码 ≤4 Mi 像素。通道为 `base/normal/roughness/metallic/occlusion/emission/alpha/mask/projection`。可设置 `space:srgb|linear`（默认仅基色、自发光、投影为 sRGB）、`filter:nearest|bilinear`、`wrap:clamp|repeat`。再次提交仅更新指定通道；损坏、尺寸改变或摘要不符均拒绝，不读取旧版本外部路径。需主动提交，不是文件监视器；记录会保存来源相对的 `file` 字段，供下述显式刷新 API 使用。
+- `material.image` 还需 `channel,file,sha256`，文件是工程或脚本目录下的相对 PNG 路径；用 `(Get-FileHash .\paint.png -Algorithm SHA256).Hash` 获取原件摘要。仅接受非交错 RGB8/RGBA8，文件 ≤8 MiB、解码 ≤4 Mi 像素。通道为 `base/normal/roughness/metallic/occlusion/emission/alpha/mask/projection`。可设置 `space:srgb|linear`（默认仅基色、自发光、投影为 sRGB）、`filter:nearest|bilinear`、`wrap:clamp|repeat`。再次提交仅更新指定通道的指定格；损坏、尺寸改变或摘要不符均拒绝，不读取旧版本外部路径。需主动提交，不是文件监视器；记录会保存来源相对的 `file` 字段，供下述显式刷新 API 使用。
 - 通道采样语义：`base` 与 `emission` 按 sRGB 贴图线性化后参与线性运算，输出 PNG 再编码为 sRGB；`normal/roughness/metallic/occlusion` 默认按线性数据读取并原样输出线性数值。`normal` 不乘常量，缺图时返回切线空间默认值 `[0.5,0.5,1]`（字节 `128,128,255`）；`roughness/metallic` 为对应常量与贴图 RGB 逐分量相乘，缺图时为常量；`occlusion` 缺图时为 1；`emission` 显式给出 `emission` 常量时与贴图相乘，未显式给出但存在自发光贴图时按乘数 1 采样，缺图时为 `emission` 常量（默认 0）。`alpha` 模式 `opaque/mask/blend`、基色 Alpha、独立 alpha 红通道与 `alpha` 常量继续按原组合；`two_sided`、`invert_back` 保留在槽上。`space` 只线性化 RGB 三通道，Alpha 不变；`filter:nearest|bilinear`、`wrap:clamp|repeat` 作用于所有通道。
-- 自动刷新接口（纯 Wang 模块 API，供 CLI/宿主接入，不新增文件监视器）：`TextureTools.refresh(d, request)` 返回 `Refresh{error,data}`。`{"all":true}` 扫描活动 `source` 下所有带已存 `file` 的图片逐个刷新（旧记录无 `file` 的跳过）；`{"updates":[{"part":"sheet","name":"paint","channel":"base","file":"paint.png","sha256":"..."}]}` 显式刷新指定槽/通道，`slot` 可作 `name` 别名，`file` 缺省用记录内保存的路径，`sha256` 可选作固定摘要校验。报告 `data` 为 `schema:"vbuilder.texture-refresh/1"`、`ok`、`updated/unchanged/kept/skipped` 计数、`warnings` 文本数组及 `rows`（每行 `part/name/channel/file/status/message/old_sha256/new_sha256`，`status` 为 `updated/unchanged/kept`）。只有摘要和尺寸都变化且 PNG 可正常解码时才替换对应槽的该通道字节、摘要、宽高与 `file`，保留原有 `space/filter/wrap/channel`，其他槽/通道和几何不动；文件缺失、损坏、尺寸改变、超过 4 Mi 像素或可选摘要不符时原记录（最后可用字节）保持逐字节不变，行状态为 `kept` 并在 `warnings` 给出原因。请求结构错误、未知部件/槽/通道直接返回 `error` 且不改动工程；刷新只改内存文档的 `materialSlots`，由调用方按现有发布流程写回。
+- 自动刷新接口（纯 Wang 模块 API，供 CLI/宿主接入，不新增文件监视器）：`TextureTools.refresh(d, request)` 返回 `Refresh{error,data}`。`{"all":true}` 扫描活动 `source` 下所有带已存 `file` 的图片逐个刷新（旧记录无 `file` 的跳过）；`{"updates":[{"part":"sheet","name":"paint","channel":"base","file":"paint.png","sha256":"..."}]}` 显式刷新指定槽/通道，`slot` 可作 `name` 别名，`file` 缺省用记录内保存的路径，`sha256` 可选作固定摘要校验。报告 `data` 为 `schema:"vbuilder.texture-refresh/1"`、`ok`、`updated/unchanged/kept/skipped` 计数、`warnings` 文本数组及 `rows`（每行 `part/name/channel/file/status/message/old_sha256/new_sha256`，`status` 为 `updated/unchanged/kept`）。只有摘要变化、尺寸一致且 PNG 可正常解码时才替换对应槽的该通道字节、摘要、宽高与 `file`，保留原有 `space/filter/wrap/channel`，其他槽/通道和几何不动；文件缺失、损坏、尺寸改变、超过 4 Mi 像素或可选摘要不符时原记录（最后可用字节）保持逐字节不变，行状态为 `kept` 并在 `warnings` 给出原因。请求结构错误、未知部件/槽/通道直接返回 `error` 且不改动工程；刷新只改内存文档的 `materialSlots`，由调用方按现有发布流程写回。
 - `material.slot.nodes` 为基色处理链（≤32 层），每步 `op:mix|multiply|add`，传 `color` 或已连接的 `image`，可叠加 `factor` 及 `mask` 贴图红通道。例如 `[{"op":"multiply","color":[1,0.8,0.5],"mask":"mask","factor":0.8}]`。更新节点前先导入图片。这是线性运算链而非任意节点图。
 - `material.paint` 的 `strokes` 逐条累积（总计 ≤256）；`clear:true` 清空后再追加。每笔按模型单位提供 `center,radius`，可设 `strength` 0–1，三维球形范围跨 UV 缝、受槽分配限制。类型 `color` 设置颜色；`erase` 恢复未绘制基色；`mask/unmask` 加减纹理遮罩；`clone` 传 `source_uv` 采集基色贴图单点；`project` 传正交方向 `x,y` 和正方形边长 `size`，取 `projection` 通道在笔触区域投影，透明处不覆盖。遮罩是采样纹理而非顶点色属性；手工局部投影不推断遮挡，薄片两面要分配不同槽。
+
+## UDIM
+
+同一材质槽可给同一通道绑定多张图片。在 `material.image`、`material.flipbook` 和 `TextureTools.refresh` 的更新行中传入相同的整数 `tile`。例如，`"tile":1002` 对应第二列第一行。格号为 `1001 + floor(u) + 10 × floor(v)`，范围 1001–1100。投影源 `projection` 只接受无格号图片。每个部件的解码图片总计最多 128 MiB。
+
+有格号的图片按格内 UV 采样，过滤与重复寻址限制在该图片内。缺格时使用无格号的图片及全局 UV，再缺图就按槽默认值处理。笔触按模型空间计算，一笔可跨格，克隆源使用全局 UV。为每个目标格分别运行一次烘焙。显式选择格号时，目标网格 UV 必须位于 [0,10]²，跨界三角形按目标格裁剪，空格会报错。结果的 `tile` 表示已选格号。
+
+### 逐像素节点烘焙
+
+在 PowerShell 7 中运行下例。修改[棋盘配方](../examples/beacon/checker.json)里的节点或输出格号后，请换用新的文件名。
+
+```powershell
+$texture = Get-Content -Raw examples/beacon/checker.json
+./build/bin/vbuilder-cli agent texture examples/beacon/beacon.vbuilder --part foot --texture $texture -o build/foot-1001.png --json
+```
+
+`graph` 接受 `vbuilder.material-graph/1`。选定通道必须已接线。`base` 读取 `base_color`，`mask` 读取 `face_shadow_mask`，其余可用 `emission`、`roughness`、`metallic`、`occlusion`、`alpha` 和 `normal`。底色和自发光转成 sRGB，可连接透明度。法线归一化后映射到 [0,1]，标量按线性灰度输出。结果包含 `graph:true`。
+
+每个覆盖点使用全局 UV、模型坐标、插值法线及可选的 `eye` 方向。将 `texture_sample.texture` 设为槽内通道名，连接 UV 后按该坐标取样。名为 `mask` 的遮罩节点读取该点的绘制遮罩。可配合 `time` 或 `sheet` 逐帧输出。
 
 ## 输出
 
@@ -31,7 +50,7 @@ vbuilder-cli agent texture build/Next.vproject --part low --texture '{"channel":
 vbuilder-cli agent texture build/Next.vproject --part shell --texture '{"channel":"pack","rgba":[{"channel":"occlusion"},{"channel":"roughness"},{"channel":"metallic"},{"channel":"alpha"}]}' --json
 ```
 
-仅本机 CLI，省略输出只报告；带输出时目标必须是新的 `.png`。分辨率 `size` 8–2048，默认 256；UV 需在 [0,1]，重叠时先覆盖的面保留，`overlap` 统计重复的内部采样。检查 `covered`、`rays`、`misses`、`back_hits`、`miss_faces`、`back_faces`（面号各最多 128 个）和 PNG 的 `sha256`。每次限制 6400 万包围框采样、1200 万射线和 1.2 亿候选三角形，超限请降低分辨率。
+仅本机 CLI，省略输出只报告；带输出时目标必须是新的 `.png`。分辨率 `size` 8–2048，默认 256；不传 `tile` 时 UV 需在 [0,1]，重叠时先覆盖的面保留，`overlap` 统计重复的内部采样。检查 `covered`、`rays`、`misses`、`back_hits`、`miss_faces`、`back_faces`（面号各最多 128 个）和 PNG 的 `sha256`。每次限制 6400 万包围框采样、1200 万射线和 1.2 亿候选三角形，超限请降低分辨率。
 
 | channel | 语义 |
 |---|---|

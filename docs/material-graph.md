@@ -2,6 +2,8 @@
 
 `MaterialGraph`（`vbuilder.material-graph/1`）用有向无环图描述可复用游戏材质：
 
+- [逐像素烘焙](texture-tools.md#udim)通过 `agent texture` 的 `graph` 或桌面节点面板输出单通道 PNG。只计算所选输出及其依赖，可使用分格图片、全局 UV、绘制遮罩与动画图集。单独生成的 PNG 需要显式绑定到材质。
+
 - 节点（21 种）：`constant_color`、`value`、`uv_coord`、`position`、贴图采样 `texture_sample`（通道、默认值、色彩空间）、遮罩 `mask`、数学 `math`（add/sub/mul/div/mod/mix/min/max/pow/abs/sqrt/floor/fract/clamp）、色带 `color_ramp`、法线贴图 `normal_map`、菲涅尔 `fresnel`、程序纹理 `checker`/`gradient`/`noise`（分形值噪声）/`brick`/`wave`（bands/rings）/`voronoi`、颜色工具 `invert_color`/`map_range`/`separate_color`（r/g/b/a）/ `combine_color` 以及 `output`；输出包含 base_color、roughness、metallic、normal、occlusion、emission、alpha、cel_bands、face_shadow_mask、hair_highlight、outline_width、emission_strength、ior、transmission、clearcoat、clearcoat_roughness、sheen、sheen_roughness、specular、anisotropy、iridescence、subsurface、normal_scale（共 23 个端口）。
 - `node_catalog()`、`default_node(kind, id)`、`node_inputs_for(kind)` 与 `node_outputs_for(kind)` 公开节点元数据，供 Studio 节点编辑器与 Agent 生成有效图。输入缺失时使用节点默认值（`value`、数值/颜色参数、`math` 的 `factor/min/max`）；程序纹理优先使用已连接的 `uv` 输入，其次使用求值输入中的 `uv` 或 `position`，`position` 输出三维坐标。
 - `validate(graph)` 返回带完整环路径的错误，拒绝重复节点 ID、未知节点/端口、越界连接与超限图。

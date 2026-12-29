@@ -1,6 +1,6 @@
 # vbuilder-pipe Language Design
 
-Level recipes are host data, not pipe vocabulary. The generator resolves negative grid coordinates and both representations of a shared wall into one logical slot. It emits ordinary named parts, plus a `# game-grid/1 GRID_CM STORY_CM` comment for reopening the floor grid in Studio. Slot identity comes from reserved `lvl_` names, not spatial queries on edited triangles. Hand-moving or renaming a generated part does not regenerate the recipe.
+Level recipes are host data, not pipe vocabulary. The generator resolves negative grid coordinates and both representations of a shared wall into one logical slot. It emits ordinary named parts, plus a `# game-grid/1 GRID_CM STORY_CM` comment for reopening the floor grid in Studio. Slot identity comes from reserved `lvl_` names, not spatial queries on edited triangles. Studio can reload a selected module batch after reopening. The `game-batch/1` header hashes the compact recipe, a newline and the emitted part lines with LF endings, including the last newline. Changing the recipe or a part line invalidates the saved digest. Both batch comments are inert during evaluation.
 
 Studio sends the same projected triangles used by the software viewport into a bounded 16×16 tile list. One GPU thread resolves one pixel (BGRA, depth, 1-based object ID); reverse list order plus replacement on equal depth preserves first-face priority. GPU dispatch is desktop policy, never a scene instruction. It is independent of the cache planner and offscreen path tracer.
 
@@ -464,7 +464,11 @@ The human report and JSON compute percentages from the same domain rows, without
 
 The optional `anchor_face` on `uv.stitch` selects a stationary island before any cuts are applied. A single 2D similarity preserves the rest of the other shell; exact snapping of matched corner groups restores adjacency. No geometry or new pipe syntax is involved.
 
-UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. Only corner coordinates persist. UV probes opt into tile bounds explicitly, never relaxing lightmap validation.
+UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. The mesh persists global corner coordinates. UV probes opt into tile bounds explicitly, preserving lightmap validation. Material slots resolve numbered images before the unnumbered fallback. The graph baker clips coverage to one tile while interpolating the original UVs and model positions.
+
+The host stores weight layers as a packed base plus sparse named targets. It verifies the effective rows before publication. The pipeline evaluates ordinary bound meshes. Dynamics guides use the original rest mesh, and motion maps can explicitly change each local joint basis before retargeting. None of these project options add pipe tokens.
+
+Level modules resolve local instance transforms and path overrides before grid occupancy checks. The optional hash pins the recipe's definitions. Expansion produces the same ordinary named parts as manual stamps and adds no runtime dependency on a module library.
 
 Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity. Only the previous ring supplies samples, so input selection order and nearby unattached garments cannot affect the repair.
 

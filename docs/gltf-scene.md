@@ -56,12 +56,12 @@ vbuilder-cli project import models/hero.gltf --static --buffers '["models/hero.b
 ## 验证
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe check src/GltfScene.wang
-& ./build/wang-toolchain/release/wang.exe check src/BlendProject.wang
-& ./build/wang-toolchain/release/wang.exe test tests/gltf_scene_import.test.wang --native
-& ./build/wang-toolchain/release/wang.exe test tests/gltf_scene.test.wang --native
-& ./build/wang-toolchain/release/wang.exe test tests/editable_import.test.wang --native
-& ./build/wang-toolchain/release/wang.exe test tests/intake.test.wang --native
+& wang check src/GltfScene.wang
+& wang check src/BlendProject.wang
+& wang test tests/gltf_scene_import.test.wang --native
+& wang test tests/gltf_scene.test.wang --native
+& wang test tests/editable_import.test.wang --native
+& wang test tests/intake.test.wang --native
 ```
 
 `tests/gltf_scene_import.test.wang` 覆盖：外置 `.gltf`+相对 BIN+内嵌 data buffer+相对贴图端到端导入、缺失侧车精确文件名、复制/校验贴图、中文空格目录移动重开、结点/材质/贴图对应与原始散列不变；多图元多材质共享 GLB 实例、局部矩阵、清单元数据与再导出；GLB/glTF/OBJ/malformed 统一导入前报告与 `--rigid`/`--mesh-only`/`--drop-textures` 选择。

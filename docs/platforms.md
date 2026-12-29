@@ -7,6 +7,14 @@
 | `build/bin/vbuilder[.exe]` | `src/gui.wang` | 纯 AOT 桌面；Windows 使用 GUI 子系统，DX12 / Metal 负责原生呈现 |
 | `build/bin/vbuilder-cli[.exe]` | `src/main.wang` | 纯 AOT 无头工具；无需初始化窗口或 GUI 依赖 |
 
+## macOS 安装包
+
+默认桌面构建生成 `build/dist/VBuilder-<版本>-macos-arm64.dmg` 和同名 `.sha256`。打开镜像，把 `VBuilder.app` 拖入“应用程序”，然后推出磁盘。内置 CLI 位于 `/Applications/VBuilder.app/Contents/MacOS/vbuilder-cli`。运行应用无需安装 Wang。
+
+`scripts/package-macos.ps1` 可单独封装已构建的纯 AOT 程序。脚本检查架构与版本，打包应用图标和第三方声明，校验压缩镜像，再只读挂载、复制到隔离目录、检查签名并运行编辑器版本查询与 CLI 规范查询。验证成功后才替换同版本文件。当前使用本地临时签名，未进行 Developer ID 签名或 Apple 公证。
+
+日常只编译时用 `-SkipPackage`。`-SkipTests` 保留打包和安装检查。仅 CLI、混合插件模式、字节码和 Windows 构建跳过 DMG。发布链在 macOS 上也会验证 DMG，并把文件名和校验值记入清单。
+
 ## PowerShell 7
 
 ```powershell
@@ -18,16 +26,22 @@ pwsh -NoProfile -File ./scripts/build.ps1 -CliOnly -SkipTests
 pwsh -NoProfile -File ./scripts/build.ps1 -CliOnly -Target windows -SkipTests
 ```
 
-编译器优先级：`-WangExe`、进程 `WANG_EXE`、Windows 用户级 `WANG_EXE`、相邻
-`../wang/target/release/wang[.exe]`。显式路径无效直接错误，不查 PATH 或 debug。
-Wang 版本号相同不代表具备相同的标准库。此次 Windows 验证使用 Wang
-`1.0.0` 的 main 修订 `277ad10a`，`wang-gui` 使用锁定的 v0.5.0。
+默认使用 PATH 中全局安装的 `wang`。可用 `Get-Command wang -CommandType Application` 查看位置。显式指定时按 `-WangExe`、进程 `WANG_EXE`、Windows 用户级 `WANG_EXE` 的顺序解析，路径无效直接报错。构建、测试和发布共用 `scripts/resolve-wang.ps1`。
+
+macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `libwang_host.dylib`，由 `~/.local/bin/wang` 链接到 `~/.local/share/wang/current/wang`。可用 `wang update --list` 查看活动版本。当前主线安装还包含 `current/docs/language-reference.md` 和 `current/docs/style-guide.md`。格式化、语言服务和所有权检查分别运行 `wang format`、`wang lsp` 和 `wang check`。
+源码使用 Wang 主线自 `3402cd1b` 引入的 `const` 声明和 PascalCase 注解。
+发行版 1.0.9 早于这次语法变更。可用 `wang refactor migrate-syntax --help` 辨别工具链，
+再用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
+
+Wang 主线 `6df86d85` 起支持由 5 到 8 个 `int32`、`uint32` 或 `float32` 字段组成的宽局部值结构。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
+
+桌面依赖 `wang-gui` 的主线版本，具体提交由 `wang.lock` 固定。本轮 DMG 构建使用全局 Wang `b4e2a22b` 和 wang-gui `1b3c89a`。
 安装 Wang 后，常规编辑和导出不需要外部 DCC；从源码首次构建 GUI 需要取得锁定包。
 
 `-WithGui` 仅用于兼容旧调用；默认已构建 GUI。`-Plugins` 仅对本机 CLI 开启混合 AOT。
 构建脚本将两个入口分别暂存，避免同包同名产物覆盖。在未设置 `WANG_HOME` 时默认使用
 `build/wang-home`；若缺少 typed Git 缓存，仅在隔离的 `build/.gui-dep-bootstrap`
-内解析同一 tag，并比对 `wang.lock` 的 commit，不接受漂移。
+内预取同名分支或标签。如果分支已前进，脚本会核对缓存来源，补取锁定的 Git 对象，再由 Wang 恢复该提交并确认锁文件未变化。
 
 跨目标输出在 `build/<target>/bin/`，跳过不能在宿主执行的检查。必须在目标平台重新执行
 [测试流程](testing.md)，跨编译成功不等于在目标平台做过 GUI 或游戏运行验收。

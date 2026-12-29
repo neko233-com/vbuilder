@@ -10,7 +10,7 @@
   writes vbuilder.kernel-gate/1 JSON. It never retires or modifies the BSP fallback; the
   report says honestly whether the retirement gate currently passes.
 .PARAMETER WangExe
-  Wang release compiler (default build/wang-toolchain/release/wang[.exe]).
+  Wang release compiler (default global wang on PATH).
 .PARAMETER AllowGateFailure
   Exit 0 even when the gate criteria fail (the report still records gate_passed=false).
 #>
@@ -21,16 +21,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$ext = if ($IsWindows) { ".exe" } else { "" }
-if ([string]::IsNullOrWhiteSpace($WangExe)) {
-    $cand = Join-Path $repoRoot "build/wang-toolchain/release/wang$ext"
-    if (-not (Test-Path -LiteralPath $cand -PathType Leaf)) {
-        $cand = Join-Path $repoRoot "../wang/target/release/wang$ext"
-    }
-    $WangExe = $cand
-}
-if (-not (Test-Path -LiteralPath $WangExe -PathType Leaf)) { throw "Wang compiler not found: $WangExe" }
-$WangExe = (Resolve-Path -LiteralPath $WangExe).Path
+$WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 $stamp = Get-Date -Format "yyyyMMddHHmmssfff"
 $work = Join-Path $repoRoot "build/kernel-gate/$stamp"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -49,20 +40,20 @@ import "../../../src/Csg.wang" as csg;
 import "../../../src/Diagnostics.wang" as diag;
 
 fn measure_case(name: string, op: string, a: core.Mesh, b: core.Mesh, expect_empty: bool, expected: float64, tol: float64) -> json {
-    let reps = 6;
+    const reps = 6;
     var m = core.new_mesh("");
     var dt = 0;
     for r in 0..reps {
         csg.reset_kernel_state();
-        let t0 = os.monotonic_ms();
+        const t0 = os.monotonic_ms();
         if (op == "union") { m = csg.union(a, b); }
         else if (op == "cut") { m = csg.cut(a, b); }
         else { m = csg.intersect(a, b); }
         dt += os.monotonic_ms() - t0;
     }
-    let d = diag.diagnose(m);
-    let log = csg.kernel_fallback_log();
-    let seam = Json.Get(log, "seam");
+    const d = diag.diagnose(m);
+    const log = csg.kernel_fallback_log();
+    const seam = Json.Get(log, "seam");
     var ok = false;
     if (expect_empty) {
         ok = m.tcount() == 0;
@@ -70,11 +61,11 @@ fn measure_case(name: string, op: string, a: core.Mesh, b: core.Mesh, expect_emp
         ok = d.watertight && d.boundary_edges == 0 && d.non_manifold_edges == 0 && d.inconsistent_edges == 0 && d.degenerate == 0 && d.finite && Math.Abs(d.volume - expected) <= tol;
     }
     var last_reason = "";
-    let evs = Json.Get(log, "events");
+    const evs = Json.Get(log, "events");
     if (Json.Len(evs) > 0) {
         last_reason = Json.AsString(Json.Get(Json.Get(evs, "[0]"), "reason"));
     }
-    let row = Json.Object();
+    const row = Json.Object();
     Json.Set(row, "name", Json.FromString(name));
     Json.Set(row, "op", Json.FromString(op));
     Json.Set(row, "expected_empty", Json.FromBool(expect_empty));
@@ -96,7 +87,7 @@ fn measure_case(name: string, op: string, a: core.Mesh, b: core.Mesh, expect_emp
 }
 
 fn degenerate_cutter() -> core.Mesh {
-    let m = core.new_mesh("degenerate_cutter");
+    const m = core.new_mesh("degenerate_cutter");
     m.add_vert(0.0, 0.0, 0.0);
     m.add_vert(1.0, 0.0, 0.0);
     m.add_vert(2.0, 0.0, 0.0);
@@ -105,45 +96,45 @@ fn degenerate_cutter() -> core.Mesh {
 }
 
 fn main() {
-    let cases = Json.Array();
-    let b2 = prim.box(2.0, 2.0, 2.0);
-    let b2x = ops.translate(b2, 1.0, 0.5, 0.3);
+    const cases = Json.Array();
+    const b2 = prim.box(2.0, 2.0, 2.0);
+    const b2x = ops.translate(b2, 1.0, 0.5, 0.3);
     Json.Push(cases, measure_case("box_box_union", "union", b2, b2x, false, 13.45, 0.01));
-    let b2s = ops.translate(b2, 1.0, 0.0, 0.0);
+    const b2s = ops.translate(b2, 1.0, 0.0, 0.0);
     Json.Push(cases, measure_case("box_box_cut", "cut", b2, b2s, false, 4.0, 0.0001));
-    let b2i = ops.translate(b2, 0.8, 0.0, 0.0);
+    const b2i = ops.translate(b2, 0.8, 0.0, 0.0);
     Json.Push(cases, measure_case("box_box_intersect", "intersect", b2, b2i, false, 4.8, 0.0001));
-    let c1 = prim.cyl(1.0, 2.0, 24);
-    let c2 = prim.cyl(0.5, 3.0, 24);
+    const c1 = prim.cyl(1.0, 2.0, 24);
+    const c2 = prim.cyl(0.5, 3.0, 24);
     Json.Push(cases, measure_case("cyl_hole_cut", "cut", c1, c2, false, 4.71239, 0.1));
-    let b2c = prim.box(2.0, 2.0, 2.0);
-    let hole = prim.cyl(0.5, 4.0, 24);
+    const b2c = prim.box(2.0, 2.0, 2.0);
+    const hole = prim.cyl(0.5, 4.0, 24);
     Json.Push(cases, measure_case("box_cyl_cut", "cut", b2c, hole, false, 6.42920, 0.05));
-    let b2touch = ops.translate(b2, 2.0, 0.0, 0.0);
+    const b2touch = ops.translate(b2, 2.0, 0.0, 0.0);
     Json.Push(cases, measure_case("coplanar_face_union", "union", b2, b2touch, false, 16.0, 0.0001));
     Json.Push(cases, measure_case("touching_bar_cut", "cut", b2, b2touch, false, 8.0, 0.0001));
-    let far = ops.translate(prim.box(1.0, 1.0, 1.0), 10.0, 0.0, 0.0);
+    const far = ops.translate(prim.box(1.0, 1.0, 1.0), 10.0, 0.0, 0.0);
     Json.Push(cases, measure_case("disjoint_union", "union", prim.box(1.0, 1.0, 1.0), far, false, 2.0, 0.0001));
-    let sliver = prim.box(0.02, 2.2, 2.2);
+    const sliver = prim.box(0.02, 2.2, 2.2);
     Json.Push(cases, measure_case("sliver_cut", "cut", b2, sliver, false, 7.92, 0.02));
     Json.Push(cases, measure_case("empty_intersect", "intersect", prim.box(1.0, 1.0, 1.0), far, true, 0.0, 0.0));
     Json.Push(cases, measure_case("coincident_intersect", "intersect", b2, b2, false, 8.0, 0.0001));
-    let big = prim.box(4.0, 4.0, 4.0);
-    let cavity = prim.box(2.0, 2.0, 2.0);
+    const big = prim.box(4.0, 4.0, 4.0);
+    const cavity = prim.box(2.0, 2.0, 2.0);
     Json.Push(cases, measure_case("nested_cut", "cut", big, cavity, false, 56.0, 0.001));
-    let overlap = ops.translate(b2, 1.99, 0.0, 0.0);
+    const overlap = ops.translate(b2, 1.99, 0.0, 0.0);
     Json.Push(cases, measure_case("thin_overlap_union", "union", b2, overlap, false, 15.96, 0.01));
     Json.Push(cases, measure_case("degenerate_cutter_cut", "cut", b2, degenerate_cutter(), false, 8.0, 0.001));
     var total_ms = 0;
     var fallback_total = 0;
     var all_ok = true;
     for i in 0..Json.Len(cases) {
-        let row = Json.Get(cases, "[" + ToString(i) + "]");
+        const row = Json.Get(cases, "[" + ToString(i) + "]");
         total_ms += Json.AsI64(Json.Get(row, "ms")) as int32;
         fallback_total += Json.AsI64(Json.Get(row, "fallback_total")) as int32;
         if (!Json.AsBool(Json.Get(row, "ok"))) { all_ok = false; }
     }
-    let root = Json.Object();
+    const root = Json.Object();
     Json.Set(root, "schema", Json.FromString("vbuilder.kernel_gate_probe/1"));
     var envk = os.env("VB_CSG_KERNEL");
     if (envk == "") { envk = "default"; }

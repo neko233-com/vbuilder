@@ -315,16 +315,7 @@ if (-not [string]::IsNullOrWhiteSpace($BaselinePath)) {
     if (-not (Test-Path -LiteralPath $baselineFull -PathType Leaf)) { Write-Error "Baseline JSON not found: $baselineFull"; exit 1 }
 }
 
-$compilerFull = ''
-if (!$WangExe) { $WangExe = $env:WANG_EXE }
-if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-if (-not [string]::IsNullOrWhiteSpace($WangExe)) {
-    if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $compilerFull = (Resolve-Path -LiteralPath $WangExe).Path }
-    else { Write-Error "Wang compiler not found: $WangExe"; exit 1 }
-} else {
-    $cand = Join-Path $repoRoot ('../wang/target/release/wang' + $exeExt)
-    if (Test-Path -LiteralPath $cand -PathType Leaf) { $compilerFull = (Resolve-Path -LiteralPath $cand).Path }
-}
+$compilerFull = [string](& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe -Optional)
 $compilerVersion = ''
 if ($compilerFull) {
     $vr = Invoke-ProcessCapture -Exe $compilerFull -Arguments @('version') -WorkingDirectory $repoRoot -TimeoutSec 30
@@ -413,7 +404,7 @@ function Invoke-TierSuite {
 # 1. ownership baseline
 Write-Host '== ownership_baseline =='
 if (-not $compilerFull) {
-    Add-SuiteResult -Name 'ownership_baseline' -Status 'untested' -Reason 'Wang compiler not found (checked -WangExe, WANG_EXE, build/wang-toolchain, ../wang)'
+    Add-SuiteResult -Name 'ownership_baseline' -Status 'untested' -Reason 'No global Wang on PATH or explicit pin'
 } else {
     $run = Invoke-ScriptCommand -Name 'ownership_baseline' -ScriptName 'check-ownership.ps1' -ScriptArgs @('-WangExe', $compilerFull)
     $j = Get-LastJsonWithSchema $run.result.stdout 'vbuilder.ownership-result/1'
@@ -439,7 +430,8 @@ if ($Rebuild) {
         $rebuildStatus = 'failed'
         $bcReason = 'rebuild requested but no Wang compiler found'
     } else {
-        $rb = Invoke-ScriptCommand -Name 'build_check_rebuild' -ScriptName 'build.ps1' -ScriptArgs @('-SkipTests', '-WangExe', $compilerFull) -CommandTimeoutSec 900
+        # The release-chain stage creates and verifies the final macOS disk image.
+        $rb = Invoke-ScriptCommand -Name 'build_check_rebuild' -ScriptName 'build.ps1' -ScriptArgs @('-SkipTests', '-SkipPackage', '-WangExe', $compilerFull) -CommandTimeoutSec 900
         $rebuildLog = $rb.log
         if ($rb.result.exit -eq 0) { $rebuildStatus = 'passed' }
         else { $rebuildStatus = 'failed'; $bcOk = $false; $bcReason = 'rebuild failed' }
@@ -594,7 +586,9 @@ $sum = if ($j) {
         checks_total = [int]$j['summary']['checks_total']
         checks_passed = [int]$j['summary']['checks_passed']
         checks_failed = [int]$j['summary']['checks_failed']
-        package = [string]$j['package']['release_dir']
+        package = $(if ($IsMacOS -and $j['package']['installer']) {
+            Join-Path $j['package']['release_dir'] $j['package']['installer']['file']
+        } else { [string]$j['package']['release_dir'] })
         cross_build_status = [string]$j['cross_build']['status']
     }
 } else { $null }

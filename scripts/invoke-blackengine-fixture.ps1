@@ -29,10 +29,7 @@ if (!$engine -or !(Test-Path -LiteralPath (Join-Path $engine 'src/render/Skin.wa
 }
 $engine = (Resolve-Path -LiteralPath $engine).Path
 $ext = if ($IsWindows) { '.exe' } else { '' }
-$wang = $env:WANG_EXE
-if (!$wang -and $IsWindows) { $wang = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-if (!$wang) { $wang = Join-Path $repo "../wang/target/release/wang$ext" }
-$wang = (Resolve-Path -LiteralPath $wang).Path
+$wang = & "$PSScriptRoot/resolve-wang.ps1"
 $asset = (Resolve-Path -LiteralPath $env:VBUILDER_FIXTURE_ASSET).Path
 $env:WANG_HOME = Join-Path $work 'wang-home'
 $modules = @('packages/wang-gltf/src/lib.wang')

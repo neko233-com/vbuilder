@@ -4,14 +4,14 @@
 
 - 产品优先级：游戏角色（建模、绑定、动画与装备）、模块化建筑、关卡地编及其引擎交付。优先接通同一份可编辑场景的桌面、Agent 与导出流程；视口与渲染优先使用 GPU。区分 GPU 计算、窗口显示与 CPU 回退，不以功能清单百分比替代游戏制作可用性。
 
-`vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus an optional deferred native 3D editor GUI (`-WithGui`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
+`vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus a native 3D editor GUI (included by default, omit with `-CliOnly`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting
 language is **`vbuilder-pipe`** (version `0.1`), canonical file extension **`.vbuilder`**
 (`.vb` is accepted as an input alias by some commands). Scripts build watertight triangle
 meshes, assert geometry invariants, trace pipeline stages, and export GLB / OBJ / STL / PLY
 plus PNG previews.
 
 - Language identity: `language: "vbuilder-pipe"`, `language_version: "0.1"`,
-  reported by `vbuilder spec --json` as `"schema":"vbuilder.spec/1"`.
+  reported by `vbuilder-cli spec --json` as `"schema":"vbuilder.spec/1"`.
 - vbuilder-pipe is an **original grammar** with the explicit `|>` operator. It is NOT
   compatible with Bob-Pipe or Sculta-Pipe. Bob and Sculta are only product/workflow
   inspirations (see `THIRD_PARTY_NOTICES.md`).
@@ -34,48 +34,53 @@ plus PNG previews.
 
 ## Build and test commands
 
-Wang compiler resolution: the sibling `../wang/target/release/wang[.exe]` release build is
-the default compiler. `-WangExe` / `WANG_EXE` may pin an already-verified compiler; an
-invalid path must fail loudly, never fall back to PATH, a debug build, or another worktree.
+Use the latest user-wide Wang toolchain on PATH for builds, tests, editor tooling and packaging.
+Install the compiler, matching host library and reference docs together when setting up Wang.
+On macOS use `~/.local/share/wang/versions/<version>`, the managed `current` link and
+`~/.local/bin/wang`. Keep build intermediates in `build/`. Never select a sibling checkout,
+debug binary or project-local compiler automatically. An explicit `-WangExe` or `WANG_EXE`
+pin takes priority and must fail if invalid. Resolve via `scripts/resolve-wang.ps1`.
+Confirm syntax support with `wang refactor migrate-syntax --help` because early main
+builds and the older release both report 1.0.9. See [platforms](docs/platforms.md).
 
 ```powershell
-# Build headless CLI -> build/bin/vbuilder
+$w = & ./scripts/resolve-wang.ps1
+# Native editor + headless CLI. Apple Silicon also produces build/dist/VBuilder-<version>-macos-arm64.dmg.
 pwsh -NoProfile -File ./scripts/build.ps1
 
-# Build hybrid AOT (native with hot-plugin host; host-only) -> build/bin-hybrid/vbuilder
+# Build hybrid AOT (native with hot-plugin host; host-only) -> build/bin-hybrid/vbuilder-cli
 pwsh -NoProfile -File ./scripts/build.ps1 -Backend native -Plugins
 
 # Run from source interpreter (no binary build)
 & $w run src/main.wang -- verify examples/bracket.vbuilder --json
 
 # Full 129-check CLI matrix (includes fmt/symbols + legacy spec/verify/eval/render/trace/convert/inspect/errors/MCP)
-pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder -Label host-pure-aot
+pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -Binary ./build/bin/vbuilder-cli -Label host-pure-aot
 pwsh -NoProfile -File ./scripts/test-cli-matrix.ps1 -WangExe $w -InterpEntry src/main.wang -Label host-interp
 
 # Note: `-Backend vm` delegates to Wang `--backend vm` (WBC bytecode bundle, host-only).
 # WBC currently requires complete scalar-register-graph lowering, so general OOP vbuilder
 # code fails with E_WBC_INCOMPLETE; use pure AOT, hybrid AOT, or source interpreter.
-# Native Metal/DX12 3D editor GUI (always pure AOT) -> build/bin/vbuilder-gui[.exe]:
+# Native Metal/DX12 3D editor GUI (always pure AOT) -> build/bin/vbuilder[.exe]:
 pwsh -NoProfile -File ./scripts/build.ps1 -WithGui
 # LSP stdio real child-process verification (10 checks) and VS Code VSIX packaging:
-pwsh -NoProfile -File ./scripts/test-editor-lsp.ps1 -Binary ./build/bin/vbuilder
+pwsh -NoProfile -File ./scripts/test-editor-lsp.ps1 -Binary ./build/bin/vbuilder-cli
 pwsh -NoProfile -File ./scripts/build-vsix.ps1
 
 # Project scaffolding/check/build + external asset fetcher tests (25 checks; -IncludeExternal hits public GitHub):
-pwsh -NoProfile -File ./scripts/test-project.ps1 -Binary ./build/bin/vbuilder -IncludeExternal
+pwsh -NoProfile -File ./scripts/test-project.ps1 -Binary ./build/bin/vbuilder-cli -IncludeExternal
 
 # Repository hygiene gates (zero .py, zero binary models outside demo/, size caps, embedded fetch script sync):
 pwsh -NoProfile -File ./scripts/check-repo-hygiene.ps1
 
 # Bob head-to-head / vbuilder-only benchmark (pure pwsh 7, task pairs in bench/tasks):
-pwsh -NoProfile -File ./scripts/bench.ps1 -Binary ./build/bin/vbuilder [-BobExe /path/to/bob]
+pwsh -NoProfile -File ./scripts/bench.ps1 -Binary ./build/bin/vbuilder-cli [-BobExe /path/to/bob]
 
 # Cross-compile pure AOT Windows x64 CLI from macOS (zero MSVC, Go CGO_ENABLED=0 style):
 pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -SkipTests -WangExe /path/to/wang
 
 # Direct native build
-$w = Get-Wang
-& $w build-bin src/main.wang --backend native --no-plugins -o build/bin/vbuilder
+& $w build-bin src/main.wang --backend native --no-plugins -o build/cli
 
 # Headless checks and tests
 & $w check src/main.wang
@@ -134,13 +139,16 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 ## Wang language and ownership gotchas (battle-tested)
 
 - Methods have no explicit `self` parameter; `self` is implicit.
-- No `const`, `enum`, `match`, `trait`, `null`, ternary, or bitwise operators (`^ & | << >>`).
-- No `if` expression; `let` bindings hold values.
-- List indices are `int32` (`list.Get(i as int32)`); construct `List.New()`; append `push`
-  (no `add`).
-- `(expr) as T` is disallowed in expression position: bind a local first, then cast.
-- String literals cannot escape a quote; use raw strings where needed. `string` has no
-  `byte_at`. Only `Trim` is available (no `TrimStart` / `TrimEnd`).
+- In Wang source, use `const` for a fixed binding and `var` for reassignment. A list
+  bound with `const` can still be mutated. Write PascalCase annotations such as `@Test`.
+  Preserve `let` in the separate vbuilder-pipe language, including embedded scenes.
+- On Wang main from `6df86d85`, wide local value structs can have 5–8 flat
+  `int32`, `uint32` or `float32` fields. Restrict them to synchronous local
+  construction, reads and whole-value copies. Keep them out of parameters,
+  returns, stored fields, containers and FFI. See the installed
+  `current/docs/language-reference.md` for the exact value layout rules.
+- List indices are `int32` (`list.Get(i as int32)`); construct `List.New()`; append with `list.Push(item)`.
+- Ordinary strings accept escaped quotes. Use raw strings such as `r#"{"name":"bar"}"#` for JSON.
 - Numeric parsing: `ToF64()` / `ParseF64()` as appropriate. The identifier `val` is reserved;
   use `sval` / other names.
 - `Io.Eprintln` is unsupported in native AOT; use `os.stdio_write`. `Io.ReadLine` EOF returns
@@ -148,8 +156,8 @@ pwsh -NoProfile -File ./scripts/run-gui.ps1 -Script <path.vbuilder> -Capture <pa
 - Avoid `fs.set_root_for_test("/")` sandbox traps in tests.
 - `wang check` must show `ownership: ok (single-owner model)` — do not treat a passing
   `wang run` as an ownership check.
-- No top-level `var` globals; mutable objects / Lists must be passed explicitly as parameters.
-  A `let` global holding a mutable object does not persist across calls under native AOT.
+- Wang supports top-level `var`. Initialize global `any` and `ptr` explicitly. Use
+  `hot var` for reloadable globals. Prefer passing mutable state as parameters in this project.
 
 ## Architecture map
 

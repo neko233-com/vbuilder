@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Force build/game | Out-Null
 & $cli anim bake examples/characters/lune.vbuilder --anim all -o build/game/lune.glb --json
 & $cli anim check build/game/lune.glb --require-core --json
 & $cli anim preview build/game/lune.glb --anim walk --time 0.12 --view front --size 768x1536 --render build/game/walk.png --json
-& $env:WANG_EXE build-bin scripts/lune-sheet.wang --backend native --no-plugins -o build/sheet
+wang build-bin scripts/lune-sheet.wang --backend native --no-plugins -o build/sheet
 & ./build/sheet/vbuilder
 # Only for an art-reviewed fixture, requires a local BlackEngine checkout
 pwsh -NoProfile -File scripts/test-engine-handoff.ps1 -ReviewedFixture

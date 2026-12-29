@@ -21,15 +21,15 @@
 常用接口：
 
 ```wang
-let s = ix.session(m);
-let ok = s.validate(true);       // 闭合：每条边恰有两个反向半边且无额外半边
-let open = s.validate(false);    // 允许边界，仍拒绝非流形/重复边
+const s = ix.session(m);
+const ok = s.validate(true);       // 闭合：每条边恰有两个反向半边且无额外半边
+const open = s.validate(false);    // 允许边界，仍拒绝非流形/重复边
 s.face_vertex(f, k);
 s.corner_edge(c);
 s.split_corner(c);
 s.seam_edge(e);                  // 两侧角点节点不同的边
-let text = s.serialize();
-let t = ix.reopen_session(text); // 校验计数、面环、半边方向、节点唯一性与摘要
+const text = s.serialize();
+const t = ix.reopen_session(text); // 校验计数、面环、半边方向、节点唯一性与摘要
 ```
 
 - `reopen_session` 对损坏 JSON、错误计数、重复节点、错误半边方向、摘要不符都返回错误，不静默修补。
@@ -55,9 +55,9 @@ let t = ix.reopen_session(text); // 校验计数、面环、半边方向、节�
 选择绑定拓扑摘要：
 
 ```wang
-let s = ml.select(m, "vertex", [0, 1, 2]);
+const s = ml.select(m, "vertex", [0, 1, 2]);
 ml.check_selection(m, s);                 // 拓扑改变后返回 stale 错误
-let mapped = ml.remap_selection(s, r, after);
+const mapped = ml.remap_selection(s, r, after);
 // mapped.stale == true 表示有元素被删除；mapped.dropped 列出旧 ID
 ```
 
@@ -82,8 +82,8 @@ let mapped = ml.remap_selection(s, r, after);
 接口：
 
 ```wang
-let l = ml.create(m);                  // 空白层，绑定当前拓扑
-let c = ml.capture(m);                 // 捕获网格主 UV 与材质名
+const l = ml.create(m);                  // 空白层，绑定当前拓扑
+const c = ml.capture(m);                 // 捕获网格主 UV 与材质名
 l.add_uv(m, "albedo", u, v);           // 长度必须等于 tris.Len()
 l.init_color(m, 0.2, 0.3, 0.4, 1.0);
 l.set_face_material(m, 0, "metal");
@@ -91,17 +91,17 @@ l.set_crease(m, 4, 5, 0.75);           // 0 删除该边折痕
 l.init_skin(m, ["root", "joint"]);
 l.set_skin(m, 0, [0, 1], [0.25, 0.75]);
 l.set_corner_normal(m, 0, 0, 0, 1);    // 自动单位化并保持角点排序
-let why = l.validate(m);               // 顶层长度、范围、排序、归一化、拓扑摘要
+const why = l.validate(m);               // 顶层长度、范围、排序、归一化、拓扑摘要
 ```
 
 序列化与文档保存：
 
 ```wang
-let text = l.stringify();              // 可读 JSON 数组 + 精确二进制 hex 载荷
-let back = ml.from_text(text);         // 有 payload_hex 时按二进制精确恢复浮点
+const text = l.stringify();              // 可读 JSON 数组 + 精确二进制 hex 载荷
+const back = ml.from_text(text);         // 有 payload_hex 时按二进制精确恢复浮点
 ml.validate_doc(doc);
 ml.save_row(doc, part_index, "hero", l, false); // replace=false 时拒绝重复名
-let loaded = ml.load_layer(doc, part_index, "hero");
+const loaded = ml.load_layer(doc, part_index, "hero");
 ml.list_layers(doc, part_name);
 ```
 
@@ -159,9 +159,9 @@ ml.list_layers(doc, part_name);
 `MeshLayers.transfer_color` / `transfer_material`：
 
 ```wang
-let t = ml.transfer_color(src, src_layers, dst, dst_layers,
+const t = ml.transfer_color(src, src_layers, dst, dst_layers,
     Json.Parse(r#"{"all":true,"strength":1,"surface":{"tolerance":0.05}}"#));
-let m = ml.transfer_material(src, src_layers, dst, dst_layers,
+const m = ml.transfer_material(src, src_layers, dst, dst_layers,
     Json.Parse(r#"{"all":true,"surface":{"tolerance":0.05}}"#));
 ```
 
@@ -175,7 +175,7 @@ let m = ml.transfer_material(src, src_layers, dst, dst_layers,
 测试：`tests/mesh_layers_topology.test.wang`（原生 6 项）覆盖会话保存/重开/推进、各重映射与失效选择、全层保存/文档重开/畸形输入、顶点色绘制/掩码/夹取/转移诊断、传播冲突/裁剪/镜像/简化。
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe test tests/mesh_layers_topology.test.wang --native
+& wang test tests/mesh_layers_topology.test.wang --native
 ```
 
 边界与未实现项（诚实声明）：

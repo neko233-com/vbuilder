@@ -149,7 +149,7 @@ try {
     $panelSrc = Read-RepoText 'src/DesktopPanels.wang'
     $panelIds = @()
     if ($panelSrc) {
-        $m = [regex]::Match($panelSrc, 'fn panel_ids\(\) -> List<string> \{[\s\S]*?let all=\[([^\]]+)\];')
+        $m = [regex]::Match($panelSrc, 'fn panel_ids\(\) -> List<string> \{[\s\S]*?const all=\[([^\]]+)\];')
         if ($m.Success) { $panelIds = @([regex]::Matches($m.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) }
     }
     $docsMatch = [regex]::Match($panelSrc, 'fn tool_docs\(\) -> \[string\] \{[\s\S]*?return \[([^\]]+)\];')

@@ -6,8 +6,7 @@ For a headless mechanical production pass run `pwsh -NoProfile -File scripts/tes
 
 - Shell: pwsh 7 only. On macOS `pwsh` may be installed via Homebrew at
   `/opt/homebrew/bin/pwsh`; on Windows use the pwsh 7 `pwsh` command.
-- Resolve the verified compiler through `-WangExe`, `WANG_EXE`, or the sibling
-  `../wang/target/release/wang[.exe]`. Invalid pins fail without PATH/debug fallback.
+- Use the global `wang` on PATH by default. An explicit `-WangExe` or `WANG_EXE` takes priority. Invalid pins fail immediately.
 
 ## 2. Build and check commands
 
@@ -17,8 +16,8 @@ pwsh -NoProfile -File ./scripts/build.ps1
 pwsh -NoProfile -File ./scripts/build.ps1 -CliOnly -SkipTests
 
 # Ownership is a separate gate, not inferred from passing native tests
-& $env:WANG_EXE check src/main.wang
-& $env:WANG_EXE check src/gui.wang
+wang check src/main.wang
+wang check src/gui.wang
 ```
 
 AOT integration tests cover viewport picking, modifier edits, automatic saves,
@@ -29,10 +28,10 @@ Use `-SkipGitFixture` on the CLI matrix where local fixture commits are prohibit
 
 ```powershell
 # Native AOT test
-& $w test tests/<name>.test.wang --native
+wang test tests/<name>.test.wang --native
 
 # VM interpreter test (heavy geometry is ~900x slower; keep cases small)
-& $w test tests/<name>.test.wang
+wang test tests/<name>.test.wang
 ```
 
 Test coverage (Organizer-maintained suite):
@@ -133,7 +132,7 @@ pwsh -NoProfile -File ./scripts/compare-platform-samples.ps1 -BaselinePath ./bui
 # VB-046 self-contained pure-AOT release chain (CLI+GUI copy, sizes, isolated spec/verify/eval/export/GUI capture)
 pwsh -NoProfile -File ./scripts/test-release-chain.ps1 -ReportPath ./build/release-chain/report-windows-x64.json
 # optional CLI-only cross build (no network; skipped/untested when compiler absent; cross binary not executed on target)
-pwsh -NoProfile -File ./scripts/test-release-chain.ps1 -Target macos -WangExe ./build/wang-toolchain/release/wang.exe
+pwsh -NoProfile -File ./scripts/test-release-chain.ps1 -Target macos
 
 # VB-189/VB-190: probe; only the opt-in command below launches engines
 pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReportPath ./build/release-fixtures/engine-fixtures.json

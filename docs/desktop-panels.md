@@ -112,7 +112,7 @@
 ## 验证
 
 ```powershell
-$w = './build/wang-toolchain/release/wang.exe'
+$w = & ./scripts/resolve-wang.ps1
 & $w check src/main.wang
 & $w check src/gui.wang
 & $w test tests/desktop_panels.test.wang --native

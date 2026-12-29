@@ -155,9 +155,9 @@ import "ReimportMerge.wang" as rm;
 
 ```wang
 import "EditJson.wang" as j;
-let plan=rm.plan(local,previous,incoming);
+const plan=rm.plan(local,previous,incoming);
 if (j.flag(plan,"ok") && j.flag(plan,"ready")) {
-    let merged=rm.apply(plan);
+    const merged=rm.apply(plan);
     // 写回或继续处理 merged
 }
 ```

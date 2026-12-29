@@ -241,8 +241,8 @@ separate corner-normal layer is not written). `--format gltf` still returns `E_E
 ## Verification
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe check src/ExchangeImport.wang
-& ./build/wang-toolchain/release/wang.exe test tests/exchange_import.test.wang --native
+& wang check src/ExchangeImport.wang
+& wang test tests/exchange_import.test.wang --native
 ```
 
 `tests/exchange_import.test.wang` (11 tests) covers the capability matrix, GameFormats

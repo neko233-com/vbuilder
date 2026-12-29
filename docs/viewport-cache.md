@@ -57,10 +57,10 @@ Each part is reduced to:
 ```wang
 import "ViewportCache.wang" as vc;
 
-let cache = vc.cache();                          // enabled, 4096 entries, 64 MiB
-let first = vc.plan(cache, vc.empty_snapshot(), sceneA);
-let next  = vc.plan(cache, sceneA, sceneB);      // stateful cache transition
-let delta = vc.diff(sceneA, sceneB);             // stateless: sceneA is the baseline
+const cache = vc.cache();                          // enabled, 4096 entries, 64 MiB
+const first = vc.plan(cache, vc.empty_snapshot(), sceneA);
+const next  = vc.plan(cache, sceneA, sceneB);      // stateful cache transition
+const delta = vc.diff(sceneA, sceneB);             // stateless: sceneA is the baseline
 ```
 
 `plan(cache, previous, next)` and `diff(previous, next)` return a `Result` with `error` (`""` on success) and `data` (the plan JSON). Invalid input returns a non-empty `error`, `data.ok == false` and leaves cache counters/entries untouched.
@@ -148,9 +148,9 @@ The two capture JSON outputs have different `viewport_cache.enabled`/upload/reus
 Run from the repository root:
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe check src/ViewportCache.wang
-& ./build/wang-toolchain/release/wang.exe check tests/viewport_cache.test.wang
-& ./build/wang-toolchain/release/wang.exe test tests/viewport_cache.test.wang --native
+& wang check src/ViewportCache.wang
+& wang check tests/viewport_cache.test.wang
+& wang test tests/viewport_cache.test.wang --native
 ```
 
 ## Limits (honest scope)

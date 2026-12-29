@@ -35,9 +35,7 @@ if ($Tier -eq 'Native') {
     $GuiBinary=(Resolve-Path -LiteralPath $GuiBinary).Path
 }
 if ($Tier -in 'Geometry','Engine') {
-    if (!$WangExe -and $IsWindows) { $WangExe=[Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-    if (!$WangExe) { $WangExe=Join-Path $repo "../wang/target/release/wang$ext" }
-    $WangExe=(Resolve-Path -LiteralPath $WangExe).Path
+    $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 }
 $work=Join-Path $repo ('build/tiers/'+$Tier+'-'+[guid]::NewGuid().ToString('N'))
 $null=New-Item -ItemType Directory -Path $work -Force

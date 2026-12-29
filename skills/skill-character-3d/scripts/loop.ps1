@@ -29,8 +29,9 @@ if ($Mode -eq 'Gui') {
     return
 }
 if ($Shading -eq 'Cel' -and $Image -in 'None','Overlay') { throw 'Choose a shaded -Image such as Front; measurements and overlays have no style.' }
-if (!$WangExe) { $WangExe='../wang/target/release/wang'+$(if ($IsWindows) {'.exe'} else {''}) }
-$w=(Resolve-Path -LiteralPath $WangExe).Path
+if (!$WangExe -and $IsWindows) { $WangExe=[Environment]::GetEnvironmentVariable('WANG_EXE','User') }
+$w = if ($WangExe) { (Resolve-Path -LiteralPath $WangExe).Path }
+     else { (Get-Command wang -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source }
 $cli=Resolve-Tool $Binary 'vbuilder-cli'
 if ([IO.Path]::GetFileNameWithoutExtension($cli) -eq 'vbuilder') { throw 'Headless needs vbuilder-cli, not the desktop app' }
 $folder='build/character-loop/'+[guid]::NewGuid().ToString('N')

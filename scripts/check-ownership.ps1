@@ -14,10 +14,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrEmpty($WangExe)) { $WangExe = $env:WANG_EXE }
-if ([string]::IsNullOrEmpty($WangExe)) { $WangExe = Join-Path $PSScriptRoot '..' 'build' 'wang-toolchain' 'release' 'wang.exe' }
-if (!(Test-Path -LiteralPath $WangExe -PathType Leaf)) { Write-Error "Wang compiler not found: $WangExe"; exit 1 }
-$WangExe = (Resolve-Path -LiteralPath $WangExe).Path
+$WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 if ([string]::IsNullOrEmpty($BaselinePath)) { $BaselinePath = Join-Path $PSScriptRoot 'ownership-baseline.json' }
 $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home'
 $targets = @(

@@ -12,28 +12,15 @@ param(
     [switch]$WithGui, # retained for older callers; native builds already include the editor
     [switch]$CliOnly,
     [switch]$SkipTests,
+    [switch]$SkipPackage,
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$isWindowsHost = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
-$hostExeExt = if ($isWindowsHost) { '.exe' } else { '' }
-
-# Resolve the Wang Release compiler. Never fall back to PATH or a debug build.
-$wang = $WangExe
-if ([string]::IsNullOrEmpty($wang)) { $wang = $env:WANG_EXE }
-if (!$wang -and $IsWindows) { $wang = [Environment]::GetEnvironmentVariable("WANG_EXE", "User") }
-if (!$wang) {
-    $wang = Join-Path $PSScriptRoot '..' '..' 'wang' 'target' 'release' ('wang' + $hostExeExt)
-}
-if (-not (Test-Path -LiteralPath $wang -PathType Leaf)) {
-    Write-Error "Wang Release compiler not found at $wang; pass -WangExe or set WANG_EXE"
-    exit 1
-}
-
-$wang = (Resolve-Path -LiteralPath $wang).Path
+$wang = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
+Write-Host "Wang: $wang"
 $env:WANG_EXE = $wang
 $targetIsWindows = $Target -match '^(windows|win32|x86_64-pc-windows-(msvc|gnu))$'
 $targetIsApple = $Target -in @('macos', 'aarch64-apple-darwin')
@@ -71,25 +58,33 @@ $priorStudioHome = $env:VBUILDER_HOME
 Push-Location $repoRoot
 try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    # The first const-capable builds still reported 1.0.9.
+    & $wang refactor migrate-syntax --help *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Wang at $wang predates const bindings. Use a release build with 'wang refactor migrate-syntax' via -WangExe or WANG_EXE."
+    }
     if (!$env:WANG_HOME) { $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home' }
+    $env:WANG_HOME = [IO.Path]::GetFullPath($env:WANG_HOME, $repoRoot)
     # The only package dependency belongs to the desktop. A CLI-only build is offline.
     if ($buildGui) { $get = & $wang get . 2>&1 }
     if ($buildGui -and $LASTEXITCODE -ne 0) {
-        if ("$get" -notmatch 'missing typed Git cache') { throw "wang get . failed: $get" }
+        if ("$get" -notmatch 'missing typed Git cache|cannot restore pinned commit offline for dependency gui') { throw "wang get . failed: $get" }
         # A cold typed Git cache needs materialization before a locked get can succeed.
-        # Resolve the locked tag in an isolated scratch dir, verify the exact commit
-        # matches wang.lock (never drifting the real lock), then retry once.
+        # Populate the named slot in a scratch package. Locked get restores
+        # the pinned revision even when the branch has advanced.
         $lockText = Get-Content -Raw -Path (Join-Path $repoRoot 'wang.lock')
         $guiBlock = ($lockText -split '\[\[packages\]\]' | Where-Object { $_ -match 'name\s*=\s*"gui"' } | Select-Object -First 1)
         if (-not $guiBlock) { Write-Error 'Could not find gui block in wang.lock'; exit 1 }
         $gmRepo = [regex]::Match($guiBlock, 'git\s*=\s*"([^"]+)"')
         $gmTag = [regex]::Match($guiBlock, 'tag\s*=\s*"([^"]+)"')
+        $gmSelector = [regex]::Match($guiBlock, 'selector\s*=\s*"(tag|branch)"')
         $gmCommit = [regex]::Match($guiBlock, 'commit\s*=\s*"([0-9a-f]{40})"')
-        if (-not ($gmRepo.Success -and $gmTag.Success -and $gmCommit.Success)) {
+        if (-not ($gmRepo.Success -and $gmSelector.Success -and $gmTag.Success -and $gmCommit.Success)) {
             Write-Error 'Could not parse gui git/tag/commit fields from wang.lock'; exit 1
         }
         $guiRepo = $gmRepo.Groups[1].Value
         $guiTag = $gmTag.Groups[1].Value
+        $guiSelector = $gmSelector.Groups[1].Value
         $guiCommit = $gmCommit.Groups[1].Value
 
         $bootDir = Join-Path $repoRoot 'build/.gui-dep-bootstrap'
@@ -102,25 +97,45 @@ version = "0.2.3"
 entry = "src/main.wang"
 
 [dependencies]
-gui = { git = "$guiRepo", tag = "$guiTag" }
+gui = { git = "$guiRepo", $guiSelector = "$guiTag" }
 "@ | Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'wang.toml')
         Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'src/main.wang') -Value 'fn main() -> int { return 0; }'
         Push-Location $bootDir
         try {
-            & $wang get --update .
+            $bootReport = & $wang get --update . 2>&1
             if ($LASTEXITCODE -ne 0) { Write-Error 'GUI dependency bootstrap get failed'; exit 1 }
         } finally {
             Pop-Location
         }
         $bootLock = Get-Content -Raw -Path (Join-Path $bootDir 'wang.lock')
         $bm = [regex]::Match($bootLock, 'commit\s*=\s*"([0-9a-f]{40})"')
-        if (-not $bm.Success -or $bm.Groups[1].Value -cne $guiCommit) {
+        if (-not $bm.Success -or ($guiSelector -eq 'tag' -and $bm.Groups[1].Value -cne $guiCommit)) {
             Write-Error "Bootstrapped gui commit '$($bm.Groups[1].Value)' != locked commit '$guiCommit'; refusing drift"
             exit 1
         }
-        Write-Host "Bootstrapped typed git cache for gui @ $guiCommit (wang.lock unchanged)"
+        if ($bm.Groups[1].Value -cne $guiCommit) {
+            # Branch checkouts are shallow. Fetch only the locked object into
+            # this exact Wang cache slot and let Wang perform the checkout.
+            $slots = @($bootReport | ForEach-Object { "$_".Trim() } |
+                Where-Object { $_ -match '[/\\]selector-v2-[0-9a-f]{64}$' })
+            if ($slots.Count -ne 1) { throw "Cannot identify gui cache directory: $bootReport" }
+            $slot = Get-Item -LiteralPath $slots[0] -Force
+            $pkg = Get-Item -LiteralPath (Join-Path $env:WANG_HOME 'pkg') -Force
+            if (!$slot.PSIsContainer -or $slot.LinkType -or $slot.Parent.FullName -ne $pkg.FullName) {
+                throw 'Unexpected gui cache directory'
+            }
+            $origin = & git -C $slot.FullName remote get-url origin
+            if ($LASTEXITCODE -or $origin -cne $guiRepo) { throw 'Unexpected gui cache origin' }
+            & git -C $slot.FullName cat-file -e "$guiCommit^{commit}" 2>$null
+            if ($LASTEXITCODE) {
+                & git -C $slot.FullName fetch --depth=1 --no-tags --no-recurse-submodules --no-write-fetch-head origin $guiCommit
+                if ($LASTEXITCODE) { throw "Cannot fetch pinned gui commit $guiCommit" }
+            }
+        }
         & $wang get .
         if ($LASTEXITCODE -ne 0) { throw 'Locked dependency resolution failed' }
+        if ((Get-Content -Raw -LiteralPath 'wang.lock') -cne $lockText) { throw 'Locked GUI resolution changed wang.lock' }
+        Write-Host "Bootstrapped typed git cache for gui @ $guiCommit (wang.lock unchanged)"
     }
 
     $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
@@ -160,8 +175,15 @@ gui = { git = "$guiRepo", tag = "$guiTag" }
         if ($LASTEXITCODE -ne 0) { Write-Error "smoke: vbuilder-cli spec failed ($LASTEXITCODE)"; exit 1 }
     }
 
+    $installer = $null
+    if ($IsMacOS -and !$isCrossTarget -and $buildGui -and !$Plugins -and !$SkipPackage) {
+        $installer = & "$PSScriptRoot/package-macos.ps1" -Binary $cliBin -GuiBinary $guiBin
+        Write-Host "Installer: $($installer.path)"
+    }
     $status = @{
         ok = $true
+        compiler = $wang
+        installer = $installer
         binary = $(if ($buildGui) { $guiBin } else { $cliBin })
         cli = $cliBin
         gui = $buildGui

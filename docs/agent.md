@@ -181,7 +181,29 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Weight layers
+
+Use `skin.layer` on a bound part in an ordinary revision-pinned edit. To try a correction at half strength, include this operation in `ops`.
+
+```json
+{"op":"skin.layer","part":"bar","action":"add","name":"bend","opacity":0.5,
+ "edit":{"op":"skin.paint","vertices":[1,2],"bone":"link","value":0.8,"fallback":"hinge"}}
+```
+
+The nested weight operation inherits the part and captures the changed rows as targets. It cannot change locks or nest another layer. The first layer snapshots the original weights. Each layer blends the previous result toward its targets and normalizes to four influences. A stack holds up to 32 unique names and 1,600,000 target rows. Inspect `skin_layers` on the part or `steps[].detail.layers` after editing.
+
+Use `action:"set"` with a name and `opacity` (0 mutes, 1 fully applies), a zero-based `index` (bottom first), or both. Use `remove` with a name to drop one layer. Removing the last layer restores the base. Use `flatten` without a name to keep the evaluated result and discard the stack in the new revision. A change affecting a locked row fails. Flatten before editing weights directly, renaming palette bones or changing topology. Existing bindings and GLB exports carry evaluated weights.
+
+For rigid equipment already aligned to the skeleton in the bind pose, bind the part to the back and add a hand layer. Set its opacity to 0 to stow it or 1 to equip it. This changes the attachment for the entire take. Each exported GLB contains one evaluated state. An event marker alone does not switch the binding during playback.
+
+```json
+{"op":"skin.layer","part":"bar","action":"add","name":"held",
+ "edit":{"op":"skin.set","all":true,"weights":["right_hand",1]}}
+```
+
 ## Bake graph factors
+
+For a separate PNG, pass a connected graph to [agent texture](texture-tools.md#udim). Set `tile` for a UDIM output. The same field selects the embedded image in `material.image` and `material.flipbook`.
 
 To keep the result of a shader edit in the model, put this operation in a revision-pinned `agent apply` plan. The graph object can also come from **Nodes → Copy graph** or the `graph` field of a look override.
 

@@ -46,7 +46,7 @@
 ```wang
 import "src/AutoKey.wang" as ak;
 
-let report = ak.record(previous, next, 12, Json.Parse(r#"[]"#));
+const report = ak.record(previous, next, 12, Json.Parse(r#"[]"#));
 ```
 
 `frame` 是 `0..10000000` 的整数。函数先完整校验两个快照和强制列表，再按通道比较：
@@ -116,8 +116,8 @@ let report = ak.record(previous, next, 12, Json.Parse(r#"[]"#));
 返回报告含 `ok`、`error`、`tracks`（合并后的完整轨道集）、`inserted`、`replaced`、`total`（合并后总键数）、`track_count`。失败时 `ok:false`、`error` 说明原因，`tracks` 为空轨道集。
 
 ```wang
-let merged = ak.merge(ak.empty_tracks(), report);
-let tracks = Json.Get(merged, "tracks");
+const merged = ak.merge(ak.empty_tracks(), report);
+const tracks = Json.Get(merged, "tracks");
 ```
 
 ## 可撤销会话 `session()`
@@ -136,11 +136,11 @@ let tracks = Json.Get(merged, "tracks");
 示例：
 
 ```wang
-let s = ak.session();
+const s = ak.session();
 Assert(s.prime(base) == "");
 Assert(Json.AsBool(Json.Get(s.record(next, 10, Json.Parse(r#"[]"#)), "ok")));
-let c = s.clear();          // 清空轨道，保留基准快照
-let u = s.undo();           // 恢复 clear 前的轨道集与上一快照
+const c = s.clear();          // 清空轨道，保留基准快照
+const u = s.undo();           // 恢复 clear 前的轨道集与上一快照
 ```
 
 ## 测试
@@ -148,8 +148,8 @@ let u = s.undo();           // 恢复 clear 前的轨道集与上一快照
 `tests/auto_key.test.wang` 覆盖：仅变化通道打键与行序无关、静止帧不产生键、强制键、标量/向量属性、同帧替换与确定性合并、会话清空/撤销恢复快照，以及未知或格式错误的通道/轨道/强制选择器拒绝。
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe check src/AutoKey.wang
-& ./build/wang-toolchain/release/wang.exe test tests/auto_key.test.wang --native
+& wang check src/AutoKey.wang
+& wang test tests/auto_key.test.wang --native
 ```
 
 ## 命令行用法（CLI）

@@ -229,6 +229,6 @@ vbuilder-cli geometry rebuild build/prior.json build/candidate.json build/reques
 运行：
 
 ```powershell
-& ./build/wang-toolchain/release/wang.exe check src/PartRebuild.wang
-& ./build/wang-toolchain/release/wang.exe test tests/part_rebuild.test.wang --native
+& wang check src/PartRebuild.wang
+& wang test tests/part_rebuild.test.wang --native
 ```

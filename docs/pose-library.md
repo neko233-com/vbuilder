@@ -31,7 +31,7 @@
 ## 验证与边界
 
 ```powershell
-.\build\wang-toolchain\release\wang.exe test tests\pose_motion_advanced.test.wang --native
+wang test tests\pose_motion_advanced.test.wang --native
 ```
 
 当前只提供纯 Wang 模块 API 与 JSON 持久化；不包含桌面缩略图浏览器/拖拽面板。时间轴仍有活跃 IK 时，`paste` 会按 `PoseConstraints.apply` 规则拒绝，需先 `anim.match_fk` 或移除 IK。

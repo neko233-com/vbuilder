@@ -29,15 +29,15 @@ Construction:
 import "Core.wang" as core;
 import "BranchTopology.wang" as bt;
 
-let spec = bt.new_spec();
-let torso = spec.add_shell("torso", "body", torso_mesh);
-let neck = spec.add_shell("neck", "body", neck_mesh);
+const spec = bt.new_spec();
+const torso = spec.add_shell("torso", "body", torso_mesh);
+const neck = spec.add_shell("neck", "body", neck_mesh);
 // ... add more shells ...
-let rt = bt.analyze(torso_mesh);
-let rn = bt.analyze(neck_mesh);
+const rt = bt.analyze(torso_mesh);
+const rn = bt.analyze(neck_mesh);
 // pick loop indices from rt.loops / rn.loops (by centroid or inspection)
 spec.add_seam(torso, 3, neck, 0, 0, 1); // samples=0, rows=1
-let report = bt.stitch(spec);
+const report = bt.stitch(spec);
 \`\`\`
 
 By default every input boundary loop must be sewn and every layer must end as
@@ -196,6 +196,6 @@ The \`.json\` file is parsed by \`BranchTopology.parse_spec\` (schema
 ## Verification
 
 \`\`\`powershell
-& .\build\wang-toolchain\release\wang.exe check src\BranchTopology.wang
-& .\build\wang-toolchain\release\wang.exe test tests\branch_topology.test.wang --native
+& wang check src\BranchTopology.wang
+& wang test tests\branch_topology.test.wang --native
 \`\`\`

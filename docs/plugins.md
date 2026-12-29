@@ -65,12 +65,12 @@ src/plugin.wang
 import "PluginHost.wang" as ph;
 
 pub fn run(req: json, host: ph.HostState) -> json {
-    let args = ph.arg_json(req);
-    let width = ph.arg_num(args, "width", 60);
-    let src = "part \"box\" = box(width=" + ToString(width) + ", depth=40, height=8)\n";
-    let report = host.eval_script(src);   // requires "script:eval" grant
+    const args = ph.arg_json(req);
+    const width = ph.arg_num(args, "width", 60);
+    const src = "part \"box\" = box(width=" + ToString(width) + ", depth=40, height=8)\n";
+    const report = host.eval_script(src);   // requires "script:eval" grant
     if (report.StartsWith("E_DENIED")) { return host.envelope(false, "E_DENIED", report); }
-    let _ = host.log("generated");        // requires "log" grant
+    const _ = host.log("generated");        // requires "log" grant
     host.set_result(src);
     return host.envelope(true, "", "");
 }

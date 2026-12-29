@@ -76,7 +76,7 @@ import "src/MultiProps.wang" as mp;
 ## 选区与属性探测 `probe`
 
 ```wang
-let report = mp.probe(state, selection, properties, units);
+const report = mp.probe(state, selection, properties, units);
 ```
 
 - `selection`：非空、无重复的行 ID 数组；所有 ID 必须存在。内部按字节序排序后输出，顺序不影响结果。
@@ -122,10 +122,10 @@ let report = mp.probe(state, selection, properties, units);
 ## 属性事务 `apply`
 
 ```wang
-let result = mp.apply(state, selection, ops);
+const result = mp.apply(state, selection, ops);
 if (Json.AsBool(Json.Get(result, "ok"))) {
-    let nextState = Json.Get(result, "state");
-    let receipt = Json.Get(result, "receipt");
+    const nextState = Json.Get(result, "state");
+    const receipt = Json.Get(result, "receipt");
 }
 ```
 
@@ -228,9 +228,9 @@ if (Json.AsBool(Json.Get(result, "ok"))) {
 
 ```powershell
 # 从仓库根目录运行；check 应输出 ownership: ok (single-owner model)
-./build/wang-toolchain/release/wang.exe check src/MultiProps.wang
-./build/wang-toolchain/release/wang.exe check tests/multi_props.test.wang
-./build/wang-toolchain/release/wang.exe test tests/multi_props.test.wang --native
+wang check src/MultiProps.wang
+wang check tests/multi_props.test.wang
+wang test tests/multi_props.test.wang --native
 ```
 
 ## 非目标

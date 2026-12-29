@@ -69,15 +69,15 @@ topology. Edit `src/plugin.wang` inside an add-on and the next call loads the ne
 import "PluginHost.wang" as ph;
 
 pub fn run(req: json, host: ph.HostState) -> json {
-    let args = ph.arg_json(req);
-    let src = "part \"p\" = rounded_box(10, 10, 10, 1)\ncheck watertight\n";
-    let report = host.eval_script(src);
+    const args = ph.arg_json(req);
+    const src = "part \"p\" = rounded_box(10, 10, 10, 1)\ncheck watertight\n";
+    const report = host.eval_script(src);
     if (report.StartsWith("E_DENIED")) { return host.envelope(false, "E_DENIED", report); }
-    let rep = Json.Parse(report);
+    const rep = Json.Parse(report);
     if (!Json.AsBool(Json.Get(rep, "ok"))) {
         return host.envelope(false, "E_VERIFY", Json.AsString(Json.Get(rep, "error")));
     }
-    let _ = host.log("my_addon: generated");
+    const _ = host.log("my_addon: generated");
     host.set_result(src);
     return host.envelope(true, "", "");
 }

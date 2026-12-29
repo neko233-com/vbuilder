@@ -4,7 +4,7 @@
   Super-complete end-to-end CLI matrix for vbuilder (pure PowerShell 7, no Python).
 .DESCRIPTION
   Runs against a compiled vbuilder binary (-Binary) OR through Wang's source interpreter
-  (-WangExe + -InterpEntry, invoking `wang run <entry> -- <cliArgs>`).
+  (-InterpEntry, invoking `wang run <entry> -- <cliArgs>` with an optional -WangExe pin).
   Copies the CLI binary into an isolated directory without vbuilder so the E_GUI_NOT_FOUND
   contract is deterministic, and performs all file IO inside -WorkDir (under caller CWD).
 #>
@@ -29,7 +29,7 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # Resolve all caller-supplied relative paths before changing location.
 if (-not [string]::IsNullOrEmpty($Binary)) { $Binary = (Resolve-Path -LiteralPath $Binary).Path }
-if (-not [string]::IsNullOrEmpty($WangExe)) { $WangExe = (Resolve-Path -LiteralPath $WangExe).Path }
+if ($InterpEntry -or $WangExe) { $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe }
 if (-not [string]::IsNullOrEmpty($InterpEntry)) { $InterpEntry = (Resolve-Path -LiteralPath $InterpEntry).Path }
 $ExamplesDir = (Resolve-Path -Path $ExamplesDir).Path
 

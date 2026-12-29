@@ -13,8 +13,8 @@ editor, GUI, scene documents or existing polygon operators.
 ```wang
 import "PolyHoles.wang" as holes;
 
-let f = holes.make(outer_points, hole_loops);                 // zero normal: derive from outer
-let f2 = holes.make_with_normal(outer_points, hole_loops, n); // n fixes the front side
+const f = holes.make(outer_points, hole_loops);                 // zero normal: derive from outer
+const f2 = holes.make_with_normal(outer_points, hole_loops, n); // n fixes the front side
 ```
 
 - `Face` stores `outer: List<core.V3>`, `holes: List<List<core.V3>>` and
@@ -31,8 +31,8 @@ let f2 = holes.make_with_normal(outer_points, hole_loops, n); // n fixes the fro
 ## Validation and report
 
 ```wang
-let rep = holes.check(face, false); // strict: wrong orientation is an error
-let fixed = holes.check(face, true); // auto-reverse wrong outer / hole loops
+const rep = holes.check(face, false); // strict: wrong orientation is an error
+const fixed = holes.check(face, true); // auto-reverse wrong outer / hole loops
 ```
 
 `Report` fields:
@@ -97,9 +97,9 @@ pub fn signed_area(pts: List<core.V3>, normal: core.V3) -> float64
 ## Triangulation
 
 ```wang
-let tr = holes.triangulate(face, "plate", true);
+const tr = holes.triangulate(face, "plate", true);
 if (tr.ok) {
-    let m = tr.mesh; // Core.Mesh, name = "plate"
+    const m = tr.mesh; // Core.Mesh, name = "plate"
 }
 ```
 

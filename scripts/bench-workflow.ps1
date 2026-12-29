@@ -22,9 +22,7 @@ if ($IsWindows -and $arch -eq 'X64') { $platform='windows-x64'; $ext='.exe' }
 elseif ($IsMacOS -and $arch -eq 'Arm64') { $platform='macos-arm64'; $ext='' }
 else { throw 'Use Windows x64 or macOS arm64.' }
 $repo=Split-Path -Parent $PSScriptRoot
-if (!$WangExe -and $IsWindows) { $WangExe=[Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-if (!$WangExe) { $WangExe=Join-Path $repo "../wang/target/release/wang$ext" }
-$WangExe=(Resolve-Path -LiteralPath $WangExe).Path
+$WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 $fixture='scripts/workflow-fixture.wang'
 $sourceHash=(Get-FileHash -LiteralPath (Join-Path $repo $fixture)).Hash
 $previous=$null

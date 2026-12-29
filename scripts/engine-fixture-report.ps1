@@ -396,8 +396,7 @@ function Compare-EngineFrame {
         throw 'Identical GPU and CLI reference files are not independent evidence.'
     }
     if ($Name -eq 'gpu') {
-        $wang = $WangExe
-        if (!$wang) { $wang = Join-Path $repoParent "wang/target/release/wang$exeExt" }
+        $wang = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
         $dest = Join-Path $Fixture.work 'iou'
         $build = Invoke-ProcessCapture $wang @('build-bin','integration/EngineIou.wang','--backend','native','--no-plugins','-o',$dest) $repoRoot 120 $Fixture.env
         if ($build.exit -ne 0) { throw ('Cannot build frame checker: ' + (Limit-Text ($build.stderr + $build.stdout))) }

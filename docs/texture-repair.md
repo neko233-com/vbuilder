@@ -82,7 +82,7 @@ UV 岛判定沿用 [UvTools/UvAnalysis](uv-tools.md) 的规则：仅当一条几
 import "Core.wang" as c;
 import "TextureRepair.wang" as tr;
 
-let job = tr.job(256);
+const job = tr.job(256);
 job.add_view(tr.front_view(128, 128, front_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
 job.add_view(tr.side_view(128, 128, side_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
 job.add_view(tr.back_view(128, 128, back_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
@@ -95,12 +95,12 @@ job.lock_rect(16, 16, 32, 32);               // 手绘区域禁止改动
 job.set_image(atlas_rgba, covered_mask, locked_mask);
 job.set_fallback(24, 24, 24, 255);
 job.set_options(true, 1, true);
-let out = job.repair(mesh);                  // mesh: c.Mesh，含 UV 角点
+const out = job.repair(mesh);                  // mesh: c.Mesh，含 UV 角点
 if (!out.ok()) { /* out.error 是拒绝原因 */ }
-let pixels = out.pixels;                     // 修复后 RGBA8
-let mask = out.covered;                      // 修复后覆盖遮罩
-let pngBytes = out.png_data();               // RGBA8 PNG
-let report = out.data;                       // 确定性 JSON
+const pixels = out.pixels;                     // 修复后 RGBA8
+const mask = out.covered;                      // 修复后覆盖遮罩
+const pngBytes = out.png_data();               // RGBA8 PNG
+const report = out.data;                       // 确定性 JSON
 ```
 
 `job.repair(mesh)` 不修改 `job` 内部输入缓冲，可对同一 `job`/网格重复调用并得到相同像素、报告与 PNG 字节。

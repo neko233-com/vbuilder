@@ -9,6 +9,12 @@ For game work prioritize character, building and level workflows. For a greybox,
 
 ## Tool-first mode and visual stop rule
 
+- Use the global Wang toolchain on PATH unless the user pins a compiler. Write `const` for fixed bindings, `var` for reassignment and PascalCase annotations such as `@Test`. Keep `let` in pipe scripts. See [platforms](../../docs/platforms.md).
+- For [weight layers](../../docs/agent.md#weight-layers), add a `skin.layer` with an inner weight edit that inherits the part. Check the effective weights after adjusting opacity or order. Flatten before direct edits. Save a character project to preserve the layers.
+- Use the [ribbon recipe](../../examples/characters/ribbon.json) to bind a guide on original geometry and check `stats.rebound_vertices`. For differing joint axes, preview `[source,target,[rx,ry,rz]]` in the motion map before writing a new group.
+- For [UDIM baking](../../docs/texture-tools.md#udim), match the `tile` on the embedded image, flipbook and texture request. Use a connected `graph` for per-texel PNG output and check `covered`.
+- For repeated buildings, generate [nested modules](../../docs/game-assets.md#nested-modules). Review `layout.resolved` and pin `modules_sha256` to reject unexpected changes. Retain batch comments for Studio. Use Ctrl+Shift+C on a selected part, edit `layout`, then Ctrl+Shift+V with the original `replace_batch_sha256` to reload that batch.
+
 - Preserve `retarget_height` in `vbuilder.binding/1` when specified. This is a library motion reference in model units, not GLB export scale. Compare translations after binding round trips, not only joint names.
 
 - For silent AVC trimming/reordering, use [film sequence](../../docs/film.md#non-destructive-strip-editing). In points must be IDR; out is exclusive. Inspect the source mapping and use that revision for CLI-only `film splice` to a new path.

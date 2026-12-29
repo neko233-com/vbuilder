@@ -5,6 +5,9 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
 four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
 
+Try [editable weight layers](docs/agent.md#weight-layers), [joint-axis correction](docs/cli.md#joint-mapping), [wind guides on an existing mesh](docs/cli.md#secondary-motion) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
+For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
+
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
 
 **[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.
@@ -81,6 +84,10 @@ Splitting a repeated strip preserves the source phase and the original fade, inc
 | Edit the path | Sculpt the mesh | Mix a material |
 |---|---|---|
 | ![Curve control cage](demo/screenshots/curves.png) | ![Sculpt workspace](demo/screenshots/sculpt.png) | ![Material wiring](demo/screenshots/nodes.png) |
+
+**macOS installation** Open `build/dist/VBuilder-<version>-macos-arm64.dmg` and drag `VBuilder.app` to Applications. The editor and CLI run without a compiler. The [build scripts](docs/platforms.md) use the global `wang` on PATH by default.
+
+Building from source requires [Wang with `const` bindings](docs/platforms.md), introduced on main after the 1.0.9 release. Use `wang refactor migrate-syntax File.wang` to preview changes to older Wang code. Scene scripts (`.vbuilder`) still use `let`.
 
 ```powershell
 # PowerShell 7; set WANG_EXE to a verified Wang release compiler if needed

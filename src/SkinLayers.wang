@@ -1,0 +1,171 @@
+// Sparse, ordered replacement layers over a lossless bind-space base.
+// The binding always holds the evaluated result so readers and exporters
+// never need a layer evaluator to reproduce a pose.
+import "AgentDoc.wang" as doc;
+import "ComponentSets.wang" as sets;
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+import "SkinWeights.wang" as weights;
+import "SkinBuffer.wang" as buffer;
+
+fn summary(items:json) -> json {
+    const out=Json.Array();
+    for i in 0..Json.Len(items) {
+        const layer=j.row(items,i); const row=Json.Object();
+        Json.Set(row,"name",Json.FromString(j.text(layer,"name")));
+        Json.Set(row,"opacity",Json.Get(layer,"opacity"));
+        Json.Set(row,"vertices",j.idx(Json.Len(Json.Get(layer,"ids"))));
+        Json.Push(out,row);
+    }
+    return out;
+}
+
+pub fn describe(d:doc.Document,part:string) -> json {
+    const rows=Json.Get(d.links.doc,"skinLayers");
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i);
+        if (j.text(row,"source")==d.links.active && j.text(row,"part")==part) {
+            return summary(Json.Get(row,"items"));
+        }
+    }
+    return Json.Array();
+}
+
+fn valid_opacity(v:json) -> bool { return j.number(v) && Json.AsF64(v)>=0 && Json.AsF64(v)<=1; }
+
+pub class Stack {
+    skin:rig.Skin; receipt:json;
+    fn evaluate(d:doc.Document,index:int32,row:json,check:bool) -> string {
+        const m=d.parts.Get(index); const n=m.vcount(); const part=m.name;
+        if (!d.bound() || d.r.skin_index(part)!=index || j.text(row,"topology_sha256")!=sets.signature(m)) {
+            return "Stale skin layers on "+part;
+        }
+        const current=d.r.skins.Get(index);
+        if (current.weights.Len()!=n || current.locks.Len()!=n) { return "Incomplete skin on "+part; }
+        self.skin=rig.skin(part);
+        const bad=buffer.decode(d.r,self.skin,Json.Get(row,"base"),n);
+        if (bad!="") { return "Layer base: "+bad; }
+        const items=Json.Get(row,"items"); const names:List<string> = List.New();
+        if (Json.Type(items)!="array" || Json.Len(items)>32) { return "Expected up to 32 skin layers"; }
+        var total=0;
+        for k in 0..Json.Len(items) {
+            const layer=j.row(items,k); const name=j.text(layer,"name"); const ids=Json.Get(layer,"ids");
+            if (!j.label(name) || names.Contains(name) || !valid_opacity(Json.Get(layer,"opacity"))) { return "Invalid skin layer: "+name; }
+            names.Push(name);
+            if (Json.Type(ids)!="array" || Json.Len(ids)<1 || Json.Len(ids)>n) { return "Invalid layer selection"; }
+            total+=Json.Len(ids);
+            if (total>1600000) { return "Reduce skin layer size or flatten"; }
+            const painted=rig.skin(part); const fade=Json.AsF64(Json.Get(layer,"opacity"));
+            const why=buffer.decode(d.r,painted,Json.Get(layer,"target"),Json.Len(ids));
+            if (why!="") { return "Layer "+name+": "+why; }
+            var last = -1;
+            for v in 0..Json.Len(ids) {
+                if (!j.integer(j.row(ids,v),last+1,n-1)) { return "Expected ascending skin layer indices"; }
+                const id=Json.AsI64(j.row(ids,v)) as int32; last=id;
+                const w=weights.lerp(self.skin.weights.Get(id),painted.weights.Get(v),fade);
+                self.skin.weights.Set(id,w);
+            }
+        }
+        var count=0;
+        for i in 0..n {
+            self.skin.locks.Set(i,current.locks.Get(i));
+            if (weights.same(self.skin.weights.Get(i),current.weights.Get(i))) { continue; }
+            if (check) { return "Skin changed outside layers on "+part+" at "+ToString(i)+". Flatten before direct edits."; }
+            if (current.locks.Get(i)) { return "Locked layer vertex "+part+j.at(i); }
+            count+=1;
+        }
+        Json.Set(self.receipt,"changed",j.idx(count));
+        Json.Set(self.receipt,"layers",summary(items));
+        return "";
+    }
+
+    pub fn apply(d:doc.Document,index:int32,op:json,target:rig.Skin) -> string {
+        const action=j.text(op,"action"); const name=j.text(op,"name"); const part=d.parts.Get(index).name;
+        if (!d.bound() || d.r.skin_index(part)!=index) { return "Create a binding first"; }
+        var keys="op part action";
+        if (action!="flatten") {
+            keys+=" name"; if (!j.label(name)) { return "Expected a layer name"; }
+            if (action=="add") { keys+=" edit opacity"; }
+            else if (action=="set") { keys+=" opacity index"; }
+            else if (action!="remove") { return "Expected add, set, remove or flatten"; }
+        }
+        const bad=j.fields(op,keys); if (bad!="") { return bad; }
+        if (Json.Has(op,"opacity") && !valid_opacity(Json.Get(op,"opacity"))) { return "Expected opacity 0..1"; }
+        const rows=Json.Get(d.links.doc,"skinLayers"); const next=Json.Array();
+        if (Json.Has(d.links.doc,"skinLayers") && Json.Type(rows)!="array") { return "Invalid skinLayers"; }
+        var stack=Json.Object(); var found=false;
+        for i in 0..Json.Len(rows) {
+            const row=j.row(rows,i);
+            if (j.text(row,"source")!=d.links.active || j.text(row,"part")!=part) { Json.Push(next,row); continue; }
+            if (found) { return "Duplicate skin stack"; }
+            stack=Json.Parse(Json.Stringify(row)); found=true;
+        }
+        const prior=d.r.skins.Get(index);
+        if (!found && action!="add") { return "No skin layers on "+part; }
+        if (action=="flatten") {
+            for i in 0..prior.weights.Len() { self.skin.append(prior.weights.Get(i),prior.locks.Get(i)); }
+            Json.Set(self.receipt,"layers",Json.Array()); Json.Set(self.receipt,"changed",j.idx(0));
+            d.set_link("skinLayers",next); return "";
+        }
+        if (found) {
+            const why=self.evaluate(d,index,stack,true); if (why!="") { return why; }
+        } else {
+            Json.Set(stack,"source",Json.FromString(d.links.active)); Json.Set(stack,"part",Json.FromString(part));
+            Json.Set(stack,"topology_sha256",Json.FromString(sets.signature(d.parts.Get(index))));
+            Json.Set(stack,"base",buffer.encode(d.r,prior)); Json.Set(stack,"items",Json.Array());
+        }
+        const items=Json.Get(stack,"items"); const layers=Json.Array(); var pos = -1;
+        for i in 0..Json.Len(items) { if (j.text(j.row(items,i),"name")==name) { pos=i; } }
+        if (action=="add") {
+            if (pos>=0 || Json.Len(items)>=32) { return "Layer already exists or stack full"; }
+            if (target.weights.Len()!=prior.weights.Len()) { return "Expected a weight edit"; }
+            const ids=Json.Array(); const painted=rig.skin(part);
+            for i in 0..prior.weights.Len() {
+                if (weights.same(prior.weights.Get(i),target.weights.Get(i))) { continue; }
+                Json.Push(ids,j.idx(i)); painted.append(target.weights.Get(i),false);
+            }
+            if (Json.Len(ids)==0) { return "Layer has no weight changes"; }
+            const layer=Json.Object(); Json.Set(layer,"name",Json.FromString(name)); Json.Set(layer,"ids",ids);
+            Json.Set(layer,"target",buffer.encode(d.r,painted)); Json.Set(layer,"opacity",Json.FromF64(1));
+            if (Json.Has(op,"opacity")) { Json.Set(layer,"opacity",Json.Get(op,"opacity")); }
+            Json.Push(items,layer); Json.Set(stack,"items",items);
+        } else {
+            if (pos<0) { return "Unknown skin layer: "+name; }
+            if (action=="set" && !Json.Has(op,"opacity") && !Json.Has(op,"index")) { return "Set opacity or index"; }
+            const dest=j.get_int(op,"index",pos);
+            if (Json.Has(op,"index") && !j.integer(Json.Get(op,"index"),0,Json.Len(items)-1)) { return "Invalid layer index"; }
+            const layer=j.row(items,pos);
+            if (Json.Has(op,"opacity")) { Json.Set(layer,"opacity",Json.Get(op,"opacity")); }
+            var cursor=0;
+            for i in 0..Json.Len(items) {
+                if (action=="set" && i==dest) { Json.Push(layers,layer); continue; }
+                if (cursor==pos) { cursor+=1; }
+                if (cursor<Json.Len(items)) { Json.Push(layers,j.row(items,cursor)); cursor+=1; }
+            }
+            Json.Set(stack,"items",layers);
+        }
+        const why=self.evaluate(d,index,stack,false); if (why!="") { return why; }
+        if (Json.Len(Json.Get(stack,"items"))>0) { Json.Push(next,stack); }
+        d.set_link("skinLayers",next);
+        return "";
+    }
+}
+
+pub fn create(part:string) -> Stack {
+    return new Stack {skin:rig.skin(part),receipt:Json.Object()};
+}
+
+pub fn validate(d:doc.Document) -> string {
+    if (!Json.Has(d.links.doc,"skinLayers")) { return ""; }
+    const rows=Json.Get(d.links.doc,"skinLayers"); const names:List<string> = List.New();
+    if (Json.Type(rows)!="array") { return "Expected skinLayers array"; }
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i);
+        if (j.text(row,"source")!=d.links.active) { continue; }
+        const name=j.text(row,"part"); const index=j.part_index(d.parts,name);
+        if (index<0 || names.Contains(name)) { return "Missing or duplicate skin layer part: "+name; }
+        names.Push(name);
+        const st=create(name); const bad=st.evaluate(d,index,row,true); if (bad!="") { return bad; }
+    }
+    return "";
+}

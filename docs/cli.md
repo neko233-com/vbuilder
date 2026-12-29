@@ -123,6 +123,8 @@ Use `project build --dry-run` for the write plan. `--only` is a declared relativ
 
 See [Agent editing](agent.md) for selectors and pinned retries, [budget estimates](delivery.md) for assumptions, and [Studio](studio.md) for editing a copy, locale coverage and portable controls.
 
+Use `--texture '{"channel":"base","tile":1002,"size":512}'` to bake one UDIM tile. Include `graph` for [per-texel graph evaluation](texture-tools.md#udim). The Nodes workspace writes the same PNG. For editable weight corrections see [skin.layer](agent.md#weight-layers).
+
 For [timed textures](texture-tools.md#flipbook) use `agent texture FILE --part shell --texture '{"channel":"base","time":0.25,"size":256,"sheet":{"columns":4,"frames":8,"fps":12}}' -o build/sheet.png --json`. Use a new output. `agent look` accepts `time` and a per-part `image_slot`.
 
 ## Reference images and reconstruction
@@ -484,6 +486,7 @@ Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
   `.rig.json` next to a saved scene supplies the game exporter with authored rig/clip data.
 - **Explicit Wang execution**: `--run`, the **.wang → Run trusted generator** action or
   `vbuilder-cli run` starts the selected Wang compiler with a script path as an argument.
+  `VB_WANG_EXE` and then `WANG_EXE` take priority. Otherwise the runner checks absolute directories on PATH for the global compiler. For Finder launches it also supports the managed `WANG_PREFIX/current` location or `~/.local/bin/wang` on macOS.
   The program must print only a `.vbuilder` scene on stdout. The CLI evaluates in scene mode;
   desktop edits a generated copy. This runs real code: do not run untrusted files.
   See [studio_camera.wang](../examples/studio_camera.wang). Failures use `E_WANG`.
@@ -716,12 +719,15 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 
 ```powershell
 & $cli anim dynamics list --json
+& $cli anim dynamics examples/characters/ribbon.vbuilder --settings examples/characters/ribbon.json --motion rest -o build/ribbon.vproject --json
 & $cli anim dynamics --settings examples/characters/summer-breeze.json -o build/summer.vproject
 & $cli anim dynamics --hair braid --color chestnut --cloth scarf --fabric silk --drift petal --wind -1,2,0.6 --motion run -o build/silk.glb --json
 & $cli anim dynamics build/fly.vproject --drift feather --count 32 --seed 123 -o build/feathers.vproject
 ```
 
 Without input, start with Lune. A new hairstyle replaces the starter curtain and can recolor the fringe. With a `.vbuilder` or `.vproject`, append layers instead of erasing existing geometry. Input mesh and joint names must not collide with generated names. Use named joints `head` for hair, `chest` for a cape, `neck` for scarves and `hips` for a skirt. Drift only requires a root. Unbound scenes use the fitted humanoid. A new project must be beside its source project; no overwrites.
+
+To rebind an existing mesh, edit `guides[].points` in the [ribbon recipe](../examples/characters/ribbon.json). Re-run on the original asset with a fresh output name. Inspect `stats.rebound_vertices` and the contact metrics.
 
 Keep the input timeline by default (or walk / first animal motion without a take). `--motion` explicitly replaces the body action with a built-in, installed `group/name`, compatible creature action or `rest`. CLI options override [recipe fields](spec.md#secondary-motion) in any order: `--hair`, `--hair-length`, `--color`, `--cloth`, `--cloth-length`, `--fabric`, `--drift`, `--count`, `--size`, `--seed`, `--wind X,Y,Z`, `--gust`. For example `--hair-length 0.6` means 60% of the reference height. Re-run against the pre-effect project to vary the recipe. The output is a regular weight-painted rig with editable curves, not a live simulation; wind changes require rebaking. GLB checks include every whole frame and the final boundary.
 
@@ -788,11 +794,13 @@ MCP `motion_library` only searches the local index, accepts `query`, `group`, `o
 ./build/bin/vbuilder-cli anim library map stage/reach --target build/actor.vproject --dry-run --json
 ```
 
-The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joints` for the original `source`, effective `joint`, `target`, `method` and number of clips using the joint. Save the returned `map` object (not the wrapper), edit `pairs` or `skip`, then preview with `--map`. [The file](../examples/motions/stage-to-human.json) replaces the proposal. `--target` also takes a species ID like `dragon`. Only name mapping and reference-height translation are applied, not changes of rest axes or body proportions.
+The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joints` for the original `source`, effective `joint`, `target`, `method` and number of clips using the joint. Save the returned `map` object (not the wrapper), edit `pairs` or `skip`, then preview with `--map`. [The file](../examples/motions/stage-to-human.json) replaces the proposal. `--target` also takes a species ID like `dragon`. If a local axis differs, replace a pair with e.g. `["mixamorig:Hips","hips",[90,0,0]]`. The correction rotates local offsets and changes the rotation basis before height scaling. Preview and the exported group use the same corrected keys. Bone proportions and rest axes are never inferred.
 
 `--dry-run` succeeds on a valid but incomplete proposal: check `ready` and per-motion track counts under `motions`. Omitted rows block publishing unless `--partial` explicitly allows dropping them. Every included motion still needs at least one mapped track. The source never changes. MCP `motion_map` is preview-only: pass `source`, `target`, optionally inline `map` and boolean `partial`, never an output group or import URL.
 
 ## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
+
+Generate a [nested shop layout](game-assets.md#nested-modules) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/arcade.json) --json`. Inspect `layout.resolved` before reusing the returned `layout.modules_sha256` to guard another placement. Keep the generated batch comments if you want to [reload the layout in Studio](game-assets.md#nested-modules).
 
 **Game levels**: `vbuilder --workspace level` starts an editable room with a character. `vbuilder map.vbuilder --workspace level` edits an existing source. `vbuilder-cli addon builtin level --json` returns the source plus [layout metadata](game-assets.md#level-layout); omit `--json` for plain pipe. Level `--args` accepts up to 32768 characters subject to host command-line limits.
 

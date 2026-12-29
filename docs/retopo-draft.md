@@ -20,23 +20,23 @@ JSON and embedded in snapshots written by `geometry retopo -o`.
 ```wang
 import "RetopoDraft.wang" as retopo;
 
-let d = retopo.create();
+const d = retopo.create();
 d.configure(Json.Parse(r#"{"max_deviation":0.05,"offset":0.0,"inside_tolerance":0.01,"outside_tolerance":0.05,"symmetry_axis":"x","symmetry_origin":0.0,"symmetry_tolerance":0.05,"uv_axis":"z","uv_scale":1.0}"#));
 
 // Snap points: closest point or ray (offset/inside/outside may be overridden per call).
-let a = d.add_point(ref, Json.Parse(r#"{"point":[-0.5,-0.5,1.0],"offset":-0.2}"#));
-let b = d.add_point(ref, Json.Parse(r#"{"mode":"ray","origin":[0.5,-0.5,5],"direction":[0,0,-1]}"#));
+const a = d.add_point(ref, Json.Parse(r#"{"point":[-0.5,-0.5,1.0],"offset":-0.2}"#));
+const b = d.add_point(ref, Json.Parse(r#"{"mode":"ray","origin":[0.5,-0.5,5],"direction":[0,0,-1]}"#));
 // ... add remaining points ...
 d.add_edge(a.id, b.id);
 // ... add the rest of the loop ...
 d.add_face(Json.Parse(r#"[0,1,2,3]"#));
 
-let out = d.build_mesh(ref);
+const out = d.build_mesh(ref);
 if (out.error != "") { /* reject */ }
-let mesh = out.mesh;
+const mesh = out.mesh;
 
-let saved = d.save();
-let loaded = retopo.reopen(saved);
+const saved = d.save();
+const loaded = retopo.reopen(saved);
 ```
 
 ## API
@@ -364,8 +364,8 @@ mismatch, CLI option flags, verified snapshot replay plus `#@retopo1`
 extraction, and malformed draft/reference/flag errors.
 
 ```powershell
-& .\build\wang-toolchain\release\wang.exe check src\RetopoDraft.wang
-& .\build\wang-toolchain\release\wang.exe check tests\retopo_draft.test.wang
-& .\build\wang-toolchain\release\wang.exe test tests\retopo_draft.test.wang --native
-& .\build\wang-toolchain\release\wang.exe test tests\retopo_chain.test.wang --native
+& wang check src\RetopoDraft.wang
+& wang check tests\retopo_draft.test.wang
+& wang test tests\retopo_draft.test.wang --native
+& wang test tests\retopo_chain.test.wang --native
 ```

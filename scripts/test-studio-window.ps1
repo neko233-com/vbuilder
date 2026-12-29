@@ -23,10 +23,7 @@ try {
     $env:TEMP = $env:TMP = $env:TMPDIR = "$out/tmp"
     if (!$env:WANG_HOME) { $env:WANG_HOME = Join-Path $root 'build/wang-home' }
     if (!$SkipBuild) {
-        if (!$WangExe) { $WangExe = $env:WANG_EXE }
-        if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
-        if (!$WangExe) { $WangExe = "../wang/target/release/wang$ext" }
-        $compiler = (Resolve-Path -LiteralPath $WangExe).Path
+        $compiler = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
         $opts = @('build-bin','scripts/studio-window.wang','--backend','native','--no-plugins','-o','build/test-out/studio-window/bin')
         if ($IsWindows) { $opts += @('--mode','app') }
         & $compiler @opts

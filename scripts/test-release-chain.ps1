@@ -4,7 +4,8 @@
   VB-046 pure-AOT release-chain verification.
 .DESCRIPTION
   Verifies the built CLI + GUI binaries, copies them into a self-contained release folder
-  (with a manifest), and exercises spec / verify / eval+render / export / GUI capture from an
+  (with a manifest), builds and verifies a DMG on Apple Silicon, and exercises
+  spec / verify / eval+render / export / GUI capture from an
   isolated working directory with a minimal environment (no WANG_EXE, no WANG_HOME, minimal PATH,
   no source-tree references). Optionally runs a CLI-only cross build when -Target and a verified
   Wang compiler are available (no network). Writes a JSON report and exits non-zero on any broken
@@ -347,9 +348,21 @@ Add-Check 'gui_capture_bmp' $guiOk $(if ($bmpInfo.exists) { "$($bmpInfo.bytes) b
 Add-Check 'gui_capture_json_backend' ($guiRun.json -and $guiRun.json['schema'] -eq 'vbuilder.gui.capture/1' -and $guiRun.json['backend']) $(if ($guiRun.json) { "backend=$($guiRun.json['backend'])" } else { 'no JSON' })
 Add-Check 'profile_started_empty' ($profileAtStart -eq 0) "entries=$profileAtStart"
 
+$installer = $null
+if ($IsMacOS) {
+    try {
+        $dmg = & "$PSScriptRoot/package-macos.ps1" -Binary $relCli -GuiBinary $relGui -OutputDirectory $releaseDir
+        $installer = [ordered]@{
+            file = [IO.Path]::GetFileName($dmg.path); sha256 = $dmg.sha256; bytes = $dmg.bytes
+            signature = $dmg.signature; verified = $dmg.verified
+        }
+        Add-Check 'macos_installer' ($dmg.verified -and (Test-Path -LiteralPath "$($dmg.path).sha256")) $installer.file
+    } catch { Add-Check 'macos_installer' $false $_.Exception.Message }
+}
 $manifest = [ordered]@{
     schema = 'vbuilder.release-package/1'
     package = 'vbuilder release drop'
+    installer = $installer
     created_at = (Get-Date).ToUniversalTime().ToString('o')
     host = $hostId
     cli = [ordered]@{ file = [IO.Path]::GetFileName($relCli); bytes = $cliInfo.bytes; sha256 = $cliInfo.sha256 }
@@ -369,22 +382,7 @@ if (-not [string]::IsNullOrWhiteSpace($Target)) {
         $crossInfo.status = 'failed'; $crossInfo.reason = "unsupported target '$Target'"
         Add-Check 'cross_build_target_valid' $false $crossInfo.reason
     } else {
-        $compiler = ''
-        if (-not [string]::IsNullOrWhiteSpace($WangExe)) {
-            if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $compiler = (Resolve-Path -LiteralPath $WangExe).Path }
-            else {
-                $crossInfo.status = 'failed'; $crossInfo.reason = "explicit -WangExe not found: $WangExe"
-                Add-Check 'cross_build_compiler' $false $crossInfo.reason
-            }
-        } else {
-            $candidates = @()
-            if ($env:WANG_EXE) { $candidates += $env:WANG_EXE }
-            $candidates += (Join-Path $repoRoot ('build/wang-toolchain/release/wang' + $exeExt))
-            $candidates += (Join-Path $repoRoot ('../wang/target/release/wang' + $exeExt))
-            foreach ($cand in $candidates) {
-                if (Test-Path -LiteralPath $cand -PathType Leaf) { $compiler = (Resolve-Path -LiteralPath $cand).Path; break }
-            }
-        }
+        $compiler = [string](& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe -Optional)
         if ($compiler) {
             $crossInfo.compiler = Get-NormalizedPath $compiler
             $pwshExe = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
@@ -410,7 +408,7 @@ if (-not [string]::IsNullOrWhiteSpace($Target)) {
             }
         } elseif ($crossInfo.status -ne 'failed') {
             $crossInfo.status = 'untested'
-            $crossInfo.reason = 'no Wang compiler found (checked -WangExe, WANG_EXE, build/wang-toolchain and ../wang); cross build skipped without failing host chain'
+            $crossInfo.reason = 'no global Wang on PATH or explicit pin, cross build skipped'
             Add-Check 'cross_build_compiler' $true 'untested: compiler unavailable (no network used)'
         }
     }
@@ -439,6 +437,7 @@ $report = [ordered]@{
     }
     package = [ordered]@{
         release_dir = Get-NormalizedPath $releaseDir
+        installer = $installer
         manifest = Get-NormalizedPath $releaseManifestPath
         cli = [ordered]@{ file = [IO.Path]::GetFileName($relCli); bytes = $cliInfo.bytes; sha256 = $cliInfo.sha256 }
         gui = [ordered]@{ file = [IO.Path]::GetFileName($relGui); bytes = $guiInfo.bytes; sha256 = $guiInfo.sha256 }
@@ -483,7 +482,8 @@ $summaryOut = [ordered]@{
     checks_total = $checks.Count
     checks_passed = $passedCount
     checks_failed = $failedCount
-    package = Get-NormalizedPath $releaseDir
+    package = $(if ($installer) { Get-NormalizedPath (Join-Path $releaseDir $installer.file) }
+        else { Get-NormalizedPath $releaseDir })
     report = Get-NormalizedPath $ReportPath
     cross_build_status = $crossInfo.status
 }

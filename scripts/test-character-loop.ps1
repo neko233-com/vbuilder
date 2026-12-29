@@ -4,7 +4,7 @@ param([string]$Binary='', [string]$WangExe=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 if (!$Binary) { $Binary="$root/build/bin/vbuilder-cli"+$(if ($IsWindows) {'.exe'} else {''}) }
-if (!$WangExe) { $WangExe="$root/../wang/target/release/wang"+$(if ($IsWindows) {'.exe'} else {''}) }
+$WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 $call=@{WangExe=(Resolve-Path -LiteralPath $WangExe).Path; Binary=(Resolve-Path -LiteralPath $Binary).Path}
 $work="$root/build/character-loop-test-"+[guid]::NewGuid().ToString('N')
 New-Item -ItemType Directory "$work/.agents/skills" | Out-Null

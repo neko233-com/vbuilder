@@ -3,6 +3,10 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+角色制作可用[桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)调整权重、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场](docs/cli.md#secondary-motion)。
+关卡支持[嵌套模块、门窗替换和已放置批次的变体重载](docs/game-assets.md#nested-modules)。
+材质支持[按 UDIM 格绑定图片、跨格绘制和逐像素节点烘焙](docs/texture-tools.md#udim)，桌面和命令行都能输出 PNG。
+
 **[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯和整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
 
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。
@@ -74,6 +78,10 @@
 | 曲线控制点 | 网格雕刻 | 材质节点 |
 |---|---|---|
 | ![曲线控制点](demo/screenshots/curves.png) | ![雕刻笔刷](demo/screenshots/sculpt.png) | ![材质接线](demo/screenshots/nodes.png) |
+
+**macOS 安装** 打开 `build/dist/VBuilder-<版本>-macos-arm64.dmg`，将 `VBuilder.app` 拖到“应用程序”。[构建和验证安装包](docs/platforms.md#macos-安装包)时默认使用全局 `wang`。运行时无需编译器。
+
+源码构建需要[支持 `const` 的 Wang 主线编译器](docs/platforms.md)，发行版 1.0.9 早于这次语法变更。用 `wang refactor migrate-syntax File.wang` 可预览旧 Wang 源码的迁移结果。场景脚本 `.vbuilder` 仍用 `let`。
 
 ```powershell
 # PowerShell 7；可用 WANG_EXE 指向已验证的 Wang Release 编译器
@@ -265,7 +273,7 @@ Diagnostics.wang  (拓扑：边界/非流形边、边界环、连通分量、
 
 ## 快速开始
 
-前置条件：PowerShell 7 与 Wang Release 编译器（本机验证修订 `277ad10a`）。可用 `-WangExe` 或 `WANG_EXE` 指定，详见[平台说明](docs/platforms.md)。
+前置条件为 PowerShell 7 和支持 `const` 的全局 Wang 编译器。可用 `-WangExe` 或 `WANG_EXE` 指定，详见[平台说明](docs/platforms.md)。
 
 ```powershell
 # 默认同时构建桌面和无头工具

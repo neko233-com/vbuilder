@@ -14,7 +14,7 @@ Two acceptance layers cover the journey:
 ## Headless journey test
 
 ```powershell
-$w = './build/wang-toolchain/release/wang.exe'
+$w = & ./scripts/resolve-wang.ps1
 & $w check tests/desktop_journey.test.wang
 & $w test tests/desktop_journey.test.wang --native
 ```
