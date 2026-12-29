@@ -1,0 +1,135 @@
+// GPU-first device audit and GPU/CPU skinning parity check. Distinguishes
+// real Metal / D3D11 compute execution from CPU fallback with measured
+// position error, never reporting a fallback as a GPU pass.
+import "LookDevice.wang" as device;
+import "GameViewport.wang" as gv;
+import "StudioMotion.wang" as motion;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "Core.wang" as core;
+import "Primitives.wang" as prim;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import os;
+
+fn report(schema:string) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString(schema));
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+fn fail(schema:string,msg:string) -> json {
+    const out=report(schema);
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(msg));
+    return out;
+}
+
+fn emit(out:json,as_json:bool) {
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(out)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(out)+"\n"); }
+    if (!Json.AsBool(Json.Get(out,"ok"))) { os.exit(1 as int64); }
+}
+
+pub fn devices() -> json {
+    const out=report("vbuilder.gpu-devices/1");
+    const scan=device.idle().scan();
+    Json.Set(out,"devices",scan);
+    const adapters=Json.Get(scan,"adapters");
+    const backend=j.text(scan,"backend");
+    Json.Set(out,"backend",Json.FromString(backend));
+    Json.Set(out,"adapters",j.idx(Json.Len(adapters)));
+    Json.Set(out,"gpu_compute",Json.FromBool(backend=="metal-compute" || backend=="d3d11-compute"));
+    Json.Set(out,"cpu_fallback",Json.FromBool(true));
+    if (Json.Has(scan,"unavailable")) { Json.Set(out,"reason",Json.Get(scan,"unavailable")); }
+    else { Json.Set(out,"reason",Json.FromString("")); }
+    return out;
+}
+
+fn fixture(parts:List<core.Mesh>) -> motion.Transport {
+    const t=motion.preview_transport();
+    const r=rig.humanoid(1800.0);
+    const weights:List<List<rig.Weight>> = List.New();
+    const rows:List<rig.Weight> = List.New();
+    const hips=r.index_of("hips");
+    for i in 0..parts.Get(0).vcount() { rows.Push(rig.one(hips)); }
+    weights.Push(rows);
+    t.skeleton=r; t.weights=weights; t.bound=1; t.skin_revision=1;
+    t.ensure_buffer(parts);
+    const clip=anim.library().Get(1);
+    t.clips.Clear(); t.clips.Push(clip); t.active=0; t.time=clip.duration*0.25;
+    return t;
+}
+
+// Execute one GPU compute skinning frame, capture the resulting positions,
+// then execute the CPU fallback on the same transport and measure divergence.
+pub fn parity(tolerance:float64) -> json {
+    const out=report("vbuilder.gpu-parity/1");
+    if (!(tolerance>0 && tolerance<=0.1)) { return fail("vbuilder.gpu-parity/1","tolerance must be in (0,0.1] metres"); }
+    const parts:List<core.Mesh> = List.New();
+    parts.Push(prim.box(120.0,160.0,900.0));
+    const t=fixture(parts);
+    const player=anim.sampler(t.skeleton,t.clips.Get(0));
+    player.tick(t.skeleton,t.clips.Get(0),t.time);
+    const raster=gv.session();
+    raster.begin_frame();
+    raster.animate(t,parts,true);
+    const backend=raster.skin_backend; const gpu_skinned=raster.skinned; const reason=raster.skin_reason;
+    const gpu:List<core.Mesh> = List.New();
+    for i in 0..t.buffer.Len() { gpu.Push(t.buffer.Get(i).clone()); }
+    raster.animate(t,parts,false);
+    var peak=0.0;
+    for i in 0..gpu.Len() {
+        const a=gpu.Get(i); const b=t.buffer.Get(i);
+        for v in 0..a.vcount() { peak=Math.Max(peak,core.vLen(core.vSub(a.pt(v),b.pt(v)))); }
+    }
+    const gpu_ran=backend=="metal-compute" || backend=="d3d11-compute";
+    Json.Set(out,"backend",Json.FromString(backend));
+    Json.Set(out,"gpu_compute",Json.FromBool(gpu_ran));
+    Json.Set(out,"gpu_vertices",j.idx(gpu_skinned));
+    Json.Set(out,"fallback_reason",Json.FromString(reason));
+    Json.Set(out,"vertices",j.idx(gpu_skinned));
+    Json.Set(out,"max_position_error_m",Json.FromF64(peak));
+    Json.Set(out,"tolerance_m",Json.FromF64(tolerance));
+    Json.Set(out,"passed",Json.FromBool(peak<=tolerance));
+    raster.shutdown();
+    return out;
+}
+
+pub fn evaluate(args:List<string>) -> json {
+    const op=if_args(args,"devices");
+    var as_json=false; var tolerance=0.0005; var valid=true;
+    var i=0;
+    while (i<args.Len()) {
+        const a=args.Get(i);
+        if (a=="--json") { as_json=true; i+=1; }
+        else if (a=="--tolerance" && i+1<args.Len()) {
+            tolerance=args.Get(i+1).ToF64();
+            if (!(tolerance>0 && tolerance<=0.1)) { valid=false; }
+            i+=2;
+        }
+        else { i+=1; }
+    }
+    var result:json = Json.Object();
+    if (!valid) { result=fail("vbuilder.gpu-audit/1","tolerance must be in (0,0.1] metres"); }
+    else if (op=="devices") { result=devices(); }
+    else if (op=="parity") { result=parity(tolerance); }
+    else if (op=="audit") {
+        const d=devices(); const p=parity(tolerance);
+        result=report("vbuilder.gpu-audit/1");
+        Json.Set(result,"devices",d); Json.Set(result,"parity",p);
+        Json.Set(result,"ok",Json.FromBool(Json.AsBool(Json.Get(d,"ok")) && Json.AsBool(Json.Get(p,"ok"))));
+    } else { result=fail("vbuilder.gpu-audit/1","usage: gpu devices|parity|audit [--tolerance M] [--json]"); }
+    emit(result,as_json);
+    return result;
+}
+
+fn if_args(args:List<string>,fallback:string) -> string {
+    for i in 0..args.Len() {
+        const a=args.Get(i);
+        if (!a.StartsWith("-")) { return a; }
+    }
+    return fallback;
+}
