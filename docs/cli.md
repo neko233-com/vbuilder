@@ -859,6 +859,14 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `studio props probe STATE.json SELECTION.json PROPERTIES.json [UNITS.json]` | Multi-selection property probe with mixed values and unit conversion. |
 | `studio props apply STATE.json REQUEST.json` | All-or-nothing multi-selection absolute/relative/reset/copy property transaction. |
 
+### Multi-object scene timeline
+
+`vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N |
+--from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME] [--cut FRAME=CAMERA]
+[--tolerance M]` evaluates `vbuilder.timeline/1` objects, controller space switches,
+camera cuts and follow aim on the rational clock; `vbuilder-cli studio scene-timeline`
+exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md).
+
 ### Event-driven equipment sockets
 
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates

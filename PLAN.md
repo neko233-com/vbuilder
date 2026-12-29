@@ -12,7 +12,7 @@
 | 二次运动 | [长发、布料、飘絮](docs/cli.md#secondary-motion)：四种发型、三种服饰、四种面料、四种飘落物；米制 CPU XPBD、风、移动身体胶囊、控制点自碰撞；[组合样例](examples/characters/summer-breeze.json)可编辑关节和权重、保留原时间轴、[桌面风场](docs/studio.md#长发布料与飘絮)调参、换动作、改键、重开和实窗播放、GLB 逐帧回读 | [自有网格引导线](examples/characters/ribbon.json)支持在视口中选点、定深拖动、Shift 微调、Esc 取消、撤销重做与松手重算。[几何自交检查](docs/geometry.md)可检测帧间线性运动的三角面接触。布料模拟中的连续碰撞响应仍待接入 |
 | UV 与材质 | [UDIM 排布](docs/uv-tools.md#udim)：多格、锁岛、密度、逐面审计、工程重开和 GLB 坐标回读 | [按格绑定、跨格笔触和逐像素节点烘焙](docs/texture-tools.md#udim)已接入。已对照 macOS Metal 和 CPU 的分格采样，待核对 Windows GPU 和桌面实窗操作 |
 | 角色绑定与装备 | [修复权重](docs/studio.md) 与 `skin.hammer` 从正常边界重建坏点，检查锁定、撤销与选区外不变；[另存角色工程](docs/studio.md#另存角色工程)保存骨架、权重和时间轴，重开逐帧验证 | [桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)支持笔触、调整、重排、撤销和工程重开。[事件挂点切换](docs/equip-events.md)支持骨骼/挂点锚点、按帧事件在播放中切换刚性装备、GPU/CPU 桌面路径与逐段验证 GLB 交付；`equip check` 逐帧定位服装与身体穿插的最严重帧和部件对。待补播放中按事件动态换装与布料连续碰撞响应 |
-| 动画 | [空白动作、动作库转稀疏键](docs/timeline.md)、XYZ 自动插帧、姿势与多帧 IK、分数帧率、保存重开与 GLB 回读；[曲线与关键帧表](docs/studio.md)支持独立轴、阶梯和贝塞尔手柄、跨关节拖动、镜像粘贴与时间缩放；[片段编排](docs/studio.md#片段编排)支持裁剪、过渡、变速、人体遮罩，合成与 IK 可烘焙为逐帧校对的可编辑副本 | 控制器空间切换、多对象和相机联动 |
+| 动画 | [空白动作、动作库转稀疏键](docs/timeline.md)、XYZ 自动插帧、姿势与多帧 IK、分数帧率、保存重开与 GLB 回读；[曲线与关键帧表](docs/studio.md)支持独立轴、阶梯和贝塞尔手柄、跨关节拖动、镜像粘贴与时间缩放；[片段编排](docs/studio.md#片段编排)支持裁剪、过渡、变速、人体遮罩，合成与 IK 可烘焙为逐帧校对的可编辑副本；[多对象场景时间轴](docs/scene-timeline.md)支持父子层级、按帧控制器空间切换、相机剪切/骨骼跟随、道具交接连续性校验与桌面实时相机绑定 | 控制器图中的多对象运行时约束联动与跨镜头引擎帧对照 |
 | 建筑与关卡 | [嵌套商铺模块](examples/levels/arcade.json)可在桌面、CLI 和 MCP 展开，支持旋转、按路径覆盖、版本固定和占位冲突检测 | [选中批次重载](docs/game-assets.md#nested-modules)已支持重开、旧版本和手改拦截、冲突检测与撤销。可切换墙板、门洞或窗洞，Ctrl+Shift+I 可拆分并复制单个实例，支持独立重载和跨场景替换拦截。共用柱子或地板的实例仍须整批重载 |
 
 **2026-12-29 · macOS arm64 增量验证**

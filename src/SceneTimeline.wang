@@ -1,0 +1,274 @@
+// Multi-object scene playback: controller space switching, prop handoffs and
+// camera cuts/follow linkage over the rational timeline clock. Evaluates the
+// same MultiTake used by the desktop transport and the headless CLI.
+import "Timeline.wang" as timeline;
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "FsUtil.wang" as files;
+import "StudioPacks.wang" as packs;
+import "Viewport.wang" as vp;
+import os;
+
+fn unit_dir(a:core.V3,b:core.V3,out:core.V3) {
+    const d=core.vSub(b,a); const len=core.vLen(d);
+    if (len>1e-9) { out.set(d.x/len,d.y/len,d.z/len); }
+    else { out.set(0,0,1); }
+}
+
+pub fn camera_binding(mt:timeline.MultiTake,frame:int32) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-camera/1"));
+    const cam=mt.camera_at(frame);
+    if (cam.id=="") { Json.Set(out,"active",Json.FromBool(false)); return out; }
+    Json.Set(out,"active",Json.FromBool(true));
+    Json.Set(out,"id",Json.FromString(cam.id));
+    Json.Set(out,"frame",j.idx(frame)); Json.Set(out,"time",Json.FromF64(cam.time));
+    Json.Set(out,"position",j.xyz(cam.position)); Json.Set(out,"target",j.xyz(cam.target));
+    Json.Set(out,"forward",j.xyz(cam.forward));
+    Json.Set(out,"fov",Json.FromF64(cam.fov)); Json.Set(out,"near",Json.FromF64(cam.near));
+    Json.Set(out,"far",Json.FromF64(cam.far)); Json.Set(out,"roll",Json.FromF64(cam.roll));
+    Json.Set(out,"cut",Json.FromString(mt.camera_cut_at(frame)));
+    Json.Set(out,"follow_actor",Json.FromString(cam.follow_actor));
+    Json.Set(out,"follow_bone",Json.FromString(cam.follow_bone));
+    Json.Set(out,"aimed",Json.FromBool(cam.aimed));
+    var aim_dot=1.0;
+    if (cam.aimed) {
+        const want=core.v3(0,0,0); unit_dir(cam.position,cam.target,want);
+        aim_dot=core.vDot(cam.forward,want);
+    }
+    Json.Set(out,"aim_dot",Json.FromF64(aim_dot));
+    Json.Set(out,"ok",Json.FromBool(!cam.aimed || aim_dot>0.999));
+    return out;
+}
+
+pub fn frame(mt:timeline.MultiTake,frame:int32,tolerance:float64) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-frame/1"));
+    if (!mt.ok || frame<0 || frame>mt.frames || !(tolerance>=0 && tolerance<=1e6)) {
+        Json.Set(out,"ok",Json.FromBool(false));
+        var reason="expected a frame within the timeline and tolerance 0..1e6";
+        if (!mt.ok) { reason=mt.error; }
+        Json.Set(out,"error",Json.FromString(reason));
+        return out;
+    }
+    Json.Set(out,"frame",j.idx(frame)); Json.Set(out,"time",Json.FromF64(timeline.seconds_at(frame,mt.rate)));
+    Json.Set(out,"fps_num",j.idx(mt.rate.num)); Json.Set(out,"fps_den",j.idx(mt.rate.den));
+    Json.Set(out,"active_id",Json.FromString(mt.active_id()));
+    const objects=Json.Array(); var handoff_worst=0.0; var handoffs=false;
+    var space_switches=0; var camera_switches=0;
+    for i in 0..mt.objects.Len() {
+        const o=mt.objects.Get(i);
+        const space=mt.space_at(o.id,frame);
+        if (frame>0 && space!=mt.space_at(o.id,frame-1)) { space_switches+=1; }
+        if (!o.active(frame)) { continue; }
+        const tr=mt.transform_at(o.id,frame);
+        const row=Json.Object();
+        Json.Set(row,"id",Json.FromString(o.id)); Json.Set(row,"kind",Json.FromString(o.kind));
+        Json.Set(row,"space",Json.FromString(space));
+        if (o.parent!="") { Json.Set(row,"parent",Json.FromString(o.parent)); }
+        Json.Set(row,"transform",tr.json());
+        Json.Set(row,"selected",Json.FromBool(i==mt.active_index));
+        if (o.kind=="light") { Json.Set(row,"light",mt.light_at(o.id,frame).json()); }
+        if (o.kind=="prop" && o.attachments.Len()>0) {
+            var attached=""; var attached_bone="";
+            for si in 0..o.attachments.Len() {
+                const seg=o.attachments.Get(si);
+                if (frame>=seg.start && frame<=seg.end) { attached=seg.actor; attached_bone=seg.bone; }
+            }
+            Json.Set(row,"attached_actor",Json.FromString(attached));
+            Json.Set(row,"attached_bone",Json.FromString(attached_bone));
+            if (frame>0 && frame<=mt.frames) {
+                const hr=mt.handoff_report(o.id,frame,tolerance);
+                if (Json.AsBool(Json.Get(hr,"switched"))) {
+                    handoffs=true;
+                    handoff_worst=Math.Max(handoff_worst,Json.AsF64(Json.Get(hr,"jump")));
+                    if (!Json.AsBool(Json.Get(hr,"ok"))) { Json.Set(out,"handoff_error",Json.FromString("prop handoff jump exceeds tolerance")); }
+                }
+            }
+        }
+        Json.Push(objects,row);
+    }
+    if (frame>0 && mt.camera_cut_at(frame)!=mt.camera_cut_at(frame-1)) { camera_switches+=1; }
+    Json.Set(out,"objects",objects);
+    const cam=camera_binding(mt,frame);
+    Json.Set(out,"camera",cam);
+    Json.Set(out,"space_switches",j.idx(space_switches));
+    Json.Set(out,"camera_switches",j.idx(camera_switches));
+    Json.Set(out,"handoff_jump",Json.FromF64(handoff_worst));
+    Json.Set(out,"handoffs",Json.FromBool(handoffs));
+    Json.Set(out,"ok",Json.FromBool(Json.AsBool(Json.Get(cam,"ok")) && !Json.Has(out,"handoff_error")));
+    return out;
+}
+
+pub fn sample(mt:timeline.MultiTake,from:int32,to:int32,step:int32,tolerance:float64) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-timeline/1"));
+    if (!mt.ok) { Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(mt.error)); return out; }
+    if (from<0 || to>mt.frames || from>to || step<1 || step>3600 || !(tolerance>=0 && tolerance<=1e6)) {
+        Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString("invalid frame range, step or tolerance")); return out;
+    }
+    const frames=Json.Array(); const switches=Json.Array(); const cuts=Json.Array();
+    var checksum=0.0; var worst_jump=0.0; var worst_aim=0.0; var count=0;
+    var f=from;
+    while (f<=to) {
+        const row=frame(mt,f,tolerance);
+        if (!Json.AsBool(Json.Get(row,"ok"))) { Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString("frame "+ToString(f)+" failed scene evaluation")); return out; }
+        checksum+=Json.AsF64(Json.Get(row,"time"))+core.vLen(j.point(Json.Get(row,"camera.position")))*((f+1) as float64);
+        worst_jump=Math.Max(worst_jump,Json.AsF64(Json.Get(row,"handoff_jump")));
+        worst_aim=Math.Max(worst_aim,1.0-Json.AsF64(Json.Get(row,"camera.aim_dot")));
+        if (Json.AsI64(Json.Get(row,"space_switches"))>0) { Json.Push(switches,j.idx(f)); }
+        if (Json.AsI64(Json.Get(row,"camera_switches"))>0) { Json.Push(cuts,j.idx(f)); }
+        const compact=Json.Object();
+        Json.Set(compact,"frame",j.idx(f));
+        Json.Set(compact,"camera",Json.FromString(j.text(Json.Get(row,"camera"),"id")));
+        Json.Set(compact,"cut",Json.FromString(j.text(Json.Get(row,"camera"),"cut")));
+        Json.Set(compact,"objects",Json.Get(row,"objects"));
+        Json.Push(frames,compact);
+        count+=1;
+        if (f==to) { break; }
+        f+=step; if (f>to) { f=to; }
+    }
+    Json.Set(out,"frames",frames); Json.Set(out,"frames_checked",j.idx(count));
+    Json.Set(out,"space_switch_frames",switches); Json.Set(out,"camera_cut_frames",cuts);
+    Json.Set(out,"worst_handoff_jump",Json.FromF64(worst_jump));
+    Json.Set(out,"worst_aim_error",Json.FromF64(worst_aim));
+    Json.Set(out,"checksum",Json.FromF64(checksum));
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    return out;
+}
+
+// Desktop viewport binding: derive orbit angles and framing from the active
+// scene camera so the live GPU view matches the timeline's camera cut/follow.
+pub fn view_from_camera(binding:json,current:vp.View) -> vp.View {
+    const base=vp.new_view();
+    base.yaw=current.yaw; base.pitch=current.pitch; base.zoom=current.zoom; base.panx=current.panx; base.pany=current.pany;
+    base.studio_backdrop=current.studio_backdrop; base.grid=current.grid; base.perspective=current.perspective;
+    base.mode=current.mode; base.selected=current.selected; base.solo=current.solo;
+    base.pbr=Json.Parse(Json.Stringify(current.pbr));
+    if (!j.flag(binding,"active")) { return base; }
+    const eye=j.point(Json.Get(binding,"position"));
+    const target=j.point(Json.Get(binding,"target"));
+    const d=core.vSub(eye,target);
+    const horiz=Math.Sqrt(d.x*d.x+d.y*d.y);
+    var yaw=current.yaw; var pitch=current.pitch;
+    const rad2deg=180.0/3.141592653589793;
+    if (horiz>1e-6) { yaw=Math.Atan2(d.y,d.x)*rad2deg; }
+    pitch=Math.Atan2(d.z,horiz)*rad2deg;
+    var out=base; out.yaw=yaw; out.pitch=pitch;
+    const dist=core.vLen(d);
+    if (dist>1e-6) { out.zoom=Math.Max(0.05,Math.Min(100.0,1200.0/dist)); }
+    out.panx=target.x; out.pany=target.y;
+    return out;
+}
+
+fn parse_int(s:string,fallback:int32) -> int32 {
+    if (s.Len()==0 || s.Len()>10) { return fallback; }
+    for i in 0..s.Len() {
+        const c=s.Substr(i,1); if (c<"0" || c>"9") { return fallback; }
+    }
+    return s.ToInt() as int32;
+}
+
+fn parse_f64(s:string,fallback:float64) -> float64 {
+    if (s.Len()==0 || s.Len()>24) { return fallback; }
+    var dots=0; var digits=0;
+    for i in 0..s.Len() {
+        const c=s.Substr(i,1);
+        if (c=="." && dots==0) { dots+=1; }
+        else if (c>="0" && c<="9") { digits+=1; }
+        else { return fallback; }
+    }
+    if (digits==0) { return fallback; }
+    return s.ToF64();
+}
+
+fn emit(out:json,as_json:bool) {
+    if (as_json) { os.stdio_write("stdout",Json.Stringify(out)+"\n"); }
+    else { os.stdio_write("stdout",Json.Pretty(out)+"\n"); }
+    if (!Json.AsBool(Json.Get(out,"ok"))) { os.exit(1 as int64); }
+}
+
+fn usage_error(msg:string,as_json:bool) {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString("vbuilder.scene-timeline/1"));
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"error",Json.FromString(msg));
+    emit(out,as_json);
+}
+
+pub fn run_scene(args:List<string>,as_json:bool) {
+    var path=""; var frame=-1; var from=0; var to=-1; var step=1;
+    var tolerance=0.001; var pin="";
+    const rig_paths:List<string> = List.New();
+    const space_ops:List<string> = List.New();
+    const cut_ops:List<string> = List.New();
+    var i=0;
+    while (i<args.Len()) {
+        const a=args.Get(i);
+        if (a=="--rig" && i+1<args.Len()) { rig_paths.Push(args.Get(i+1)); i+=2; }
+        else if (a=="--frame" && i+1<args.Len()) { frame=parse_int(args.Get(i+1),-1); i+=2; }
+        else if (a=="--from" && i+1<args.Len()) { from=parse_int(args.Get(i+1),0); i+=2; }
+        else if (a=="--to" && i+1<args.Len()) { to=parse_int(args.Get(i+1),-1); i+=2; }
+        else if (a=="--step" && i+1<args.Len()) { step=parse_int(args.Get(i+1),1); i+=2; }
+        else if (a=="--tolerance" && i+1<args.Len()) { tolerance=parse_f64(args.Get(i+1),-1.0); i+=2; }
+        else if (a=="--camera" && i+1<args.Len()) { pin=args.Get(i+1); i+=2; }
+        else if (a=="--space" && i+1<args.Len()) { space_ops.Push(args.Get(i+1)); i+=2; }
+        else if (a=="--cut" && i+1<args.Len()) { cut_ops.Push(args.Get(i+1)); i+=2; }
+        else if (!a.StartsWith("-") && path=="") { path=a; i+=1; }
+        else { i+=1; }
+    }
+    if (path=="") { usage_error("usage: timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N | --from A --to B --step N] [--camera ID] [--space ID=SPACE@FRAME] [--cut FRAME=CAMERA] [--tolerance M]",as_json); return; }
+    const rec=files.read_text_record(path);
+    if (!rec.ok) { usage_error("cannot read "+path,as_json); return; }
+    const rigs:List<rig.Rig> = List.New();
+    if (rig_paths.Len()==0) { rigs.Push(rig.humanoid(1800.0)); }
+    for k in 0..rig_paths.Len() {
+        const br=files.read_text_record(rig_paths.Get(k));
+        if (!br.ok) { usage_error("cannot read binding "+rig_paths.Get(k),as_json); return; }
+        const b=binding.parse(br.data,List.New(),"mm");
+        if (b.error!="") { usage_error("binding "+rig_paths.Get(k)+": "+b.error,as_json); return; }
+        rigs.Push(b.r);
+    }
+    var mt=timeline.compile_multi(rec.data,rigs,packs.store(packs.home()));
+    if (!mt.ok) { usage_error(mt.error,as_json); return; }
+    // In-memory space/camera overrides for previews and engine trials.
+    const src=Json.Parse(rec.data);
+    const extra_spaces=Json.Array();
+    for k in 0..space_ops.Len() {
+        const parts=space_ops.Get(k).Split("=");
+        if (parts.Len()!=2) { usage_error("invalid --space; use OBJECT=SPACE@FRAME",as_json); return; }
+        const tail=parts.Get(1).Split("@");
+        if (tail.Len()!=2) { usage_error("invalid --space; use OBJECT=SPACE@FRAME",as_json); return; }
+        const fr=parse_int(tail.Get(1),-1);
+        if (fr<0 || fr>mt.frames) { usage_error("space frame outside timeline",as_json); return; }
+        const sp=tail.Get(0);
+        if (sp!="world" && sp!="local" && sp!="parent" && sp!="ik") { usage_error("unknown controller space: "+sp,as_json); return; }
+        const row=Json.Object(); Json.Set(row,"object",Json.FromString(parts.Get(0)));
+        Json.Set(row,"space",Json.FromString(sp)); Json.Set(row,"frame",Json.FromF64(timeline.seconds_at(fr,mt.rate)));
+        Json.Push(extra_spaces,row);
+    }
+    const extra_cuts=Json.Array();
+    for k in 0..cut_ops.Len() {
+        const parts=cut_ops.Get(k).Split("=");
+        if (parts.Len()!=2) { usage_error("invalid --cut; use FRAME=CAMERA",as_json); return; }
+        const fr=parse_int(parts.Get(0),-1);
+        if (fr<0 || fr>mt.frames) { usage_error("cut frame outside timeline",as_json); return; }
+        const row=Json.Object(); Json.Set(row,"frame",Json.FromF64(timeline.seconds_at(fr,mt.rate)));
+        Json.Set(row,"camera",Json.FromString(parts.Get(1)));
+        Json.Push(extra_cuts,row);
+    }
+    if (Json.Len(extra_spaces)>0 || Json.Len(extra_cuts)>0) {
+        if (Json.Len(extra_spaces)>0) { Json.Set(src,"space_events",extra_spaces); }
+        if (Json.Len(extra_cuts)>0) { Json.Set(src,"camera_cuts",extra_cuts); }
+        mt=timeline.compile_multi(Json.Stringify(src),rigs,packs.store(packs.home()));
+        if (!mt.ok) { usage_error(mt.error,as_json); return; }
+    }
+    if (pin!="" && !mt.select_camera(pin)) { usage_error("unknown camera: "+pin,as_json); return; }
+    if (frame>=0) {
+        if (frame>mt.frames) { usage_error("frame outside timeline",as_json); return; }
+        emit(frame(mt,frame,tolerance),as_json); return;
+    }
+    if (to<0) { to=mt.frames; }
+    emit(sample(mt,from,to,step,tolerance),as_json);
+}

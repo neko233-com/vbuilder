@@ -1,0 +1,66 @@
+# Multi-object scene timeline and camera linkage
+
+`vbuilder.timeline/1` can now carry controller-space switches, parented objects and
+camera cuts on the same rational clock as its actor/prop/light tracks. The evaluator
+(`Timeline.MultiTake`, `SceneTimeline`) is shared by the desktop transport, the headless
+CLI and MCP-free preview tools.
+
+```json
+{
+  "schema": "vbuilder.timeline/1", "name": "stagescene", "fps": 10, "duration": 2,
+  "objects": [
+    {"id": "hero", "kind": "actor", "rig": 0, "tracks": [{"bone": "hips", "keys": [[0,0,0,0],[2,0,0,40]]}]},
+    {"id": "satellite", "kind": "prop", "parent": "hero",
+     "transform": {"position": [20,0,0], "keys": [[0,20,0,0],[2,120,0,0]]}},
+    {"id": "cam_a", "kind": "camera", "start": 0, "end": 0.9,
+     "transform": {"position": [0,-500,100]},
+     "camera": {"fov": 40, "follow": {"actor": "hero", "bone": "hips",
+       "offset": [0,-400,80], "target_offset": [0,0,0], "aim": true}}},
+    {"id": "cam_b", "kind": "camera", "start": 1.0, "end": 2.0,
+     "transform": {"position": [200,-600,120]}, "camera": {"fov": 60}}
+  ],
+  "space_events": [
+    {"object": "satellite", "frame": 0, "space": "world"},
+    {"object": "satellite", "frame": 1, "space": "local"},
+    {"object": "satellite", "frame": 1.5, "space": "parent"}
+  ],
+  "camera_cuts": [
+    {"frame": 0, "camera": "cam_a"},
+    {"frame": 1.0, "camera": "cam_b"}
+  ],
+  "active": "hero"
+}
+```
+
+- `parent` on an object composes its local transform with the parent's world transform;
+  parent cycles and unknown parents fail compilation.
+- `space_events` switch an object's controller space between `world`, `local`, `parent`
+  and `ik` at ascending whole frames (seconds on the rational clock). `local`/`parent`/`ik`
+  evaluate against the object's parent or active attachment; `world` keeps absolute keys.
+- `camera_cuts` pin the active camera at a frame, overriding camera windows and static
+  `camera` pin. Follow bindings use an actor bone's posed world matrix and optionally aim
+  the camera at a bone-local target; `aim_dot` verifies alignment frame by frame.
+- Prop `attach` segments and `handoff_report` measure continuity across actor switches.
+
+## CLI
+
+```text
+vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N]
+  [--from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME]
+  [--cut FRAME=CAMERA] [--tolerance M] [--json]
+vbuilder-cli studio scene-timeline FILE.timeline.json [same options]
+```
+
+`--rig` may be repeated for multi-rig actor indices. `--space` and `--cut` apply
+in-memory overrides for trials without modifying the source file. Output schemas are
+`vbuilder.scene-frame/1`, `vbuilder.scene-timeline/1` and `vbuilder.scene-camera/1`,
+carrying per-object space/transform, camera cut and follow aim error, space switch frames,
+camera cut frames, worst handoff jump and a deterministic frame checksum.
+
+## Desktop
+
+Launching `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]` with a
+multi-object timeline opens it into the desktop scene transport. During playback the live
+viewport follows the active camera cut/follow binding (`SceneTimeline.view_from_camera`)
+on the same GPU path as manual orbit controls, so camera-linked preview and headless
+frame evaluation agree.
