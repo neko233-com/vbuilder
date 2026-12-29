@@ -880,6 +880,14 @@ evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim
 compares desktop vs engine camera frames via `vbuilder.camera-frame-delta/1`. See
 [scene constraints](scene-constraints.md).
 
+### Motion library scale profile
+
+`vbuilder-cli anim motion-scale DIR [--max-bytes N --max-files N --max-keyframes N --max-ms N] [--offset N --limit N] [--json]`
+streams BVH / `vbuilder.timeline/1` / `vbuilder.motion-library/1` files in bounded 64 KiB chunks
+and reports `vbuilder.motion-scale-report/1`: deterministic digest, file/clip/keyframe totals,
+estimated memory, paging, slow-file outliers and ordered budget violations. Path escape,
+file size, recursion depth and entry guards are enforced. See [motion scale](motion-scale.md).
+
 ### Cross-rig creature mapping
 
 `vbuilder-cli fauna-cross-rig --map FILE.json --binding FILE.json [--clip FILE.json] [--tolerance M] [--json]`

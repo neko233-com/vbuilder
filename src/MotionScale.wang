@@ -1,0 +1,728 @@
+// Bounded, deterministic scale profiling for large motion libraries.
+// Scans a directory of BVH / vbuilder.timeline/1 / vbuilder.motion-library/1
+// files one bounded chunk at a time; never materializes all keyframes at once.
+// Digest is derived from relative names, sizes and clip/keyframe counts only:
+// wall-clock timing, paging and absolute checkout paths never affect it.
+import fs;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+
+const REPORT_SCHEMA = "vbuilder.motion-scale-report/1";
+const ERROR_SCHEMA = "vbuilder.motion-scale/1";
+const CHUNK_BYTES: int32 = 65536;
+const MAX_LINE_BYTES: int32 = 65536;
+const MAX_JSON_DEPTH: int32 = 64;
+const MAX_KEY_BYTES: int32 = 128;
+
+pub class Entry {
+    path: string;
+    kind: string;
+    size: int64;
+    depth: int32;
+}
+
+pub class Counts {
+    clips: int64;
+    keyframes: int64;
+    channels: int64;
+    per_key_bytes: int64;
+    recognized: bool;
+    malformed: bool;
+}
+
+pub class Metric {
+    path: string;
+    kind: string;
+    bytes: int64;
+    clips: int64;
+    keyframes: int64;
+    estimated_memory_bytes: int64;
+    parse_ms: int64;
+}
+
+fn default_budget() -> json {
+    const b = Json.Object();
+    Json.Set(b, "max_bytes", Json.FromI64(67108864));        // 64 MiB of motion source bytes
+    Json.Set(b, "max_files", Json.FromI64(4096));
+    Json.Set(b, "max_keyframes", Json.FromI64(2000000));
+    Json.Set(b, "max_ms", Json.FromI64(5000));
+    Json.Set(b, "max_memory_bytes", Json.FromI64(268435456)); // 256 MiB estimated decoded keys
+    Json.Set(b, "max_file_bytes", Json.FromI64(1048576));     // 1 MiB per file read budget
+    Json.Set(b, "max_depth", Json.FromI64(6));
+    Json.Set(b, "max_entries", Json.FromI64(8192));
+    Json.Set(b, "max_outliers", Json.FromI64(16));
+    Json.Set(b, "slow_threshold_ms", Json.FromI64(0));       // 0 = no floor: top-K in name order
+    Json.Set(b, "offset", Json.FromI64(0));
+    Json.Set(b, "limit", Json.FromI64(32));
+    return b;
+}
+
+fn clamp_i64(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+fn budget_number(b: json, key: string, fallback: int64, lo: int64, hi: int64) -> int64 {
+    const n = Json.Get(b, key);
+    if (Json.Type(n) != "int" && Json.Type(n) != "float") { return fallback; }
+    if (!j.number(n)) { return fallback; }
+    return clamp_i64(Json.AsF64(n) as int64, lo, hi);
+}
+
+fn normalize_budget(b: json) -> json {
+    const out = default_budget();
+    if (Json.Type(b) != "object") { return out; }
+    Json.Set(out, "max_bytes", Json.FromI64(budget_number(b, "max_bytes", 67108864, 1, 1073741824)));
+    Json.Set(out, "max_files", Json.FromI64(budget_number(b, "max_files", 4096, 1, 65536)));
+    Json.Set(out, "max_keyframes", Json.FromI64(budget_number(b, "max_keyframes", 2000000, 1, 100000000)));
+    Json.Set(out, "max_ms", Json.FromI64(budget_number(b, "max_ms", 5000, 1, 600000)));
+    Json.Set(out, "max_memory_bytes", Json.FromI64(budget_number(b, "max_memory_bytes", 268435456, 64, 4294967296)));
+    Json.Set(out, "max_file_bytes", Json.FromI64(budget_number(b, "max_file_bytes", 1048576, 64, 8388608)));
+    Json.Set(out, "max_depth", Json.FromI64(budget_number(b, "max_depth", 6, 0, 16)));
+    Json.Set(out, "max_entries", Json.FromI64(budget_number(b, "max_entries", 8192, 1, 65536)));
+    Json.Set(out, "max_outliers", Json.FromI64(budget_number(b, "max_outliers", 16, 0, 64)));
+    Json.Set(out, "slow_threshold_ms", Json.FromI64(budget_number(b, "slow_threshold_ms", 0, 0, 600000)));
+    Json.Set(out, "offset", Json.FromI64(budget_number(b, "offset", 0, 0, 65536)));
+    Json.Set(out, "limit", Json.FromI64(budget_number(b, "limit", 32, 1, 256)));
+    return out;
+}
+
+fn report(schema: string) -> json {
+    const out = Json.Object();
+    Json.Set(out, "schema", Json.FromString(schema));
+    Json.Set(out, "ok", Json.FromBool(true));
+    return out;
+}
+
+fn error_report(code: string, msg: string) -> json {
+    const out = report(ERROR_SCHEMA);
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "passed", Json.FromBool(false));
+    Json.Set(out, "code", Json.FromString(code));
+    Json.Set(out, "error", Json.FromString(msg));
+    Json.Set(out, "digest", Json.FromString(""));
+    return out;
+}
+
+fn digit_int(raw: string) -> int64 {
+    if (raw == "" || raw.Len() > 18) { return -1; }
+    var v: int64 = 0;
+    for i in 0..raw.Len() {
+        const c = raw.AsBytes()[i] as int32;
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48) as int64;
+    }
+    return v;
+}
+
+fn before(a: string, b: string) -> bool {
+    const x = a.AsBytes(); const y = b.AsBytes();
+    for i in 0..x.Len() {
+        if (i >= y.Len()) { return false; }
+        if (x[i] != y[i]) { return x[i] < y[i]; }
+    }
+    return x.Len() < y.Len();
+}
+
+fn safe_segment(seg: string) -> bool {
+    if (seg == "" || seg == "." || seg == "..") { return false; }
+    if (seg.StartsWith(".")) { return false; }
+    const b = seg.AsBytes();
+    for i in 0..b.Len() {
+        const c = b[i] as int32;
+        if (c < 33 || c == 127 || c == 47 || c == 92 || c == 58 || c == 34) { return false; }
+    }
+    return true;
+}
+
+fn has_parent_escape(raw: string) -> bool {
+    const parts = files.normalize_sep(raw).Split("/");
+    for i in 0..parts.Len() { if (parts.Get(i) == "..") { return true; } }
+    return false;
+}
+
+fn within(root: string, candidate: string) -> bool {
+    if (candidate == root) { return true; }
+    const prefix = root + "/";
+    return candidate.StartsWith(prefix);
+}
+
+fn kind_of(path: string) -> string {
+    const low = path.ToLower();
+    if (low.EndsWith(".bvh")) { return "bvh"; }
+    if (low.EndsWith(".timeline.json")) { return "timeline"; }
+    if (low.EndsWith(".json")) { return "json"; }
+    return "";
+}
+
+fn stat_value(abs: string) -> json {
+    const raw = Sys.FsStat(files.to_fs_path(abs), false);
+    files.restore_cwd_root();
+    return Json.Get(raw, "value");
+}
+
+// Bounded directory walk. Symlinks are never followed, `..` / unsafe names are
+// rejected, depth and total entries are capped, and files are collected as
+// tiny (path, kind, size, depth) records instead of decoded keyframes.
+pub class Scanner {
+    root: string;
+    budget: json;
+    entries: List<Entry>;
+    traversed: int64;
+    symlinks_skipped: int64;
+    depth_skipped: int64;
+    entries_skipped: int64;
+    path_escapes: int64;
+    bad_paths: int64;
+    entries_cap_hit: bool;
+
+    // One bounded Sys.FsWalk on root returns all relative descendants in
+    // deterministic sibling-sorted order. Every candidate is lstat'ed
+    // (follow=false) so symlinks are skipped and never traversed; depth,
+    // entry count and containment are checked lexically before any read.
+    fn walk() -> string {
+        const raw = Sys.FsWalk(files.to_fs_path(self.root));
+        files.restore_cwd_root();
+        if (!j.flag(raw, "ok")) { return "cannot list directory: " + self.root; }
+        const rows = Json.Get(raw, "value");
+        const max_entries = Json.AsI64(Json.Get(self.budget, "max_entries"));
+        const max_depth = Json.AsI64(Json.Get(self.budget, "max_depth"));
+        for i in 0..Json.Len(rows) {
+            const rel = files.normalize_sep(j.text(rows, j.at(i)));
+            if (self.entries_cap_hit) { self.entries_skipped += 1; continue; }
+            const segs = rel.Split("/");
+            var unsafe = false;
+            for k in 0..segs.Len() {
+                if (!safe_segment(segs.Get(k))) { unsafe = true; }
+            }
+            if (unsafe) {
+                if (rel == ".." || rel.Contains("..") || rel.Contains(":") || rel.StartsWith("/")) { self.path_escapes += 1; }
+                else { self.bad_paths += 1; }
+                continue;
+            }
+            const child_abs = self.root + "/" + rel;
+            if (!within(self.root, child_abs)) { self.path_escapes += 1; continue; }
+            self.traversed += 1;
+            if (self.traversed > max_entries) {
+                self.entries_cap_hit = true;
+                self.entries_skipped += 1;
+                continue;
+            }
+            const entry_depth = (segs.Len() - 1) as int64;
+            if (entry_depth > max_depth) { self.depth_skipped += 1; continue; }
+            const st = stat_value(child_abs);
+            if (j.flag(st, "is_symlink")) { self.symlinks_skipped += 1; continue; }
+            if (j.flag(st, "is_file")) {
+                const kind = kind_of(rel);
+                if (kind == "") { continue; }
+                const size = Json.AsI64(Json.Get(st, "size"));
+                const item = new Entry { path: rel, kind: kind, size: size, depth: entry_depth as int32 };
+                self.entries.Push(item);
+            }
+        }
+        return "";
+    }
+}
+
+fn copy_entry(e: Entry) -> Entry {
+    return new Entry { path: e.path, kind: e.kind, size: e.size, depth: e.depth };
+}
+
+fn merge_sort(input: List<Entry>) -> List<Entry> {
+    const rows: List<Entry> = List.New();
+    for i in 0..input.Len() { rows.Push(copy_entry(input.Get(i))); }
+    var n = rows.Len();
+    if (n <= 1) { return rows; }
+    var width: int32 = 1;
+    var cur = rows;
+    while (width < n) {
+        const buf: List<Entry> = List.New();
+        var lo: int32 = 0;
+        while (lo < n) {
+            var mid = n;
+            if (lo + width < n) { mid = lo + width; }
+            var hi = n;
+            if (lo + 2 * width < n) { hi = lo + 2 * width; }
+            var a: int32 = lo; var b: int32 = mid;
+            while (a < mid || b < hi) {
+                if (b >= hi || (a < mid && before(cur.Get(a).path, cur.Get(b).path))) {
+                    buf.Push(copy_entry(cur.Get(a))); a += 1;
+                } else {
+                    buf.Push(copy_entry(cur.Get(b))); b += 1;
+                }
+            }
+            lo = hi;
+        }
+        cur = buf;
+        width *= 2;
+    }
+    return cur;
+}
+
+// Chunked line scanner for BVH: counts declared CHANNELS and MOTION pose rows
+// without retaining channel values or building a float64 keyframe list.
+fn scan_bvh_line(line_in: string, state: json) {
+    const line = line_in.Trim();
+    if (line == "") { return; }
+    const in_motion = j.flag(state, "in_motion");
+    if (line == "MOTION") {
+        Json.Set(state, "in_motion", Json.FromBool(true));
+        return;
+    }
+    if (in_motion) {
+        if (line.StartsWith("Frames:")) {
+            const n = digit_int(line.Substr(7, line.Len() - 7).Trim());
+            if (n > 0) { Json.Set(state, "declared_frames", Json.FromI64(n)); }
+            return;
+        }
+        if (line.StartsWith("Frame Time:")) { return; }
+        const rows = Json.AsI64(Json.Get(state, "data_rows")) + 1;
+        Json.Set(state, "data_rows", Json.FromI64(rows));
+        return;
+    }
+    if (line.StartsWith("CHANNELS") || line.StartsWith("CHANNELS ")) {
+        const parts = line.Split(" ");
+        var k: int32 = 1;
+        while (k < parts.Len()) {
+            const word = parts.Get(k).Trim();
+            if (word != "") {
+                const n = digit_int(word);
+                if (n > 0 && n <= 4096) {
+                    const ch = Json.AsI64(Json.Get(state, "channels")) + n;
+                    Json.Set(state, "channels", Json.FromI64(ch));
+                }
+                return;
+            }
+            k += 1;
+        }
+    }
+}
+
+fn finish_bvh_line(rem: string, state: json) {
+    if (rem.Trim() != "") { scan_bvh_line(rem, state); }
+}
+
+fn count_bvh(rel: string, cap: int64) -> Counts {
+    const state = Json.Object();
+    Json.Set(state, "in_motion", Json.FromBool(false));
+    Json.Set(state, "data_rows", Json.FromI64(0));
+    Json.Set(state, "declared_frames", Json.FromI64(0));
+    Json.Set(state, "channels", Json.FromI64(0));
+    const p = files.to_fs_path(rel);
+    const reader = fs.open_reader(p);
+    var read_bytes: int64 = 0;
+    var line = "";
+    var truncated = false;
+    var malformed = false;
+    while (!reader.is_eof() && read_bytes <= cap) {
+        const chunk = reader.read_chunk(CHUNK_BYTES);
+        if (chunk == "") { break; }
+        const b = chunk.AsBytes();
+        for i in 0..b.Len() {
+            read_bytes += 1;
+            if (read_bytes > cap) { truncated = true; break; }
+            const c = b[i] as int32;
+            if (c == 10) {
+                if (line.Len() > MAX_LINE_BYTES) { malformed = true; }
+                else { finish_bvh_line(line, state); }
+                line = "";
+            } else if (c != 13) {
+                if (line.Len() < MAX_LINE_BYTES) { line = line + b.Slice(i, i + 1).AsString(); }
+                else { malformed = true; }
+            }
+        }
+    }
+    reader.close();
+    files.restore_cwd_root();
+    if (!truncated && line != "") { finish_bvh_line(line, state); }
+    const rows = Json.AsI64(Json.Get(state, "data_rows"));
+    const declared = Json.AsI64(Json.Get(state, "declared_frames"));
+    var frames = rows;
+    if (frames == 0 && declared > 0) { frames = declared; }
+    const channels = Json.AsI64(Json.Get(state, "channels"));
+    var clips: int64 = 0;
+    if (j.flag(state, "in_motion") && frames > 0) { clips = 1; }
+    var chan = channels;
+    if (chan <= 1) { chan = 3; }
+    const c = new Counts { clips: clips, keyframes: frames, channels: channels,
+        per_key_bytes: chan * 8, recognized: true,
+        malformed: malformed || truncated || clips == 0 };
+    return c;
+}
+
+// Streaming byte-level JSON key counter. Tracks container nesting (bounded to
+// MAX_JSON_DEPTH) and object keys; counts key rows inside `keys` arrays or
+// inside a `tracks` object, plus clip objects inside a `clips` array.
+// Never calls Json.Parse on keyframe arrays, so peak memory is O(chunk + depth).
+class JsonCounter {
+    stack: List<int32>;
+    ctx: List<int32>;
+    in_string: bool;
+    escaped: bool;
+    expect_key: bool;
+    str_buf: string;
+    last_key: string;
+    clips: int64;
+    keyframes: int64;
+    malformed: bool;
+
+    fn push(kind: int32, cval: int32) {
+        if (self.stack.Len() >= MAX_JSON_DEPTH) { self.malformed = true; return; }
+        self.stack.Push(kind);
+        self.ctx.Push(cval);
+    }
+
+    fn pop() {
+        if (self.stack.Len() == 0) { self.malformed = true; return; }
+        self.stack.Remove(self.stack.Len() - 1);
+        self.ctx.Remove(self.ctx.Len() - 1);
+    }
+
+    fn feed(chunk: string) {
+        const b = chunk.AsBytes();
+        for i in 0..b.Len() {
+            if (self.malformed) { return; }
+            const c = b[i] as int32;
+            if (self.in_string) {
+                if (self.escaped) { self.escaped = false; continue; }
+                if (c == 92) { self.escaped = true; continue; }
+                if (c == 34) {
+                    self.in_string = false;
+                    if (self.stack.Len() > 0 && self.stack.Get(self.stack.Len() - 1) == 123 && self.expect_key) {
+                        self.last_key = self.str_buf;
+                    }
+                    self.expect_key = false;
+                    self.str_buf = "";
+                    continue;
+                }
+                if (self.str_buf.Len() < MAX_KEY_BYTES && c >= 32 && c < 127) {
+                    self.str_buf = self.str_buf + b.Slice(i, i + 1).AsString();
+                }
+                continue;
+            }
+            if (c == 34) { self.in_string = true; self.str_buf = ""; continue; }
+            if (c == 32 || c == 9 || c == 10 || c == 13 || c == 58) { continue; }
+            const depth = self.stack.Len();
+            var top: int32 = 0;
+            var top_ctx: int32 = 0;
+            if (depth > 0) {
+                top = self.stack.Get(depth - 1);
+                top_ctx = self.ctx.Get(depth - 1);
+            }
+            if (c == 123) {
+                var cval: int32 = 0;
+                if (top == 91 && top_ctx == 2) { self.clips += 1; cval = 5; }
+                else if (top == 123 && self.last_key == "tracks") { cval = 4; }
+                self.push(123, cval);
+                self.expect_key = true;
+                self.last_key = "";
+            } else if (c == 125) {
+                self.pop(); self.expect_key = false; self.last_key = "";
+            } else if (c == 91) {
+                var cval2: int32 = 0;
+                if (top == 123) {
+                    if (self.last_key == "keys" || self.last_key == "tracks" || top_ctx == 4) { cval2 = 1; }
+                    else if (self.last_key == "clips") { cval2 = 2; }
+                } else if (top == 91 && top_ctx == 1) {
+                    cval2 = 3;
+                    self.keyframes += 1;
+                }
+                self.push(91, cval2);
+                self.expect_key = false;
+                self.last_key = "";
+            } else if (c == 93) {
+                self.pop(); self.expect_key = false; self.last_key = "";
+            } else if (c == 44) {
+                if (top == 123) { self.expect_key = true; }
+                self.last_key = "";
+            }
+        }
+    }
+}
+
+fn count_json(rel: string, cap: int64) -> Counts {
+    const counter = new JsonCounter { stack: List.New(), ctx: List.New(),
+        in_string: false, escaped: false, expect_key: true, str_buf: "",
+        last_key: "", clips: 0, keyframes: 0, malformed: false };
+    const p = files.to_fs_path(rel);
+    const reader = fs.open_reader(p);
+    var read_bytes: int64 = 0;
+    var head = "";
+    var truncated = false;
+    while (!reader.is_eof() && read_bytes <= cap) {
+        const chunk = reader.read_chunk(CHUNK_BYTES);
+        if (chunk == "") { break; }
+        const b = chunk.AsBytes();
+        read_bytes += chunk.Len() as int64;
+        if (read_bytes > cap) { truncated = true; break; }
+        if (head.Len() < 4096) {
+            const room = 4096 - head.Len();
+            if (chunk.Len() > room) { head += b.Slice(0, room).AsString(); }
+            else { head += chunk; }
+        }
+        counter.feed(chunk);
+    }
+    reader.close();
+    files.restore_cwd_root();
+    const is_group = head.Contains("vbuilder.motion-library/1");
+    const is_timeline = head.Contains("vbuilder.timeline/1");
+    var clips: int64 = 0;
+    if (is_group) { clips = counter.clips; }
+    else if (is_timeline && !counter.malformed) { clips = 1; }
+    const per_key: int64 = 56; // 7 float64 stride used by anim.Clip / motions.Channel
+    const estimated = counter.keyframes * per_key + clips * 512;
+    const recognized = is_group || is_timeline;
+    const c = new Counts { clips: clips, keyframes: counter.keyframes, channels: 7,
+        per_key_bytes: per_key, recognized: recognized,
+        malformed: recognized && (counter.malformed || truncated || counter.stack.Len() != 0
+            || (is_group && clips == 0)) };
+    return c;
+}
+
+fn safe_add(a: int64, b: int64) -> int64 {
+    const sum = a + b;
+    if (b > 0 && sum < a) { return 9223372036854775807; }
+    return sum;
+}
+
+fn canon_escape(s: string) -> string {
+    return s.Replace("\t", " ").Replace("\n", " ").Replace("\r", " ");
+}
+
+pub fn profile_dir(dir: string, budget: json) -> json {
+    const cfg = normalize_budget(budget);
+    if (dir == "" || dir.Contains("\u{0}")) {
+        return error_report("E_USAGE", "motion-scale requires a directory path");
+    }
+    if (has_parent_escape(dir)) {
+        return error_report("E_PATH_ESCAPE", "directory path must not contain '..': " + dir);
+    }
+    const root = files.abs_path(files.normalize_sep(dir));
+    const st = stat_value(root);
+    if (j.flag(st, "is_symlink")) {
+        return error_report("E_PATH_ESCAPE", "refusing symlink root: " + root);
+    }
+    if (!j.flag(st, "is_dir")) {
+        return error_report("E_INPUT", "not a directory: " + root);
+    }
+    const t0 = Time.NowMs();
+    const scanner = new Scanner { root: root, budget: cfg, entries: List.New(),
+        traversed: 0, symlinks_skipped: 0, depth_skipped: 0, entries_skipped: 0,
+        path_escapes: 0, bad_paths: 0, entries_cap_hit: false };
+    const walk_err = scanner.walk();
+    const scan_ms = Time.NowMs() - t0;
+    if (walk_err != "") {
+        return error_report("E_INPUT", walk_err);
+    }
+    const sorted = merge_sort(scanner.entries);
+    const max_file_bytes = Json.AsI64(Json.Get(cfg, "max_file_bytes"));
+    const memory_cap = Json.AsI64(Json.Get(cfg, "max_memory_bytes"));
+    const metrics: List<Metric> = List.New();
+    var total_files: int64 = 0;
+    var total_bytes: int64 = 0;
+    var total_clips: int64 = 0;
+    var total_keyframes: int64 = 0;
+    var estimated_raw: int64 = 0;
+    var parse_ms_total: int64 = 0;
+    var file_size_skipped: int64 = 0;
+    var skipped_unknown: int64 = 0;
+    var malformed_files: int64 = 0;
+    var memory_hit = false;
+    var canon = "vbuilder.motion-scale/1\n";
+
+    for i in 0..sorted.Len() {
+        const e = sorted.Get(i);
+        if (e.size > max_file_bytes) { file_size_skipped += 1; continue; }
+        const pt0 = Time.NowMs();
+        const abs_file = root + "/" + e.path;
+        var c = count_json(abs_file, max_file_bytes);
+        if (e.kind == "bvh") { c = count_bvh(abs_file, max_file_bytes); }
+        const parse_ms = Time.NowMs() - pt0;
+        if (!c.recognized) { skipped_unknown += 1; continue; }
+        if (c.malformed) { malformed_files += 1; }
+        const est = c.keyframes * c.per_key_bytes + c.clips * 512;
+        var est_capped = est;
+        if (est_capped > memory_cap) { est_capped = memory_cap; }
+        const m = new Metric { path: e.path, kind: e.kind, bytes: e.size,
+            clips: c.clips, keyframes: c.keyframes,
+            estimated_memory_bytes: est_capped, parse_ms: parse_ms };
+        metrics.Push(m);
+        total_files += 1;
+        total_bytes = safe_add(total_bytes, e.size);
+        total_clips = safe_add(total_clips, c.clips);
+        total_keyframes = safe_add(total_keyframes, c.keyframes);
+        estimated_raw = safe_add(estimated_raw, est);
+        if (estimated_raw > memory_cap) { memory_hit = true; }
+        parse_ms_total = safe_add(parse_ms_total, parse_ms);
+        canon += canon_escape(e.path) + "\t" + ToString(e.size) + "\t" + e.kind + "\t"
+            + ToString(c.clips) + "\t" + ToString(c.keyframes) + "\n";
+    }
+    const elapsed_ms = Time.NowMs() - t0;
+    const digest = Crypto.Sha256(canon);
+
+    const violations: List<string> = List.New();
+    if (total_bytes > Json.AsI64(Json.Get(cfg, "max_bytes"))) { violations.Push("max_bytes"); }
+    if (total_files > Json.AsI64(Json.Get(cfg, "max_files"))) { violations.Push("max_files"); }
+    if (total_keyframes > Json.AsI64(Json.Get(cfg, "max_keyframes"))) { violations.Push("max_keyframes"); }
+    if (elapsed_ms > Json.AsI64(Json.Get(cfg, "max_ms"))) { violations.Push("max_ms"); }
+    if (memory_hit) { violations.Push("max_memory_bytes"); }
+    if (file_size_skipped > 0) { violations.Push("file_size_cap"); }
+    if (scanner.depth_skipped > 0) { violations.Push("depth_cap"); }
+    if (scanner.entries_cap_hit) { violations.Push("entries_cap"); }
+    if (scanner.path_escapes > 0) { violations.Push("path_escape"); }
+    if (malformed_files > 0) { violations.Push("malformed_files"); }
+    const passed = violations.Len() == 0;
+
+    const page_offset = Json.AsI64(Json.Get(cfg, "offset"));
+    const page_limit = Json.AsI64(Json.Get(cfg, "limit"));
+    var start: int32 = page_offset as int32;
+    if (page_offset > total_files) { start = total_files as int32; }
+    var end: int32 = start + page_limit as int32;
+    if (end > metrics.Len()) { end = metrics.Len(); }
+    const files_page = Json.Array();
+    for k in start..end {
+        const m = metrics.Get(k);
+        const row = Json.Object();
+        Json.Set(row, "path", Json.FromString(m.path));
+        Json.Set(row, "kind", Json.FromString(m.kind));
+        Json.Set(row, "bytes", Json.FromI64(m.bytes));
+        Json.Set(row, "clips", Json.FromI64(m.clips));
+        Json.Set(row, "keyframes", Json.FromI64(m.keyframes));
+        Json.Set(row, "estimated_memory_bytes", Json.FromI64(m.estimated_memory_bytes));
+        Json.Set(row, "parse_ms", Json.FromI64(m.parse_ms));
+        Json.Push(files_page, row);
+    }
+
+    // Outliers are measured with Time.NowMs and ranked by parse duration, but
+    // always emitted in deterministic path-name order. threshold=0 disables the
+    // duration floor (top-K by name); relative_latency = parse_ms / mean_parse_ms.
+    var mean_ms: float64 = 0.0;
+    if (total_files > 0) { mean_ms = parse_ms_total as float64 / total_files as float64; }
+    const threshold = Json.AsI64(Json.Get(cfg, "slow_threshold_ms"));
+    const max_outliers = Json.AsI64(Json.Get(cfg, "max_outliers"));
+    const outliers = Json.Array();
+    if (max_outliers > 0) {
+        var taken: int64 = 0;
+        for k in 0..metrics.Len() {
+            if (taken >= max_outliers) { break; }
+            const m = metrics.Get(k);
+            if (m.parse_ms < threshold) { continue; }
+            const row = Json.Object();
+            Json.Set(row, "path", Json.FromString(m.path));
+            Json.Set(row, "parse_ms", Json.FromI64(m.parse_ms));
+            Json.Set(row, "bytes", Json.FromI64(m.bytes));
+            var denom: float64 = 1.0;
+            if (mean_ms > 0.0) { denom = mean_ms; }
+            const rel = m.parse_ms as float64 / denom;
+            Json.Set(row, "relative_latency", Json.FromF64(rel));
+            Json.Push(outliers, row);
+            taken += 1;
+        }
+    }
+
+    const out = report(REPORT_SCHEMA);
+    Json.Set(out, "ok", Json.FromBool(passed));
+    Json.Set(out, "passed", Json.FromBool(passed));
+    var code = "";
+    var err_text = "";
+    if (!passed) {
+        code = "E_BUDGET";
+        if (scanner.path_escapes > 0) { code = "E_PATH_ESCAPE"; }
+        err_text = "motion scale budget exceeded: " + violations.Join(", ");
+    }
+    Json.Set(out, "code", Json.FromString(code));
+    Json.Set(out, "error", Json.FromString(err_text));
+    Json.Set(out, "dir", Json.FromString(root));
+    Json.Set(out, "digest", Json.FromString(digest));
+    Json.Set(out, "budget", cfg);
+    const vlist = Json.Array();
+    for v in 0..violations.Len() {
+        Json.Push(vlist, Json.FromString(violations.Get(v)));
+    }
+    Json.Set(out, "violations", vlist);
+
+    const totals = Json.Object();
+    Json.Set(totals, "files", Json.FromI64(total_files));
+    Json.Set(totals, "bytes", Json.FromI64(total_bytes));
+    Json.Set(totals, "clips", Json.FromI64(total_clips));
+    Json.Set(totals, "keyframes", Json.FromI64(total_keyframes));
+    var estimated_reported = estimated_raw;
+    if (estimated_reported > memory_cap) { estimated_reported = memory_cap; }
+    Json.Set(totals, "estimated_memory_bytes", Json.FromI64(estimated_reported));
+    Json.Set(totals, "estimated_memory_uncapped", Json.FromI64(estimated_raw));
+    Json.Set(totals, "memory_cap_bytes", Json.FromI64(memory_cap));
+    Json.Set(out, "totals", totals);
+
+    const paging = Json.Object();
+    Json.Set(paging, "offset", Json.FromI64(start as int64));
+    Json.Set(paging, "limit", Json.FromI64(page_limit));
+    Json.Set(paging, "total", Json.FromI64(total_files));
+    Json.Set(paging, "returned", Json.FromI64((end - start) as int64));
+    Json.Set(paging, "has_more", Json.FromBool(end < metrics.Len()));
+    var pages: int64 = 0;
+    if (total_files > 0) { pages = (total_files + page_limit - 1) / page_limit; }
+    Json.Set(paging, "pages", Json.FromI64(pages));
+    Json.Set(out, "paging", paging);
+    Json.Set(out, "files_page", files_page);
+    Json.Set(out, "outliers", outliers);
+
+    const caps = Json.Object();
+    Json.Set(caps, "memory_hit", Json.FromBool(memory_hit));
+    Json.Set(caps, "file_size_skipped", Json.FromI64(file_size_skipped));
+    Json.Set(caps, "skipped_unknown", Json.FromI64(skipped_unknown));
+    Json.Set(caps, "depth_skipped", Json.FromI64(scanner.depth_skipped));
+    Json.Set(caps, "entries_skipped", Json.FromI64(scanner.entries_skipped));
+    Json.Set(caps, "entries_cap_hit", Json.FromBool(scanner.entries_cap_hit));
+    Json.Set(caps, "symlinks_skipped", Json.FromI64(scanner.symlinks_skipped));
+    Json.Set(caps, "path_escapes", Json.FromI64(scanner.path_escapes));
+    Json.Set(caps, "bad_paths", Json.FromI64(scanner.bad_paths));
+    Json.Set(caps, "malformed_files", Json.FromI64(malformed_files));
+    Json.Set(out, "caps", caps);
+
+    const timing = Json.Object();
+    Json.Set(timing, "scan_ms", Json.FromI64(scan_ms));
+    Json.Set(timing, "parse_ms_total", Json.FromI64(parse_ms_total));
+    Json.Set(timing, "mean_parse_ms", Json.FromF64(mean_ms));
+    Json.Set(timing, "slow_threshold_ms", Json.FromI64(threshold));
+    Json.Set(timing, "elapsed_ms", Json.FromI64(elapsed_ms));
+    Json.Set(out, "timing", timing);
+    return out;
+}
+
+// CLI entry: parses positional DIR and bounded budget flags. Always returns a
+// JSON value; the AnimCli dispatch emits it and chooses the process exit code.
+pub fn evaluate(args: List<string>) -> json {
+    var dir = "";
+    var budget = Json.Object();
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        const a = args.Get(i);
+        if (a == "--json") { i += 1; continue; }
+        if (a == "--dir") {
+            if (i + 1 >= args.Len()) { return error_report("E_USAGE", "missing value for --dir"); }
+            dir = args.Get(i + 1); i += 2; continue;
+        }
+        if (a == "--max-bytes" || a == "--max-files" || a == "--max-keyframes" || a == "--max-ms"
+            || a == "--max-memory-bytes" || a == "--max-file-bytes" || a == "--max-depth"
+            || a == "--max-entries" || a == "--max-outliers" || a == "--slow-threshold-ms"
+            || a == "--offset" || a == "--limit") {
+            if (i + 1 >= args.Len()) { return error_report("E_USAGE", "missing value for " + a); }
+            const raw = args.Get(i + 1);
+            const n = digit_int(raw);
+            if (n < 0) { return error_report("E_USAGE", "expected a nonnegative integer for " + a + ": " + raw); }
+            const key = a.Substr(2, a.Len() - 2).Replace("-", "_");
+            Json.Set(budget, key, Json.FromI64(n));
+            i += 2;
+            continue;
+        }
+        if (a.StartsWith("-")) { return error_report("E_USAGE", "unknown flag " + a); }
+        if (dir != "") { return error_report("E_USAGE", "unexpected argument " + a); }
+        dir = a; i += 1;
+    }
+    if (dir == "") {
+        return error_report("E_USAGE", "usage: anim motion-scale DIR [--json] [--max-bytes N] [--max-files N] [--max-keyframes N] [--max-ms N] [--offset N] [--limit N]");
+    }
+    return profile_dir(dir, budget);
+}
