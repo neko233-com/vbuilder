@@ -1,0 +1,146 @@
+# Cloth triangle-triangle continuous self-collision (`vbuilder.cloth-tri-ccd/1`)
+
+`src/ClothTriCCD.wang` closes the triangle-vs-triangle continuous contact gap alongside the
+point-capsule CCD in `src/SecondarySolve.wang`. It answers: *given two linearly morphing
+triangle meshes over one substep (or two cloth frames), when is the earliest continuous
+triangle-triangle contact, and how do we separate the involved vertices?*
+
+Units are metres / seconds / Z up. Everything is deterministic, pure Wang, with no wall-clock
+state, global scratch or hidden caches. This module is **not wired into `main.wang`** by itself;
+the desktop/CLI integration calls `ClothTriCCD.run(args, as_json)` or `ClothTriCCD.evaluate(spec)`.
+
+## Report schema
+
+Detection and response both emit `vbuilder.cloth-tri-ccd/1`:
+
+```json
+{
+  "schema": "vbuilder.cloth-tri-ccd/1",
+  "ok": true,
+  "hit": true,
+  "time": 0.4999999999999999,
+  "point": [0.3, 0.3, 0.0],
+  "face_a": 0,
+  "face_b": 0,
+  "pairs_tested": 1,
+  "candidates": 1,
+  "error": "",
+  "mode": "cross"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `ok` | `false` on a validation or budget error; `error` then holds the reason. |
+| `hit` | `true` when an actual triangle overlap was verified at a continuous time. |
+| `time` | Earliest verified contact fraction in `[0,1]`, or `-1.0` when `hit` is `false`. |
+| `point` | Witness point `[x,y,z]` from `SelfCollision.tri_tri`; meaningful only when `hit`. |
+| `face_a`, `face_b` | Zero-based face indices, or `-1` when `hit` is `false`. In `self` mode both index the same mesh. |
+| `pairs_tested` | Face pairs inspected against the pair budget (after shared-vertex skips, before AABB culling). Accumulated across response passes. |
+| `candidates` | Total `TriangleSweep.candidates` roots evaluated. |
+| `error` | Empty string on success; never silently swallows limit overflow. |
+| `mode` | `"cross"` (two meshes A and B) or `"self"` (A against itself). |
+
+Response adds:
+
+| Field | Meaning |
+|---|---|
+| `resolved` | Number of separation passes applied. |
+| `iterations` | Detection/response passes executed (includes the final verification detection). |
+| `converged` | `true` only if the returned end-of-substep meshes have no remaining continuous contact. |
+| `peak_depth` | Largest separation depth applied in one pass (metres). |
+| `max_displacement` | Per-vertex displacement cap (metres). |
+| `clamped` | `true` if any required depth exceeded `max_displacement`. |
+| `vertices_a`, `vertices_b` | Corrected end-of-substep vertex arrays, present only in `evaluate` with `"resolve": true`. |
+
+## Algorithm
+
+1. **Validate** finite, non-degenerate meshes, `A0/A1` and `B0/B1` identical topology, and
+   `limit` in `1..2000000`.
+2. **Enumerate pairs** in deterministic ascending `(f, h)` order. In `self` mode enumerate
+   `f < h` and skip pairs sharing any vertex (manifold seams), matching `SelfCollision.scan`.
+   Increment `pairs_tested` for every enumerated pair and fail with
+   `"triangle-pair limit exceeded"` at `limit + 1` — never ignore the overflow.
+3. **AABB-over-time culling**: each face's box is the union of its `t=0` and `t=1` boxes;
+   linearity guarantees every intermediate triangle lies inside. Disjoint boxes skip the narrow phase.
+4. **Candidate roots**: for the 6 moving vertices (`A` face then `B` face), call
+   `TriangleSweep.candidates(pos, vel)` (vertex-face and edge-edge coplanarity roots), sort
+   ascending, and check `t=0`, every root in `(0,1)`, then `t=1`.
+5. **Overlap verification**: interpolate both triangles to each candidate time and call
+   `SelfCollision.tri_tri` (segment-triangle plus coplanar containment/edge fallback).
+   The first verified overlap in time order wins; ties keep the earliest `(f, h)` pair.
+   `t=0` endpoints are reported exactly, so already-overlapping frames are not missed.
+6. **Response (`resolve`, `resolve_mobility`, `resolve_options`, `resolve_self`)**:
+   - Iterate at most `iterations` (`1..32`) passes. Each pass re-runs the continuous detector
+     from `(A0, A1_current)` and `(B0, B1_current)` with the same pair budget.
+   - Build a contact normal `n` pointing from face A toward the side B occupied *before*
+     impact: oriented against relative face motion for transverse crossings, with pre-impact
+     center offset and `-relative velocity` fallbacks for parallel/coplanar motion.
+   - Compute the relative penetration depth from projected vertices at `t=1` relative to the
+     contact witness plus `clearance` (default `0.002 m`), capped at `max_displacement`
+     (default `0.25 m`).
+   - Split the correction between faces by their summed mobilities `wA`, `wB`. Each vertex of
+     a face moves along `±n` proportional to its own mobility (`0` = pinned, `1` = free),
+     normalized by the face's maximum mobility so a fully mobile face translates the full
+     share in one pass while pinned vertices never move. In `self` mode `mobility_b` defaults
+     to `mobility_a`.
+   - Clamp total per-vertex displacement from the original `A1`/`B1` to `max_displacement`,
+     reject non-finite results, and finish with a verification detection on the returned meshes
+     so `hit` always describes the output. If no vertex on either face has mobility > 0, the
+     call fails with `"no mobile vertices to resolve contact"`.
+
+## JSON bridge and CLI
+
+`pub fn evaluate(spec: json) -> json` accepts (strict field set; unknown fields are errors):
+
+```json
+{
+  "schema": "vbuilder.cloth-tri-ccd/1",
+  "mode": "cross",
+  "a0": {"vertices": [[0,0,0],[2,0,0],[0,2,0]], "triangles": [[0,1,2]]},
+  "a1": {"vertices": [[0,0,0],[2,0,0],[0,2,0]], "triangles": [[0,1,2]]},
+  "b0": {"vertices": [[0.3,0.3,0.05],[1.1,0.3,0.05],[0.3,1.1,0.05]], "triangles": [[0,1,2]]},
+  "b1": {"vertices": [[0.3,0.3,-0.05],[1.1,0.3,-0.05],[0.3,1.1,-0.05]], "triangles": [[0,1,2]]},
+  "limit": 100000,
+  "iterations": 4,
+  "resolve": true,
+  "max_displacement": 0.25,
+  "clearance": 0.002,
+  "mobility_a": [1,1,1],
+  "mobility_b": [0,0,0]
+}
+```
+
+- `mode` defaults to `"self"` when `b0` is absent, otherwise `"cross"`.
+- Vertex and triangle arrays accept either nested rows (`[[x,y,z],...]`, `[[i,j,k],...]`)
+  or flat numeric arrays. Triangle indices must be valid integers for `vertices`.
+- Optional `mobility_a` / `mobility_b` arrays must have one finite `0..1` value per vertex.
+
+`pub fn run(args: List<string>, as_json: bool)` reads JSON files:
+
+```text
+--a0 FILE.json --a1 FILE.json [--b0 FILE.json --b1 FILE.json]
+[--limit N] [--iterations N] [--max-displacement F] [--self] [--resolve] [--json]
+```
+
+It prints one JSON report to stdout (`--json` = compact, otherwise pretty) and calls
+`os.exit(1)` on any error. `--b0`/`--b1` must be supplied together; `--self` forces self mode.
+
+## Caps and honest limitations
+
+- Caps: `limit` `1..2000000` face pairs, `iterations` `1..32`, `vertices <= 100000`,
+  `faces <= 200000`, `max_displacement <= 10 m`, `clearance <= 0.1 m`, JSON file `<= 16 MiB`.
+- **Linear morph only.** Between `A0->A1` and `B0->B1` every vertex moves on a straight line;
+  curved cloth trajectories must be subdivided into short substeps by the caller.
+- **Not a full cloth triangle solver.** No thickness volume, cloth stretching/shear/bend
+  constraints, velocity restitution, friction or multi-body stacking are solved here. It is a
+  contact-time detector plus a bounded positional separation pass intended to sit beside the
+  XPBD point solver in `SecondarySolve.wang`; callers should re-project cloth constraints after
+  applying corrected end-of-substep vertices.
+- Continuous roots rely on `TriangleSweep.candidates` (quartic coplanarity roots plus plane
+  alignment in persistent planes) and `SelfCollision.tri_tri` tolerances; near-tangential
+  grazing contacts can be missed if the exact coplanar root is not within those tolerances.
+- Broadphase is an `O(fa * fb)` AABB-over-time loop with a hard pair budget; there is no spatial
+  acceleration structure. Large cloth panels need substepping and/or regional partitioning.
+- Mobility in self mode pins *end-of-substep corrections only*; it does not override motion
+  already authored into the supplied `A0 -> A1` morph.

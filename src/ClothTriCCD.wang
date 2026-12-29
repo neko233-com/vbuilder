@@ -1,0 +1,777 @@
+// Continuous triangle-triangle contact and response for linearly morphing cloth
+// meshes over one substep (or between two cloth frames). Deterministic, pure Wang,
+// metres / seconds / Z up. Complements the point-capsule CCD in SecondarySolve.wang.
+//
+// Scope: earliest contact between two *linear morphs* A0->A1 and B0->B1, with a
+// bounded, mobility-aware separation pass. This is a collision response layer,
+// not a full implicit cloth triangle solver (no stretching/bending constraints,
+// thickness volumes or friction). See docs/cloth-tri-ccd.md.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+import "SelfCollision.wang" as selfcol;
+import "TriangleSweep.wang" as sweep;
+import "FsUtil.wang" as files;
+import os;
+
+const SCHEMA: string = "vbuilder.cloth-tri-ccd/1";
+const MAX_LIMIT: int32 = 2000000;
+const MAX_ITERATIONS: int32 = 32;
+const MAX_VERTS: int32 = 100000;
+const MAX_FACES: int32 = 200000;
+const MAX_TEXT: int32 = 16777216;
+const DEFAULT_LIMIT: int32 = 100000;
+const DEFAULT_ITERATIONS: int32 = 4;
+const DEFAULT_CLEARANCE: float64 = 0.002;
+const DEFAULT_MAX_DISP: float64 = 0.25;
+
+// Result of the continuous contact query. `report` always carries the required
+// {ok, hit, time, point, face_a, face_b, pairs_tested, error} fields.
+pub class Contact {
+    report: json;
+    hit: bool;
+    time: float64;
+    face_a: int32;
+    face_b: int32;
+    point: c.V3;
+    pairs_tested: int64;
+    candidates: int64;
+    error: string;
+}
+
+// Corrected end-of-substep meshes plus the response report. In self mode `b`
+// is a copy of `a`; callers read `a` and ignore `b`.
+pub class Resolution {
+    a: c.Mesh;
+    b: c.Mesh;
+    report: json;
+}
+
+pub class MeshRec {
+    m: c.Mesh;
+    error: string;
+}
+
+fn copy(v: c.V3) -> c.V3 { return c.v3(v.x, v.y, v.z); }
+
+fn finite(v: c.V3) -> bool {
+    return v.x == v.x && v.y == v.y && v.z == v.z &&
+        Math.Abs(v.x) <= 1e9 && Math.Abs(v.y) <= 1e9 && Math.Abs(v.z) <= 1e9;
+}
+
+fn new_report() -> json {
+    const out = Json.Object();
+    Json.Set(out, "schema", Json.FromString(SCHEMA));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "hit", Json.FromBool(false));
+    Json.Set(out, "time", Json.FromF64(-1.0));
+    Json.Set(out, "point", j.xyz(c.v3(0, 0, 0)));
+    Json.Set(out, "face_a", j.idx(-1));
+    Json.Set(out, "face_b", j.idx(-1));
+    Json.Set(out, "pairs_tested", Json.FromI64(0));
+    Json.Set(out, "candidates", Json.FromI64(0));
+    Json.Set(out, "error", Json.FromString(""));
+    return out;
+}
+
+fn fail(out: json, reason: string) -> json {
+    const copy = Json.Parse(Json.Stringify(out));
+    Json.Set(copy, "ok", Json.FromBool(false));
+    Json.Set(copy, "error", Json.FromString(reason));
+    return copy;
+}
+
+fn valid_mesh(m: c.Mesh) -> bool {
+    if (m.vcount() < 3 || m.tcount() < 1 || m.tris.Len() != 3 * m.tcount()) { return false; }
+    if (m.vcount() > MAX_VERTS || m.tcount() > MAX_FACES) { return false; }
+    for i in 0..m.vcount() {
+        if (!finite(m.pt(i))) { return false; }
+    }
+    for i in 0..m.tris.Len() {
+        const id = m.tris.Get(i);
+        if (id < 0 || id >= m.vcount()) { return false; }
+    }
+    for t in 0..m.tcount() {
+        const p0 = m.pt(m.tris.Get(3 * t));
+        const p1 = m.pt(m.tris.Get(3 * t + 1));
+        const p2 = m.pt(m.tris.Get(3 * t + 2));
+        const e1 = c.vLen(c.vSub(p1, p0)); const e2 = c.vLen(c.vSub(p2, p0));
+        const area2 = c.vLen(c.vCross(c.vSub(p1, p0), c.vSub(p2, p0)));
+        if (e1 < 1e-12 || e2 < 1e-12 || area2 < 1e-14) { return false; }
+    }
+    return true;
+}
+
+fn same_topology(a: c.Mesh, b: c.Mesh) -> bool {
+    if (a.vcount() != b.vcount() || a.tris.Len() != b.tris.Len()) { return false; }
+    for i in 0..a.tris.Len() {
+        if (a.tris.Get(i) != b.tris.Get(i)) { return false; }
+    }
+    return true;
+}
+
+fn shares_vertex(m: c.Mesh, f: int32, h: int32) -> bool {
+    for i in 0..3 {
+        for k in 0..3 {
+            if (m.tris.Get(3 * f + i) == m.tris.Get(3 * h + k)) { return true; }
+        }
+    }
+    return false;
+}
+
+// Exact AABB of a linearly morphing face: endpoints bound every t in [0,1].
+fn face_bounds_over_time(p: c.Mesh, q: c.Mesh, f: int32, lo: c.V3, hi: c.V3) {
+    lo.set(1e300, 1e300, 1e300); hi.set(-1e300, -1e300, -1e300);
+    for k in 0..3 {
+        const id = p.tris.Get(3 * f + k);
+        const u = p.pt(id); const v = q.pt(id);
+        lo.set(Math.Min(lo.x, Math.Min(u.x, v.x)),
+               Math.Min(lo.y, Math.Min(u.y, v.y)),
+               Math.Min(lo.z, Math.Min(u.z, v.z)));
+        hi.set(Math.Max(hi.x, Math.Max(u.x, v.x)),
+               Math.Max(hi.y, Math.Max(u.y, v.y)),
+               Math.Max(hi.z, Math.Max(u.z, v.z)));
+    }
+}
+
+fn boxes_hit(alo: c.V3, ahi: c.V3, blo: c.V3, bhi: c.V3) -> bool {
+    return alo.x <= bhi.x && ahi.x >= blo.x &&
+           alo.y <= bhi.y && ahi.y >= blo.y &&
+           alo.z <= bhi.z && ahi.z >= blo.z;
+}
+
+fn scratch_pair() -> c.Mesh {
+    const m = c.new_mesh("pair");
+    for k in 0..6 { m.add_vert(0, 0, 0); }
+    m.add_tri(0, 1, 2); m.add_tri(3, 4, 5);
+    return m;
+}
+
+fn fill_pair(m: c.Mesh, pos: List<c.V3>, vel: List<c.V3>, t: float64) {
+    for i in 0..6 {
+        const p = pos.Get(i); const v = vel.Get(i);
+        m.set_pt(i, c.v3(p.x + v.x * t, p.y + v.y * t, p.z + v.z * t));
+    }
+}
+
+pub class PairHit {
+    time: float64;
+    point: c.V3;
+}
+
+fn sorted_roots(roots: List<float64>) -> List<float64> {
+    const out: List<float64> = List.New();
+    for i in 0..roots.Len() { out.Push(roots.Get(i)); }
+    for i in 1..out.Len() {
+        const key = out.Get(i); var k = i - 1;
+        while (k >= 0) {
+            if (out.Get(k) <= key) { break; }
+            out.Set(k + 1, out.Get(k)); k -= 1;
+        }
+        out.Set(k + 1, key);
+    }
+    return out;
+}
+
+// Endpoints first, then sorted candidate roots from TriangleSweep.candidates.
+// The first confirmed overlap is the earliest for this face pair.
+fn pair_first(pos: List<c.V3>, vel: List<c.V3>, roots: List<float64>,
+              scratch: c.Mesh) -> PairHit {
+    const witness = c.v3(0, 0, 0);
+    const hit = new PairHit { time: -1.0, point: c.v3(0, 0, 0) };
+    fill_pair(scratch, pos, vel, 0.0);
+    if (selfcol.tri_tri(scratch, 0, scratch, 1, witness)) {
+        hit.time = 0.0; hit.point.set(witness.x, witness.y, witness.z); return hit;
+    }
+    for i in 0..roots.Len() {
+        const t = roots.Get(i);
+        if (t <= 0.0 || t >= 1.0) { continue; }
+        fill_pair(scratch, pos, vel, t);
+        if (selfcol.tri_tri(scratch, 0, scratch, 1, witness)) {
+            hit.time = t; hit.point.set(witness.x, witness.y, witness.z); return hit;
+        }
+    }
+    fill_pair(scratch, pos, vel, 1.0);
+    if (selfcol.tri_tri(scratch, 0, scratch, 1, witness)) {
+        hit.time = 1.0; hit.point.set(witness.x, witness.y, witness.z); return hit;
+    }
+    return hit;
+}
+
+pub fn contact_error(report: json) -> string { return j.text(report, "error"); }
+
+pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
+                   limit: int32, mode_self: bool) -> Contact {
+    const out = new_report();
+    var mode_text = "cross";
+    if (mode_self) { mode_text = "self"; }
+    Json.Set(out, "mode", Json.FromString(mode_text));
+    const con = new Contact { report: out, hit: false, time: -1.0, face_a: -1, face_b: -1,
+        point: c.v3(0, 0, 0), pairs_tested: 0, candidates: 0, error: "" };
+    if (limit < 1 || limit > MAX_LIMIT) {
+        con.error = "limit must be 1..2000000"; con.report = fail(out, con.error); return con;
+    }
+    if (!valid_mesh(a0) || !valid_mesh(a1) || !same_topology(a0, a1)) {
+        con.error = "invalid A mesh or A0/A1 topology mismatch"; con.report = fail(out, con.error); return con;
+    }
+    if (!mode_self && (!valid_mesh(b0) || !valid_mesh(b1) || !same_topology(b0, b1))) {
+        con.error = "invalid B mesh or B0/B1 topology mismatch"; con.report = fail(out, con.error); return con;
+    }
+    var b_count = b0.tcount();
+    if (mode_self) { b_count = a0.tcount(); }
+    const scratch = scratch_pair();
+    const lo = c.v3(0, 0, 0); const hi = c.v3(0, 0, 0);
+    const low = c.v3(0, 0, 0); const high = c.v3(0, 0, 0);
+    const best = c.v3(0, 0, 0);
+    var tested: int64 = 0; var cand: int64 = 0;
+    var earliest = 2.0; var fa = -1; var fh = -1;
+
+    for f in 0..a0.tcount() {
+        face_bounds_over_time(a0, a1, f, lo, hi);
+        var h_start = 0;
+        if (mode_self) { h_start = f + 1; }
+        for h in h_start..b_count {
+            if (mode_self && shares_vertex(a0, f, h)) { continue; }
+            tested += 1;
+            if (tested > limit as int64) {
+                con.error = "triangle-pair limit exceeded"; con.pairs_tested = tested;
+                const bad = fail(out, con.error);
+                Json.Set(bad, "pairs_tested", Json.FromI64(tested));
+                Json.Set(bad, "candidates", Json.FromI64(cand));
+                con.report = bad; return con;
+            }
+            if (mode_self) { face_bounds_over_time(a0, a1, h, low, high); }
+            else { face_bounds_over_time(b0, b1, h, low, high); }
+            if (!boxes_hit(lo, hi, low, high)) { continue; }
+
+            const pos: List<c.V3> = List.New(); const vel: List<c.V3> = List.New();
+            for k in 0..3 {
+                const ia = a0.tris.Get(3 * f + k);
+                pos.Push(a0.pt(ia)); vel.Push(c.vSub(a1.pt(ia), a0.pt(ia)));
+            }
+            if (mode_self) {
+                for k in 0..3 {
+                    const ib = a0.tris.Get(3 * h + k);
+                    pos.Push(a0.pt(ib)); vel.Push(c.vSub(a1.pt(ib), a0.pt(ib)));
+                }
+            } else {
+                for k in 0..3 {
+                    const ib = b0.tris.Get(3 * h + k);
+                    pos.Push(b0.pt(ib)); vel.Push(c.vSub(b1.pt(ib), b0.pt(ib)));
+                }
+            }
+            const roots = sorted_roots(sweep.candidates(pos, vel));
+            cand += roots.Len() as int64;
+            const ph = pair_first(pos, vel, roots, scratch);
+            if (ph.time >= 0.0 && ph.time < earliest - 1e-12) {
+                earliest = ph.time; fa = f; fh = h;
+                best.set(ph.point.x, ph.point.y, ph.point.z);
+            }
+        }
+    }
+    con.pairs_tested = tested; con.candidates = cand;
+    con.hit = earliest <= 1.0;
+    if (con.hit) {
+        con.time = earliest; con.face_a = fa; con.face_b = fh;
+        con.point.set(best.x, best.y, best.z);
+    }
+    Json.Set(out, "hit", Json.FromBool(con.hit));
+    Json.Set(out, "time", Json.FromF64(con.time));
+    Json.Set(out, "point", j.xyz(con.point));
+    Json.Set(out, "face_a", j.idx(con.face_a));
+    Json.Set(out, "face_b", j.idx(con.face_b));
+    Json.Set(out, "pairs_tested", Json.FromI64(tested));
+    Json.Set(out, "candidates", Json.FromI64(cand));
+    con.report = out;
+    return con;
+}
+
+pub fn detect(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh, limit: int32) -> json {
+    return detect_mode(a0, a1, b0, b1, limit, false).report;
+}
+
+pub fn detect_self(a0: c.Mesh, a1: c.Mesh, limit: int32) -> json {
+    return detect_mode(a0, a1, a0, a1, limit, true).report;
+}
+
+// Unit normal pointing from face A toward the side B occupied *before* impact.
+// Transverse crossings orient against relative face motion; parallel motion
+// falls back to the pre-impact center offset, then to -relative velocity.
+fn contact_normal(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
+                  f: int32, h: int32, t: float64) -> c.V3 {
+    const pa: List<c.V3> = List.New(); const pb: List<c.V3> = List.New();
+    var vx = 0.0; var vy = 0.0; var vz = 0.0;
+    for k in 0..3 {
+        const ia = a0.tris.Get(3 * f + k);
+        const ib = b0.tris.Get(3 * h + k);
+        const qa = a0.pt(ia); const qb = b0.pt(ib);
+        pa.Push(c.vLerp(qa, a1.pt(ia), t));
+        pb.Push(c.vLerp(qb, b1.pt(ib), t));
+        vx += (b1.pt(ib).x - qb.x) - (a1.pt(ia).x - qa.x);
+        vy += (b1.pt(ib).y - qb.y) - (a1.pt(ia).y - qa.y);
+        vz += (b1.pt(ib).z - qb.z) - (a1.pt(ia).z - qa.z);
+    }
+    const rel = c.v3(vx / 3.0, vy / 3.0, vz / 3.0);
+    const na = c.vNorm(c.vCross(c.vSub(pa.Get(1), pa.Get(0)), c.vSub(pa.Get(2), pa.Get(0))));
+    const nb = c.vNorm(c.vCross(c.vSub(pb.Get(1), pb.Get(0)), c.vSub(pb.Get(2), pb.Get(0))));
+    var n = na;
+    if (c.vLen(n) < 0.5) { n = nb; }
+    if (c.vLen(n) >= 0.5) {
+        const d = c.vDot(rel, n);
+        if (Math.Abs(d) > 1e-10) {
+            if (d > 0.0) { n = c.vMul(n, -1.0); }
+            return c.vNorm(n);
+        }
+    }
+    const ca = c.vMul(c.vAdd(c.vAdd(pa.Get(0), pa.Get(1)), pa.Get(2)), 1.0 / 3.0);
+    const cb = c.vMul(c.vAdd(c.vAdd(pb.Get(0), pb.Get(1)), pb.Get(2)), 1.0 / 3.0);
+    const dir = c.vSub(cb, ca);
+    if (c.vLen(dir) > 1e-9) { return c.vNorm(dir); }
+    if (c.vLen(rel) > 1e-9) { return c.vNorm(c.vMul(rel, -1.0)); }
+    return c.v3(0, 0, 1);
+}
+
+// Relative overlap along n at the corrected end-of-substep state, measured from
+// the contact witness. Positive means B still intrudes past A's upper plane.
+fn separation_depth(a1: c.Mesh, b1: c.Mesh, f: int32, h: int32,
+                    witness: c.V3, n: c.V3, clearance: float64) -> float64 {
+    const p = c.vSub(a1.pt(a1.tris.Get(3 * f)), witness);
+    var amax = c.vDot(p, n);
+    var bmin = c.vDot(c.vSub(b1.pt(b1.tris.Get(3 * h)), witness), n);
+    for k in 1..3 {
+        amax = Math.Max(amax, c.vDot(c.vSub(a1.pt(a1.tris.Get(3 * f + k)), witness), n));
+        bmin = Math.Min(bmin, c.vDot(c.vSub(b1.pt(b1.tris.Get(3 * h + k)), witness), n));
+    }
+    return Math.Max(0.0, amax + clearance - bmin);
+}
+
+fn mob_at(list: List<float64>, index: int32) -> float64 {
+    if (list.Len() == 0) { return 1.0; }
+    return list.Get(index);
+}
+
+fn mob_b_at(ma: List<float64>, mb: List<float64>, index: int32, mode_self: bool) -> float64 {
+    if (mode_self && mb.Len() == 0) { return mob_at(ma, index); }
+    return mob_at(mb, index);
+}
+
+fn mob_sum(m: c.Mesh, f: int32, list: List<float64>) -> float64 {
+    var sum = 0.0;
+    for k in 0..3 { sum += mob_at(list, m.tris.Get(3 * f + k)); }
+    return sum;
+}
+
+fn mob_sum_b(m: c.Mesh, f: int32, ma: List<float64>, mb: List<float64>, mode_self: bool) -> float64 {
+    var sum = 0.0;
+    for k in 0..3 { sum += mob_b_at(ma, mb, m.tris.Get(3 * f + k), mode_self); }
+    return sum;
+}
+
+fn mob_max(m: c.Mesh, f: int32, list: List<float64>) -> float64 {
+    var peak = 0.0;
+    for k in 0..3 { peak = Math.Max(peak, mob_at(list, m.tris.Get(3 * f + k))); }
+    return peak;
+}
+
+fn mob_max_b(m: c.Mesh, f: int32, ma: List<float64>, mb: List<float64>, mode_self: bool) -> float64 {
+    var peak = 0.0;
+    for k in 0..3 { peak = Math.Max(peak, mob_b_at(ma, mb, m.tris.Get(3 * f + k), mode_self)); }
+    return peak;
+}
+
+fn clamp_to_base(m: c.Mesh, base: c.Mesh, i: int32, max_disp: float64) {
+    const p = m.pt(i); const b = base.pt(i);
+    const d = c.vSub(p, b); const len = c.vLen(d);
+    if (len > max_disp) {
+        const s = max_disp / len;
+        m.set_pt(i, c.vAdd(b, c.vMul(d, s)));
+    }
+}
+
+pub fn resolve_options(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
+                       limit: int32, iterations: int32,
+                       ma: List<float64>, mb: List<float64>,
+                       max_disp: float64, clearance: float64) -> Resolution {
+    var out = new_report();
+    var cur_a = a1.clone();
+    const mode_self = b0.tcount() == 0;
+    var cur_b = b1.clone();
+    if (mode_self) { cur_b = cur_a.clone(); }
+    var mode_text = "cross";
+    if (mode_self) { mode_text = "self"; }
+    Json.Set(out, "mode", Json.FromString(mode_text));
+    Json.Set(out, "iterations", j.idx(iterations));
+    Json.Set(out, "resolved", j.idx(0));
+    Json.Set(out, "converged", Json.FromBool(false));
+    Json.Set(out, "peak_depth", Json.FromF64(0.0));
+    Json.Set(out, "max_displacement", Json.FromF64(max_disp));
+    Json.Set(out, "clamped", Json.FromBool(false));
+    const res = new Resolution { a: cur_a, b: cur_b, report: out };
+
+    if (limit < 1 || limit > MAX_LIMIT) { res.report = fail(out, "limit must be 1..2000000"); return res; }
+    if (iterations < 1 || iterations > MAX_ITERATIONS) { res.report = fail(out, "iterations must be 1..32"); return res; }
+    if (max_disp <= 0.0 || max_disp > 10.0) { res.report = fail(out, "max_displacement must be (0,10]"); return res; }
+    if (clearance < 0.0 || clearance > 0.1) { res.report = fail(out, "clearance must be 0..0.1"); return res; }
+    if (!valid_mesh(a0) || !valid_mesh(a1) || !same_topology(a0, a1)) {
+        res.report = fail(out, "invalid A mesh or A0/A1 topology mismatch"); return res;
+    }
+    if (!mode_self && (!valid_mesh(b0) || !valid_mesh(b1) || !same_topology(b0, b1))) {
+        res.report = fail(out, "invalid B mesh or B0/B1 topology mismatch"); return res;
+    }
+    if (ma.Len() != 0 && ma.Len() != a1.vcount()) { res.report = fail(out, "mobility_a length mismatch"); return res; }
+    var mb_count = b1.vcount();
+    if (mode_self) { mb_count = a1.vcount(); }
+    if (mb.Len() != 0 && mb.Len() != mb_count) { res.report = fail(out, "mobility_b length mismatch"); return res; }
+    for i in 0..ma.Len() {
+        const v = ma.Get(i);
+        if (v != v || v < 0.0 || v > 1.0) { res.report = fail(out, "mobility_a must be 0..1"); return res; }
+    }
+    for i in 0..mb.Len() {
+        const v = mb.Get(i);
+        if (v != v || v < 0.0 || v > 1.0) { res.report = fail(out, "mobility_b must be 0..1"); return res; }
+    }
+
+    var tested: int64 = 0; var cand: int64 = 0;
+    var resolved = 0; var peak = 0.0; var clamped = false; var converged = false;
+    var last: Contact = detect_mode(a0, cur_a, b0, cur_b, limit, mode_self);
+    var passes = 0;
+
+    for pass in 0..iterations {
+        passes += 1;
+        tested += last.pairs_tested; cand += last.candidates;
+        if (last.error != "") {
+            out = fail(out, last.error);
+            Json.Set(out, "pairs_tested", Json.FromI64(tested));
+            Json.Set(out, "candidates", Json.FromI64(cand));
+            res.report = out; return res;
+        }
+        if (!last.hit) { converged = true; break; }
+        const sum_a = mob_sum(cur_a, last.face_a, ma);
+        const sum_b = mob_sum_b(cur_b, last.face_b, ma, mb, mode_self);
+        const total = sum_a + sum_b;
+        if (total <= 1e-12) {
+            out = fail(out, "no mobile vertices to resolve contact");
+            Json.Set(out, "hit", Json.FromBool(true));
+            Json.Set(out, "time", Json.FromF64(last.time));
+            Json.Set(out, "point", j.xyz(last.point));
+            Json.Set(out, "face_a", j.idx(last.face_a));
+            Json.Set(out, "face_b", j.idx(last.face_b));
+            Json.Set(out, "pairs_tested", Json.FromI64(tested));
+            res.report = out; return res;
+        }
+        var n = c.v3(0, 0, 1);
+        if (mode_self) { n = contact_normal(a0, cur_a, a0, cur_a, last.face_a, last.face_b, last.time); }
+        else { n = contact_normal(a0, cur_a, b0, cur_b, last.face_a, last.face_b, last.time); }
+        const raw = separation_depth(cur_a, cur_b, last.face_a, last.face_b, last.point, n, clearance);
+        var depth = raw;
+        if (depth > max_disp) { depth = max_disp; clamped = true; }
+        if (depth <= 0.0) { converged = true; break; }
+        const wa = sum_a / total; const wb = sum_b / total;
+        const scale_a = depth * wa / mob_max(cur_a, last.face_a, ma);
+        const scale_b = depth * wb / mob_max_b(cur_b, last.face_b, ma, mb, mode_self);
+        for k in 0..3 {
+            const ia = cur_a.tris.Get(3 * last.face_a + k);
+            const mva = mob_at(ma, ia);
+            if (mva > 0.0) {
+                const d = scale_a * mva;
+                cur_a.offset_pt(ia, -n.x * d, -n.y * d, -n.z * d);
+                clamp_to_base(cur_a, a1, ia, max_disp);
+                if (!finite(cur_a.pt(ia))) { res.report = fail(out, "non-finite A displacement"); return res; }
+            }
+            const ib = cur_b.tris.Get(3 * last.face_b + k);
+            const mvb = mob_b_at(ma, mb, ib, mode_self);
+            if (mvb > 0.0) {
+                const d = scale_b * mvb;
+                cur_b.offset_pt(ib, n.x * d, n.y * d, n.z * d);
+                if (mode_self) { clamp_to_base(cur_b, a1, ib, max_disp); }
+                else { clamp_to_base(cur_b, b1, ib, max_disp); }
+                if (!finite(cur_b.pt(ib))) { res.report = fail(out, "non-finite B displacement"); return res; }
+            }
+        }
+        if (mode_self) { cur_b = cur_a.clone(); }
+        resolved += 1; peak = Math.Max(peak, depth);
+        last = detect_mode(a0, cur_a, b0, cur_b, limit, mode_self);
+    }
+    // Always close with a detection on the returned meshes so `hit` is exact.
+    if (!converged) {
+        tested += last.pairs_tested; cand += last.candidates;
+        if (last.error != "") {
+            res.report = fail(out, last.error);
+            Json.Set(out, "pairs_tested", Json.FromI64(tested));
+            Json.Set(out, "candidates", Json.FromI64(cand));
+            return res;
+        }
+        if (!last.hit) { converged = true; }
+    }
+    Json.Set(out, "hit", Json.FromBool(last.hit));
+    Json.Set(out, "time", Json.FromF64(last.time));
+    Json.Set(out, "point", j.xyz(last.point));
+    Json.Set(out, "face_a", j.idx(last.face_a));
+    Json.Set(out, "face_b", j.idx(last.face_b));
+    Json.Set(out, "pairs_tested", Json.FromI64(tested));
+    Json.Set(out, "candidates", Json.FromI64(cand));
+    Json.Set(out, "resolved", j.idx(resolved));
+    Json.Set(out, "iterations", j.idx(passes));
+    Json.Set(out, "converged", Json.FromBool(converged));
+    Json.Set(out, "peak_depth", Json.FromF64(peak));
+    Json.Set(out, "clamped", Json.FromBool(clamped));
+    res.a = cur_a; res.b = cur_b; res.report = out;
+    return res;
+}
+
+pub fn resolve_mobility(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
+                        limit: int32, iterations: int32,
+                        ma: List<float64>, mb: List<float64>) -> Resolution {
+    return resolve_options(a0, a1, b0, b1, limit, iterations, ma, mb, DEFAULT_MAX_DISP, DEFAULT_CLEARANCE);
+}
+
+pub fn resolve(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
+               limit: int32, iterations: int32) -> Resolution {
+    return resolve_mobility(a0, a1, b0, b1, limit, iterations, List.New(), List.New());
+}
+
+pub fn resolve_self(a0: c.Mesh, a1: c.Mesh, limit: int32, iterations: int32,
+                    mobility: List<float64>) -> Resolution {
+    const empty = c.new_mesh("");
+    return resolve_mobility(a0, a1, empty, empty, limit, iterations, mobility, List.New());
+}
+
+// ---- JSON bridge (headless CLI / desktop integration) ----
+
+pub fn vertices_json(m: c.Mesh) -> json {
+    const arr = Json.Array();
+    for i in 0..m.vcount() { Json.Push(arr, j.xyz(m.pt(i))); }
+    return arr;
+}
+
+pub class V3Rec {
+    items: List<c.V3>;
+    error: string;
+}
+
+pub class NumRec {
+    value: float64;
+    error: string;
+}
+
+pub class IntRec {
+    value: int32;
+    error: string;
+}
+
+fn parse_triplets(v: json) -> V3Rec {
+    const rec = new V3Rec { items: List.New(), error: "" };
+    if (Json.Type(v) != "array") { rec.error = "expected a vertex array"; return rec; }
+    const nested = Json.Len(v) > 0 && Json.Type(j.row(v, 0)) == "array";
+    if (nested) {
+        for i in 0..Json.Len(v) {
+            const row = j.row(v, i);
+            if (!j.vector(row, 3)) { rec.error = "expected [x,y,z] at ["+ToString(i)+"]"; return rec; }
+            rec.items.Push(j.point(row));
+        }
+    } else {
+        if (Json.Len(v) % 3 != 0) { rec.error = "flat vertex array length must be a multiple of 3"; return rec; }
+        const n = Json.Len(v) / 3;
+        for i in 0..n {
+            const row = Json.Array();
+            Json.Push(row, j.row(v, 3 * i)); Json.Push(row, j.row(v, 3 * i + 1)); Json.Push(row, j.row(v, 3 * i + 2));
+            if (!j.vector(row, 3)) { rec.error = "invalid flat vertex at ["+ToString(i)+"]"; return rec; }
+            rec.items.Push(j.point(row));
+        }
+    }
+    return rec;
+}
+
+fn parse_mesh(v: json) -> MeshRec {
+    const rec = new MeshRec { m: c.new_mesh("cloth"), error: "" };
+    if (Json.Type(v) != "object") { rec.error = "expected mesh object with vertices and triangles"; return rec; }
+    if (j.fields(v, "vertices triangles") != "") { rec.error = "mesh accepts only vertices and triangles"; return rec; }
+    const vr = parse_triplets(Json.Get(v, "vertices"));
+    if (vr.error != "") { rec.error = vr.error; return rec; }
+    const verts = vr.items;
+    if (verts.Len() < 3 || verts.Len() > MAX_VERTS) { rec.error = "expected 3..100000 vertices"; return rec; }
+    const tris = Json.Get(v, "triangles");
+    if (Json.Type(tris) != "array") { rec.error = "expected triangles array"; return rec; }
+    const nested = Json.Len(tris) > 0 && Json.Type(j.row(tris, 0)) == "array";
+    var count = 0;
+    if (nested) { count = Json.Len(tris); }
+    else {
+        if (Json.Len(tris) % 3 != 0) { rec.error = "flat triangle array length must be a multiple of 3"; return rec; }
+        count = Json.Len(tris) / 3;
+    }
+    if (count < 1 || count > MAX_FACES) { rec.error = "expected 1..200000 triangles"; return rec; }
+    for i in 0..verts.Len() { rec.m.add_vert(verts.Get(i).x, verts.Get(i).y, verts.Get(i).z); }
+    for f in 0..count {
+        var ids: List<int32> = List.New();
+        for k in 0..3 {
+            var cell = Json.Object();
+            if (nested) { cell = j.row(j.row(tris, f), k); }
+            else { cell = j.row(tris, 3 * f + k); }
+            if (!j.integer(cell, 0, verts.Len() - 1)) { rec.error = "invalid triangle index at face "+ToString(f); return rec; }
+            ids.Push(Json.AsI64(cell) as int32);
+        }
+        rec.m.add_tri(ids.Get(0), ids.Get(1), ids.Get(2));
+    }
+    if (!valid_mesh(rec.m)) { rec.error = "mesh contains degenerate triangles or non-finite coordinates"; return rec; }
+    return rec;
+}
+
+fn optional_number(spec: json, key: string, lo: float64, hi: float64, fallback: float64) -> NumRec {
+    const rec = new NumRec { value: fallback, error: "" };
+    if (!Json.Has(spec, key)) { return rec; }
+    const v = Json.Get(spec, key);
+    if (!j.number(v)) { rec.error = key + " must be a finite number"; return rec; }
+    const x = Json.AsF64(v);
+    if (x < lo || x > hi) { rec.error = key + " must be "+ToString(lo)+".."+ToString(hi); return rec; }
+    rec.value = x;
+    return rec;
+}
+
+fn optional_int(spec: json, key: string, lo: int32, hi: int32, fallback: int32) -> IntRec {
+    const rec = new IntRec { value: fallback, error: "" };
+    if (!Json.Has(spec, key)) { return rec; }
+    const v = Json.Get(spec, key);
+    if (!j.integer(v, lo, hi)) { rec.error = key + " must be "+ToString(lo)+".."+ToString(hi); return rec; }
+    rec.value = Json.AsI64(v) as int32;
+    return rec;
+}
+
+fn mobility_from_json(v: json, count: int32) -> List<float64> {
+    const out: List<float64> = List.New();
+    if (Json.Type(v) != "array" || Json.Len(v) != count) { return out; }
+    for i in 0..count {
+        const row = j.row(v, i);
+        if (!j.number(row)) { return List.New(); }
+        const x = Json.AsF64(row);
+        if (x < 0.0 || x > 1.0) { return List.New(); }
+        out.Push(x);
+    }
+    return out;
+}
+
+pub fn evaluate(spec: json) -> json {
+    const out = new_report();
+    if (Json.Type(spec) != "object") { return fail(out, "expected a JSON object spec"); }
+    const bad = j.fields(spec, "schema a0 a1 b0 b1 limit iterations resolve mode mobility_a mobility_b max_displacement clearance");
+    if (bad != "") { return fail(out, bad); }
+    if (Json.Has(spec, "schema") && j.text(spec, "schema") != SCHEMA) {
+        return fail(out, "expected schema "+SCHEMA);
+    }
+    const lim = optional_int(spec, "limit", 1, MAX_LIMIT, DEFAULT_LIMIT);
+    if (lim.error != "") { return fail(out, lim.error); }
+    const itr = optional_int(spec, "iterations", 1, MAX_ITERATIONS, DEFAULT_ITERATIONS);
+    if (itr.error != "") { return fail(out, itr.error); }
+    const disp = optional_number(spec, "max_displacement", 0.0001, 10.0, DEFAULT_MAX_DISP);
+    if (disp.error != "") { return fail(out, disp.error); }
+    const clr = optional_number(spec, "clearance", 0.0, 0.1, DEFAULT_CLEARANCE);
+    if (clr.error != "") { return fail(out, clr.error); }
+    const limit = lim.value; const iterations = itr.value;
+    const max_disp = disp.value; const clearance = clr.value;
+
+    var mode = j.text(spec, "mode");
+    if (mode == "") {
+        if (Json.Has(spec, "b0")) { mode = "cross"; } else { mode = "self"; }
+    }
+    if (mode != "self" && mode != "cross") { return fail(out, "mode must be self or cross"); }
+    const a0r = parse_mesh(Json.Get(spec, "a0")); if (a0r.error != "") { return fail(out, "a0: "+a0r.error); }
+    const a1r = parse_mesh(Json.Get(spec, "a1")); if (a1r.error != "") { return fail(out, "a1: "+a1r.error); }
+    if (!same_topology(a0r.m, a1r.m)) { return fail(out, "A0/A1 topology mismatch"); }
+    var ma: List<float64> = List.New(); var mb: List<float64> = List.New();
+    if (Json.Has(spec, "mobility_a")) {
+        ma = mobility_from_json(Json.Get(spec, "mobility_a"), a0r.m.vcount());
+        if (ma.Len() == 0) { return fail(out, "mobility_a must list one 0..1 value per A vertex"); }
+    }
+    var b0 = c.new_mesh(""); var b1 = c.new_mesh("");
+    if (mode == "cross") {
+        const b0r = parse_mesh(Json.Get(spec, "b0")); if (b0r.error != "") { return fail(out, "b0: "+b0r.error); }
+        const b1r = parse_mesh(Json.Get(spec, "b1")); if (b1r.error != "") { return fail(out, "b1: "+b1r.error); }
+        if (!same_topology(b0r.m, b1r.m)) { return fail(out, "B0/B1 topology mismatch"); }
+        b0 = b0r.m; b1 = b1r.m;
+        if (Json.Has(spec, "mobility_b")) {
+            mb = mobility_from_json(Json.Get(spec, "mobility_b"), b0r.m.vcount());
+            if (mb.Len() == 0) { return fail(out, "mobility_b must list one 0..1 value per B vertex"); }
+        }
+    }
+    Json.Set(out, "mode", Json.FromString(mode));
+    if (j.flag(spec, "resolve")) {
+        const r = resolve_options(a0r.m, a1r.m, b0, b1, limit, iterations, ma, mb, max_disp, clearance);
+        Json.Set(r.report, "vertices_a", vertices_json(r.a));
+        Json.Set(r.report, "vertices_b", vertices_json(r.b));
+        return r.report;
+    }
+    return detect_mode(a0r.m, a1r.m, b0, b1, limit, mode == "self").report;
+}
+
+// ---- CLI entry (main.wang integrates this hook) ----
+
+fn option(args: List<string>, key: string, fallback: string) -> string {
+    for i in 0..args.Len() {
+        const a = args.Get(i);
+        if (a == key && i + 1 < args.Len()) { return args.Get(i + 1); }
+        if (a.StartsWith(key + "=")) { return a.Substr(key.Len() + 1, a.Len() - key.Len() - 1); }
+    }
+    return fallback;
+}
+
+pub class FileJson {
+    ok: bool;
+    data: json;
+}
+
+fn read_json_file(path: string) -> FileJson {
+    const rec = files.read_text_record(path);
+    if (!rec.ok || rec.data.Len() > MAX_TEXT || !guard.valid(rec.data)) {
+        return new FileJson { ok: false, data: Json.Object() };
+    }
+    return new FileJson { ok: true, data: Json.Parse(rec.data) };
+}
+
+fn emit(out: json, as_json: bool) {
+    if (as_json) { os.stdio_write("stdout", Json.Stringify(out) + "\n"); }
+    else { os.stdio_write("stdout", Json.Pretty(out) + "\n"); }
+    if (!Json.AsBool(Json.Get(out, "ok"))) { os.exit(1 as int64); }
+}
+
+pub fn run(args: List<string>, as_json: bool) {
+    const out = new_report();
+    const a0p = option(args, "--a0", ""); const a1p = option(args, "--a1", "");
+    const b0p = option(args, "--b0", ""); const b1p = option(args, "--b1", "");
+    if (a0p == "" || a1p == "") { emit(fail(out, "expected --a0 FILE.json --a1 FILE.json"), as_json); return; }
+    if ((b0p == "") != (b1p == "")) { emit(fail(out, "--b0 and --b1 must be supplied together"), as_json); return; }
+    const spec = Json.Object();
+    const a0f = read_json_file(a0p); if (!a0f.ok) { emit(fail(out, "cannot read JSON: "+a0p), as_json); return; }
+    const a1f = read_json_file(a1p); if (!a1f.ok) { emit(fail(out, "cannot read JSON: "+a1p), as_json); return; }
+    Json.Set(spec, "a0", a0f.data); Json.Set(spec, "a1", a1f.data);
+    if (b0p != "") {
+        const b0f = read_json_file(b0p); if (!b0f.ok) { emit(fail(out, "cannot read JSON: "+b0p), as_json); return; }
+        const b1f = read_json_file(b1p); if (!b1f.ok) { emit(fail(out, "cannot read JSON: "+b1p), as_json); return; }
+        Json.Set(spec, "b0", b0f.data); Json.Set(spec, "b1", b1f.data);
+    }
+    const lim = option(args, "--limit", "");
+    if (lim != "") {
+        const parsed = Json.Parse(r#"{"v":"# + lim + r#"}"#);
+        if (!j.integer(Json.Get(parsed, "v"), 1, MAX_LIMIT)) {
+            emit(fail(out, "--limit must be 1..2000000"), as_json); return;
+        }
+        Json.Set(spec, "limit", Json.Get(parsed, "v"));
+    }
+    const iters = option(args, "--iterations", "");
+    if (iters != "") {
+        const parsed = Json.Parse(r#"{"v":"# + iters + r#"}"#);
+        if (!j.integer(Json.Get(parsed, "v"), 1, MAX_ITERATIONS)) {
+            emit(fail(out, "--iterations must be 1..32"), as_json); return;
+        }
+        Json.Set(spec, "iterations", Json.Get(parsed, "v"));
+    }
+    const disp = option(args, "--max-displacement", "");
+    if (disp != "") {
+        const parsed = Json.Parse(r#"{"v":"# + disp + r#"}"#);
+        if (!j.number(Json.Get(parsed, "v")) || Json.AsF64(Json.Get(parsed, "v")) <= 0.0 || Json.AsF64(Json.Get(parsed, "v")) > 10.0) {
+            emit(fail(out, "--max-displacement must be (0,10]"), as_json); return;
+        }
+        Json.Set(spec, "max_displacement", Json.Get(parsed, "v"));
+    }
+    if (args.Contains("--self")) { Json.Set(spec, "mode", Json.FromString("self")); }
+    if (args.Contains("--resolve")) { Json.Set(spec, "resolve", Json.FromBool(true)); }
+    emit(evaluate(spec), as_json);
+}
