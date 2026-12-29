@@ -40,8 +40,8 @@ On macOS use `~/.local/share/wang/versions/<version>`, the managed `current` lin
 `~/.local/bin/wang`. Keep build intermediates in `build/`. Never select a sibling checkout,
 debug binary or project-local compiler automatically. An explicit `-WangExe` or `WANG_EXE`
 pin takes priority and must fail if invalid. Resolve via `scripts/resolve-wang.ps1`.
-Confirm syntax support with `wang refactor migrate-syntax --help` because early main
-builds and the older release both report 1.0.9. See [platforms](docs/platforms.md).
+Use a stable Wang tag (v1.0.10 or newer). Check `wang --version` and `wang update --list`.
+See [platforms](docs/platforms.md).
 
 ```powershell
 $w = & ./scripts/resolve-wang.ps1

@@ -28,14 +28,12 @@ pwsh -NoProfile -File ./scripts/build.ps1 -CliOnly -Target windows -SkipTests
 
 默认使用 PATH 中全局安装的 `wang`。可用 `Get-Command wang -CommandType Application` 查看位置。显式指定时按 `-WangExe`、进程 `WANG_EXE`、Windows 用户级 `WANG_EXE` 的顺序解析，路径无效直接报错。构建、测试和发布共用 `scripts/resolve-wang.ps1`。
 
-macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `libwang_host.dylib`，由 `~/.local/bin/wang` 链接到 `~/.local/share/wang/current/wang`。可用 `wang update --list` 查看活动版本。当前主线安装还包含 `current/docs/language-reference.md` 和 `current/docs/style-guide.md`。格式化、语言服务和所有权检查分别运行 `wang format`、`wang lsp` 和 `wang check`。
-源码使用 Wang 主线自 `3402cd1b` 引入的 `const` 声明和 PascalCase 注解。
-发行版 1.0.9 早于这次语法变更。可用 `wang refactor migrate-syntax --help` 辨别工具链，
-再用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
+macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `libwang_host.dylib`，由 `~/.local/bin/wang` 链接到 `~/.local/share/wang/current/wang`。可用 `wang update --list` 查看活动版本。本机的标签版安装还包含 `current/docs/language-reference.md` 和 `current/docs/style-guide.md`。格式化、语言服务和所有权检查分别运行 `wang format`、`wang lsp` 和 `wang check`。
+源码使用 `const` 声明和 PascalCase 注解。请安装 [Wang v1.0.10](https://github.com/neko233-com/wang-mig/tree/v1.0.10) 或更高的正式标签版本。用 `wang --version` 核对编译器版本，用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
 
-Wang 主线 `57455f8c` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` 或 `uint64` 字段组成的宽局部值结构。按声明顺序自然对齐后，总大小须为 20 至 32 字节，对齐为 4 或 8 字节。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
+Wang `v1.0.10` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` 或 `uint64` 字段组成的宽局部值结构。按声明顺序自然对齐后，总大小须为 20 至 32 字节，对齐为 4 或 8 字节。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
 
-桌面依赖 `wang-gui` 的主线版本，具体提交由 `wang.lock` 固定。本轮 DMG 构建使用全局 Wang `57455f8c` 和 wang-gui `c49710d7`。
+桌面依赖 `wang-gui` 的 `v0.7.0` 标签。`wang.lock` 保留该标签解析出的提交供完整性检查。打包与测试共用全局 Wang `v1.0.10`。
 
 运行 `pwsh -NoProfile -File scripts/check-wang-syntax.ps1` 可只读检查仓库内的 Wang 源码。脚本逐文件比对全局编译器的迁移预览，能识别 `@Test` 和 `@Editor.Button` 各段的大小写，也会检查 `const` 绑定。注释和字符串内容保持原样。该检查不覆盖类型、所有权或原生执行。
 

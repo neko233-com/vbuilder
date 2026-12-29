@@ -58,10 +58,10 @@ $priorStudioHome = $env:VBUILDER_HOME
 Push-Location $repoRoot
 try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    # The first const-capable builds still reported 1.0.9.
-    & $wang refactor migrate-syntax --help *> $null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Wang at $wang predates const bindings. Use a release build with 'wang refactor migrate-syntax' via -WangExe or WANG_EXE."
+    $reported = & $wang --version
+    if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch '^wang (\d+\.\d+\.\d+)$' -or
+        [version]$Matches[1] -lt [version]'1.0.10') {
+        throw "Expected a global Wang release >= 1.0.10 at $wang. Found '$reported'."
     }
     if (!$env:WANG_HOME) { $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home' }
     $env:WANG_HOME = [IO.Path]::GetFullPath($env:WANG_HOME, $repoRoot)
