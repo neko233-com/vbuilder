@@ -29,6 +29,28 @@ pinned by the Agent transaction writer, like `skinLayers`.
   alignment from the reference socket to the active socket, then follow that socket's posed
   rigid transform. Any number of tracks (up to 64), states (up to 32 per track) and events
   (up to 4096 total) are allowed.
+Costume visibility and named variants can switch on the same event link:
+
+```json
+{
+  "schema": "vbuilder.equip-events/1",
+  "tracks": [ ... ],
+  "costume": [
+    {"part": "cape", "events": [
+      {"frame": 0, "visible": true, "variant": "summer"},
+      {"frame": 12, "visible": false},
+      {"frame": 20, "visible": true, "variant": "winter"}
+    ]}
+  ]
+}
+```
+
+Hidden parts evaluate to empty geometry in frame-wise checks and viewport rendering,
+use zero skin weights on the desktop GPU/CPU playback path, and are listed in
+`hidden_parts` / `variants` per segment in the export manifest so the engine can swap
+or hide the corresponding node at the event frame. Socket events and costume events
+can be authored together or updated separately with `action:"costume"`.
+
 - The desktop playback transport (`StudioMotion.Transport.sync_equip`, `GameViewport.Session`)
   applies the same bind-aligned rest meshes and rigid weights to both the GPU compute skinning
   packet and the CPU fallback. The headless viewport (`ViewportScene.load`) uses the identical
@@ -39,7 +61,7 @@ pinned by the Agent transaction writer, like `skinLayers`.
 | Op | Description |
 |---|---|
 | `equip.anchors` | `{"op":"equip.anchors","anchors":{...vbuilder.socket-anchors/1...}}` persists canonical bone-local socket anchors into `rigJoints`. |
-| `equip.events` | `{"op":"equip.events","action":"set","tracks":[...]}` or `"action":"clear"` writes the revision-pinned event link. Invalid states, bones, anchors, frames or order fail the transaction without publishing. |
+| `equip.events` | `{"op":"equip.events","action":"set","tracks":[...]}` (optionally with `"costume":[...]`), `"action":"costume"` with `"costume":[...]` to update visibility/variant tracks without touching socket events, or `"action":"clear"` writes the revision-pinned event link. Invalid states, bones, anchors, frames or order fail the transaction without publishing. |
 
 ## CLI
 
@@ -51,9 +73,10 @@ vbuilder-cli equip check    FILE.vproject [--step N] [--limit N] [--pairs a:b,..
 vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
 ```
 
-- `timeline` reports contiguous frame segments, active states and target sockets; `switches`
-  counts state changes.
-- `eval` reports the active state per part, posed part bounds and a deterministic pose checksum.
+- `timeline` reports contiguous frame segments, active states and target sockets (`switches`),
+  plus `costume` segments (`vbuilder.equip-costume/1`) for visibility/variant changes.
+- `eval` reports the active state and costume visibility/variant per part, posed part bounds
+  and a deterministic pose checksum.
 - `check` scans posed part pairs across the take for triangle intersections, returning total
   `hits`, `per_frame` counts, `worst_frame`, `worst_hits`, `worst_pair` and witness points.
   `--pairs` restricts the check to specific part pairs; AABB culling and a pair budget
@@ -62,7 +85,8 @@ vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
 - `export` writes one verified, revision-pinned segment GLB per distinct state combination
   (`PREFIX-segN.glb`), derived `.vproject` files where the rest alignment or rigid binding
   changed, and a `vbuilder.equip-delivery/1` manifest (`PREFIX.equip.json`) with exact
-  `from`/`to` frame ranges, states, targets, owner bones and per-segment position errors.
+  `from`/`to` frame ranges, states, targets, owner bones, `hidden_parts`, `variants` and
+  per-segment position errors.
   Every segment GLB is decoded and compared against posed vertices by `AgentBake` before
   publication. A single GLB holds one evaluated state; the engine switches attachment at the
   manifest's event frames.
