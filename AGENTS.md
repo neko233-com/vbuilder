@@ -35,7 +35,7 @@ plus PNG previews.
 ## Owner native toolchain policy
 
 - Every ordinary Wang build, check, test, CI, packaging and target validation explicitly uses CWANG=0 (PowerShell: $env:CWANG = 0; POSIX: CWANG=0 wang ...). Default native is Wang-owned standalone code generation/linking; do not require the user external C/C++ toolchain, SDK or toolchain environment.
-- Never silently fall back to CWANG=1. Optional external bridge mode 1 is only an explicit separate experiment, not normal CI or substitute evidence. A stock backend that is unavailable remains an open gate. Preserve prior hosted receipts with their actual mode; do not relabel them as stock. Keep the supported Windows/macOS scope unchanged.
+- Never silently fall back to CWANG=1. All first-party Wang libraries, including optional standards such as TLS, HTTP/2 and HTTP/3, must ultimately work in CWANG=0. CWANG=1 is only for explicitly user-supplied foreign C ABI or external providers, not official modules or normal CI. Temporarily externally supplied archives are migration evidence only, not final stock acceptance. A stock backend that is unavailable remains an open gate. Preserve prior hosted receipts with their actual mode; do not relabel them as stock. Keep the supported Windows/macOS scope unchanged.
 
 ## Build and test commands
 
