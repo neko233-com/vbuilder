@@ -13,7 +13,7 @@
 | UV 与材质 | [UDIM 排布](docs/uv-tools.md#udim)：多格、锁岛、密度、逐面审计、工程重开和 GLB 坐标回读 | [按格绑定、跨格笔触和逐像素节点烘焙](docs/texture-tools.md#udim)已接入。已对照 macOS Metal 和 CPU 的分格采样，待核对 Windows GPU 和桌面实窗操作 |
 | 角色绑定与装备 | [修复权重](docs/studio.md) 与 `skin.hammer` 从正常边界重建坏点，检查锁定、撤销与选区外不变；[另存角色工程](docs/studio.md#另存角色工程)保存骨架、权重和时间轴，重开逐帧验证 | [桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)支持笔触、调整、重排、撤销和工程重开。已验证刚性装备在整段动作中切换手持或收起两种绑定，逐顶点对照并回读两个 GLB。待补播放中按事件切换挂点和服装穿插核查 |
 | 动画 | [空白动作、动作库转稀疏键](docs/timeline.md)、XYZ 自动插帧、姿势与多帧 IK、分数帧率、保存重开与 GLB 回读；[曲线与关键帧表](docs/studio.md)支持独立轴、阶梯和贝塞尔手柄、跨关节拖动、镜像粘贴与时间缩放；[片段编排](docs/studio.md#片段编排)支持裁剪、过渡、变速、人体遮罩，合成与 IK 可烘焙为逐帧校对的可编辑副本 | 控制器空间切换、多对象和相机联动 |
-| 建筑与关卡 | [嵌套商铺模块](examples/levels/arcade.json)可在桌面、CLI 和 MCP 展开，支持旋转、按路径覆盖、版本固定和占位冲突检测 | [选中批次重载](docs/game-assets.md#nested-modules)已支持重开、旧版本和手改拦截、冲突检测与撤销。可对单个实例切换墙板、门洞或窗洞，仍通过整批重建校验。待补跨场景引用冲突和单个实例的独立重载 |
+| 建筑与关卡 | [嵌套商铺模块](examples/levels/arcade.json)可在桌面、CLI 和 MCP 展开，支持旋转、按路径覆盖、版本固定和占位冲突检测 | [选中批次重载](docs/game-assets.md#nested-modules)已支持重开、旧版本和手改拦截、冲突检测与撤销。可切换墙板、门洞或窗洞，Ctrl+Shift+I 可拆分并复制单个实例，支持独立重载和跨场景替换拦截。共用柱子或地板的实例仍须整批重载 |
 
 **2026-12-29 · macOS arm64 增量验证**
 
