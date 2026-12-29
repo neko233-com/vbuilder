@@ -33,9 +33,12 @@ macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `l
 发行版 1.0.9 早于这次语法变更。可用 `wang refactor migrate-syntax --help` 辨别工具链，
 再用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
 
-Wang 主线 `6df86d85` 起支持由 5 到 8 个 `int32`、`uint32` 或 `float32` 字段组成的宽局部值结构。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
+Wang 主线 `57455f8c` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` 或 `uint64` 字段组成的宽局部值结构。按声明顺序自然对齐后，总大小须为 20 至 32 字节，对齐为 4 或 8 字节。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
 
-桌面依赖 `wang-gui` 的主线版本，具体提交由 `wang.lock` 固定。本轮 DMG 构建使用全局 Wang `b4e2a22b` 和 wang-gui `1b3c89a`。
+桌面依赖 `wang-gui` 的主线版本，具体提交由 `wang.lock` 固定。本轮 DMG 构建使用全局 Wang `57455f8c` 和 wang-gui `c49710d7`。
+
+运行 `pwsh -NoProfile -File scripts/check-wang-syntax.ps1` 可只读检查仓库内的 Wang 源码。脚本逐文件比对全局编译器的迁移预览，能识别 `@Test` 和 `@Editor.Button` 各段的大小写，也会检查 `const` 绑定。注释和字符串内容保持原样。该检查不覆盖类型、所有权或原生执行。
+
 安装 Wang 后，常规编辑和导出不需要外部 DCC；从源码首次构建 GUI 需要取得锁定包。
 
 `-WithGui` 仅用于兼容旧调用；默认已构建 GUI。`-Plugins` 仅对本机 CLI 开启混合 AOT。

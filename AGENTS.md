@@ -45,6 +45,8 @@ builds and the older release both report 1.0.9. See [platforms](docs/platforms.m
 
 ```powershell
 $w = & ./scripts/resolve-wang.ps1
+# Read-only compiler preview for current bindings and PascalCase annotations
+pwsh -NoProfile -File ./scripts/check-wang-syntax.ps1
 # Native editor + headless CLI. Apple Silicon also produces build/dist/VBuilder-<version>-macos-arm64.dmg.
 pwsh -NoProfile -File ./scripts/build.ps1
 

@@ -9,11 +9,11 @@
 | 桌面 | [紧凑桌面](docs/studio.md#紧凑桌面)：图标悬停、场景树面数/顶点列、UV 快捷入口、相同材质多选、高面数定位；[视口五轨](docs/studio.md#视口下方的五行关键帧)跨关节拖键、数值联动与缩放；1280×840 真实窗口复核输入和控件坐标 | 其它工作区快捷操作、不同 DPI 真机复核 |
 | 动作资源库 | [Git/HTTP 和本地分组库](docs/cli.md#motion-import)：组内 ID 和显示名唯一，跨组同名，CLI/MCP 分页搜索，[整组/单动作骨骼配对](docs/cli.md#joint-mapping)、身高重定向、冲突检查、只读 MCP 预演、另存新组，工程、时间轴与 [单文件 BVH](examples/motions/capture/wave.bvh) 入库（六种旋转顺序、分数帧率、自定义骨骼、HTTP 实窗改键）、本地和 Git 整目录递归 BVH 批量预览、搜索、校验与原子入库、[GLB/glTF 多动作分组导入](examples/motions/gestures.gltf)、整组导出、GLB 同名回读；[Ctrl+F](docs/studio.md#分组动作库) 搜索、筛选、收藏、骨架预览、编辑、入库、Git/HTTP 后台获取与取消、延迟回包实窗、点选骨架配对、逐动作覆盖和映射撤销 | 已缓存数值关键帧，支持[手动 XYZ 静置轴校正](docs/cli.md#joint-mapping)。待测大型动作组内存和编辑延迟 |
 | 动物 | [动物工程](docs/cli.md#rigged-creatures)：蛇、眼镜蛇、西方龙、双足飞龙，狼/狐/犬、猫/虎、马/鹿、兔/熊，白头鹰/猫头鹰/渡鸦/金刚鹦鹉；逐根飞羽、尾扇、起降衔接；鲨鱼/锦鲤/海豚/虎鲸/蝠鲼的水平摆尾、垂直尾拍和翼鳍波；蜘蛛/蝎子八足径向 IK 与攻击；四足步态、肩胛滑动、跳扑/挥爪/进食，带 UV/蒙皮、蛇行/盘绕/突袭、振翼/滑翔/降落、足部支撑、独立键、GLB 和分组动作库；[桌面爪印](docs/studio.md#动物工作台)独立预览、全动作取景、轨道曲线跳转、改键、保存重开 | 跨骨架自定义映射、按实际生产资产评估体型变化与穿插 |
-| 二次运动 | [长发、布料、飘絮](docs/cli.md#secondary-motion)：四种发型、三种服饰、四种面料、四种飘落物；米制 CPU XPBD、风、移动身体胶囊、控制点自碰撞；[组合样例](examples/characters/summer-breeze.json)可编辑关节和权重、保留原时间轴、[桌面风场](docs/studio.md#长发布料与飘絮)调参、换动作、改键、重开和实窗播放、GLB 逐帧回读 | [自有网格引导线](examples/characters/ribbon.json)支持改配方或桌面坐标、撤销重做和重算。待补视口直接拖点和三角面连续碰撞 |
+| 二次运动 | [长发、布料、飘絮](docs/cli.md#secondary-motion)：四种发型、三种服饰、四种面料、四种飘落物；米制 CPU XPBD、风、移动身体胶囊、控制点自碰撞；[组合样例](examples/characters/summer-breeze.json)可编辑关节和权重、保留原时间轴、[桌面风场](docs/studio.md#长发布料与飘絮)调参、换动作、改键、重开和实窗播放、GLB 逐帧回读 | [自有网格引导线](examples/characters/ribbon.json)支持在视口中选点、定深拖动、Shift 微调、Esc 取消、撤销重做与松手重算。待补三角面连续碰撞 |
 | UV 与材质 | [UDIM 排布](docs/uv-tools.md#udim)：多格、锁岛、密度、逐面审计、工程重开和 GLB 坐标回读 | [按格绑定、跨格笔触和逐像素节点烘焙](docs/texture-tools.md#udim)已接入。已对照 macOS Metal 和 CPU 的分格采样，待核对 Windows GPU 和桌面实窗操作 |
 | 角色绑定与装备 | [修复权重](docs/studio.md) 与 `skin.hammer` 从正常边界重建坏点，检查锁定、撤销与选区外不变；[另存角色工程](docs/studio.md#另存角色工程)保存骨架、权重和时间轴，重开逐帧验证 | [桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)支持笔触、调整、重排、撤销和工程重开。已验证刚性装备在整段动作中切换手持或收起两种绑定，逐顶点对照并回读两个 GLB。待补播放中按事件切换挂点和服装穿插核查 |
 | 动画 | [空白动作、动作库转稀疏键](docs/timeline.md)、XYZ 自动插帧、姿势与多帧 IK、分数帧率、保存重开与 GLB 回读；[曲线与关键帧表](docs/studio.md)支持独立轴、阶梯和贝塞尔手柄、跨关节拖动、镜像粘贴与时间缩放；[片段编排](docs/studio.md#片段编排)支持裁剪、过渡、变速、人体遮罩，合成与 IK 可烘焙为逐帧校对的可编辑副本 | 控制器空间切换、多对象和相机联动 |
-| 建筑与关卡 | [嵌套商铺模块](examples/levels/arcade.json)可在桌面、CLI 和 MCP 展开，支持旋转、按路径覆盖、版本固定和占位冲突检测 | [选中批次重载](docs/game-assets.md#nested-modules)已支持重开、旧版本和手改拦截、冲突检测与撤销。待补跨场景引用冲突和单个实例的独立重载 |
+| 建筑与关卡 | [嵌套商铺模块](examples/levels/arcade.json)可在桌面、CLI 和 MCP 展开，支持旋转、按路径覆盖、版本固定和占位冲突检测 | [选中批次重载](docs/game-assets.md#nested-modules)已支持重开、旧版本和手改拦截、冲突检测与撤销。可对单个实例切换墙板、门洞或窗洞，仍通过整批重建校验。待补跨场景引用冲突和单个实例的独立重载 |
 
 **2026-12-29 · macOS arm64 增量验证**
 
