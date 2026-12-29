@@ -103,7 +103,8 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 
 - Wang `1.0.10` 全局正式版、锁定 wang-gui `0.7.0`；纯 AOT CLI/GUI 构建与 Windows x64 交叉编译通过。全量原生测试循环 225 个 `*.test.wang` 中 224 个通过，新增/修改功能对应测试全部通过；真实 Metal 计算后端 `Apple M4` 与 CPU 蒙皮最大位置误差 4.4e-6 m（`vbuilder gpu audit --json`）。
 - **既有失败（非本轮功能）**：`tests/assets_import_cli.test.wang` 的 5 个用例各自单独通过，但同时在一个 macOS arm64 原生 AOT 进程中执行时触发 `SIGSEGV`（在 `HEAD` 原始文件上复现），属 Wang 1.0.10 AOT 代码布局/运行时问题；`ExchangeImport` 与 `ResourceIndex` 本轮未改动。未通过改动测试文件来掩盖该问题。
-- Windows x64 仅完成纯 AOT 交叉编译，本宿主为 macOS arm64，未执行 Windows 实机、DX12 真机窗口或引擎运行时验收；不将交叉编译算作双平台通过。
+- `release-candidate.ps1 -Mode Full`（macOS arm64，报告 `build/release-candidate/20261229-172621-1dcf06/report.json`）：13 套件中 12 个通过、0 失败、1 未测（`engine_fixture_report`）；`tier_geometry` 228 步通过，`platform_report` 在 macOS arm64 上 19/19 样例通过（无 Windows 基线），`release_chain`、`studio_cli`、`desktop_journey`、`soak` 均通过。macOS DMG 产物 `build/dist/VBuilder-0.6.0-macos-arm64.dmg`（SHA-256 `6a2a3b1892b2742fe366fa565af014bfd6dedcf8a4705e5579e13e8c4869349c`）已打包并验签。
+- Windows x64 仅完成纯 AOT 交叉编译（`build/windows/bin/vbuilder.exe`、`vbuilder-cli.exe`），本宿主为 macOS arm64，未执行 Windows 实机、DX12 真机窗口或引擎运行时验收；BlackEngine/Unity/Unreal 三引擎夹具未运行。不将交叉编译或单平台通过算作双平台验收，不正式发布 Release。
 
 ### 2026-12-27 Windows x64 历史记录（引擎适配前）
 
