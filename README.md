@@ -23,7 +23,7 @@ Studio recognizes saved level batches on reopen. The CLI and MCP also select [le
 
 **[Layered stroke animation](docs/film.md#animated-ink)**: draw on a 2D sheet or over a 3D shot with pressure, keyed shapes and progressive reveal. [Example](examples/ink.film.json).
 
-[Tracked capabilities](docs/blender-comparison.md): `vbuilder-cli compare blender --json` reports counts and percentages by area, not product parity.
+Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` for [workflow gaps and test paths](docs/blender-replacement.md). For the existing [Blender inventory](docs/blender-comparison.md), `vbuilder-cli compare blender --json` reports counts and percentages by area, not product parity.
 
 **[Even-width panel insets](examples/panel_inset.vbuilder)**: select coplanar faces to add a rim, recess or raised panel without shrinking toward the center.
 

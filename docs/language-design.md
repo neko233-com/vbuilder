@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+Host comparison reports use [separate inventories](blender-replacement.md) for Blender, Maya and plugin workflows. They introduce no scene syntax.
+
 The [cloth query](cloth-tri-ccd.md#algorithm) selects a swept BVH for dense meshes. GPU screening is conservative. The host confirms every candidate in double precision.
 
 For static GLB/glTF export either level batch boundary triggers verification when the profile is omitted. A damaged closing or opening marker must not silently drop the gameplay data. An explicit generic profile selects geometry alone.

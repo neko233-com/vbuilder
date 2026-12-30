@@ -11,7 +11,7 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Drawing animation](film.md#animated-ink)**: `vbuilder-cli film ink examples/ink.film.json --frame 12 --json` samples visible vector strokes without writing files.
 
-**[Capability coverage](blender-comparison.md)**: `vbuilder-cli compare blender --json` reports `counts`, `basis` and `area_percent`. Use `not_native` for partial plus missing areas, not a percentage of outstanding implementation effort.
+`vbuilder-cli compare blender|maya|plugins [--json]` reports [workflow coverage](blender-replacement.md) and related test paths. Choose one inventory. `counts.not_native` includes partial plus missing areas. `area_percent` uses only the selected inventory.
 
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 

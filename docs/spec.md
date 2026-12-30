@@ -62,7 +62,7 @@ clock uses integer frame numbers and an integer or rational fps. CLI/MCP reports
 
 ### Capability inventory
 
-The `vbuilder.blender.comparison/1` host report adds `counts.total`, `counts.not_native`, `area_percent` (native, partial, missing, not_native) and `basis`. See [scope and rounding](blender-comparison.md). No pipe grammar change.
+The `vbuilder.blender.comparison/1`, `vbuilder.maya.comparison/1` and `vbuilder.plugins.comparison/1` reports contain `target`, `areas`, `counts`, `area_percent` and `basis`. Each area has `area`, a reference field named after `target`, `status`, `vbuilder`, `notes` and `related_test` (empty for missing tasks). `counts.total` and `counts.not_native` refer to the selected list. See [scope](blender-replacement.md) and [rounding](blender-comparison.md).
 
 ### Even panel insets
 

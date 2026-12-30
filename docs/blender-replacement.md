@@ -17,44 +17,49 @@ a claim of feature parity or a certified production budget.
 3. Deterministic output: same input file, same mesh hash, on macOS arm64 and Windows x86_64.
 4. A project format that diffs and merges in git.
 
-## Capability map
+## Working inventories
 
-| Blender area | vbuilder today | Gap |
+Use the three CLI reports to inspect current coverage. Each has its own denominator. Do not add
+the counts across reports. A Blender area, a Maya operation and a plug-in workflow can exercise
+the same code.
+
+```powershell
+& $cli compare blender --json
+& $cli compare maya --json
+& $cli compare plugins --json
+```
+
+The [38 Blender areas](blender-comparison.md) keep their original boundaries. The Maya list
+tracks 26 specific production tasks. The plug-in list tracks 16 workflows including the four
+bundled tool families. The latter two are initial working inventories. All three can have
+gaps beyond their named tasks. The assessment uses the observable result described in the
+reference column. Third-party plug-in loading and file compatibility are outside this comparison.
+
+- **Native** means the named task has a built-in implementation and an inspectable path.
+- **Partial** means there is a working subset. Read the notes to identify the remaining work.
+- **Missing** means the implementation could not be found. A neighbouring command, an API
+  declaration or an unrelated test cannot stand in for it.
+
+Each report points to relevant test source in `related_test`. Run the indicated case to verify
+a particular build. A test path alone provides no run status. For GPU work, check the compute
+backend separately from Metal or D3D12 window presentation. Record engine imports separately
+from file readback. A release still requires both supported hosts.
+
+## Reference workflows and local checks
+
+| Work | Reference | Local check |
 |---|---|---|
-| Solid modelling, booleans | BVH parity kernel default, 16/17 strict bench, exact volumes | `pipe_tee` seams; kernel loses to BSP on 20-hole parts |
-| Primitives, extrude, revolve, sweep | yes (pipe DSL: `rounded_box`, `revolve`, `sweep`) | loft with arbitrary sections, Bezier handles |
-| Mesh editing ops | mirror, transform, weld, **`inset` / `bevel` / `smooth` / `decimate` / `hollow` / `recalc`**, Catmull-Clark `subdivide(levels=1..3)` | interactive loop cut, knife, edge slide, sculpt |
+| Multi-actor playback | [Blender NLA](https://docs.blender.org/manual/en/5.2/editors/nla/introduction.html) and [Maya Time Editor](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Animation/files/GUID-63B2245A-5D4E-4844-A2F0-A2DFCA39F10C.htm) | [Concurrent pose buffers and picking](../tests/desktop_rig_motion.test.wang), [clip edits](../tests/action_montage.test.wang) |
+| Constraints and retargeting | [Blender constraint stack](https://docs.blender.org/manual/en/3.6/animation/constraints/interface/stack.html), [HumanIK](https://help.autodesk.com/view/MAYAUL/2026/ENU/?guid=GUID-FB339D36-C8C0-42E4-B210-AC52E51BB173), [Auto-Rig Pro Remap](https://lucky3d.fr/auto-rig-pro/doc/remap_doc.html) | [Desktop graph](../tests/studio_constraints.test.wang), [mapping](../tests/motion_map.test.wang) |
+| Guides and control rigs | [Rigify](https://docs.blender.org/manual/en/5.2/addons/rigify/basics.html), [mGear Shifter](https://mgear4.readthedocs.io/en/master/shifterUserDocumentation.html) | [Guide preview, pairing and control stripping](../tests/rig_edit.test.wang) |
+| Skin and shape editing | [Smooth skinning methods](https://help.autodesk.com/cloudhelp/2024/ENU/Maya-CharacterAnimation/files/GUID-630C335C-B63E-4F2E-A4A4-AEA1DD00B0D6.htm), [Delta Mush](https://help.autodesk.com/cloudhelp/2025/ENU/Maya-CharacterAnimation/files/GUID-139B703C-28E7-4787-8FD4-C2991BD6C990.htm), [ngSkinTools](https://www.ngskintools.com/v2/features/) | [Weight editing](../tests/agent.test.wang), [painting and pose regression](../tests/rig_skin_advanced.test.wang) |
+| Cloth | [Blender collision settings](https://docs.blender.org/manual/en/5.3/physics/cloth/settings/collisions.html), [nCloth quality](https://help.autodesk.com/view/MAYAUL/2026/ENU/?guid=GUID-6BF99673-E935-48ED-B371-C62EFD380F1B) | [Actual panel sweeps](../tests/cloth_surface.test.wang), [desktop and original actor](../tests/studio_dynamics.test.wang) |
+| Topology and UVs | [Quad Draw](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-Modeling/files/GUID-03933C1F-1BA7-4E7E-AAB5-31FB0E6A77B2.htm), [LoopTools](https://docs.blender.org/manual/en/3.3/addons/mesh/looptools.html), [UVPackmaster](https://uvpackmaster.com/doc3/blender/3.1.2/20-packing-functionalities/50-lock-overlapping/) | [Retopology](../tests/retopo_chain.test.wang), [loop fitting](../tests/loop_tools.test.wang), [packing constraints](../tests/texture_uv_advanced.test.wang) |
+| Buildings and distribution | [Archimesh](https://docs.blender.org/manual/en/3.6/addons/add_mesh/archimesh.html), [Geometry Nodes instances](https://docs.blender.org/manual/en/latest/modeling/geometry_nodes/instances.html), [MASH](https://help.autodesk.com/cloudhelp/2026/ENU/Maya-MotionGraphics/files/GUID-5F45C398-D87D-424E-9F00-51D9FAB5A40B.htm) | [Module splitting](../tests/level_split.test.wang), [surface distribution](../tests/surface_scatter.test.wang), [colliders](../tests/level_delivery.test.wang) |
+| Engine handoff | [Game Exporter](https://help.autodesk.com/cloudhelp/ENU/MayaCRE-ManagingScenes/files/GUID-2DB6E7B0-04B8-4585-91E9-7D64B02D0338.htm), [Send to Unreal](https://github.com/EpicGames/BlenderTools/blob/main/docs/send2ue/introduction/quickstart.md) | [Skeletal FBX](../tests/fbx_skel.test.wang), [equipment segments](../tests/equip_events.test.wang), [runtime budgets](../tests/delivery_runtime_advanced.test.wang) |
 
-`subdivide` is available in Modify and from scripts: `part "rounded" = box(width=2, depth=2, height=2) |> subdivide(levels=2)`
-run through `vbuilder-cli eval` / `trace` / MCP gives the limit-surface blob in
-`demo/screenshots/subdiv-box-l2.png`. On fan-triangulated boolean output (a hole rim fanned to the
-corners) it ripples: Catmull-Clark inherits the input triangulation, same as Blender tris + subsurf,
-so boolean-then-subdivide needs a quad-friendly retopo step first.
-| UV unwrap | **smart project** (`uv()`): per-face box projection, coplanar islands, shelf packing, glTF `TEXCOORD_0` out | seam-accurate unwrap with stretch relaxation, per-island scaling, UDIM |
-| Texturing / PBR bake | material names only | image textures, PBR, bake to atlas |
-| Rigging / skinning | armature build, weights, GLB skin import/export | IK, constraints, control rigs, morph targets |
-| Animation | clip import (Mixamo naming), retarget, bake, GLB anim out | arbitrary constraint stacks, blend trees |
-| Rendering | preview raster (GUI) | path tracing, GI, denoise — out of scope for the pipeline tool |
-| Scene assembly | parts, pipelines, collections in the DSL | instancing, LOD, prefab variants |
-| Scripting / add-ons | `.vbuilder` DSL + MCP + native `.wang` / WASM plugins + 4 bundled Blender-style add-ons (`vbuilder-cli addon`) | Third-party DCC add-ons |
-| Video / VSE / compositor | none | out of scope |
+## Modeling kernel
 
-Rows marked out of scope are deliberate: a path tracer and a video editor are separate products,
-and pretending otherwise would cost the modelling kernel the speed that is the whole point.
-
-## Order of work (each step ends with the bench and the matrix green)
-
-1. **Close the seam gap** so the BSP kernel can be deleted outright. Concrete plan: in-plane
-   chord arrangement (clip each intersection segment to the convex piece, split along the chord,
-   propagate the new boundary vertex to the neighbour face through face topology instead of a
-   distance test). Gate: 17/17 strict, then delete `Csg.wang`'s BSP path and `repair_mesh`.
-2. **Kill the per-boolean probe cost** (`pegboard` 2047 ms vs 163 ms): the input ceiling and the
-   watertight probe are the remaining tax; with (1) they should both disappear.
-3. **Image materials / texture baking**: `uv()` smart project + glTF `TEXCOORD_0` are shipped;
-   image-texture PBR remains a roadmap item.
-4. **Interactive edit-mode ops**: deterministic `inset` / `bevel` / `weld` / `smooth` / `decimate`
-   / `hollow` / `recalc` are shipped; interactive loop cut / knife / edge slide remain GUI work.
-5. **Animation graph**: NLA-style clip stacking, blend trees, morph targets.
-
-Step 1 is the only one that blocks deleting the old kernel, and it is where the remaining work
-concentrates.
+Keep the existing BSP fallback until strict topology checks also cover the outstanding
+coplanar seams. See the [kernel plan](kernel-plan.md). Prior timings need a new measurement
+on the current compiler and hardware before guiding a performance decision.
