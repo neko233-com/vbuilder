@@ -129,6 +129,12 @@ The response includes editable `result_json` and a `layout` object (`vbuilder.le
 
 Use Studio's **Export + manifest**, MCP `export_target` or the CLI with the `level_tile` profile.
 
+Studio restores `level_tile` and the origin pivot when reopening a stamped scene
+or a project with that scene as its active entry. Character bindings and timelines
+take priority. For static GLB/glTF exports the CLI and MCP infer the same defaults
+from the batch markers when the profile is omitted. Explicit profile and pivot
+choices take precedence. Incomplete or unsupported batch markers fail verification.
+
 ```powershell
 vbuilder-cli export build/room.vbuilder --profile level_tile --pivot origin --out build/room.glb --json
 ```

@@ -810,7 +810,7 @@ The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joint
 
 ## 14. `vbuilder-cli addon <builtin|list|info|run|enable|disable|catalog>` (Blender-style add-ons)
 
-After saving `addon builtin level` output, use `export map.vbuilder --profile level_tile --pivot origin --out build/map.glb`.
+After saving `addon builtin level` output, use `export map.vbuilder --profile level_tile --pivot origin --out build/map.glb`. For a stamped static scene, omitting both flags selects the same defaults in GLB/glTF export and MCP `export_target`. Use an explicit `generic` profile for geometry alone.
 GLB and glTF carry [verified gameplay data](game-assets.md#level-delivery) in `asset.extras.level` and the asset manifest. MCP `export_target` reads the source units by default.
 
 Generate a [nested shop layout](game-assets.md#nested-modules) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/arcade.json) --json`. Inspect `layout.resolved` before reusing the returned `layout.modules_sha256` to guard another placement. Keep the generated batch comments if you want to [reload the layout in Studio](game-assets.md#nested-modules).
