@@ -445,8 +445,48 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `anim.key` | `id`, `bone`, `frame`, XYZ `rotation` and/or `translation`, optional `mode` add/replace and `curve` linear/smooth. Keep channel width/mode on existing tracks. Neighbor interpolation can change. |
 | `anim.correct`, `anim.erase` | Isolated additive layer `id`, `bone`, `frame`, rotation and/or translation; optional `radius` adds zero anchors. Reusing the ID replaces that layer. Erase takes `id` and optional `frame`, otherwise removes the layer. |
 | `anim.marker`, `anim.strip` | Marker `name` and `frame`; strips take `clip`, `start` and `frames` with optional `fade_in`/`fade_out` in frames, `offset`/`limit` in seconds, `speed`, `weight`, `mask`, `repeat`, `reverse` and replacement `index`. For split clips, `phase` is source seconds; `fade_window:[elapsed,span]` uses frames and `open_end:true` excludes the last frame. Remove via `remove:true`. |
+| [`anim.body_ik`](#whole-body-ik) | Bake simultaneous reach and contact goals to ordinary editable FK layers. |
 | `anim.ik` | `root`, `mid`, `end`, `pole` and `keys:[[frame,x,y,z,weight],...]`. Replaces the chain with this root; root + `remove:true` removes it. |
 | `anim.flatten` | Bake a keyed copy, optionally trim `start`/`end`, retime to `frames`, `reverse` and set `loop`. Markers resample as well. Removes live IK and strips. |
+
+## Whole-body IK
+
+In **Motion → Body IK**, choose a joint and **Add target**. **Pin here** holds its
+current world position. **Follow pose** uses its authored position on each frame.
+Set an offset, adjust reach and pull, or enter absolute goal keys. Add the other hand
+and the feet before **Apply IK**. An entire solve is one undoable timeline edit.
+Use **IK settings** for locked joints, the root, tolerance or iteration limits.
+
+```json
+{"op":"anim.body_ik","id":"pickup","root":"hips","start":2,"end":20,
+ "root_motion":0.25,"iterations":32,"tolerance":0.01,"strict":true,
+ "effectors":[{"bone":"left_hand","offset":[20,70,80],"reach":0.5,"hold_rotation":true},
+              {"bone":"right_hand","keys":[[2,120,10,402],[20,60,120,500]],"pull":0.8},
+              {"bone":"left_foot","anchor":0},{"bone":"right_foot","anchor":0}]}
+```
+
+Use a fresh layer prefix of at most 40 characters and a top-level root. The frame
+window is inclusive. Exclude the duplicate endpoint on loops. Flatten existing
+live two-bone IK first. The selected range receives linear replacement tracks,
+leaving original layers, shape curves and markers in place. Save the operation
+separately to retain the rig goals for another solve on the original take.
+
+Each of 1–12 distinct effectors addresses the bone head in model units.
+`anchor` freezes an authored frame before adding `offset`. Without an anchor,
+the offset follows the input pose. Absolute `keys` replace both, interpolate
+linearly and hold at the ends. `reach` (0–1) blends toward the goal.
+`pull` (greater than zero, at most 1) weights competing squared errors.
+Both default to 1. A terminal effector may preserve its original world
+orientation with `hold_rotation`. `locked` lists local rotations to keep.
+Locking the root also disables translation. `root_motion` (0–1) controls
+translation mobility, with zero fixing the root position.
+
+The CPU solves a shared damped least-squares system with up to 128 movable joints
+and 1–96 iterations per frame. Default tolerance is 0.00001 times the longest
+participating chain. Check `detail.converged`, `max_error` and each effector's
+worst `frame`. Strict mode rejects a miss. Otherwise the best pose is retained.
+This positional solve does not enforce joint cones, pole targets or body collisions.
+Viewport skinning and engine delivery use the ordinary compiled animation.
 
 ## Protect and verify
 

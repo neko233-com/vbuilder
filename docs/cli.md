@@ -123,6 +123,8 @@ Use `project build --dry-run` for the write plan. `--only` is a declared relativ
 
 Pass [inbetweens](morph.md#in-between-shapes) in `shape.configure` or `shape.set`, key the parent with `shape.key` and inspect the sampled weights via `agent sample`.
 
+Use [`anim.body_ik`](agent.md#whole-body-ik) in `agent edit` for coupled reach targets and fixed contacts. Inspect each target's peak error, then use `agent bake` on the saved project.
+
 Run [`cloth.bake`](agent.md#mesh-cloth) through `agent edit` on an animated project. Inspect `parts[].cloth_bake` and use `agent bake` to check all exported samples. `cloth.clear` removes unchanged bake targets. `cloth.detach` keeps the shapes and keys.
 
 Use [`skin.delta_mush`](agent.md#delta-mush) with a part and `settings` to smooth posed geometry. `agent bake` checks every frame of filtered deliveries and reports the corrective target count.

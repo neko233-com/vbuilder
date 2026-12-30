@@ -516,6 +516,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Authoring data versus pipe operations
 
+[Body IK](agent.md#whole-body-ik) solves simultaneous positional targets on compiled poses. It stores root translation and local rotations in standard timeline layers. No engine solver is required.
+
 [Scalar connections](scene-constraints.md#scalar-connections) use typed scene channels. Earlier rows can feed later rows. Inputs must resolve, and named outputs initialize to zero unless the object has a keyed value.
 
 [Constraint baking](scene-constraints.md#bake-an-editable-take) writes another timeline. Transform scale channels and camera targets follow its rational frame clock. Baking has no effect on pipe evaluation or rest vertices.

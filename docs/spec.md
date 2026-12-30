@@ -10,6 +10,8 @@ Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `b
 
 `timeline scene replace-take` produces a fresh `vbuilder.timeline/1` with the selected motion channels replaced. The `vbuilder.scene-timeline/1` result includes `ok`, `op`, `actor` and `output` on success or `ok` and `error` on failure.
 
+[`anim.body_ik`](agent.md#whole-body-ik) writes sampled FK layers. Its receipt reports `converged`, `iterations`, `layers`, `max_error`, `tolerance` and `effectors[{bone,frame,max_error}]` in model units.
+
 Object `attributes` map names to linear `[seconds,value]` tracks. [Scalar connections](scene-constraints.md#scalar-connections) use `type:"connect"` with `input`, `output`, optional `remap`, `gain` and `bias`. Scene samples include named values under `attributes`. Constraint reports include the evaluated `intensity` on lights.
 
 The desktop [constraint graph](scene-constraints.md#desktop-graph-editor) uses `vbuilder.scene-constraints/1`. The shared validator rejects non-string node references, malformed XYZ vectors and non-boolean follow aim flags before solving.
