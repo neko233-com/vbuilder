@@ -93,9 +93,26 @@ Grid spacing is 150–600 cm, story height 260–480 cm, human height 100–210 
 | `floor` | Top at floor × story height. Optional `w,d` span 1–16 tiles along +X,+Y from the start cell. No rotation. |
 | `wall`, `window`, `door` | Boundary faces −Y, +X, +Y, −X for turns 0,1,2,3. Corner posts are shared. Sills, piers and lintels are separate boxes; a doorway remains open. |
 | `room`, `house` | Same footprint as floor. Entrance side follows turn. Room has no ceiling; house adds a flat upper deck. Stack by placing another story on that deck. |
+| `kitchen`, `cabinet` | [Fitted runs](#fitted-interiors) backing onto the indicated cell boundary, facing into the cell. |
 | `stairs` | Two cells toward +Y, −X, −Y, +X respectively. Rise at most 18 cm per step. Leave both cells open on the floor above; add a landing one cell beyond the flight. |
 | `character` | Static scale figure, oriented like stairs. Measured sole-to-crown height excludes the seven attachment markers. |
 | `instance` | Place a named local `module` by its origin cell. Each turn rotates all child cells and facing directions by 90° around that centre. |
+
+#### Fitted interiors
+
+Select **Kitchen** or **Cabinets** in Level design. Turn 0 places the back along the south boundary, with handles facing +Y. The highlighted edge is the front. Turns rotate counterclockwise. The run occupies the cell's body slot and can share the cell with a floor. A door directly behind it blocks placement. A window permits a base unit only. This check works in either placement order.
+
+The [galley example](../examples/levels/kitchen.json) rotates a wall, kitchen, window and separate cabinet together. A kitchen puts a recessed sink and tap in the first bay, a cooktop in the last and drawers in between. A cabinet run has drawers throughout. Both support `upper:true` for overhead cupboards.
+
+| Field | Default | Accepted values |
+|---|---|---|
+| `bays` | 3 | 1–6, at least 2 for kitchens |
+| `width_cm` | 60 per bay, capped at grid minus 20 | Integer total, 40–120 per bay and 10 cm clearance on each side |
+| `depth_cm` | 60 | 48–75 |
+| `counter_cm` | 90 | 80–105 |
+| `finish` | wood | wood, ceramic or steel |
+
+Each box is editable and has its own collider. The `fittings` records give the plinth part, kind, bay count, upper-unit flag, dimensions, front direction and the center of the worktop's front edge. The layout uses Z-up centimetres. GLB and glTF use Y-up metres after pivot and forward conversion. The appliances are static geometry.
 
 #### Nested modules
 

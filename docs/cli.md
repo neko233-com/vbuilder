@@ -821,6 +821,8 @@ The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joint
 After saving `addon builtin level` output, use `export map.vbuilder --profile level_tile --pivot origin --out build/map.glb`. For a stamped static scene, omitting both flags selects the same defaults in GLB/glTF export and MCP `export_target`. Use an explicit `generic` profile for geometry alone.
 GLB and glTF carry [verified gameplay data](game-assets.md#level-delivery) in `asset.extras.level` and the asset manifest. MCP `export_target` reads the source units by default.
 
+Generate [fitted cabinetry](game-assets.md#fitted-interiors) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/kitchen.json) --json`.
+
 Generate a [nested shop layout](game-assets.md#nested-modules) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/arcade.json) --json`. Inspect `layout.resolved` before reusing the returned `layout.modules_sha256` to guard another placement. Keep the generated batch comments if you want to [reload the layout in Studio](game-assets.md#nested-modules).
 
 **Game levels**: `vbuilder --workspace level` starts an editable room with a character. `vbuilder map.vbuilder --workspace level` edits an existing source. `vbuilder-cli addon builtin level --json` returns the source plus [layout metadata](game-assets.md#level-layout); omit `--json` for plain pipe. Level `--args` accepts up to 32768 characters subject to host command-line limits.

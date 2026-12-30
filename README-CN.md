@@ -14,7 +14,7 @@
 在动画面板中可[同时播放不同项目中的角色、点选部件并另存完整场景](docs/scene-timeline.md#editing-one-actor)，保留其他角色、道具挂接和镜头切换。点[导出角色组](docs/scene-timeline.md#cast-export)可生成逐帧回读的 GLB 动画和同步播放清单。
 多对象动画可以在桌面[编辑和预览约束图](docs/scene-constraints.md#desktop-graph-editor)，也可将[约束图烘焙为独立时间轴](docs/scene-constraints.md#bake-an-editable-take)，逐帧校对骨骼、道具和镜头后再另存。
 
-**[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯和整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
+**[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯、[成套厨房和橱柜](docs/game-assets.md#fitted-interiors)及整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
 
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。
 
