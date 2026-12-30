@@ -73,10 +73,12 @@ vbuilder-cli equip check    FILE.vproject [--step N] [--limit N] [--pairs a:b,..
 vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
 ```
 
-- `timeline` reports contiguous frame segments, active states and target sockets (`switches`),
-  plus `costume` segments (`vbuilder.equip-costume/1`) for visibility/variant changes.
-- `eval` reports the active state and costume visibility/variant per part, posed part bounds
-  and a deterministic pose checksum.
+- `timeline` and `export` split at the union of socket, visibility and variant changes.
+  Simultaneous changes create one boundary. Repeating an unchanged state creates none.
+  A costume-only project uses `"tracks":[]` and has empty socket arrays in each segment.
+  The separate `costume` report lists each part's own intervals.
+- `eval` reports the active state, visibility, variant, posed vertex and triangle counts
+  and a deterministic pose checksum. `--part` filters geometry and costume rows.
 - `check` scans posed part pairs across the take for triangle intersections, returning total
   `hits`, `per_frame` counts, `worst_frame`, `worst_hits`, `worst_pair` and witness points.
   `--pairs` restricts the check to specific part pairs; AABB culling and a pair budget

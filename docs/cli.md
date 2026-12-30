@@ -901,10 +901,11 @@ cross-mesh triangle penetration. See [cross-rig fauna mapping](fauna-cross-rig.m
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
 `vbuilder.equip-events/1` tracks stored on the project manifest. `timeline` lists contiguous
 state segments and switches; `anchors` lists canonical socket anchors; `eval` reports one
-frame's active state, bounds and pose checksum; `check` scans posed part pairs across the take
+frame's active state, costume, geometry counts and pose checksum; `check` scans posed part pairs across the take
 for triangle intersections and reports the worst frame and pair; `export` writes one verified,
 revision-pinned segment GLB per state combination plus a `vbuilder.equip-delivery/1` manifest
-mapping frame ranges, active states, targets and owner bones. See
+mapping frame ranges, active states, targets and owner bones. A change in visibility or
+variant starts a new segment even in projects with only costume tracks. See
 [event-driven equipment sockets](equip-events.md).
 
 Run `studio ops --json` or `studio ops query <term>` to discover these operations through the unified registry; they are also exposed as `cli` and `menu` channels in `vbuilder.operations/1`.
