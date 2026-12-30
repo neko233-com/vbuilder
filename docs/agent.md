@@ -181,6 +181,20 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Dual quaternion skinning
+
+In Weights, use **DQ blend** to paint volume preservation around twisting joints. Ctrl-drag to paint toward linear skinning. The heat map shows the blend fraction. Save the character project to keep the field. An Agent edit can use the same selection and falloff rules as weight paint.
+
+```json
+{"op":"skin.blend","part":"forearm","vertices":[12,13,14],"value":0.85}
+```
+
+The value ranges from 0 (linear) to 1 (dual quaternion). Use `all:true` in place of `vertices` for the entire part. The field is independent of layer opacity and bone influence values. Read `dq_blend` from each vertex returned by `agent probe`. Unlock destinations before editing.
+
+For delivery, bake an animated GLB. The exporter retains the original joints and adds sampled morph targets that reproduce the mixed skin through ordinary linear skinning. When a blend matrix approaches singularity, the export copy uses the dominant joint at that vertex and compensates its pose with these targets. Check `dq_rebound_vertices` and `dq_correctives` in the Agent or cast report. The editable binding stays intact. Agent verification compares every authored frame with the original deformer even for a larger requested step.
+
+This preserves the sampled motion. The engine must play the morph tracks. New joint poses and interpolated subframes can differ. Split long clips if the combined target count exceeds 512 or corrective storage exceeds eight million vertex-target pairs. The skeletal FBX path rejects a nonzero field.
+
 ## Weight layers
 
 To mirror a whole stack, open Weight layers and Shift-click **Mirror - to +** or **Mirror + to -**. A plain click mirrors the selected layer. The Agent equivalent can set a custom plane and paired joints.
