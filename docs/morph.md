@@ -6,6 +6,35 @@ refer to the author's indexed geometry, including when a renderer duplicates
 vertices at UV seams and creases. Shape deltas are passive data; optional driver
 rows on each target attach bone-channel, shape-key or custom-parameter curves.
 
+## In-between shapes
+
+Open a single-character take in **Motion → Shape editor**. Choose a part, then create a **New target**.
+Set **Vertex IDs** to a list such as `[0,1]` and **Set delta** to an absolute rest-space offset such as
+`[0,2,0]` in project units. Repeat for the final target. The green row selects the main channel.
+Cycle the amber row to the intermediate shape and click **In-between** to assign its weight.
+Click again to retime, or **Unlink** to keep the shape for reuse. The parent shortcut on a linked
+shape returns to the channel. **Set key** and **Erase** edit the current frame. Save a new
+character project to retain both the binding and take. Edit a cast actor in its source project.
+
+For example, create `half` and `wide` on `face`, then apply these Agent operations in order.
+
+```json
+[
+  {"op":"shape.configure","part":"face","name":"wide","inbetweens":[{"shape":"half","at":0.5}]},
+  {"op":"shape.key","part":"face","name":"wide","keys":[[0,0],[24,1]]}
+]
+```
+
+At frame 6, half the intermediate delta applies. Frame 12 uses the whole intermediate mesh.
+At frame 18 the intermediate and final targets each contribute half of their own masked delta.
+Drivers reading `wide` still see the continuous control weight. Values outside [0,1] use the
+original target alone within its configured range. The endpoint must allow weight 1. Each
+intermediate mesh needs a zero default, a range including 1, no drivers, no keys and a single
+parent on the same part. Avoid linking an intermediate mesh to a driver or another chain.
+Use strictly increasing `at` values inside (0,1), up to 64 per channel. Assign `[]` to detach all.
+The GLB contains ordinary sampled targets and weights. For exact timing put each knot on an
+exported sample. Interpolation between samples can miss a short-lived pose.
+
 ## Local retake
 
 Use the mechanical `Swing.vproject` from [Agent repairs](agent.md). Probe the

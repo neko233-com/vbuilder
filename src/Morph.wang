@@ -73,7 +73,9 @@ pub fn channel_id(s:string) -> int32 {
     return -1;
 }
 
+pub class Knot { shape:string; at:float64; }
 pub class Target {
+    knots:List<Knot>;
     part:string; name:string; initial:float64;
     ids:List<int32>; offsets:List<core.V3>; index:Map<int64,int32>;
     drivers:List<Driver>;
@@ -368,6 +370,20 @@ pub class Target {
     }
 
     pub fn config(q:json,bones:List<string>) -> string {
+        if (Json.Has(q,"inbetweens")) {
+            const list=Json.Get(q,"inbetweens");
+            if (Json.Type(list)!="array" || Json.Len(list)>64) { return "expected up to 64 inbetweens"; }
+            self.knots.Clear(); var last=0.0;
+            for i in 0..Json.Len(list) {
+                const row=j.row(list,i); const bad=j.fields(row,"shape at");
+                if (bad!="") { return bad; }
+                const shape=j.text(row,"shape"); const n=Json.Get(row,"at");
+                if (!j.label(shape) || !j.number(n) || Json.AsF64(n)<=last || Json.AsF64(n)>=1) {
+                    return "inbetweens need names and increasing weights strictly between 0 and 1";
+                }
+                last=Json.AsF64(n); self.knots.Push(new Knot {shape:shape,at:last});
+            }
+        }
         if (Json.Has(q,"weight_range")) {
             const r=Json.Get(q,"weight_range");
             if (!j.vector(r,2)) { return "weight_range must be a [min,max] number pair"; }
@@ -476,6 +492,14 @@ pub class Target {
 
     pub fn header() -> json {
         const q=Json.Object(); Json.Set(q,"part",Json.FromString(self.part)); Json.Set(q,"name",Json.FromString(self.name));
+        if (self.knots.Len()>0) {
+            const list=Json.Array();
+            for i in 0..self.knots.Len() {
+                const k=self.knots.Get(i); const row=Json.Object();
+                Json.Set(row,"shape",Json.FromString(k.shape)); Json.Set(row,"at",Json.FromF64(k.at)); Json.Push(list,row);
+            }
+            Json.Set(q,"inbetweens",list);
+        }
         Json.Set(q,"default",Json.FromF64(self.initial));
         const range=Json.Array(); Json.Push(range,Json.FromF64(self.lo)); Json.Push(range,Json.FromF64(self.hi));
         Json.Set(q,"weight_range",range);
@@ -513,7 +537,7 @@ pub class Target {
     }
 
     pub fn load(q:json,m:core.Mesh,bones:List<string>) -> string {
-        const why=j.fields(q,"part name default drivers weight_range mask deltas");
+        const why=j.fields(q,"part name default drivers weight_range mask deltas inbetweens");
         if (why!="") { return why; }
         const bad=self.config(q,bones); if (bad!="") { return bad; }
         if (Json.Has(q,"mask")) {
@@ -535,7 +559,7 @@ pub class Target {
 }
 
 pub fn target(part:string,name:string) -> Target {
-    return new Target {part:part,name:name,initial:0,ids:List.New(),offsets:List.New(),index:Map.New(),drivers:List.New(),
+    return new Target {knots:List.New(),part:part,name:name,initial:0,ids:List.New(),offsets:List.New(),index:Map.New(),drivers:List.New(),
         lo:-4.0,hi:4.0,mask_kind:"none",mask_ids:List.New(),mask_values:List.New(),mask_map:Map.New(),
         mask_center:core.v3(0,0,0),mask_radius:0,topology_status:"ok",topology_reason:""};
 }
@@ -616,6 +640,25 @@ pub class Solve {
     ok:bool; error:string; weights:List<float64>; gains:List<float64>;
     envelopes:List<float64>; channels:List<float64>; states:List<int32>;
     inputs:json;
+    // Shape drivers read the continuous channel before its weight is split
+    // across the two enclosing meshes. Outside [0,1] retain the end target.
+    pub fn distribute(lib:Library) {
+        for i in 0..lib.items.Len() {
+            const t=lib.items.Get(i); if (t.knots.Len()==0) { continue; }
+            const x=self.weights.Get(i); if (x<=0 || x>=1) { continue; }
+            var last=0.0; var prev= -1; self.weights.Set(i,0);
+            for k in 0..(t.knots.Len()+1) {
+                var id=i; var at=1.0;
+                if (k<t.knots.Len()) { const knot=t.knots.Get(k); id=lib.find(t.part,knot.shape); at=knot.at; }
+                if (x<=at) {
+                    const f=(x-last)/(at-last);
+                    if (prev>=0) { self.weights.Set(prev,1.0-f); }
+                    self.weights.Set(id,f); break;
+                }
+                last=at; prev=id;
+            }
+        }
+    }
 
     // Bindings are checked on load and edit. Retain the scratch tables so
     // every frame can resolve the same graph without rebuilding its edges.
@@ -642,6 +685,7 @@ pub class Solve {
             self.error=self.eval(lib,self.inputs,i);
             if (self.error!="") { return; }
         }
+        self.distribute(lib);
         self.ok=true;
     }
 
@@ -709,7 +753,38 @@ pub class Library {
     }
     pub fn validate_graph() -> string {
         const dummy=target("","");
-        return validate_nodes(self,dummy,false,-1);
+        const why=validate_nodes(self,dummy,false,-1); if (why!="") { return why; }
+        const owned:Map<int32,bool> = Map.New();
+        for i in 0..self.items.Len() {
+            const t=self.items.Get(i);
+            if (t.knots.Len()>0 && t.hi<1) { return "inbetween channel must reach 1"; }
+            for k in 0..t.knots.Len() {
+                const id=self.find(t.part,t.knots.Get(k).shape);
+                if (id<0) { return "missing inbetween shape on "+t.part+": "+t.knots.Get(k).shape; }
+                const child=self.items.Get(id);
+                if (owned.Has(id) || child.knots.Len()>0 || child.drivers.Len()>0 || child.initial!=0 || child.hi<1) {
+                    return "inbetween needs an independent, unkeyed target with zero default and full range: "+child.name;
+                }
+                owned.Set(id,true);
+            }
+        }
+        if (owned.Len()>0) {
+            for i in 0..self.items.Len() {
+                const t=self.items.Get(i);
+                for k in 0..t.drivers.Len() {
+                    const d=t.drivers.Get(k);
+                    if (d.kind=="shape" && owned.Has(self.find(d.part,d.target))) { return "drive from the parent channel instead of an inbetween"; }
+                }
+            }
+        }
+        return "";
+    }
+    pub fn parent_of(part:string,name:string) -> int32 {
+        for i in 0..self.items.Len() {
+            const t=self.items.Get(i); if (t.part!=part) { continue; }
+            for k in 0..t.knots.Len() { if (t.knots.Get(k).shape==name) { return i; } }
+        }
+        return -1;
     }
     pub fn indices(part:string) -> List<int32> {
         const out:List<int32> = List.New();
@@ -773,7 +848,7 @@ pub class Library {
             const e=out.eval(self,params,i);
             if (e!="") { out.error=e; return out; }
         }
-        out.ok=true;
+        out.distribute(self); out.ok=true;
         return out;
     }
 
@@ -883,6 +958,7 @@ pub class Tracks {
             const part=j.text(q,"part"); const name=j.text(q,"name");
             const target_index=lib.find(part,name);
             if (target_index<0 || self.find(part,name)>=0) { return "unknown or duplicate shape track: "+part+"/"+name; }
+            if (lib.parent_of(part,name)>=0) { return "erase the inbetween track and key its parent instead: "+name; }
             const fnc=curve(); const err=fnc.load(q,frames); if (err!="") { return part+"/"+name+": "+err; }
             const target=lib.items.Get(target_index);
             for k in 0..fnc.y.Len() {
