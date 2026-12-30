@@ -3,6 +3,7 @@
 import os;
 import "LookMetal.wang" as shader;
 import "RasterKernel.wang" as raster;
+import "GasKernel.wang" as gas;
 
 fn objc(s:string) -> ptr { return Ptr.Resolve("/usr/lib/libobjc.A.dylib",s); }
 fn send() -> ptr { return objc("objc_msgSend"); }
@@ -85,20 +86,22 @@ pub class Compute {
         }
         return state;
     }
-    fn compile(viewport:bool) -> bool {
+    fn compile(viewport:bool,volume:bool) -> bool {
         self.scratch=Ptr.Alloc(64);
         if (Ptr.IsNull(self.scratch)) { return self.fail("allocation failed",Ptr.Null()); }
         const options=get(klass("MTLCompileOptions"),"new");
         Ptr.CallVoid(send(),options,sel("setFastMathEnabled:"),0);
         Ptr.StorePtr(self.scratch,Ptr.Null());
         var source="";
-        if (viewport) { source=raster.metal(); } else { source=shader.program(); }
+        if (volume) { source=gas.metal(); }
+        else if (viewport) { source=raster.metal(); } else { source=shader.program(); }
         const code=string_obj(source);
         const lib=Ptr.CallPtr(send(),self.device,sel("newLibraryWithSource:options:error:"),code,options,self.scratch);
         release(options);
         if (Ptr.IsNull(lib)) { return self.fail("compile",Ptr.LoadPtr(self.scratch)); }
-        if (viewport) {
-            self.trace=self.pipeline(lib,"rasterTile");
+        if (viewport || volume) {
+            var entry="rasterTile"; if (volume) { entry="gasTile"; }
+            self.trace=self.pipeline(lib,entry);
             release(lib); return !Ptr.IsNull(self.trace);
         }
         self.trace=self.pipeline(lib,"traceTile");
@@ -108,14 +111,35 @@ pub class Compute {
     pub fn open(requested:int32) -> bool {
         if (!mac()) { return self.fail("macOS arm64 required",Ptr.Null()); }
         const pool=push_pool();
-        const ok=self.connect(requested) && self.compile(false);
+        const ok=self.connect(requested) && self.compile(false,false);
         pop_pool(pool); return ok;
     }
     pub fn open_view() -> bool {
         if (!mac()) { return self.fail("macOS arm64 required",Ptr.Null()); }
         const pool=push_pool();
-        const ok=self.connect(-1) && self.compile(true);
+        const ok=self.connect(-1) && self.compile(true,false);
         pop_pool(pool); return ok;
+    }
+    pub fn open_gas(data:ptr,cells:int32) -> bool {
+        if (!mac()) { return self.fail("macOS arm64 required",Ptr.Null()); }
+        const pool=push_pool(); self.pixels=cells;
+        const bytes=16*(6+2*cells);
+        const ok=self.connect(-1) && self.compile(false,true) && self.allocate(bytes,data) && self.allocate(bytes,data);
+        pop_pool(pool); return ok;
+    }
+    pub fn volume(start:int32,steps:int32,iterations:int32) -> ptr {
+        if (self.mapped || self.buffers.Len()!=2) { self.error="invalid gas state"; return Ptr.Null(); }
+        const pool=push_pool(); const cmd=get(self.queue,"commandBuffer");
+        var src=(start*(iterations+3))%2;
+        for k in 0..steps {
+            for pass in 0..(iterations+3) {
+                if (!self.encode_order(cmd,self.trace,0,self.pixels,gas.phase(pass,iterations),start+k,src==1)) {
+                    pop_pool(pool); return Ptr.Null();
+                }
+                src=1-src; self.dispatches+=1;
+            }
+        }
+        const result=self.complete(cmd,src); pop_pool(pool); return result;
     }
     pub fn rasterize(data:ptr,entries:int32,pixels:int32) -> ptr {
         if (self.mapped || Ptr.IsNull(self.trace)) { self.error="invalid viewport state"; return Ptr.Null(); }
@@ -160,12 +184,16 @@ pub class Compute {
     // Use a serial encoder per plane. On Darwin arm64 each 24-byte
     // MTLSize argument is passed indirectly via its own aligned copy.
     fn encode(cmd:ptr,state:ptr,first:int32,count:int32,stage:int32,src:int32) -> bool {
+        return self.encode_order(cmd,state,first,count,stage,src,false);
+    }
+    fn encode_order(cmd:ptr,state:ptr,first:int32,count:int32,stage:int32,src:int32,reverse:bool) -> bool {
         const enc=get(cmd,"computeCommandEncoder");
         if (Ptr.IsNull(enc)) { return self.fail("no compute encoder",Ptr.Null()); }
         Ptr.CallVoid(send(),enc,sel("setComputePipelineState:"),state);
         const bind=sel("setBuffer:offset:atIndex:");
         for i in 0..self.buffers.Len() {
-            Ptr.CallVoid(send(),enc,bind,self.buffers.Get(i).handle,0,i);
+            var index=i; if (reverse) { index=1-i; }
+            Ptr.CallVoid(send(),enc,bind,self.buffers.Get(index).handle,0,i);
         }
         const p=self.scratch;
         Ptr.StoreI32(p,first); Ptr.StoreI32(Ptr.Add(p,4),count);

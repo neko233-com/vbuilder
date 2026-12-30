@@ -1,0 +1,313 @@
+// Dense, closed-box 3D gas on a staggered grid. Velocities are measured in
+// domain widths per second, rates per second, scalar fields in relative units.
+// Authoring coordinates are fractions of the domain in Z-up order.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "LookDevice.wang" as device;
+
+fn clamp(x:float64,lo:float64,hi:float64) -> float64 {
+    if (x<lo) { return lo; } if (x>hi) { return hi; } return x;
+}
+fn param(q:json,key:string,d:float64,lo:float64,hi:float64) -> float64 {
+    if (!Json.Has(q,key)) { return d; }
+    const v=Json.Get(q,key);
+    if (!j.number(v) || Json.AsF64(v)<lo || Json.AsF64(v)>hi) { return -1; }
+    return Json.AsF64(v);
+}
+fn count(q:json,key:string,d:int32) -> int32 {
+    if (Json.Has(q,key)) { return j.get_int(q,key,-1); } return d;
+}
+fn inside(p:c.V3) -> bool {
+    return p.x>=0 && p.x<=1 && p.y>=0 && p.y<=1 && p.z>=0 && p.z<=1;
+}
+class Box { lower:c.V3; upper:c.V3; }
+pub class Setup {
+    n:int32; cells:int32; steps:int32; iterations:int32; duration:int32; dt:float64;
+    source:c.V3; radius:float64; jet:c.V3; smoke:float64; heat:float64; fuel:float64;
+    ignite:float64; burn:float64; soot:float64; release_heat:float64;
+    fade:float64; cooling:float64; buoyancy:float64; weight:float64; drag:float64;
+    walls:List<Box>; mode:string;
+
+    fn read(q:json) -> string {
+        const bad=j.fields(q,"grid steps iterations emit_steps dt source radius jet smoke heat fuel ignition burn soot heat_yield dissipation cooling buoyancy weight drag obstacles device");
+        if (bad!="") { return bad; }
+        if (Json.Has(q,"device")) { self.mode=j.text(q,"device"); }
+        if (self.mode!="auto" && self.mode!="gpu" && self.mode!="cpu") { return "device must be auto, gpu or cpu"; }
+        self.n=count(q,"grid",24); self.steps=count(q,"steps",32);
+        self.iterations=count(q,"iterations",16); self.duration=count(q,"emit_steps",self.steps);
+        if (self.n<8 || self.n>64 || self.steps<1 || self.steps>480 || self.iterations<2 || self.iterations>80 ||
+            self.duration<1 || self.duration>self.steps) { return "expected grid 8..64, steps 1..480, iterations 2..80 and emit_steps 1..steps"; }
+        self.cells=self.n*self.n*self.n;
+        if (self.cells as int64*self.steps as int64*(self.iterations+3) as int64>600000000) { return "gas dispatch budget exceeded"; }
+        if (Json.Has(q,"source")) {
+            const p=Json.Get(q,"source"); if (!j.vector(p,3)) { return "expected source [x,y,z]"; }
+            self.source=j.point(p);
+        }
+        if (Json.Has(q,"jet")) {
+            const v=Json.Get(q,"jet"); if (!j.vector(v,3)) { return "expected jet [x,y,z]"; }
+            self.jet=j.point(v);
+        }
+        if (!inside(self.source) || c.vLen(self.jet)>32) { return "source must lie inside the domain and jet length must be at most 32"; }
+        if (Json.Has(q,"obstacles")) {
+            const boxes=Json.Get(q,"obstacles");
+            if (Json.Type(boxes)!="array" || Json.Len(boxes)>32) { return "expected up to 32 obstacle boxes"; }
+            for i in 0..Json.Len(boxes) {
+                const box=j.row(boxes,i);
+                if (Json.Type(box)!="array" || Json.Len(box)!=2 || !j.vector(j.row(box,0),3) || !j.vector(j.row(box,1),3)) {
+                    return "expected obstacle [[min x,y,z],[max x,y,z]]";
+                }
+                const a=j.point(j.row(box,0)); const b=j.point(j.row(box,1));
+                if (!inside(a) || !inside(b) || a.x>=b.x || a.y>=b.y || a.z>=b.z) { return "invalid gas obstacle"; }
+                self.walls.Push(new Box {lower:a,upper:b});
+            }
+        }
+        self.radius=param(q,"radius",0.12,0.01,1);
+        self.dt=param(q,"dt",1.0/48,0.0001,0.05);
+        self.smoke=param(q,"smoke",0.5,0,50); self.heat=param(q,"heat",4,0,50); self.fuel=param(q,"fuel",3,0,50);
+        self.ignite=param(q,"ignition",0.15,0,10); self.burn=param(q,"burn",10,0,80);
+        self.soot=param(q,"soot",0.75,0,10); self.release_heat=param(q,"heat_yield",1.6,0,10);
+        self.fade=param(q,"dissipation",0.6,0,20); self.cooling=param(q,"cooling",1.5,0,20);
+        self.buoyancy=param(q,"buoyancy",2,0,32); self.weight=param(q,"weight",0.15,0,32);
+        self.drag=param(q,"drag",0.8,0,20);
+        for x in self.header() { if (x<0) { return "invalid gas rate, dt or source radius"; } }
+        return "";
+    }
+    fn header() -> List<float64> {
+        return [self.n as float64,self.dt,self.duration as float64,0.0,
+            self.source.x,self.source.y,self.source.z,self.radius,
+            self.smoke,self.heat,self.fuel,self.ignite,
+            self.burn,self.soot,self.release_heat,self.fade,
+            self.cooling,self.buoyancy,self.weight,self.drag];
+    }
+    fn solid(x:float64,y:float64,z:float64) -> bool {
+        for wall in self.walls {
+            if (x>=wall.lower.x && x<wall.upper.x && y>=wall.lower.y && y<wall.upper.y && z>=wall.lower.z && z<wall.upper.z) { return true; }
+        }
+        return false;
+    }
+    fn amount(x:float64,y:float64,z:float64) -> float64 {
+        const a=(x-self.source.x)/self.radius; const b=(y-self.source.y)/self.radius; const d=(z-self.source.z)/self.radius;
+        return clamp(1.0-a*a-b*b-d*d,0,1);
+    }
+}
+fn setup() -> Setup {
+    return new Setup {n:0,cells:0,steps:0,iterations:0,duration:0,dt:0,source:c.v3(0.5,0.5,0.18),radius:0,
+        jet:c.v3(0,0,0.8),smoke:0,heat:0,fuel:0,ignite:0,burn:0,soot:0,release_heat:0,fade:0,
+        cooling:0,buoyancy:0,weight:0,drag:0,walls:List.New(),mode:"auto"};
+}
+
+pub class Frame {
+    step:int32; data:List<float64>; stats:json;
+    pub fn put(i:int32,x:float64) { self.data.Set(i,x); }
+    pub fn scalar(id:int32,channel:int32) -> float64 { return self.data.Get(id*8+4+channel); }
+}
+fn frame(step:int32) -> Frame { return new Frame {step:step,data:List.New(),stats:Json.Object()}; }
+fn edge(v:List<float64>,i:int32,k:int32) -> int32 {
+    if (v.Get(k+7)< -10000) { return i; } return k;
+}
+fn prev(v:List<float64>,i:int32,k:int32,axis:int32) -> float64 {
+    if (k==i) { return 0; } return v.Get(k+axis);
+}
+fn divergence(v:List<float64>,i:int32,x:int32,y:int32,z:int32) -> float64 {
+    return (v.Get(i)-prev(v,i,x,0))+(v.Get(i+1)-prev(v,i,y,1))+(v.Get(i+2)-prev(v,i,z,2));
+}
+fn advect(q:Setup,step:int32,v:List<float64>,out:Frame,i:int32,x:int32,y:int32,z:int32,xl:int32,yl:int32,zl:int32) {
+    const n=q.n; const dt=q.dt; const side=n as float64;
+    const scale=0.5*dt*side;
+    const a=clamp(x as float64-clamp((v.Get(i)+prev(v,i,xl,0))*scale,-0.95,0.95),0,side-1);
+    const b=clamp(y as float64-clamp((v.Get(i+1)+prev(v,i,yl,1))*scale,-0.95,0.95),0,side-1);
+    const d=clamp(z as float64-clamp((v.Get(i+2)+prev(v,i,zl,2))*scale,-0.95,0.95),0,side-1);
+    const ax=a as int32; const by=b as int32; const dz=d as int32;
+    const fx=a-ax as float64; const fy=b-by as float64; const fz=d-dz as float64;
+    var vx=0.0; var vy=0.0; var vz=0.0; var smoke=0.0; var temp=0.0; var fuel=0.0;
+    for k in 0..8 {
+        const dx=k%2; const dy=(k/2)%2; const zz=k/4;
+        var wx=1-fx; var wy=1-fy; var wz=1-fz;
+        if (dx==1) { wx=fx; } if (dy==1) { wy=fy; } if (zz==1) { wz=fz; }
+        const w=wx*wy*wz; if (w<=0) { continue; }
+        const p=edge(v,i,8*(ax+dx+(by+dy)*n+(dz+zz)*n*n));
+        vx+=w*v.Get(p); vy+=w*v.Get(p+1); vz+=w*v.Get(p+2);
+        smoke+=w*v.Get(p+4); temp+=w*v.Get(p+5); fuel+=w*v.Get(p+6);
+    }
+    var feed=0.0;
+    if (step<q.duration) { feed=q.amount((x as float64+0.5)/side,(y as float64+0.5)/side,(z as float64+0.5)/side)*dt; }
+    smoke+=q.smoke*feed; temp+=q.heat*feed; fuel+=q.fuel*feed;
+    const burnt=fuel*clamp(dt*q.burn,0,1)*clamp((temp-q.ignite)*8,0,1);
+    fuel-=burnt;
+    smoke=(smoke+q.soot*burnt)/(1+dt*q.fade); temp=(temp+q.release_heat*burnt)/(1+dt*q.cooling);
+    const resistance=1+dt*q.drag;
+    out.put(i,(vx+feed*q.jet.x)/resistance); out.put(i+1,(vy+feed*q.jet.y)/resistance);
+    out.put(i+2,(vz+feed*q.jet.z+dt*(q.buoyancy*temp-q.weight*smoke))/resistance);
+    out.put(i+3,0); out.put(i+4,smoke); out.put(i+5,temp); out.put(i+6,fuel); out.put(i+7,0);
+}
+fn cpu_step(q:Setup,step:int32,v:List<float64>,out:Frame,near:List<int32>,pressure:Frame) {
+    const n=q.n;
+    for id in 0..q.cells {
+        const i=8*id; const u=6*id;
+        if (v.Get(i+7)< -10000) { continue; }
+        advect(q,step,v,out,i,id%n,(id/n)%n,id/(n*n),near.Get(u),near.Get(u+2),near.Get(u+4));
+        for k in 0..3 { if (near.Get(u+2*k+1)==i) { out.put(i+k,0); } }
+    }
+    for id in 0..q.cells {
+        const i=8*id; const u=6*id;
+        if (out.data.Get(i+7)< -10000) { continue; }
+        out.put(i+7,divergence(out.data,i,near.Get(u),near.Get(u+2),near.Get(u+4)));
+    }
+    for round in 0..q.iterations {
+        for id in 0..q.cells {
+            const i=8*id; const u=6*id;
+            if (out.data.Get(i+7)< -10000) { continue; }
+            var sum=0.0;
+            for k in 0..6 { sum+=out.data.Get(near.Get(u+k)+3); }
+            pressure.put(id,(sum-out.data.Get(i+7))/6);
+        }
+        for id in 0..q.cells { out.put(8*id+3,pressure.data.Get(id)); }
+    }
+    for id in 0..q.cells {
+        const i=8*id; const u=6*id;
+        if (out.data.Get(i+7)< -10000) { continue; }
+        for k in 0..3 {
+            out.put(i+k,out.data.Get(i+k)-(out.data.Get(near.Get(u+2*k+1)+3)-out.data.Get(i+3)));
+        }
+    }
+}
+
+fn trace(q:Setup,f:Frame) -> string {
+    const v=f.data; const n=q.n;
+    var smoke=0.0; var temp=0.0; var fuel=0.0; var peak=0.0; var hottest=0.0; var height=0.0;
+    var before=0.0; var after=0.0; var speed=0.0; var fluid=0;
+    for id in 0..q.cells {
+        const i=id*8;
+        for k in 0..8 { if (!(Math.Abs(v.Get(i+k))<=1000000)) { return "non-finite gas state"; } }
+        if (v.Get(i+7)< -10000) { continue; }
+        const d=v.Get(i+4); const h=v.Get(i+5); const g=v.Get(i+6);
+        if (d<0 || h<0 || g<0) { return "negative gas scalar"; }
+        smoke+=d; temp+=h; fuel+=g; fluid+=1;
+        height+=d*((id/(n*n)) as float64+0.5);
+        if (d>peak) { peak=d; } if (h>hottest) { hottest=h; }
+        var xl=i; if (id%n>0) { xl=i-8; } var yl=i; if ((id/n)%n>0) { yl=i-8*n; }
+        var zl=i; if (id>=n*n) { zl=i-8*n*n; }
+        const div=divergence(v,i,xl,yl,zl);
+        before+=v.Get(i+7)*v.Get(i+7); after+=div*div;
+        for k in 0..3 { const a=Math.Abs(v.Get(i+k)); if (a>speed) { speed=a; } }
+    }
+    if (fluid==0) { return "empty gas domain"; }
+    const r=f.stats; const side=n as float64;
+    Json.Set(r,"step",j.idx(f.step)); Json.Set(r,"time_s",Json.FromF64(f.step as float64*q.dt));
+    Json.Set(r,"peak_smoke",Json.FromF64(peak)); Json.Set(r,"peak_heat",Json.FromF64(hottest));
+    Json.Set(r,"smoke",Json.FromF64(smoke/q.cells as float64)); Json.Set(r,"heat",Json.FromF64(temp/q.cells as float64));
+    Json.Set(r,"fuel",Json.FromF64(fuel/q.cells as float64));
+    if (smoke>0) { Json.Set(r,"smoke_height",Json.FromF64(height/(side*smoke))); }
+    Json.Set(r,"divergence_before",Json.FromF64(side*Math.Sqrt(before/fluid as float64)));
+    Json.Set(r,"divergence_after",Json.FromF64(side*Math.Sqrt(after/fluid as float64)));
+    Json.Set(r,"max_face_courant",Json.FromF64(speed*q.dt*side));
+    return "";
+}
+fn put(p:ptr,i:int32,value:float64) { Ptr.StoreI32(Ptr.Add(p,4*i),Math.Float32ToBits(value as float32) as int64); }
+fn fetch(p:ptr,i:int32) -> float64 { return Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,4*i)) as uint32) as float64; }
+
+pub class Result {
+    q:Setup; frames:List<Frame>; report:json; error:string; blocks:List<bool>; stride:int32;
+    fn mask() -> string {
+        const q=self.q; const n=q.n; const size=n as float64;
+        var emitting=0; var solid=0;
+        for i in 0..q.cells {
+            const x=((i%n) as float64+0.5)/size; const y=(((i/n)%n) as float64+0.5)/size; const z=((i/(n*n)) as float64+0.5)/size;
+            const wall=q.solid(x,y,z); self.blocks.Push(wall);
+            if (wall) { solid+=1; } else if (q.amount(x,y,z)>0) { emitting+=1; }
+        }
+        if (emitting<1) { return "emitter misses every fluid cell"; }
+        Json.Set(self.report,"solid_cells",j.idx(solid)); Json.Set(self.report,"source_cells",j.idx(emitting)); return "";
+    }
+    fn cpu() -> string {
+        const q=self.q; const n=q.n; const near:List<int32> = List.New();
+        const pair:List<Frame> = List.New(); pair.Push(frame(0)); pair.Push(frame(0));
+        const pressure=frame(0);
+        for id in 0..q.cells {
+            pressure.data.Push(0.0);
+            for k in 0..2 {
+                for jx in 0..7 { pair.Get(k).data.Push(0.0); }
+                var mask=0.0; if (self.blocks.Get(id)) { mask=-1000000.0; } pair.Get(k).data.Push(mask);
+            }
+        }
+        const v=pair.Get(0).data;
+        for id in 0..q.cells {
+            const i=8*id; var offset=1;
+            for k in 0..3 {
+                const u=(id/offset)%n;
+                var lo=i; var hi=i;
+                if (u>0) { lo=edge(v,i,i-8*offset); }
+                if (u+1<n) { hi=edge(v,i,i+8*offset); }
+                near.Push(lo); near.Push(hi); offset*=n;
+            }
+        }
+        for step in 0..q.steps {
+            const out=pair.Get((step+1)%2);
+            cpu_step(q,step,pair.Get(step%2).data,out,near,pressure);
+            if ((step+1)%self.stride==0 || step+1==q.steps) {
+                const f=frame(step+1); for value in out.data { f.data.Push(value); }
+                const err=trace(q,f); if (err!="") { return err; }
+                self.frames.Push(f);
+            }
+        }
+        Json.Set(self.report,"device",Json.FromString("cpu")); Json.Set(self.report,"backend",Json.FromString("wang-f64"));
+        Json.Set(self.report,"dispatches",j.idx(0));
+        return "";
+    }
+    fn compute(gpu:device.Compute) -> string {
+        const q=self.q;
+        const p=Ptr.Alloc(16*(6+2*q.cells)); if (Ptr.IsNull(p)) { return "gas packet allocation failed"; }
+        const header=q.header();
+        for i in 0..20 { put(p,i,header.Get(i)); }
+        put(p,20,q.jet.x); put(p,21,q.jet.y); put(p,22,q.jet.z); put(p,23,0);
+        for i in 0..q.cells {
+            for k in 0..4 { Ptr.StoreI64(Ptr.Add(p,96+32*i+8*k),0); }
+            if (self.blocks.Get(i)) { put(p,24+i*8+7,-1000000); }
+        }
+        const ok=gpu.open_gas(p,q.cells); Ptr.Free(p);
+        if (!ok) { return gpu.error; }
+        var step=0;
+        while (step<q.steps) {
+            var batch=self.stride-step%self.stride;
+            if (batch>8) { batch=8; }
+            if (batch>q.steps-step) { batch=q.steps-step; }
+            const data=gpu.volume(step,batch,q.iterations);
+            if (Ptr.IsNull(data)) { return gpu.error; }
+            step+=batch;
+            if (step%self.stride==0 || step==q.steps) {
+                const f=frame(step);
+                for i in 0..(q.cells*8) { f.data.Push(fetch(data,24+i)); }
+                gpu.unmap();
+                const err=trace(q,f); if (err!="") { return err; }
+                self.frames.Push(f);
+            } else { gpu.unmap(); }
+        }
+        gpu.identify(self.report); gpu.counters(self.report);
+        return "";
+    }
+    fn solve(input:json,every:int32) -> string {
+        const why=self.q.read(input); if (why!="") { return why; }
+        self.stride=every;
+        if (every==0) { self.stride=self.q.steps; }
+        if (self.stride<1 || self.stride>self.q.steps || (1+(self.q.steps-1)/self.stride)*self.q.cells>2097152) { return "invalid volume sample stride or more than 2097152 stored cells"; }
+        const bad=self.mask(); if (bad!="") { return bad; }
+        Json.Set(self.report,"grid",j.idx(self.q.n)); Json.Set(self.report,"steps",j.idx(self.q.steps));
+        Json.Set(self.report,"dt",Json.FromF64(self.q.dt)); Json.Set(self.report,"iterations",j.idx(self.q.iterations));
+        if (self.q.mode!="cpu") {
+            const gpu=device.idle(); const reason=self.compute(gpu); gpu.close();
+            if (reason!="" || self.frames.Len()==0) {
+                self.frames.Clear();
+                var problem=reason; if (problem=="") { problem="compute returned no gas state"; }
+                if (self.q.mode=="gpu") { return problem; }
+                Json.Set(self.report,"fallback",Json.FromString(problem));
+            }
+        }
+        if (self.frames.Len()==0) { const err=self.cpu(); if (err!="") { return err; } }
+        const samples=Json.Array(); for f in self.frames { Json.Push(samples,f.stats); }
+        Json.Set(self.report,"samples",samples); return "";
+    }
+}
+pub fn solve(input:json,every:int32) -> Result {
+    const out=new Result {q:setup(),frames:List.New(),report:Json.Parse(r#"{"schema":"vbuilder.gas/1"}"#),error:"",blocks:List.New(),stride:1};
+    out.error=out.solve(input,every); return out;
+}

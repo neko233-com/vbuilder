@@ -3,6 +3,7 @@
 // IDXGIFactory1 / IDXGIAdapter1 (dxgi.h). One device and context per job.
 // Only fixed application kernels are accepted; requests are data.
 import "RasterKernel.wang" as raster;
+import "GasKernel.wang" as gas;
 import os;
 import binary;
 import "MovieFile.wang" as win;
@@ -19,7 +20,7 @@ fn adapter_name(desc:ptr) -> string {
     Ptr.Free(text); return name;
 }
 
-class Target { data:ptr; view:ptr; }
+class Target { data:ptr; view:ptr; read:ptr; }
 
 // Keep distinct viewport and pose targets. Animation alternates vertex
 // counts and pixel counts on each frame; neither should evict the other.
@@ -89,11 +90,12 @@ pub class Compute {
         return true;
     }
 
-    fn compile(final_pass:bool,viewport:bool) -> bool {
+    fn compile(final_pass:bool,viewport:bool,volume:bool) -> bool {
         const compile_fn=win.proc(self.compiler,"D3DCompile");
         if (Ptr.IsNull(compile_fn)) { self.error="system D3DCompiler_47 unavailable"; return false; }
         var source=""; var name="traceTile";
-        if (viewport) { source=raster.d3d(); name="rasterTile"; }
+        if (volume) { source=gas.d3d(); name="gasTile"; }
+        else if (viewport) { source=raster.d3d(); name="rasterTile"; }
         else if (final_pass) { source=post.program(); name="postTile"; }
         else { source=kernel.program(); }
         const code=Ptr.ToCstr(source);
@@ -162,20 +164,51 @@ pub class Compute {
     pub fn open(requested:int32) -> bool {
         if (!self.connect(requested,false)) { return false; }
         self.compiler=win.system_dll("d3dcompiler_47.dll");
-        return self.compile(false,false) && self.compile(true,false);
+        return self.compile(false,false,false) && self.compile(true,false,false);
     }
     // Dedicated viewport session, never shared with a trace job. Keep the
     // device, compiled shader, constant buffer and same-size targets alive.
     pub fn open_view() -> bool {
+        return self.open_plane(false);
+    }
+    fn open_plane(volume:bool) -> bool {
         if (!self.connect(-1,false)) { return false; }
         self.compiler=win.system_dll("d3dcompiler_47.dll");
-        if (!self.compile(false,true)) { return false; }
+        if (!self.compile(false,true,volume)) { return false; }
         self.constants=self.buffer(16,4,0,Ptr.Null());
         if (Ptr.IsNull(self.constants)) { return false; }
         Ptr.CallI32(slot(self.ctx,69),self.ctx,self.shader,0,0);
         Ptr.StorePtr(self.scratch,self.constants);
         Ptr.CallI32(slot(self.ctx,71),self.ctx,0,1,self.scratch);
         return true;
+    }
+    pub fn open_gas(data:ptr,cells:int32) -> bool {
+        if (!self.open_plane(true)) { return false; }
+        self.pixels=cells;
+        const entries=6+2*cells;
+        for i in 0..2 {
+            const raw=self.buffer(entries*16,136,16,data); if (Ptr.IsNull(raw)) { return false; }
+            const dst=self.view(raw,entries,8); const src=self.view(raw,entries,7);
+            self.targets.Push(new Target {data:raw,view:dst,read:src});
+            if (Ptr.IsNull(dst) || Ptr.IsNull(src)) { return false; }
+        }
+        self.staging=self.buffer(entries*16,0,0,Ptr.Null()); return !Ptr.IsNull(self.staging);
+    }
+    pub fn volume(start:int32,steps:int32,iterations:int32) -> ptr {
+        if (self.mapped || self.targets.Len()!=2) { self.error="invalid gas state"; return Ptr.Null(); }
+        var src=(start*(iterations+3))%2;
+        for k in 0..steps {
+            for pass in 0..(iterations+3) {
+                // Unbind the previous input before changing its role to a UAV.
+                Ptr.StorePtr(self.scratch,Ptr.Null()); Ptr.CallI32(slot(self.ctx,67),self.ctx,0,1,self.scratch);
+                Ptr.StorePtr(self.scratch,self.targets.Get(1-src).view);
+                Ptr.CallI32(slot(self.ctx,68),self.ctx,0,1,self.scratch,0);
+                Ptr.StorePtr(self.scratch,self.targets.Get(src).read);
+                Ptr.CallI32(slot(self.ctx,67),self.ctx,0,1,self.scratch);
+                self.run(0,self.pixels,gas.phase(pass,iterations),start+k); self.dispatches+=1; src=1-src;
+            }
+        }
+        return self.readback(src);
     }
     pub fn rasterize(data:ptr,entries:int32,pixels:int32) -> ptr {
         if (self.mapped || Ptr.IsNull(self.constants)) { self.error="invalid viewport state"; return Ptr.Null(); }
@@ -212,7 +245,7 @@ pub class Compute {
         if (Ptr.IsNull(view)) { release(data); return false; }
         Ptr.StorePtr(self.scratch,view);
         Ptr.CallI32(slot(self.ctx,68),self.ctx,self.targets.Len(),1,self.scratch,0);
-        self.targets.Push(new Target {data:data,view:view}); return true;
+        self.targets.Push(new Target {data:data,view:view,read:Ptr.Null()}); return true;
     }
     pub fn upload(data:ptr,entries:int32,pixels:int32,smooth:bool,bloom:bool) -> bool {
         const src=self.buffer(entries*16,8,16,data);
@@ -298,7 +331,7 @@ pub class Compute {
         self.outputs.Clear();
         release(self.staging); release(self.post_shader);
         for i in 0..self.targets.Len() {
-            const t=self.targets.Get(i); release(t.view); release(t.data);
+            const t=self.targets.Get(i); release(t.read); release(t.view); release(t.data);
         }
         self.targets.Clear();
         release(self.constants); release(self.input_view); release(self.shader);
