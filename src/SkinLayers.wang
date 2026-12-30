@@ -15,6 +15,9 @@ fn summary(items:json) -> json {
         Json.Set(row,"name",Json.FromString(j.text(layer,"name")));
         Json.Set(row,"opacity",Json.Get(layer,"opacity"));
         Json.Set(row,"vertices",j.idx(Json.Len(Json.Get(layer,"ids"))));
+        const mask=Json.Get(layer,"mask"); var hidden=0;
+        for v in 0..Json.Len(mask) { if (Json.AsF64(j.row(mask,v))<1) { hidden+=1; } }
+        Json.Set(row,"masked_vertices",j.idx(hidden));
         Json.Push(out,row);
     }
     return out;
@@ -32,6 +35,99 @@ pub fn describe(d:doc.Document,part:string) -> json {
 }
 
 fn valid_opacity(v:json) -> bool { return j.number(v) && Json.AsF64(v)>=0 && Json.AsF64(v)<=1; }
+
+pub fn at_vertex(d:doc.Document,part:string,id:int32) -> json {
+    const out=Json.Array(); const rows=Json.Get(d.links.doc,"skinLayers");
+    for k in 0..Json.Len(rows) {
+        const stack=j.row(rows,k);
+        if (j.text(stack,"source")!=d.links.active || j.text(stack,"part")!=part) { continue; }
+        const items=Json.Get(stack,"items");
+        for i in 0..Json.Len(items) {
+            const layer=j.row(items,i); const ids=Json.Get(layer,"ids");
+            var l=0; var h=Json.Len(ids);
+            while (l<h) {
+                const mid=(l+h)/2;
+                if (Json.AsI64(j.row(ids,mid))<id) { l=mid+1; } else { h=mid; }
+            }
+            if (l>=Json.Len(ids) || Json.AsI64(j.row(ids,l))!=id) { continue; }
+            const item=Json.Object(); Json.Set(item,"name",Json.Get(layer,"name"));
+            var amount=1.0; if (Json.Has(layer,"mask")) { amount=Json.AsF64(j.row(Json.Get(layer,"mask"),l)); }
+            Json.Set(item,"mask",Json.FromF64(amount));
+            Json.Set(item,"factor",Json.FromF64(amount*Json.AsF64(Json.Get(layer,"opacity"))));
+            Json.Push(out,item);
+        }
+    }
+    return out;
+}
+
+// Values are aligned with the layer's sparse target rows. Unpainted
+// vertices have no layer contribution and are grey in the desktop mask.
+pub fn coverage(links:json,source:string,part:string,name:string,n:int32) -> List<float64> {
+    const result:List<float64> = List.New();
+    const stacks=Json.Get(links,"skinLayers");
+    for k in 0..Json.Len(stacks) {
+        const stack=j.row(stacks,k);
+        if (j.text(stack,"source")!=source || j.text(stack,"part")!=part) { continue; }
+        const items=Json.Get(stack,"items");
+        for i in 0..Json.Len(items) {
+            const layer=j.row(items,i); if (j.text(layer,"name")!=name) { continue; }
+            const ids=Json.Get(layer,"ids"); const mask=Json.Get(layer,"mask");
+            for v in 0..n { result.Push(-1.0); }
+            for v in 0..Json.Len(ids) {
+                var amount=1.0; if (Json.Has(layer,"mask")) { amount=Json.AsF64(j.row(mask,v)); }
+                if (j.integer(j.row(ids,v),0,n-1)) { result.Set(Json.AsI64(j.row(ids,v)) as int32,amount); }
+            }
+            return result;
+        }
+    }
+    return result;
+}
+
+fn paint_mask(layer:json,op:json,current:rig.Skin,receipt:json) -> string {
+    const all=j.flag(op,"all"); const selected=Json.Get(op,"vertices"); const amounts=Json.Get(op,"amounts");
+    if (Json.Has(op,"all") && !all) { return "Expected all:true or vertices"; }
+    if (all==Json.Has(op,"vertices") || (!all && (Json.Type(selected)!="array" || Json.Len(selected)==0))) {
+        return "Choose vertices or all:true";
+    }
+    if (!valid_opacity(Json.Get(op,"value"))) { return "Expected mask value 0..1"; }
+    const goal=Json.AsF64(Json.Get(op,"value"));
+    if (Json.Has(op,"amounts") && (all || Json.Type(amounts)!="array" || Json.Len(amounts)!=Json.Len(selected))) {
+        return "Expected one amount per selected vertex";
+    }
+    const strokes:Map<int32,float64> = Map.New();
+    for i in 0..Json.Len(selected) {
+        const v=j.row(selected,i);
+        if (!j.integer(v,0,current.weights.Len()-1)) { return "Invalid mask vertex"; }
+        const id=Json.AsI64(v) as int32;
+        if (strokes.Has(id)) { return "Duplicate mask vertex"; }
+        var alpha=1.0;
+        if (Json.Has(op,"amounts")) {
+            if (!valid_opacity(j.row(amounts,i))) { return "Expected mask amounts 0..1"; }
+            alpha=Json.AsF64(j.row(amounts,i));
+        }
+        strokes.Set(id,alpha);
+    }
+    const ids=Json.Get(layer,"ids"); const prior=Json.Get(layer,"mask"); const mask=Json.Array();
+    var touched=0; var changes=0;
+    for i in 0..Json.Len(ids) {
+        const id=Json.AsI64(j.row(ids,i)) as int32;
+        var before=1.0; if (Json.Has(layer,"mask")) { before=Json.AsF64(j.row(prior,i)); }
+        var after=before;
+        if (all || strokes.Has(id)) {
+            touched+=1;
+            var alpha=1.0; if (!all) { alpha=strokes.Get(id); }
+            after=before*(1-alpha)+goal*alpha;
+            if (after!=before) {
+                if (current.locks.Get(id)) { return "Locked layer vertex "+current.part+j.at(id); }
+                changes+=1;
+            }
+        }
+        Json.Push(mask,Json.FromF64(after));
+    }
+    if (touched==0) { return "No layer targets under mask"; }
+    Json.Set(layer,"mask",mask);
+    Json.Set(receipt,"mask_changed",j.idx(changes)); return "";
+}
 
 pub class Stack {
     skin:rig.Skin; receipt:json;
@@ -56,13 +152,20 @@ pub class Stack {
             total+=Json.Len(ids);
             if (total>1600000) { return "Reduce skin layer size or flatten"; }
             const painted=rig.skin(part); const fade=Json.AsF64(Json.Get(layer,"opacity"));
+            const masked=Json.Has(layer,"mask"); const mask=Json.Get(layer,"mask");
+            if (masked && (Json.Type(mask)!="array" || Json.Len(mask)!=Json.Len(ids))) { return "Invalid mask size: "+name; }
             const why=buffer.decode(d.r,painted,Json.Get(layer,"target"),Json.Len(ids));
             if (why!="") { return "Layer "+name+": "+why; }
             var last = -1;
             for v in 0..Json.Len(ids) {
                 if (!j.integer(j.row(ids,v),last+1,n-1)) { return "Expected ascending skin layer indices"; }
                 const id=Json.AsI64(j.row(ids,v)) as int32; last=id;
-                const w=weights.lerp(self.skin.weights.Get(id),painted.weights.Get(v),fade);
+                var factor=fade;
+                if (masked) {
+                    if (!valid_opacity(j.row(mask,v))) { return "Invalid mask value: "+name; }
+                    factor*=Json.AsF64(j.row(mask,v));
+                }
+                const w=weights.lerp(self.skin.weights.Get(id),painted.weights.Get(v),factor);
                 self.skin.weights.Set(id,w);
             }
         }
@@ -87,7 +190,8 @@ pub class Stack {
             keys+=" name"; if (!j.label(name)) { return "Expected a layer name"; }
             if (action=="add") { keys+=" edit opacity"; }
             else if (action=="set") { keys+=" opacity index"; }
-            else if (action!="remove") { return "Expected add, set, remove or flatten"; }
+            else if (action=="mask") { keys+=" all vertices value amounts"; }
+            else if (action!="remove") { return "Expected add, set, mask, remove or flatten"; }
         }
         const bad=j.fields(op,keys); if (bad!="") { return bad; }
         if (Json.Has(op,"opacity") && !valid_opacity(Json.Get(op,"opacity"))) { return "Expected opacity 0..1"; }
@@ -135,10 +239,13 @@ pub class Stack {
             const dest=j.get_int(op,"index",pos);
             if (Json.Has(op,"index") && !j.integer(Json.Get(op,"index"),0,Json.Len(items)-1)) { return "Invalid layer index"; }
             const layer=j.row(items,pos);
+            if (action=="mask") {
+                const problem=paint_mask(layer,op,prior,self.receipt); if (problem!="") { return problem; }
+            }
             if (Json.Has(op,"opacity")) { Json.Set(layer,"opacity",Json.Get(op,"opacity")); }
             var cursor=0;
             for i in 0..Json.Len(items) {
-                if (action=="set" && i==dest) { Json.Push(layers,layer); continue; }
+                if (action!="remove" && i==dest) { Json.Push(layers,layer); continue; }
                 if (cursor==pos) { cursor+=1; }
                 if (cursor<Json.Len(items)) { Json.Push(layers,j.row(items,cursor)); cursor+=1; }
             }

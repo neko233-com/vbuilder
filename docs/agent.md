@@ -192,6 +192,14 @@ Use `skin.layer` on a bound part in an ordinary revision-pinned edit. To try a c
 
 The nested weight operation inherits the part and captures the changed rows as targets. It cannot change locks or nest another layer. The first layer snapshots the original weights. Each layer blends the previous result toward its targets and normalizes to four influences. A stack holds up to 32 unique names and 1,600,000 target rows. Inspect `skin_layers` on the part or `steps[].detail.layers` after editing.
 
+Choose **Paint mask** under Weight layers. Drag to reduce the selected layer's influence and Ctrl-drag to restore it. Blue is zero, red is one, grey marks vertices outside this layer and purple marks locks. **Reset mask** restores full influence. The brush uses its normal strength and falloff.
+
+```json
+{"op":"skin.layer","action":"mask","part":"bar","name":"bend","vertices":[1,2],"value":0,"amounts":[1,0.5]}
+```
+
+The operation moves each mask toward `value` by the corresponding `amounts` entry (default 1). Both range from zero to one. The example hides vertex 1 and halves the prior mask of vertex 2. Use `"all":true` instead of vertices and amounts to fill the layer. Only layer targets participate. A selection that misses every target, repeated IDs, invalid amounts or a change to a locked row fails atomically. The receipt reports `mask_changed` even if a muted layer leaves the evaluated weights unchanged. Inspect `masked_vertices` or probe a vertex's `skin_layers` to see each layer's mask and blend factor (mask × opacity).
+
 Use `action:"set"` with a name and `opacity` (0 mutes, 1 fully applies), a zero-based `index` (bottom first), or both. Use `remove` with a name to drop one layer. Removing the last layer restores the base. Use `flatten` without a name to keep the evaluated result and discard the stack in the new revision. A change affecting a locked row fails. Flatten before editing weights directly, renaming palette bones or changing topology. Existing bindings and GLB exports carry evaluated weights.
 
 For rigid equipment already aligned to the skeleton in the bind pose, bind the part to the back and add a hand layer. Set its opacity to 0 to stow it or 1 to equip it. This changes the attachment for the entire take. Each exported GLB contains one evaluated state.
