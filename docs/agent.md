@@ -193,6 +193,21 @@ the new targets. Undo and redo cover the bake. Save a character project to keep 
 {"op":"cloth.bake","part":"cape","settings":{"pins":[0,1],"body":["torso","belt"],"radius_m":0.002,"body_radius_m":0.001,"friction":0.25,"substeps":4,"iterations":10,"passes":4,"self_contact":true,"strict":true}}
 ```
 
+Use **Cloth layers** to add up to 15 garments to a single solve. For example,
+
+```json
+{"op":"cloth.bake","part":"coat","settings":{"layers":[{"part":"lining","mobility":0.6,"radius_m":0.003}],"body":["torso"],"radius_m":0.002,"body_radius_m":0.001,"self_contact":false,"substeps":6,"passes":16}}
+```
+
+The coat and lining can both move. They maintain 5 mm between their surfaces,
+with 4 mm between the lining and torso. Each part uses its own `pins`, `radius_m`,
+`mobility` and `friction`, indexed from zero within that part. Omitted maps use
+the standard defaults. Other physical settings are shared. Turning off
+`self_contact` skips pairs within each garment and still checks different garments.
+Each receipt lists all `coupled` parts. Rebaking, clearing or detaching any member
+affects the entire set. Clear before changing membership. A collider cannot also
+be a layer. Contact reports include `layer_pairs` and `layer_corrections`.
+
 - Use a nondegenerate indexed mesh with manifold edges. Open borders are supported by the solver.
   Normal project topology checks still apply. Split long shots at fixed socket intervals.
   Limits are 512 frame intervals, two million garment vertex-intervals, 100,000 vertices,

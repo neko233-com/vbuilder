@@ -322,3 +322,5 @@ For cancellable exports use `project build ... --job ID`; query `project progres
 For [nested scenes](../../docs/scene-timeline.md#scene-references), inspect `timeline scene compose SHOT.timeline.json --json` before editing. Check `expect` values in ordered overrides, save beside the source and use `--flatten` only for a detached timeline.
 
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
+
+For [layered clothing](../../docs/agent.md#mesh-cloth), add peers to `cloth.bake.settings.layers`. Use part-local pins and maps. Check `coupled` before rebaking, clearing or detaching any member. These operations affect the entire set.
