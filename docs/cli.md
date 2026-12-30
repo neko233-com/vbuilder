@@ -878,6 +878,8 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 
 ### Multi-object scene timeline
 
+Use `vbuilder-cli timeline scene export SHOT.timeline.json -o NEW.cast.json --json` for [verified actor GLBs and a playback manifest](scene-timeline.md#cast-export). Camera-free shots are valid.
+
 With [linked projects](scene-timeline.md#linked-projects), omit `--rig` for scene sampling, replacement and constraint baking. Keep new timelines beside their source.
 
 `vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N |

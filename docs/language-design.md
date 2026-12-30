@@ -1,6 +1,6 @@
 # vbuilder-pipe Language Design
 
-[Linked actor projects](scene-timeline.md#linked-projects) share the scene clock. Each project owns its geometry and skin. Each actor instance owns its pose and a separate range of viewport hit IDs.
+[Linked actor projects](scene-timeline.md#linked-projects) share the scene clock. Each project owns its geometry and skin. Each actor instance owns its pose and a separate range of viewport hit IDs. [Cast export](scene-timeline.md#cast-export) keeps absolute time across asset switches and publishes the manifest after GLB readback.
 
 Host comparison reports use [separate inventories](blender-replacement.md) for Blender, Maya and plugin workflows. They introduce no scene syntax.
 

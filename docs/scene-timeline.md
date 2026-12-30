@@ -84,6 +84,23 @@ Each actor selects a zero-based project index with `rig` (default 0). Reuse the 
 
 Omit explicit rig arguments. Open a listed project first in Motion. The desktop selects its active or first matching actor. Picking another actor loads its project at the same frame, including its equipment events. Save local edits first. Changes to a referenced project on disk require a reload. Save scene copies and constraint bakes beside the original so relative paths resolve identically.
 
+## Cast export
+
+Save the scene, or reopen a constraint bake. In Motion, choose **Export cast** and supply a new manifest path. The equivalent headless request is
+
+```powershell
+vbuilder-cli timeline scene export duo.timeline.json -o build/duo.cast.json --json
+```
+
+Read `vbuilder.cast-delivery/1` as follows.
+
+1. Advance the scene clock at `fps_num/fps_den`. The last sample is frame `frames`. For each actor, choose the single segment whose inclusive `from` and `to` cover the current frame. Hide the actor outside its window.
+2. Resolve `glb` beside the manifest and verify `sha256`. Load the default scene and play `animation` at **absolute scene time**. Socket changes and outfit visibility can create additional files. The pose already includes root motion. Applying the actor sample as an additional translation would move the actor twice.
+3. Read camera bindings, lights and prop transforms from `samples` in Z-up author units. Convert positions to glTF metres with `(x,z,-y) * unit_scale`. These tracks provide placement data. Props need their own art assets.
+4. Check `losses` for material limitations. Every GLB undergoes skin, attribute and pose readback on every frame with a position tolerance of 0.00001 m. The exporter checks the project revisions and file digests before publishing the manifest. Use a new stem for each export.
+
+One shot can contain up to 65,536 object-frame combinations and 512 GLB streams. Equipment keys use the scene frame numbers and must fit the shot.
+
 ## Desktop
 
 Use **Open timeline** or `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]`
