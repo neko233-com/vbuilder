@@ -28,6 +28,8 @@ local joint drivers in a binding; frame/weight pairs in a timeline. Evaluate
 the default or keyed value times all gains, sum offsets and then skin. One
 skin row encoding per part: `rigid`, `rows`, `uniform` or checksummed `packed`.
 Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
+`uv.pack` accepts [`lock_groups`](uv-tools.md#uv-锁定组) of disjoint island IDs and boolean `keep_overlap`. A position lock on any member pins the group. Desktop UV context adds `active_lock_group` and the active packing options.
+
 The [UDIM layout](uv-tools.md#udim) option `tiles` belongs to Agent `uv.pack` and UV probes, not the pipe `uv()` stage.
 [Level modules](game-assets.md#nested-modules) are local to the built-in level recipe. With modules, the `vbuilder.level/1` result adds `modules_sha256` and `resolved` entries containing a leaf `path`, world-grid `piece` and inherited quarter-turn `spin`. Supplying `modules_sha256` pins the next expansion. The generated source brackets module parts with `# game-batch/1 DIGEST RECIPE` and `# game-batch-end/1`. Studio copies `{replace_batch_sha256, layout}` for a guarded batch replacement. The CLI takes the inner layout only.
 Optional `tile` 1001–1100 selects a [numbered texture](texture-tools.md#udim) in an embedded channel or a single output PNG. `agent texture` also accepts a connected `vbuilder.material-graph/1` in `graph`. Results include `tile` and `graph:true` when requested.

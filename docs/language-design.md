@@ -516,6 +516,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Authoring data versus pipe operations
 
+[UV packing groups](uv-tools.md#uv-锁定组) are scoped to the current chart partition. Only final corner coordinates enter the mesh patch.
+
 [Control templates](agent.md#modular-control-rigs) resolve named guides once, store durable joint IDs and regenerate handles from the current binding. FK handles write normal key layers. Goal handles supply default effector settings.
 
 [Body IK](agent.md#whole-body-ik) solves simultaneous positional targets on compiled poses. It stores root translation and local rotations in standard timeline layers. No engine solver is required.

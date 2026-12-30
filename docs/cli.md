@@ -15,6 +15,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 
+Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) in an `agent apply` plan to preserve chart placement inside a group.
+
 **[UDIM layout](uv-tools.md#udim)**: use `agent spec --json` → `uv_udim`, then pass the same `tiles` to `uv.pack` and `agent probe --uv`.
 
 **[Skin repair](agent.md)**: use `skin.hammer` in an `agent apply` plan for a damaged vertex patch with an intact boundary.
@@ -123,11 +125,11 @@ Use `project build --dry-run` for the write plan. `--only` is a declared relativ
 
 Pass [inbetweens](morph.md#in-between-shapes) in `shape.configure` or `shape.set`, key the parent with `shape.key` and inspect the sampled weights via `agent sample`.
 
-Build [`rig.modules`](agent.md#modular-control-rigs) via `agent edit`. Read `rig.control_rig` from `agent inspect`, then address the handle by `control` in `anim.control` or a body IK effector.
+Build [`rig.modules`](agent.md#modular-control-rigs) via `agent apply`. Read `rig.control_rig` from `agent inspect`, then address the handle by `control` in `anim.control` or a body IK effector.
 
-Use [`anim.body_ik`](agent.md#whole-body-ik) in `agent edit` for coupled reach targets and fixed contacts. Inspect each target's peak error, then use `agent bake` on the saved project.
+Use [`anim.body_ik`](agent.md#whole-body-ik) in `agent apply` for coupled reach targets and fixed contacts. Inspect each target's peak error, then use `agent bake` on the saved project.
 
-Run [`cloth.bake`](agent.md#mesh-cloth) through `agent edit` on an animated project. Inspect `parts[].cloth_bake` and use `agent bake` to check all exported samples. `cloth.clear` removes unchanged bake targets. `cloth.detach` keeps the shapes and keys.
+Run [`cloth.bake`](agent.md#mesh-cloth) through `agent apply` on an animated project. Inspect `parts[].cloth_bake` and use `agent bake` to check all exported samples. `cloth.clear` removes unchanged bake targets. `cloth.detach` keeps the shapes and keys.
 
 Use [`skin.delta_mush`](agent.md#delta-mush) with a part and `settings` to smooth posed geometry. `agent bake` checks every frame of filtered deliveries and reports the corrective target count.
 

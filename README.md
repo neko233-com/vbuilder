@@ -18,6 +18,8 @@ Use [Delta Mush](docs/agent.md#delta-mush) for post-skin smoothing with preserve
 Try [GPU dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), [editable weight layers, masks and joint-paired mirroring](docs/agent.md#weight-layers), [garment mesh replacement](docs/equip-events.md#garment-meshes), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth control-mesh collision response](docs/cloth-tri-ccd.md#animated-cloth), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md), [fitted kitchens and cabinets](docs/game-assets.md#fitted-interiors) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
 For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
 In Motion, [play characters from different projects, pick a part and save a scene copy](docs/scene-timeline.md#editing-one-actor) while keeping prop attachments and camera cuts. [Export cast](docs/scene-timeline.md#cast-export) produces verified GLB animations and a shared playback manifest.
+[UV packing groups](docs/uv-tools.md#uv-锁定组) keep separate charts and overlapping stacks together across UDIM tiles.
+
 Build a [modular control rig](docs/agent.md#modular-control-rigs) from a fitted skeleton, mirror limb settings and key the generated controls.
 
 Use [Body IK](docs/agent.md#whole-body-ik) to keep feet planted while both hands reach. The desktop and Agent write editable animation layers.
