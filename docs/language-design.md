@@ -482,6 +482,8 @@ UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates ar
 
 A [shape channel](morph.md#in-between-shapes) drives dependent envelopes before distributing its weight across adjacent in-between meshes. Delivery samples the distributed weights into standard morph animation.
 
+[Delta Mush](agent.md#delta-mush) runs after shape mixing and skinning. Neighbour lists and rest detail belong to the sampled actor generation. Its GLB corrective targets are derived on an export copy.
+
 The [dual quaternion blend field](agent.md#dual-quaternion-skinning) belongs to the binding. Deformation follows morph evaluation. Each vertex aligns quaternion signs against its strongest influence, then interpolates linear and rigid positions. GLB delivery solves additive offsets in bind space and verifies the exported positions against the source motion.
 
 The host stores weight layers as a packed base plus sparse named targets. Mirroring copies targets with their mask values and remaps joint pairs before evaluation on the receiving side. Each target can have a per-vertex mask, independent of the layer opacity. It verifies the effective rows before publication. The pipeline evaluates ordinary bound meshes. Dynamics guides use the original rest mesh, and motion maps can explicitly change each local joint basis before retargeting. None of these project options add pipe tokens.

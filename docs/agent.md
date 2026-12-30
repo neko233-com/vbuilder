@@ -181,6 +181,37 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Delta Mush
+
+To smooth an elbow or shoulder, open an editable take in **Motion → Shape editor → Delta Mush**.
+Select the part, enable the filter and scrub. Start with four iterations and a step of 0.5. Reduce
+strength if the joint loses definition. Pin the border to keep open seams attached. Undo and redo
+act on the character, and **Save** writes a new project with the binding and take.
+
+```json
+{"op":"skin.delta_mush","part":"sleeve","settings":{"iterations":4,"step":0.5,"strength":0.75,"pin_border":true}}
+```
+
+Each operation replaces settings for the whole part. Defaults are four iterations (1–32), step
+0.5 (strictly between 0 and 1), strength 1 (0–1) and border pinning enabled. Set strength to 0
+to remove the filter. Inspect the settings on the part and compare `agent probe` positions at
+the same frame before and after editing. Delta Mush changes the posed surface, leaving paint,
+joint influences and rest vertices intact. Disable it before inverse pose edits. Solving one
+vertex in isolation cannot invert its neighbours.
+
+The filter smooths rest and posed meshes by averaging edge neighbours. A rotating frame
+on the smoothed surface restores the original local detail. Non-manifold edges stay pinned,
+and collapsed frames retain the skinned vertex. The desktop prepares rest data on the CPU,
+then computes smoothing and detail reconstruction on the GPU when available. Its viewport
+report counts GPU and CPU vertices separately. Offline reference sampling uses float64.
+
+Use an animated GLB for handoff. The export copy carries additive morph targets at sampled
+frames and uses the strongest joint for singular blends. The receipt counts targets and
+rebound vertices for filtered parts, including any dual quaternion correction on those parts.
+The original project keeps its editable parameters. Importers must play the morph tracks.
+Sampled equality does not extend to arbitrary subframes. Split large clips before exceeding
+512 total targets or eight million corrective vertex slots. Skeletal FBX rejects this filter.
+
 ## Dual quaternion skinning
 
 In Weights, use **DQ blend** to paint volume preservation around twisting joints. Ctrl-drag to paint toward linear skinning. The heat map shows the blend fraction. Save the character project to keep the field. An Agent edit can use the same selection and falloff rules as weight paint.

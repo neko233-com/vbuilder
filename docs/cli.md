@@ -123,6 +123,8 @@ Use `project build --dry-run` for the write plan. `--only` is a declared relativ
 
 Pass [inbetweens](morph.md#in-between-shapes) in `shape.configure` or `shape.set`, key the parent with `shape.key` and inspect the sampled weights via `agent sample`.
 
+Use [`skin.delta_mush`](agent.md#delta-mush) with a part and `settings` to smooth posed geometry. `agent bake` checks every frame of filtered deliveries and reports the corrective target count.
+
 Use `skin.blend` with a fraction in `value` for [dual quaternion skinning](agent.md#dual-quaternion-skinning). Export an animated GLB and keep its corrective morph channels.
 
 Use `skin.layer` with `action:"mirror",from:"negative",all:true` to [mirror a stack](agent.md#weight-layers) using stored joint pairs.
