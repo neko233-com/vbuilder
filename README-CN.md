@@ -5,6 +5,7 @@
 | 制作环节 | 操作入口 |
 | --- | --- |
 | 建模与贴图 | 用[多环放样](docs/agent.md#profile-loft)制作袖口和收边，按 [UV 锁定组](docs/uv-tools.md#uv-锁定组)排版并[按 UDIM 分格烘焙](docs/texture-tools.md#udim)。 |
+| 多角色场景 | [嵌套引用子场景](docs/scene-timeline.md#scene-references)，逐实例覆盖动作和挂点，在同一时间轴导出多角色与道具。 |
 | 角色绑定 | [校正关节轴](docs/cli.md#joint-mapping)，用[模块化模板](docs/agent.md#modular-control-rigs)生成控制器，用[全身 IK](docs/agent.md#whole-body-ik)固定脚部、让双手抓取。 |
 | 蒙皮与表情 | 绘制[分层权重和蒙版](docs/agent.md#weight-layers)，使用[双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[细节平滑](docs/agent.md#delta-mush)和[表情中间形态](docs/morph.md#in-between-shapes)。可查看 [GPU 一致性检查](docs/gpu-audit.md)。 |
 | 毛发造型 | [绘制头皮密度并调整修改器顺序](docs/agent.md#scalp-grooming)，导出继承头皮权重的发束网格。 |

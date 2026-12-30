@@ -654,3 +654,5 @@ operators, flags or JSON fields change, update this file and the CLI/Script impl
 the same change, then run spec-sync and examples tests.
 
 An opt-in `project build --job ID` exposes `vbuilder.build-job/1` through `project progress|cancel OUT_DIR ID` (`vbuilder.build-job-control/1`). Cancellation is cooperative at source boundaries. `--continue-from` requires a canceled predecessor with the same plan and an unused job ID. See [project flow](project-flow.md).
+
+[Scene references](scene-timeline.md#scene-references) extend `vbuilder.timeline/1` with ordered `references` and `overrides`. `timeline scene compose` reports `vbuilder.scene-composition/1`. Linked cast manifests include `composition_sha256` and `references` in addition to `source_sha256`.

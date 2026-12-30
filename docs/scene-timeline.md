@@ -180,3 +180,56 @@ flag must match. Omit markers in the CLI input or supply the same markers. The
 scene keeps its markers, actor windows, active ID, camera cuts, space switches,
 attachments and other actors. Vbuilder recompiles the scene before publishing a
 new file and verifies the saved bytes.
+
+## Scene references
+
+A shot can instance another linked timeline more than once. For example, when
+`actors/guard.timeline.json` defines an actor named `hero` with a root
+translation of 12 at its second key, this document reverses that translation
+for the second guard. Each source must declare its own relative project and
+prop paths. The files must be below the containing scene directory.
+
+```json
+{
+  "schema": "vbuilder.timeline/1", "name": "pair",
+  "fps": [24000,1001], "duration": 1.001, "active": "red_hero",
+  "references": [
+    {"id":"red","file":"actors/guard.timeline.json"},
+    {"id":"blue","file":"actors/guard.timeline.json","cameras":false,
+     "overrides":[{"id":"hero","field":"tracks[0].keys[1][4]","expect":12,"value":-12}]}
+  ]
+}
+```
+
+Each instance prefixes object and marker names with its ID and an underscore.
+Parent, follow, socket, space event and cut references follow the same mapping.
+`enabled:false` skips a file. `cameras:false` omits its cameras and cuts.
+Use one pinned camera or distinct cut times. Multiple objects may change space
+at the same frame. A child in parent space uses the parent rotation and scale
+for its position. For an actor parent, enable `follow_root_rotation:true`
+on the child to turn with the root. The default follows its position only. Rotations compose as matrices. This TRS convention omits shear.
+
+Edits run from inner documents to outer documents in array order. A link's
+`overrides` addresses child IDs. Top-level `overrides` addresses composed IDs.
+Use existing JSON paths or replace a whole editable field. Allowed roots are
+`start end strips tracks shapes ik metadata transform array camera light attributes attach parent follow_root_rotation`.
+Object references inside replacement values use final scene IDs. An optional
+`expect` tests the current value before replacement. Conflicts, cycles,
+duplicate IDs, mismatched rates, frame counts or loop modes fail composition.
+Limits include 12 nesting levels, 128 visited scenes including the root,
+128 objects, 256 edits per list and 32 MiB of expanded source text.
+
+Open a listed actor project and the shot, then choose **Motion → References**.
+Toggle loading and cameras, or paste a JSON object into **Edit refs** to replace
+the root references or overrides array. Scrub the preview and undo or redo.
+**Save refs** preserves links. **Make local**, actor take replacement and constraint
+bakes produce flat timelines that still use the project and prop files.
+Save beside the source with a new name. **Reload refs** rereads the shot and
+its dependencies. A stale input blocks export.
+
+`timeline scene compose SHOT.timeline.json --json` validates and reports the
+resolved object IDs, project and prop tables and reference records with file
+hashes. Supply `--overrides FILE.json` for the same edits as the desktop.
+Add `-o NEW.timeline.json` to save the linked source or add `--flatten` to
+save its resolved contents. The cast manifest records the source digest,
+composition digest and references for a linked shot.

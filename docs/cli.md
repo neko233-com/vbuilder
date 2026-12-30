@@ -965,3 +965,5 @@ variant starts a new segment even in projects with only costume tracks. See
 [event-driven equipment sockets](equip-events.md).
 
 Run `studio ops --json` or `studio ops query <term>` to discover these operations through the unified registry; they are also exposed as `cli` and `menu` channels in `vbuilder.operations/1`.
+
+Use `timeline scene compose SHOT.timeline.json [--overrides FILE.json] [-o NEW.timeline.json] [--flatten] --json` to inspect, edit or flatten [nested scene references](scene-timeline.md#scene-references).
