@@ -252,3 +252,19 @@ formats, FbxSkel skeletal export degradation, delegated OBJ, and malformed/unsup
 rejection. `tests/subdiv_kernel_exchange.test.wang` adds the VB-070 field-matrix assertions
 (all 8 formats x 6 fields, retained/lost/unsupported reasons, signals and summary counts)
 alongside the VB-076/VB-078 tests.
+
+## Static USDA layers
+
+Open a root `.usda` or a saved `.layers.json` in Studio. The object inspector lists direct sublayers in strength order. Use **Stronger**, **Weaker**, **Mute layer** and **Enable layer**. Undo and redo replace the composed mesh in the viewport. **Save layers** writes a new session beside the root. **Flatten USD** writes a static stage. **Save mesh copy** bakes transforms into metre-scale editable snapshots and opens the copy when there are no pending layer edits.
+
+```powershell
+vbuilder-cli assets layers room.usda --json
+vbuilder-cli assets layers room.usda --order '["night.usda","day.usda","walls.usda"]' --mute '["day.usda"]' -o night.layers.json --json
+vbuilder-cli assets layers night.layers.json -o set.vbuilder --json
+```
+
+The root has the strongest opinions. Within the stack, resolve each property independently by full prim path, visiting each subtree before its weaker siblings. Muting a layer skips its subtree. These rules follow the [OpenUSD layer stack](https://openusd.org/release/glossary.html) and [stage muting](https://openusd.org/release/api/class_usd_stage.html) for the supported subset. The comparison task covers [sublayer editing](https://help.autodesk.com/cloudhelp/2025/ENU/Maya-USD/files/USD-for-Maya/USD-Layer-Editor/GUID-FFEFC02A-0936-4303-A6B1-5F276998DA8B.html).
+
+The session contains `schema`, `root` (a filename), `order` (all direct paths exactly once, strongest first) and `muted` (a subset). The report lists `active_layers` with parallel `sha256` digests, winning definitions and attributes in `prims`, and world-space bounds in `parts`. The nested `mesh_import` describes the static reader before this composition pass applies inherited transforms. Save rechecks active inputs and requires a new output path. Reopening a session reads current source files.
+
+Use unique relative USDA paths, up to 64 active sublayers, 16 levels, 32 MiB and 4096 composed prims. Supply static Xform, Scope and Mesh definitions or overrides, explicit transform order, translation, rotateXYZ and positive scale. Inactive and invisible subtrees are omitted. The mesh copy keeps supported UVs and display color, regenerates shading normals and drops hierarchy. Binary stages, arbitrary composition arcs, time samples, variants, renderer networks and custom resolvers are outside this reader.

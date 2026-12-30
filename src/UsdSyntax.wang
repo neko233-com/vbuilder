@@ -1,0 +1,202 @@
+// Restricted static USDA opinions. Keep the strongest complete property
+// declaration intact, including its type and interpolation metadata.
+import "ExchangeImport.wang" as usd;
+import "GameFormats.wang" as text;
+import "FsUtil.wang" as files;
+import "ProjectFile.wang" as project;
+import "Core.wang" as c;
+import "Rig.wang" as rig;
+
+pub class Prim {
+    name:string; path:string; parent:string; kind:string; active:string; origin:string;
+    world:List<float64>; keys:List<string>; values:List<string>; owners:List<string>;
+    pub fn merge(other:Prim) -> string {
+        if (self.kind=="" && other.kind!="") { self.kind=other.kind; self.origin=other.origin; }
+        if (self.active=="") { self.active=other.active; }
+        for i in 0..other.keys.Len() {
+            const key=other.keys.Get(i);
+            if (!self.keys.Contains(key)) {
+                self.keys.Push(key); self.values.Push(other.values.Get(i)); self.owners.Push(other.owners.Get(i));
+            }
+        }
+        if (self.keys.Len()>256) { return "too many attributes on "+self.path; }
+        return "";
+    }
+    pub fn attribute(name:string) -> string {
+        const i=self.keys.IndexOf(name); if (i<0) { return ""; }
+        return self.values.Get(i);
+    }
+    pub fn matrix(parent:List<float64>) -> string {
+        var mat=rig.mat_identity(); const order=self.attribute("xformOpOrder");
+        if (order!="") {
+            const tokens=usd.scan_usda(order,true).toks;
+            const seen:List<string> = List.New();
+            for i in 0..tokens.Len() {
+                const t=tokens.Get(i); if (t.kind!="str") { continue; }
+                const op=t.text;
+                if (seen.Contains(op)) { return "repeated transform "+op; } seen.Push(op);
+                const field=self.attribute(op);
+                if (field=="") { return "unknown transform "+op; }
+                const vals=usd.scan_usda(field,true).toks; const v:List<float64> = List.New();
+                var read=false;
+                for k in 0..vals.Len() {
+                    const tok=vals.Get(k);
+                    if (tok.text=="=") { read=true; continue; }
+                    if (read && tok.kind=="word") {
+                        const num=usd.parse_f64_tok(tok.text,1e9); if (!num.ok) { return "bad transform "+op; }
+                        v.Push(num.value);
+                    }
+                }
+                if (v.Len()!=3) { return "expected three components for "+op; }
+                const x=v.Get(0); const y=v.Get(1); const z=v.Get(2);
+                const local=rig.mat_identity();
+                if (op=="xformOp:translate") {
+                    local.Set(12,x); local.Set(13,y); local.Set(14,z);
+                } else if (op=="xformOp:rotateXYZ") {
+                    const r=rig.mat_rot_t(x,y,z,c.v3(0,0,0));
+                    for k in 0..16 { local.Set(k,r.Get(k)); }
+                } else if (op=="xformOp:scale") {
+                    if (x<=0 || y<=0 || z<=0) { return "expected positive XYZ scale"; }
+                    local.Set(0,x); local.Set(5,y); local.Set(10,z);
+                } else { return "unsupported transform "+op; }
+                mat=rig.mat_mul(mat,local);
+            }
+        }
+        const world=rig.mat_mul(parent,mat);
+        self.world=world;
+        return "";
+    }
+}
+
+pub fn prim(name:string,path:string,parent:string,kind:string,source:string) -> Prim {
+    return new Prim {world:List.New(),name:name,path:path,parent:parent,kind:kind,active:"",origin:source,keys:List.New(),values:List.New(),owners:List.New()};
+}
+
+pub fn relative(path:string) -> bool {
+    return project.relative_path(path) && path.ToLower().EndsWith(".usda") && !path.Contains("@") &&
+        !path.Contains("//") && !path.Contains("\\") && !path.Split("/").Contains(".");
+}
+
+pub class Layer {
+    source:string; scale:float64; up:string; root:string; links:List<string>;
+    prims:List<Prim>; ids:Map<string,int32>; tokens:List<usd.UTok>; at:int32;
+
+    fn is(s:string) -> bool {
+        return self.at<self.tokens.Len() && self.tokens.Get(self.at).kind!="str" && self.tokens.Get(self.at).text==s;
+    }
+    fn take(s:string) -> bool {
+        if (!self.is(s)) { return false; }
+        self.at+=1; return true;
+    }
+    fn word(kind:string) -> string {
+        if (self.at>=self.tokens.Len() || self.tokens.Get(self.at).kind!=kind) { return ""; }
+        self.at+=1; return self.tokens.Get(self.at-1).text;
+    }
+    fn metadata() -> string {
+        const keys:List<string> = List.New();
+        while (!self.take(")")) {
+            const key=self.word("word");
+            if (key=="" || keys.Contains(key) || !self.take("=")) { return "invalid or repeated stage metadata"; }
+            keys.Push(key);
+            if (key=="upAxis") {
+                self.up=self.word("str"); if (self.up!="Z" && self.up!="Y") { return "expected Y or Z up"; }
+            } else if (key=="metersPerUnit") {
+                const num=usd.parse_f64_tok(self.word("word"),1e6);
+                if (!num.ok || num.value<=0) { return "invalid metersPerUnit"; }
+                self.scale=num.value;
+            } else if (key=="defaultPrim") {
+                self.root=self.word("str"); if (self.root=="") { return "expected defaultPrim name"; }
+            } else if (key=="subLayers") {
+                if (!self.take("[")) { return "expected subLayers list"; }
+                while (!self.take("]")) {
+                    var rel=self.word("asset"); if (rel.StartsWith("./")) { rel=rel.Substr(2,rel.Len()-2); }
+                    if (!relative(rel) || self.links.Contains(rel) || self.links.Len()>=64) { return "expected unique relative USDA sublayers"; }
+                    self.links.Push(rel);
+                    if (!self.is("]") && !self.take(",")) { return "unsupported layer offset or missing comma"; }
+                }
+            } else { return "unsupported stage metadata "+key; }
+            self.take(",");
+        }
+        return "";
+    }
+    fn block(a:string,b:string) -> bool {
+        const end=usd.u_match(self.tokens,self.at,a,b); if (end<0) { return false; }
+        self.at=end+1; return true;
+    }
+    fn attribute(p:int32) -> string {
+        const first=self.at;
+        if (self.is("custom") || self.is("uniform") || self.is("varying")) { self.at+=1; }
+        const kind=self.word("word"); if (kind=="") { return "expected property type"; }
+        if (self.take("[") && !self.take("]")) { return "expected array type"; }
+        const name=self.word("word");
+        const supported=["points","faceVertexIndices","faceVertexCounts","primvars:displayColor","primvars:st","normals",
+            "subdivisionScheme","sourceName","xformOp:translate","xformOp:rotateXYZ","xformOp:scale","xformOpOrder","visibility","extent","orientation","doubleSided"];
+        if (!supported.Contains(name) || !self.take("=")) { return "unsupported property "+name; }
+        const node=self.prims.Get(p);
+        if (node.keys.Contains(name)) { return "repeated property "+name; }
+        if (self.at>=self.tokens.Len()) { return "missing value for "+name; }
+        if (name=="xformOpOrder" && !self.is("[")) { return "expected token[] xformOpOrder"; }
+        if (name=="orientation" && self.tokens.Get(self.at).text!="rightHanded") { return "only rightHanded orientation supported"; }
+        if (name=="visibility" && self.tokens.Get(self.at).text!="inherited" && self.tokens.Get(self.at).text!="invisible") { return "invalid visibility token"; }
+        if (self.is("[")) { if (!self.block("[","]")) { return "unclosed array"; } }
+        else if (self.is("(")) { if (!self.block("(",")")) { return "unclosed tuple"; } }
+        else if (self.tokens.Get(self.at).kind=="word" || self.tokens.Get(self.at).kind=="str") { self.at+=1; }
+        else { return "expected static value"; }
+        if (self.is("(")) {
+            if (!self.take("(") || !self.take("interpolation") || !self.take("=") || self.word("str")=="" || !self.take(")")) {
+                return "unsupported property metadata";
+            }
+        }
+        const raw=text.text(); var prev="";
+        for k in first..self.at {
+            const tok=self.tokens.Get(k);
+            if (tok.kind=="asset" || tok.text==r#"{"# || tok.text==r#"}"#) { return "unsupported property value"; }
+            if (k>first && tok.text!="[" && tok.text!="]" && tok.text!="," && tok.text!=")" && prev!="(" && prev!="[") { raw.put(" "); }
+            if (tok.kind=="str") { raw.put(files.json_quote(tok.text)); } else { raw.put(tok.text); }
+            prev=tok.text;
+        }
+        node.keys.Push(name); node.values.Push(raw.str()); node.owners.Push(self.source);
+        return "";
+    }
+    fn read_prim(parent:string,depth:int32) -> string {
+        if (depth>64 || self.prims.Len()>=4096) { return "prim budget exceeded"; }
+        var kind="";
+        if (self.take("def")) {
+            kind=self.word("word");
+            if (kind!="Mesh" && kind!="Xform" && kind!="Scope") { return "unsupported definition "+kind; }
+        } else if (!self.take("over")) { return "expected def or over"; }
+        const name=self.word("str");
+        if (name=="" || name.Contains("/") || name.Contains(" ") || name.Contains(".")) { return "invalid prim name"; }
+        const path=parent+"/"+name;
+        if (self.ids.Has(path)) { return "repeated prim "+path; }
+        const node=prim(name,path,parent,kind,self.source);
+        if (self.take("(")) {
+            if (!self.take("active") || !self.take("=")) { return "only active prim metadata supported"; }
+            node.active=self.word("word");
+            if ((node.active!="true" && node.active!="false") || !self.take(")")) { return "expected boolean active"; }
+        }
+        if (!self.take(r#"{"#)) { return "expected body for "+path; }
+        const id=self.prims.Len(); self.ids.Set(path,id); self.prims.Push(node);
+        while (!self.take(r#"}"#)) {
+            if (self.at>=self.tokens.Len()) { return "unterminated prim "+path; }
+            var err="";
+            if (self.is("def") || self.is("over")) { err=self.read_prim(path,depth+1); }
+            else { err=self.attribute(id); }
+            if (err!="") { return err; }
+        }
+        return "";
+    }
+    pub fn parse(s:string) -> string {
+        if (s.Trim().Split("\n").Get(0).Trim()!="#usda 1.0") { return "expected USDA 1.0"; }
+        const scan=usd.scan_usda(s,true); if (!scan.ok) { return scan.error; }
+        self.tokens=scan.toks;
+        if (self.take("(")) { const bad=self.metadata(); if (bad!="") { return bad; } }
+        while (self.at<self.tokens.Len()) {
+            const bad=self.read_prim("",0); if (bad!="") { return bad; }
+        }
+        self.tokens.Clear(); return "";
+    }
+}
+pub fn layer(source:string) -> Layer {
+    return new Layer {source:source,scale:0,up:"",root:"",links:List.New(),prims:List.New(),ids:Map.New(),tokens:List.New(),at:0};
+}

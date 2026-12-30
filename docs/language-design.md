@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[USDA layer resolution](exchange-import.md#static-usda-layers) stays in the asset loader. A script can edit a frozen copy without resolving file dependencies during evaluation.
+
 [Animated arrays](scene-timeline.md#animated-prop-arrays) run after the parent pose is solved. A distribution owns local placements, falloff masks act in stack order, and one shared affine evaluator feeds both the desktop GPU palette and cast samples.
 
 [Prop scripts](scene-timeline.md#shared-prop-assets) retain their own units. Motion converts geometry to actor units before applying the scene pose. Cast delivery stores shared geometry in metres and instance placements in the scene clock's samples.

@@ -10,6 +10,7 @@
 | 毛发造型 | [绘制头皮密度并调整修改器顺序](docs/agent.md#scalp-grooming)，导出继承头皮权重的发束网格。 |
 | 服装与装备 | [更换衣料网格](docs/equip-events.md#garment-meshes)，设置[装备挂点事件](docs/equip-events.md)并[烘焙衣料](docs/agent.md#mesh-cloth)。次级运动支持[控制网格碰撞](docs/cloth-tri-ccd.md#animated-cloth)和[蒙皮表面连续碰撞](docs/cloth-tri-ccd.md#skinned-garment-pass)。 |
 | 多角色动画 | [同时播放和点选角色](docs/scene-timeline.md#editing-one-actor)，[编辑约束图](docs/scene-constraints.md#desktop-graph-editor)、[连接属性](docs/scene-constraints.md#scalar-connections)并[烘焙关键帧](docs/scene-constraints.md#bake-an-editable-take)。 |
+| 场景合成 | [调整静态 USDA 子层顺序或静音](docs/exchange-import.md#static-usda-layers)，另存分层会话或可编辑网格。 |
 | 道具摆放 | [复用道具网格](docs/scene-timeline.md#shared-prop-assets)，制作[动态阵列](docs/scene-timeline.md#animated-prop-arrays)，也可让角色交接手持物件。 |
 | 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
 | 关卡地编 | 可用 `feet(6)+inches(8)` [混合输入英尺与英寸](docs/spec.md#2-files-units-and-coordinates)。用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点连通性](docs/game-assets.md#walk-paths)。 |

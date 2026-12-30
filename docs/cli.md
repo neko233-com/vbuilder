@@ -885,6 +885,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 |---|---|
 | `delivery model FILE.json [--path static\|projected_texture\|skinned\|animated] [--format FORMAT]` | Validate unified `vbuilder.delivery.model/1`, print canonical digest, project one export path, or print per-format loss report. |
 | `delivery losses fbx [--json]` | Report skeletal FBX writer capabilities/losses: top-level `fields`/`retained`/`lost`/`unsupported` plus full `skeletal_fbx` (`vbuilder.fbx.loss/1`); preserves legacy `features`/`conditional`. MCP `fbx_losses` returns the same `vbuilder.fbx.loss/1` report. |
+| `assets layers FILE [--order JSON] [--mute JSON] [-o NEW]` | [Compose a static stage](exchange-import.md#static-usda-layers), inspect winning attributes and save a new session, flat USDA or editable script. |
 | `assets capabilities` | Print the ExchangeImport capability matrix for FBX/DAE/USDA/OBJ/STL/PLY/GLB/glTF. |
 | `assets import FILE [--format FMT] [-o NEW.glb]` | Import static ASCII DAE/USDA/FBX (or delegated OBJ/STL/PLY/GLB/glTF), report tier/units/parts/normals/losses; optionally write static GLB. |
 | `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |

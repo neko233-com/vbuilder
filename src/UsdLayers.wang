@@ -1,0 +1,263 @@
+// Static USDA layer stack. Resolution walks the root first, then each
+// sublayer subtree from strongest to weakest. Edits live in a new session.
+import "UsdSyntax.wang" as syntax;
+import "ExchangeImport.wang" as usd;
+import "GameFormats.wang" as text;
+import "Core.wang" as c;
+import "Rig.wang" as rig;
+import "FsUtil.wang" as files;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+import "AgentPublish.wang" as publish;
+import "MeshSnapshot.wang" as snap;
+import "Script.wang" as script;
+
+fn names(items:List<string>) -> json {
+    const out=Json.Array(); for item in items { Json.Push(out,Json.FromString(item)); } return out;
+}
+
+pub class Stage {
+    path:string; dir:string; root:string; order:List<string>; muted:List<string>;
+    files_in:List<string>; hashes:List<string>; source_hash:string; size:int64;
+    up:string; scale:float64; default_prim:string; ids:Map<string,int32>; nodes:List<syntax.Prim>;
+    flat:string; parts:List<c.Mesh>; geometry:List<int32>; error:string; report:json;
+
+    pub fn recipe() -> json {
+        const q=Json.Object(); Json.Set(q,"schema",Json.FromString("vbuilder.usd-layers/1"));
+        Json.Set(q,"root",Json.FromString(self.root)); Json.Set(q,"order",names(self.order)); Json.Set(q,"muted",names(self.muted));
+        return q;
+    }
+    pub fn edit(index:int32,action:string) -> json {
+        const out=Json.Object();
+        if (index<0 || index>=self.order.Len()) { return Json.Null(); }
+        const key=self.order.Get(index);
+        if (action=="mute") {
+            const set=Json.Array();
+            for item in self.muted { if (item!=key) { Json.Push(set,Json.FromString(item)); } }
+            if (!self.muted.Contains(key)) { Json.Push(set,Json.FromString(key)); }
+            Json.Set(out,"muted",set); Json.Set(out,"order",names(self.order)); return out;
+        }
+        var next=index;
+        if (action=="stronger") { next-=1; } else if (action=="weaker") { next+=1; }
+        if (next<0 || next>=self.order.Len() || next==index) { return Json.Null(); }
+        const order=Json.Array();
+        for k in 0..self.order.Len() {
+            var at=k; if (k==next) { at=index; } else if (k==index) { at=next; }
+            Json.Push(order,Json.FromString(self.order.Get(at)));
+        }
+        Json.Set(out,"muted",names(self.muted)); Json.Set(out,"order",order); return out;
+    }
+    pub fn current() -> bool {
+        if (self.source_hash!="") {
+            const rec=files.read_text_record(self.path); if (!rec.ok || Crypto.Sha256(rec.data)!=self.source_hash) { return false; }
+        }
+        for k in 0..self.files_in.Len() {
+            const row=files.read_text_record(self.dir+"/"+self.files_in.Get(k));
+            if (!row.ok || Crypto.Sha256(row.data)!=self.hashes.Get(k)) { return false; }
+        }
+        return true;
+    }
+    fn options(input:json,links:List<string>) -> string {
+        if (Json.Has(input,"order")) {
+            const values=Json.Get(input,"order");
+            if (Json.Type(values)!="array" || Json.Len(values)!=links.Len()) { return "order must list each direct sublayer once"; }
+            for i in 0..Json.Len(values) {
+                const key=j.text(values,j.at(i));
+                if (!links.Contains(key) || self.order.Contains(key)) { return "unknown or repeated sublayer in order"; }
+                self.order.Push(key);
+            }
+        } else { for item in links { self.order.Push(item); } }
+        if (Json.Has(input,"muted")) {
+            const values=Json.Get(input,"muted");
+            if (Json.Type(values)!="array") { return "muted must be an array"; }
+            for i in 0..Json.Len(values) {
+                const key=j.text(values,j.at(i));
+                if (!links.Contains(key) || self.muted.Contains(key)) { return "unknown or repeated muted sublayer"; }
+                self.muted.Push(key);
+            }
+        }
+        return "";
+    }
+    fn visit(rel:string,depth:int32,input:json) -> string {
+        if (depth>16 || self.files_in.Len()>=65) { return "USD layer stack exceeds depth or file budget"; }
+        if (self.files_in.Contains(rel)) { return "cyclic or repeated layer "+rel; }
+        const rec=files.read_text_record(self.dir+"/"+rel);
+        if (!rec.ok) { return "cannot open layer "+rel; }
+        self.size+=rec.data.AsBytes().Len() as int64;
+        if (self.size>33554432) { return "USD layer stack exceeds 32 MiB"; }
+        self.files_in.Push(rel); self.hashes.Push(Crypto.Sha256(rec.data));
+        const layer=syntax.layer(rel); const err=layer.parse(rec.data); if (err!="") { return rel+": "+err; }
+        if (depth==0) {
+            if (layer.up!="") { self.up=layer.up; }
+            if (layer.scale>0) { self.scale=layer.scale; }
+            self.default_prim=layer.root;
+            const why=self.options(input,layer.links); if (why!="") { return why; }
+        }
+        for k in 0..layer.prims.Len() {
+            const src=layer.prims.Get(k);
+            if (!self.ids.Has(src.path)) {
+                if (self.nodes.Len()>=4096) { return "too many composed prims"; }
+                self.ids.Set(src.path,self.nodes.Len());
+                self.nodes.Push(syntax.prim(src.name,src.path,src.parent,src.kind,src.origin));
+            }
+            const reason=self.nodes.Get(self.ids.Get(src.path)).merge(src);
+            if (reason!="") { return reason; }
+        }
+        var links=layer.links; if (depth==0) { links=self.order; }
+        const leaf=rel.Split("/").Last(); const prefix=rel.Substr(0,rel.Len()-leaf.Len());
+        for i in 0..links.Len() {
+            const link=links.Get(i); if (depth==0 && self.muted.Contains(link)) { continue; }
+            const failed=self.visit(prefix+link,depth+1,input); if (failed!="") { return failed; }
+        }
+        return "";
+    }
+
+    fn emit(index:int32,output:text.Text,owners:json) -> string {
+        const node=self.nodes.Get(index);
+        if (node.kind=="" || node.active=="false" || node.attribute("visibility").Contains("\"invisible\"")) { return ""; }
+        var parent=rig.mat_identity();
+        if (node.parent!="") { parent=self.nodes.Get(self.ids.Get(node.parent)).world; }
+        const err=node.matrix(parent); if (err!="") { return node.path+": "+err; }
+        if (node.kind=="Mesh") { self.geometry.Push(index); }
+        output.put("def "+node.kind+" "+files.json_quote(node.name)+"\n"+r#"{"#+"\n");
+        const row=Json.Object(); const attrs=Json.Object();
+        Json.Set(row,"path",Json.FromString(node.path)); Json.Set(row,"definition",Json.FromString(node.origin));
+        for k in 0..node.keys.Len() {
+            Json.Set(attrs,node.keys.Get(k),Json.FromString(node.owners.Get(k)));
+            output.put(node.values.Get(k)+"\n");
+        }
+        Json.Set(row,"attributes",attrs); Json.Push(owners,row);
+        for i in index+1..self.nodes.Len() {
+            if (self.nodes.Get(i).parent==node.path) {
+                const why=self.emit(i,output,owners); if (why!="") { return why; }
+            }
+        }
+        output.put(r#"}"#+"\n"); return "";
+    }
+
+    fn compose() -> string {
+        const out=text.text(); const owners=Json.Array();
+        out.put("#usda 1.0\n(\n upAxis = "+files.json_quote(self.up)+"\n metersPerUnit = "+ToString(self.scale)+"\n");
+        if (self.default_prim!="") { out.put(" defaultPrim = "+files.json_quote(self.default_prim)+"\n"); }
+        out.put(")\n");
+        for i in 0..self.nodes.Len() {
+            if (self.nodes.Get(i).parent!="") { continue; }
+            const err=self.emit(i,out,owners); if (err!="") { return err; }
+        }
+        self.flat=out.str(); Json.Set(self.report,"prims",owners);
+        if (self.geometry.Len()==0) { return ""; }
+        const result=usd.read_usda(self.flat); if (!result.ok) { return result.error; }
+        Json.Set(self.report,"mesh_import",result.report);
+        if (result.parts.Len()!=self.geometry.Len()) { return "composed mesh count changed"; }
+        for i in 0..self.geometry.Len() {
+            const m=result.parts.Get(i).clone(); const node=self.nodes.Get(self.geometry.Get(i));
+            for k in 0..m.vcount() {
+                const raw=c.vMul(m.pt(k),1.0/self.scale);
+                var pt=c.vMul(raw,1);
+                if (self.up=="Y") { pt=c.v3(raw.x,raw.z,-raw.y); }
+                const world=rig.mat_apply(node.world,pt);
+                if (!(Math.Abs(world.x)*self.scale<=1e9 && Math.Abs(world.y)*self.scale<=1e9 && Math.Abs(world.z)*self.scale<=1e9)) {
+                    return "USD transform exceeds model bounds";
+                }
+                if (self.up=="Y") { m.set_pt(k,c.vMul(c.v3(world.x,-world.z,world.y),self.scale)); }
+                else { m.set_pt(k,c.vMul(world,self.scale)); }
+            }
+            self.parts.Push(m);
+        }
+        return "";
+    }
+
+    pub fn load(path:string,options:json) -> string {
+        self.path=files.abs_path(path); self.dir=files.parent_of(self.path); self.root=self.path.Split("/").Last();
+        var input=Json.Object();
+        if (path.ToLower().EndsWith(".layers.json")) {
+            const rec=files.read_text_record(self.path);
+            if (!rec.ok || !j.object(rec.data)) { return "invalid USD layer session"; }
+            self.source_hash=Crypto.Sha256(rec.data); input=Json.Parse(rec.data);
+            if (j.fields(input,"schema root order muted")!="" || j.text(input,"schema")!="vbuilder.usd-layers/1") { return "expected vbuilder.usd-layers/1"; }
+            self.root=j.text(input,"root");
+        }
+        if (!syntax.relative(self.root) || self.root.Contains("/")) { return "choose a root USDA beside the session"; }
+        if (j.fields(options,"order muted")!="") { return "expected order and muted arrays"; }
+        for key in Json.Keys(options) { Json.Set(input,key,Json.Get(options,key)); }
+        const error=self.visit(self.root,0,input); if (error!="") { return error; }
+        const bad=self.compose(); if (bad!="") { return bad; }
+        Json.Set(self.report,"session",self.recipe()); Json.Set(self.report,"active_layers",names(self.files_in));
+        Json.Set(self.report,"sha256",names(self.hashes)); Json.Set(self.report,"up_axis",Json.FromString(self.up));
+        Json.Set(self.report,"meters_per_unit",Json.FromF64(self.scale));
+        const parts=Json.Array();
+        for m in self.parts {
+            const info=Json.Object(); const stats=c.compute_stats(m); Json.Set(info,"name",Json.FromString(m.name));
+            Json.Set(info,"triangles",j.idx(m.tcount())); Json.Set(info,"vertices",j.idx(m.vcount()));
+            Json.Set(info,"min_m",j.xyz(c.v3(stats.minx,stats.miny,stats.minz))); Json.Set(info,"max_m",j.xyz(c.v3(stats.maxx,stats.maxy,stats.maxz)));
+            Json.Set(info,"color",j.xyz(c.v3(m.r,m.g,m.b))); Json.Push(parts,info);
+        }
+        Json.Set(self.report,"parts",parts); Json.Set(self.report,"ok",Json.FromBool(true));
+        return "";
+    }
+
+    pub fn source() -> string {
+        if (self.parts.Len()==0) { return ""; }
+        const lines:List<string> = List.New(); lines.Push("units(\"m\")");
+        const seen:Map<string,bool> = Map.New();
+        for m in self.parts {
+            if (!snap.allowed_name(m.name)) { return ""; }
+            const data=snap.encode(m,1); if (data=="") { return ""; }
+            const id=Crypto.Sha256Hex(data);
+            lines.Push("part "+files.json_quote(m.name)+" = mesh_snapshot("+files.json_quote(id)+")");
+            if (!seen.Has(id)) { seen.Set(id,true); lines.Push("#@vmesh1 "+id+" "+data); }
+        }
+        const src=snap.assemble(lines); const scene=script.eval_script(src,true);
+        if (!scene.ok || scene.parts.Len()!=self.parts.Len()) { return ""; }
+        for i in 0..scene.parts.Len() {
+            if (snap.encode(scene.parts.Get(i),1)!=snap.encode(self.parts.Get(i),1)) { return ""; }
+        }
+        return src;
+    }
+    pub fn save(dest:string) -> string {
+        if (self.error!="") { return self.error; }
+        if (dest=="" || files.exists(dest)) { return "choose a new output"; }
+        var body="";
+        if (dest.ToLower().EndsWith(".layers.json")) {
+            if (files.parent_of(files.abs_path(dest))!=self.dir) { return "save the session beside the root USDA"; }
+            body=Json.Pretty(self.recipe())+"\n";
+        } else if (dest.ToLower().EndsWith(".usda")) { body=self.flat; }
+        else if (dest.ToLower().EndsWith(".vbuilder")) {
+            body=self.source(); if (body=="") { return "cannot create a replayable mesh scene"; }
+        } else { return "choose .layers.json, .usda or .vbuilder"; }
+        if (!self.current()) { return "USD layers changed on disk"; }
+        files.ensure_parent(dest);
+        if (!publish.write_new(dest,body)) { return "cannot publish USD output"; }
+        Json.Set(self.report,"output",Json.FromString(dest)); Json.Set(self.report,"output_sha256",Json.FromString(Crypto.Sha256(body)));
+        return "";
+    }
+}
+
+pub fn open(path:string,options:json) -> Stage {
+    const out=new Stage {path:"",dir:"",root:"",order:List.New(),muted:List.New(),files_in:List.New(),hashes:List.New(),source_hash:"",
+        size:0,up:"Y",scale:0.01,default_prim:"",ids:Map.New(),nodes:List.New(),flat:"",parts:List.New(),geometry:List.New(),
+        error:"",report:Json.Parse(r#"{"schema":"vbuilder.usd-composition/1","ok":false}"#)};
+    out.error=out.load(path,options); return out;
+}
+fn fail(reason:string) -> json {
+    const out=Json.Parse(r#"{"schema":"vbuilder.usd-composition/1","ok":false,"code":"E_USD_LAYER"}"#);
+    Json.Set(out,"error",Json.FromString(reason)); return out;
+}
+pub fn command(args:List<string>) -> json {
+    if (args.Len()<2 || args.Get(1).StartsWith("-")) { return fail("expected assets layers FILE"); }
+    const options=Json.Object(); var dest=""; var i=2;
+    while (i<args.Len()) {
+        const key=args.Get(i); i+=1;
+        if (key=="--json") { continue; }
+        if (i>=args.Len()) { return fail("missing value for "+key); }
+        const data=args.Get(i); i+=1;
+        if (key=="-o" && dest=="" && data!="") { dest=data; continue; }
+        var field=""; if (key=="--order") { field="order"; } else if (key=="--mute") { field="muted"; }
+        if (field=="" || Json.Has(options,field) || !guard.valid(data) || Json.Type(Json.Parse(data))!="array") { return fail("invalid option "+key); }
+        Json.Set(options,field,Json.Parse(data));
+    }
+    const stage=open(args.Get(1),options);
+    if (stage.error!="") { return fail(stage.error); }
+    if (dest!="") { const why=stage.save(dest); if (why!="") { return fail(why); } }
+    return stage.report;
+}
