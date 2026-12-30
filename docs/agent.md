@@ -672,3 +672,28 @@ Use a unique `name`, `op: "model.gas"` and a `settings` object. The cubic Z-up b
 The solver stores positive face velocities and uses trilinear semi-Lagrangian transport, local combustion and Jacobi pressure projection in a uniform closed domain. Transport limits each backward displacement to 0.95 cells per axis. Check `max_face_courant` and reduce `dt` for fast jets. The field is an artistic approximation with numerical diffusion, static voxel obstacles and relative temperature. It has no adaptive grids or chemical kinetics. Limits are 600 million cell passes and 2,097,152 stored voxels across samples. For the comparison scope see [Bifrost smoke and combustion](https://help.autodesk.com/cloudhelp/ENU/Bifrost-Common/files/simulate-dynamic-effects/Bifrost_Common_simulate_dynamic_effects_create_aero_and_combustion_simulations_html.html).
 
 **Engine sampling**. Read the new `.volume.json` and adjacent PNG as linear data with sRGB conversion and mip generation disabled. The descriptor records the file and decoded pixel SHA-256 values, per-frame seconds, grid size and origin. For cell (x,y,z) use tile `first_tile+z`, column `tile % columns`, row `floor(tile / columns)`. Multiply each tile coordinate by `grid` and add x rightward and y downward from the upper left. Multiply normalized RGB by the three `scale` values for smoke, heat and fuel. Sample at texel centers and interpolate within the same tile before blending slices and frames. Alpha is 255 for used texels. The atlas carries scalar samples. GLB carries the selected surface.
+
+## Material graph editing
+
+Run `agent graph examples/lacquer.material.json --json` to inspect a graph up to 1 MiB.
+The response contains `revision_sha256` and a `vbuilder.material-edit/1` result
+with the editable `graph`, sampled `outputs` and a `compiled` node summary.
+Pass `--plan edits.json` to preview up to 64 ordered edits. MCP accepts
+the same inline `plan` without an output. For example,
+
+```json
+{"ops":[
+  {"op":"values","id":"coat","values":{"amount":0.375}},
+  {"op":"instance","id":"trim","group":"finish","values":{"wear":0.8}},
+  {"op":"wire","from":"trim","from_socket":"matte","to":"out","to_socket":"roughness"}
+],"inputs":{"uv":[0.25,0.75]}}
+```
+
+`values` replaces the instance overrides. A destination-only `wire` disconnects
+that input. `{"op":"group","id":"shell","nodes":["coat","edge"]}` wraps selected
+nodes. `define` takes a complete [group definition](material-graph.md#groups)
+under `definition` and replaces any existing definition of the same name.
+`{"op":"flatten"}` expands the groups permanently in the result.
+Every step must compile. Add `--expect-source SHA -o NEW.material.json`
+to publish a new file locally. Use the returned graph in `material.bake_pbr`,
+`agent texture` or a look override.

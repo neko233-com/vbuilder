@@ -6,6 +6,7 @@ Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LS
 
 | Task | Workflow |
 | --- | --- |
+| Shade assets | [Group material nodes](docs/material-graph.md#groups), reuse finishes with instance values and bake PBR factors or textures. |
 | Model and texture | [Loft profiles](docs/agent.md#profile-loft) for cuffs or trim, [group UV charts](docs/uv-tools.md#uv-锁定组) and [bake UDIM tiles](docs/texture-tools.md#udim). |
 | Rig a character | [Map joint axes](docs/cli.md#joint-mapping), build [modular controls](docs/agent.md#modular-control-rigs) and pin hands and feet with [Body IK](docs/agent.md#whole-body-ik). |
 | Deform the mesh | Paint [weight layers and masks](docs/agent.md#weight-layers), mix [dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), apply [Delta Mush](docs/agent.md#delta-mush) and key [in-between shapes](docs/morph.md#in-between-shapes). See [GPU parity checks](docs/gpu-audit.md). |

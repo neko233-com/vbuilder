@@ -320,3 +320,5 @@ Use `agent spec` → `result.requests` for allowed query fields. [Scene measurem
 For cancellable exports use `project build ... --job ID`; query `project progress OUT_DIR ID`. Cancellation is a request, not a rollback claim. Only a canceled checkpoint with unchanged inputs can be continued under a fresh ID. Keep destructive model edits separate from [proxy following](../../docs/surface-bind.md) and [geometry diagnostics](../../docs/geometry.md).
 
 For [nested scenes](../../docs/scene-timeline.md#scene-references), inspect `timeline scene compose SHOT.timeline.json --json` before editing. Check `expect` values in ordered overrides, save beside the source and use `--flatten` only for a detached timeline.
+
+Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.

@@ -557,3 +557,5 @@ Scene parenting is authoring metadata: scene edits transform rest vertices and p
 Job IDs are operational, not script inputs: a canceled batch may be continued only against its original plan. A scene locator belongs to a part; it is not a triangle or a new primitive. Static proxy samples (`surfaceBindings`) and `faceAttributes` carry topology fingerprints. View registration groups annotated points without giving generated views evidence weight.
 
 [Scene composition](scene-timeline.md#scene-references) resolves relative timelines, namespaces and instance edits before binding actors. It shares project data and leaves pipe evaluation unchanged.
+
+[Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.

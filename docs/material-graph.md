@@ -42,3 +42,16 @@
 4. 描边：若 `ndotv < outline_width`，`outline:true` 且最终 `color = outline_color`（覆盖前面的着色结果）。
 
 输出 `ok/error/schema/slot/slot_matched/bands/band/band_value/face_shadow_mask/face_lit/shadow_weight/hair_weight/outline/base_color/color/color_srgb/outline_color/engine/engine_properties`；输入越界、未知字段、槽名非法或 `compile_cel` 参数错误返回 `ok:false` 与 `error`。`tests/texture_uv_advanced.test.wang` 覆盖色阶、阴影色、发丝高光、描边、局部槽覆盖、引擎属性以及材质图 `cel_bands/face_shadow_mask/hair_highlight/outline_width` 输出到 `to_material_fields` 的求值；桌面材质编辑器不在该模块 API 范围内。
+
+## Groups
+
+[清漆实例](../examples/lacquer.material.json)里，`lacquer` 引用 `finish`，面漆和边缘共享定义，但磨损值不同。打开模型、选中部件，在 **Nodes → Open graph** 打开该文件。选中实例后，**Group values** 修改当前实例的输入，**Definition** 修改共享定义，**New instance** 按组名新增实例。按住 Shift 点击多个节点，再选 **Group nodes**，跨边界连线会自动变成组端口。同一个输出的多条线共享端口。不可选中最终输出，分组后必须仍是无环图。
+
+**Graph JSON** 可以直接修改完整文档。用 **Save graph** 保存可编辑副本，**Flatten graph** 展开所有实例。修改可撤销和重做。**Bake PBR** 写入当前部件的材质参数，**Bake PNG** 使用 UV 逐纹素计算选定通道。
+
+- 根级 `groups` 最多包含 32 个定义。每个定义包含唯一的 `id`、`nodes`、可选的 `connections`、可选的 `inputs` 和至少一个 `outputs`。输入和输出各最多 24 个。
+- 输入声明使用 `{"name":"wear","default":0.25}`，默认值可以是 −1000 到 1000 的标量或 0 到 1 的线性 RGB 三元组。内部连线使用 `"from":"inputs","from_socket":"wear"`。输出声明使用 `{"name":"rough","node":"fade","socket":"value"}`。带组图中的节点 ID 不能是 `inputs`，节点 ID、组名和端口名不能带点号或方括号。
+- 实例使用 `{"id":"coat","type":"group","group":"lacquer","values":{"amount":0.375}}`。已连接的端口取连线的值，断线后优先使用实例值，最后才取定义默认值。默认值和实例值的类型必须一致。
+- 图最多嵌套 8 层，共 128 个实例，展开后最多 64 个计算节点和 256 条连线。递归定义、未使用的错误定义、重名、重复接线和未知端口都会报错。展开放在像素采样之前，组由已有节点组成，不加载外部渲染器代码。
+
+见 [Agent 操作示例](agent.md#material-graph-editing)。

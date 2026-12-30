@@ -967,3 +967,5 @@ variant starts a new segment even in projects with only costume tracks. See
 Run `studio ops --json` or `studio ops query <term>` to discover these operations through the unified registry; they are also exposed as `cli` and `menu` channels in `vbuilder.operations/1`.
 
 Use `timeline scene compose SHOT.timeline.json [--overrides FILE.json] [-o NEW.timeline.json] [--flatten] --json` to inspect, edit or flatten [nested scene references](scene-timeline.md#scene-references).
+
+Use `vbuilder-cli agent graph FILE.material.json [--plan EDIT.json] [--expect-source SHA -o NEW.material.json] --json` to [edit and inspect shared materials](agent.md#material-graph-editing).
