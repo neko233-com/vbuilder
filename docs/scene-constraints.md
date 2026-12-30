@@ -8,7 +8,7 @@ headless Wang and does not depend on the GUI.
 ## Desktop graph editor
 
 Open a multi-object timeline in Motion, save any actor edits with **Save scene**,
-then open **Constraints**. Add a copy, follow, aim, parent or limit link. Rows
+then open **Constraints**. Add a copy, follow, aim, parent, limit or scalar connection. Rows
 show source, operation and target in evaluation order. Click a row to inspect it
 and use the wheel to move through longer graphs. **Up** and **Down** change
 execution order. **Undo** and **Redo** also cover deletes and graph loads.
@@ -28,6 +28,34 @@ creates a separate editable timeline. Reopen it in Motion to edit the keys or
 export an actor. The source scene and binding must still match the open revision.
 The graph and baked scene are independent files. Save the graph to retain its
 editable links. The preview has the [same limits as baking](#bake-an-editable-take).
+
+## Scalar connections
+
+Choose **Connect**. Set the source and target nodes, then enter one input and one
+output channel. An object or bone exposes `tx ty tz rx ry rz sx sy sz`. Objects
+also expose `attr.NAME`, and lights expose `intensity`. For example, key
+`"attributes":{"grip":[[0,0],[1,1]]}` on the actor in the scene. The following
+links animate a lever and a light from that control.
+
+```json
+{"schema":"vbuilder.scene-constraints/1","constraints":[
+  {"id":"lever","type":"connect","source":"hero","input":"attr.grip","target":"handle","output":"rz","remap":[[0,0],[0.5,0.75],[1,1]],"gain":80},
+  {"id":"lamp","type":"connect","source":"handle","input":"rz","target":"lamp","output":"intensity","gain":2,"bias":1}
+]}
+```
+
+The optional `remap` is a piecewise linear curve with 2–256 strictly increasing
+input values. Outside the curve the end values hold. Multiply the result by
+`gain` (default 1), add `bias` (default 0) and blend numerically by `weight`.
+The output must stay within ±1e9, or 0–1e6 for lights. A new named output starts
+at zero. Read a keyed attribute or the output of an earlier row. An input typo
+fails validation. Use an explicit transform channel to drive a joint.
+
+Bake writes sampled object attributes and light intensity keys, then reads back
+every sample. Cast delivery carries the values on each visible object in the
+manifest. Engine scripts can use them for gameplay cues. Connections handle
+scalar scene data only. Materials, renderer internals and arbitrary code are
+outside this graph.
 
 ## Graph schema (`vbuilder.scene-constraints/1`)
 
@@ -61,6 +89,7 @@ whole frames within the timeline, default `0..frames`).
 
 | Type | Extra fields | Written channels |
 |---|---|---|
+| `connect` | `input`, `output`, optional `gain`, `bias`, `remap` | one scalar output |
 | `copy_transform` | `channels` (default all 9), `space` (`world` default / `local`), `offset` (source-local XYZ) | `channels` |
 | `aim` | `offset` (source-local aim target offset), `forward` (default `[0,1,0]`), `up` (default `[0,0,1]`) | `rx, ry, rz` |
 | `follow` | `offset` (source-local XYZ), `aim` (bool, default false), `forward`, `up` | `tx, ty, tz` plus `rx, ry, rz` when `aim` is true |
@@ -97,13 +126,12 @@ with `PoseMath.euler`.
    `checksum`; top-level `frames_checked`, `constraints_checked`,
    `worst_residual`, `checksum`, `conflicts`, `cycles`, `ok`, `error`.
 
-Weight blending is linear per channel (rotation uses the shortest Euler
-representative). For source-driven constraints the per-frame residual is
+Weight blending is linear per channel. Transform constraints use the nearest Euler representative. Scalar connections preserve unwrapped angles. For source-driven constraints the per-frame residual is
 `(1 - weight) * ||desired - current||` over the written channels; for `limit`
 it is `||clamped - current|| * weight`. `worst_residual` is the maximum across
 all sampled frames and constraints. The deterministic `checksum` is an additive
 weighted sum of absolute node channel values with a per-frame factor
-`1 + (frame % 97) * 0.001`, plus per-frame residual and time / `(frame + 1)`;
+`1 + (frame % 97) * 0.001`, plus per-frame residual and time multiplied by `(frame + 1)`.
 the top-level value is the sum over sampled frame checksums.
 
 The per-frame `camera` object carries `active`, `id`, `frame`, `time`,

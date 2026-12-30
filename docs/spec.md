@@ -10,6 +10,8 @@ Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `b
 
 `timeline scene replace-take` produces a fresh `vbuilder.timeline/1` with the selected motion channels replaced. The `vbuilder.scene-timeline/1` result includes `ok`, `op`, `actor` and `output` on success or `ok` and `error` on failure.
 
+Object `attributes` map names to linear `[seconds,value]` tracks. [Scalar connections](scene-constraints.md#scalar-connections) use `type:"connect"` with `input`, `output`, optional `remap`, `gain` and `bias`. Scene samples include named values under `attributes`. Constraint reports include the evaluated `intensity` on lights.
+
 The desktop [constraint graph](scene-constraints.md#desktop-graph-editor) uses `vbuilder.scene-constraints/1`. The shared validator rejects non-string node references, malformed XYZ vectors and non-boolean follow aim flags before solving.
 
 In [multi-object takes](scene-timeline.md), `transform.keys` accepts 4, 7 or 10 columns. Each row gives seconds, XYZ position, optional XYZ Euler degrees and optional XYZ scale in (0,100000]. Missing scale uses the track default. Linear `camera.target_keys` rows contain seconds and world XYZ and exclude `camera.follow`. Times must ascend on whole frames. Range reports add `frames[].camera_binding`. A successful [constraint bake](scene-constraints.md#bake-an-editable-take) adds `baked_timeline` to the constraint report.

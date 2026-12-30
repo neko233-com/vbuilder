@@ -908,7 +908,7 @@ Graph JSON saved by [Motion > Constraints](scene-constraints.md#desktop-graph-ed
 
 `vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M | --bake NEW.timeline.json]`
 evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim`, `follow`,
-`limit`, `parent`) over the same MultiTake with channel conflict/cycle detection, and
+`limit`, `parent`, [`connect`](scene-constraints.md#scalar-connections)) over the same MultiTake with channel conflict/cycle detection, and
 compares desktop vs engine camera frames via `vbuilder.camera-frame-delta/1`. See
 [scene constraints](scene-constraints.md). For [editable keys](scene-constraints.md#bake-an-editable-take), use `--bake` on the entire take at step 1. The command verifies the copy before writing and returns its path in `baked_timeline`.
 

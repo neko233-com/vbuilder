@@ -516,6 +516,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Authoring data versus pipe operations
 
+[Scalar connections](scene-constraints.md#scalar-connections) use typed scene channels. Earlier rows can feed later rows. Inputs must resolve, and named outputs initialize to zero unless the object has a keyed value.
+
 [Constraint baking](scene-constraints.md#bake-an-editable-take) writes another timeline. Transform scale channels and camera targets follow its rational frame clock. Baking has no effect on pipe evaluation or rest vertices.
 
 [Walk paths](game-assets.md#walk-paths) derive from collision boxes in layout coordinates before the exporter changes axes or scales distances. The desktop invalidates its graph with the scene generation.

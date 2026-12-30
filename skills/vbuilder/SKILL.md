@@ -15,6 +15,8 @@ For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu
 
 Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors. For a scene with [linked projects](../../docs/scene-timeline.md#linked-projects), omit `--rig` and save in the scene directory. Inspect `viewport_gpu.scene_actors` for the active window. Otherwise supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
 
+Use [`connect`](../../docs/scene-constraints.md#scalar-connections) for a single transform channel, `attr.NAME` or light intensity. Check the baked values on the scene clock.
+
 Motion > Constraints can load or save graph JSON. Check the source revision before previewing and save the graph separately to preserve editable links. Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 
 Check [walk paths](../../docs/game-assets.md#walk-paths) in the combined level export. Compare `walk.nodes[i].island` across spawn destinations and inspect `walk.issues` before engine navigation baking.

@@ -1,5 +1,7 @@
 # Multi-object scene timeline and camera linkage
 
+Each object can carry up to 64 scalar tracks in `attributes`. Each name uses 1–48 letters, digits, underscores or hyphens. Values are linear `[seconds,value]` keys on strictly increasing whole frames. End values hold. For example, `"attributes":{"charge":[[0,0],[1,1]]}` reaches 0.5 after half a second. [Connect](scene-constraints.md#scalar-connections) routes these values across objects. Actor replacement preserves scene attributes and cast manifests include them with the visible object samples.
+
 `vbuilder.timeline/1` can now carry controller-space switches, parented objects and
 camera cuts on the same rational clock as its actor/prop/light tracks. The evaluator
 (`Timeline.MultiTake`, `SceneTimeline`) is shared by the desktop transport, the headless
