@@ -482,6 +482,8 @@ UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates ar
 
 A [shape channel](morph.md#in-between-shapes) drives dependent envelopes before distributing its weight across adjacent in-between meshes. Delivery samples the distributed weights into standard morph animation.
 
+[Mesh cloth](agent.md#mesh-cloth) is an offline solve on the sampled skinned surface. The binding stores the inverse-skinned displacement as morphs. The active take owns the weights and the project owns the recipe and edit guards. This keeps playback independent of the physics device.
+
 [Delta Mush](agent.md#delta-mush) runs after shape mixing and skinning. Neighbour lists and rest detail belong to the sampled actor generation. Its GLB corrective targets are derived on an export copy.
 
 The [dual quaternion blend field](agent.md#dual-quaternion-skinning) belongs to the binding. Deformation follows morph evaluation. Each vertex aligns quaternion signs against its strongest influence, then interpolates linear and rigid positions. GLB delivery solves additive offsets in bind space and verifies the exported positions against the source motion.

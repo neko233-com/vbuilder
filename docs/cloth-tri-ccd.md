@@ -8,6 +8,10 @@ triangle-triangle contact, and how do we separate the involved vertices?*
 Units are metres / seconds / Z up. The standalone `cloth-tri-ccd` command and the
 desktop and CLI secondary motion solver use the same CPU contact calculation.
 
+## Indexed garments
+
+[`cloth.bake`](agent.md#mesh-cloth) couples a finite-radius shell to the XPBD solver. The GPU screens padded swept bounds. The CPU checks vertex-face and edge-edge distances, including grazing features with slowly converging time steps. A second pass measures unresolved contact on the linear segment between output samples. The standalone zero-thickness command below remains independent.
+
 ## Animated cloth
 
 With `self_contact` enabled, `anim dynamics` triangulates the simulated cape,

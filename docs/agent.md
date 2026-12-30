@@ -181,6 +181,43 @@ Pass the preview's `result.plan_sha256` to `agent apply --expect-plan SHA` to pi
 
 In UV mode, `context.uv` reports zero-based island selection (−1 for none), chart count, grid, seam display, nudge step and fit rectangle. Convert UV to pixels as `x + (u-origin[0])*size/span`, `y + size - (v-origin[1])*size/span`. The selected island is usable in `uv.transform` only after rechecking the same part and revision. In Rig, `context.rig` reports binding, joint count when bound, preview mode and current bone, pose selection or IK handles. Target roles `uv`, `bone`, `ik` and `command` augment the control list. None of these snapshots commits a timeline.
 
+## Mesh cloth
+
+Select an existing bound garment in an editable take. Open **Motion → Shape editor → Cloth**.
+Use **Pin selection** for the active vertex selection or enter **Pin IDs** directly.
+**Colliders** takes an array of other part names. **Cloth settings** edits the complete
+JSON object. **Bake cloth** runs the simulation synchronously and stores the settings with
+the new targets. Undo and redo cover the bake. Save a character project to keep it.
+
+```json
+{"op":"cloth.bake","part":"cape","settings":{"pins":[0,1],"body":["torso","belt"],"radius_m":0.002,"body_radius_m":0.001,"friction":0.25,"substeps":4,"iterations":10,"passes":4,"self_contact":true,"strict":true}}
+```
+
+- Use a nondegenerate indexed mesh with manifold edges. Open borders are supported by the solver.
+  Normal project topology checks still apply. Split long shots at fixed socket intervals.
+  Limits are 512 frame intervals, two million garment vertex-intervals, 100,000 vertices,
+  200,000 garment faces, 200,000 combined collider faces and 512 total binding targets.
+- `radius_m` (0.00001–0.1, default 0.002), `friction` (0–1, default 0.25) and
+  `mobility` (0–1, default 1) take one number or one per source vertex. Zero mobility
+  and explicit pins follow the animated surface. `body_radius_m` adds 0–0.1 m of clearance.
+- `gravity` defaults to 9.81 m/s² down Z, `wind` to [0,0,0] m/s, `damping` to 1.4 and
+  `follow` to 0. Stretch and bend compliance default to 1e-7 and 0.0002. Increase
+  `substeps` (1–16, default 2), `iterations` (1–64, default 8) and contact `passes`
+  (1–16, default 4) for difficult folds. Loops return to the authored pose over the final 15%.
+- Self-contact and strict checks default on. Both `substep_contacts` and `frame_contacts`
+  report broad phase, CPU retries, residuals and crossings. Strict mode rejects crossings or
+  residual depth above 1 µm. Use `strict:false` for diagnostics. GPU screening depends on
+  the workload and device. XPBD, continuous contact response and inverse skinning run on CPU.
+  Linear sweeps between samples do not guarantee clearance on nonlinear engine interpolation.
+- Inspect `parts[].cloth_bake`. Rerun without `settings` to reuse the recipe after changing
+  animation or skinning. A supplied object replaces the settings. The solver writes ordinary
+  `vb_fabric_` shape tracks. `agent bake` checks all GLB samples even with a larger step.
+  Keep Delta Mush off the simulated part. Colliders may use it.
+- `{"op":"cloth.clear","part":"cape"}` removes a verified bake. Both clear and rebake
+  check shape and key digests on a 1e-9 model-unit displacement grid.
+  `{"op":"cloth.detach","part":"cape"}` drops the receipt while preserving edits.
+  Rename or remove detached targets before reusing their reserved names.
+
 ## Delta Mush
 
 To smooth an elbow or shoulder, open an editable take in **Motion → Shape editor → Delta Mush**.

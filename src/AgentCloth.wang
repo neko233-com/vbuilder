@@ -1,0 +1,219 @@
+// Bake one existing garment in the active take. The binding stores ordinary
+// editable shape deltas. A per-project receipt identifies the exact rows
+// owned by this bake so subsequent simulation cannot erase hand edits.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "AgentDoc.wang" as doc;
+import "AgentMesh.wang" as mesh;
+import "MeshFabric.wang" as fabric;
+import "LookDevice.wang" as device;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+import "Binding.wang" as binding;
+import "Morph.wang" as morph;
+import "StudioPacks.wang" as packs;
+import "Timeline.wang" as tl;
+
+fn add_key(keys:json,frame:int32,v:int32) {
+    const pair=Json.Array(); Json.Push(pair,j.idx(frame)); Json.Push(pair,j.idx(v)); Json.Push(keys,pair);
+}
+fn key(part:string,name:string,f:int32,n:int32) -> json {
+    const row=Json.Object(); const keys=Json.Array();
+    Json.Set(row,"part",Json.FromString(part)); Json.Set(row,"name",Json.FromString(name));
+    if (f>0) { add_key(keys,f-1,0); } add_key(keys,f,1); if (f<n) { add_key(keys,f+1,0); }
+    Json.Set(row,"keys",keys); Json.Set(row,"curve",Json.FromString("linear")); return row;
+}
+fn digest(target:morph.Target,row:json) -> string {
+    // Native decimal readback may differ by one ULP. Snap deltas when
+    // creating them, then hash the same integer grid after a round trip.
+    const data=target.header(); const offsets=Json.Array();
+    if (target.has_mask()) { Json.Set(data,"mask",target.mask_record()); }
+    for i in 0..target.ids.Len() {
+        const p=target.offsets.Get(i); Json.Push(offsets,j.idx(target.ids.Get(i)));
+        Json.Push(offsets,Json.FromI64(Math.Round(p.x*1e9) as int64));
+        Json.Push(offsets,Json.FromI64(Math.Round(p.y*1e9) as int64));
+        Json.Push(offsets,Json.FromI64(Math.Round(p.z*1e9) as int64));
+    }
+    Json.Set(data,"deltas",offsets);
+    return Crypto.Sha256(Json.Stringify(data)+"\n"+Json.Stringify(row));
+}
+pub fn recipe(d:doc.Document,part:string) -> json {
+    const rows=Json.Get(d.links.doc,"clothBakes");
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i);
+        if (j.text(row,"part")==part && j.text(row,"source")==d.links.active) { return row; }
+    }
+    return Json.Null();
+}
+pub class Edit {
+    r:rig.Rig; take:string; rows:json; report:json; error:string; sim:fabric.Run;
+    targets:List<morph.Target>; tracks:json; bodies:List<int32>; buffers:List<c.Mesh>;
+    count:int32; scale:float64; worst:float64;
+    fn strip(part:string,old:json) -> string {
+        const marks=Json.Get(old,"targets"); const removed:Map<string,bool> = Map.New();
+        const source=Json.Parse(self.take); const tracks=Json.Get(source,"shapes"); const kept=Json.Array();
+        if (Json.Type(marks)!="array" || Json.Len(marks)>512) { return "invalid cloth bake receipt"; }
+        for k in 0..Json.Len(marks) {
+            const mark=j.row(marks,k); const name=j.text(mark,"name"); const id=self.r.shapes.find(part,name);
+            if (!name.StartsWith("vb_fabric_") || id<0 || removed.Has(name)) { return "missing or invalid baked shape. Detach the bake before editing"; }
+            var found=false;
+            for i in 0..Json.Len(tracks) {
+                const row=j.row(tracks,i);
+                if (j.text(row,"part")==part && j.text(row,"name")==name) {
+                    if (digest(self.r.shapes.items.Get(id),row)!=j.text(mark,"sha256")) { return "baked cloth changed. Detach to keep the edited shapes"; }
+                    found=true; break;
+                }
+            }
+            if (!found) { return "missing cloth track. Detach the bake first"; }
+            self.r.shapes.items.Remove(id); removed.Set(name,true);
+        }
+        for i in 0..Json.Len(tracks) {
+            const row=j.row(tracks,i);
+            if (j.text(row,"part")!=part || !removed.Has(j.text(row,"name"))) { Json.Push(kept,row); }
+        }
+        Json.Set(source,"shapes",kept); self.take=Json.Stringify(source)+"\n";
+        return self.r.shapes.validate_graph();
+    }
+    fn controls(d:doc.Document,index:int32,settings:json) -> string {
+        const m=d.parts.Get(index);
+        if (self.r.filtered(m.name)) { return "disable Delta Mush on the simulated part before baking"; }
+        if (d.frames()<1 || d.frames()>512 || (m.vcount() as int64)*d.frames()>2000000) {
+            return "split cloth take to at most 512 intervals and 2000000 vertex samples";
+        }
+        self.scale=c.unit_scale(d.unit);
+        const why=self.sim.setup(m,self.scale,settings); if (why!="") { return why; }
+        const body=Json.Get(settings,"body");
+        if (Json.Has(settings,"body") && Json.Type(body)!="array") { return "expected body part names"; }
+        var faces=0;
+        for i in 0..Json.Len(body) {
+            const name=Json.AsString(j.row(body,i)); const id=j.part_index(d.parts,name);
+            if (id<0 || id==index || self.bodies.Contains(id)) { return "invalid cloth collider: "+name; }
+            const source=d.parts.Get(id); faces+=source.tcount();
+            if (faces>200000 || source.tcount()==0) { return "expected nonempty body colliders totalling at most 200000 faces"; }
+            self.bodies.Push(id); self.buffers.Push(source.clone()); self.sim.collider(source);
+        }
+        const events=Json.Get(d.links.doc,"equipEvents.tracks");
+        for i in 0..Json.Len(events) {
+            const id=j.part_index(d.parts,j.text(j.row(events,i),"part"));
+            if (id==index || self.bodies.Contains(id)) { return "bake cloth on a fixed socket interval"; }
+        }
+        return "";
+    }
+    fn sample(d:doc.Document,index:int32,player:anim.Sampler,m:c.Mesh,frame:int32,last:int32,solver:mesh.Edit) -> string {
+        const name="vb_fabric_"+ToString(frame); const shape=morph.target(m.name,name);
+        const skin=self.r.skins.Get(index); const scale=self.scale;
+        const mats=anim.palette(self.r,d.worlds(frame));
+        const rest=c.v3(0,0,0);
+        for i in 0..m.vcount() {
+            if (self.sim.contact.mobility.Get(i)==0) { continue; }
+            const dest=c.vMul(self.sim.fabric.pt(i),1/scale);
+            if (c.vLen(c.vSub(dest,m.pt(i)))*scale<1e-10) { continue; }
+            const w=skin.weights.Get(i);
+            const why=solver.in_pose(i,dest,mats,w); if (why!="") { return why; }
+            player.rest_point(self.r,d.parts.Get(index),i,-1,rest);
+            const raw=c.vSub(solver.mesh.pt(i),rest);
+            if (!(c.vLen(raw)<1e6)) { return "cloth displacement exceeds numeric range"; }
+            const offset=c.v3(Math.Round(raw.x*1e9)/1e9,Math.Round(raw.y*1e9)/1e9,Math.Round(raw.z*1e9)/1e9);
+            const check=rig.blend_point(mats,w,c.vAdd(rest,offset));
+            self.worst=Math.Max(self.worst,scale*c.vLen(c.vSub(check,dest)));
+            shape.add(i,offset.x,offset.y,offset.z); self.count+=1;
+        }
+        if (shape.ids.Len()==0) { return ""; }
+        if (self.r.shapes.find(m.name,name)>=0) { return "reserved cloth shape already exists: "+name; }
+        if (self.r.shapes.items.Len()+self.targets.Len()>=512) { return "cloth bake exceeds 512 shape targets"; }
+        self.targets.Push(shape); Json.Push(self.tracks,key(m.name,name,frame,last)); return "";
+    }
+    fn simulate(gpu:device.Compute,d:doc.Document,index:int32,seq:tl.Sequence) -> string {
+        const m=d.parts.Get(index); const posed=m.clone();
+        const solver=new mesh.Edit {mesh:m.clone(),error:""};
+        const p=anim.sampler(self.r,seq.clip); const n=seq.frames; const sub=self.sim.substeps;
+        const dt=d.time(1)/(sub as float64); const total=n*sub;
+        for tick in 0..(total+1) {
+            var time=dt*(tick as float64); if (tick%sub==0) { time=d.time(tick/sub); }
+            p.tick(self.r,seq.clip,time);
+            p.pose_into(self.r,m,self.r.skins.Get(index).weights,posed);
+            var base=0;
+            for i in 0..self.bodies.Len() {
+                const id=self.bodies.Get(i); const buf=self.buffers.Get(i);
+                p.pose_into(self.r,d.parts.Get(id),self.r.skins.Get(id).weights,buf);
+                self.sim.set_body(buf,base); base+=buf.vcount();
+            }
+            var err="";
+            if (tick==0) { err=self.sim.begin(gpu,posed); }
+            else {
+                var fade=0.0;
+                if (seq.clip.loop) {
+                    const blend=Math.Max(1,0.15*(total as float64));
+                    fade=Math.Max(0,1-(total-tick) as float64/blend);
+                    fade=fade*fade*(3-2*fade);
+                }
+                err=self.sim.advance(gpu,posed,dt,fade);
+                if (err=="" && seq.clip.loop && tick==total) {
+                    for k in 0..posed.vcount() {
+                        if (c.vLen(c.vSub(self.sim.fabric.pt(k),c.vMul(posed.pt(k),self.scale)))>1e-8) {
+                            return "cloth collision prevents loop closure";
+                        }
+                    }
+                }
+                if (err=="" && tick%sub==0) { err=self.sim.frame(gpu); }
+                if (err=="" && tick%sub==0 && (!seq.clip.loop || tick<total)) {
+                    err=self.sample(d,index,p,posed,tick/sub,n,solver);
+                }
+            }
+            if (err!="") { return "cloth substep "+ToString(tick)+": "+err; }
+        }
+        return "";
+    }
+    pub fn apply(d:doc.Document,index:int32,op:json,store:packs.Store) -> string {
+        const action=j.text(op,"op"); const bake=action=="cloth.bake";
+        if (!bake && action!="cloth.clear" && action!="cloth.detach") { return "unknown cloth operation"; }
+        var fields="op part"; if (bake) { fields+=" settings"; }
+        const bad=j.fields(op,fields); if (bad!="") { return bad; }
+        if (!d.bound() || !d.animated()) { return "cloth needs an authored binding and timeline"; }
+        const part=d.parts.Get(index).name; const rows=Json.Get(d.links.doc,"clothBakes");
+        if (Json.Has(d.links.doc,"clothBakes") && Json.Type(rows)!="array") { return "invalid clothBakes"; }
+        var exists=false; var settings=Json.Object();
+        for i in 0..Json.Len(rows) {
+            const row=j.row(rows,i);
+            if (j.text(row,"part")!=part || j.text(row,"source")!=d.links.active) { Json.Push(self.rows,row); continue; }
+            if (exists) { return "duplicate cloth bake"; }
+            exists=true; settings=Json.Get(row,"settings");
+            if (action!="cloth.detach") {
+                const why=self.strip(part,row); if (why!="") { return why; }
+            }
+        }
+        if (!bake) { if (!exists) { return "no cloth bake for part"; } return ""; }
+        if (Json.Has(op,"settings")) { settings=Json.Get(op,"settings"); }
+        const error=self.controls(d,index,settings); if (error!="") { return error; }
+        const seq=tl.compile_with(self.take,self.r,store); if (!seq.ok) { return seq.error; }
+        const gpu=device.idle(); const why=self.simulate(gpu,d,index,seq); gpu.close();
+        self.report=self.sim.report(); Json.Set(self.report,"shapes",j.idx(self.targets.Len()));
+        Json.Set(self.report,"deltas",j.idx(self.count)); Json.Set(self.report,"inverse_error_m",Json.FromF64(self.worst));
+        if (why!="") { return why; }
+        const data=Json.Parse(self.take); var tracks=Json.Get(data,"shapes");
+        if (Json.Type(tracks)!="array") { tracks=Json.Array(); }
+        const marks=Json.Array();
+        for i in 0..self.targets.Len() {
+            const target=self.targets.Get(i); const track=j.row(self.tracks,i);
+            const mark=Json.Object(); Json.Set(mark,"name",Json.FromString(target.name));
+            Json.Set(mark,"sha256",Json.FromString(digest(target,track))); Json.Push(marks,mark);
+            Json.Push(tracks,track);
+        }
+        for i in 0..self.targets.Len() {
+            const target=morph.target(part,self.targets.Get(i).name);
+            const fail=target.load(self.targets.Get(i).record(),d.parts.Get(index),self.r.names()); if (fail!="") { return fail; }
+            self.r.shapes.items.Push(target);
+        }
+        Json.Set(data,"shapes",tracks); self.take=Json.Stringify(data)+"\n";
+        const receipt=Json.Object(); Json.Set(receipt,"part",Json.FromString(part)); Json.Set(receipt,"source",Json.FromString(d.links.active));
+        Json.Set(receipt,"settings",settings); Json.Set(receipt,"targets",marks); Json.Push(self.rows,receipt);
+        return "";
+    }
+}
+pub fn edit(d:doc.Document,index:int32,op:json,store:packs.Store) -> Edit {
+    const b=binding.copy_for_parts(d.r,d.parts);
+    const result=new Edit {r:b.r,take:d.take_text,rows:Json.Array(),report:Json.Object(),error:b.error,sim:fabric.run(),
+        targets:List.New(),tracks:Json.Array(),bodies:List.New(),buffers:List.New(),count:0,scale:1,worst:0};
+    if (result.error=="") { result.error=result.apply(d,index,op,store); }
+    return result;
+}

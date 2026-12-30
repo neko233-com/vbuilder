@@ -9,6 +9,8 @@
 
 在动作工作区用[形态编辑器](docs/morph.md#in-between-shapes)为同一表情通道设置多个中间形态，导出 GLB 时会逐帧采样各形态的权重。
 
+在「动作 → 形态编辑器 → 衣料」中对已绑定网格设置固定点、厚度和碰撞体，或通过 [`cloth.bake`](docs/agent.md#mesh-cloth) 生成可编辑的逐帧形态并导出 GLB。
+
 [细节平滑（Delta Mush）](docs/agent.md#delta-mush)可在蒙皮之后平滑关节，恢复原始表面细节。导出动画 GLB 时会逐帧校验校正形态。
 
 角色制作可用 [GPU 双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[桌面与 Agent 分层蒙皮、顶点蒙版及骨骼配对镜像](docs/agent.md#weight-layers)调整权重、[添加或替换服装网格](docs/equip-events.md#garment-meshes)、[按事件切换挂点与服装显隐](docs/equip-events.md)、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场与连续碰撞响应](docs/cli.md#secondary-motion)。披风、围巾和裙装会逐子步检查[控制网格连续自碰撞](docs/cloth-tri-ccd.md#animated-cloth)。动画支持[多对象控制器空间与相机联动时间轴](docs/scene-timeline.md)，并可用 `vbuilder gpu audit` 核对[真实 GPU 后端与蒙皮一致性](docs/gpu-audit.md)。

@@ -11,6 +11,8 @@ Desktop IK and Agent motion editing share [fractional frame rates](docs/timeline
 
 In Motion, [edit shape keys and add in-between poses](docs/morph.md#in-between-shapes) to one facial control. GLB carries the sampled morph weights.
 
+Bake an existing garment in **Motion → Shape editor → Cloth** or with [`cloth.bake`](docs/agent.md#mesh-cloth). Edit pin IDs, thickness and moving colliders, then verify all GLB frames.
+
 Use [Delta Mush](docs/agent.md#delta-mush) for post-skin smoothing with preserved rest details and a verified animated GLB bake.
 
 Try [GPU dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), [editable weight layers, masks and joint-paired mirroring](docs/agent.md#weight-layers), [garment mesh replacement](docs/equip-events.md#garment-meshes), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth control-mesh collision response](docs/cloth-tri-ccd.md#animated-cloth), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md), [fitted kitchens and cabinets](docs/game-assets.md#fitted-interiors) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).

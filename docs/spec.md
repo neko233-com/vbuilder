@@ -27,6 +27,8 @@ The [UDIM layout](uv-tools.md#udim) option `tiles` belongs to Agent `uv.pack` an
 Optional `tile` 1001–1100 selects a [numbered texture](texture-tools.md#udim) in an embedded channel or a single output PNG. `agent texture` also accepts a connected `vbuilder.material-graph/1` in `graph`. Results include `tile` and `graph:true` when requested.
 Binding targets optionally carry [`inbetweens`](morph.md#in-between-shapes), up to 64 ordered `{shape,at}` references on the same part, with 0 < at < 1. Detached targets use their own curves.
 
+[`cloth.bake`](agent.md#mesh-cloth) writes `clothBakes[]` records with `source`, `part`, `settings` and `targets[{name,sha256}]` plus ordinary binding shapes and timeline weights. Agent inspection exposes the matching record in `parts[].cloth_bake`. The edit receipt separates `substep_contacts` and `frame_contacts`.
+
 Each binding skin can store [`delta_mush`](agent.md#delta-mush) with `iterations`, `step`, `strength` and `pin_border`. Viewport data counts `delta_mush_gpu_vertices` and `delta_mush_cpu_vertices`. Filtered Agent bakes report `delta_mush_correctives` and `delta_mush_rebound_vertices`.
 
 In `vbuilder.binding/1`, each skin may contain `dq_blend`, one number in [0,1] per original vertex. Omission selects linear skinning. [Dual quaternion paint](agent.md#dual-quaternion-skinning) uses `skin.blend`. Animated GLB bake receipts report `dq_correctives` and `dq_rebound_vertices` when enabled.
