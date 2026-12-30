@@ -142,6 +142,24 @@ Deck and post slots can be shared. Conflicting walls, occupied body slots, stair
 
 The response includes editable `result_json` and a `layout` object (`vbuilder.level/1`, right-handed centimeters, +Z up). `collision_boxes` records part name, center and full XYZ size per architectural solid. `doorways` records threshold position, outward normal, width and height. `stairs` records start, end, count (`steps`), rise and run. `spawns` gives a part prefix, feet, forward and height for replacing static figures.
 
+#### Walk paths
+
+Enable **Walk paths** in Level design to show traversable floor centres on the selected story.
+Turquoise lines join neighbours and amber lines cross stories. Centre colours cycle by connected
+island. The panel counts islands and flags missing or obstructed stairs and off-grid spawns.
+
+The level report includes `walk` in scene layout centimetres. The export combines all verified
+batches before testing, then maps positions and dimensions into glTF metres. Each node records
+its original `cell` (x, y, story), `position` and `island`. Undirected links index nodes by `a`
+and `b` with an optional `stairs` index. `spawn_nodes` follows spawn order with −1 for an
+unavailable centre. `issues[].index` refers to the affected spawn or stairs record. A missing
+landing requires a floor one cell beyond the upper tread. For a blocked flight inspect the named
+`part`. Cells with obstructed centres contribute to `blocked_cells`.
+
+The test sweeps an upright 64 cm square box at the tallest batch character height against authored
+colliders along each cardinal path and tread. A clear off-centre detour can still appear disconnected.
+Untracked meshes, dynamic obstacles, jumps and engine-specific navigation settings are outside this check.
+
 #### Level delivery
 
 Use Studio's **Export + manifest**, MCP `export_target` or the CLI with the `level_tile` profile.

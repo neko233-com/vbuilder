@@ -512,6 +512,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 [Constraint baking](scene-constraints.md#bake-an-editable-take) writes another timeline. Transform scale channels and camera targets follow its rational frame clock. Baking has no effect on pipe evaluation or rest vertices.
 
+[Walk paths](game-assets.md#walk-paths) derive from collision boxes in layout coordinates before the exporter changes axes or scales distances. The desktop invalidates its graph with the scene generation.
+
 [Cabinet runs](game-assets.md#fitted-interiors) expand in a wall-local coordinate system. Their dimensions and appliance positions rotate with the containing module. The host derives the geometry and box colliders from the same solids.
 
 Studio and the level kit record both simple stamps and nested modules in inert batch comments. The GLB/glTF game exporter verifies these records against evaluated parts before transforming [level data](game-assets.md#level-delivery) into the same space as the meshes.

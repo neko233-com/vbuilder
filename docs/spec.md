@@ -35,6 +35,8 @@ For a cut strip, `phase` is in source seconds, `fadeWindow` holds elapsed and to
 
 ## Production host contract
 
+Level reports and `asset.extras.level` expose [`walk`](game-assets.md#walk-paths) (`vbuilder.level-walk/1`) with node indices, undirected links, islands and spawn or stair issues.
+
 [Fitted interiors](game-assets.md#fitted-interiors) use level pieces `kitchen` and `cabinet`. When present, `layout.fittings` and `asset.extras.level.fittings` contain `kind,part,bays,upper,width,depth,height,worktop,forward` in their respective coordinate spaces.
 
 The [level delivery contract](game-assets.md#level-delivery) applies to GLB/glTF exports with profile `level_tile` or `tile`. Static scenes with batch markers and no explicit profile default to `level_tile` and an origin pivot unless a pivot was specified. Ordinary and nested stamps use the same batch comments. Optional `asset.extras.level` and manifest `level` use `vbuilder.level-delivery/1` with `unit`, `up`, `handedness`, `grid_m`, `story_m`, `batch_sha256`, `untracked_parts`, `collision_boxes`, `doorways`, `stairs` and `spawns`. Invalid batches fail with `E_LEVEL`.

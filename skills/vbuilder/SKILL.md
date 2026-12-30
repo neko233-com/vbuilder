@@ -17,6 +17,8 @@ Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.
 
 Motion > Constraints can load or save graph JSON. Check the source revision before previewing and save the graph separately to preserve editable links. Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 
+Check [walk paths](../../docs/game-assets.md#walk-paths) in the combined level export. Compare `walk.nodes[i].island` across spawn destinations and inspect `walk.issues` before engine navigation baking.
+
 For [fitted kitchens and cabinets](../../docs/game-assets.md#fitted-interiors), adapt `examples/levels/kitchen.json` with `addon builtin level`. Leave door openings clear. Use base cabinets below windows and verify `fittings` and `collision_boxes`.
 
 For [level delivery](../../docs/game-assets.md#level-delivery), preserve batch comments and export GLB/glTF with `--profile level_tile --pivot origin`. Studio, CLI and MCP infer these defaults for stamped static GLB/glTF scenes. Read `asset.extras.level` in glTF metres. Inspect `untracked_parts` before relying on collider coverage. Rebuild edited stamps on `E_LEVEL`.

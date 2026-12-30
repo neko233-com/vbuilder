@@ -14,6 +14,8 @@ For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from paint
 In Motion, [play characters from different projects, pick a part and save a scene copy](docs/scene-timeline.md#editing-one-actor) while keeping prop attachments and camera cuts. [Export cast](docs/scene-timeline.md#cast-export) produces verified GLB animations and a shared playback manifest.
 For animation, [edit links in Motion](docs/scene-constraints.md#desktop-graph-editor) or [bake a constraint graph](docs/scene-constraints.md#bake-an-editable-take) to editable actor, prop and camera keys with frame-by-frame verification.
 
+[Check walk paths](docs/game-assets.md#walk-paths) through doors and stairs in Level design. The exported graph maps spawns to connected floors.
+
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
 Studio recognizes saved level batches on reopen. The CLI and MCP also select [level_tile export](docs/game-assets.md#level-delivery) by default for stamped GLB/glTF scenes, embedding verified colliders, doors, stairs and spawns in the asset and manifest.
 
