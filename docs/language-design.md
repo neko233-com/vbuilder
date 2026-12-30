@@ -480,7 +480,7 @@ The optional `anchor_face` on `uv.stitch` selects a stationary island before any
 
 UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. The mesh persists global corner coordinates. UV probes opt into tile bounds explicitly, preserving lightmap validation. Material slots resolve numbered images before the unnumbered fallback. The graph baker clips coverage to one tile while interpolating the original UVs and model positions.
 
-The host stores weight layers as a packed base plus sparse named targets. Each target can have a per-vertex mask, independent of the layer opacity. It verifies the effective rows before publication. The pipeline evaluates ordinary bound meshes. Dynamics guides use the original rest mesh, and motion maps can explicitly change each local joint basis before retargeting. None of these project options add pipe tokens.
+The host stores weight layers as a packed base plus sparse named targets. Mirroring copies targets with their mask values and remaps joint pairs before evaluation on the receiving side. Each target can have a per-vertex mask, independent of the layer opacity. It verifies the effective rows before publication. The pipeline evaluates ordinary bound meshes. Dynamics guides use the original rest mesh, and motion maps can explicitly change each local joint basis before retargeting. None of these project options add pipe tokens.
 
 Level modules resolve local instance transforms and path overrides before grid occupancy checks. The optional hash pins the recipe's definitions. Expansion produces the same ordinary named parts as manual stamps and adds no runtime dependency on a module library.
 

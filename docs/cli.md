@@ -121,6 +121,8 @@ Use `project recover` for interrupted history/materialization markers, job resid
 
 Use `project build --dry-run` for the write plan. `--only` is a declared relative path: use its own output directory for a separate publication. `--textures` copies declared PNG files; it does not bind materials. See [project flow](project-flow.md) for collisions and incremental publishing. For link, migrate and changing history commands, preview with `--dry-run`, then pass `--expect-source SHA` from that preview. Link and migrate need `-o NEW.vproject` beside the original. Restore and merge need `-o NEW_DIR/NEW.vproject`. Undo/redo move the history cursor, not the live files.
 
+Use `skin.layer` with `action:"mirror",from:"negative",all:true` to [mirror a stack](agent.md#weight-layers) using stored joint pairs.
+
 Use `skin.layer` with `action:"mask"` in an Agent plan to paint [per-vertex layer masks](agent.md#weight-layers). `agent probe` returns mask values and effective blend factors for targeted vertices.
 
 See [Agent editing](agent.md) for selectors and pinned retries, [budget estimates](delivery.md) for assumptions, and [Studio](studio.md) for editing a copy, locale coverage and portable controls.

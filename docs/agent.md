@@ -183,6 +183,17 @@ In UV mode, `context.uv` reports zero-based island selection (−1 for none), ch
 
 ## Weight layers
 
+To mirror a whole stack, open Weight layers and Shift-click **Mirror - to +** or **Mirror + to -**. A plain click mirrors the selected layer. The Agent equivalent can set a custom plane and paired joints.
+
+```json
+{"op":"skin.layer","action":"mirror","part":"body","all":true,"from":"negative",
+ "axis":"x","origin":0,"tolerance":0.0001,"map":[["left_arm","right_arm"]]}
+```
+
+Use `name` in place of `all:true` for one layer. Each mirror copies sparse targets and masks to their reciprocal nearest counterparts on the same part. The center band within tolerance, unrelated targets and underlying weights stay unchanged. Unmatched, ambiguous or locked destinations cancel the transaction.
+
+The first operation defaults to X, zero origin and 0.000001 tolerance in model units. vbuilder detects opposite joint names such as `left_arm` and `right_arm` or `wrist.L` and `wrist.R`. An explicit list replaces the pairs. Unpaired bones retain their identity. Both directions reuse the saved plane and joint pairs until changed. Inspect `parts[].skin_mirror` to review them.
+
 Use `skin.layer` on a bound part in an ordinary revision-pinned edit. To try a correction at half strength, include this operation in `ops`.
 
 ```json

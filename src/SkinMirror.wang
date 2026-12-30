@@ -1,0 +1,129 @@
+// Mirror sparse layer targets in bind space. Copying the evaluated skin
+// would bake every lower layer into the result and lose the editable mask.
+import "AgentDoc.wang" as doc;
+import "AgentSelect.wang" as sel;
+import "RigEditor.wang" as editor;
+import "Rig.wang" as rig;
+import "Core.wang" as c;
+import "SkinBuffer.wang" as buffer;
+import "SkinWeights.wang" as weights;
+import "EditJson.wang" as j;
+
+fn pairs(r:rig.Rig) -> json {
+    const out=Json.Array();
+    for i in 0..r.count() {
+        const name=r.bones.Get(i).name; var other=editor.swap_side(name);
+        if (other=="") { continue; }
+        if (name.EndsWith(".L") || name.EndsWith("_L")) { other=other.Substr(0,other.Len()-1)+"R"; }
+        if (name.EndsWith(".R") || name.EndsWith("_R")) { other=other.Substr(0,other.Len()-1)+"L"; }
+        if (r.index_of(other)<=i) { continue; }
+        const pair=Json.Array(); Json.Push(pair,Json.FromString(name)); Json.Push(pair,Json.FromString(other));
+        Json.Push(out,pair);
+    }
+    return out;
+}
+
+class Mirror {
+    axis:string; origin:float64; tolerance:float64; sign:float64;
+    joints:List<int32>; mates:Map<int32,int32>; touched:int32; peak:float64;
+
+    pub fn setup(r:rig.Rig,settings:json) -> string {
+        if (Json.Type(settings)!="object" || j.fields(settings,"axis origin tolerance map")!="") { return "Invalid layer mirror settings"; }
+        self.axis=j.text(settings,"axis");
+        if (self.axis!="x" && self.axis!="y" && self.axis!="z") { return "Expected mirror axis x, y or z"; }
+        if (!j.number(Json.Get(settings,"origin")) || !j.number(Json.Get(settings,"tolerance"))) { return "Expected numeric mirror origin and tolerance"; }
+        self.origin=Json.AsF64(Json.Get(settings,"origin")); self.tolerance=Json.AsF64(Json.Get(settings,"tolerance"));
+        if (self.tolerance<0) { return "Expected nonnegative mirror tolerance"; }
+        const map=Json.Get(settings,"map");
+        if (Json.Type(map)!="array" || Json.Len(map)>r.count()/2) { return "Expected disjoint joint pairs"; }
+        for i in 0..r.count() { self.joints.Push(i); }
+        for i in 0..Json.Len(map) {
+            const pair=j.row(map,i);
+            if (Json.Type(pair)!="array" || Json.Len(pair)!=2) { return "Expected a joint pair"; }
+            const a=r.index_of(j.text(pair,"[0]")); const b=r.index_of(j.text(pair,"[1]"));
+            if (a<0 || b<0 || a==b || self.joints.Get(a)!=a || self.joints.Get(b)!=b) { return "Unknown or repeated mirror joint"; }
+            self.joints.Set(a,b); self.joints.Set(b,a);
+        }
+        return "";
+    }
+    fn distance(m:c.Mesh,index:int32) -> float64 {
+        var x=m.x.Get(index);
+        if (self.axis=="y") { x=m.y.Get(index); }
+        if (self.axis=="z") { x=m.z.Get(index); }
+        return self.sign*(x-self.origin);
+    }
+    pub fn copy_layer(m:c.Mesh,r:rig.Rig,s:rig.Skin,tree:sel.Locator,layer:json) -> string {
+        const ids=Json.Get(layer,"ids"); const mask=Json.Get(layer,"mask");
+        const painted=rig.skin(s.part); const target=rig.skin(s.part);
+        const why=buffer.decode(r,painted,Json.Get(layer,"target"),Json.Len(ids)); if (why!="") { return why; }
+        const prior:Map<int32,int32> = Map.New(); const replace:Map<int32,int32> = Map.New();
+        for k in 0..Json.Len(ids) {
+            const id=Json.AsI64(j.row(ids,k)) as int32; prior.Set(id,k);
+            if (self.distance(m,id)<=self.tolerance) { continue; }
+            if (!self.mates.Has(id)) {
+                const p=sel.reflect(m.pt(id),self.axis,self.origin);
+                const match=tree.find(m,p,self.tolerance);
+                if (match<0 || self.distance(m,match)>= -self.tolerance ||
+                    tree.find(m,sel.reflect(m.pt(match),self.axis,self.origin),self.tolerance)!=id) {
+                    return "Missing or ambiguous mirror partner at "+s.part+j.at(id);
+                }
+                self.peak=Math.Max(self.peak,c.vLen(c.vSub(p,m.pt(match))));
+                self.mates.Set(id,match);
+            }
+            const dest=self.mates.Get(id);
+            if (s.locks.Get(dest)) { return "Locked mirror destination "+s.part+j.at(dest); }
+            replace.Set(dest,k); self.touched+=1;
+        }
+        const next=Json.Array(); const coverage=Json.Array();
+        for id in 0..m.vcount() {
+            var k= -1;
+            if (replace.Has(id)) {
+                k=replace.Get(id); const w=painted.weights.Get(k); const mix=weights.mix();
+                for slot in 0..4 { mix.add(self.joints.Get(w.joint(slot)),w.amount(slot)); }
+                target.append(mix.normalized(4),false);
+            } else if (prior.Has(id)) {
+                k=prior.Get(id); target.append(painted.weights.Get(k),false);
+            } else { continue; }
+            Json.Push(next,j.idx(id));
+            if (Json.Has(layer,"mask")) { Json.Push(coverage,j.row(mask,k)); }
+        }
+        Json.Set(layer,"ids",next); Json.Set(layer,"target",buffer.encode(r,target));
+        if (Json.Has(layer,"mask")) { Json.Set(layer,"mask",coverage); }
+        return "";
+    }
+}
+fn create() -> Mirror {
+    return new Mirror {axis:"x",origin:0,tolerance:0,sign:1,joints:List.New(),mates:Map.New(),touched:0,peak:0};
+}
+pub fn validate(r:rig.Rig,row:json) -> string {
+    if (!Json.Has(row,"mirror")) { return ""; }
+    const mirror=create(); return mirror.setup(r,Json.Get(row,"mirror"));
+}
+pub fn apply(d:doc.Document,index:int32,stack:json,op:json,receipt:json) -> string {
+    const mirror=create(); const side=j.text(op,"from");
+    if (side!="positive" && side!="negative") { return "Expected mirror from positive or negative"; }
+    if (side=="negative") { mirror.sign= -1; }
+    const all=j.flag(op,"all"); const name=j.text(op,"name");
+    if ((all && Json.Has(op,"name")) || (!all && (Json.Has(op,"all") || !j.label(name)))) { return "Use name or all:true"; }
+    var settings=Json.Parse(r#"{"axis":"x","origin":0,"tolerance":0.000001}"#);
+    if (Json.Has(stack,"mirror")) { settings=Json.Parse(Json.Stringify(Json.Get(stack,"mirror"))); }
+    if (!Json.Has(settings,"map")) { Json.Set(settings,"map",pairs(d.r)); }
+    for key in ["axis","origin","tolerance","map"] {
+        if (Json.Has(op,key)) { Json.Set(settings,key,Json.Get(op,key)); }
+    }
+    const bad=mirror.setup(d.r,settings); if (bad!="") { return bad; }
+    const m=d.parts.Get(index); const tree=sel.locator(m,m.vcount()); const items=Json.Get(stack,"items");
+    const updated=Json.Array();
+    for i in 0..Json.Len(items) {
+        const layer=j.row(items,i);
+        if (all || j.text(layer,"name")==name) {
+            const err=mirror.copy_layer(m,d.r,d.r.skins.Get(index),tree,layer); if (err!="") { return err; }
+        }
+        Json.Push(updated,layer);
+    }
+    Json.Set(stack,"items",updated);
+    if (mirror.touched==0) { return "No painted layer targets on the source side"; }
+    Json.Set(stack,"mirror",settings); Json.Set(receipt,"mirror",settings);
+    Json.Set(receipt,"mirrored_rows",j.idx(mirror.touched));
+    Json.Set(receipt,"max_match_distance",Json.FromF64(mirror.peak)); return "";
+}
