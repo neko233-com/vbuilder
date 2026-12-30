@@ -882,6 +882,8 @@ exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md)
 
 `vbuilder-cli timeline scene replace-take SCENE.timeline.json --actor ID --take MOTION.timeline.json [--rig FILE.binding.json] -o NEW.timeline.json [--json]` replaces one actor motion. Repeat `--rig` in scene index order. The frame rate, duration and loop flag must match. See [editing one actor](scene-timeline.md#editing-one-actor).
 
+Graph JSON saved by [Motion > Constraints](scene-constraints.md#desktop-graph-editor) can be passed directly to the CLI. Both paths validate endpoints, vector lengths, channel conflicts and cycles.
+
 `vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M | --bake NEW.timeline.json]`
 evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim`, `follow`,
 `limit`, `parent`) over the same MultiTake with channel conflict/cycle detection, and

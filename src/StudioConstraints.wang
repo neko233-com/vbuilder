@@ -1,0 +1,224 @@
+// Local graph draft. The source timeline is immutable. Every revision is
+// checked by the same ordered graph evaluator that drives headless baking.
+import "Timeline.wang" as tl;
+import "SceneConstraints.wang" as solver;
+import "SceneBake.wang" as bake;
+import "Rig.wang" as rig;
+import "StudioPacks.wang" as packs;
+import "EditJson.wang" as j;
+import "JsonGuard.wang" as guard;
+import "FsUtil.wang" as files;
+import "AgentPublish.wang" as publish;
+
+fn blank() -> string { return r#"{"schema":"vbuilder.scene-constraints/1","constraints":[]}"#; }
+fn without(row:json,a:string,b:string) -> json {
+    const out=Json.Object();
+    for key in Json.Keys(row) { if (key!=a && key!=b) { Json.Set(out,key,Json.Get(row,key)); } }
+    return out;
+}
+fn next_name(items:List<string>,name:string,direction:int32) -> string {
+    if (items.Len()==0) { return ""; }
+    for i in 0..items.Len() {
+        if (items.Get(i)==name) { return items.Get((i+items.Len()+direction)%items.Len()); }
+    }
+    return items.Get(0);
+}
+pub class Editor {
+    text:string; saved:string; path:string; scene_hash:string;
+    selected:int32; undo:List<string>; redo:List<string>; result:json;
+    notice:string; error:string; field:string; frame:int32;
+    solved:List<tl.MultiTake>; baked:string;
+    pub fn pending() -> bool { return self.text!=self.saved; }
+    pub fn count() -> int32 { return Json.Len(Json.Get(Json.Parse(self.text),"constraints")); }
+    pub fn row() -> json {
+        if (self.selected<0) { return Json.Object(); }
+        return Json.Get(Json.Parse(self.text),"constraints"+j.at(self.selected));
+    }
+    pub fn stop_preview() { self.solved.Clear(); self.baked=""; }
+    pub fn update(mt:tl.MultiTake,frame:int32) {
+        self.frame=frame;
+        if (self.count()==0) {
+            self.result=Json.Object(); self.error="Add a constraint"; self.selected= -1; return;
+        }
+        if (self.selected>=self.count()) { self.selected=self.count()-1; }
+        if (self.selected<0) { self.selected=0; }
+        self.result=solver.evaluate(mt,Json.Parse(self.text),frame,frame,1);
+        self.error=j.text(self.result,"error");
+        for tag in ["cycles","conflicts"] {
+            const list=Json.Get(self.result,tag);
+            if (Json.Len(list)>0) { self.error+=" "+Json.Stringify(j.row(list,0)); }
+        }
+    }
+    fn fail(msg:string) -> bool { self.notice=msg; return false; }
+    fn revision(mt:tl.MultiTake,doc:json,index:int32) -> bool {
+        const text=Json.Stringify(doc);
+        if (text.Len()>1048576) { return self.fail("Graph exceeds 1 MiB"); }
+        if (text==self.text) { return false; }
+        if (self.undo.Len()>=64) { self.undo.RemoveAt(0); }
+        self.undo.Push(self.text); self.redo.Clear();
+        self.stop_preview(); self.text=text; self.selected=index; self.notice="";
+        self.update(mt,self.frame); return true;
+    }
+    pub fn history(mt:tl.MultiTake,forward:bool) -> bool {
+        if (forward) {
+            if (self.redo.Len()==0) { return false; }
+            self.undo.Push(self.text); self.text=self.redo.Pop();
+        } else {
+            if (self.undo.Len()==0) { return false; }
+            self.redo.Push(self.text); self.text=self.undo.Pop();
+        }
+        self.stop_preview(); self.notice=""; self.update(mt,self.frame); return true;
+    }
+    pub fn add(mt:tl.MultiTake,kind:string) -> bool {
+        const types=["copy_transform","follow","aim","parent","limit"];
+        if (!types.Contains(kind) || !mt.ok || mt.objects.Len()==0 || self.count()>=256) { return self.fail("Cannot add constraint"); }
+        const doc=Json.Parse(self.text); const rows=Json.Get(doc,"constraints");
+        const ids:List<string> = List.New();
+        for i in 0..Json.Len(rows) { ids.Push(j.text(j.row(rows,i),"id")); }
+        var k=1; while (ids.Contains("link_"+ToString(k))) { k+=1; }
+        const item=Json.Object(); Json.Set(item,"id",Json.FromString("link_"+ToString(k)));
+        Json.Set(item,"type",Json.FromString(kind));
+        var src=mt.active_index; if (src<0) { src=0; }
+        var dst=src;
+        if (kind!="limit") {
+            dst=(src+1)%mt.objects.Len();
+            Json.Set(item,"source",Json.FromString(mt.objects.Get(src).id));
+        } else {
+            Json.Set(item,"min",Json.Parse("[-45,-45,-45]")); Json.Set(item,"max",Json.Parse("[45,45,45]"));
+        }
+        Json.Set(item,"target",Json.FromString(mt.objects.Get(dst).id));
+        if (kind=="copy_transform") { Json.Set(item,"channels",Json.Parse(r#"["position"]"#)); }
+        if (mt.objects.Get(dst).kind=="actor" && (dst==src || kind=="aim" || kind=="parent")) {
+            const r=mt.objects.Get(dst).rig;
+            if (r.count()>0) { Json.Set(item,"target_bone",Json.FromString(r.bones.Get(0).name)); }
+        }
+        Json.Push(rows,item); Json.Set(doc,"constraints",rows);
+        return self.revision(mt,doc,Json.Len(rows)-1);
+    }
+    fn replace(mt:tl.MultiTake,item:json) -> bool {
+        if (self.selected<0 || self.selected>=self.count()) { return false; }
+        const doc=Json.Parse(self.text); Json.Set(doc,"constraints"+j.at(self.selected),item);
+        return self.revision(mt,doc,self.selected);
+    }
+    pub fn arrange(mt:tl.MultiTake,delta:int32) -> bool {
+        const doc=Json.Parse(self.text); const rows=Json.Get(doc,"constraints");
+        const index=self.selected; const dest=index+delta;
+        if (index<0 || dest<0 || dest>=Json.Len(rows) || delta< -1 || delta>1) { return false; }
+        const out=Json.Array();
+        for i in 0..Json.Len(rows) {
+            if (i==index && delta==0) { continue; }
+            var src=i;
+            if (i==index) { src=dest; } else if (i==dest) { src=index; }
+            Json.Push(out,j.row(rows,src));
+        }
+        Json.Set(doc,"constraints",out); return self.revision(mt,doc,dest);
+    }
+    pub fn endpoint(mt:tl.MultiTake,source:bool,obj:string,bone:string) -> bool {
+        const row=self.row(); const kind=j.text(row,"type");
+        if (source && kind=="limit") { return false; }
+        const idx=mt.index_of(obj);
+        if (idx<0) { return self.fail("Unknown object"); }
+        const o=mt.objects.Get(idx);
+        if (bone!="" && (o.kind!="actor" || o.rig.index_of(bone)<0)) { return self.fail("Unknown bone"); }
+        var field="target"; var joint="target_bone"; var alias="";
+        if (source) { field="source"; joint="bone"; }
+        if (kind=="limit") { alias="bone"; }
+        const updated=without(row,joint,alias);
+        Json.Set(updated,field,Json.FromString(obj));
+        if (bone!="") { Json.Set(updated,joint,Json.FromString(bone)); }
+        return self.replace(mt,updated);
+    }
+    pub fn cycle(mt:tl.MultiTake,source:bool,joint:bool,delta:int32) -> bool {
+        const row=self.row();
+        var field="target"; var key="target_bone";
+        if (source) { field="source"; key="bone"; }
+        if (j.text(row,"type")=="limit" && !Json.Has(row,key)) { key="bone"; }
+        const id=j.text(row,field); const idx=mt.index_of(id);
+        if (idx<0 || (delta!=1 && delta!= -1)) { return false; }
+        if (!joint) {
+            const next=(idx+mt.objects.Len()+delta)%mt.objects.Len();
+            return self.endpoint(mt,source,mt.objects.Get(next).id,"");
+        }
+        const o=mt.objects.Get(idx);
+        if (o.kind!="actor") { return false; }
+        const names:List<string> = List.New(); names.Push("");
+        for b in o.rig.bones { names.Push(b.name); }
+        return self.endpoint(mt,source,id,next_name(names,j.text(row,key),delta));
+    }
+    pub fn channels() -> solver.ChanParse { return solver.editable_channels(self.row()); }
+    pub fn toggle(mt:tl.MultiTake,channel:string) -> bool {
+        const row=self.row(); const kind=j.text(row,"type");
+        if (kind!="parent" && kind!="copy_transform" && kind!="limit") { return false; }
+        if (!["tx","ty","tz","rx","ry","rz","sx","sy","sz"].Contains(channel)) { return false; }
+        const old=self.channels(); const on=old.items.Contains(channel);
+        const next=Json.Array();
+        for token in old.items {
+            if (token==channel) { continue; }
+            if (!on && kind=="limit" && token.Substr(1,1)==channel.Substr(1,1)) { continue; }
+            Json.Push(next,Json.FromString(token));
+        }
+        if (!on) { Json.Push(next,Json.FromString(channel)); }
+        if (Json.Len(next)==0) { return self.fail("Select at least one channel"); }
+        Json.Set(row,"channels",next); return self.replace(mt,row);
+    }
+    pub fn set(mt:tl.MultiTake,key:string,value:string) -> bool {
+        const row=self.row();
+        if (key=="Source" || key=="Target") {
+            const names=value.Split("::"); var bone="";
+            if (names.Len()<1 || names.Len()>2) { return self.fail("Use object or object::bone"); }
+            if (names.Len()==2) { bone=names.Get(1); }
+            return self.endpoint(mt,key=="Source",names.Get(0),bone);
+        }
+        const keys=["id","weight","from","to","channels","offset","forward","up","min","max","space","aim"];
+        if (!keys.Contains(key)) { return self.fail("Unknown property"); }
+        if (value=="") { return self.replace(mt,without(row,key,"")); }
+        if (key=="id" || key=="space") { Json.Set(row,key,Json.FromString(value)); }
+        else {
+            if (!guard.valid(value)) { return self.fail("Invalid property value"); }
+            Json.Set(row,key,Json.Parse(value));
+        }
+        return self.replace(mt,row);
+    }
+    pub fn load(mt:tl.MultiTake,path:string) -> bool {
+        const file=files.read_text_record(path);
+        if (!file.ok || file.data.Len()>1048576 || !j.object(file.data)) { return self.fail("Cannot read graph JSON"); }
+        const doc=Json.Parse(file.data); const report=solver.evaluate(mt,doc,self.frame,self.frame,1);
+        if (!j.flag(report,"ok")) { return self.fail(j.text(report,"error")); }
+        self.revision(mt,doc,0);
+        self.saved=self.text; self.path=path; self.notice="Graph loaded"; return true;
+    }
+    pub fn save(mt:tl.MultiTake,path:string) -> bool {
+        self.update(mt,self.frame);
+        if (self.error!="") { return self.fail(self.error); }
+        if (files.ext_lower(path)!=".json" || path.ToLower().EndsWith(".timeline.json") || files.exists(path)) {
+            return self.fail("Choose a new graph JSON file");
+        }
+        files.ensure_parent(path);
+        if (!publish.write_new(path,Json.Pretty(Json.Parse(self.text))+"\n")) { return self.fail("Cannot write graph"); }
+        self.saved=self.text; self.path=path; self.notice="Graph saved"; return true;
+    }
+    pub fn solve(src:string,mt:tl.MultiTake,rigs:List<rig.Rig>,store:packs.Store) -> bool {
+        self.stop_preview(); self.update(mt,self.frame);
+        if (self.error!="") { return self.fail(self.error); }
+        if (Crypto.Sha256(src)!=self.scene_hash) { return self.fail("Scene changed on disk"); }
+        const report=solver.evaluate(mt,Json.Parse(self.text),0,mt.frames,1);
+        const product=bake.build(src,mt,report,rigs,store);
+        if (product.error!="") { return self.fail(product.error); }
+        const reopened=tl.compile_multi(product.text,rigs,store);
+        if (!reopened.ok) { return self.fail(reopened.error); }
+        self.solved.Push(reopened); self.baked=product.text; self.notice="Preview ready"; return true;
+    }
+    pub fn write_take(path:string) -> bool {
+        if (self.baked=="" || !path.ToLower().EndsWith(".timeline.json") || files.exists(path)) {
+            return self.fail("Choose a new .timeline.json output");
+        }
+        files.ensure_parent(path);
+        if (!publish.write_new(path,self.baked)) { return self.fail("Cannot write timeline"); }
+        self.notice="Timeline saved"; return true;
+    }
+}
+
+pub fn create(hash:string) -> Editor {
+    return new Editor {text:blank(),saved:blank(),path:"",scene_hash:hash,selected: -1,
+        undo:List.New(),redo:List.New(),result:Json.Object(),notice:"",error:"",field:"",frame:0,solved:List.New(),baked:""};
+}

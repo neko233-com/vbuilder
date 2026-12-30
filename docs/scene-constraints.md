@@ -5,6 +5,30 @@
 evaluated camera/frame reports across desktop and engine samples. It is pure
 headless Wang and does not depend on the GUI.
 
+## Desktop graph editor
+
+Open a multi-object timeline in Motion, save any actor edits with **Save scene**,
+then open **Constraints**. Add a copy, follow, aim, parent or limit link. Rows
+show source, operation and target in evaluation order. Click a row to inspect it
+and use the wheel to move through longer graphs. **Up** and **Down** change
+execution order. **Undo** and **Redo** also cover deletes and graph loads.
+
+Click an object or bone to cycle through available choices. Shift-click cycles
+backwards. Click **Source** or **Target** to type an exact `object` or
+`object::bone`. Toggle position, rotation and scale axes individually.
+Enter vectors as three numbers in brackets, for example `[0,-200,50]`.
+Clear a property to restore its default. The editor shows conflicts and cycles
+as you edit. An invalid draft cannot be saved, previewed or baked.
+
+Use the frame slider or arrow keys to inspect the current solve. **Preview**
+solves the full range and verifies a temporary in-memory timeline. Scrubbing
+uses the solved camera and actor poses on the current binding. **Back** returns
+to the graph. **Save graph** writes a new JSON sidecar for the CLI. **Bake scene**
+creates a separate editable timeline. Reopen it in Motion to edit the keys or
+export an actor. The source scene and binding must still match the open revision.
+The graph and baked scene are independent files. Save the graph to retain its
+editable links. The preview has the [same limits as baking](#bake-an-editable-take).
+
 ## Graph schema (`vbuilder.scene-constraints/1`)
 
 ```json
@@ -29,6 +53,8 @@ a `type`, and a `target` object id. Optional `target_bone` addresses a bone on a
 `actor` target; node keys are `object` for root transforms and `object::bone`
 for posed actor bones. Sources use `source` plus optional `bone` (source bone);
 `limit` has no source and treats optional `bone` as an alias for `target_bone`.
+
+Vector fields must be numeric XYZ arrays. The follow aim flag is a boolean. Object and bone names are strings.
 
 Common fields: `weight` (numeric 0..1, default 1), `from` and `to` (inclusive
 whole frames within the timeline, default `0..frames`).

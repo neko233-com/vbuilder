@@ -7,7 +7,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors sharing a binding. Inspect `viewport_gpu.scene_actors` for the active window. Supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
 
-Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
+Motion > Constraints can load or save graph JSON. Check the source revision before previewing and save the graph separately to preserve editable links. Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 
 For [level delivery](../../docs/game-assets.md#level-delivery), preserve batch comments and export GLB/glTF with `--profile level_tile --pivot origin`. Studio, CLI and MCP infer these defaults for stamped static GLB/glTF scenes. Read `asset.extras.level` in glTF metres. Inspect `untracked_parts` before relying on collider coverage. Rebuild edited stamps on `E_LEVEL`.
 
