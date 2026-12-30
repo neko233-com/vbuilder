@@ -58,7 +58,11 @@ vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--fram
 vbuilder-cli studio scene-timeline FILE.timeline.json [same options]
 ```
 
-`--rig` may be repeated for multi-rig actor indices. `--space` and `--cut` apply
+`--rig` may be repeated for multi-rig actor indices. Both scene and constraint
+evaluation read the skeleton and retarget height from full project bindings or
+skeleton-only bindings. All rigs must share the same author unit. These commands
+have no rest meshes to validate skins or resolve mesh-dependent shape tracks.
+`--space` and `--cut` apply
 in-memory overrides for trials without modifying the source file. Output schemas are
 `vbuilder.scene-frame/1`, `vbuilder.scene-timeline/1` and `vbuilder.scene-camera/1`,
 carrying per-object space/transform, camera cut and follow aim error, space switch frames,
@@ -66,8 +70,15 @@ camera cut frames, worst handoff jump and a deterministic frame checksum.
 
 ## Desktop
 
-Launching `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]` with a
-multi-object timeline opens it into the desktop scene transport. During playback the live
-viewport follows the active camera cut/follow binding (`SceneTimeline.view_from_camera`)
-on the same GPU path as manual orbit controls, so camera-linked preview and headless
-frame evaluation agree.
+Use **Open timeline** or `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]`
+to open the active actor on the current model in Motion. If a
+camera or prop is selected, Motion uses the first actor. Camera-only scenes play
+over a rest pose. The desktop uses a single binding, preferring the explicit file,
+then the project binding, then a 1.8 m humanoid. A full binding must match the
+model's geometry and units. Use `--time` in seconds on the scene's rational clock.
+
+The viewport follows camera cuts and bone targets as you scrub or edit keys.
+Switching to a library clip or changing the take's duration or rate suspends
+camera linkage. Save the actor take to a new timeline path. Single-clip GLB
+export contains that actor's edited motion. The original scene, other actors,
+props and cuts remain in the source file.
