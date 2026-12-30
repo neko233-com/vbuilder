@@ -46,9 +46,11 @@ Costume visibility and named variants can switch on the same event link:
 ```
 
 Hidden parts keep their part indices but have no vertices, triangles or skin rows in
-the preview. The original mesh and weights remain editable. Hidden parts are listed in
-`hidden_parts` / `variants` per segment in the export manifest so the engine can swap
-or hide the corresponding node at the event frame. Socket events and costume events
+the preview. The original mesh and weights remain editable. Each segment GLB excludes
+hidden mesh nodes from its default scene. Mesh data and node indices stay in the file
+so skin, morph and animation references remain stable. An importer that instantiates
+every mesh regardless of scene membership must honor the manifest's `hidden_parts`.
+The `variants` map carries labels for the engine. Socket events and costume events
 can be authored together or updated separately with `action:"costume"`.
 
 - The desktop playback transport (`StudioMotion.Transport.sync_equip`, `GameViewport.Session`)
