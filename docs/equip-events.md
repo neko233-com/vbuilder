@@ -45,8 +45,8 @@ Costume visibility and named variants can switch on the same event link:
 }
 ```
 
-Hidden parts evaluate to empty geometry in frame-wise checks and viewport rendering,
-use zero skin weights on the desktop GPU/CPU playback path, and are listed in
+Hidden parts keep their part indices but have no vertices, triangles or skin rows in
+the preview. The original mesh and weights remain editable. Hidden parts are listed in
 `hidden_parts` / `variants` per segment in the export manifest so the engine can swap
 or hide the corresponding node at the event frame. Socket events and costume events
 can be authored together or updated separately with `action:"costume"`.
@@ -55,6 +55,10 @@ can be authored together or updated separately with `action:"costume"`.
   applies the same bind-aligned rest meshes and rigid weights to both the GPU compute skinning
   packet and the CPU fallback. The headless viewport (`ViewportScene.load`) uses the identical
   evaluator (`EquipEvents.posed`).
+  Alignment uses project units, including offsets on rotated anchors. Conversion to
+  metres happens at GLB export. A switch refreshes the GPU rest positions and weights
+  even when the total vertex count stays constant. Scrubbing uses the take's rational
+  frame rate and leaves the authored binding and its edit revision untouched.
 
 ## Agent ops
 

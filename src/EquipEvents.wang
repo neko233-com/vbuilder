@@ -231,7 +231,7 @@ pub fn validate(d:doc.Document) -> string {
     const tracks=Json.Get(data,"tracks");
     if (Json.Type(tracks)!="array" || Json.Len(tracks)>64) { return "expected up to 64 equip event tracks"; }
     const anchors=sockets.load(d);
-    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),core.unit_scale(d.unit));
+    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),1.0);
     if (j.text(rest_anchors,"error")!="") { return "socket anchors: "+j.text(rest_anchors,"error"); }
     const parts:List<string> = List.New();
     var total_events=0;
@@ -310,7 +310,7 @@ pub fn read(d:doc.Document) -> Plan {
     if (!has_events(d)) { return out; }
     const data=data_of(d);
     const anchors=sockets.load(d);
-    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),core.unit_scale(d.unit));
+    const rest_anchors=sockets.evaluate(d.r,anchors,sockets.rest_worlds(d.r),1.0);
     const tracks=Json.Get(data,"tracks");
     for i in 0..Json.Len(tracks) {
         const row=j.row(tracks,i); const part=j.text(row,"part");
@@ -340,19 +340,15 @@ pub fn read(d:doc.Document) -> Plan {
 // Bind-pose alignment from the first authored state to the active target
 // lets a rigid part snap cleanly between sockets without changing its rest
 // mesh or baking a second bind pose into the project.
-fn motion_matrix(d:doc.Document,plan:Plan,tr:Track,target:Target,frame:int32,sample:anim.Sampler,worlds:List<float64>,anchors:json) -> List<float64> {
-    var current=target.rest;
-    if (target.anchor!="") {
-        const ev=sockets.evaluate(d.r,anchors,worlds,core.unit_scale(d.unit));
-        current=find_anchor(Json.Get(ev,"anchors"),target.anchor);
-        if (current.Len()!=16) { return mat_identity(); }
-    } else {
-        const bi=d.r.index_of(target.bone);
-        if (bi<0) { return mat_identity(); }
-        current=sample.skin.Get(bi).m;
-    }
+fn motion_matrix(d:doc.Document,tr:Track,target:Target,sample:anim.Sampler,anchors:json) -> List<float64> {
+    // The socket local transform is already in target.rest. Apply just the
+    // owner's bind-to-pose delta, in the same author units as the mesh.
+    var owner=target.bone;
+    if (target.anchor!="") { owner=anchor_bone_of(anchors,target.anchor); }
+    const bi=d.r.index_of(owner);
+    if (bi<0) { return mat_identity(); }
     const align=mat_mul(target.rest,mat_inv(tr.reference));
-    return mat_mul(current,align);
+    return mat_mul(sample.skin.Get(bi).m,align);
 }
 
 pub fn posed(d:doc.Document,frame:int32) -> List<core.Mesh> {
@@ -368,13 +364,12 @@ pub fn posed(d:doc.Document,frame:int32) -> List<core.Mesh> {
     const plan=read(d);
     if (plan.error!="" || plan.tracks.Len()==0) { return base; }
     const sample=d.player(frame);
-    const worlds=d.worlds(frame);
     const anchors=sockets.load(d);
     for t in 0..plan.tracks.Len() {
         const tr=plan.tracks.Get(t);
         const target=tr.target_at(frame);
         if (target.error!="") { continue; }
-        const m=motion_matrix(d,plan,tr,target,frame,sample,worlds,anchors);
+        const m=motion_matrix(d,tr,target,sample,anchors);
         const rest=d.parts.Get(tr.index); const out=base.Get(tr.index).clone();
         const point=core.v3(0,0,0); const moved=core.v3(0,0,0);
         for i in 0..out.vcount() {
@@ -558,11 +553,30 @@ pub class PoseState {
     parts:List<core.Mesh>; weights:List<List<rig.Weight>>;
 }
 
+// Between two event boundaries both the aligned rest mesh and influences
+// are constant. Include the initial interval before a delayed costume event.
+pub fn interval(events:json,frame:int32) -> int32 {
+    var start = -2;
+    for key in ["tracks","costume"] {
+        const rows=Json.Get(events,key);
+        for i in 0..Json.Len(rows) {
+            if (start< -1) { start= -1; }
+            const evs=Json.Get(j.row(rows,i),"events");
+            for k in 0..Json.Len(evs) {
+                const f=j.get_int(j.row(evs,k),"frame",0);
+                if (f>frame) { break; }
+                if (f>start) { start=f; }
+            }
+        }
+    }
+    return start;
+}
+
 // GPU/CPU desktop playback path: update rigid weight rows for the active
 // socket state at a frame and return bind-aligned rest meshes. Callers pass
 // the same returned meshes to GameSkin's GPU packet packer and the CPU pose.
 pub fn transport_pose(r:rig.Rig,events:json,anchors:json,parts:List<core.Mesh>,
-                      weights:List<List<rig.Weight>>,frame:int32,scale:float64) -> PoseState {
+                      weights:List<List<rig.Weight>>,frame:int32) -> PoseState {
     const result=new PoseState {parts:List.New(),weights:List.New()};
     for i in 0..parts.Len() { result.parts.Push(parts.Get(i).clone()); }
     for i in 0..weights.Len() {
@@ -576,20 +590,20 @@ pub fn transport_pose(r:rig.Rig,events:json,anchors:json,parts:List<core.Mesh>,
         for i in 0..Json.Len(rows) {
             const row=j.row(rows,i); const idx=j.part_index(parts,j.text(row,"part"));
             if (idx>=0 && !costume_visible_at(events,j.text(row,"part"),frame)) {
-                const zero:List<rig.Weight> = List.New();
-                for v in 0..result.parts.Get(idx).vcount() { zero.Push(rig.weight4(0,0,0,0,0,0,0,0)); }
-                result.weights.Set(idx,zero);
+                result.parts.Set(idx,core.new_mesh(j.text(row,"part")));
+                const empty:List<rig.Weight> = List.New();
+                result.weights.Set(idx,empty);
             }
         }
     }
     if (Json.Type(events)!="object" || Json.Len(Json.Get(events,"tracks"))==0) { return result; }
-    const anchor_eval=sockets.evaluate(r,anchors,sockets.rest_worlds(r),scale);
+    const anchor_eval=sockets.evaluate(r,anchors,sockets.rest_worlds(r),1.0);
     const rest_rows=Json.Get(anchor_eval,"anchors");
     const tracks=Json.Get(events,"tracks");
     for i in 0..Json.Len(tracks) {
         const row=j.row(tracks,i); const part=j.text(row,"part");
         const idx=j.part_index(parts,part);
-        if (idx<0 || idx>=weights.Len()) { continue; }
+        if (idx<0 || idx>=weights.Len() || result.parts.Get(idx).vcount()==0) { continue; }
         const states=Json.Get(row,"states"); const evs=Json.Get(row,"events");
         if (Json.Type(states)!="object" || Json.Type(evs)!="array" || Json.Len(evs)==0) { continue; }
         var active=-1; var first=-1;
