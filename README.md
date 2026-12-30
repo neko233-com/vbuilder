@@ -12,6 +12,7 @@ Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LS
 | Style hair | [Paint scalp density and order modifiers](docs/agent.md#scalp-grooming). Generated strands inherit the scalp skin and export as tapered meshes. |
 | Fit equipment | [Replace garments](docs/equip-events.md#garment-meshes), [key socket changes](docs/equip-events.md) and [bake mesh cloth](docs/agent.md#mesh-cloth). For secondary motion, check [control meshes](docs/cloth-tri-ccd.md#animated-cloth) and [skinned surfaces](docs/cloth-tri-ccd.md#skinned-garment-pass). |
 | Animate a shot | [Stage actors](docs/scene-timeline.md#editing-one-actor) with [camera cuts](docs/scene-timeline.md), [edit constraints](docs/scene-constraints.md#desktop-graph-editor), [connect attributes](docs/scene-constraints.md#scalar-connections) and [bake keys](docs/scene-constraints.md#bake-an-editable-take). |
+| Create effects | [Simulate smoke and fire](docs/agent.md#smoke-and-fire), insert a closed surface or export sampled volume textures. |
 | Assemble sets | [Reorder and mute static USDA layers](docs/exchange-import.md#static-usda-layers), then save an editable mesh copy. |
 | Place props | [Share static assets](docs/scene-timeline.md#shared-prop-assets) across handoffs and [animated arrays](docs/scene-timeline.md#animated-prop-arrays). |
 | Deliver animation | [Export cast](docs/scene-timeline.md#cast-export) writes GLBs and a shared clock. BVH and [skeletal FBX](docs/fbx-skel.md) use the same [fractional frame rates](docs/timeline.md). |

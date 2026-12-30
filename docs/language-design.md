@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[Gas fields](agent.md#smoke-and-fire) are computed during explicit authoring or delivery. Pipe evaluation replays a selected sample as a frozen mesh. This keeps device availability independent of script replay.
+
 [USDA layer resolution](exchange-import.md#static-usda-layers) stays in the asset loader. A script can edit a frozen copy without resolving file dependencies during evaluation.
 
 [Animated arrays](scene-timeline.md#animated-prop-arrays) run after the parent pose is solved. A distribution owns local placements, falloff masks act in stack order, and one shared affine evaluator feeds both the desktop GPU palette and cast samples.

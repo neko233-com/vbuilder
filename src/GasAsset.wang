@@ -1,0 +1,159 @@
+// A gas recipe can be applied to an editable mesh scene or delivered as a
+// time-indexed linear data atlas. Both consumers read the same voxel samples.
+import png;
+import "GasSim.wang" as sim;
+import "Core.wang" as c;
+import "ViewVolume.wang" as volume;
+import "Diagnostics.wang" as diag;
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "AgentPublish.wang" as publish;
+import "DeliveryFrames.wang" as images;
+import "MeshSnapshot.wang" as snap;
+
+pub class Bake {
+    runs:List<sim.Result>; name:string; field:string; size:float64; level:float64; origin:c.V3;
+    op:json; report:json; error:string; mesh:c.Mesh;
+
+    fn start(op:json) -> string {
+        const bad=j.fields(op,"op name settings size_m origin_m every field iso");
+        if (bad!="") { return bad; }
+        self.name=j.text(op,"name");
+        if (j.text(op,"op")!="model.gas" || !j.label(self.name) || !snap.allowed_name(self.name)) { return "expected model.gas and part name"; }
+        if (Json.Has(op,"field")) { self.field=j.text(op,"field"); }
+        if (self.field!="heat" && self.field!="smoke" && self.field!="fuel") { return "expected field smoke, heat or fuel"; }
+        if (Json.Has(op,"iso")) {
+            if (!j.number(Json.Get(op,"iso"))) { return "expected numeric iso"; }
+            self.level=Json.AsF64(Json.Get(op,"iso"));
+        }
+        if (Json.Has(op,"size_m")) {
+            if (!j.number(Json.Get(op,"size_m"))) { return "expected numeric size_m"; }
+            self.size=Json.AsF64(Json.Get(op,"size_m"));
+        }
+        if (!(self.size>=0.01 && self.size<=1000 && self.level>0 && self.level<=1000)) { return "invalid domain size or isovalue"; }
+        if (Json.Has(op,"origin_m")) {
+            if (!j.vector(Json.Get(op,"origin_m"),3)) { return "expected origin_m [x,y,z]"; }
+            self.origin=j.point(Json.Get(op,"origin_m"));
+            if (c.vLen(self.origin)>100000) { return "domain too far from origin"; }
+        } else { self.origin.set(-0.5*self.size,-0.5*self.size,0); }
+        var stride=0; if (Json.Has(op,"every")) {
+            stride=j.get_int(op,"every",-1); if (stride<1) { return "every must be a positive step count"; }
+        }
+        const result=sim.solve(Json.Get(op,"settings"),stride);
+        if (result.error!="") { return result.error; }
+        self.op=Json.Parse(Json.Stringify(op)); self.report=Json.Parse(Json.Stringify(result.report));
+        Json.Set(self.report,"recipe",self.op); Json.Set(self.report,"size_m",Json.FromF64(self.size)); Json.Set(self.report,"origin_m",j.xyz(self.origin));
+        Json.Set(self.report,"field",Json.FromString(self.field)); Json.Set(self.report,"iso",Json.FromF64(self.level));
+        self.runs.Push(result); return "";
+    }
+    pub fn samples() -> int32 { if (self.runs.Len()==0) { return 0; } return self.runs.Get(0).frames.Len(); }
+    pub fn surface(index:int32,scale:float64) -> string {
+        if (index<0 || index>=self.samples() || !(scale>0)) { return "invalid gas sample"; }
+        const sim_data=self.runs.Get(0); const frame=sim_data.frames.Get(index);
+        const n=sim_data.q.n; const h=volume.hull(); const side=n+2;
+        h.n=side; h.step=self.size/scale/n as float64;
+        const pad=0.5*h.step; h.start=c.vSub(c.vMul(self.origin,1.0/scale),c.v3(pad,pad,pad));
+        h.inside=Bytes.New(side*side*side);
+        var channel=0; if (self.field=="heat") { channel=1; } if (self.field=="fuel") { channel=2; }
+        for i in 0..h.inside.Len() {
+            const x=i%side-1; const y=(i/side)%side-1; const z=i/(side*side)-1;
+            if (x<0 || y<0 || z<0 || x>=n || y>=n || z>=n) { h.levels.Push(-1e30); continue; }
+            const d=frame.scalar(x+n*y+n*n*z,channel)-self.level;
+            h.levels.Push(d); if (d>=0) { h.inside[i]=1; h.occupied+=1; }
+        }
+        if (h.occupied==0) { return "no voxels reach the requested iso"; }
+        const bad=h.polygonize(); if (bad!="") { return bad; }
+        const info=diag.diagnose(h.mesh);
+        if (!info.finite || !info.watertight || info.inconsistent_edges!=0 || info.degenerate!=0 || !(info.signed_volume>0)) {
+            return "invalid gas surface, adjust grid or iso";
+        }
+        self.mesh=h.mesh.clone(); self.mesh.name=self.name;
+        self.mesh.r=0.36; self.mesh.g=0.38; self.mesh.b=0.4;
+        if (channel==1) { self.mesh.r=1; self.mesh.g=0.27; self.mesh.b=0.04; }
+        Json.Set(self.report,"surface_step",j.idx(frame.step)); Json.Set(self.report,"occupied",j.idx(h.occupied));
+        Json.Set(self.report,"volume_m3",Json.FromF64(info.signed_volume*scale*scale*scale));
+        return "";
+    }
+    pub fn export_atlas(path:string) -> string {
+        if (self.samples()==0) { return "simulate first"; }
+        if (!path.ToLower().EndsWith(".volume.json")) { return "choose a new .volume.json path"; }
+        const target=path.Substr(0,path.Len()-5)+".png";
+        if (files.exists(path) || files.exists(target)) { return "volume output already exists"; }
+        const run=self.runs.Get(0); const n=run.q.n;
+        const slices=self.samples()*n;
+        var cols=1; while (cols*cols<slices) { cols+=1; }
+        const w=cols*n; const h=((slices+cols-1)/cols)*n;
+        const rgba=Bytes.New(w*h*4); const maximum=[0.0,0.0,0.0];
+        for f in run.frames {
+            for i in 0..run.q.cells {
+                for k in 0..3 { maximum.Set(k,Math.Max(maximum.Get(k),f.scalar(i,k))); }
+            }
+        }
+        const frames=Json.Array();
+        for s in 0..self.samples() {
+            const f=run.frames.Get(s); const row=Json.Object(); Json.Set(row,"step",j.idx(f.step));
+            Json.Set(row,"time_s",Json.Get(f.stats,"time_s")); Json.Set(row,"first_tile",j.idx(s*n)); Json.Push(frames,row);
+            for i in 0..run.q.cells {
+                const tile=s*n+i/(n*n);
+                const p=4*((tile%cols)*n+i%n+((tile/cols)*n+(i/n)%n)*w);
+                for k in 0..3 {
+                    if (maximum.Get(k)>0) { rgba[p+k]=(f.scalar(i,k)*255.0/maximum.Get(k)+0.5) as int32; }
+                }
+                rgba[p+3]=255;
+            }
+        }
+        const encoded=png.encode_rgba8(rgba,0,w,h,w*4,67108864);
+        if (!encoded.ok) { return "volume PNG encoding failed"; }
+        const hash=images.signature(encoded.data); const pixel_hash=images.signature(rgba);
+        const desc=Json.Parse(r#"{"schema":"vbuilder.volume/1","sampling":"linear-data","channels":["smoke","heat","fuel"],"axes":"Z-up","tiles":"row-major,+x-right,+y-down,+z-next"}"#);
+        Json.Set(desc,"grid",j.idx(n)); Json.Set(desc,"columns",j.idx(cols)); Json.Set(desc,"width",j.idx(w)); Json.Set(desc,"height",j.idx(h));
+        Json.Set(desc,"origin_m",j.xyz(self.origin)); Json.Set(desc,"size_m",Json.FromF64(self.size)); Json.Set(desc,"frames",frames);
+        Json.Set(desc,"scale",j.xyz(c.v3(maximum.Get(0),maximum.Get(1),maximum.Get(2))));
+        Json.Set(desc,"image",Json.FromString(files.normalize_sep(target).Split("/").Last()));
+        Json.Set(desc,"sha256",Json.FromString(hash)); Json.Set(desc,"rgba_sha256",Json.FromString(pixel_hash));
+        Json.Set(desc,"simulation",Json.Parse(Json.Stringify(self.report)));
+        files.ensure_parent(path);
+        if (!publish.write_new_bytes(target,encoded.data)) { return "cannot publish volume PNG"; }
+        const back=files.read_bytes(target); const check=images.decode(back);
+        if (images.signature(back)!=hash || !check.ok || check.width!=w || check.height!=h || images.signature(check.data)!=pixel_hash ||
+            !publish.write_new(path,Json.Pretty(desc)+"\n")) {
+            if (images.signature(files.read_bytes(target))==hash) { files.remove_path(target); }
+            return "cannot verify atlas or publish volume descriptor";
+        }
+        return "";
+    }
+}
+pub fn make(op:json) -> Bake {
+    const out=new Bake {runs:List.New(),name:"",field:"smoke",size:2,level:0.05,origin:c.v3(0,0,0),op:Json.Null(),report:Json.Object(),error:"",mesh:c.new_mesh("")};
+    out.error=out.start(op); return out;
+}
+pub fn preset() -> json {
+    return Json.Parse(r#"{"op":"model.gas","name":"Plume","size_m":2,"field":"smoke","iso":0.05,"every":4,"settings":{"grid":24,"steps":32,"emit_steps":24,"iterations":16,"device":"auto"}}"#);
+}
+pub fn recipe(path:string) -> json {
+    const input=files.read_text_record(path);
+    if (!input.ok || input.data.Len()>1048576 || !j.object(input.data)) { return Json.Null(); }
+    const data=Json.Parse(input.data);
+    if (j.text(data,"schema")=="vbuilder.volume/1") { return Json.Parse(Json.Stringify(Json.Get(data,"simulation.recipe"))); }
+    return data;
+}
+fn fail(reason:string) -> json {
+    const result=Json.Parse(r#"{"schema":"vbuilder.gas/1","ok":false,"code":"E_GAS"}"#);
+    Json.Set(result,"error",Json.FromString(reason)); return result;
+}
+pub fn command(args:List<string>) -> json {
+    if (args.Len()<2 || args.Get(1).StartsWith("-")) { return fail("expected assets gas FILE"); }
+    var dest=""; var i=2;
+    while (i<args.Len()) {
+        const key=args.Get(i); i+=1; if (key=="--json") { continue; }
+        if (key!="-o" || i>=args.Len() || dest!="" || args.Get(i).StartsWith("-") || args.Get(i)=="") { return fail("invalid volume output option"); }
+        dest=args.Get(i); i+=1;
+    }
+    const op=recipe(args.Get(1)); if (Json.Type(op)!="object") { return fail("expected a gas recipe"); }
+    const b=make(op); if (b.error!="") { return fail(b.error); }
+    if (dest!="") {
+        const error=b.export_atlas(dest); if (error!="") { return fail(error); }
+        Json.Set(b.report,"output",Json.FromString(dest));
+    }
+    Json.Set(b.report,"ok",Json.FromBool(true)); return b.report;
+}

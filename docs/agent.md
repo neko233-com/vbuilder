@@ -646,3 +646,29 @@ For a scene in metres, send these operations in a revision-bound plan.
 - Reissue `groom.build` with changed settings. Replace the whole ordered `modifiers` array to edit the stack (up to 32 steps). `comb` bends tips by a scaled XYZ offset, `shorten` varies length, `frizz` varies local points and `clump` draws strands toward the nearest of the first 1–256 guide roots. Strength defaults to 0.5 and ranges from 0 to 1, excluding 1 for shorten and clump.
 - The receipt reports `weighted_area`, `active_faces`, `strands`, `modifiers`, `vertices`, `triangles` and `skinned`. Each strand gets a root blend of up to four joint influences. GLB contains capped UV meshes with those weights. Individual hair dynamics and collision are outside this bake.
 - Hand edits to the output geometry, locks, weights or changed scalp data block regeneration. `{"op":"groom.detach","part":"fringe"}` removes the recipe and keeps the mesh. Make a separate group to preserve an edited result.
+
+## Smoke and fire
+
+Use [the campfire recipe](../examples/plume.gas.json) as a `model.gas` operation before binding. The Agent adds a closed final-frame isosurface and includes the settings, compute backend and measurements in the operation detail. Export the resulting script with `eval --scene` to include the other parts.
+
+In Studio choose **Modify → Smoke and fire**. Run the preset, edit the recipe as JSON or open a recipe or saved volume descriptor. The small XZ view shows maximum heat and smoke along Y. Step through the samples. **Insert surface** adds the current closed mesh as a single undoable script change. **Export volume** retains the recipe and all sampled fields. Opening a descriptor simulates again with the recorded settings.
+
+```powershell
+vbuilder-cli assets gas examples/plume.gas.json -o build/fire.volume.json --json
+```
+
+Use a unique `name`, `op: "model.gas"` and a `settings` object. The cubic Z-up box has side `size_m` (default 2) and lower corner `origin_m` (default centered on XY, base at 0). `field` selects smoke, heat or fuel. The mesh threshold `iso` defaults to 0.05. `every` samples each Nth step plus the last. Omit it for only the final step. Empty isosurfaces are rejected. Closed surfaces use padded marching tetrahedra with linear crossings bounded to the interior 2–98% of each edge.
+
+| Settings | Meaning |
+| --- | --- |
+| `grid`, `steps`, `dt`, `iterations` | 8–64 cells per side, 1–480 steps, 0.0001–0.05 seconds, 2–80 pressure sweeps per step. Defaults are 24, 32, 1/48 s, 16. |
+| `source`, `radius`, `jet`, `emit_steps` | Spherical emitter in fractional box coordinates, acceleration in domain widths per second squared, active step count. |
+| `smoke`, `heat`, `fuel` | Source rates in relative units per second. |
+| `ignition`, `burn`, `soot`, `heat_yield` | Temperature threshold, fractional consumption rate, smoke and heat added per unit of burnt fuel. |
+| `buoyancy`, `weight`, `drag`, `dissipation`, `cooling` | Hot gas rises, smoke weight pulls down. Drag damps velocity. Dissipation and cooling reduce smoke and heat. |
+| `obstacles` | Up to 32 boxes given as normalized `[[minX,minY,minZ],[maxX,maxY,maxZ]]`. Cell centers in each half-open box become solid. |
+| `device` | `auto` prefers Metal or D3D11 compute and reports any fallback. `gpu` fails when unavailable. `cpu` uses the Wang float64 reference. |
+
+The solver stores positive face velocities and uses trilinear semi-Lagrangian transport, local combustion and Jacobi pressure projection in a uniform closed domain. Transport limits each backward displacement to 0.95 cells per axis. Check `max_face_courant` and reduce `dt` for fast jets. The field is an artistic approximation with numerical diffusion, static voxel obstacles and relative temperature. It has no adaptive grids or chemical kinetics. Limits are 600 million cell passes and 2,097,152 stored voxels across samples. For the comparison scope see [Bifrost smoke and combustion](https://help.autodesk.com/cloudhelp/ENU/Bifrost-Common/files/simulate-dynamic-effects/Bifrost_Common_simulate_dynamic_effects_create_aero_and_combustion_simulations_html.html).
+
+**Engine sampling**. Read the new `.volume.json` and adjacent PNG as linear data with sRGB conversion and mip generation disabled. The descriptor records the file and decoded pixel SHA-256 values, per-frame seconds, grid size and origin. For cell (x,y,z) use tile `first_tile+z`, column `tile % columns`, row `floor(tile / columns)`. Multiply each tile coordinate by `grid` and add x rightward and y downward from the upper left. Multiply normalized RGB by the three `scale` values for smoke, heat and fuel. Sample at texel centers and interpolate within the same tile before blending slices and frames. Alpha is 255 for used texels. The atlas carries scalar samples. GLB carries the selected surface.
