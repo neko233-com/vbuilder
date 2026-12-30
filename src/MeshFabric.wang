@@ -1,0 +1,186 @@
+// Authored, indexed cloth in metres. Edge constraints preserve triangle
+// lengths. Opposite vertices of adjacent faces resist bending across a fold.
+import "Core.wang" as c;
+import "ClothShell.wang" as shell;
+import "SecondarySolve.wang" as physics;
+import "LookDevice.wang" as device;
+import "EditJson.wang" as j;
+
+fn scalar(q:json,key:string,lo:float64,hi:float64,initial:float64) -> float64 {
+    if (!Json.Has(q,key)) { return initial; }
+    const n=Json.Get(q,key); if (!j.number(n)) { return lo-1; }
+    const f=Json.AsF64(n); if (!(f>=lo && f<=hi)) { return lo-1; }
+    return f;
+}
+fn field(n:json,i:int32,count:int32,initial:float64) -> float64 {
+    if (Json.Type(n)=="array") {
+        if (Json.Len(n)!=count || !j.number(j.row(n,i))) { return -1; }
+        return Json.AsF64(j.row(n,i));
+    }
+    if (Json.Type(n)=="null") { return initial; }
+    if (j.number(n)) { return Json.AsF64(n); }
+    return -1;
+}
+fn key(i:int32,k:int32,n:int32) -> int64 {
+    if (k<i) { return (k as int64)*n+i; } return (i as int64)*n+k;
+}
+fn set(dst:c.Mesh,src:c.Mesh) {
+    for i in 0..src.vcount() { dst.set_pt(i,src.pt(i)); }
+}
+pub class Run {
+    world:physics.World; contact:shell.Shell; verify:shell.Shell;
+    substeps:int32; passes:int32; check_self:bool; strict:bool; scale:float64;
+    previous:c.Mesh; fabric:c.Mesh; body:c.Mesh; prior:c.Mesh;
+    frame_body:c.Mesh; frame_fabric:c.Mesh;
+    peak:float64; pinned:int32; bends:int32; edges:int32; max_shift:float64;
+    fn links(m:c.Mesh,stretch:float64,bend:float64) -> string {
+        const across:Map<int64,int32> = Map.New();
+        for f in 0..m.tcount() {
+            const a=m.pt(m.tris.Get(3*f)); const b=m.pt(m.tris.Get(3*f+1)); const d=m.pt(m.tris.Get(3*f+2));
+            if (c.vLen(c.vCross(c.vSub(b,a),c.vSub(d,a)))*self.scale*self.scale<1e-14) { return "degenerate cloth triangle"; }
+            for k in 0..3 {
+                const i=m.tris.Get(3*f+k); const h=m.tris.Get(3*f+(k+1)%3); const other=m.tris.Get(3*f+(k+2)%3);
+                const id=key(i,h,m.vcount());
+                if (!across.Has(id)) {
+                    across.Set(id,other); self.world.link(i,h,stretch,0); self.edges+=1;
+                } else {
+                    const prior=across.Get(id);
+                    if (prior<0 || prior==other) { return "non-manifold cloth edge"; }
+                    self.world.link(prior,other,bend,2); self.bends+=1; across.Set(id,-1);
+                }
+            }
+        }
+        return "";
+    }
+    pub fn setup(m:c.Mesh,scale:float64,q:json) -> string {
+        self.scale=scale; const n=m.vcount();
+        if (m.tcount()<1 || n>100000 || m.tcount()>200000) { return "cloth needs 1..200000 faces and at most 100000 vertices"; }
+        const bad=j.fields(q,"pins mobility radius_m body_radius_m friction gravity wind damping follow stretch bend substeps iterations passes self_contact strict body");
+        if (bad!="") { return bad; }
+        self.substeps=2; self.passes=4; var iterations=8;
+        if (Json.Has(q,"substeps")) { self.substeps=j.get_int(q,"substeps",-1); }
+        if (Json.Has(q,"passes")) { self.passes=j.get_int(q,"passes",-1); }
+        if (Json.Has(q,"iterations")) { iterations=j.get_int(q,"iterations",-1); }
+        if (self.substeps<1 || self.substeps>16 || self.passes<1 || self.passes>16 || iterations<1 || iterations>64) {
+            return "expected substeps and passes in 1..16, iterations in 1..64";
+        }
+        const gravity=scalar(q,"gravity",0,100,9.81); const damping=scalar(q,"damping",0,500,1.4);
+        const follow=scalar(q,"follow",0,10000,0); const stretch=scalar(q,"stretch",0,1,0.0000001);
+        const bend=scalar(q,"bend",0,1,0.0002); const body=scalar(q,"body_radius_m",0,0.1,0);
+        if (gravity<0 || damping<0 || follow<0 || stretch<0 || bend<0 || body<0) { return "invalid cloth physical setting"; }
+        self.contact.body_radius=body; self.verify.body_radius=body;
+        var wind=c.v3(0,0,0);
+        if (Json.Has(q,"wind")) {
+            if (!j.vector(Json.Get(q,"wind"),3)) { return "expected wind [x,y,z]"; }
+            wind=j.point(Json.Get(q,"wind")); if (c.vLen(wind)>150) { return "cloth wind exceeds 150 m/s"; }
+        }
+        for name in ["strict","self_contact"] {
+            if (Json.Has(q,name) && Json.Type(Json.Get(q,name))!="bool") { return "expected boolean "+name; }
+        }
+        self.strict=!Json.Has(q,"strict") || j.flag(q,"strict");
+        self.check_self=!Json.Has(q,"self_contact") || j.flag(q,"self_contact");
+        self.world.configure(wind,0,gravity,damping,0,-1e12,iterations,false);
+        const pins=Json.Get(q,"pins"); const fixed:Map<int32,bool> = Map.New();
+        if (Json.Has(q,"pins") && Json.Type(pins)!="array") { return "expected cloth pin vertex IDs"; }
+        for k in 0..Json.Len(pins) {
+            const id=j.get_int(pins,j.at(k),-1);
+            if (id<0 || id>=n || fixed.Has(id)) { return "unknown or duplicate cloth pin"; }
+            fixed.Set(id,true);
+        }
+        const radii=Json.Get(q,"radius_m"); const drag=Json.Get(q,"friction"); const inv=Json.Get(q,"mobility");
+        for name in ["radius_m","friction","mobility"] {
+            if (Json.Has(q,name) && Json.Type(Json.Get(q,name))=="null") { return "null cloth map: "+name; }
+        }
+        for i in 0..n {
+            const radius=field(radii,i,n,0.002); const mu=field(drag,i,n,0.25); var w=field(inv,i,n,1);
+            if (!(radius>=0.00001 && radius<=0.1 && mu>=0 && mu<=1 && w>=0 && w<=1)) {
+                return "expected scalar or per-vertex radius_m (0.00001..0.1), mobility and friction (0..1)";
+            }
+            if (fixed.Has(i)) { w=0; }
+            if (w==0) { self.pinned+=1; }
+            self.world.node(c.vMul(m.pt(i),scale),w,radius,follow,1);
+            self.contact.vertex(w,radius,mu); self.verify.vertex(w,radius,mu);
+        }
+        if (self.pinned==n) { return "no mobile cloth vertices"; }
+        self.previous=m.clone(); self.fabric=m.clone(); self.frame_fabric=m.clone();
+        return self.links(m,stretch,bend);
+    }
+    pub fn collider(m:c.Mesh) {
+        const base=self.body.vcount();
+        for i in 0..m.vcount() { self.body.add_vert(0,0,0); }
+        for i in 0..m.tcount() { self.body.add_tri(base+m.tris.Get(3*i),base+m.tris.Get(3*i+1),base+m.tris.Get(3*i+2)); }
+    }
+    pub fn set_body(m:c.Mesh,base:int32) {
+        for i in 0..m.vcount() { self.body.set_pt(base+i,c.vMul(m.pt(i),self.scale)); }
+    }
+    fn scan(gpu:device.Compute,s:shell.Shell,a:c.Mesh,b:c.Mesh,apply:bool) -> string {
+        if (self.check_self) { s.scan(gpu,a,self.fabric,a,self.fabric,true,apply); }
+        if (self.body.tcount()>0) { s.scan(gpu,a,self.fabric,b,self.body,false,apply); }
+        if (s.error!="") { return s.error; }
+        if (!apply && self.strict && (s.crossings>0 || s.peak_left>0.000001)) { return "unresolved cloth contact"; }
+        return "";
+    }
+    pub fn begin(gpu:device.Compute,m:c.Mesh) -> string {
+        self.prior=self.body.clone(); self.frame_body=self.body.clone();
+        for i in 0..m.vcount() {
+            const p=c.vMul(m.pt(i),self.scale); const node=self.world.points.Get(i);
+            node.p.set(p.x,p.y,p.z); node.old.set(p.x,p.y,p.z);
+            self.previous.set_pt(i,p); self.fabric.set_pt(i,p); self.frame_fabric.set_pt(i,p);
+        }
+        if (self.body.tcount()>0) { self.verify.refit(self.frame_body,self.body); }
+        return self.scan(gpu,self.verify,self.frame_fabric,self.frame_body,false);
+    }
+    pub fn advance(gpu:device.Compute,m:c.Mesh,dt:float64,fade:float64) -> string {
+        const s=self.contact; const w=self.world;
+        for i in 0..m.vcount() { w.points.Get(i).goal.set(m.x.Get(i)*self.scale,m.y.Get(i)*self.scale,m.z.Get(i)*self.scale); }
+        w.step(dt);
+        if (self.body.tcount()>0) { s.refit(self.prior,self.body); }
+        for i in 0..m.vcount() {
+            const node=w.points.Get(i);
+            if (fade>0) {
+                const p=c.vLerp(node.p,node.goal,fade); node.p.set(p.x,p.y,p.z);
+            }
+            self.fabric.set_pt(i,node.p);
+        }
+        for k in 0..self.passes {
+            const prior=s.corrections;
+            const err=self.scan(gpu,s,self.previous,self.prior,true); if (err!="") { return err; }
+            if (s.corrections==prior) { break; }
+            for i in 0..m.vcount() {
+                const p=self.fabric.pt(i);
+                if (!(c.vLen(p)<1e8)) { return "unstable cloth projection"; }
+                w.points.Get(i).p.set(p.x,p.y,p.z);
+            }
+            if (k+1<self.passes) {
+                w.relax(dt);
+                for i in 0..m.vcount() { self.fabric.set_pt(i,w.points.Get(i).p); }
+            }
+        }
+        const check=self.scan(gpu,s,self.previous,self.prior,false); if (check!="") { return check; }
+        self.peak=Math.Max(self.peak,w.strain());
+        for i in 0..m.vcount() {
+            const q=w.points.Get(i); const p=self.fabric.pt(i);
+            self.max_shift=Math.Max(self.max_shift,c.vLen(c.vSub(p,q.goal)));
+            q.p.set(p.x,p.y,p.z);
+        }
+        set(self.previous,self.fabric); set(self.prior,self.body); return "";
+    }
+    // The delivered samples interpolate directly between frames, regardless
+    // of the number of internal substeps. Check that coarser sweep too.
+    pub fn frame(gpu:device.Compute) -> string {
+        if (self.body.tcount()>0) { self.verify.refit(self.frame_body,self.body); }
+        const err=self.scan(gpu,self.verify,self.frame_fabric,self.frame_body,false);
+        set(self.frame_fabric,self.fabric); set(self.frame_body,self.body); return err;
+    }
+    pub fn report() -> json {
+        const out=Json.Object(); Json.Set(out,"substep_contacts",self.contact.report()); Json.Set(out,"frame_contacts",self.verify.report());
+        Json.Set(out,"pinned",j.idx(self.pinned)); Json.Set(out,"edges",j.idx(self.edges)); Json.Set(out,"bends",j.idx(self.bends));
+        Json.Set(out,"max_strain",Json.FromF64(self.peak)); Json.Set(out,"max_shift_m",Json.FromF64(self.max_shift));
+        Json.Set(out,"steps",Json.FromI64(self.world.steps)); return out;
+    }
+}
+pub fn run() -> Run {
+    return new Run {world:physics.world(),contact:shell.shell(),verify:shell.shell(),substeps:0,passes:0,check_self:true,
+        strict:true,scale:1,previous:c.new_mesh(""),fabric:c.new_mesh(""),body:c.new_mesh("body"),prior:c.new_mesh(""),
+        frame_body:c.new_mesh(""),frame_fabric:c.new_mesh(""),peak:0,pinned:0,bends:0,edges:0,max_shift:0};
+}
