@@ -426,6 +426,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `mesh.collapse_edge` | `edge:[remove,keep]`; retains keep's attributes, swaps last vertex into the gap and reports remap / deleted faces. Cannot remove or renumber a locked vertex. |
 | `mesh.flip_faces`, `mesh.delete_faces` | Explicit `faces` IDs. Corner UVs follow their triangle vertices. |
 | `mesh.add_faces` | `triangles:[[i,j,k],...]` and, on textured parts, flat `uv:[[u,v],...]` for the new corners. |
+| [`groom.build`, `groom.paint`, `groom.detach`](#scalp-grooming) | Grow and style a separate skinned hair part. |
 | [`mesh.loft`](#profile-loft) | Connect two boundaries through one or more explicit XYZ guide rings. |
 | `mesh.fill_loop`, `mesh.bridge` | Ordered `loop` for planar fan or `loop` and `other` for matching disjoint rings. See [topology tools](topology-tools.md) for UV, grid, winding, twist and segment rules. |
 | `uv.unwrap`, `uv.set`, `uv.transform` | Replace the layer with smart projection (`padding` 0..0.25), or address `corners` with matching `values:[[u,v],...]` / `pivot`, `offset`, `scale` and `rotate` degrees. |
@@ -625,3 +626,23 @@ Use disjoint open boundaries of equal size (3–4096 vertices). Order the first 
 Each new row interpolates endpoint weights, shape offsets and layer sources by its fraction of total segments. UVs use column and row fractions when the mesh has UVs. The receipt includes `first_new_face`, `profile_width`, `loft_spans` and `loft_segments`.
 
 In the desktop vertex inspector select both ordered rings in sequence and choose **Loft waist**, **Loft** or **Loft flare**. These scale the middle profile to 75%, 100% or 125% and use four segments on each side.
+
+## Scalp grooming
+
+Choose the scalp in **Motion → Shape editor → Groom** on an editable take. **Grow hair** adds a separate part. Paint selected vertex IDs or enter a density brush in rest coordinates. Change strand dimensions, add and reorder modifiers, then save a new project. Undo restores the geometry, binding and take together. This panel edits the first group on that scalp. Agent plans can address additional groups by name.
+
+For a scene in metres, send these operations in a revision-bound plan.
+
+```json
+[
+  {"op":"groom.build","part":"fringe","settings":{"scalp":"cap","length":0.08,"width":0.0015,"count":128,"seed":35,"modifiers":[{"type":"comb","offset":[0,0.04,-0.03],"strength":0.8},{"type":"clump","guides":12,"strength":0.6}]}},
+  {"op":"groom.paint","part":"fringe","center":[0,0.07,1.72],"radius":0.05,"value":0.1,"flow":0.6},
+  {"op":"groom.paint","part":"fringe","vertices":[0,1,2],"value":0}
+]
+```
+
+- Supply a separate scalp with outward normals. Roots sample triangle area weighted by the linear vertex field `density` in [0,1] (default all ones). Painting changes the distribution of a fixed population. A brush blends toward `value` with smooth radial falloff and optional `flow` in (0,1]. An empty field or missed brush fails.
+- Use 1–16384 strands, 2–64 `segments`, 3–16 `sides`, at most 300000 vertices, and a seed in 1–2147483646. Dimensions use model units with `0 < tip <= width < length`. Tip diameter defaults to one quarter of root width. Optional `color` is RGB in [0,1].
+- Reissue `groom.build` with changed settings. Replace the whole ordered `modifiers` array to edit the stack (up to 32 steps). `comb` bends tips by a scaled XYZ offset, `shorten` varies length, `frizz` varies local points and `clump` draws strands toward the nearest of the first 1–256 guide roots. Strength defaults to 0.5 and ranges from 0 to 1, excluding 1 for shorten and clump.
+- The receipt reports `weighted_area`, `active_faces`, `strands`, `modifiers`, `vertices`, `triangles` and `skinned`. Each strand gets a root blend of up to four joint influences. GLB contains capped UV meshes with those weights. Individual hair dynamics and collision are outside this bake.
+- Hand edits to the output geometry, locks, weights or changed scalp data block regeneration. `{"op":"groom.detach","part":"fringe"}` removes the recipe and keeps the mesh. Make a separate group to preserve an edited result.

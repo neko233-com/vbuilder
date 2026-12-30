@@ -15,6 +15,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 
+Use `agent apply` with [`groom.build` and `groom.paint`](agent.md#scalp-grooming), then `agent inspect` to retrieve `parts[].groom.settings`. Use `groom.detach` to retain just the generated mesh and its binding.
+
 In an `agent apply` plan, [loft two boundaries](agent.md#profile-loft) with `mesh.loft` and check `loft_segments` in the receipt.
 
 Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) in an `agent apply` plan to preserve chart placement inside a group.
