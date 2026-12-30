@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[`equip.garment`](equip-events.md#garment-meshes) evaluates a separate single-part script. Its local declarations stay isolated. The replayed scene carries the resulting mesh and the binding carries one weight row per new vertex. Socket and costume events refer to the stable part name.
+
 Level recipes are host data, not pipe vocabulary. The generator resolves negative grid coordinates and both representations of a shared wall into one logical slot. It emits ordinary named parts, plus a `# game-grid/1 GRID_CM STORY_CM` comment for reopening the floor grid in Studio. Slot identity comes from reserved `lvl_` names, not spatial queries on edited triangles. Studio can reload a selected module batch after reopening. The `game-batch/1` header hashes the compact recipe, a newline and the emitted part lines with LF endings, including the last newline. Changing the recipe or a part line invalidates the saved digest. Both batch comments are inert during evaluation.
 
 Studio sends the same projected triangles used by the software viewport into a bounded 16×16 tile list. One GPU thread resolves one pixel (BGRA, depth, 1-based object ID); reverse list order plus replacement on equal depth preserves first-face priority. GPU dispatch is desktop policy, never a scene instruction. It is independent of the cache planner and offscreen path tracer.

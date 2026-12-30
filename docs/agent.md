@@ -203,6 +203,8 @@ For rigid equipment already aligned to the skeleton in the bind pose, bind the p
 
 To switch sockets **during** playback (for example stow on the back at frame 0, draw in the right hand at frame 8, stow again at frame 18), author `equip.anchors` and `equip.events` in a normal transaction. Unlike a static weight layer, events evaluate per frame in desktop playback, headless viewport rendering and `equip check`, and `equip export` delivers one verified GLB per state segment plus the frame-range manifest. See [event-driven equipment sockets](equip-events.md).
 
+Use [`equip.garment`](equip-events.md#garment-meshes) to add or replace a garment on a bound character. The same transaction can set costume events and check the result against the original project revision.
+
 ## Bake graph factors
 
 For a separate PNG, pass a connected graph to [agent texture](texture-tools.md#udim). Set `tile` for a UDIM output. The same field selects the embedded image in `material.image` and `material.flipbook`.

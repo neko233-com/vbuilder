@@ -901,6 +901,8 @@ cross-mesh triangle penetration. See [cross-rig fauna mapping](fauna-cross-rig.m
 
 ### Event-driven equipment sockets
 
+`agent apply` accepts [`equip.garment`](equip-events.md#garment-meshes) with a single inline mesh and a full-part binding. Use `agent spec --json` to list binding methods.
+
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
 `vbuilder.equip-events/1` tracks stored on the project manifest. `timeline` lists contiguous
 state segments and switches; `anchors` lists canonical socket anchors; `eval` reports one

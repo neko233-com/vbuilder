@@ -94,6 +94,8 @@ The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe s
 
 `mesh.circle`, `mesh.space` and `mesh.straighten` are [Agent plan operations](agent.md#loop-tools), not new pipeline syntax. The desktop and Agent both encode their result with the existing `mesh_patch` stage. Neither glass appearance nor `--ui-map` capture metadata is part of a scene file.
 
+The [Agent operation `equip.garment`](equip-events.md#garment-meshes) evaluates one named part in the model unit. An addition uses `mesh_snapshot` and a replacement uses `mesh_patch`. The binding stores fresh weights in original vertex order.
+
 `mesh |> mesh_patch(sha256)` applies the inert `#@vpatch1 <sha256> <payload>` record in this
 document. [Agent edits](agent.md) generate these records. The outer SHA-256 hashes the ASCII payload;
 the first 64 characters pin the upstream VBM1/VBM2 binary at author scale. Mode D carries sorted,

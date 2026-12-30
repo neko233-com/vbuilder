@@ -62,6 +62,36 @@ can be authored together or updated separately with `action:"costume"`.
   even when the total vertex count stays constant. Scrubbing uses the take's rational
   frame rate and leaves the authored binding and its edit revision untouched.
 
+## Garment meshes
+
+Use `equip.garment` in an Agent plan to add a skinned garment to a bound model
+or replace an existing part. For example, this adds a rigid cuff to a millimetre
+project with a `right_hand` joint.
+
+```json
+{
+  "op": "equip.garment", "action": "add", "part": "cuff",
+  "mesh": "units(\"mm\")\npart \"cuff\" = cylinder(radius=30,height=20,segments=32)\n",
+  "bind": {"op": "skin.set", "weights": ["right_hand", 1]}
+}
+```
+
+`mesh` contains a complete inline vbuilder-pipe script with exactly one part.
+Match its name and unit to the destination and place it in rest coordinates.
+Imported meshes can use the same self-contained `mesh_snapshot` records as a
+project source. The script runs in isolation. The resulting geometry and material
+are stored in the project. Use `action:"replace"` to keep the part's position in
+the part list and preserve its socket and costume tracks across topology changes.
+
+The nested `bind` applies to **all** new vertices. Omit the part and selection
+fields. Choose `skin.set` with weights or rows, `skin.auto`, `skin.transfer`
+from another part, or `skin.garment_transfer` for layer-aware surface matching.
+Replacement rejects locked weights, shape targets and linked component, face,
+UV, skin layer, material slot or surface binding data on the target. Add another
+part and use complementary costume visibility events to keep both outfits.
+Variant labels alone do not change mesh data. Dry-run the plan before publishing
+to a fresh project and check garment/body intersections over the take.
+
 ## Desktop export
 
 In Motion, open the project's saved timeline, select **GLB** and choose **Bake clip**.
