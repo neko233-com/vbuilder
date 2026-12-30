@@ -148,6 +148,11 @@ Enable **Walk paths** in Level design to show traversable floor centres on the s
 Turquoise lines join neighbours and amber lines cross stories. Centre colours cycle by connected
 island. The panel counts islands and flags missing or obstructed stairs and off-grid spawns.
 
+With two or more character spawns, use **Spawn route** to cycle through
+destinations from the first spawn. The overlay highlights the shortest route
+on the current floor in gold. A green square marks the start. A red destination
+is unreachable. Cycle past the last destination to restore the island view.
+
 The level report includes `walk` in scene layout centimetres. The export combines all verified
 batches before testing, then maps positions and dimensions into glTF metres. Each node records
 its original `cell` (x, y, story), `position` and `island`. Undirected links index nodes by `a`
@@ -155,6 +160,16 @@ and `b` with an optional `stairs` index. `spawn_nodes` follows spawn order with 
 unavailable centre. `issues[].index` refers to the affected spawn or stairs record. A missing
 landing requires a floor one cell beyond the upper tread. For a blocked flight inspect the named
 `part`. Cells with obstructed centres contribute to `blocked_cells`.
+
+Lengths with the suffix `_m` are always metres. A link's `length_m` measures
+centre-to-centre travel. For stairs this adds both approaches to the sloped
+run. When spawns exist, `walk.routes` stores one shortest-path tree from
+spawn 0. `root_node` is its node index. For destination spawn `s`, look up
+`i = spawn_nodes[s]` and read `distance_m[i]`. A negative node or null
+distance means unreachable. Follow the opposite end of `links[via_link[i]]`
+until reaching the root, then reverse that list. The root and unreachable
+nodes have `via_link` equal to −1. `unreachable_spawns` lists zero-based
+spawn indices. If the first spawn is off-grid the entire list is unreachable.
 
 The test sweeps an upright 64 cm square box at the tallest batch character height against authored
 colliders along each cardinal path and tread. A clear off-centre detour can still appear disconnected.

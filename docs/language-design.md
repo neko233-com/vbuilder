@@ -563,3 +563,5 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.
 
 [Cloth delivery](cloth-tri-ccd.md#packed-animation-checks) reconstructs surfaces from packed GLB streams and verifies subframe sweeps independently of solver state.
+
+[Level spawn routes](game-assets.md#walk-paths) use a shared shortest-path tree over verified walk links. Distance fields ending in `_m` use metres in both the layout and delivery graph.

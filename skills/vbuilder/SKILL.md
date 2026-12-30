@@ -326,3 +326,5 @@ Use `agent graph FILE.material.json --json` to inspect a [shared material](../..
 For [layered clothing](../../docs/agent.md#mesh-cloth), add peers to `cloth.bake.settings.layers`. Use part-local pins and maps. Check `coupled` before rebaking, clearing or detaching any member. These operations affect the entire set.
 
 Check [packed cloth](../../docs/cloth-tri-ccd.md#packed-animation-checks) on `agent bake`. Divide `failed_tick` by `divisions` to locate a failed interval. Revisit the collider and motion before rebaking.
+
+For [spawn routes](../../docs/game-assets.md#walk-paths), check `walk.routes.unreachable_spawns` and index `distance_m` by the target's `spawn_nodes` entry. Distances start at the first spawn.

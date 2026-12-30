@@ -839,7 +839,7 @@ The sample has five automatic matches and one custom `Look_CTRL`. Inspect `joint
 After saving `addon builtin level` output, use `export map.vbuilder --profile level_tile --pivot origin --out build/map.glb`. For a stamped static scene, omitting both flags selects the same defaults in GLB/glTF export and MCP `export_target`. Use an explicit `generic` profile for geometry alone.
 GLB and glTF carry [verified gameplay data](game-assets.md#level-delivery) in `asset.extras.level` and the asset manifest. MCP `export_target` reads the source units by default.
 
-Inspect `walk.islands`, `walk.spawn_nodes` and `walk.issues` in the level report or the combined `level_tile` [walk graph](game-assets.md#walk-paths).
+Inspect `walk.islands`, `walk.spawn_nodes`, `walk.routes.unreachable_spawns` and `walk.issues` in the level report or the combined `level_tile` [walk graph](game-assets.md#walk-paths).
 
 Generate [fitted cabinetry](game-assets.md#fitted-interiors) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/kitchen.json) --json`.
 
