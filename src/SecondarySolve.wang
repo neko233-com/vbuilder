@@ -2,6 +2,8 @@
 // kinematic goals and capsule transforms at the actual substep times. No
 // wall-clock state, frame-number units or scene/global scratch.
 import "Core.wang" as c;
+import "ClothTriCCD.wang" as tri;
+import "EditJson.wang" as j;
 
 fn copy(v:c.V3) -> c.V3 { return c.v3(v.x,v.y,v.z); }
 fn set(dst:c.V3,src:c.V3) { dst.set(src.x,src.y,src.z); }
@@ -199,6 +201,8 @@ fn separate(a:Point,b:Point,resolve:bool) -> float64 {
 }
 
 pub class World {
+    cloth_start:c.Mesh; cloth_end:c.Mesh; cloth_ids:List<int32>; mobility:List<float64>;
+    tri_steps:int64; tri_resolved:int64; tri_unresolved:int64; tri_error:string;
     points:List<Point>; links:List<Link>; bodies:List<Capsule>; air:Air;
     order:List<int32>; widest:float64; floor_z:float64; gravity:float64; damping:float64;
     iterations:int32; self_contact:bool; friction:float64; contacts:int64; pairs:int64; steps:int64;
@@ -228,9 +232,21 @@ pub class World {
     // Row-major grid. A single column is a strand. Diagonals resist shear
     // in either direction; second neighbours independently resist curling.
     pub fn grid(first:int32,width:int32,rows:int32,stretch:float64,shear:float64,bend:float64) {
+        const base=self.cloth_ids.Len();
         for y in 0..rows {
             for x in 0..width {
                 const i=first+y*width+x;
+                if (width>1 && rows>1) {
+                    self.cloth_ids.Push(i); self.mobility.Push(0.0);
+                    const k=base+y*width+x;
+                    self.cloth_start.add_vert(0,0,0); self.cloth_end.add_vert(0,0,0);
+                    if (x>0 && y>0) {
+                        self.cloth_start.add_tri(k-width-1,k-width,k);
+                        self.cloth_start.add_tri(k-width-1,k,k-1);
+                        self.cloth_end.add_tri(k-width-1,k-width,k);
+                        self.cloth_end.add_tri(k-width-1,k,k-1);
+                    }
+                }
                 if (y>0) { self.link(i-width,i,stretch,0); }
                 if (x>0) { self.link(i-1,i,stretch,0); }
                 if (x>0 && y>0) {
@@ -418,15 +434,63 @@ pub class World {
         Json.Set(out,"peak_prevented_m",Json.FromF64(self.ccd_peak));
         return out;
     }
+    pub fn triangle_report() -> json {
+        const out=Json.Object();
+        Json.Set(out,"faces",j.idx(self.cloth_start.tcount()));
+        Json.Set(out,"steps",Json.FromI64(self.tri_steps));
+        Json.Set(out,"corrections",Json.FromI64(self.tri_resolved));
+        Json.Set(out,"unresolved_steps",Json.FromI64(self.tri_unresolved));
+        Json.Set(out,"error",Json.FromString(self.tri_error));
+        return out;
+    }
+    // Use the actual start position, since friction and capsule projection
+    // change the velocity history stored in Point.old during this substep.
+    fn cloth_contacts(dt:float64) {
+        self.tri_steps+=1;
+        var peak=1e-12;
+        for i in 0..self.cloth_ids.Len() {
+            const q=self.points.Get(self.cloth_ids.Get(i));
+            self.cloth_end.set_pt(i,q.p); peak=Math.Max(peak,q.inv);
+        }
+        for i in 0..self.cloth_ids.Len() {
+            self.mobility.Set(i,self.points.Get(self.cloth_ids.Get(i)).inv/peak);
+        }
+        const result=tri.resolve_self(self.cloth_start,self.cloth_end,2000000,4,self.mobility);
+        if (!j.flag(result.report,"ok")) {
+            self.tri_unresolved+=1; self.tri_error=j.text(result.report,"error"); return;
+        }
+        const count=j.get_int(result.report,"resolved",0);
+        if (count==0) {
+            if (j.flag(result.report,"hit")) { self.tri_unresolved+=1; }
+            return;
+        }
+        self.tri_resolved+=count as int64;
+        for i in 0..self.cloth_ids.Len() {
+            const q=self.points.Get(self.cloth_ids.Get(i));
+            if (q.inv>0) { set(q.p,result.a.pt(i)); }
+        }
+        // Settle stretched links and recheck the body before measuring the
+        // final sweep. A correction can move a neighbour into another panel.
+        self.project(1/(dt*dt),2);
+        for i in 0..self.cloth_ids.Len() { self.cloth_end.set_pt(i,self.points.Get(self.cloth_ids.Get(i)).p); }
+        const check=tri.detect_self(self.cloth_start,self.cloth_end,2000000);
+        if (!j.flag(check,"ok") || j.flag(check,"hit")) { self.tri_unresolved+=1; }
+        if (!j.flag(check,"ok")) { self.tri_error=j.text(check,"error"); }
+    }
     pub fn step(dt:float64) {
         if (dt<=0) { return; }
         const list=self.points; self.steps+=1;
+        const cloth=self.self_contact && self.cloth_start.tcount()>0;
+        if (cloth) {
+            for i in 0..self.cloth_ids.Len() { self.cloth_start.set_pt(i,list.Get(self.cloth_ids.Get(i)).p); }
+        }
         for i in 0..list.Len() {
             const q=list.Get(i); self.air.sample(q.p,self.local_wind);
             q.advance(dt,self.gravity,self.damping,self.local_wind);
         }
         self.continuous_contacts(true,self.friction);
         self.project(1/(dt*dt),self.iterations);
+        if (cloth) { self.cloth_contacts(dt); }
     }
 }
 
@@ -445,6 +509,8 @@ fn swept_overlap(start:c.V3,end:c.V3,pr:float64,b:Capsule) -> bool {
 
 pub fn world() -> World {
     return new World {points:List.New(),links:List.New(),bodies:List.New(),air:air(),order:List.New(),widest:0,
+        cloth_start:c.new_mesh("cloth"),cloth_end:c.new_mesh("cloth"),cloth_ids:List.New(),mobility:List.New(),
+        tri_steps:0,tri_resolved:0,tri_unresolved:0,tri_error:"",
         floor_z:0,gravity:9.81,damping:1.4,iterations:8,self_contact:true,friction:0.25,
         contacts:0,pairs:0,steps:0,ccd:0,ccd_peak:0,local_wind:c.v3(0,0,0)};
 }

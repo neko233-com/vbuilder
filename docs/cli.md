@@ -732,7 +732,10 @@ To rebind an existing mesh, edit `guides[].points` in the [ribbon recipe](../exa
 For triangle-mesh continuous self-collision between linear morph samples,
 `vbuilder-cli cloth-tri-ccd --a0 FILE.json --a1 FILE.json [--b0 FILE.json --b1 FILE.json] [--limit N] [--resolve]`
 finds the earliest triangle-triangle impact, applies bounded vertex separation with optional
-pinned mobility, and returns `vbuilder.cloth-tri-ccd/1`; see [cloth triangle CCD](cloth-tri-ccd.md).
+pinned mobility, and returns `vbuilder.cloth-tri-ccd/1`. With `self_contact` enabled,
+`anim dynamics` also checks the garment control net at every solver step. Read
+`stats.triangle_ccd.unresolved_steps` and `error` before using the baked motion.
+See [cloth triangle CCD](cloth-tri-ccd.md#animated-cloth).
 
 Each substep resolves **continuous collisions** before the XPBD constraint pass: moving cloth points and tapered body capsules are sampled over the substep, the first time of impact is bisected, the point is projected out at impact, and its remaining relative motion continues from that surface. Floor crossings are clamped at the time of impact instead of tunneling through the ground. `stats.continuous_contacts` and `stats.peak_prevented_m` report how many impacts were resolved and the deepest crossing prevented; `stats.max_body_penetration_m` still reports the discrete residual after projection.
 

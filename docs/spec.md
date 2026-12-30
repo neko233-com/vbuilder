@@ -551,6 +551,11 @@ See [CLI](cli.md#settings-and-data-packs) and [sample packs](../examples/studio/
 
 `stats`: `solver` (cpu-xpbd, cpu-drift or cpu-xpbd+drift), `controls`, `particles`, `capsules`, `links`, `steps`, projection counts `contacts` and `pairs`, `peak_strain` (relative stretch), `max_body_penetration_m`, `max_guide_overlap_m`, `new_joints`, `bones`, `new_parts`, `parts`, `triangles` and `vertices`. Residuals refer to simulated guide points at sampled frames, **not** surface intersections. Joint limit 1024; up to 1200 frame intervals, 140000 joint samples and 60 s of constraint simulation. See [usage](cli.md#secondary-motion).
 
+[`stats.triangle_ccd`](cloth-tri-ccd.md#animated-cloth) adds the cloth control net's
+`faces`, swept `steps`, applied `corrections`, `unresolved_steps` and last `error`
+(empty string if no solver error). Disabling `self_contact` leaves the triangle
+step count at zero. Hair strands have no triangular control faces.
+
 ### Creatures
 
 The optional desktop accepts a listed species as `--preset` and the short action ID as `--anim`. The window reports the full key; the short form does not shadow a key on other skeletons. Without `--anim`, the first preset action is selected. See [desktop workflow](studio.md#动物工作台).

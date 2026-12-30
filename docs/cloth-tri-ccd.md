@@ -5,9 +5,25 @@ point-capsule CCD in `src/SecondarySolve.wang`. It answers: *given two linearly 
 triangle meshes over one substep (or two cloth frames), when is the earliest continuous
 triangle-triangle contact, and how do we separate the involved vertices?*
 
-Units are metres / seconds / Z up. Everything is deterministic, pure Wang, with no wall-clock
-state, global scratch or hidden caches. This module is **not wired into `main.wang`** by itself;
-the desktop/CLI integration calls `ClothTriCCD.run(args, as_json)` or `ClothTriCCD.evaluate(spec)`.
+Units are metres / seconds / Z up. The standalone `cloth-tri-ccd` command and the
+desktop and CLI secondary motion solver use the same CPU contact calculation.
+
+## Animated cloth
+
+With `self_contact` enabled, `anim dynamics` triangulates the simulated cape,
+skirt or scarf guides. The two scarf panels share one collision mesh. Each
+substep sweeps from the saved start positions to the positions after XPBD
+projection. Faces sharing a vertex are skipped. Inverse masses determine
+how much each face moves. Pins follow their animated goals throughout.
+After up to four corrections the solver projects the links and body constraints
+again and checks the corrected sweep. A sweep tests at most two million pairs.
+
+`stats.triangle_ccd` reports `faces`, `steps`, `corrections`, `unresolved_steps`
+and the last `error`. A step with a residual hit or solver error counts as
+unresolved. Motion highlights the clearance readout in amber in this case.
+Hover for the correction count and the unresolved count marked with `!`.
+These measurements cover the simulated guide triangles. Inspect the final
+skinned mesh separately for contact at seams, decorative trim and loop blends.
 
 ## Report schema
 

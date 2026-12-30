@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+`self_contact` belongs to the dynamics recipe. The CPU solver checks swept triangles on the garment control net and records `stats.triangle_ccd`. Only the resulting joint animation and skin are needed for playback.
+
 [`equip.garment`](equip-events.md#garment-meshes) evaluates a separate single-part script. Its local declarations stay isolated. The replayed scene carries the resulting mesh and the binding carries one weight row per new vertex. Socket and costume events refer to the stable part name.
 
 Level recipes are host data, not pipe vocabulary. The generator resolves negative grid coordinates and both representations of a shared wall into one logical slot. It emits ordinary named parts, plus a `# game-grid/1 GRID_CM STORY_CM` comment for reopening the floor grid in Studio. Slot identity comes from reserved `lvl_` names, not spatial queries on edited triangles. Studio can reload a selected module batch after reopening. The `game-batch/1` header hashes the compact recipe, a newline and the emitted part lines with LF endings, including the last newline. Changing the recipe or a part line invalidates the saved digest. Both batch comments are inert during evaluation.
