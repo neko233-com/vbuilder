@@ -254,6 +254,10 @@ See [desktop options, Auto Save and capture JSON](cli.md#7-desktop-editor).
 | `m` | 1.0 |
 | `cm` | 0.01 |
 | `mm` | 0.001 |
+| `ft` | 0.3048 |
+| `in` | 0.0254 |
+
+- `feet(x)` and `inches(x)` convert one numeric argument into the active script unit. Set the unit before defining lengths. In an inch scene `feet(6)+inches(8)` yields 80. In a metre scene it yields 2.032.
 
 - Exports: `.glb` / `.gltf` convert Z-up to glTF Y-up `(x, z, -y)` and multiplies positions by
   `unit_scale` (or `--export-scale` override), embeds PBR material color/metallic/roughness and
@@ -288,7 +292,7 @@ A reserved standalone comment `#@vmesh1 SHA256 LOWERCASE_HEX` stores a VBM1 or V
 
 | Statement | Form | Effect |
 |---|---|---|
-| Unit | `units("m" \| "cm" \| "mm")` | Sets script length unit. |
+| Unit | `units("m" \| "cm" \| "mm" \| "ft" \| "in")` | Sets script length unit. |
 | Binding | `let name = expr` | Private immutable value; does NOT add to `scene.parts`. Value semantics: transforms return new meshes. |
 | Part | `part "name" = expr` (or `part name = expr`) | Named scene node; added to `s.parts` in definition order (duplicate name replaces in place); also updates `s.last`. |
 | Check | `check rule1, rule2` | Assertion on the most recent mesh (`s.last`). `check(...)` parens tolerated. |
@@ -442,7 +446,7 @@ hint>`. `L`/`C` are 1-based; source-independent engine gates report line/column 
 | `E_UNKNOWN_VAR` | Variable / binding name not defined. | Add a top-level `let name = ...` binding or fix the name. |
 | `E_ARGS` | Wrong argument count, duplicate keyword, positional after keyword, both positional and named, missing required argument, unknown check rule, empty part name. | Put positional args before keyword args; pass each kwarg once; use supported rule names. |
 | `E_VALUE` | Numeric value out of range (e.g. non-positive radius/height, unknown preset without color, self-intersecting outline in strict mode). | Use positive dimensions within documented ranges; pick a listed preset or pass explicit `color`. |
-| `E_UNIT` | `units(...)` received a non-string or unsupported unit name. | Use `units("m")`, `units("cm")` or `units("mm")`. |
+| `E_UNIT` | `units(...)` received a non-string or unsupported unit name. | Choose `m`, `cm`, `mm`, `ft` or `in`. |
 | `E_CHECK` | A `check` rule failed (expected vs actual). | Inspect the reported mesh near `open_at`; adjust geometry or rule threshold. |
 | `E_MESH_EMPTY` | Script produced no exportable mesh part. | Add a `part "name" = ...` statement. |
 | `E_WATERTIGHT` | Strict topology gate: a selected part has open / non-manifold edges, before any output file is written. | Close boundary holes near `open_at`, ensure cutters pass fully through the target, or pass `--no-strict`. |

@@ -198,7 +198,7 @@ check max_tris=3000
 - Comments: `#` or `//` outside strings (single `/` stays division, e.g. `d/2`).
 - Optional numeric kwargs use documented defaults when omitted (`segments=32`, `rings=16`, `sx/sy/sz=1`); required missing kwargs raise `E_ARGS`.
 - Primitive placement order is `rot -> z0 -> at`; `at` array creates multi-shell copies (safe in `cut`/`union` — multi-shell booleans run per connected shell).
-- `units("m" | "cm" | "mm")` — length unit (default `m`).
+- `units("m" | "cm" | "mm" | "ft" | "in")` sets the length unit (default `m`). Set it first. Use `feet(6)+inches(8)` for a mixed length in any scene.
 - `let name = expr` — private immutable binding; not in scene graph.
 - `part "name" = expr` — named scene node; also updates `s.last`.
 - `check rule1, rule2` — asserts on most recent mesh (`s.last`); put it right after the part.

@@ -332,6 +332,10 @@ first positional argument at each stage.
 | `m` | 1.0 |
 | `cm` | 0.01 |
 | `mm` | 0.001 |
+| `ft` | 0.3048 |
+| `in` | 0.0254 |
+
+`feet(x)` and `inches(x)` evaluate to numbers in the active scene unit. For a door, `box(feet(3), inches(1+3/4), feet(6)+inches(8))` gives the same physical dimensions in all five units. Studio rounds imperial dimensions to the nearest 1/64 inch for display. Model data retains the original precision.
 
 `units("mm")` is strongly recommended for small mechanical parts so numbers stay readable
 (e.g. `width=60` millimeters).

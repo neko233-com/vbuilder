@@ -11,7 +11,7 @@
 | 服装与装备 | [更换衣料网格](docs/equip-events.md#garment-meshes)，设置[装备挂点事件](docs/equip-events.md)并[烘焙衣料](docs/agent.md#mesh-cloth)。次级运动支持[控制网格碰撞](docs/cloth-tri-ccd.md#animated-cloth)和[蒙皮表面连续碰撞](docs/cloth-tri-ccd.md#skinned-garment-pass)。 |
 | 多角色动画 | [同时播放和点选角色](docs/scene-timeline.md#editing-one-actor)，[编辑约束图](docs/scene-constraints.md#desktop-graph-editor)、[连接属性](docs/scene-constraints.md#scalar-connections)并[烘焙关键帧](docs/scene-constraints.md#bake-an-editable-take)。 |
 | 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
-| 关卡地编 | 用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点连通性](docs/game-assets.md#walk-paths)。 |
+| 关卡地编 | 可用 `feet(6)+inches(8)` [混合输入英尺与英寸](docs/spec.md#2-files-units-and-coordinates)。用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点连通性](docs/game-assets.md#walk-paths)。 |
 | 关卡交付 | 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。桌面、CLI 和 MCP 会识别已保存的批次，随 GLB/glTF [交付关卡数据](docs/game-assets.md#level-delivery)。 |
 
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。

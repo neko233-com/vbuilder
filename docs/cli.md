@@ -17,6 +17,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 Use `agent apply` with [`groom.build` and `groom.paint`](agent.md#scalp-grooming), then `agent inspect` to retrieve `parts[].groom.settings`. Use `groom.detach` to retain just the generated mesh and its binding.
 
+Set `units("ft")` or `units("in")` at the start of a scene. Use `feet(x)` and `inches(x)` for [mixed dimensions](spec.md#2-files-units-and-coordinates). The `export --units` and `agent import --unit` overrides also accept `ft` and `in`. Skinned GLB imports with a vbuilder skin map infer the author unit from the scale.
+
 In an `agent apply` plan, [loft two boundaries](agent.md#profile-loft) with `mesh.loft` and check `loft_segments` in the receipt.
 
 Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) in an `agent apply` plan to preserve chart placement inside a group.
