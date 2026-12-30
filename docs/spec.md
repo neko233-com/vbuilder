@@ -10,6 +10,8 @@ Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `b
 
 `timeline scene replace-take` produces a fresh `vbuilder.timeline/1` with the selected motion channels replaced. The `vbuilder.scene-timeline/1` result includes `ok`, `op`, `actor` and `output` on success or `ok` and `error` on failure.
 
+[`rig.modules`](agent.md#modular-control-rigs) accepts `preset:"humanoid"`, a `vbuilder.control-template/1` or `clear:true`. It stores `rigJoints[].controlTemplate` by stable joint identity. `rig.control_rig` is a derived `vbuilder.control-rig/1` with portable template, build order and controls. `anim.control` keys FK handles and `anim.body_ik` accepts goal handles.
+
 [`anim.body_ik`](agent.md#whole-body-ik) writes sampled FK layers. Its receipt reports `converged`, `iterations`, `layers`, `max_error`, `tolerance` and `effectors[{bone,frame,max_error}]` in model units.
 
 Object `attributes` map names to linear `[seconds,value]` tracks. [Scalar connections](scene-constraints.md#scalar-connections) use `type:"connect"` with `input`, `output`, optional `remap`, `gain` and `bias`. Scene samples include named values under `attributes`. Constraint reports include the evaluated `intensity` on lights.

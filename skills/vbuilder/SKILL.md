@@ -15,6 +15,8 @@ For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu
 
 Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors. For a scene with [linked projects](../../docs/scene-timeline.md#linked-projects), omit `--rig` and save in the scene directory. Inspect `viewport_gpu.scene_actors` for the active window. Otherwise supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
 
+After fitting a binding, [build control components](../../docs/agent.md#modular-control-rigs) with `rig.modules` and inspect the generated FK and goal IDs. Use `anim.control` for local keys.
+
 For simultaneous hand and foot targets use [`anim.body_ik`](../../docs/agent.md#whole-body-ik). Use strict tolerance for planted contacts and verify the baked joint positions before delivery.
 
 Use [`connect`](../../docs/scene-constraints.md#scalar-connections) for a single transform channel, `attr.NAME` or light intensity. Check the baked values on the scene clock.

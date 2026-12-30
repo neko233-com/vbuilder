@@ -430,6 +430,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `uv.unwrap`, `uv.set`, `uv.transform` | Replace the layer with smart projection (`padding` 0..0.25), or address `corners` with matching `values:[[u,v],...]` / `pivot`, `offset`, `scale` and `rotate` degrees. |
 | `material.bake_pbr` | Inline `graph` and optional object `inputs` (including `samples` or `uv_grid`). Store every wired output socket on `part` via `material.set`. See [graph baking](#bake-graph-factors). |
 | `material.set` | Any of `name`, `color:[r,g,b]`, `metallic`, `roughness` and extended PBR fields (`emission`, `emission_strength`, `alpha`, `alpha_mode`, `alpha_cutoff`, `double_sided`, `ior`, `transmission`, `thickness`, `attenuation_color`, `attenuation_distance`, `clearcoat`, `clearcoat_roughness`, `sheen`, `sheen_roughness`, `sheen_color`, `specular`, `specular_color`, `anisotropy`, `anisotropy_rotation`, `iridescence`, `iridescence_ior`, `iridescence_thickness`, `subsurface`, `subsurface_color`, `normal`, `normal_scale`, `occlusion`, `cel_bands`, `face_shadow_mask`, `hair_highlight`, `outline_width`). Numeric components in their documented ranges; omitted fields stay unchanged. |
+| [`rig.modules`, `anim.control`](#modular-control-rigs) | Generate a hierarchy on fitted guides and key FK controls. |
 | `rig.create` | Either custom `bones` (one root, parents declared first) or `kind:humanoid/animal_humanoid`. `method:rigid` + `bone`, `method:nearest` + optional `slots` 1..4, or `method:capture` for existing fitted weights. Does not overwrite a binding. |
 | `bone.add`, `bone.set`, `bone.move` | `bone` and `head`/`tail` for set, both and `parent` for add; move uses `delta` and optional `subtree:true`. |
 | `bone.reparent`, `bone.rename`, `bone.remove` | `bone` with `parent`, `name` or optional `fallback` for removing an influenced leaf. Rest points stay in author space; reordering remaps slots. Rename updates keyed/IK references; flatten live library strips first. |
@@ -448,6 +449,51 @@ Every part-level operation requires `part`. Every operation has `op`.
 | [`anim.body_ik`](#whole-body-ik) | Bake simultaneous reach and contact goals to ordinary editable FK layers. |
 | `anim.ik` | `root`, `mid`, `end`, `pole` and `keys:[[frame,x,y,z,weight],...]`. Replaces the chain with this root; root + `remove:true` removes it. |
 | `anim.flatten` | Bake a keyed copy, optionally trim `start`/`end`, retime to `frames`, `reverse` and set `loop`. Markers resample as well. Removes live IK and strips. |
+
+## Modular control rigs
+
+Start with fitted guides from `rig.create` or a bound character. In **Motion → Body IK
+→ Control rig**, choose **Build biped** for the standard 21 joints or edit a **Guide
+template** for a custom skeleton. Cycle handles or type a **Control ID**. A circle
+marks the selected FK joint and a square marks an IK goal. **Control key** writes
+local XYZ degrees at the playhead. **Use goal** loads the configured defaults into
+the body solver. Save a character project to keep the template and keys.
+
+```json
+[
+  {"op":"rig.modules","preset":"humanoid"},
+  {"op":"anim.control","control":"neck_1","id":"nod","frame":6,"rotation":[10,0,0]},
+  {"op":"anim.body_ik","id":"reach","start":0,"end":12,"effectors":[
+    {"control":"left_arm_goal","offset":[10,30,60]},
+    {"control":"left_leg_goal","anchor":0},{"control":"right_leg_goal","anchor":0}]}
+]
+```
+
+A custom build takes a `template` instead of a preset. Components follow the
+actual guide hierarchy. Start at the skeleton root. Attach each additional
+component to the FK handle of its first bone's immediate parent.
+
+```json
+{"op":"rig.modules","template":{"schema":"vbuilder.control-template/1","components":[
+  {"id":"body","type":"spine","bones":["hips","spine","chest"]},
+  {"id":"left","type":"limb","connect":"body_2","bones":["left_shoulder","left_upper_arm","left_lower_arm","left_hand"],"pull":0.8}
+],"steps":[{"op":"mirror","source":"left","id":"right","from":"left_","to":"right_"}]}}
+```
+
+- Up to 128 components. Each has a unique safe ID of up to 36 characters
+  and up to 64 consecutive deform bones. Each bone belongs to one component.
+  A `chain` needs at least one guide, `spine` two, `limb` three and `socket` exactly
+  one. The FK handles are `ID_0`, `ID_1` and so on. Optional `size` scales the marker.
+- Set a zero-based `tip` to add `ID_goal`. Limbs default to their final joint,
+  with a minimum index of 2. Configure `reach`, `pull` and `hold_rotation` here
+  or override them per solve. A mirror step maps existing opposite-side guides
+  by name, copies settings and can override `connect`.
+- Inspect `rig.control_rig` for build order, controls and an expanded portable
+  template. The project stores stable joint references under `rigJoints`.
+  Rebuilding after a rename or guide move uses the current names and coordinates.
+  Removing a referenced joint or breaking a connector requires a template change
+  or `{"op":"rig.modules","clear":true}`. Clearing keeps previously authored
+  motion. The virtual handles add no skin influences or exported helper bones.
 
 ## Whole-body IK
 
