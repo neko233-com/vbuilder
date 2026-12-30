@@ -147,10 +147,12 @@ params)` returning `Solve { ok, error, weights, gains }` (weights and gains are
 aligned with `Library.items`; pass an empty envelopes list to use each target's
 default, or one envelope per target). The resolved weight of a shape feeds any
 dependent shape driver; custom parameters live in `params` (for example
-`{"squint":0.4}`). Existing playback sampling (`Anim.Sampler`) still calls the
-bone-only `Target.gain(channels)`; shape-key and custom-parameter drivers are
-evaluated through `Library.resolve` and validated through the persisted binding
-records, not yet wired into `Anim.Sampler`'s tick loop. Drivers round-trip
+`{"squint":0.4}`). Playback, per-vertex probes and GLB defaults use the same dependency order. The
+sampler evaluates custom parameters at zero unless a value is supplied through
+`sampler.resolved.inputs`. The standalone `Library.resolve` requires explicit
+parameter values. Spatial masks scale the delta before skinning, including in
+GLB position targets. Posed edits invert both the local mask and the blended
+linear/dual-quaternion deformation. A zero mask excludes that vertex. Drivers round-trip
 through `vbuilder.binding/1`; bone rows keep the original `bone/channel/keys`
 shape and shape/param rows add `kind`, `shape`/`part` or `param`, optional
 `clamp`.
