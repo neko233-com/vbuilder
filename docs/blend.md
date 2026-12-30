@@ -145,6 +145,8 @@ if (!$p.ok) { throw $p.message }
 
 ### Editable Action stacks
 
+桌面进入 **Motion → NLA → 打开源动作**，读取 `.stack.json` 或新导入的 `.vproject`。多候选工程用“切换候选”轮换。轨道、片段、层、曲线和关键帧均可单独选择。图表显示原始曲线，视口临时播放当前角色可编译的姿态轨道。关闭面板会恢复原动作、播放位置和骨骼选择。源曲线有独立撤销与重做，按 Ctrl+S 另存栈。烘焙动作或导出缩放不会清除源曲线的未保存状态。
+
 对新导入且可完整转换的动作，在 `blenderImport.timelines[i].source_stack` 中保留 `vbuilder.motion-stack/1`。可独立打开[示例](../examples/characters/turn.stack.json)。多候选工程先列出可编辑项，再用原始零基索引选取。
 
 ```powershell
