@@ -28,6 +28,8 @@ local joint drivers in a binding; frame/weight pairs in a timeline. Evaluate
 the default or keyed value times all gains, sum offsets and then skin. One
 skin row encoding per part: `rigid`, `rows`, `uniform` or checksummed `packed`.
 Agent edits, sampling and GLB morph budgets do not extend pipe grammar.
+[`mesh.loft`](agent.md#profile-loft) takes ordered `loops`, `segments`, `twist`, `interpolation` and optional cubic `tension`. The receipt adds `profile_width`, `loft_spans` and `loft_segments`.
+
 `uv.pack` accepts [`lock_groups`](uv-tools.md#uv-锁定组) of disjoint island IDs and boolean `keep_overlap`. A position lock on any member pins the group. Desktop UV context adds `active_lock_group` and the active packing options.
 
 The [UDIM layout](uv-tools.md#udim) option `tiles` belongs to Agent `uv.pack` and UV probes, not the pipe `uv()` stage.

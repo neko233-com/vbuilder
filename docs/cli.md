@@ -15,6 +15,8 @@ Use `film check` for `revision_sha256`, `sample` for actor transforms and projec
 
 **[Panel insets](spec.md#even-panel-insets)**: `vbuilder-cli eval examples/panel_inset.vbuilder --json`. Use an Agent `mesh.inset_faces` plan with `thickness` for linked skin and morph data.
 
+In an `agent apply` plan, [loft two boundaries](agent.md#profile-loft) with `mesh.loft` and check `loft_segments` in the receipt.
+
 Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) in an `agent apply` plan to preserve chart placement inside a group.
 
 **[UDIM layout](uv-tools.md#udim)**: use `agent spec --json` → `uv_udim`, then pass the same `tiles` to `uv.pack` and `agent probe --uv`.

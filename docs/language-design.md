@@ -478,6 +478,8 @@ The human report and JSON compute percentages from the same domain rows, without
 
 The optional `anchor_face` on `uv.stitch` selects a stationary island before any cuts are applied. A single 2D similarity preserves the rest of the other shell; exact snapping of matched corner groups restores adjacency. No geometry or new pipe syntax is involved.
 
+[`mesh.loft`](agent.md#profile-loft) stores explicit guide coordinates in the Agent plan. The evaluated mesh patch records geometry and the two original endpoints determine attribute interpolation along a column.
+
 UDIM destinations are an ordered `tiles` list on `uv.pack`. Shelf coordinates are tile-local; locked obstacles stay in global UV space. The mesh persists global corner coordinates. UV probes opt into tile bounds explicitly, preserving lightmap validation. Material slots resolve numbered images before the unnumbered fallback. The graph baker clips coverage to one tile while interpolating the original UVs and model positions.
 
 A [shape channel](morph.md#in-between-shapes) drives dependent envelopes before distributing its weight across adjacent in-between meshes. Delivery samples the distributed weights into standard morph animation.

@@ -426,6 +426,7 @@ Every part-level operation requires `part`. Every operation has `op`.
 | `mesh.collapse_edge` | `edge:[remove,keep]`; retains keep's attributes, swaps last vertex into the gap and reports remap / deleted faces. Cannot remove or renumber a locked vertex. |
 | `mesh.flip_faces`, `mesh.delete_faces` | Explicit `faces` IDs. Corner UVs follow their triangle vertices. |
 | `mesh.add_faces` | `triangles:[[i,j,k],...]` and, on textured parts, flat `uv:[[u,v],...]` for the new corners. |
+| [`mesh.loft`](#profile-loft) | Connect two boundaries through one or more explicit XYZ guide rings. |
 | `mesh.fill_loop`, `mesh.bridge` | Ordered `loop` for planar fan or `loop` and `other` for matching disjoint rings. See [topology tools](topology-tools.md) for UV, grid, winding, twist and segment rules. |
 | `uv.unwrap`, `uv.set`, `uv.transform` | Replace the layer with smart projection (`padding` 0..0.25), or address `corners` with matching `values:[[u,v],...]` / `pivot`, `offset`, `scale` and `rotate` degrees. |
 | `material.bake_pbr` | Inline `graph` and optional object `inputs` (including `samples` or `uv_grid`). Store every wired output socket on `part` via `material.set`. See [graph baking](#bake-graph-factors). |
@@ -610,3 +611,17 @@ See [face attributes](face-attributes.md) for quad pairing and shading. For a st
 - `ComponentSelect` feature selectors add face `thin` (`ratio`) and `backface` (`direction`, optional `degrees` default 90); normal selectors add `invert:true` after add/subtract and before grow/shrink. `Diagnostics` exposes `closed`, `sheet`, `cloth-single-sided` and `collision-proxy` profiles via `check_profile`, with `audit_faces` duplicate/thin counts.
 - `ComponentSets.preflight(doc, part_index, op)` reports explicit counts before a locked edit: `candidate_vertices`, `locked_sets`, `locked_vertices`, `stale_locked_sets`, `touched_sets`, `touched_locked_vertices` (IDs capped at 128), `blocking` and per-set `sets[]` rows. `selection.lock`/`selection.remove` remain in the same manifest; unlock before remove, and stale locked sets block before mutation.
 - GUI/Studio buttons for invert, knife through or bisect preflight remain outside this data-layer change until wired by the desktop-owned files.
+
+## Profile loft
+
+Remove the eight side triangles of a 2 × 2 × 2 box with `mesh.delete_faces` (faces 4 through 11). To make a flared sleeve, run this operation on the remaining two caps.
+
+```json
+{"op":"mesh.loft","part":"box","loops":[[0,1,2,3],[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]],[4,5,6,7]],"segments":[2,3],"twist":[0,1],"interpolation":"catmull_rom"}
+```
+
+Use disjoint open boundaries of equal size (3–4096 vertices). Order the first ring against the existing triangle winding and the last along it. Insert 1–127 guide rings of XYZ coordinates. Each span takes 1–128 segments (default 1) and a signed cyclic shift in vertex indices (default 0, cumulative). A single integer applies to every span. Use `linear` for sharp transitions or the default cubic with optional `tension` in [0,1]. Extra cuts sample the curve. One million quads is the limit. Inspect tight bends for self-intersection.
+
+Each new row interpolates endpoint weights, shape offsets and layer sources by its fraction of total segments. UVs use column and row fractions when the mesh has UVs. The receipt includes `first_new_face`, `profile_width`, `loft_spans` and `loft_segments`.
+
+In the desktop vertex inspector select both ordered rings in sequence and choose **Loft waist**, **Loft** or **Loft flare**. These scale the middle profile to 75%, 100% or 125% and use four segments on each side.

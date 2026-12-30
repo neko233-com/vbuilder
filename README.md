@@ -1,37 +1,19 @@
 # vbuilder
 
-Use [Surface CCD](docs/cloth-tri-ccd.md#skinned-garment-pass) in Secondary motion or `anim dynamics --cloth cape --surface-ccd` to check the skinned garment, correct joint keys and report remaining contacts. Dense collision queries use GPU screening and CPU double-precision contact tests.
+A native **game-asset editor** and independent **headless tool** written in Wang.
+Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
+[Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
 
-A native **game-asset editor** and independent **headless tool** written in Wang. Open
-`vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
-Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,
-four-influence skinning, pose constraints, timeline corrections and verified GLB readback, without a window.
-
-Desktop IK and Agent motion editing share [fractional frame rates](docs/timeline.md) with equipment, BVH and [skeletal FBX](docs/fbx-skel.md) exports.
-
-In Motion, [edit shape keys and add in-between poses](docs/morph.md#in-between-shapes) to one facial control. GLB carries the sampled morph weights.
-
-Bake an existing garment in **Motion → Shape editor → Cloth** or with [`cloth.bake`](docs/agent.md#mesh-cloth). Edit pin IDs, thickness and moving colliders, then verify all GLB frames.
-
-Use [Delta Mush](docs/agent.md#delta-mush) for post-skin smoothing with preserved rest details and a verified animated GLB bake.
-
-Try [GPU dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), [editable weight layers, masks and joint-paired mirroring](docs/agent.md#weight-layers), [garment mesh replacement](docs/equip-events.md#garment-meshes), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth control-mesh collision response](docs/cloth-tri-ccd.md#animated-cloth), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md), [fitted kitchens and cabinets](docs/game-assets.md#fitted-interiors) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
-For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
-In Motion, [play characters from different projects, pick a part and save a scene copy](docs/scene-timeline.md#editing-one-actor) while keeping prop attachments and camera cuts. [Export cast](docs/scene-timeline.md#cast-export) produces verified GLB animations and a shared playback manifest.
-[UV packing groups](docs/uv-tools.md#uv-锁定组) keep separate charts and overlapping stacks together across UDIM tiles.
-
-Build a [modular control rig](docs/agent.md#modular-control-rigs) from a fitted skeleton, mirror limb settings and key the generated controls.
-
-Use [Body IK](docs/agent.md#whole-body-ik) to keep feet planted while both hands reach. The desktop and Agent write editable animation layers.
-
-[Connect a control](docs/scene-constraints.md#scalar-connections) to a joint axis, object attribute or light, with an editable response curve.
-
-For animation, [edit links in Motion](docs/scene-constraints.md#desktop-graph-editor) or [bake a constraint graph](docs/scene-constraints.md#bake-an-editable-take) to editable actor, prop and camera keys with frame-by-frame verification.
-
-[Check walk paths](docs/game-assets.md#walk-paths) through doors and stairs in Level design. The exported graph maps spawns to connected floors.
-
-**[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
-Studio recognizes saved level batches on reopen. The CLI and MCP also select [level_tile export](docs/game-assets.md#level-delivery) by default for stamped GLB/glTF scenes, embedding verified colliders, doors, stairs and spawns in the asset and manifest.
+| Task | Workflow |
+| --- | --- |
+| Model and texture | [Loft profiles](docs/agent.md#profile-loft) for cuffs or trim, [group UV charts](docs/uv-tools.md#uv-锁定组) and [bake UDIM tiles](docs/texture-tools.md#udim). |
+| Rig a character | [Map joint axes](docs/cli.md#joint-mapping), build [modular controls](docs/agent.md#modular-control-rigs) and pin hands and feet with [Body IK](docs/agent.md#whole-body-ik). |
+| Deform the mesh | Paint [weight layers and masks](docs/agent.md#weight-layers), mix [dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), apply [Delta Mush](docs/agent.md#delta-mush) and key [in-between shapes](docs/morph.md#in-between-shapes). See [GPU parity checks](docs/gpu-audit.md). |
+| Fit equipment | [Replace garments](docs/equip-events.md#garment-meshes), [key socket changes](docs/equip-events.md) and [bake mesh cloth](docs/agent.md#mesh-cloth). For secondary motion, check [control meshes](docs/cloth-tri-ccd.md#animated-cloth) and [skinned surfaces](docs/cloth-tri-ccd.md#skinned-garment-pass). |
+| Animate a shot | [Stage actors](docs/scene-timeline.md#editing-one-actor) with [camera cuts](docs/scene-timeline.md), [edit constraints](docs/scene-constraints.md#desktop-graph-editor), [connect attributes](docs/scene-constraints.md#scalar-connections) and [bake keys](docs/scene-constraints.md#bake-an-editable-take). |
+| Deliver animation | [Export cast](docs/scene-timeline.md#cast-export) writes GLBs and a shared clock. BVH and [skeletal FBX](docs/fbx-skel.md) use the same [fractional frame rates](docs/timeline.md). |
+| Design a level | Start [a room at player scale](docs/game-assets.md#level-layout) with `vbuilder --workspace level`. Place [nested modules](docs/game-assets.md#nested-modules) and [kitchens](docs/game-assets.md#fitted-interiors), then [check walk paths](docs/game-assets.md#walk-paths). |
+| Deliver a level | Use `addon builtin level` for source, colliders and spawn transforms. Studio, CLI and MCP recognize saved batches and [export verified level data](docs/game-assets.md#level-delivery) with GLB/glTF. |
 
 **[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.
 

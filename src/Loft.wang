@@ -1,0 +1,109 @@
+// Ordered boundary profiles. Author intermediate rings in model coordinates.
+// A column's endpoints also define its skin, morph and mesh-layer provenance.
+import "Core.wang" as core;
+import "EditJson.wang" as j;
+import "AgentSelect.wang" as sel;
+import "TopologyIndex.wang" as ix;
+
+pub class Plan {
+    error:string; width:int32; rows:int32; smooth:bool; tension:float64;
+    first:List<int32>; last:List<int32>; cuts:List<int32>; points:List<core.V3>;
+
+    pub fn sample(span:int32,i:int32,t:float64) -> core.V3 {
+        const k=span*self.width+i;
+        const a=self.points.Get(k); const b=self.points.Get(k+self.width);
+        if (!self.smooth || t==1.0) { return core.vLerp(a,b,t); }
+        var da=core.vSub(b,a); var db=core.vSub(b,a);
+        if (span>0) { da=core.vMul(core.vSub(b,self.points.Get(k-self.width)),0.5); }
+        if (span+1<self.cuts.Len()) { db=core.vMul(core.vSub(self.points.Get(k+2*self.width),a),0.5); }
+        const tangent=core.vSub(core.vMul(da,1.0-t),core.vMul(db,t));
+        return core.vAdd(core.vLerp(a,b,t*t*(3.0-2.0*t)),core.vMul(tangent,(1.0-self.tension)*t*(1.0-t)));
+    }
+}
+
+fn option(op:json,key:string,span:int32,count:int32,fallback:int32) -> json {
+    if (!Json.Has(op,key)) { return j.idx(fallback); }
+    const v=Json.Get(op,key);
+    if (Json.Type(v)!="array") { return v; }
+    if (Json.Len(v)!=count) { return Json.Object(); }
+    return j.row(v,span);
+}
+
+pub fn plan(m:core.Mesh,op:json) -> Plan {
+    const p=new Plan {error:j.fields(op,"op part loops segments twist interpolation tension"),
+        width:0,rows:0,smooth:true,tension:0.0,first:List.New(),last:List.New(),cuts:List.New(),points:List.New()};
+    if (p.error!="") { return p; }
+    const loops=Json.Get(op,"loops"); const spans=Json.Len(loops)-1;
+    if (Json.Type(loops)!="array" || spans<2 || spans>128) { p.error="loft expects 3..129 ordered profiles"; return p; }
+    if (Json.Has(op,"interpolation")) {
+        const mode=j.text(op,"interpolation"); p.smooth=mode=="catmull_rom";
+        if (!p.smooth && mode!="linear") { p.error="expected linear or catmull_rom interpolation"; return p; }
+    }
+    if (Json.Has(op,"tension")) {
+        const value=Json.Get(op,"tension");
+        if (!p.smooth || !j.number(value) || Json.AsF64(value)<0 || Json.AsF64(value)>1) {
+            p.error="tension requires catmull_rom and a value in [0,1]"; return p;
+        }
+        p.tension=Json.AsF64(value);
+    }
+    const a=sel.indices(j.row(loops,0),m.vcount()); const b=sel.indices(j.row(loops,spans),m.vcount());
+    const n=a.ids.Len(); p.width=n;
+    if (a.error!="" || b.error!="" || n<3 || n>4096 || n!=b.ids.Len()) {
+        p.error="loft endpoints need 3..4096 matching ordered vertex IDs"; return p;
+    }
+    const edges=ix.index(m);
+    for i in 0..n {
+        const h=(i+1)%n;
+        const u=a.ids.Get(i); const v=a.ids.Get(h); const x=b.ids.Get(i); const y=b.ids.Get(h);
+        if (b.active.Get(u) || edges.corner(v,u)<0 || edges.corner(u,v)!= -1 || edges.corner(x,y)<0 || edges.corner(y,x)!= -1) {
+            p.error="use disjoint boundaries, first opposite winding and last following winding"; return p;
+        }
+        p.first.Push(u); p.points.Push(m.pt(u));
+    }
+    var offset=0;
+    for k in 0..spans {
+        const cuts=option(op,"segments",k,spans,1); const twist=option(op,"twist",k,spans,0);
+        if (!j.integer(cuts,1,128) || !j.integer(twist,-n,n)) {
+            p.error="supply 1..128 segments and up to one turn of twist, scalar or one integer per span"; return p;
+        }
+        const count=Json.AsI64(cuts) as int32; p.rows+=count; p.cuts.Push(count);
+        if (p.rows>1000000/n) { p.error="loft exceeds one million quads"; return p; }
+        offset=(offset+n+(Json.AsI64(twist) as int32))%n;
+        const ring=j.row(loops,k+1);
+        if (Json.Type(ring)!="array" || Json.Len(ring)!=n) { p.error="loft profile widths must match"; return p; }
+        for i in 0..n {
+            const h=(i+offset)%n;
+            if (k+1==spans) {
+                const end=b.ids.Get(h); p.last.Push(end); p.points.Push(m.pt(end));
+            } else {
+                const v=j.row(ring,h);
+                if (!j.vector(v,3)) { p.error="expected XYZ coordinates for each guide point"; return p; }
+                p.points.Push(j.point(v));
+            }
+        }
+    }
+    return p;
+}
+
+// Ordered vertex selection: two equal rings, first opposite and second along
+// the existing winding. Construct a scaled intermediate guide about its centre.
+pub fn preset(m:core.Mesh,ids:json,scale:float64) -> json {
+    const op=Json.Object(); Json.Set(op,"op",Json.FromString("mesh.loft"));
+    const input=sel.indices(ids,m.vcount()); const n=input.ids.Len()/2;
+    if (input.error!="" || n<3 || 2*n!=input.ids.Len()) { return op; }
+    const a=Json.Array(); const b=Json.Array(); const guide=Json.Array();
+    const mid:List<core.V3> = List.New(); var sum=core.v3(0,0,0);
+    for i in 0..n {
+        const u=input.ids.Get(i); const v=input.ids.Get(n+i);
+        Json.Push(a,j.idx(u)); Json.Push(b,j.idx(v));
+        const pt=core.vLerp(m.pt(u),m.pt(v),0.5); mid.Push(pt); sum=core.vAdd(sum,pt);
+    }
+    const center=core.vMul(sum,1.0/(n as float64));
+    for i in 0..n {
+        const pt=core.vLerp(center,mid.Get(i),scale);
+        const xyz=Json.Array(); Json.Push(xyz,Json.FromF64(pt.x)); Json.Push(xyz,Json.FromF64(pt.y)); Json.Push(xyz,Json.FromF64(pt.z));
+        Json.Push(guide,xyz);
+    }
+    const rings=Json.Array(); Json.Push(rings,a); Json.Push(rings,guide); Json.Push(rings,b);
+    Json.Set(op,"loops",rings); Json.Set(op,"segments",j.idx(4)); return op;
+}

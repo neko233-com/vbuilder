@@ -1,36 +1,17 @@
 # vbuilder
 
-在次级运动中启用[布料表面连续碰撞](docs/cloth-tri-ccd.md#skinned-garment-pass)，或使用 `anim dynamics --cloth cape --surface-ccd`，可检查蒙皮后的衣料、修正关节关键帧并查看残留接触。优先用 GPU 筛选候选面，再用 CPU 双精度计算接触时间。
+用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
-用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
-命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
-
-桌面 IK、Agent 动画编辑、装备、BVH 和[骨骼 FBX](docs/fbx-skel.md) 导出共用[时间轴的有理帧率](docs/timeline.md)，支持 24000/1001 等帧率。
-
-在动作工作区用[形态编辑器](docs/morph.md#in-between-shapes)为同一表情通道设置多个中间形态，导出 GLB 时会逐帧采样各形态的权重。
-
-在「动作 → 形态编辑器 → 衣料」中对已绑定网格设置固定点、厚度和碰撞体，或通过 [`cloth.bake`](docs/agent.md#mesh-cloth) 生成可编辑的逐帧形态并导出 GLB。
-
-[细节平滑（Delta Mush）](docs/agent.md#delta-mush)可在蒙皮之后平滑关节，恢复原始表面细节。导出动画 GLB 时会逐帧校验校正形态。
-
-角色制作可用 [GPU 双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[桌面与 Agent 分层蒙皮、顶点蒙版及骨骼配对镜像](docs/agent.md#weight-layers)调整权重、[添加或替换服装网格](docs/equip-events.md#garment-meshes)、[按事件切换挂点与服装显隐](docs/equip-events.md)、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场与连续碰撞响应](docs/cli.md#secondary-motion)。披风、围巾和裙装会逐子步检查[控制网格连续自碰撞](docs/cloth-tri-ccd.md#animated-cloth)。动画支持[多对象控制器空间与相机联动时间轴](docs/scene-timeline.md)，并可用 `vbuilder gpu audit` 核对[真实 GPU 后端与蒙皮一致性](docs/gpu-audit.md)。
-关卡支持[嵌套模块、门窗替换和共享柱/板归属拆分后的独立实例重载](docs/game-assets.md#nested-modules)。
-重开带批次记录的关卡时，桌面会自动选用 [level_tile 导出](docs/game-assets.md#level-delivery)。CLI 和 MCP 导出 GLB/glTF 时也能识别关卡，复核后把碰撞盒、门洞、楼梯和出生点按网格的实际坐标写入模型与资产清单。
-材质支持[按 UDIM 格绑定图片、跨格绘制和逐像素节点烘焙](docs/texture-tools.md#udim)，桌面和命令行都能输出 PNG。
-在动画面板中可[同时播放不同项目中的角色、点选部件并另存完整场景](docs/scene-timeline.md#editing-one-actor)，保留其他角色、道具挂接和镜头切换。点[导出角色组](docs/scene-timeline.md#cast-export)可生成逐帧回读的 GLB 动画和同步播放清单。
-用 [UV 锁定组](docs/uv-tools.md#uv-锁定组) 跨 UDIM 排版，保留分离岛的相对位置和有意重叠的贴图。
-
-用[模块化绑定模板](docs/agent.md#modular-control-rigs) 为现有骨架生成控制器，镜像四肢设置并写入动作关键帧。
-
-用[全身 IK](docs/agent.md#whole-body-ik) 固定脚部、让双手同时抓取。桌面与 Agent 都能把结果写成可编辑的动作层。
-
-在约束图中[连接属性](docs/scene-constraints.md#scalar-connections)，用映射曲线让关节、道具和灯光响应同一个控制量。
-
-多对象动画可以在桌面[编辑和预览约束图](docs/scene-constraints.md#desktop-graph-editor)，也可将[约束图烘焙为独立时间轴](docs/scene-constraints.md#bake-an-editable-take)，逐帧校对骨骼、道具和镜头后再另存。
-
-打开地编的[通行检查](docs/game-assets.md#walk-paths)，查看门洞、楼梯和出生点的连通区域。导出关卡时会合并各批次重新检查。
-
-**[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯、[成套厨房和橱柜](docs/game-assets.md#fitted-interiors)及整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
+| 制作环节 | 操作入口 |
+| --- | --- |
+| 建模与贴图 | 用[多环放样](docs/agent.md#profile-loft)制作袖口和收边，按 [UV 锁定组](docs/uv-tools.md#uv-锁定组)排版并[按 UDIM 分格烘焙](docs/texture-tools.md#udim)。 |
+| 角色绑定 | [校正关节轴](docs/cli.md#joint-mapping)，用[模块化模板](docs/agent.md#modular-control-rigs)生成控制器，用[全身 IK](docs/agent.md#whole-body-ik)固定脚部、让双手抓取。 |
+| 蒙皮与表情 | 绘制[分层权重和蒙版](docs/agent.md#weight-layers)，使用[双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[细节平滑](docs/agent.md#delta-mush)和[表情中间形态](docs/morph.md#in-between-shapes)。可查看 [GPU 一致性检查](docs/gpu-audit.md)。 |
+| 服装与装备 | [更换衣料网格](docs/equip-events.md#garment-meshes)，设置[装备挂点事件](docs/equip-events.md)并[烘焙衣料](docs/agent.md#mesh-cloth)。次级运动支持[控制网格碰撞](docs/cloth-tri-ccd.md#animated-cloth)和[蒙皮表面连续碰撞](docs/cloth-tri-ccd.md#skinned-garment-pass)。 |
+| 多角色动画 | [同时播放和点选角色](docs/scene-timeline.md#editing-one-actor)，[编辑约束图](docs/scene-constraints.md#desktop-graph-editor)、[连接属性](docs/scene-constraints.md#scalar-connections)并[烘焙关键帧](docs/scene-constraints.md#bake-an-editable-take)。 |
+| 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
+| 关卡地编 | 用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点连通性](docs/game-assets.md#walk-paths)。 |
+| 关卡交付 | 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。桌面、CLI 和 MCP 会识别已保存的批次，随 GLB/glTF [交付关卡数据](docs/game-assets.md#level-delivery)。 |
 
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。
 
