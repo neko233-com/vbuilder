@@ -4,6 +4,8 @@
 现在可写出带骨骼层级、绑定姿势、蒙皮簇与一段线性烘焙动作曲线的 FBX 7.4 ASCII 文件；
 `FbxSkel` 不依赖外部编译器或 DCC。每个 FBX 只包含一个编译后的动作片段。
 
+分数帧率使用 `TimeMode=14` 和 `CustomFrameRate`。动作栈保留整数近似 `vbuilder_fps`，另写入 `vbuilder_fps_num` 和 `vbuilder_fps_den`。回读时只提供其中一个分量、超出时间轴范围或与近似值矛盾都会报错。旧文件缺少两个分量时按整数帧率回读。验证与导入结果在 `animation` 中给出 `fps_num`、`fps_den`，具体资产的损失报告在 `counts` 中给出同名字段。
+
 `FbxSkel.wang` 公开：
 
 - `export_error(rig, meshes, skins, take)`：检查骨数/网格数/顶点与三角形总量/权重/曲线与关键帧上限、裁剪与名称长度，返回空串或原因。

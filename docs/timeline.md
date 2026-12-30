@@ -85,7 +85,7 @@ $hero = 'examples/characters/lune.vbuilder'
 - `timeline.convert_fps(src, num, den)` 返回 `Converted { ok, error, text, frames, num, den, adjusted }`：保持总时长（不能整除目标帧时按最近整帧并置 `adjusted=true`，同时更新 `duration`），按目标帧重采样局部轨/形态轨，映射标记帧、动作条起止/淡化、对象窗口/变换键/灯光强度键和 IK 键，并重写 `fps`；输出文档仍需通过 `timeline.compile` 校验。
 - CLI：`vbuilder-cli anim fps-convert INPUT.timeline.json --fps N|N/D -o NEW.timeline.json [--json]` 写出新文件并读回逐字节校验（已存在拒绝覆盖）。
 - 桌面和 Agent 的双骨 IK 按有理帧率逐帧求解。以 `[24000,1001]` 为例，第 6 帧的目标在 0.25025 秒，改写该帧仅更新原键。
-- 诚实限制：未改动的 `TimelineCli`（`timeline check/sample/bake/render`）仍是旧的整数 `seq.fps` 接口，其中 BVH/FBX 写出与逐帧渲染以四舍五入后的整数 fps 近似有理帧率；GLB 动作通道使用归一化时间并保留精确 duration。精确有理帧率检查、采样、标记、循环闭帧与转换请用本节的模块 API / `anim fps-convert`；新原生测试覆盖了这些路径。
+- `timeline check/sample/key/bake/render` 的报告保留整数近似 `fps`，并附带 `fps_num` 与 `fps_den`。帧采样、编辑预览、事件、PNG 序列和 BVH 采样数使用有理帧率。GIF 根据累计时长取整到百分之一秒，最小间隔为 0.02 秒。骨骼 FBX 将分数帧率写入 `CustomFrameRate` 和动作栈。GLB 动作通道仍按秒写入。
 
 在桌面[片段编排](studio.md#片段编排)中，拖动和属性面板共用同一份时间轴。裁剪与切分继承原相位和权重窗口，切口帧仅由右片段贡献。拉伸等比调整速度与淡入淡出，手柄相对裁剪边界取整。替换素材时保留开始、时长、权重、遮罩和渐变，以新素材的完整时长重新定速。交叉过渡由后片段逐步混入前片段，不对两条同时衰减。锁定、撤销、重做、磁盘冲突检查在提交时统一处理。
 
