@@ -79,6 +79,28 @@ model's geometry and units. Use `--time` in seconds on the scene's rational cloc
 
 The viewport follows camera cuts and bone targets as you scrub or edit keys.
 Switching to a library clip or changing the take's duration or rate suspends
-camera linkage. Save the actor take to a new timeline path. Single-clip GLB
-export contains that actor's edited motion. The original scene, other actors,
-props and cuts remain in the source file.
+camera linkage. Single-clip GLB export contains the selected actor's motion.
+
+## Editing one actor
+
+**Next actor** cycles through actors on the current model and binding at the
+same frame. The actor ID appears above the take controls. The viewport displays
+one actor at a time. **Save scene** writes a new scene and makes it the source
+for the next edit. The original file stays untouched. A changed source scene or
+binding blocks saving and switching. **Save copy** only saves the detached actor
+take. Switching actors reloads the last saved scene, so use **Save scene** to
+keep that motion in the scene before switching.
+
+```powershell
+vbuilder-cli timeline scene replace-take shot.timeline.json --actor hero --take reach.timeline.json -o revised.timeline.json --json
+vbuilder-cli timeline scene revised.timeline.json --frame 6 --json
+```
+
+Use the actor ID, including `main` for implicit top-level tracks. Supply the same
+`--rig` files in index order for both commands. The incoming single take replaces
+tracks, strips, shapes and IK together. Omitted channels clear the previous ones.
+Take metadata replaces actor metadata when supplied. Frame rate, duration and loop
+flag must match. Omit markers in the CLI input or supply the same markers. The
+scene keeps its markers, actor windows, active ID, camera cuts, space switches,
+attachments and other actors. Vbuilder recompiles the scene before publishing a
+new file and verifies the saved bytes.

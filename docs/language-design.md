@@ -4,7 +4,7 @@ For static GLB/glTF export either level batch boundary triggers verification whe
 
 `self_contact` belongs to the dynamics recipe. The CPU solver checks swept triangles on the garment control net and records `stats.triangle_ccd`. Only the resulting joint animation and skin are needed for playback.
 
-Motion tools convert frame indices to seconds with the take numerator and denominator. This includes IK targets, markers, equipment changes, BVH sampling and skeletal FBX timing. The pipe grammar is unchanged.
+Motion tools convert frame indices to seconds with the take numerator and denominator. This includes IK targets, markers, equipment changes, BVH sampling and skeletal FBX timing. Actor motion is local to an object, while the clock, markers, space switches and camera cuts belong to the scene. The pipe grammar is unchanged.
 
 [`equip.garment`](equip-events.md#garment-meshes) evaluates a separate single-part script. Its local declarations stay isolated. The replayed scene carries the resulting mesh and the binding carries one weight row per new vertex. Socket and costume events refer to the stable part name.
 
