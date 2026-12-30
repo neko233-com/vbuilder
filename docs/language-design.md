@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[Motion stacks](blend.md#editable-action-stacks) keep fractional source frames and handle coordinates separate from the whole-frame timeline. Evaluating a script never runs a source F-Curve.
+
 [Gas fields](agent.md#smoke-and-fire) are computed during explicit authoring or delivery. Pipe evaluation replays a selected sample as a frozen mesh. This keeps device availability independent of script replay.
 
 [USDA layer resolution](exchange-import.md#static-usda-layers) stays in the asset loader. A script can edit a frozen copy without resolving file dependencies during evaluation.

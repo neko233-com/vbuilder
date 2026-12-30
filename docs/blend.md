@@ -142,3 +142,30 @@ if (!$p.ok) { throw $p.message }
 - 格式字典互操作（Windows x64）：使用 zstd 1.5.7 对本地 `40_visibility.blend` 已解压数据分块训练 8 KiB 字典并以等级 1、3、7、12、19 重新压缩；纯 Wang AOT 的 `read_with_dictionary` 五次均读出版本 504，解压结果与 676,414 字节原始数据逐字节一致。另用 zstd 1.5.7 独立解压测试构造的非默认偏移与 treeless 夹具，247 字节与预期相同。这是本地互操作验证，不表示原始文件自带字典；仓库测试只使用自包含合成数据。
 - 真实夹具验证（Windows x64，`build/blend-probe/`，不作为提交测试依赖）：`40_visibility.blend`（106,933 字节，3 个标准 zstd 帧 + 尾部 skippable 帧，解码后 676,414 字节，版本 504）经 `BlendFile.read` 成功打开，`compression=zstd`、`source_hash` 保持原压缩文件 SHA-256；解码结果与 zstd 1.5.7 参考实现逐字节一致。`BlendFile.read` 对 5.x 空占位 SDNA 结构作跳过处理后，块目录与 SDNA 均可读；`BlendMesh` 读取 `Mesh.attribute_storage`（AttributeStorage/Attribute/AttributeArray/AttributeSingle）后 `Engine.run_inspect` 与 `project import --dry-run` 成功，导入 5 个部件/2,404 三角（Cube 12、Icosphere 80、Quadsphere 192、Suzanne 968、Torus 1152），各部件保留 UV；节点材质解析为 2 节点/1 链接 Principled BSDF 因子，57 个属性元数据全部读取并有界采样，Suzanne 的 Armature 修改器以 rest identity receipt 求值（deformed_vertices=0）。生成原生工程后 `project check`/`project build` 扫描大型 `#@vmesh1` 注释脚本已改为字节索引（约 50ms）；全量 5 部件因 Suzanne 含 42 条边界边和 1 条非流形边被严格检查拦截，选择 Cube/Icosphere/Quadsphere/Torus（1,436 三角）导入后 `project check ok=true` 且 `project build --no-render` 成功生成 GLB。
 - 仍然存在的限制：Zstandard 单次调用只接受一份显式字典（≤64 MiB），不会按帧 ID 搜索文件或切换字典；压缩块负载任一内部校验失败都归入 `E_BLEND_ZSTD_COMPRESSED`；最多 1024 个数据帧；Huffman 树最大深度 11 位（按 RFC 8878）；窗口/帧内容大小/输出总上限 256 MiB。Blender 5.x AttributeStorage 读取 position/.corner_vert/首层 UV/material_index 用于网格导入，并在 `custom_attributes` 报告全部属性元数据、解码支持类型的前 32 个数值样本（String/未知类型与超限部分显式跳过/截断），首个颜色属性写入 `color_layers`；legacy CustomData 仍只读取已知网格层。骨架/动作/修改器的 5.x 字段回退与补丁覆盖了常见布局（Bone arm_head/arm_tail、KeyBlock totelem、ActionLayer/ActionSlot/ActionStrip/ActionStripKeyframeData/ActionChannelBag 数组、Modifier 字段别名与 Subdivision 别名），但不保证所有 5.x 工程或全部扩展结构均可导入。`33_udim_merged.blend` 与 `gn_nested_instances.blend`（未压缩 v402/v400）的 `BlendFile.read`、`Engine.run_inspect` 与 `project import --dry-run` 均成功。
+
+### Editable Action stacks
+
+对新导入且可完整转换的动作，在 `blenderImport.timelines[i].source_stack` 中保留 `vbuilder.motion-stack/1`。可独立打开[示例](../examples/characters/turn.stack.json)。多候选工程先列出可编辑项，再用原始零基索引选取。
+
+```powershell
+vbuilder-cli timeline stack hero.vproject --json
+vbuilder-cli timeline stack hero.vproject --candidate 2 --frame 6.5 -o source.stack.json --json
+vbuilder-cli timeline stack source.stack.json --edits edits.json -o changed.stack.json --json
+vbuilder-cli timeline stack changed.stack.json -o take.timeline.json --json
+```
+
+`--edits` 读取 JSON 数组。原子应用后验证片段顺序、过渡邻接、时间映射、曲线和全帧输出。失败不写文件。报告的 `sample` 直接使用原始曲线和 NLA 映射，Euler 角为弧度，四元数顺序为 WXYZ。导出时间轴使用整帧和角度。另存 `.scale.json` 获取缩放伴随文档。
+
+```json
+[
+  {"action":"strip","track":0,"clip":0,"reverse":true,"influence":0.75},
+  {"action":"key","track":0,"clip":0,"layer":0,"curve":0,"index":1,"key":[6,0.9,2,4,0.9,8,0.9]}
+]
+```
+
+- `range` 设置 start、end、fps 或 name。每条轨道是按时间排列的片段数组。`move`、`duplicate` 指定 track 与目标序号 to，`remove` 只指定 track。
+- `strip` 可修改静音 mute、reverse、mapped、use_time、cyclic、use_influence、start、end、first、last、scale、repeat、influence、blend_in、blend_out、time、mode、extend。自动映射要求总时长等于源区间长度乘缩放与重复次数。直接 Action 先设 mapped 再反播。已有 influence 控制曲线优先。
+- `layer` 可改选中层的 start、end、offset、influence、mode。`key` 替换键，`insert` 在指定序号前插入，`erase` 删除键。选 layer 和 curve，或改用 control 选片段影响和时间曲线。七列依次为帧、值、插值编号（0 常量、1 线性、2 贝塞尔）、左柄 X/Y、右柄 X/Y。
+- 原始 flags 沿用导入器的有效位，536870912 表示直接 Action。按启用槽和轨道保存，未求值的驱动、已被导入器排除的轨道和不支持的曲线无法恢复。每栈源键与控制键各限 65,536，最多 256 骨，区间为 0–3600 整帧，帧率为 1–120 整数。输出须为新文件。
+
+Agent 操作 `anim.stack` 使用 `candidate` 或内嵌 `graph`，可带同样的 `edits` 数组。它会替换当前工程副本的姿态时间轴，回执提供编辑后的源图。含缩放的候选需分开处理，防止无声丢弃通道。

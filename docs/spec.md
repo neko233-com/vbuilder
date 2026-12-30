@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vbuilder.motion-stack/1`. A `vbuilder.stack-report/1` includes available candidates and, when selected, the edited graph and baked channels.
+
 [Gas recipes](agent.md#smoke-and-fire) use `model.gas`. Reports use `vbuilder.gas/1` and sampled RGB data uses `vbuilder.volume/1` with a linear PNG atlas and a metre-scale box.
 
 The host reads [USD sessions](exchange-import.md#static-usda-layers) as `vbuilder.usd-layers/1` and reports `vbuilder.usd-composition/1`. A mesh copy uses metre-scale snapshots.

@@ -9,6 +9,7 @@
 | 蒙皮与表情 | 绘制[分层权重和蒙版](docs/agent.md#weight-layers)，使用[双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[细节平滑](docs/agent.md#delta-mush)和[表情中间形态](docs/morph.md#in-between-shapes)。可查看 [GPU 一致性检查](docs/gpu-audit.md)。 |
 | 毛发造型 | [绘制头皮密度并调整修改器顺序](docs/agent.md#scalp-grooming)，导出继承头皮权重的发束网格。 |
 | 服装与装备 | [更换衣料网格](docs/equip-events.md#garment-meshes)，设置[装备挂点事件](docs/equip-events.md)并[烘焙衣料](docs/agent.md#mesh-cloth)。次级运动支持[控制网格碰撞](docs/cloth-tri-ccd.md#animated-cloth)和[蒙皮表面连续碰撞](docs/cloth-tri-ccd.md#skinned-garment-pass)。 |
+| 动画源曲线 | [保留导入的 Action 与 NLA 片段](docs/blend.md#editable-action-stacks)，调整手柄、重排轨道、检查子帧后另存动作。 |
 | 多角色动画 | [同时播放和点选角色](docs/scene-timeline.md#editing-one-actor)，[编辑约束图](docs/scene-constraints.md#desktop-graph-editor)、[连接属性](docs/scene-constraints.md#scalar-connections)并[烘焙关键帧](docs/scene-constraints.md#bake-an-editable-take)。 |
 | 特效制作 | [模拟烟雾与燃烧](docs/agent.md#smoke-and-fire)，选帧插入闭合网格或导出三维体积贴图。 |
 | 场景合成 | [调整静态 USDA 子层顺序或静音](docs/exchange-import.md#static-usda-layers)，另存分层会话或可编辑网格。 |

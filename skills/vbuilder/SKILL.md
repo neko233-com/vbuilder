@@ -9,6 +9,8 @@ Use `compare blender|maya|plugins --json` for separate [workflow inventories](..
 
 Use `anim dynamics --cloth cape --surface-ccd` for a [skinned garment pass](../../docs/cloth-tri-ccd.md#skinned-garment-pass). Check `stats.surface_ccd.unresolved_samples`, `first_frame` and `contact` alongside the guide results. Keep the edited project for rebaking.
 
+For [imported animation](../../docs/blend.md#editable-action-stacks), list `timeline stack PROJECT --json`, select a candidate and probe fractional frames before baking. Keep scale companions separately. Apply pose-only curves via `anim.stack`.
+
 For [gas](../../docs/agent.md#smoke-and-fire), inspect `assets gas examples/plume.gas.json --json` and verify the compute backend. Use `model.gas` for a final mesh, `assets gas -o NEW.volume.json` for the sampled fields.
 
 For [USDA sets](../../docs/exchange-import.md#static-usda-layers), inspect `assets layers FILE --json` first. Reorder only direct sublayers. Check `prims` and metric bounds before writing a mesh copy.
