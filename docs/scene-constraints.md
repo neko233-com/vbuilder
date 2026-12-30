@@ -119,7 +119,7 @@ fails.
 
 ```text
 vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json
-  [--from A --to B --step N] [--compare FILE.json --tolerance M]
+  [--from A --to B --step N] [--compare FILE.json --tolerance M | --bake NEW.timeline.json]
   [--rig FILE.binding.json] [--json]
 ```
 
@@ -130,6 +130,28 @@ Without `--compare`, the evaluator emits
 `frames_checked`. Any evaluation or comparison failure writes the JSON report
 and exits with status 1.
 
+## Bake an editable take
+
+```powershell
+vbuilder-cli timeline scene constraints stage.timeline.json --graph follow.json --bake build/solved.timeline.json --json
+vbuilder-cli timeline scene build/solved.timeline.json --json
+```
+
+`--bake` requires a new JSON path, every frame including both endpoints, step 1
+and no comparison. The report returns `baked_timeline` after creation. Keep
+the original take for editing the graph, strips, IK, attachments and space switches.
+The copy flattens these into world-space object keys and local bone tracks.
+The compiler removes redundant joint samples, reopens the candidate and compares
+object transforms, referenced joint matrices and active camera position, target and
+direction at every frame with tolerance 0.000001. A mismatch stops publication.
+Retain the same rigs when opening the copy. Camera cuts, object windows, light
+settings, markers, shape tracks and the rational clock survive the bake.
+
+The copy stores active follow and aim targets as world-space `camera.target_keys`.
+Use the `camera_binding` rows from `timeline scene` directly with `--compare`.
+An aim whose forward direction differs from its target direction cannot round-trip
+through target keys. The verifier rejects such a bake.
+
 ## Honest limitations
 
 - **Stateless per frame.** Every frame starts from authored `MultiTake` values;
@@ -138,9 +160,10 @@ and exits with status 1.
 - **Euler XYZ world channels.** No quaternion blending, joint-cone limits or
   iterative IK. `aim` uses a single rigid basis with explicit up and falls back
   to a perpendicular axis on collinear singularities.
-- **Report-only bone writes.** Bone constraints read and write resolved bone
-  world transforms inside the report; they do not mutate `Timeline.MultiTake`
-  or bake keyframes back into the timeline.
+- **Rigid joint tracks.** Direct actor rotation should target a bone. Actor
+  and joint scale changes, conflicting object and root-joint positions, and
+  incompatible loop endpoints cannot be baked. Prop, camera and light scale
+  keys can vary per frame.
 - **Single-pass DAG.** Cycle detection prevents circular dependencies; there is
   no iterative constraint solver, so conflicting but acyclic writers are
   rejected rather than averaged.

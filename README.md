@@ -7,6 +7,7 @@ four-influence skinning, pose constraints, timeline corrections and verified GLB
 
 Try [editable weight layers](docs/agent.md#weight-layers), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth collision response](docs/cli.md#secondary-motion), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
 For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
+For animation, [bake a constraint graph](docs/scene-constraints.md#bake-an-editable-take) to editable actor, prop and camera keys with frame-by-frame verification.
 
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
 The [level_tile export](docs/game-assets.md#level-delivery) embeds verified colliders, doors, stairs and spawns in GLB/glTF and the asset manifest.

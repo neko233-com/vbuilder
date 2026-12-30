@@ -877,11 +877,11 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 camera cuts and follow aim on the rational clock; `vbuilder-cli studio scene-timeline`
 exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md).
 
-`vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M]`
+`vbuilder-cli timeline scene constraints FILE.timeline.json --graph FILE.json [--from A --to B --step N] [--compare FILE.json --tolerance M | --bake NEW.timeline.json]`
 evaluates a `vbuilder.scene-constraints/1` runtime graph (`copy_transform`, `aim`, `follow`,
 `limit`, `parent`) over the same MultiTake with channel conflict/cycle detection, and
 compares desktop vs engine camera frames via `vbuilder.camera-frame-delta/1`. See
-[scene constraints](scene-constraints.md).
+[scene constraints](scene-constraints.md). For [editable keys](scene-constraints.md#bake-an-editable-take), use `--bake` on the entire take at step 1. The command verifies the copy before writing and returns its path in `baked_timeline`.
 
 ### Motion library scale profile
 

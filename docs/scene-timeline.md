@@ -44,6 +44,13 @@ CLI and MCP-free preview tools.
 
 ## CLI
 
+For an editable copy with resolved object transforms, bone poses and camera
+targets, use [constraint baking](scene-constraints.md#bake-an-editable-take).
+Object keys may append positive XYZ scale to position and Euler rotation.
+Camera `target_keys` are linear world-space `[seconds,x,y,z]` samples and
+exclude a live `follow` binding. Range reports retain the `camera` ID and
+include the full `camera_binding` for numeric comparison.
+
 ```text
 vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N]
   [--from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME]

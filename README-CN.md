@@ -7,6 +7,7 @@
 关卡支持[嵌套模块、门窗替换和共享柱/板归属拆分后的独立实例重载](docs/game-assets.md#nested-modules)。
 用 [level_tile 导出](docs/game-assets.md#level-delivery)时，桌面和 Agent 会复核关卡批次，把碰撞盒、门洞、楼梯和出生点按网格的实际坐标写入 GLB/glTF 与资产清单。
 材质支持[按 UDIM 格绑定图片、跨格绘制和逐像素节点烘焙](docs/texture-tools.md#udim)，桌面和命令行都能输出 PNG。
+多对象动画可将[约束图烘焙为独立时间轴](docs/scene-constraints.md#bake-an-editable-take)，逐帧校对骨骼、道具和镜头后再另存。
 
 **[游戏关卡地编](docs/game-assets.md#level-layout)**：`vbuilder --workspace level` 打开带 175 cm 角色的房间。按楼层和网格摆放地板、墙、门窗、楼梯和整栋建筑。Agent 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。
 

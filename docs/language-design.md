@@ -494,6 +494,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Authoring data versus pipe operations
 
+[Constraint baking](scene-constraints.md#bake-an-editable-take) writes another timeline. Transform scale channels and camera targets follow its rational frame clock. Baking has no effect on pipe evaluation or rest vertices.
+
 Studio and the level kit record both simple stamps and nested modules in inert batch comments. The GLB/glTF game exporter verifies these records against evaluated parts before transforming [level data](game-assets.md#level-delivery) into the same space as the meshes.
 
 Static GLB/glTF/OBJ intake shares the existing guarded snapshot reader. Component edits store lossless per-part patches; a separated or newly generated part uses another snapshot. Neither a project link nor a plan operation changes the pipe grammar. Component IDs are indexed, not spatially welded. Saved selections and UV layers belong to the active source and record its topology signature. Project revision history and output plans live outside the script. See [Agent protocol](agent.md), [project flow](project-flow.md), [track editing](timeline.md) and [static budgets](delivery.md).
