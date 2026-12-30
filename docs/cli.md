@@ -878,7 +878,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 --from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME] [--cut FRAME=CAMERA]
 [--tolerance M]` evaluates `vbuilder.timeline/1` objects, controller space switches,
 camera cuts and follow aim on the rational clock; `vbuilder-cli studio scene-timeline`
-exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md).
+exposes the same evaluator. See [multi-object scene timeline](scene-timeline.md). During simultaneous playback, the desktop capture field `viewport_gpu.scene_actors` lists submitted actors in part-ID order.
 
 `vbuilder-cli timeline scene replace-take SCENE.timeline.json --actor ID --take MOTION.timeline.json [--rig FILE.binding.json] -o NEW.timeline.json [--json]` replaces one actor motion. Repeat `--rig` in scene index order. The frame rate, duration and loop flag must match. See [editing one actor](scene-timeline.md#editing-one-actor).
 

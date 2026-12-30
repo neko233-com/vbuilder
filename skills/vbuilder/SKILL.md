@@ -5,7 +5,7 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
-Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
+Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors sharing a binding. Inspect `viewport_gpu.scene_actors` for the active window. Supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
 
 Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 

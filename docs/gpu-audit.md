@@ -14,6 +14,8 @@ GPU skinning against the CPU fallback on a deterministic bound box fixture.
   (default 0.0005 m); invalid tolerances fail explicitly.
 - `audit` combines both reports (`vbuilder.gpu-audit/1`).
 
+During simultaneous Motion playback, skinning dispatches reuse a packed copy of rest geometry and weights. Each actor has a separate pose buffer. All posed parts enter the same depth and picking pass. The `scene_actors` list gives actor IDs in draw order and `skinned_vertices` sums GPU work for the frame. Above 300,000 triangles rasterization falls back to CPU. Above 2 million vertices or triangles, or 65,535 submitted parts, Studio displays the selected actor with a warning.
+
 On macOS arm64 with Metal, the eight-vertex fixture measures roughly 4.4e-6 m
 GPU/CPU divergence (float32 compute vs float64 reference). The check is deterministic
 and does not launch a window; real-window DPI and frame pacing still require desktop

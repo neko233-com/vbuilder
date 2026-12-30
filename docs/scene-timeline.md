@@ -84,8 +84,7 @@ camera linkage. Single-clip GLB export contains the selected actor's motion.
 ## Editing one actor
 
 **Next actor** cycles through actors on the current model and binding at the
-same frame. The actor ID appears above the take controls. The viewport displays
-one actor at a time. **Save scene** writes a new scene and makes it the source
+same frame. The actor ID appears above the take controls. The viewport shows all actors within their inclusive start and end frames on the current binding. Each actor has its own pose and shape samples. Actors share the model and equipment state. Pick a visible part to switch to its actor or use **Next actor** to reach an occluded actor. Save edits before switching. Bone editing, solo mode and the single-clip engine preview focus on the selected actor. **Save scene** writes a new scene and makes it the source
 for the next edit. The original file stays untouched. A changed source scene or
 binding blocks saving and switching. **Save copy** only saves the detached actor
 take. Switching actors reloads the last saved scene, so use **Save scene** to
