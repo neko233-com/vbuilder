@@ -1,5 +1,7 @@
 # vbuilder
 
+[Dense cloth collision queries](docs/cloth-tri-ccd.md) use GPU screening and CPU double-precision contact tests.
+
 A native **game-asset editor** and independent **headless tool** written in Wang. Open
 `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 Start with [Agent-first repairs](docs/agent.md): revision-bound mesh and UV edits, custom skeletons,

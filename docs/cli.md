@@ -732,7 +732,9 @@ To rebind an existing mesh, edit `guides[].points` in the [ribbon recipe](../exa
 For triangle-mesh continuous self-collision between linear morph samples,
 `vbuilder-cli cloth-tri-ccd --a0 FILE.json --a1 FILE.json [--b0 FILE.json --b1 FILE.json] [--limit N] [--resolve]`
 finds the earliest triangle-triangle impact, applies bounded vertex separation with optional
-pinned mobility, and returns `vbuilder.cloth-tri-ccd/1`. With `self_contact` enabled,
+pinned mobility, and returns `vbuilder.cloth-tri-ccd/1`. At 1,024+ faces on either mesh the
+pair limit applies to overlapping swept boxes. Check `broadphase`, `cpu_rows` and `fallback_reason`
+for GPU traversal and retries. With `self_contact` enabled,
 `anim dynamics` also checks the garment control net at every solver step. Read
 `stats.triangle_ccd.unresolved_steps` and `error` before using the baked motion.
 See [cloth triangle CCD](cloth-tri-ccd.md#animated-cloth).

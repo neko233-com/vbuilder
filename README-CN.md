@@ -1,5 +1,7 @@
 # vbuilder
 
+[高密度布料碰撞查询](docs/cloth-tri-ccd.md)优先用 GPU 筛选候选面，再用 CPU 双精度计算接触时间。
+
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 

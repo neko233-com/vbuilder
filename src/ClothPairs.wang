@@ -1,0 +1,174 @@
+// Swept BVH for continuous collision. Query meshes have validated topology.
+// Each row belongs to a single A face, in the same walk order on both hosts.
+import "Core.wang" as c;
+import "Bvh.wang" as bvh;
+import "LookDevice.wang" as device;
+import "EditJson.wang" as j;
+
+pub class Rows {
+    starts:List<int32>; ids:List<int32>; backend:string; reason:string; repeats:int32;
+    pub fn describe(out:json) {
+        Json.Set(out,"broadphase",Json.FromString(self.backend));
+        Json.Set(out,"fallback_reason",Json.FromString(self.reason));
+        Json.Set(out,"cpu_rows",j.idx(self.repeats));
+    }
+}
+
+pub fn empty() -> Rows {
+    return new Rows {starts:List.New(),ids:List.New(),backend:"cpu-direct",reason:"",repeats:0};
+}
+
+fn bounds(p:c.Mesh,q:c.Mesh) -> List<float64> {
+    const out:List<float64> = List.New();
+    for f in 0..p.tcount() {
+        var x=1e300; var y=x; var z=x; var a=-x; var b=a; var d=a;
+        for k in 0..3 {
+            const i=p.tris.Get(3*f+k);
+            x=Math.Min(x,Math.Min(p.x.Get(i),q.x.Get(i)));
+            y=Math.Min(y,Math.Min(p.y.Get(i),q.y.Get(i)));
+            z=Math.Min(z,Math.Min(p.z.Get(i),q.z.Get(i)));
+            a=Math.Max(a,Math.Max(p.x.Get(i),q.x.Get(i)));
+            b=Math.Max(b,Math.Max(p.y.Get(i),q.y.Get(i)));
+            d=Math.Max(d,Math.Max(p.z.Get(i),q.z.Get(i)));
+        }
+        out.Push(x); out.Push(y); out.Push(z); out.Push(a); out.Push(b); out.Push(d);
+    }
+    return out;
+}
+
+fn overlap(a:List<float64>,f:int32,b:List<float64>,h:int32) -> bool {
+    for k in 0..3 {
+        if (a.Get(6*f+k)>b.Get(6*h+3+k) || a.Get(6*f+3+k)<b.Get(6*h+k)) { return false; }
+    }
+    return true;
+}
+
+pub fn shared(m:c.Mesh,f:int32,h:int32) -> bool {
+    for i in 0..3 {
+        for k in 0..3 {
+            if (m.tris.Get(3*f+i)==m.tris.Get(3*h+k)) { return true; }
+        }
+    }
+    return false;
+}
+
+fn packet_box(p:ptr,box:List<float64>,i:int32) {
+    for k in 0..6 {
+        const v=box.Get(6*i+k);
+        var pad=(1.0+Math.Abs(v))*0.0000003;
+        if (k<3) { pad=-pad; }
+        Ptr.StoreI32(Ptr.Add(p,4*(k+k/3)),Math.Float32ToBits((v+pad) as float32) as int64);
+    }
+}
+
+fn packet_faces(p:ptr,box:List<float64>,m:c.Mesh) {
+    for i in 0..m.tcount() {
+        const dst=Ptr.Add(p,i*48);
+        packet_box(dst,box,i);
+        for k in 0..3 { Ptr.StoreI32(Ptr.Add(dst,32+4*k),m.tris.Get(3*i+k)); }
+    }
+}
+
+fn submit(gpu:device.Compute,a:c.Mesh,b:c.Mesh,same:bool,la:List<float64>,lb:List<float64>,
+          tree:bvh.BvhT,skip:List<int32>) -> ptr {
+    var offset=2+3*a.tcount();
+    if (same) { offset=2; }
+    const nodes=offset+3*b.tcount(); const order=nodes+2*tree.node_count;
+    const count=order+b.tcount();
+    const p=Ptr.Alloc(count*16); if (Ptr.IsNull(p)) { return Ptr.Null(); }
+    Ptr.StoreI32(p,a.tcount()); Ptr.StoreI32(Ptr.Add(p,4),b.tcount());
+    Ptr.StoreI32(Ptr.Add(p,8),2); Ptr.StoreI32(Ptr.Add(p,12),0);
+    if (same) { Ptr.StoreI32(Ptr.Add(p,12),1); }
+    Ptr.StoreI32(Ptr.Add(p,16),tree.node_count); Ptr.StoreI32(Ptr.Add(p,20),offset);
+    Ptr.StoreI32(Ptr.Add(p,24),nodes); Ptr.StoreI32(Ptr.Add(p,28),order);
+    if (!same) { packet_faces(Ptr.Add(p,32),la,a); }
+    packet_faces(Ptr.Add(p,16*offset),lb,b);
+    for i in 0..tree.node_count {
+        const dst=Ptr.Add(p,16*(nodes+2*i));
+        packet_box(dst,tree.bounds,i);
+        Ptr.StoreI32(Ptr.Add(dst,12),skip.Get(i)); Ptr.StoreI32(Ptr.Add(dst,28),tree.first.Get(i)+1);
+        if (tree.count.Get(i)>0) {
+            Ptr.StoreI32(Ptr.Add(p,16*(order+tree.first.Get(i))+4),tree.count.Get(i));
+        }
+    }
+    for i in 0..tree.order.Len() { Ptr.StoreI32(Ptr.Add(p,16*(order+i)),tree.order.Get(i)); }
+    const mapped=gpu.rasterize(p,count,17*a.tcount());
+    Ptr.Free(p); return mapped;
+}
+
+fn collect(gpu:device.Compute,prefer_gpu:bool,a:c.Mesh,b:c.Mesh,same:bool,la:List<float64>,lb:List<float64>,
+           tree:bvh.BvhT,skip:List<int32>,limit:int32) -> Rows {
+    const out=empty(); out.backend="cpu-bvh";
+    var mapped=Ptr.Null();
+    if (prefer_gpu) {
+        if (gpu.live() || gpu.open_view()) { mapped=submit(gpu,a,b,same,la,lb,tree,skip); }
+        if (Ptr.IsNull(mapped)) {
+            out.reason=gpu.error; if (out.reason=="") { out.reason="swept BVH allocation failed"; }
+            gpu.close();
+        } else {
+            out.backend="d3d11-compute"; if (gpu.apple) { out.backend="metal-compute"; }
+        }
+    }
+    out.starts.Push(0);
+    for f in 0..a.tcount() {
+        var retry=true;
+        if (!Ptr.IsNull(mapped)) {
+            const row=Ptr.Add(mapped,272*f); const n=Ptr.LoadI32(row) as int32;
+            if (n>=0 && n<=64 && Ptr.LoadI32(Ptr.Add(row,4))==f && Ptr.LoadI32(Ptr.Add(row,8))==7919) {
+                retry=false;
+                for i in 0..n {
+                    const h=Ptr.LoadI32(Ptr.Add(row,16+i*4)) as int32;
+                    if (h<0 || h>=b.tcount()) { retry=true; break; }
+                }
+                if (!retry) {
+                    for i in 0..n {
+                        const h=Ptr.LoadI32(Ptr.Add(row,16+i*4)) as int32;
+                        if (overlap(la,f,lb,h)) { out.ids.Push(h); }
+                        if (out.ids.Len()>limit) { break; }
+                    }
+                }
+            }
+            if (retry) { out.repeats+=1; }
+        }
+        if (retry) {
+            var node=0;
+            while (node<tree.node_count && out.ids.Len()<=limit) {
+                if (!overlap(la,f,tree.bounds,node)) { node=skip.Get(node); continue; }
+                for k in 0..tree.count.Get(node) {
+                    const h=tree.order.Get(tree.first.Get(node)+k);
+                    if (same && (h<=f || shared(a,f,h))) { continue; }
+                    if (overlap(la,f,lb,h)) { out.ids.Push(h); }
+                    if (out.ids.Len()>limit) { break; }
+                }
+                node+=1;
+            }
+        }
+        out.starts.Push(out.ids.Len());
+        if (out.ids.Len()>limit) { break; }
+    }
+    if (!Ptr.IsNull(mapped)) { gpu.unmap(); }
+    return out;
+}
+
+pub fn query(gpu:device.Compute,prefer_gpu:bool,a:c.Mesh,q:c.Mesh,b:c.Mesh,r:c.Mesh,same:bool,limit:int32) -> Rows {
+    const tree=bvh.build(b);
+    const skip:List<int32> = List.New();
+    const original:List<float64> = List.New();
+    for i in 0..tree.bounds.Len() { original.Push(tree.bounds.Get(i)); }
+    tree.refit(r);
+    for i in 0..tree.node_count {
+        skip.Push(i+1);
+        for k in 0..3 {
+            const j=6*i+k;
+            tree.bounds.Set(j,Math.Min(tree.bounds.Get(j),original.Get(j)));
+            tree.bounds.Set(j+3,Math.Max(tree.bounds.Get(j+3),original.Get(j+3)));
+        }
+    }
+    for i in 0..tree.node_count {
+        const n=tree.node_count-i-1;
+        if (tree.count.Get(n)==0) { skip.Set(n,skip.Get(tree.right.Get(n))); }
+    }
+    const lb=bounds(b,r);
+    if (same) { return collect(gpu,prefer_gpu,a,b,true,lb,lb,tree,skip,limit); }
+    return collect(gpu,prefer_gpu,a,b,false,bounds(a,q),lb,tree,skip,limit);
+}

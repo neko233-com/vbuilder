@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+The [cloth query](cloth-tri-ccd.md#algorithm) selects a swept BVH for dense meshes. GPU screening is conservative. The host confirms every candidate in double precision.
+
 For static GLB/glTF export either level batch boundary triggers verification when the profile is omitted. A damaged closing or opening marker must not silently drop the gameplay data. An explicit generic profile selects geometry alone.
 
 `self_contact` belongs to the dynamics recipe. The CPU solver checks swept triangles on the garment control net and records `stats.triangle_ccd`. Only the resulting joint animation and skin are needed for playback.

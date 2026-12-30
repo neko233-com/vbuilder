@@ -52,7 +52,9 @@ Detection and response both emit `vbuilder.cloth-tri-ccd/1`:
 | `time` | Earliest verified contact fraction in `[0,1]`, or `-1.0` when `hit` is `false`. |
 | `point` | Witness point `[x,y,z]` from `SelfCollision.tri_tri`; meaningful only when `hit`. |
 | `face_a`, `face_b` | Zero-based face indices, or `-1` when `hit` is `false`. In `self` mode both index the same mesh. |
-| `pairs_tested` | Face pairs inspected against the pair budget (after shared-vertex skips, before AABB culling). Accumulated across response passes. |
+| `pairs_tested` | Budgeted pairs after shared-vertex skips, summed over response passes. In BVH mode only overlapping swept boxes count. |
+| `broadphase` | `cpu-direct`, `metal-compute`, `d3d11-compute`, `cpu-bvh` or `mixed` across passes. The contact calculation uses CPU float64. |
+| `fallback_reason`, `cpu_rows` | Device failure reason, if any, and count of individual GPU rows retried on the CPU. |
 | `candidates` | Total `TriangleSweep.candidates` roots evaluated. |
 | `error` | Empty string on success; never silently swallows limit overflow. |
 | `mode` | `"cross"` (two meshes A and B) or `"self"` (A against itself). |
@@ -73,9 +75,9 @@ Response adds:
 
 1. **Validate** finite, non-degenerate meshes, `A0/A1` and `B0/B1` identical topology, and
    `limit` in `1..2000000`.
-2. **Enumerate pairs** in deterministic ascending `(f, h)` order. In `self` mode enumerate
+2. **Enumerate pairs** in face order for small meshes or BVH order for dense meshes. In `self` mode enumerate
    `f < h` and skip pairs sharing any vertex (manifold seams), matching `SelfCollision.scan`.
-   Increment `pairs_tested` for every enumerated pair and fail with
+   Increment `pairs_tested` for each budgeted pair and fail with
    `"triangle-pair limit exceeded"` at `limit + 1` — never ignore the overflow.
 3. **AABB-over-time culling**: each face's box is the union of its `t=0` and `t=1` boxes;
    linearity guarantees every intermediate triangle lies inside. Disjoint boxes skip the narrow phase.
@@ -156,7 +158,10 @@ It prints one JSON report to stdout (`--json` = compact, otherwise pretty) and c
 - Continuous roots rely on `TriangleSweep.candidates` (quartic coplanarity roots plus plane
   alignment in persistent planes) and `SelfCollision.tri_tri` tolerances; near-tangential
   grazing contacts can be missed if the exact coplanar root is not within those tolerances.
-- Broadphase is an `O(fa * fb)` AABB-over-time loop with a hard pair budget; there is no spatial
-  acceleration structure. Large cloth panels need substepping and/or regional partitioning.
+- With at least 1,024 faces on either side, each query refits a swept BVH and tries GPU traversal.
+  The GPU uses expanded float32 boxes. CPU float64 boxes reject extra candidates. If more than
+  64 candidates occupy one row, the CPU repeats that traversal in full. If the GPU is unavailable
+  the CPU traverses the same tree. Smaller meshes enumerate all eligible pairs before box culling.
+  Large relative motion or tightly folded layers can still exhaust the budget.
 - Mobility in self mode pins *end-of-substep corrections only*; it does not override motion
   already authored into the supplied `A0 -> A1` morph.

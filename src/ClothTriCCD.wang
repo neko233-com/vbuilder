@@ -12,6 +12,8 @@ import "JsonGuard.wang" as guard;
 import "SelfCollision.wang" as selfcol;
 import "TriangleSweep.wang" as sweep;
 import "FsUtil.wang" as files;
+import "ClothPairs.wang" as pairs;
+import "LookDevice.wang" as device;
 import os;
 
 const SCHEMA: string = "vbuilder.cloth-tri-ccd/1";
@@ -110,15 +112,6 @@ fn same_topology(a: c.Mesh, b: c.Mesh) -> bool {
     return true;
 }
 
-fn shares_vertex(m: c.Mesh, f: int32, h: int32) -> bool {
-    for i in 0..3 {
-        for k in 0..3 {
-            if (m.tris.Get(3 * f + i) == m.tris.Get(3 * h + k)) { return true; }
-        }
-    }
-    return false;
-}
-
 // Exact AABB of a linearly morphing face: endpoints bound every t in [0,1].
 fn face_bounds_over_time(p: c.Mesh, q: c.Mesh, f: int32, lo: c.V3, hi: c.V3) {
     lo.set(1e300, 1e300, 1e300); hi.set(-1e300, -1e300, -1e300);
@@ -198,6 +191,16 @@ fn pair_first(pos: List<c.V3>, vel: List<c.V3>, roots: List<float64>,
     return hit;
 }
 
+fn relay_backend(out:json,report:json) {
+    const backend=j.text(report,"broadphase");
+    if (backend=="") { return; }
+    const previous=j.text(out,"broadphase");
+    if (previous!="" && previous!=backend) { Json.Set(out,"broadphase",Json.FromString("mixed")); }
+    else { Json.Set(out,"broadphase",Json.FromString(backend)); }
+    if (j.text(out,"fallback_reason")=="") { Json.Set(out,"fallback_reason",Json.FromString(j.text(report,"fallback_reason"))); }
+    Json.Set(out,"cpu_rows",j.idx(j.get_int(out,"cpu_rows",0)+j.get_int(report,"cpu_rows",0)));
+}
+
 pub fn contact_error(report: json) -> string { return j.text(report, "error"); }
 
 pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
@@ -219,6 +222,15 @@ pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
     }
     var b_count = b0.tcount();
     if (mode_self) { b_count = a0.tcount(); }
+    const sparse = a0.tcount()>=1024 || b_count>=1024;
+    var rows=pairs.empty();
+    if (sparse) {
+        const gpu=device.idle();
+        if (mode_self) { rows=pairs.query(gpu,true,a0,a1,a0,a1,true,limit); }
+        else { rows=pairs.query(gpu,true,a0,a1,b0,b1,false,limit); }
+        gpu.close();
+    }
+    rows.describe(out);
     const scratch = scratch_pair();
     const lo = c.v3(0, 0, 0); const hi = c.v3(0, 0, 0);
     const low = c.v3(0, 0, 0); const high = c.v3(0, 0, 0);
@@ -229,18 +241,24 @@ pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
     // The same control net is swept every XPBD substep. Compute each face's
     // endpoint bounds once, keeping the pair order and budget unchanged.
     const lows:List<c.V3> = List.New(); const highs:List<c.V3> = List.New();
-    if (mode_self && b_count<=2048) {
+    if (mode_self && !sparse) {
         for h in 0..b_count {
             const l=c.v3(0,0,0); const u=c.v3(0,0,0);
             face_bounds_over_time(a0,a1,h,l,u); lows.Push(l); highs.Push(u);
         }
     }
     for f in 0..a0.tcount() {
-        face_bounds_over_time(a0, a1, f, lo, hi);
-        var h_start = 0;
-        if (mode_self) { h_start = f + 1; }
-        for h in h_start..b_count {
-            if (mode_self && shares_vertex(a0, f, h)) { continue; }
+        var h_start = 0; var h_end=b_count;
+        if (sparse) {
+            h_start=rows.starts.Get(f); h_end=rows.starts.Get(f+1);
+        } else {
+            face_bounds_over_time(a0, a1, f, lo, hi);
+            if (mode_self) { h_start = f + 1; }
+        }
+        for index in h_start..h_end {
+            var h=index;
+            if (sparse) { h=rows.ids.Get(index); }
+            else if (mode_self && pairs.shared(a0, f, h)) { continue; }
             tested += 1;
             if (tested > limit as int64) {
                 con.error = "triangle-pair limit exceeded"; con.pairs_tested = tested;
@@ -249,9 +267,9 @@ pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
                 Json.Set(bad, "candidates", Json.FromI64(cand));
                 con.report = bad; return con;
             }
-            if (lows.Len()>0) {
+            if (!sparse && lows.Len()>0) {
                 if (!boxes_hit(lo,hi,lows.Get(h),highs.Get(h))) { continue; }
-            } else {
+            } else if (!sparse) {
                 if (mode_self) { face_bounds_over_time(a0, a1, h, low, high); }
                 else { face_bounds_over_time(b0, b1, h, low, high); }
                 if (!boxes_hit(lo, hi, low, high)) { continue; }
@@ -276,7 +294,8 @@ pub fn detect_mode(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
             const roots = sorted_roots(sweep.candidates(pos, vel));
             cand += roots.Len() as int64;
             const ph = pair_first(pos, vel, roots, scratch);
-            if (ph.time >= 0.0 && ph.time < earliest - 1e-12) {
+            if (ph.time >= 0.0 && (ph.time < earliest - 1e-12 ||
+                (Math.Abs(ph.time-earliest)<=1e-12 && f==fa && h<fh))) {
                 earliest = ph.time; fa = f; fh = h;
                 best.set(ph.point.x, ph.point.y, ph.point.z);
             }
@@ -448,6 +467,7 @@ pub fn resolve_options(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
     var resolved = 0; var peak = 0.0; var clamped = false; var converged = false;
     var last: Contact = detect_mode(a0, cur_a, b0, cur_b, limit, mode_self);
     var passes = 0;
+    relay_backend(out,last.report);
 
     for pass in 0..iterations {
         passes += 1;
@@ -514,6 +534,7 @@ pub fn resolve_options(a0: c.Mesh, a1: c.Mesh, b0: c.Mesh, b1: c.Mesh,
         if (mode_self) { cur_b = cur_a.clone(); }
         resolved += 1; peak = Math.Max(peak, depth);
         last = detect_mode(a0, cur_a, b0, cur_b, limit, mode_self);
+        relay_backend(out,last.report);
     }
     // Always close with a detection on the returned meshes so `hit` is exact.
     if (!converged) {
