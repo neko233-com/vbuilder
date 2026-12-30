@@ -4,7 +4,7 @@ The [cloth query](cloth-tri-ccd.md#algorithm) selects a swept BVH for dense mesh
 
 For static GLB/glTF export either level batch boundary triggers verification when the profile is omitted. A damaged closing or opening marker must not silently drop the gameplay data. An explicit generic profile selects geometry alone.
 
-`self_contact` belongs to the dynamics recipe. The CPU solver checks swept triangles on the garment control net and records `stats.triangle_ccd`. Only the resulting joint animation and skin are needed for playback.
+`self_contact` belongs to the dynamics recipe. The CPU solver checks swept triangles on the garment control net and records `stats.triangle_ccd`. The optional `surface_ccd` pass then projects garment surface corrections onto those same joint keys. Only the resulting joint animation and skin are needed for playback.
 
 Motion tools convert frame indices to seconds with the take numerator and denominator. This includes IK targets, markers, equipment changes, BVH sampling and skeletal FBX timing. Motion graph editing is a sidecar workflow. The same evaluator and verified bake produce an in-memory preview and standalone scene keys. Desktop instances share a binding and keep independent pose buffers and pick ranges. Actor motion is local to an object, while the clock, markers, space switches and camera cuts belong to the scene. The pipe grammar is unchanged.
 

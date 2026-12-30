@@ -25,6 +25,44 @@ Hover for the correction count and the unresolved count marked with `!`.
 These measurements cover the simulated guide triangles. Inspect the final
 skinned mesh separately for contact at seams, decorative trim and loop blends.
 
+## Skinned garment pass
+
+In Secondary motion select a cloth style and turn on **Surface CCD**. The CLI equivalent is
+
+```powershell
+& $cli anim dynamics --cloth cape --surface-ccd --motion walk -o build/cape.vproject --json
+```
+
+The recipe stores `surface_ccd` (boolean, default false). After guide simulation and loop blending,
+the pass skins both layers and the closed rim of every fabric panel. `self_contact` includes
+cross-panel tests for the scarf. `body` tests all original skinned parts including any clothing
+already in the input. Body contact at rest assumes outward-facing triangles.
+The generated scarf tails and cape use gentler curvature between guide rows.
+With body contact on, generated scarf wraps and cape yokes widen around long hair detected
+behind the collar in parts named with `hair`. The original actor stays unchanged. Panel joints
+use both grid tangents to follow twist and keep the two layers apart.
+The new fixed collar, shoulder straps, belt, piping, hair and ornaments are excluded.
+The first sample checks the initial pose. Each subsequent sample checks linear motion between
+skinned key positions, including the final interval of a loop. Rotation arcs between keys can
+differ from these linear paths.
+
+Each correction uses signed skin weights and inverse masses to distribute face displacement.
+The solver compensates for parent translations in local space. The pinned row stays fixed.
+Each of four passes can move a control by up to 6 mm with a 0.5 mm separation target.
+The solver keeps the fewest intersecting pairs, preferring earlier passes in ties. A loop's final
+key always matches its first key. The desktop and CLI save ordinary joint tracks in the project
+or GLB. Residuals are warnings. A pair overflow or oversized body stops the bake.
+
+In `stats.surface_ccd`, `enabled`, `faces` and `body_faces` describe coverage. `samples` counts
+the initial pose and intervals. `initial_hits` and `residual_hits` sum face pairs before and after
+each sample's correction. The desktop shows `adjusted_samples` and `!unresolved_samples`.
+For the first residual, `first_frame` is the ending frame, `time` the fraction of that interval,
+`face` the panel-local triangle and `other_face` the other triangle. `contact` is `self` or
+`body`, whose indices concatenate source parts in order. No hit leaves indices and time at −1.
+`pairs_tested` includes retries and final verification. `broadphase`, `cpu_rows`,
+`fallback_reason` and `error` distinguish GPU screening, CPU work and failures.
+Limits are 200,000 source body faces and vertices, and two million swept pairs per query.
+
 ## Report schema
 
 Detection and response both emit `vbuilder.cloth-tri-ccd/1`:

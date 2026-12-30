@@ -1,6 +1,6 @@
 # vbuilder
 
-[Dense cloth collision queries](docs/cloth-tri-ccd.md) use GPU screening and CPU double-precision contact tests.
+Use [Surface CCD](docs/cloth-tri-ccd.md#skinned-garment-pass) in Secondary motion or `anim dynamics --cloth cape --surface-ccd` to check the skinned garment, correct joint keys and report remaining contacts. Dense collision queries use GPU screening and CPU double-precision contact tests.
 
 A native **game-asset editor** and independent **headless tool** written in Wang. Open
 `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.

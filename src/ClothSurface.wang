@@ -1,0 +1,250 @@
+// Frame-domain pass over the actual skinned garment. No changes to the
+// solver state or source motion. Corrections live in the new joint tracks.
+import "Core.wang" as c;
+import "Rig.wang" as rig;
+import "Anim.wang" as anim;
+import "LookDevice.wang" as device;
+import "ClothPairs.wang" as pairs;
+import "ClothTriCCD.wang" as tri;
+import "EditJson.wang" as j;
+
+const LIMIT:int32=2000000;
+const STEP:float64=0.006;
+
+fn append(m:c.Mesh,src:c.Mesh,vertex:int32,face:int32) {
+    const offset=m.vcount()-vertex;
+    for i in vertex..src.vcount() { m.add_vert(0,0,0); }
+    for f in face..src.tcount() {
+        m.add_tri(offset+src.tris.Get(3*f),offset+src.tris.Get(3*f+1),offset+src.tris.Get(3*f+2));
+    }
+}
+
+fn pose(player:anim.Sampler,r:rig.Rig,src:c.Mesh,slot:int32,first:int32,dst:c.Mesh,offset:int32,unit:float64) {
+    const weights=r.skins.Get(slot).weights; const p=c.v3(0,0,0); const q=c.v3(0,0,0);
+    for i in first..src.vcount() {
+        player.rest_point(r,src,i,-1,p);
+        player.deform_point(weights.Get(i),p.x,p.y,p.z,q);
+        q.set(q.x*unit,q.y*unit,q.z*unit); dst.set_pt(offset+i-first,q);
+    }
+}
+
+fn save(dst:c.Mesh,src:c.Mesh) {
+    const p=c.v3(0,0,0);
+    for i in 0..src.vcount() { p.set(src.x.Get(i),src.y.Get(i),src.z.Get(i)); dst.set_pt(i,p); }
+}
+
+// Project one signed contact through the difference of the skin weights.
+// Shared joints cancel and pins have zero mobility. Average constraints
+// per joint before limiting the pass to six millimetres.
+pub class Projection {
+    factor:List<float64>; inverse:List<float64>; used:List<int32>;
+    moves:List<c.V3>; votes:List<int32>; saved:List<c.V3>;
+    pub fn joint(mass:float64) {
+        self.factor.Push(0); self.inverse.Push(mass); self.moves.Push(c.v3(0,0,0));
+        self.votes.Push(0); self.saved.Push(c.v3(0,0,0));
+    }
+    fn reset() {
+        for i in 0..self.moves.Len() { self.moves.Get(i).set(0,0,0); self.votes.Set(i,0); }
+    }
+    fn face(m:c.Mesh,f:int32,skin:rig.Skin,start:int32,sign:float64) {
+        for k in 0..3 {
+            const w=skin.weights.Get(start+m.tris.Get(3*f+k));
+            for s in 0..4 {
+                const weight=w.amount(s); if (weight<=0) { continue; }
+                const i=w.joint(s); if (self.inverse.Get(i)<=0) { continue; }
+                if (!self.used.Contains(i)) { self.used.Push(i); }
+                self.factor.Set(i,self.factor.Get(i)+weight*sign/3.0);
+            }
+        }
+    }
+    fn project(m:c.Mesh,f:int32,h:int32,skin:rig.Skin,start:int32,n:c.V3,depth:float64) {
+        if (depth<=0) { return; }
+        self.used.Clear();
+        self.face(m,f,skin,start,1.0);
+        if (h>=0) { self.face(m,h,skin,start,-1.0); }
+        var norm=0.0;
+        for k in 0..self.used.Len() {
+            const i=self.used.Get(k); const x=self.factor.Get(i); norm+=x*x*self.inverse.Get(i);
+        }
+        for k in 0..self.used.Len() {
+            const i=self.used.Get(k); const x=self.factor.Get(i); self.factor.Set(i,0.0);
+            if (norm<1e-9 || Math.Abs(x)<1e-8) { continue; }
+            const d=Math.Max(-STEP,Math.Min(STEP,depth*x*self.inverse.Get(i)/norm));
+            const p=self.moves.Get(i); p.set(p.x+d*n.x,p.y+d*n.y,p.z+d*n.z);
+            self.votes.Set(i,self.votes.Get(i)+1);
+        }
+    }
+    fn shift(r:rig.Rig,clip:anim.Clip,player:anim.Sampler,frame:int32,unit:float64) -> bool {
+        var moved=false;
+        for i in 0..self.moves.Len() {
+            const p=self.moves.Get(i); if (self.votes.Get(i)==0) { continue; }
+            const scale=1.0/(self.votes.Get(i) as float64*unit);
+            p.set(p.x*scale,p.y*scale,p.z*scale);
+            if (c.vLen(p)*unit>1e-9) { moved=true; }
+        }
+        if (!moved) { return false; }
+        for i in 0..self.moves.Len() {
+            if (self.inverse.Get(i)<=0) { continue; }
+            const parent=r.bones.Get(i).parent;
+            const p=c.vSub(self.moves.Get(i),self.moves.Get(parent));
+            const rot=player.worlds.Get(parent).m;
+            const key=clip.tracks.Get(player.track_ids.Get(i)).keys.Get(frame);
+            key.translation(key.tx+p.x*rot.Get(0)+p.y*rot.Get(1)+p.z*rot.Get(2),
+                key.ty+p.x*rot.Get(4)+p.y*rot.Get(5)+p.z*rot.Get(6),
+                key.tz+p.x*rot.Get(8)+p.y*rot.Get(9)+p.z*rot.Get(10));
+        }
+        return true;
+    }
+    fn snapshot(clip:anim.Clip,player:anim.Sampler,frame:int32,restore:bool) {
+        for i in 0..self.moves.Len() {
+            if (self.inverse.Get(i)<=0) { continue; }
+            const row=clip.tracks.Get(player.track_ids.Get(i)).keys;
+            const key=row.Get(frame); const p=self.saved.Get(i);
+            if (restore) { key.translation(p.x,p.y,p.z); }
+            else { p.set(key.tx,key.ty,key.tz); }
+            if (clip.loop && frame==0) {
+                row.Get(row.Len()-1).translation(p.x,p.y,p.z);
+            }
+        }
+    }
+}
+
+pub class Detail {
+    slot:int32; vertex:int32; face:int32; body:bool; check_self:bool; start_bone:int32; end_bone:int32;
+    pub fn panels(part:int32,vertices:int32,faces:int32,start:int32) {
+        self.slot=part; self.vertex=vertices; self.face=faces; self.start_bone=start;
+    }
+    pub fn finish(end:int32) { self.end_bone=end; }
+    pub fn include_body(active:bool) { self.body=active; }
+    fabric:c.Mesh; previous:c.Mesh; actor:c.Mesh; prior:c.Mesh;
+    projection:Projection; body_index:pairs.Index; cloth_index:pairs.Index;
+    frames:int32; adjusted:int32; unresolved:int32; initial:int64; residual:int64;
+    tests:int64; retries:int64; backend:string; fallback:string; error:string;
+    first_frame:int32; first_face:int32; other_face:int32; first_time:float64; first_kind:string;
+    pub fn enabled() -> bool { return self.slot>=0; }
+    pub fn prepare(parts:List<c.Mesh>,base:int32) -> string {
+        if (!self.enabled()) { return ""; }
+        append(self.fabric,parts.Get(self.slot),self.vertex,self.face); self.previous=self.fabric.clone();
+        if (self.body) {
+            for i in 0..base {
+                const m=parts.Get(i);
+                if (m.tcount()+self.actor.tcount()>200000 || m.vcount()+self.actor.vcount()>200000) {
+                    return "Surface CCD supports up to 200000 body faces and vertices";
+                }
+                append(self.actor,m,0,0);
+            }
+            self.prior=self.actor.clone();
+        }
+        if (!self.check_self && self.actor.tcount()==0) { return "Surface CCD needs body geometry or self contact"; }
+        return "";
+    }
+    fn scan(gpu:device.Compute,skin:rig.Skin,a:c.Mesh,b:c.Mesh,d:c.Mesh,e:c.Mesh,same:bool,
+            frame:int32,record_hit:bool) -> int32 {
+        var grid=self.body_index;
+        if (same) { grid=self.cloth_index; grid.refit(a,b); }
+        const rows=grid.walk(gpu,true,a,b,d,same,LIMIT);
+        if (self.backend=="") { self.backend=rows.backend; }
+        else if (self.backend!=rows.backend) { self.backend="mixed"; }
+        if (rows.reason!="") { self.fallback=rows.reason; }
+        self.tests+=rows.ids.Len() as int64; self.retries+=rows.repeats as int64;
+        if (rows.ids.Len()>LIMIT) { self.error="Surface triangle-pair limit exceeded"; return 0; }
+        const probe=tri.probe(); var hits=0;
+        for f in 0..a.tcount() {
+            for k in rows.starts.Get(f)..rows.starts.Get(f+1) {
+                const h=rows.ids.Get(k);
+                if (!probe.test(a,b,f,d,e,h,frame==0)) { continue; }
+                hits+=1;
+                if (record_hit && (self.first_frame<0 || (self.first_frame==frame && probe.time<self.first_time))) {
+                    self.first_frame=frame; self.first_time=probe.time; self.first_face=f; self.other_face=h;
+                    self.first_kind="body"; if (same) { self.first_kind="self"; }
+                }
+                if (record_hit) { continue; }
+                // Orient from the obstacle towards the cloth. At rest an
+                // outward-wound body face supplies its own escape direction.
+                var n=tri.contact_normal(d,e,a,b,h,f,probe.time);
+                if (!same && probe.time==0) {
+                    const p=d.pt(d.tris.Get(3*h));
+                    const axis=c.vNorm(c.vCross(c.vSub(d.pt(d.tris.Get(3*h+1)),p),c.vSub(d.pt(d.tris.Get(3*h+2)),p)));
+                    if (c.vLen(axis)>0.5) { n=axis; }
+                }
+                const depth=tri.separation_depth(e,b,h,f,probe.point,n,0.0005);
+                var other= -1; if (same) { other=h; }
+                self.projection.project(b,f,other,skin,self.vertex,n,depth);
+            }
+        }
+        return hits;
+    }
+    fn contacts(gpu:device.Compute,skin:rig.Skin,frame:int32,record_hit:bool) -> int32 {
+        var hits=0;
+        if (frame==0) {
+            if (self.check_self) { hits+=self.scan(gpu,skin,self.fabric,self.fabric,self.fabric,self.fabric,true,frame,record_hit); }
+            if (self.actor.tcount()>0) { hits+=self.scan(gpu,skin,self.fabric,self.fabric,self.actor,self.actor,false,frame,record_hit); }
+        } else {
+            if (self.check_self) { hits+=self.scan(gpu,skin,self.previous,self.fabric,self.previous,self.fabric,true,frame,record_hit); }
+            if (self.actor.tcount()>0) { hits+=self.scan(gpu,skin,self.previous,self.fabric,self.prior,self.actor,false,frame,record_hit); }
+        }
+        return hits;
+    }
+    pub fn process(parts:List<c.Mesh>,base:int32,r:rig.Rig,clip:anim.Clip,unit:float64,frame:int32,total:int32) {
+        const player=anim.sampler(r,clip); const time=clip.duration*frame as float64/total as float64;
+        player.tick(r,clip,time);
+        if (self.body) {
+            var offset=0;
+            for i in 0..base {
+                const part=parts.Get(i);
+                pose(player,r,part,i,0,self.actor,offset,unit); offset+=part.vcount();
+            }
+            if (frame==0) { self.body_index.refit(self.actor,self.actor); }
+            else { self.body_index.refit(self.prior,self.actor); }
+        }
+        const gpu=device.idle(); const solve=self.projection; const skin=r.skins.Get(self.slot);
+        const src=parts.Get(self.slot);
+        var best= -1; var accepted=0;
+        for pass in 0..5 {
+            player.tick(r,clip,time);
+            pose(player,r,src,self.slot,self.vertex,self.fabric,0,unit);
+            solve.reset();
+            const hits=self.contacts(gpu,skin,frame,false);
+            if (self.error!="") { break; }
+            if (pass==0) { self.initial+=hits as int64; }
+            // Keep the least intersecting version including the original.
+            if (best<0 || hits<best) {
+                best=hits; accepted=pass; solve.snapshot(clip,player,frame,false);
+            }
+            if (hits==0 || pass==4 || (clip.loop && frame==total)) { break; }
+            if (!solve.shift(r,clip,player,frame,unit)) { break; }
+        }
+        if (best>=0) {
+            solve.snapshot(clip,player,frame,true);
+            player.tick(r,clip,time); pose(player,r,src,self.slot,self.vertex,self.fabric,0,unit);
+            if (accepted>0) { self.adjusted+=1; }
+            if (best>0 && self.error=="") {
+                self.unresolved+=1;
+                self.residual+=self.contacts(gpu,skin,frame,true) as int64;
+            }
+            save(self.previous,self.fabric); save(self.prior,self.actor); self.frames+=1;
+        }
+        gpu.close();
+    }
+    pub fn report() -> json {
+        const o=Json.Object();
+        Json.Set(o,"enabled",Json.FromBool(self.enabled()));
+        Json.Set(o,"faces",j.idx(self.fabric.tcount())); Json.Set(o,"body_faces",j.idx(self.actor.tcount()));
+        Json.Set(o,"samples",j.idx(self.frames)); Json.Set(o,"adjusted_samples",j.idx(self.adjusted));
+        Json.Set(o,"unresolved_samples",j.idx(self.unresolved)); Json.Set(o,"initial_hits",Json.FromI64(self.initial));
+        Json.Set(o,"residual_hits",Json.FromI64(self.residual)); Json.Set(o,"pairs_tested",Json.FromI64(self.tests));
+        Json.Set(o,"broadphase",Json.FromString(self.backend)); Json.Set(o,"fallback_reason",Json.FromString(self.fallback));
+        Json.Set(o,"cpu_rows",Json.FromI64(self.retries)); Json.Set(o,"error",Json.FromString(self.error));
+        Json.Set(o,"first_frame",j.idx(self.first_frame)); Json.Set(o,"time",Json.FromF64(self.first_time));
+        Json.Set(o,"face",j.idx(self.first_face)); Json.Set(o,"other_face",j.idx(self.other_face));
+        Json.Set(o,"contact",Json.FromString(self.first_kind)); return o;
+    }
+}
+
+pub fn detail() -> Detail {
+    const solver=new Projection {factor:List.New(),inverse:List.New(),used:List.New(),moves:List.New(),votes:List.New(),saved:List.New()};
+    return new Detail {slot: -1,vertex:0,face:0,body:false,check_self:true,start_bone:0,end_bone:0,fabric:c.new_mesh("fabric"),previous:c.new_mesh("previous"),
+        actor:c.new_mesh("actor"),prior:c.new_mesh("prior"),projection:solver,body_index:pairs.index(),cloth_index:pairs.index(),
+        frames:0,adjusted:0,unresolved:0,initial:0,residual:0,
+        tests:0,retries:0,backend:"",fallback:"",error:"",first_frame: -1,first_time: -1,first_face: -1,other_face: -1,first_kind:""};
+}

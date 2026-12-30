@@ -684,7 +684,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | Command | What it does |
 |---|---|
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
-| `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
+| `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--surface-ccd] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
 | `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |
 | `anim library search [QUERY] [--group ID] [--offset N --limit N]` | search all terms across IDs, labels, tags, rig, source or destination joints and loop/once. Omit group to include built-ins and local clips. Default limit 256, maximum 4096. |
 | `anim library import FILE\|FOLDER\|URL [--fps N --buffers JSON] [--git\|--http] [--ref REF --path PATH] [--group ALIAS] [--sha256 HEX] [--expect-group OLD_HASH] [--dry-run]` | one [manifest](spec.md#motion-groups), a glTF/GLB or one set of BVH files per group. Preview before installing. Use the source SHA-256 to pin the input and the current **local** group SHA-256 to replace it. Default: create only. |
@@ -737,7 +737,7 @@ pair limit applies to overlapping swept boxes. Check `broadphase`, `cpu_rows` an
 for GPU traversal and retries. With `self_contact` enabled,
 `anim dynamics` also checks the garment control net at every solver step. Read
 `stats.triangle_ccd.unresolved_steps` and `error` before using the baked motion.
-See [cloth triangle CCD](cloth-tri-ccd.md#animated-cloth).
+Add `--surface-ccd` or set `"surface_ccd":true` in the cloth recipe for a separate [skinned garment pass](cloth-tri-ccd.md#skinned-garment-pass). Check `stats.surface_ccd.unresolved_samples` before handing off the take. The pass costs extra time and defaults to off.
 
 Each substep resolves **continuous collisions** before the XPBD constraint pass: moving cloth points and tapered body capsules are sampled over the substep, the first time of impact is bisected, the point is projected out at impact, and its remaining relative motion continues from that surface. Floor crossings are clamped at the time of impact instead of tunneling through the ground. `stats.continuous_contacts` and `stats.peak_prevented_m` report how many impacts were resolved and the deepest crossing prevented; `stats.max_body_penetration_m` still reports the discrete residual after projection.
 

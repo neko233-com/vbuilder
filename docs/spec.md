@@ -565,6 +565,12 @@ in `broadphase`, per-row retries in `cpu_rows` and device errors in `fallback_re
 (empty string if no solver error). Disabling `self_contact` leaves the triangle
 step count at zero. Hair strands have no triangular control faces.
 
+Optional boolean `surface_ccd` requires cloth with `body` or `self_contact` enabled.
+It uses the grid width to orient cloth joints. With `body` enabled, scarf and cape generation accounts
+for long hair behind the collar in source parts whose names contain `hair` (case insensitive).
+[`stats.surface_ccd`](cloth-tri-ccd.md#skinned-garment-pass) records surface sweeps, corrected samples,
+residuals, first contact and compute backend independently of the guide solver.
+
 ### Creatures
 
 The optional desktop accepts a listed species as `--preset` and the short action ID as `--anim`. The window reports the full key; the short form does not shadow a key on other skeletons. Without `--anim`, the first preset action is selected. See [desktop workflow](studio.md#动物工作台).

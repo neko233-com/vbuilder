@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+Use `anim dynamics --cloth cape --surface-ccd` for a [skinned garment pass](../../docs/cloth-tri-ccd.md#skinned-garment-pass). Check `stats.surface_ccd.unresolved_samples`, `first_frame` and `contact` alongside the guide results. Keep the edited project for rebaking.
+
 For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu_rows`. Only box screening uses GPU compute. At 1,024+ faces on either side the budget counts overlapping swept boxes.
 
 Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors sharing a binding. Inspect `viewport_gpu.scene_actors` for the active window. Supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
