@@ -62,6 +62,16 @@ can be authored together or updated separately with `action:"costume"`.
   even when the total vertex count stays constant. Scrubbing uses the take's rational
   frame rate and leaves the authored binding and its edit revision untouched.
 
+## Desktop export
+
+In Motion, open the project's saved timeline, select **GLB** and choose **Bake clip**.
+For a take with socket or costume events this writes the same segment GLBs and
+`.equip.json` manifest as `equip export`, checking every frame. The status line
+shows the manifest path. Existing exports are preserved with a numbered suffix
+on the new output. Save edits first. Reload the project if the model, binding,
+timeline or installed motion pack has changed since opening it. Library clips,
+whole-library export, BVH and separate glTF exports do not include event switches.
+
 ## Agent ops
 
 | Op | Description |
