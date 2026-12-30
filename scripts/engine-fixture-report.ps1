@@ -19,6 +19,7 @@ param(
     [ValidateSet('all','blackengine','unity','unreal')]
     [string]$OnlyEngine = 'all',
     [switch]$ReviewedFixture,
+    [switch]$BlackEngineImportOnly,
     [switch]$UnityPipeline,
     [string]$UnrealLevel = '',
     [string]$UnrealLevelSha256 = '',
@@ -40,6 +41,9 @@ $repoParent = Split-Path -Parent $repoRoot
 . "$PSScriptRoot/engine-fixture-adapter.ps1"
 if ($hostId -notin @('windows-x64','macos-arm64')) { throw 'Use Windows x64 or macOS arm64.' }
 if ($UnityPipeline -and !$ReviewedFixture) { throw '-UnityPipeline requires -ReviewedFixture.' }
+if ($BlackEngineImportOnly -and (!$ReviewedFixture -or $OnlyEngine -ne 'blackengine' -or $BlackEngineFixtureCommand -or $env:VBUILDER_BLACKENGINE_FIXTURE_CMD)) {
+    throw '-BlackEngineImportOnly requires -ReviewedFixture -OnlyEngine blackengine and the built-in adapter.'
+}
 if ($UnrealLevel -or $UnrealLevelSha256) {
     if (!$ReviewedFixture -or $OnlyEngine -notin @('all','unreal') -or $UnrealFixtureCommand -or $env:VBUILDER_UNREAL_FIXTURE_CMD) {
         throw '-UnrealLevel requires -ReviewedFixture and the built-in Unreal adapter.'
@@ -423,6 +427,7 @@ function Invoke-EngineFixtureCommand {
     $arguments = @('-NoProfile','-NonInteractive')
     if ($Command) { $arguments += @('-Command',$Command) }
     else { $arguments += @('-File',(Join-Path $PSScriptRoot "invoke-$engineName-fixture.ps1")) }
+    if (!$Command -and $engineName -eq 'blackengine' -and $BlackEngineImportOnly) { $arguments += '-ImportOnly' }
     $r = Invoke-ProcessCapture -Exe $pwshExe -Arguments $arguments -WorkingDirectory $repoRoot -TimeoutSec $CmdTimeoutSec -EnvOverrides $Fixture.env
     $logLines = @("engine: $engineName", "exit: $($r.exit)", "timed_out: $($r.timed_out)", "ms: $($r.ms)", '--- stdout ---', $r.stdout, '--- stderr ---', $r.stderr, '')
     $logLines | Out-File -LiteralPath $logPath -Encoding utf8 -NoClobber
@@ -817,6 +822,7 @@ $report = [ordered]@{
         timeout_sec = $TimeoutSec
         selection = $OnlyEngine
         reviewed_fixture = [bool]$ReviewedFixture
+        blackengine_import_only = [bool]$BlackEngineImportOnly
         require_complete = [bool]$RequireComplete
         unity_pipeline = [bool]$UnityPipeline
         unreal_level_requested = [bool]$UnrealLevel

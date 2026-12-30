@@ -2,8 +2,9 @@
 # Invoked by engine-fixture-report.ps1 in a separate process for a reviewed GLB.
 # Build only the consumer and its engine modules, never the sibling checkout.
 [CmdletBinding()]
-param()
+param([switch]$ImportOnly)
 $ErrorActionPreference = 'Stop'
+$env:CWANG = '0'
 . "$PSScriptRoot/engine-fixture-adapter.ps1"
 if (!$env:VBUILDER_FIXTURE_NONCE -or $env:VBUILDER_FIXTURE_ENGINE -ne 'blackengine' -or
     !$env:VBUILDER_FIXTURE_WORK -or !$env:VBUILDER_FIXTURE_ASSET) {
@@ -37,6 +38,9 @@ foreach ($name in 'Bmath','Scene','Image','Png','Deflate','Texture','TextureAstc
                   'TextureAstcWeights','TextureBc','TextureBc7','TextureEtc2') { $modules += "src/core/$name.wang" }
 foreach ($name in 'Pipeline','Skin','Shade','Raster','Shadow','Post') { $modules += "src/render/$name.wang" }
 foreach ($name in 'GpuScene','Device','Vulkan') { $modules += "src/graphics/$name.wang" }
+foreach ($rel in 'src/core/TextureBc7Tables.wang','src/render/AutoGi.wang','src/graphics/DesktopGL.wang') {
+    if (Test-Path -LiteralPath (Join-Path $engine $rel) -PathType Leaf) { $modules += $rel }
+}
 
 # Legacy upstream modules can build and run in pure AOT but still fail the
 # single-owner checker. Reject driver errors, tool failures, and diagnostics
@@ -92,10 +96,12 @@ try {
         throw "BlackEngine consumer build failed: $(Get-Content -Raw 'build.log')"
     }
     $program = Join-Path $work "bin/befixture$ext"
-    & $program 2>&1 | Set-Content -LiteralPath 'runtime.log' -Encoding utf8
+    $runtimeArgs = @()
+    if ($ImportOnly) { $runtimeArgs += '--import-only' }
+    & $program @runtimeArgs 2>&1 | Set-Content -LiteralPath 'runtime.log' -Encoding utf8
     $rc = $LASTEXITCODE
     if (!(Test-Path -LiteralPath 'import.json')) { throw "BlackEngine import failed ($rc): $(Get-Content -Raw 'runtime.log')" }
-    $result = if ($rc) { 'import.json' } else { 'metrics.json' }
+    $result = if ($rc -or $ImportOnly) { 'import.json' } else { 'metrics.json' }
     $metrics = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable
     if ($metrics.source_sha256 -ne (Get-FileHash -LiteralPath $asset).Hash -or $metrics.clip -cne 'walk' -or
         $metrics.bones -ne 21 -or $metrics.triangles -ne 1660 -or $metrics.moved_vertices -le 0 -or
@@ -108,6 +114,13 @@ try {
     $metrics.ownership_ok = ($checkCode -eq 0)
     $metrics.upstream_ownership_diagnostics = $diagnostics
     $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
+    if ($ImportOnly) {
+        if ($rc -or (Test-Path 'cpu.png') -or (Test-Path 'frame.png') -or (Test-Path 'metrics.json')) {
+            throw 'Import-only execution failed or produced unexpected frame data.'
+        }
+        Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason 'BlackEngine verified GLB import and CPU skin deformation. Frame rendering was not requested.'
+        return
+    }
     if ($rc) {
         Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason "Imported and skinned; rendering failed ($rc)."
         throw "BlackEngine frame failed ($rc): $(Get-Content -Raw 'runtime.log')"

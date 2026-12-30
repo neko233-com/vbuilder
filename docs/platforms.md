@@ -71,10 +71,13 @@ Wang `v1.0.10` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` �
 ```powershell
 pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1
 # 仅在操作者确认回归资产通过美术评审后：
+pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -OnlyEngine blackengine -BlackEngineImportOnly
 pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -OnlyEngine blackengine -RequireComplete
 pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -UnityPipeline
 pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixture -UnityPipeline
 ```
+
+`-BlackEngineImportOnly` 仅用于内置 BlackEngine 适配器。它校验新烘焙的 GLB、骨架、比例、根运动和 CPU 蒙皮数据，写入 `import.json` 后退出。成功时 `import_verified=true`，`runtime_verified=false`，引擎整体验收仍为 `untested`。此模式不输出帧，也不能通过 `-RequireComplete`。
 
 `-OnlyEngine` 可选 `all`（默认）、`blackengine`、`unity`、`unreal`。脚本在 `build/engine/<run>/<engine>/` 从 `examples/characters/human_180.vbuilder` 重新烘焙 `walk`，不接受旧资产或旧帧。可用 `-Binary`、`-WangExe`、`-BlackEngineRoot`、`-UnityRoot`、`-UnrealRoot` 指定本机工具或引擎。单适配器超时 `-TimeoutSec` 默认 360 秒。
 
@@ -94,10 +97,12 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 
 ### 新引擎夹具实测范围
 
+- macOS arm64、BlackEngine `v0.4.12-22-g07ac032d`、Wang 1.0.10、`CWANG=0`。仅导入模式通过所有权检查，`walk` 实际读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮后 4,980 个顶点中有 4,872 个发生位移，根路径 0.04 m、净位移 0。未检查首帧或 GPU。Unity 2022.3.51f1 无可用许可证，未取得导入凭据。未检测到 Unreal。
+
 - Windows x64、BlackEngine `v0.3.0-273-gcf805c3`、RTX 5070 Ti：`walk` 实际加载 21 骨、23 材质、1,660 三角形，含挂点高 1.9638 m。根键总路径 0.04 m、净位移 0，未发现事件字段。Vulkan 离屏首帧与 CLI GLB 回读的轮廓 IoU 0.999978，GPU 平涂与参考色差 MAE 29.38（`within_profile=false`）；灯光 CPU 对照 MAE 0.000255。顶部挂点在固定画幅边缘有裁切。
 - BlackEngine 适配驱动的实际 AOT 执行与静态所有权检查分别报告。这次未修改的引擎源码有 113 条、Wang 标准库 4 条所有权诊断，新增驱动无诊断；见 `evidence.metrics.ownership_ok=false`、`check.log`。不据此宣称整个引擎通过了所有权检查。
 - Unity `7000.0.0a21` + 官方 Pipeline 1.2.0 和 Editor 自带 URP 17.7.0：在隔离工程的 D3D12 Play Mode 加载同一动作的 FBX，读回 21 骨、23 个蒙皮渲染器和 4 个材质，Mesh.bounds 合并高 1.9638 m。walk 长 1.1 秒，髋部 Y 键 0.89–0.9 m，AnimationClip 事件数 0。首帧轮廓 IoU 0.960290、色差 MAE 10.1555（`within_profile=false`）。未验证独立 Player。
-- Unreal Editor 在此主机未检测到；仅通过夹具解析自检，未验证真实导入及游戏帧。macOS arm64 本轮未测。
+- 上述 Windows 主机未检测到 Unreal Editor，仅通过夹具解析自检，未验证真实导入及游戏帧。
 
 ### 2026-12-29 macOS arm64 全量原生回归与已知限制
 
