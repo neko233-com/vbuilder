@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+For [level delivery](../../docs/game-assets.md#level-delivery), preserve batch comments and export GLB/glTF with `--profile level_tile --pivot origin`. Read `asset.extras.level` in glTF metres. Inspect `untracked_parts` before relying on collider coverage. Rebuild edited stamps on `E_LEVEL`.
+
 For game work prioritize character, building and level workflows. For a greybox, call `addon_builtin` with `id:"level"` and a [piece list](../../docs/game-assets.md#level-layout); retain `result_json` and `layout` together. Rebuild metadata when the recipe changes. Do not treat a proportion model as a skinned actor. Studio prefers GPU rasterization in single view. Read `viewport_gpu.backend` and `reason` for rasterization, `skinning` and `skin_reason` for pose/playback deformation in existing capture metadata, not the window backend. Use `--no-viewport-gpu` for a CPU override; this does not switch offline rendering.
 
 ## Tool-first mode and visual stop rule

@@ -123,7 +123,28 @@ Manual edits to generated part lines invalidate replacement. Other parts keep th
 
 Deck and post slots can be shared. Conflicting walls, occupied body slots, stair obstructions across the middle edge and upper slabs over a flight reject the operation. These are grid occupancy rules, not continuous collision detection or a navmesh.
 
-The response includes editable `result_json` and a `layout` object (`vbuilder.level/1`, right-handed centimeters, +Z up). `collision_boxes` records part name, center and full XYZ size per architectural solid. `doorways` records threshold position, outward normal, width and height. `stairs` records start, end, count (`steps`), rise and run. `spawns` gives a part prefix, feet, forward and height for replacing static figures. These values describe the generated source, not later free edits, and are not implicitly embedded in GLB. Keep the scene origin when exporting and convert the layout to your engine basis too.
+The response includes editable `result_json` and a `layout` object (`vbuilder.level/1`, right-handed centimeters, +Z up). `collision_boxes` records part name, center and full XYZ size per architectural solid. `doorways` records threshold position, outward normal, width and height. `stairs` records start, end, count (`steps`), rise and run. `spawns` gives a part prefix, feet, forward and height for replacing static figures.
+
+#### Level delivery
+
+Use Studio's **Export + manifest**, MCP `export_target` or the CLI with the `level_tile` profile.
+
+```powershell
+vbuilder-cli export build/room.vbuilder --profile level_tile --pivot origin --out build/room.glb --json
+```
+
+New Studio stamps and kit generations retain their recipe even for individual walls and floors.
+For GLB and glTF, the exporter replays each guarded batch against its neighbors, then checks
+the digest, vertices and triangle indices against the scene. Stale or conflicting batches
+raise `E_LEVEL` before writing. Rebuild the stamp after manual changes or use the generic
+profile for geometry alone.
+
+`asset.extras.level` and the asset manifest's `level` contain the same `vbuilder.level-delivery/1`
+object. Its boxes, doorways, stairs and spawns use right-handed glTF metres, +Y up, with
+the mesh's pivot, quarter-turn forward rotation and export scale applied. Sizes are full
+extents. Directions stay unit length. `grid_m` and `story_m` are exported distances.
+`batch_sha256` lists source batch digests in order. `untracked_parts` lists meshes outside
+the batches, including legacy loose stamps. Scenes without any batch markers omit `level`.
 
 ### Loose tile kit
 

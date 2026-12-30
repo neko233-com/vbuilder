@@ -25,6 +25,8 @@ For a cut strip, `phase` is in source seconds, `fadeWindow` holds elapsed and to
 
 ## Production host contract
 
+The [level delivery contract](game-assets.md#level-delivery) applies to GLB/glTF exports with profile `level_tile` or `tile`. Ordinary and nested stamps use the same batch comments. Optional `asset.extras.level` and manifest `level` use `vbuilder.level-delivery/1` with `unit`, `up`, `handedness`, `grid_m`, `story_m`, `batch_sha256`, `untracked_parts`, `collision_boxes`, `doorways`, `stairs` and `spawns`. Invalid batches fail with `E_LEVEL`.
+
 [Production](production.md) is a CLI-only workflow. `vbuilder.production/1` references one source, pinned Agent plan, film and budgets. Prepare writes `vbuilder.production-proof/1`; deliver consumes a matching external `vbuilder.production-review/1` and writes `vbuilder.production-package/1` last. Verify requires its SHA-256. All three return `vbuilder.production-report/1` with `ok`, `runtime_verified:false` and error `code` / `message` on failure.
 
 ## Film host contract

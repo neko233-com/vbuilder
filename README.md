@@ -9,6 +9,7 @@ Try [editable weight layers](docs/agent.md#weight-layers), [event-driven equipme
 For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
 
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.
+The [level_tile export](docs/game-assets.md#level-delivery) embeds verified colliders, doors, stairs and spawns in GLB/glTF and the asset manifest.
 
 **[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.
 

@@ -494,6 +494,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 ## Authoring data versus pipe operations
 
+Studio and the level kit record both simple stamps and nested modules in inert batch comments. The GLB/glTF game exporter verifies these records against evaluated parts before transforming [level data](game-assets.md#level-delivery) into the same space as the meshes.
+
 Static GLB/glTF/OBJ intake shares the existing guarded snapshot reader. Component edits store lossless per-part patches; a separated or newly generated part uses another snapshot. Neither a project link nor a plan operation changes the pipe grammar. Component IDs are indexed, not spatially welded. Saved selections and UV layers belong to the active source and record its topology signature. Project revision history and output plans live outside the script. See [Agent protocol](agent.md), [project flow](project-flow.md), [track editing](timeline.md) and [static budgets](delivery.md).
 
 Scene parenting is authoring metadata: scene edits transform rest vertices and pivots together, without adding implicit evaluation to the pipe. Imported node-local matrices are provenance. Face pairings and shading normals are separate from the authoritative triangle list. The editor's disabled modifier lines are comments, not alternate grammar. Reference fusion, offline view analysis, asset indexing, geometry diagnostics, delivery and extension preflight use independent command schemas. See [command contracts](cli.md#planning-history-and-direct-editing).
