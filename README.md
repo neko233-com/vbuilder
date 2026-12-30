@@ -11,7 +11,7 @@ Desktop IK and Agent motion editing share [fractional frame rates](docs/timeline
 
 Try [editable weight layers and vertex masks](docs/agent.md#weight-layers), [garment mesh replacement](docs/equip-events.md#garment-meshes), [event-driven equipment sockets and costume swaps](docs/equip-events.md), [joint-axis correction](docs/cli.md#joint-mapping), [continuous cloth control-mesh collision response](docs/cloth-tri-ccd.md#animated-cloth), [multi-object camera-linked timelines](docs/scene-timeline.md), [real GPU/CPU skinning parity](docs/gpu-audit.md) and [nested building modules with editable variants](docs/game-assets.md#nested-modules).
 For textured assets, [bake one UDIM tile](docs/texture-tools.md#udim) from painted slots or a material graph in Studio or the CLI.
-In Motion, [play actors together, pick a character and save a scene copy](docs/scene-timeline.md#editing-one-actor) while keeping prop attachments and camera cuts.
+In Motion, [play characters from different projects, pick a part and save a scene copy](docs/scene-timeline.md#editing-one-actor) while keeping prop attachments and camera cuts.
 For animation, [edit links in Motion](docs/scene-constraints.md#desktop-graph-editor) or [bake a constraint graph](docs/scene-constraints.md#bake-an-editable-take) to editable actor, prop and camera keys with frame-by-frame verification.
 
 **[Build a playable-scale greybox](docs/game-assets.md#level-layout)**: `vbuilder --workspace level` starts a room and a 175 cm character. Place floors, doorways, windows, stairs and buildings. Agents use `addon builtin level` for source, box colliders and spawn transforms.

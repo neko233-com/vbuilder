@@ -11,7 +11,7 @@ Use `anim dynamics --cloth cape --surface-ccd` for a [skinned garment pass](../.
 
 For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu_rows`. Only box screening uses GPU compute. At 1,024+ faces on either side the budget counts overlapping swept boxes.
 
-Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors sharing a binding. Inspect `viewport_gpu.scene_actors` for the active window. Supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
+Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors. For a scene with [linked projects](../../docs/scene-timeline.md#linked-projects), omit `--rig` and save in the scene directory. Inspect `viewport_gpu.scene_actors` for the active window. Otherwise supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.
 
 Motion > Constraints can load or save graph JSON. Check the source revision before previewing and save the graph separately to preserve editable links. Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 

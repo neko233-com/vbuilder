@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+A [scene timeline](scene-timeline.md#linked-projects) may reference bound character files via `projects`. The zero-based actor `rig` selects a project. This field belongs to the scene JSON.
+
 Preview contract (host only): `eval`/`run` with `--render` and `convert` with a PNG output support `--shading studio|cel` (default `studio`). MCP `render.shading` accepts the same values. A cel PNG adds `"shading":"cel"` to the report's `render` object. Other previews retain their existing report shape. The option has no effect on mesh-only writes. No pipe keyword, material tag, mesh hash or export setting is added. See [preview examples](cli.md#cel-preview-without-changing-an-export).
 
 Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `backend`, `reason`, `gpu_frames`, `triangles` and `tile_references`. Skinning is reported separately: `skinning` (none, cpu, mixed, d3d11-compute or metal-compute), `skin_reason`, `gpu_skin_frames` and `skinned_vertices`. The vertex counter covers GPU skinning on the current frame. The two frame counters are cumulative for the window. `scene_actors` lists IDs in draw order for simultaneous playback. `mixed` indicates both CPU and GPU skinning in the frame.

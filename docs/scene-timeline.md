@@ -58,7 +58,7 @@ vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--fram
 vbuilder-cli studio scene-timeline FILE.timeline.json [same options]
 ```
 
-`--rig` may be repeated for multi-rig actor indices. Both scene and constraint
+For scenes without `projects`, `--rig` may be repeated for multi-rig actor indices. Both scene and constraint
 evaluation read the skeleton and retarget height from full project bindings or
 skeleton-only bindings. All rigs must share the same author unit. These commands
 have no rest meshes to validate skins or resolve mesh-dependent shape tracks.
@@ -68,12 +68,28 @@ in-memory overrides for trials without modifying the source file. Output schemas
 carrying per-object space/transform, camera cut and follow aim error, space switch frames,
 camera cut frames, worst handoff jump and a deterministic frame checksum.
 
+## Linked projects
+
+Place the timeline beside the bound projects or above them in the directory tree.
+
+```json
+{
+  "schema":"vbuilder.timeline/1", "name":"duo", "fps":24, "duration":1,
+  "projects":["hero.vproject","robots/helper.vproject"],
+  "objects":[{"id":"hero","kind":"actor"},{"id":"helper","kind":"actor","rig":1}]
+}
+```
+
+Each actor selects a zero-based project index with `rig` (default 0). Reuse the same index for multiple instances. Supply 1–64 distinct relative project paths without parent traversal. Each project must have a saved model and matching binding in the same units as its peers. The combined source limit is two million vertices and two million triangles. The viewport applies those limits again to visible instances, plus a 65,535-part limit.
+
+Omit explicit rig arguments. Open a listed project first in Motion. The desktop selects its active or first matching actor. Picking another actor loads its project at the same frame, including its equipment events. Save local edits first. Changes to a referenced project on disk require a reload. Save scene copies and constraint bakes beside the original so relative paths resolve identically.
+
 ## Desktop
 
 Use **Open timeline** or `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]`
 to open the active actor on the current model in Motion. If a
 camera or prop is selected, Motion uses the first actor. Camera-only scenes play
-over a rest pose. The desktop uses a single binding, preferring the explicit file,
+over a rest pose. Without project links the desktop uses a single binding, preferring the explicit file,
 then the project binding, then a 1.8 m humanoid. A full binding must match the
 model's geometry and units. Use `--time` in seconds on the scene's rational clock.
 
@@ -83,8 +99,8 @@ camera linkage. Single-clip GLB export contains the selected actor's motion.
 
 ## Editing one actor
 
-**Next actor** cycles through actors on the current model and binding at the
-same frame. The actor ID appears above the take controls. The viewport shows all actors within their inclusive start and end frames on the current binding. Each actor has its own pose and shape samples. Actors share the model and equipment state. Pick a visible part to switch to its actor or use **Next actor** to reach an occluded actor. Save edits before switching. Bone editing, solo mode and the single-clip engine preview focus on the selected actor. **Save scene** writes a new scene and makes it the source
+**Next actor** cycles through actors at the
+same frame. The actor ID appears above the take controls. The viewport shows all actors within their inclusive start and end frames. Each actor has its own pose and shape samples. Instances of a project share its model and equipment state. Pick a visible part to switch to its actor or use **Next actor** to reach an occluded actor. Save edits before switching. Bone editing, solo mode and the single-clip engine preview focus on the selected actor. **Save scene** writes a new scene and makes it the source
 for the next edit. The original file stays untouched. A changed source scene or
 binding blocks saving and switching. **Save copy** only saves the detached actor
 take. Switching actors reloads the last saved scene, so use **Save scene** to

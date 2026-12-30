@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[Linked actor projects](scene-timeline.md#linked-projects) share the scene clock. Each project owns its geometry and skin. Each actor instance owns its pose and a separate range of viewport hit IDs.
+
 Host comparison reports use [separate inventories](blender-replacement.md) for Blender, Maya and plugin workflows. They introduce no scene syntax.
 
 The [cloth query](cloth-tri-ccd.md#algorithm) selects a swept BVH for dense meshes. GPU screening is conservative. The host confirms every candidate in double precision.

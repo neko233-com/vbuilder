@@ -878,6 +878,8 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 
 ### Multi-object scene timeline
 
+With [linked projects](scene-timeline.md#linked-projects), omit `--rig` for scene sampling, replacement and constraint baking. Keep new timelines beside their source.
+
 `vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N |
 --from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME] [--cut FRAME=CAMERA]
 [--tolerance M]` evaluates `vbuilder.timeline/1` objects, controller space switches,
