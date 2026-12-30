@@ -1,0 +1,171 @@
+// Prop motion graphs evaluate in local Z-up scene units, then compose with
+// a single world transform. Use full affine matrices to preserve shear
+// under a non-uniformly scaled parent. No generated object IDs in the scene.
+import "Core.wang" as c;
+import "Rig.wang" as rig;
+import "EditJson.wang" as j;
+
+fn scalar(q:json,k:string,d:float64) -> float64 {
+    if (!Json.Has(q,k)) { return d; }
+    if (!j.number(Json.Get(q,k))) { return 1e30; }
+    return Json.AsF64(Json.Get(q,k));
+}
+fn finite(p:c.V3,n:float64) -> bool { return Math.Abs(p.x)<=n && Math.Abs(p.y)<=n && Math.Abs(p.z)<=n; }
+
+class Node {
+    kind:string; vector:c.V3; velocity:c.V3; radius:float64; inner:float64;
+    hz:float64; phase:float64; spread:float64; times:List<float64>; values:List<float64>;
+    noise:List<c.V3>;
+    fn mix(seconds:float64) -> float64 {
+        if (self.times.Len()==0) { return 1; }
+        if (seconds<=self.times.Get(0)) { return self.values.Get(0); }
+        var lo=0; var hi=self.times.Len()-1;
+        if (seconds>=self.times.Get(hi)) { return self.values.Get(hi); }
+        while (lo+1<hi) { const mid=(lo+hi)/2; if (self.times.Get(mid)>seconds) { hi=mid; } else { lo=mid; } }
+        const f=(seconds-self.times.Get(lo))/(self.times.Get(hi)-self.times.Get(lo));
+        return self.values.Get(lo)*(1.0-f)+f*self.values.Get(hi);
+    }
+    fn load(q:json,count:int32) -> string {
+        self.kind=j.text(q,"type"); var fields="type vector keys";
+        if (self.kind=="falloff") { fields="type center velocity radius inner keys"; }
+        else if (self.kind=="wave") { fields+=" hz phase phase_step"; }
+        else if (self.kind=="jitter") { fields+=" seed"; }
+        else if (self.kind!="translate" && self.kind!="rotate" && self.kind!="scale") { return "unknown motion array node"; }
+        const bad=j.fields(q,fields); if (bad!="") { return bad; }
+        const keys=Json.Get(q,"keys");
+        if (Json.Has(q,"keys")) {
+            if (Json.Type(keys)!="array" || Json.Len(keys)<1 || Json.Len(keys)>1024) { return "expected 1..1024 weight keys"; }
+            var last= -1.0;
+            for k in 0..Json.Len(keys) {
+                const pair=j.row(keys,k); if (!j.vector(pair,2)) { return "expected [seconds,weight]"; }
+                const time=Json.AsF64(j.row(pair,0)); const weight=Json.AsF64(j.row(pair,1));
+                if (time<0 || time<=last || weight<0 || weight>1) { return "increasing times and weights in [0,1] required"; }
+                self.times.Push(time); self.values.Push(weight); last=time;
+            }
+        }
+        if (self.kind=="falloff") {
+            if (!j.vector(Json.Get(q,"center"),3)) { return "expected falloff center"; }
+            self.vector=j.point(Json.Get(q,"center"));
+            if (Json.Has(q,"velocity")) {
+                if (!j.vector(Json.Get(q,"velocity"),3)) { return "expected velocity XYZ per second"; }
+                self.velocity=j.point(Json.Get(q,"velocity"));
+            }
+            self.radius=scalar(q,"radius",0); self.inner=scalar(q,"inner",0);
+            if (self.inner<0 || self.radius<=self.inner || self.radius>1e7) { return "expected 0 <= inner < radius"; }
+            return "";
+        }
+        if (!j.vector(Json.Get(q,"vector"),3)) { return "expected node vector XYZ"; }
+        self.vector=j.point(Json.Get(q,"vector"));
+        if (!finite(self.vector,1e6)) { return "motion vector too large"; }
+        if (self.kind=="scale") {
+            if (!finite(self.vector,100) || self.vector.x<0.001 || self.vector.y<0.001 || self.vector.z<0.001) { return "scale components must be in [0.001,100]"; }
+        }
+        if (self.kind=="wave") {
+            self.hz=scalar(q,"hz",1); self.phase=scalar(q,"phase",0); self.spread=scalar(q,"phase_step",30);
+            if (Math.Abs(self.hz)>120 || Math.Abs(self.phase)>1e6 || Math.Abs(self.spread)>1e6) { return "invalid wave frequency or phase"; }
+        }
+        if (self.kind=="jitter") {
+            if (!j.integer(Json.Get(q,"seed"),1,2147483646)) { return "jitter requires a positive seed"; }
+            var seed=Json.AsI64(Json.Get(q,"seed"));
+            for k in 0..count {
+                seed=seed*48271%2147483647; const x=seed as float64/1073741823.5-1;
+                seed=seed*48271%2147483647; const y=seed as float64/1073741823.5-1;
+                seed=seed*48271%2147483647; const z=seed as float64/1073741823.5-1;
+                self.noise.Push(c.v3(x*self.vector.x,y*self.vector.y,z*self.vector.z));
+            }
+        }
+        return "";
+    }
+}
+
+pub fn affine(pos:c.V3,rot:c.V3,scale:c.V3) -> List<float64> {
+    const out=rig.mat_rot_t(rot.x,rot.y,rot.z,pos);
+    for k in 0..3 {
+        out.Set(k,out.Get(k)*scale.x); out.Set(4+k,out.Get(4+k)*scale.y); out.Set(8+k,out.Get(8+k)*scale.z);
+    }
+    return out;
+}
+
+pub class Graph {
+    count:int32; points:List<c.V3>; angles:List<float64>; nodes:List<Node>;
+    pub fn load(data:json) -> string {
+        if (Json.Type(data)!="array" || Json.Len(data)<1 || Json.Len(data)>33) { return "expected distribution and up to 32 modifiers"; }
+        const q=j.row(data,0); const mode=j.text(q,"type");
+        self.count=j.get_int(q,"count",0);
+        if (self.count<1 || self.count>512) { return "expected 1..512 prop instances"; }
+        if (mode=="grid") {
+            const bad=j.fields(q,"type count columns step row_step"); if (bad!="") { return bad; }
+            var columns=self.count; if (Json.Has(q,"columns")) { columns=j.get_int(q,"columns",0); }
+            if (columns<1 || columns>self.count || !j.vector(Json.Get(q,"step"),3)) { return "grid needs columns and a step vector"; }
+            const step=j.point(Json.Get(q,"step")); var row=c.v3(0,0,0);
+            if (Json.Has(q,"row_step")) {
+                if (!j.vector(Json.Get(q,"row_step"),3)) { return "expected row_step XYZ"; }
+                row=j.point(Json.Get(q,"row_step"));
+            }
+            if ((columns>1 && c.vLen(step)<1e-9) || (columns<self.count && c.vLen(row)<1e-9)) { return "grid spacing must be nonzero"; }
+            for i in 0..self.count {
+                self.points.Push(c.vAdd(c.vMul(step,(i%columns) as float64),c.vMul(row,(i/columns) as float64))); self.angles.Push(0);
+            }
+        } else if (mode=="radial") {
+            const bad=j.fields(q,"type count radius start arc orient"); if (bad!="") { return bad; }
+            const r=scalar(q,"radius",0); const start=scalar(q,"start",0); const arc=scalar(q,"arc",360);
+            if (r<=0 || r>1e7 || Math.Abs(start)>1e6 || arc==0 || Math.Abs(arc)>360) { return "expected radius and arc within a turn"; }
+            if (Json.Has(q,"orient") && Json.Type(Json.Get(q,"orient"))!="bool") { return "orient must be boolean"; }
+            var steps=self.count; if (Math.Abs(arc)<360 && steps>1) { steps-=1; }
+            for i in 0..self.count {
+                const a=start+arc*(i as float64/steps as float64);
+                self.points.Push(c.v3(r*Math.Cos(a*c.deg2rad()),r*Math.Sin(a*c.deg2rad()),0));
+                if (j.flag(q,"orient")) { self.angles.Push(a); } else { self.angles.Push(0); }
+            }
+        } else { return "begin the array with grid or radial"; }
+        var maximum=c.v3(1,1,1); var minimum=c.v3(1,1,1);
+        for k in 1..Json.Len(data) {
+            const n=new Node {kind:"",vector:c.v3(0,0,0),velocity:c.v3(0,0,0),radius:0,inner:0,hz:0,phase:0,spread:0,
+                times:List.New(),values:List.New(),noise:List.New()};
+            const err=n.load(j.row(data,k),self.count); if (err!="") { return "array"+j.at(k)+" "+err; }
+            if (n.kind=="scale") {
+                maximum.x*=Math.Max(n.vector.x,1); maximum.y*=Math.Max(n.vector.y,1); maximum.z*=Math.Max(n.vector.z,1);
+                minimum.x*=Math.Min(n.vector.x,1); minimum.y*=Math.Min(n.vector.y,1); minimum.z*=Math.Min(n.vector.z,1);
+                if (!finite(maximum,10000) || minimum.x<1e-5 || minimum.y<1e-5 || minimum.z<1e-5) { return "accumulated scale outside safe range"; }
+            }
+            self.nodes.Push(n);
+        }
+        return "";
+    }
+
+    pub fn world(base:List<float64>,id:int32,time:float64) -> List<float64> {
+        var p=c.vMul(self.points.Get(id),1); const rot=c.v3(0,0,self.angles.Get(id)); const scale=c.v3(1,1,1);
+        var mask=1.0;
+        for k in 0..self.nodes.Len() {
+            const n=self.nodes.Get(k); const mix=n.mix(time);
+            if (n.kind=="falloff") {
+                const ctr=c.vAdd(n.vector,c.vMul(n.velocity,time)); const d=c.vLen(c.vSub(p,ctr));
+                const t=Math.Min(1.0,Math.Max(0.0,(n.radius-d)/(n.radius-n.inner)));
+                mask=1.0-mix+mix*t*t*(3.0-2.0*t); continue;
+            }
+            const w=mix*mask;
+            if (n.kind=="scale") {
+                scale.x*=1.0+w*(n.vector.x-1); scale.y*=1.0+w*(n.vector.y-1); scale.z*=1.0+w*(n.vector.z-1);
+            } else if (n.kind=="rotate") {
+                rot.x+=n.vector.x*w; rot.y+=n.vector.y*w; rot.z+=n.vector.z*w;
+            } else if (n.kind=="wave") {
+                const angle=2.0*c.pi()*time*n.hz+(n.phase+n.spread*id as float64)*c.deg2rad();
+                p=c.vAdd(p,c.vMul(n.vector,w*Math.Sin(angle)));
+            } else if (n.kind=="jitter") { p=c.vAdd(p,c.vMul(n.noise.Get(id),w)); }
+            else { p=c.vAdd(p,c.vMul(n.vector,w)); }
+        }
+        return rig.mat_mul(base,affine(p,rot,scale));
+    }
+
+    pub fn records(base:List<float64>,time:float64) -> json {
+        const rows=Json.Array();
+        for id in 0..self.count {
+            const m=self.world(base,id,time); const values=Json.Array();
+            for k in 0..16 { Json.Push(values,Json.FromF64(m.Get(k))); }
+            Json.Push(rows,values);
+        }
+        return rows;
+    }
+}
+
+pub fn empty() -> Graph { return new Graph {count:0,points:List.New(),angles:List.New(),nodes:List.New()}; }

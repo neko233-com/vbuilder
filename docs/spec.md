@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+An asset-linked prop can declare an [animated `array`](scene-timeline.md#animated-prop-arrays) of distribution and modifier nodes. Samples include `instances` in stable order as column-major affine matrices in Z-up scene units.
+
 [Shared prop assets](scene-timeline.md#shared-prop-assets) use `props` paths, prop `asset` indices and optional attachment `inherit_rotation`. Cast manifests include prop GLB checksums and geometry readback errors. Desktop `viewport_gpu` reports `prop_gpu_vertices`, `prop_cpu_vertices` and `prop_reason`.
 
 A [scene timeline](scene-timeline.md#linked-projects) may reference bound character files via `projects`. The zero-based actor `rig` selects a project. This field belongs to the scene JSON. The derived [`vbuilder.cast-delivery/1`](scene-timeline.md#cast-export) manifest links inclusive actor windows to GLB animations, checksums and scene samples.

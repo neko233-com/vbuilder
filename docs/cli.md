@@ -904,6 +904,8 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 
 ### Multi-object scene timeline
 
+For [animated prop arrays](scene-timeline.md#animated-prop-arrays), read `objects[].instances` in a scene frame. The world matrices already include the parent transform.
+
 List [shared prop scripts](scene-timeline.md#shared-prop-assets) in `props` to export each static asset once. Match sampled `asset` indices to the manifest.
 
 Use `vbuilder-cli timeline scene export SHOT.timeline.json -o NEW.cast.json --json` for [verified actor GLBs and a playback manifest](scene-timeline.md#cast-export). Camera-free shots are valid.

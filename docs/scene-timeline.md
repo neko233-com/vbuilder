@@ -107,6 +107,27 @@ For a handoff give the same prop consecutive, non-overlapping attachment windows
 
 Each prop source exports once. An entry in the manifest's `props` lists its GLB, source and file checksums, source unit, corner count and peak position and UV errors. The GLB mesh is in metres. Apply the sampled transform after converting translation from scene units and conjugating rotation and scale into the glTF coordinate basis. `streams` counts all GLBs and `actor_streams` isolates animated ones when props are present.
 
+## Animated prop arrays
+
+In **Motion → Constraints → Prop array**, choose a linked prop. Add a distribution node, then add or edit modifiers as JSON. Scrub the scene, reorder modifiers, undo or redo, and save a fresh timeline beside the original. Reopen that copy to export it. The editor protects unsaved changes when leaving the panel. The CLI samples the same graph with `timeline scene`.
+
+An example prop object for a row of rising lamps follows. The moving sphere reaches the second lamp after 0.5 seconds.
+
+```json
+{"id":"lamps","kind":"prop","asset":0,"transform":{"position":[-50,0,0]},
+ "array":[
+   {"type":"grid","count":6,"step":[20,0,0]},
+   {"type":"falloff","center":[0,0,0],"radius":20,"velocity":[40,0,0]},
+   {"type":"translate","vector":[0,0,20]}
+ ]}
+```
+
+1. Start with `grid` and a step vector. Set `columns` and `row_step` for multiple rows. Alternatively use `{"type":"radial","count":8,"radius":30,"orient":true}` in the XY plane. Angles `start` and `arc` are degrees. A full turn omits the repeated endpoint. Partial arcs include both ends.
+2. Each of up to 32 modifiers accepts optional linear `keys` as increasing `[seconds,weight]` pairs in [0,1] with endpoint holds. A `falloff` sets a smooth mask on following nodes using the current local position. Its `center` moves by optional `velocity` per second. The mask is full inside `inner` (default 0) and zero at `radius`. The next falloff replaces it.
+3. `translate` adds XYZ, `rotate` adds local XYZ degrees and `scale` multiplies by positive factors, each using a three-component `vector`. `jitter` uses a positive integer `seed` and per-axis amplitudes in `vector`. `wave` uses amplitudes in `vector`, frequency `hz` (1), phase `phase` (0°) and `phase_step` between instances (30°). Changes in node order can change which instances enter a falloff.
+4. One object carries 1–512 instances. A scene allows 4096 instances and a range request allows 65536 instance samples. `samples[].objects[].instances` contains one **column-major world matrix** per instance, in stable distribution order. Translation is at indices 12–14 in Z-up scene units. The matrix includes the parent prop transform. For GLB, scale translation by `unit_scale` and change the basis using `(x,z,-y)`. Draw only the instances when this array is present.
+5. Constraints drive the array's parent prop. Baking retains the procedural nodes. Each member shares its source mesh and visibility interval. Independent collision rigid bodies are outside this graph.
+
 ## Cast export
 
 Save the scene, or reopen a constraint bake. In Motion, choose **Export cast** and supply a new manifest path. The equivalent headless request is
