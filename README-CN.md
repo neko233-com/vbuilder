@@ -3,6 +3,8 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。默认运行 `vbuilder` 进入原生桌面，
 命令行、批处理、MCP、LSP 独立使用 `vbuilder-cli`。两者默认纯 AOT，目标为 Windows x64（DX12）与 macOS arm64（Metal）。
 
+桌面 IK、Agent 动画编辑和装备导出共用[时间轴的有理帧率](docs/timeline.md)，支持 24000/1001 等帧率。
+
 角色制作可用[桌面与 Agent 分层蒙皮](docs/agent.md#weight-layers)调整权重、[添加或替换服装网格](docs/equip-events.md#garment-meshes)、[按事件切换挂点与服装显隐](docs/equip-events.md)、[校正动作骨骼的局部轴](docs/cli.md#joint-mapping)，或[沿引导线给已有网格绑定风场与连续碰撞响应](docs/cli.md#secondary-motion)。披风、围巾和裙装会逐子步检查[控制网格连续自碰撞](docs/cloth-tri-ccd.md#animated-cloth)。动画支持[多对象控制器空间与相机联动时间轴](docs/scene-timeline.md)，并可用 `vbuilder gpu audit` 核对[真实 GPU 后端与蒙皮一致性](docs/gpu-audit.md)。
 关卡支持[嵌套模块、门窗替换和共享柱/板归属拆分后的独立实例重载](docs/game-assets.md#nested-modules)。
 重开带批次记录的关卡时，桌面会自动选用 [level_tile 导出](docs/game-assets.md#level-delivery)。CLI 和 MCP 导出 GLB/glTF 时也能识别关卡，复核后把碰撞盒、门洞、楼梯和出生点按网格的实际坐标写入模型与资产清单。

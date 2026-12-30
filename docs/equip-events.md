@@ -24,6 +24,7 @@ pinned by the Agent transaction writer, like `skinLayers`.
 
 - `states` maps a state name to an existing bone name or a socket anchor name from
   `vbuilder.socket-anchors/1` (stored in `rigJoints[].sockets`).
+- Equipment timelines and export manifests include `fps_num` and `fps_den`. Compute seconds as `frame * fps_den / fps_num`. The legacy `fps` rounds to an integer.
 - `events` are ascending integer frames within `0..frames`; the first event's state defines the
   authored bind alignment, so the part never jumps at frame 0. Later states apply a bind-pose
   alignment from the reference socket to the active socket, then follow that socket's posed

@@ -904,6 +904,8 @@ cross-mesh triangle penetration. See [cross-rig fauna mapping](fauna-cross-rig.m
 
 ### Event-driven equipment sockets
 
+Use `"fps":[24000,1001]` in `anim.create` for 23.976 fps. Agent key edits, markers, two-bone IK and equipment changes follow the exact frame grid.
+
 `agent apply` accepts [`equip.garment`](equip-events.md#garment-meshes) with a single inline mesh and a full-part binding. Use `agent spec --json` to list binding methods.
 
 `vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
