@@ -1,0 +1,127 @@
+// Reconstruct the indexed collision surfaces from decoded GLB vertices.
+// UV/normal seams have multiple corners, but all copies of a source vertex
+// must agree. The engine's quaternion and morph interpolation is sampled
+// separately from the XPBD trajectory and checked before publication.
+import "AgentDoc.wang" as doc;
+import "ClothLayers.wang" as layers;
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "LookDevice.wang" as device;
+import "MeshFabric.wang" as fabric;
+import "PackedTake.wang" as packed;
+import "SkinStreams.wang" as streams;
+
+class Mapping {
+    slot:int32; ids:List<int32>; base:int32; cloth:bool;
+    fn read(player:packed.Player,dest:c.Mesh) -> string {
+        const surface=player.surfaces.Get(self.slot); const p=c.v3(0,0,0);
+        for i in 0..self.ids.Len() {
+            const vertex=self.ids.Get(i);
+            if (vertex<0) { continue; }
+            surface.point(vertex,player.joints,p);
+            if (!(c.vLen(p)<1e8)) { return "invalid cloth position in GLB"; }
+            dest.set_pt(self.base+i,p);
+        }
+        return "";
+    }
+}
+class Group {
+    sim:fabric.Run; sources:List<Mapping>; samples:int32; divisions:int32; failure:int32; label:string; names:json;
+    fn map(batches:List<streams.Batch>,id:int32,base:int32,cloth:bool) -> string {
+        for i in 0..batches.Len() {
+            const b=batches.Get(i); if (b.sources.Len()!=1 || b.sources.Get(0)!=id) { continue; }
+            const m=b.mesh; const ids:List<int32> = List.New();
+            for v in 0..m.vcount() { ids.Push(-1); }
+            for k in 0..b.corners.Len() { ids.Set(m.tris.Get(b.corners.Get(k)),k); }
+            for k in 0..m.tris.Len() { if (ids.Get(m.tris.Get(k))<0) { return "missing packed cloth vertex"; } }
+            self.sources.Push(new Mapping {slot:i,ids:ids,base:base,cloth:cloth}); return "";
+        }
+        return "missing packed cloth part";
+    }
+    pub fn setup(d:doc.Document,batches:List<streams.Batch>,row:json) -> string {
+        self.label=j.text(row,"part"); const id=j.part_index(d.parts,self.label);
+        if (id<0) { return "unknown cloth part"; }
+        const set=layers.empty(); const settings=Json.Get(row,"settings");
+        const problem=set.prepare(d.parts,id,settings); if (problem!="") { return problem; }
+        self.names=set.members();
+        if (set.ids.Len()>1 && Json.Stringify(self.names)!=Json.Stringify(Json.Get(row,"coupled"))) {
+            return "inconsistent layer membership";
+        }
+        const why=self.sim.setup(set.combined,c.unit_scale(d.unit),set.settings); if (why!="") { return why; }
+        set.configure(self.sim);
+        self.divisions=2*((self.sim.substeps+1)/2); if (self.divisions<4) { self.divisions=4; }
+        for i in 0..set.ids.Len() {
+            const err=self.map(batches,set.ids.Get(i),set.offsets.Get(i),true); if (err!="") { return err; }
+        }
+        const body=Json.Get(settings,"body"); const seen:List<int32> = List.New();
+        if (Json.Has(settings,"body") && Json.Type(body)!="array") { return "expected cloth collider names"; }
+        for k in 0..Json.Len(body) {
+            const part=j.part_index(d.parts,j.text(body,j.at(k)));
+            if (part<0 || set.ids.Contains(part) || seen.Contains(part)) { return "invalid cloth collider"; }
+            seen.Push(part);
+            const err=self.map(batches,part,self.sim.body.vcount(),false); if (err!="") { return err; }
+            self.sim.collider(d.parts.Get(part));
+            if (self.sim.body.tcount()>200000) { return "too many cloth collider triangles"; }
+        }
+        return "";
+    }
+    pub fn check(gpu:device.Compute,d:doc.Document,player:packed.Player) -> string {
+        const sim=self.sim;
+        if (!sim.check_self && sim.body.tcount()==0 && sim.verify.layers.Len()==0) { return ""; }
+        for tick in 0..(d.frames()*self.divisions+1) {
+            self.failure=tick;
+            const time=d.time(1)*(tick as float64)/(self.divisions as float64);
+            if (!player.tick(time)) { return "invalid interpolated GLB pose"; }
+            for k in 0..self.sources.Len() {
+                const src=self.sources.Get(k); var dest=sim.fabric;
+                if (!src.cloth) { dest=sim.body; }
+                const err=src.read(player,dest); if (err!="") { return err; }
+            }
+            if (tick==0) { sim.frame_fabric=sim.fabric.clone(); sim.frame_body=sim.body.clone(); }
+            self.samples+=1; const err=sim.frame(gpu);
+            if (err!="") { return err; }
+        }
+        self.failure= -1; return "";
+    }
+    pub fn report() -> json {
+        const row=self.sim.verify.report(); Json.Set(row,"parts",self.names);
+        Json.Set(row,"samples",j.idx(self.samples)); Json.Set(row,"divisions",j.idx(self.divisions));
+        Json.Set(row,"strict",Json.FromBool(self.sim.strict));
+        if (self.failure>=0) { Json.Set(row,"failed_tick",j.idx(self.failure)); }
+        return row;
+    }
+}
+fn verify(gpu:device.Compute,d:doc.Document,batches:List<streams.Batch>,player:packed.Player,rows:json,reports:json) -> string {
+    const seen:List<string> = List.New(); const grouped:List<string> = List.New();
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i); if (j.text(row,"source")!=d.links.active) { continue; }
+        const name=j.text(row,"part"); if (name=="" || seen.Contains(name)) { return "invalid cloth bake receipts"; }
+        seen.Push(name);
+        const names=Json.Get(row,"coupled");
+        if (Json.Has(row,"coupled") && (Json.Type(names)!="array" || Json.Len(names)<2 || Json.Len(names)>16)) { return "invalid cloth group"; }
+        if (Json.Len(names)>0 && name!=j.text(names,"[0]")) { continue; }
+        const g=new Group {sim:fabric.run(),sources:List.New(),samples:0,divisions:1,failure: -1,label:"",names:Json.Array()};
+        const err=g.setup(d,batches,row); if (err!="") { return name+": "+err; }
+        for k in 0..Json.Len(g.names) {
+            const member=j.text(g.names,j.at(k));
+            if (grouped.Contains(member)) { return "overlapping cloth groups"; }
+            grouped.Push(member);
+        }
+        const problem=g.check(gpu,d,player); Json.Push(reports,g.report());
+        if (problem!="") {
+            return "packed cloth "+name+" at tick "+ToString(g.failure)+" / "+ToString(g.divisions)+" per frame: "+problem;
+        }
+    }
+    if (seen.Len()!=grouped.Len()) { return "incomplete cloth bake receipts"; }
+    for i in 0..seen.Len() { if (!grouped.Contains(seen.Get(i))) { return "missing cloth group"; } }
+    return "";
+}
+pub fn check(d:doc.Document,batches:List<streams.Batch>,player:packed.Player,report:json) -> string {
+    const rows=Json.Get(d.links.doc,"clothBakes");
+    if (!Json.Has(d.links.doc,"clothBakes")) { return ""; }
+    if (Json.Type(rows)!="array") { return "invalid clothBakes"; }
+    if (Json.Len(rows)==0) { return ""; }
+    const gpu=device.idle(); const results=Json.Array();
+    const error=verify(gpu,d,batches,player,rows,results); gpu.close();
+    Json.Set(report,"cloth_contacts",results); return error;
+}

@@ -660,3 +660,5 @@ An opt-in `project build --job ID` exposes `vbuilder.build-job/1` through `proje
 `vbuilder.material-graph/1` supports [named groups](material-graph.md#groups). The `agent graph` result uses `vbuilder.material-edit/1` with `graph`, `compiled` and `outputs`.
 
 `cloth.bake` accepts `settings.layers` for [coupled garments](agent.md#mesh-cloth). Each receipt includes `coupled` when multiple parts share the solve. `parts`, `layer_pairs` and `layer_corrections` identify the solve and its interlayer work.
+
+Linked garment exports expose [`cloth_contacts`](cloth-tri-ccd.md#packed-animation-checks) per bake and per cast or equipment segment. Fields include `parts`, `samples`, `divisions`, `strict`, contact counters and optional `failed_tick`.

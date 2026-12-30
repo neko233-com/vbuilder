@@ -223,7 +223,7 @@ be a layer. Contact reports include `layer_pairs` and `layer_corrections`.
   report broad phase, CPU retries, residuals and crossings. Strict mode rejects crossings or
   residual depth above 1 µm. Use `strict:false` for diagnostics. GPU screening depends on
   the workload and device. XPBD, continuous contact response and inverse skinning run on CPU.
-  Linear sweeps between samples do not guarantee clearance on nonlinear engine interpolation.
+  [Decoded GLB subframes](cloth-tri-ccd.md#packed-animation-checks) get an independent check. Linear sweeps between samples cannot guarantee clearance along every nonlinear path.
 - Inspect `parts[].cloth_bake`. Rerun without `settings` to reuse the recipe after changing
   animation or skinning. A supplied object replaces the settings. The solver writes ordinary
   `vb_fabric_` shape tracks. `agent bake` checks all GLB samples even with a larger step.

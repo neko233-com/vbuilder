@@ -207,3 +207,26 @@ It prints one JSON report to stdout (`--json` = compact, otherwise pretty) and c
   Large relative motion or tightly folded layers can still exhaust the budget.
 - Mobility in self mode pins *end-of-substep corrections only*; it does not override motion
   already authored into the supplied `A0 -> A1` morph.
+
+## Packed animation checks
+
+Agent bake, desktop **Bake clip** for an editable bound timeline in GLB or glTF,
+and cast and equipment GLB segments check `clothBakes` after decoding the
+packed skin, morph and animation streams. The multi-clip library writer and
+BVH export do not perform this check.
+
+The reader reconstructs the indexed garment and body meshes from exported corners
+in metres. It samples the actual packed interpolation, including quaternion
+slerp, at the smallest even subdivision count at least as large as four and
+the configured substep count. Each consecutive pair gets a linear sweep.
+This can expose collisions missed by integer-frame checks, for example a
+prop rotating across a garment in a single frame. Subdivision bounds sampling
+density. An arbitrary continuous curved path can still pass between sweeps.
+
+`cloth_contacts` has one report per active garment set. `samples` includes
+the initial pose. Zero samples means the recipe has no contact constraints.
+`divisions` is the number of intervals per frame. If present, `failed_tick`
+divided by `divisions` gives the end frame of the failed sweep. Strict recipes
+block publication for crossings or residuals above 1 µm. A diagnostic recipe
+with `strict:false` reports measured residuals. Invalid geometry, unresolved
+numeric errors and input limits still stop the export.

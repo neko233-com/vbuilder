@@ -561,3 +561,5 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.
+
+[Cloth delivery](cloth-tri-ccd.md#packed-animation-checks) reconstructs surfaces from packed GLB streams and verifies subframe sweeps independently of solver state.

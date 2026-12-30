@@ -971,3 +971,5 @@ Use `timeline scene compose SHOT.timeline.json [--overrides FILE.json] [-o NEW.t
 Use `vbuilder-cli agent graph FILE.material.json [--plan EDIT.json] [--expect-source SHA -o NEW.material.json] --json` to [edit and inspect shared materials](agent.md#material-graph-editing).
 
 Use `agent apply` with [cloth.bake settings.layers](agent.md#mesh-cloth) to bake separate garments together. Inspect `parts[].cloth_bake.coupled` before clearing or detaching a group.
+
+`agent bake` reports [decoded animation contact checks](cloth-tri-ccd.md#packed-animation-checks) in `result.cloth_contacts` for linked cloth, even with a large `--step`.
