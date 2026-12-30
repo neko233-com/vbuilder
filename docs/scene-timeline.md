@@ -86,6 +86,27 @@ Each actor selects a zero-based project index with `rig` (default 0). Reuse the 
 
 Omit explicit rig arguments. Open a listed project first in Motion. The desktop selects its active or first matching actor. Picking another actor loads its project at the same frame, including its equipment events. Save local edits first. Changes to a referenced project on disk require a reload. Save scene copies and constraint bakes beside the original so relative paths resolve identically.
 
+## Shared prop assets
+
+Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.
+
+```json
+{
+  "schema":"vbuilder.timeline/1","name":"exchange","fps":24,"duration":1,
+  "projects":["hero.vproject"],"props":["key.vbuilder"],
+  "objects":[
+    {"id":"hero","kind":"actor"},
+    {"id":"key","kind":"prop","asset":0,
+     "attach":[{"actor":"hero","bone":"left_hand","start":0,"end":1,"inherit_rotation":true}]},
+    {"id":"spare","kind":"prop","asset":0,"transform":{"position":[200,0,0]}}
+  ]
+}
+```
+
+For a handoff give the same prop consecutive, non-overlapping attachment windows. Positions follow the bone in both modes. Set `inherit_rotation:true` to compose bone, socket and object rotations in order. The default keeps the existing world-axis rotation convention. Use **Motion** to preview the actual geometry. Picking a prop leaves actor editing focused on the current character. GPU and CPU rigid vertex counts appear separately in `viewport_gpu.prop_gpu_vertices` and `prop_cpu_vertices`. Check `prop_reason` if the GPU cannot run.
+
+Each prop source exports once. An entry in the manifest's `props` lists its GLB, source and file checksums, source unit, corner count and peak position and UV errors. The GLB mesh is in metres. Apply the sampled transform after converting translation from scene units and conjugating rotation and scale into the glTF coordinate basis. `streams` counts all GLBs and `actor_streams` isolates animated ones when props are present.
+
 ## Cast export
 
 Save the scene, or reopen a constraint bake. In Motion, choose **Export cast** and supply a new manifest path. The equivalent headless request is
@@ -98,8 +119,8 @@ Read `vbuilder.cast-delivery/1` as follows.
 
 1. Advance the scene clock at `fps_num/fps_den`. The last sample is frame `frames`. For each actor, choose the single segment whose inclusive `from` and `to` cover the current frame. Hide the actor outside its window.
 2. Resolve `glb` beside the manifest and verify `sha256`. Load the default scene and play `animation` at **absolute scene time**. Socket changes and outfit visibility can create additional files. The pose already includes root motion. Applying the actor sample as an additional translation would move the actor twice.
-3. Read camera bindings, lights and prop transforms from `samples` in Z-up author units. Convert positions to glTF metres with `(x,z,-y) * unit_scale`. These tracks provide placement data. Props need their own art assets.
-4. Check `losses` for material limitations. Every GLB undergoes skin, attribute and pose readback on every frame with a position tolerance of 0.00001 m. The exporter checks the project revisions and file digests before publishing the manifest. Use a new stem for each export.
+3. Read camera bindings, lights and prop transforms from `samples` in Z-up author units. Convert positions to glTF metres with `(x,z,-y) * unit_scale`. For props with `asset`, resolve the matching [shared geometry](#shared-prop-assets) in `props`.
+4. Check `losses` for material limitations. Every actor GLB undergoes skin, attribute and pose readback on every frame with a position tolerance of 0.00001 m. The exporter checks the project revisions and file digests before publishing the manifest. Use a new stem for each export.
 
 One shot can contain up to 65,536 object-frame combinations and 512 GLB streams. Equipment keys use the scene frame numbers and must fit the shot.
 

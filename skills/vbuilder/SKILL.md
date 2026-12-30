@@ -9,6 +9,8 @@ Use `compare blender|maya|plugins --json` for separate [workflow inventories](..
 
 Use `anim dynamics --cloth cape --surface-ccd` for a [skinned garment pass](../../docs/cloth-tri-ccd.md#skinned-garment-pass). Check `stats.surface_ccd.unresolved_samples`, `first_frame` and `contact` alongside the guide results. Keep the edited project for rebaking.
 
+Use [shared prop assets](../../docs/scene-timeline.md#shared-prop-assets) for equipment handoffs. Set `inherit_rotation:true` for bone-relative orientation. Verify the same `asset` survives baking and the GLB digest matches the manifest.
+
 Use `timeline scene export SHOT.timeline.json -o NEW.cast.json --json` for a [linked cast](../../docs/scene-timeline.md#cast-export). Verify stream hashes and losses. Seek the selected GLB at absolute scene time and apply root motion once.
 
 For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu_rows`. Only box screening uses GPU compute. At 1,024+ faces on either side the budget counts overlapping swept boxes.

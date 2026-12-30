@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+[Shared prop assets](scene-timeline.md#shared-prop-assets) use `props` paths, prop `asset` indices and optional attachment `inherit_rotation`. Cast manifests include prop GLB checksums and geometry readback errors. Desktop `viewport_gpu` reports `prop_gpu_vertices`, `prop_cpu_vertices` and `prop_reason`.
+
 A [scene timeline](scene-timeline.md#linked-projects) may reference bound character files via `projects`. The zero-based actor `rig` selects a project. This field belongs to the scene JSON. The derived [`vbuilder.cast-delivery/1`](scene-timeline.md#cast-export) manifest links inclusive actor windows to GLB animations, checksums and scene samples.
 
 Preview contract (host only): `eval`/`run` with `--render` and `convert` with a PNG output support `--shading studio|cel` (default `studio`). MCP `render.shading` accepts the same values. A cel PNG adds `"shading":"cel"` to the report's `render` object. Other previews retain their existing report shape. The option has no effect on mesh-only writes. No pipe keyword, material tag, mesh hash or export setting is added. See [preview examples](cli.md#cel-preview-without-changing-an-export).

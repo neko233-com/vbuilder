@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[Prop scripts](scene-timeline.md#shared-prop-assets) retain their own units. Motion converts geometry to actor units before applying the scene pose. Cast delivery stores shared geometry in metres and instance placements in the scene clock's samples.
+
 [Linked actor projects](scene-timeline.md#linked-projects) share the scene clock. Each project owns its geometry and skin. Each actor instance owns its pose and a separate range of viewport hit IDs. [Cast export](scene-timeline.md#cast-export) keeps absolute time across asset switches and publishes the manifest after GLB readback.
 
 Host comparison reports use [separate inventories](blender-replacement.md) for Blender, Maya and plugin workflows. They introduce no scene syntax.
