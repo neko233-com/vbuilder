@@ -970,6 +970,8 @@ Use `vbuilder-cli timeline scene export SHOT.timeline.json -o NEW.cast.json --js
 
 Add `--paint-size 256` to bake actor material slots per equipment segment. Accepts one integer from 32 to 1024. Check `actors[].segments[].painted_parts` against the matching [Agent bake](agent.md#painted-delivery).
 
+For a revision check use `agent export-cast SHOT.timeline.json --expect-source SHA -o NEW.cast.json [--paint-size N] --json` with the [scene revision](agent.md#inspect-a-shot) from `agent scene` or the linked viewport.
+
 Shots with active cameras also export a [camera GLB](scene-timeline.md#camera-glb). For the patrol, run `vbuilder-cli timeline scene export examples/noon.patrol.timeline.json -o build/patrol.cast.json --json` and load `camera_stream.glb` beside the manifest.
 
 With [linked projects](scene-timeline.md#linked-projects), omit `--rig` for scene sampling, replacement and constraint baking. Keep new timelines beside their source.

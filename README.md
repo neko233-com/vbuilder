@@ -20,6 +20,8 @@ In [Meridian Court](examples/noon.patrol.timeline.json), try **Probe light** and
 
 [Measure how much of Noon is visible](docs/agent.md#material-viewport) at a stair landing with `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json`.
 
+Reuse the preview's `revision_sha256` with [Agent cast export](docs/agent.md#inspect-a-shot) to deliver the actor, courtyard and moving camera together.
+
 Replace `--yaw 90` with [`--shot-camera`](docs/scene-timeline.md#shot-viewport) to inspect the follow camera used by the desktop timeline.
 
 [Scan the shot](docs/agent.md#visibility-over-time) with `--range 0,288 --step 6` in place of `--frame 120` to find when the staircase hides the most of the character.

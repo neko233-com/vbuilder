@@ -203,6 +203,8 @@ For Agent `bake`, `export-static` and `export-uv`, optional integer `paint_size`
 
 `timeline scene export --paint-size N` applies the same limits per actor segment. The optional segment fields `paint_size`, `painted_parts`, `texture_bytes` and `texture_decoded_bytes` describe embedded textures. Actors without assigned slots omit these fields.
 
+Local `agent export-cast` requires `path`, `expect_source` and `out`. Optional `paint_size` is integer 32–1024. The cast file includes `revision_sha256` for the resolved inputs. The response adds `manifest_sha256` over the published bytes, also available as `output_sha256` on the Agent envelope.
+
 ## Read-only Blender projects
 
 `cli.mesh_imports` lists `blend`, `blend1`, `glb`, `obj`, `stl`, `ply`. Neither Blender extension is a mesh export or script.

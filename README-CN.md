@@ -24,6 +24,8 @@
 
 用 `vbuilder-cli timeline scene export examples/noon.patrol.timeline.json -o build/patrol.cast.json --json` 一起导出[巡逻角色、庭院和相机动画](docs/scene-timeline.md#camera-glb)。在引擎中按清单里的切镜区间选择相机。
 
+[Agent 导出](docs/agent.md#inspect-a-shot)可复用预览返回的 `revision_sha256`。角色、庭院或镜头有变更时，先重新检查场景。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

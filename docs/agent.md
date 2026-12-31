@@ -123,9 +123,12 @@ $shot = "examples/characters/astrolabe.shot.timeline.json"
 $probe = & $cli agent scene $shot --actor compass --bone lid --range 0,90 --step 15 --json | ConvertFrom-Json
 $probe.result.world.frames | ForEach-Object { $_.bones }
 & $cli agent scene $shot --frame 60 --expect-source $probe.revision_sha256 --json
+& $cli agent export-cast $shot --expect-source $probe.revision_sha256 -o build/compass.cast.json --json
 ```
 
 In MCP call `agent` with `{"action":"scene","path":"examples/characters/astrolabe.shot.timeline.json","actor":"compass","bone":"lid","range":[0,90],"step":15}`. The action is read-only. It requires linked projects. The last frame is included even when the step skips over it. Default to frame zero. Keep requests within 256 sampled frames, 8,192 object and instance samples and 8 MiB of results.
+
+`export-cast` requires the local CLI and a new output stem. Use the linked scene or viewport `revision_sha256`, including referenced projects and motion, to authorize exactly the reviewed input. The optional `--paint-size 256` embeds [painted actor textures](#painted-delivery). Verify `output_sha256` against the manifest and each GLB against its own digest. `E_STALE` means inputs changed since inspection. Review the new state before retrying. Preview-only constraints and rigid plans must be baked into a saved scene first.
 
 - Check `playback.frames` for visible objects, attachments, array instances, camera binding and cuts. Use `tolerance_m` for the maximum jump on a sampled prop handoff. It defaults to 0.001 author units converted to metres. For all handoffs request every frame.
 - Inspect `actors` for active windows and available equipment and costume segments. Intersect segments with each actor's window. Specify an actor active throughout the requested range and a bone together to observe world transforms. Positions use `unit` and rotations use XYZ degrees.
