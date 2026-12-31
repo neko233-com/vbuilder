@@ -1,6 +1,6 @@
 #requires -Version 7.0
-# Choose a provider before invoking Wang. Never retry failed builds under a
-# different ABI. A stock surface is an isolated target, even in an FFI build.
+# CWANG selects a build mode. FFI alone does not imply 1. Wang 1.1.0 needs
+# 1 for this application's dynamic Ptr.Call* and 0 for isolated Sys.Gui* probes.
 [CmdletBinding()]
 param(
     [ValidateSet('Core','Application','Surface')][string]$Profile='Core',

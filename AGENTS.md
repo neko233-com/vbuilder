@@ -34,8 +34,8 @@ plus PNG previews.
 
 ## Owner native toolchain policy
 
-- Prefer CWANG=0 for Wang-owned native code generation and linking wherever the official APIs meet production requirements. When an industry-standard system API or mature provider is the best fit for correctness, interoperability or performance, CWANG=1 and FFI are authorized in development, tests, CI, packaging and release. Keep implementation code in Wang, isolate ABI calls, validate inputs, manage native resources explicitly and document the choice.
-- Select the provider before compilation. Honor an explicit CWANG setting for the application target. The current full CLI and desktop use CWANG=1 for native window, GPU and system APIs. Build independent stock-only WGDL probes with CWANG=0. Prefer stock for standalone tools and checks. Do not retry a failed job under a different mode or mix incompatible providers in one program. Scope mode selection to each script, restoring the incoming environment on success or failure. Log actual modes and retain the original attribution of earlier results.
+- Prefer CWANG=0, including for supported FFI. CWANG selects a compilation and linking mode. Determine FFI / ABI support, external toolchain requirements and plugin hosting independently. Choose 1 explicitly only when the best production provider requires it on the target and current formal compiler. Verify this per interface on upgrades. Keep implementation code in Wang, isolate ABI calls, validate inputs, manage native resources explicitly and document the choice.
+- Select the provider before compilation. Honor an explicit CWANG setting for the application target. The current full CLI and desktop use CWANG=1 because their dynamic Ptr.Call* paths require it on Wang 1.1.0. Build independent stock-only WGDL probes with CWANG=0. Prefer stock for standalone tools and checks. Do not retry a failed job under a different mode or mix incompatible providers in one program. Scope mode selection to each script, restoring the incoming environment on success or failure. Log actual modes and retain the original attribution of earlier results.
 - FFI is independent of plugin hosting. Keep pure native AOT with plugins disabled by default, both supported hosts, and all existing real GPU, engine and release checks. Require evidence for the selected production configuration. A stock-only implementation of an FFI service is not a separate prerequisite for shipping.
 
 ## Build and test commands
@@ -106,7 +106,7 @@ pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -SkipTests -WangExe /p
 $env:CWANG = '1' # Full application uses native system services
 & $w build-bin src/main.wang --backend native --no-plugins -o build/cli
 
-# Headless checks and standalone tests without external ABI calls
+# Headless checks and standalone tests supported by the default linker
 $env:CWANG = '0'
 & $w check src/main.wang
 & $w test tests/<name>.test.wang --native

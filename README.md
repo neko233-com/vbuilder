@@ -187,7 +187,7 @@ Splitting a repeated strip preserves the source phase and the original fade, inc
 
 **macOS installation** Open `build/dist/VBuilder-<version>-macos-arm64.dmg` and drag `VBuilder.app` to Applications. The editor and CLI run without a compiler. The [build scripts](docs/platforms.md) use the global `wang` on PATH by default.
 
-Building from source requires [global Wang v1.1.0 or newer](docs/platforms.md) with `const` bindings and PascalCase annotations. Use `wang refactor migrate-syntax File.wang` to preview changes to older Wang code. Scene scripts (`.vbuilder`) still use `let`. Prefer `CWANG=0` for standalone Wang code. The full application selects `CWANG=1` for native window, GPU and system APIs. FFI builds keep plugins off by default. See [provider selection](docs/platforms.md#原生后端选择).
+Building from source requires [global Wang v1.1.0 or newer](docs/platforms.md) with `const` bindings and PascalCase annotations. Use `wang refactor migrate-syntax File.wang` to preview changes to older Wang code. Scene scripts (`.vbuilder`) still use `let`. Prefer `CWANG=0` including for supported FFI. The full application selects `CWANG=1` because Wang 1.1.0 requires it for dynamic `Ptr.Call*` calls. Plugin hosting stays off by default in both modes. See [provider selection](docs/platforms.md#原生后端选择).
 
 ```powershell
 # PowerShell 7; set WANG_EXE to a verified Wang release compiler if needed
