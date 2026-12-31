@@ -14,6 +14,8 @@
 
 运行 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` 打开[材质预览](docs/studio.md#gpu-视口)。在「视图」中分别切换反射和间接光，检查珐琅与黄铜的明暗。
 
+用 `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json` [测量楼梯对 Noon 的遮挡](docs/agent.md#material-viewport)，无需打开窗口。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

@@ -1,0 +1,216 @@
+// Run the desktop Material pipeline without a window. Keep pose, raster,
+// screen lighting and the optional isolated coverage pass separate in receipts.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "AgentDoc.wang" as doc;
+import "ArtReview.wang" as art;
+import "FsUtil.wang" as files;
+import "GameViewport.wang" as gpu;
+import "GameCast.wang" as cast;
+import "CastProjects.wang" as projects;
+import "StudioPacks.wang" as packs;
+import "StudioMotion.wang" as motion;
+import "Timeline.wang" as tl;
+import "Viewport.wang" as vp;
+import "RealtimePbr.wang" as pbr;
+import "DeliveryFrames.wang" as frames;
+import "LookRender.wang" as look;
+
+pub class Request {
+    code:string; error:string; revision:string; image:look.Frame;
+    view:vp.View; dev:gpu.Session; scratch:vp.Raster;
+    hardware:bool; strict:bool; frame:int32; first:int32; end:int32;
+
+    fn pin(q:json,digest:string) -> bool {
+        self.revision=digest;
+        if (!Json.Has(q,"expect_source") || j.text(q,"expect_source")==digest) { return true; }
+        self.code="E_STALE"; return false;
+    }
+
+    fn capture(canvas:vp.Frame,parts:List<c.Mesh>,bounds:List<c.Mesh>,target:bool) -> string {
+        const d=self.dev; const out=self.image; const r=out.report;
+        d.paint(canvas,parts,bounds,self.view,1,false,self.scratch,self.hardware);
+        Json.Set(r,"viewport_gpu",d.report());
+        self.code="E_VALUE";
+        if (self.strict && (d.backend=="cpu" || d.lighting=="unavailable" || d.skin_backend=="cpu" ||
+            d.skin_backend=="mixed" || d.prop_cpu>0)) { return "Requested GPU path unavailable. See viewport_gpu"; }
+        const n=canvas.w*canvas.h; out.px=Bytes.New(n*4);
+        const selected=Bytes.New(n); var occupied=0; var visible=0;
+        var x0=canvas.w; var y0=canvas.h; var x1= -1; var y1= -1;
+        const counts:List<int32> = List.New();
+        for i in 0..parts.Len() { counts.Push(0); }
+        for i in 0..n {
+            const p=Ptr.Add(canvas.pixels,4*i);
+            out.px[4*i]=Ptr.LoadU8(Ptr.Add(p,2)) as int32;
+            out.px[4*i+1]=Ptr.LoadU8(Ptr.Add(p,1)) as int32;
+            out.px[4*i+2]=Ptr.LoadU8(p) as int32; out.px[4*i+3]=255;
+            const id=Ptr.LoadI32(Ptr.Add(canvas.ids,4*i)) as int32 - 1;
+            if (id<0) { continue; }
+            if (id>=counts.Len()) { return "Invalid part index in viewport readback"; }
+            occupied+=1; counts.Set(id,counts.Get(id)+1);
+            if (id<self.first || id>=self.end) { continue; }
+            selected[i]=1; visible+=1;
+            const x=i%canvas.w; const y=i/canvas.w;
+            if (x<x0) { x0=x; } if (x>x1) { x1=x; }
+            if (y<y0) { y0=y; } if (y>y1) { y1=y; }
+        }
+        var hits=0;
+        for count in counts { if (count>0) { hits+=1; } }
+        Json.Set(r,"parts",j.idx(parts.Len())); Json.Set(r,"visible_parts",j.idx(hits));
+        Json.Set(r,"occupied_pixels",j.idx(occupied)); Json.Set(r,"visible_pixels",j.idx(visible));
+        const box=Json.Array();
+        if (visible>0) { for v in [x0,y0,x1,y1] { Json.Push(box,j.idx(v)); } }
+        Json.Set(r,"visible_bounds",box);
+        if (target) {
+            // Reuse identical framing and cutout rules. Never infer occlusion
+            // from the area of an axis-aligned bounding rectangle.
+            const alone:List<c.Mesh> = List.New();
+            for i in self.first..self.end { alone.Push(parts.Get(i).clone()); }
+            const cfg=pbr.setup(self.view.pbr); cfg.reflections=0; cfg.bounce=0;
+            self.view.pbr=pbr.record(cfg);
+            d.paint(canvas,alone,bounds,self.view,1,false,self.scratch,self.hardware);
+            Json.Set(r,"mask_backend",Json.FromString(d.backend));
+            if (self.strict && d.backend=="cpu") { return "GPU coverage mask unavailable"; }
+            var hidden=0; var isolated=0;
+            for i in 0..n {
+                if (Ptr.LoadI32(Ptr.Add(canvas.ids,4*i))==0) { continue; }
+                isolated+=1; if (selected[i]==0) { hidden+=1; }
+            }
+            Json.Set(r,"isolated_pixels",j.idx(isolated)); Json.Set(r,"occluded_pixels",j.idx(hidden));
+            Json.Set(r,"unmatched_pixels",j.idx(visible+hidden-isolated));
+        }
+        Json.Set(r,"rgba_sha256",Json.FromString(frames.signature(out.px)));
+        return "";
+    }
+
+    fn paint(q:json,parts:List<c.Mesh>,bounds:List<c.Mesh>) -> string {
+        self.code="E_SELECTION";
+        if (parts.Len()==0) { return "No visible assets at this frame"; }
+        if (self.end<0) { self.end=parts.Len(); }
+        if (Json.Has(q,"part")) {
+            const name=j.text(q,"part"); var found= -1;
+            for i in self.first..self.end {
+                if (parts.Get(i).name==name) {
+                    if (found>=0) { return "Ambiguous part, narrow the selection with actor"; }
+                    found=i;
+                }
+            }
+            if (found<0 || name=="") { return "Unknown part at this frame"; }
+            self.first=found; self.end=found+1;
+            Json.Set(self.image.report,"part",Json.FromString(name));
+        }
+        const canvas=vp.frame(self.image.w,self.image.h);
+        const problem=self.capture(canvas,parts,bounds,Json.Has(q,"part") || Json.Has(q,"actor"));
+        canvas.close(); return problem;
+    }
+
+    fn save(output:string,current:bool) -> string {
+        if (!current) { self.code="E_STALE"; return "Source changed during viewport preview"; }
+        if (output=="") { return ""; }
+        self.code="E_WRITE";
+        const problem=self.image.save(output);
+        if (problem=="") { Json.Set(self.image.report,"out",Json.FromString(output)); }
+        return problem;
+    }
+
+    fn project(q:json,path:string,out:string) -> string {
+        if (Json.Has(q,"actor")) { return "actor requires a linked shot"; }
+        const d=doc.read(path);
+        if (d.error!="") { self.code=d.code; return d.error; }
+        if (!self.pin(q,d.revision)) { return "Project revision changed"; }
+        self.code="E_SELECTION"; if (self.frame>d.frames()) { return "Frame outside project"; }
+        if (out!="") {
+            const bad=art.gate(d.links.review,d.source); if (bad!="") { self.code="E_ART_REVIEW"; return bad; }
+        }
+        var problem="";
+        if (d.animated()) {
+            const t=motion.create();
+            problem=t.adopt(d.parts,1,packs.store(packs.home()),d.r,d.take_text,"",d.revision);
+            if (problem!="") { return problem; }
+            t.present(true); t.load_equip(d.path); t.go(self.frame);
+            self.dev.animate(t,d.parts,self.hardware);
+            if (t.buffer.Len()!=d.parts.Len()) { return "Incomplete project pose"; }
+            problem=self.paint(q,t.buffer,d.parts);
+        } else { problem=self.paint(q,d.parts,d.parts); }
+        if (problem!="") { return problem; }
+        return self.save(out,d.current());
+    }
+
+    fn shot(q:json,path:string,out:string) -> string {
+        self.code="E_READ";
+        const src=files.read_text_record(path); if (!src.ok) { return "Cannot read shot"; }
+        const stage=cast.create(); stage.sources=projects.load(path,src.data,List.New());
+        const sources=stage.sources;
+        if (sources.error!="") { return sources.error; }
+        if (sources.models.Len()==0) { return "Expected a scene with linked actors"; }
+        const store=packs.store(packs.home());
+        const mt=tl.compile_multi(sources.plan.flat,sources.rigs,store); if (!mt.ok) { return mt.error; }
+        if (!self.pin(q,sources.revision(mt))) { return "Scene or linked input changed"; }
+        if (out!="") {
+            for d in sources.models {
+                const bad=art.gate(d.links.review,d.source); if (bad!="") { self.code="E_ART_REVIEW"; return bad; }
+            }
+            for d in sources.props {
+                const bad=art.gate(d.links.review,d.source); if (bad!="") { self.code="E_ART_REVIEW"; return bad; }
+            }
+        }
+        self.code="E_SELECTION";
+        if (self.frame>mt.frames) { return "Frame outside shot"; }
+        var actor= -1;
+        for i in 0..mt.objects.Len() {
+            const o=mt.objects.Get(i);
+            if (o.kind=="actor" && (actor<0 || i==mt.active_index)) { actor=i; }
+        }
+        if (actor<0) { return "Expected an actor"; }
+        const row=mt.objects.Get(actor); const d=sources.models.Get(row.rig_index);
+        const setup=stage.setup(mt); if (setup!="") { return setup; }
+        const t=stage.models.Get(row.rig_index);
+        t.document.seq=row.seq; t.present(true); t.go(self.frame);
+        if (!stage.prepare(mt,actor,t,d.parts,true)) {
+            if (stage.error!="") { return stage.error; }
+            return "Cannot prepare scene pose";
+        }
+        if (Json.Has(q,"actor")) {
+            const name=j.text(q,"actor"); const slot=stage.indices.IndexOf(mt.index_of(name));
+            if (slot<0 || name=="") { return "Expected an active actor"; }
+            self.first=stage.offsets.Get(slot); self.end=stage.prop_base;
+            if (slot+1<stage.offsets.Len()) { self.end=stage.offsets.Get(slot+1); }
+            Json.Set(self.image.report,"actor",Json.FromString(name));
+        }
+        stage.pose(mt,t,d.parts,self.dev,self.hardware);
+        const problem=self.paint(q,stage.parts,stage.bounds);
+        if (problem!="") { return problem; }
+        return self.save(out,files.read_text(path)==src.data && sources.current());
+    }
+
+    fn run(q:json) -> string {
+        const path=j.text(q,"path"); const output=j.text(q,"out");
+        if (j.flag(q,"dry_run")==(output!="")) { return "Choose --dry-run or -o NEW.png"; }
+        if (output!="" && files.ext_lower(output)!=".png") { return "Expected a PNG path"; }
+        if (output!="" && files.exists(output)) { self.code="E_EXISTS"; return "Output exists"; }
+        const v=self.view; const img=self.image; const r=img.report;
+        v.mode="material"; v.grid=false; v.studio_backdrop=true;
+        if (Json.Has(q,"viewport_pbr")) { v.pbr=Json.Get(q,"viewport_pbr"); }
+        const cfg=pbr.setup(v.pbr); if (!cfg.ok) { return cfg.error; }
+        v.perspective=!j.flag(q,"ortho");
+        if (Json.Has(q,"yaw")) { v.yaw=Json.AsF64(Json.Get(q,"yaw")); }
+        if (Json.Has(q,"pitch")) { v.pitch=Json.AsF64(Json.Get(q,"pitch")); }
+        if (Json.Has(q,"zoom")) { v.zoom=Json.AsF64(Json.Get(q,"zoom")); }
+        img.w=j.get_int(q,"width",640); img.h=j.get_int(q,"height",480);
+        Json.Set(r,"schema",Json.FromString("vbuilder.agent-viewport/1"));
+        Json.Set(r,"width",j.idx(img.w)); Json.Set(r,"height",j.idx(img.h)); Json.Set(r,"frame",j.idx(self.frame));
+        Json.Set(r,"yaw",Json.FromF64(v.yaw)); Json.Set(r,"pitch",Json.FromF64(v.pitch));
+        Json.Set(r,"zoom",Json.FromF64(v.zoom)); Json.Set(r,"ortho",Json.FromBool(!v.perspective));
+        Json.Set(r,"viewport_pbr",pbr.record(cfg));
+        self.dev.begin_frame();
+        if (path.ToLower().EndsWith(".timeline.json")) { return self.shot(q,path,output); }
+        return self.project(q,path,output);
+    }
+}
+
+pub fn render(q:json) -> Request {
+    const req=new Request {code:"E_USAGE",error:"",revision:"",image:look.empty(),view:vp.new_view(),
+        dev:gpu.session(),scratch:vp.raster(),hardware:j.text(q,"device")!="cpu",strict:j.text(q,"device")=="gpu",
+        frame:j.get_int(q,"frame",0),first:0,end: -1};
+    req.error=req.run(q); req.dev.close(req.scratch); return req;
+}

@@ -1,5 +1,21 @@
 # Agent-first asset repair
 
+## Material viewport
+
+Use the desktop pose and raster paths without opening a window. A project uses its authored animation and equipment. A linked shot resolves its cast, routes and prop instances. The free view frames the rest bounds or the shot's movement bounds. This mode does not use shot camera cuts.
+
+```powershell
+$shot = 'examples/noon.patrol.timeline.json'
+$state = & $cli agent scene $shot --frame 120 --json | ConvertFrom-Json
+& $cli agent viewport $shot --frame 120 --actor keeper --yaw 90 --viewport-pbr examples/characters/noon.viewport.json --expect-source $state.revision_sha256 --device gpu --dry-run --json
+```
+
+- Replace `--dry-run` with `-o NEW.png` for a new local PNG. Required source reviews and revision checks still apply. MCP `agent` accepts only `dry_run:true` with inline `viewport_pbr`. Dry runs compute pixels and return their RGBA SHA-256 without publishing a file.
+- The default device `auto` prefers GPU. Use `gpu` to fail on CPU raster, skin, prop, screen effect or mask fallback. Projection, analytic shading and pixel counting use the CPU. `cpu` explicitly disables compute and skips screen effects. Inspect `viewport_gpu` separately from `mask_backend`.
+- `--width` and `--height` accept 64 through 2048, default 640 × 480. The camera defaults to yaw 31°, pitch 21°, zoom 1 and perspective. Ranges are ±360°, ±90° and 0.01–16. Use `--ortho` for parallel projection.
+- Select an active `--actor` or a unique `--part`, optionally scoped to an actor. The image always contains the full scene. A second pass measures the selected silhouette alone under the same projection. `isolated_pixels` counts that mask, `occluded_pixels` counts mask pixels hidden in the scene and `unmatched_pixels` counts selected scene pixels missing from the mask. Check the last value for backend discrepancies. Offscreen pixels are excluded.
+- `occupied_pixels` counts all geometry. `visible_pixels` and inclusive `visible_bounds` ([left, top, right, bottom] from top left, empty if hidden) describe the selection or all geometry when no selector is given. `visible_parts` counts distinct visible part indices in the scene.
+
 For the end-to-end animated prop route, use [production](production.md). The [Beacon](../examples/beacon) example includes modeling, UV, rigid weights, animation checks, shot particles, proof and a separately reviewed delivery step.
 
 Use `vbuilder-cli`, not the desktop, for measured edits. There is no Blender,
