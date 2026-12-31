@@ -6,6 +6,8 @@ The [Agent viewport](agent.md#material-viewport) reports `vbuilder.agent-viewpor
 
 For linked scenes, `shot_camera:true` selects the active timeline camera. `viewport_gpu.shot_camera` reports the binding and `viewport_gpu.frustum` counts culled, clipped and emitted triangles. See [shot projection](scene-timeline.md#shot-viewport).
 
+`agent viewport` accepts a [dry-run visibility range](agent.md#visibility-over-time) in place of one frame. Each `vbuilder.agent-visibility/1` result preserves the per-frame raster, mask and device observations at one source revision.
+
 The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vbuilder.motion-stack/1`. A `vbuilder.stack-report/1` includes available candidates and, when selected, the edited graph and baked channels.
 
 [Gas recipes](agent.md#smoke-and-fire) use `model.gas`. Reports use `vbuilder.gas/1` and sampled RGB data uses `vbuilder.volume/1` with a linear PNG atlas and a metre-scale box.

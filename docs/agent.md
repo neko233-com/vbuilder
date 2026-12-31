@@ -16,6 +16,16 @@ $state = & $cli agent scene $shot --frame 120 --json | ConvertFrom-Json
 - Select an active `--actor` or a unique `--part`, optionally scoped to an actor. The image always contains the full scene. A second pass measures the selected silhouette alone under the same projection. `isolated_pixels` counts that mask, `occluded_pixels` counts mask pixels hidden in the scene and `unmatched_pixels` counts selected scene pixels missing from the mask. Check the last value for backend discrepancies. Offscreen pixels are excluded.
 - `occupied_pixels` counts all geometry. `visible_pixels` and inclusive `visible_bounds` ([left, top, right, bottom] from top left, empty if hidden) describe the selection or all geometry when no selector is given. `visible_parts` counts distinct visible part indices in the scene.
 
+### Visibility over time
+
+```powershell
+& $cli agent viewport examples/noon.patrol.timeline.json --actor keeper --shot-camera --range 0,288 --step 6 --device gpu --width 192 --height 144 --dry-run --json
+```
+
+Supply `range:[first,last]` and optional `step` (default 1) in MCP. The endpoints are inclusive even when the step does not divide the span. Use up to 360 frames with at most 67,108,864 combined output pixels. The actor and part, if given, must exist throughout the sampled frames. A missing camera or inactive selector stops the request at the offending frame.
+
+`vbuilder.agent-visibility/1` contains a single-frame report in each `samples` entry. Check `least_visible_frame`, `min_visible_pixels`, `invisible_frames` and `unmatched_frames`. With a nonempty isolated mask, `most_occluded_frame` and `max_occluded_fraction` locate the largest hidden fraction. Ties select the earliest sample. Offscreen subjects have no isolated pixels, so check for invisible frames separately. The request does not write files.
+
 For the end-to-end animated prop route, use [production](production.md). The [Beacon](../examples/beacon) example includes modeling, UV, rigid weights, animation checks, shot particles, proof and a separately reviewed delivery step.
 
 Use `vbuilder-cli`, not the desktop, for measured edits. There is no Blender,

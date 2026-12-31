@@ -6,6 +6,8 @@ Material view settings, including screen-space reflection and bounce, belong to 
 
 Shot camera cuts resolve before projection. Both rasterizers share camera-space clipping and carry the original part index through triangle subdivision. The model and exported scene remain in the authored coordinate system.
 
+Visibility ranges pin the source once. The sampler reuses the pose buffers and device while advancing the transport to absolute frame numbers, including the last requested frame. The isolated mask pass borrows the same camera and never becomes the next frame's lighting configuration.
+
 ## Circular fillets on rigid shells
 
 The optional `rounded_box` keyword `profile="round"` tessellates one triangular grid per spherical octant. Adjacent cylindrical strips and planes reuse boundary indices. With n segments per quarter circle the result has 4(n+1)(n+2) vertices and 8n²+24n+12 triangles. The default `"bevel"` keeps the original polygon operator and index order for stored selections and weights.

@@ -18,6 +18,8 @@
 
 把 `--yaw 90` 换成 [`--shot-camera`](docs/scene-timeline.md#shot-viewport)，可检查桌面时间轴实际使用的跟随相机。
 
+用 `--range 0,288 --step 6` 替换 `--frame 120`，即可[查找角色被挡得最多的一帧](docs/agent.md#visibility-over-time)。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

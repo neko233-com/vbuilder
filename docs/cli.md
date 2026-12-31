@@ -6,6 +6,8 @@ Run `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --frame 120 
 
 Replace the free camera options with `--shot-camera` to use the [cut and follow track](scene-timeline.md#shot-viewport) on a linked shot. This excludes `--yaw`, `--pitch`, `--zoom` and `--ortho`.
 
+For [visibility over time](agent.md#visibility-over-time), replace `--frame 120` with `--range 0,288 --step 6`. Keep `--dry-run`. The last frame is always included.
+
 **[Production](production.md)** — `production prepare RECIPE -o NEW_DIR`, `production deliver PROOF_DIR --review FILE -o NEW_DIR`, `production verify PACKAGE_DIR --expect-sha256 SHA`. Add `--json` for machine output. A proof is not an approval. Failed directories without a final receipt must not be consumed.
 
 **[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|particles|particle-cache|audit|frame|reel|render|assemble|verify`.
