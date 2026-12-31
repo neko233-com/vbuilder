@@ -1,0 +1,96 @@
+// Device sink for the exact wang-audio/SequenceAudio export mix. Polling
+// avoids platform callbacks into Wang and keeps all handles on the UI thread.
+import OperatingSystem;
+import Audio;
+import "MediaHost.wang" as Host;
+
+fn mm(name:string) -> ptr { return Ptr.Resolve("winmm.dll",name); }
+pub class Output {
+    private handle:ptr; private raw:ptr; private header:ptr; private prepared:bool;
+    private first:int64; private frames:int64; private windows:bool;
+    pub fn active() -> bool { return !Ptr.IsNull(self.handle); }
+    pub fn stop() {
+        if (self.active()) {
+            if (self.windows) {
+                if (self.prepared) {
+                    Ptr.CallI32(mm("waveOutReset"),self.handle);
+                    // Never free memory still owned by the driver.
+                    if (Ptr.CallI32(mm("waveOutUnprepareHeader"),self.handle,self.header,48)!=0) { return; }
+                    self.prepared=false;
+                }
+                if (Ptr.CallI32(mm("waveOutClose"),self.handle)!=0) { return; }
+            } else {
+                Ptr.CallVoid(Host.send(),self.handle,Host.sel("stop"));
+                Host.release(self.handle);
+            }
+            self.handle=Ptr.Null();
+        }
+        if (!Ptr.IsNull(self.header)) { Ptr.Free(self.header); self.header=Ptr.Null(); }
+        if (!Ptr.IsNull(self.raw)) { Ptr.Free(self.raw); self.raw=Ptr.Null(); }
+    }
+    fn apple(size:int32) -> bool {
+        if (Ptr.IsNull(Host.av("AVMediaTypeAudio"))) { return false; }
+        const pool=Host.pool(); const send=Host.send();
+        const data=Ptr.CallPtr(send,Host.klass("NSData"),Host.sel("dataWithBytes:length:"),self.raw,size);
+        self.handle=Ptr.CallPtr(send,Host.alloc("AVAudioPlayer"),Host.sel("initWithData:error:"),data,Ptr.Null());
+        Ptr.Free(self.raw); self.raw=Ptr.Null();
+        var ok=false;
+        if (self.active()) {
+            Ptr.CallVoid(send,self.handle,Host.sel("setCurrentTime:"),self.first as float64/48000.0);
+            ok=Ptr.CallI32(send,self.handle,Host.sel("play"))%256!=0;
+        }
+        Host.drain(pool); return ok;
+    }
+    fn win(offset:int32) -> bool {
+        const open=mm("waveOutOpen");
+        if (Ptr.IsNull(open)) { return false; }
+        // WAVEHDR (48 bytes on x64), WAVEFORMATEX, handle and MMTIME.
+        const h=Ptr.Alloc(96); self.header=h;
+        if (Ptr.IsNull(h)) { return false; }
+        for i in 0..12 { Ptr.StoreI64(Ptr.Add(h,i*8),0); }
+        const fmt=Ptr.Add(h,48); const addr=Ptr.Add(h,72);
+        Ptr.StoreI32(fmt,131073); Ptr.StoreI32(Ptr.Add(fmt,4),48000);
+        Ptr.StoreI32(Ptr.Add(fmt,8),192000); Ptr.StoreI32(Ptr.Add(fmt,12),1048580);
+        if (Ptr.CallI32(open,addr,-1,fmt,0,0,0)!=0) { return false; }
+        self.handle=Ptr.LoadPtr(addr);
+        Ptr.StorePtr(h,Ptr.Add(self.raw,offset as int64+self.first*4));
+        Ptr.StoreI32(Ptr.Add(h,8),(self.frames-self.first)*4);
+        if (Ptr.CallI32(mm("waveOutPrepareHeader"),self.handle,h,48)!=0) { return false; }
+        self.prepared=true;
+        return Ptr.CallI32(mm("waveOutWrite"),self.handle,h,48)==0;
+    }
+    pub fn start(mix:bytes,first:int64) -> bool {
+        self.stop();
+        if (self.active() || first<0) { return false; }
+        const fmt=Audio.InspectWav(mix,8388608);
+        if (!fmt.Ok || fmt.FormatCode!=1 || fmt.Channels!=2 || fmt.SampleRate!=48000 ||
+            fmt.Bits!=16 || first>=fmt.Frames) { return false; }
+        self.raw=Host.copy_data(mix); if (Ptr.IsNull(self.raw)) { return false; }
+        self.first=first; self.frames=fmt.Frames;
+        self.windows=OperatingSystem.platform()=="windows";
+        var ok=false;
+        if (self.windows) { ok=self.win(fmt.DataOffset); } else { ok=self.apple(mix.Len()); }
+        if (!ok) { self.stop(); }
+        return ok;
+    }
+    // Absolute PCM frame. The player can fall back to its monotonic clock
+    // when the device does not expose a usable position.
+    pub fn position() -> int64 {
+        if (!self.active()) { return -1; }
+        if (!self.windows) {
+            if (Ptr.CallI32(Host.send(),self.handle,Host.sel("isPlaying"))%256==0) { return self.frames; }
+            return Math.Round(Ptr.CallF64(Host.send(),self.handle,Host.sel("currentTime"))*48000.0) as int64;
+        }
+        if (Ptr.LoadI32(Ptr.Add(self.header,24))%2==1) { return self.frames; }
+        const stamp=Ptr.Add(self.header,80); Ptr.StoreI32(stamp,2);
+        if (Ptr.CallI32(mm("waveOutGetPosition"),self.handle,stamp,12)!=0) { return -1; }
+        const kind=Ptr.LoadI32(stamp); const n=Ptr.LoadI32(Ptr.Add(stamp,4));
+        if (kind==2) { return self.first+n; }
+        if (kind==4) { return self.first+n/4; }
+        if (kind==1) { return self.first+n*48; }
+        return -1;
+    }
+}
+pub fn output() -> Output {
+    return new Output {handle:Ptr.Null(),raw:Ptr.Null(),header:Ptr.Null(),prepared:false,first:0,frames:0,windows:false};
+}
