@@ -10,7 +10,7 @@ fn screen() -> string {
     if (lightOffset!=0u) {
         uint4 surface=result[pixel];
         uint dst=lightPixels+pixel;
-        if(surface.y==0u){ result[dst]=surface; return; }
+        if(surface.y==0u || surface.y==0xffffffffu){ result[dst]=surface; return; }
         uint face=surface.w;
         uint w=rows[0].x, h=rows[lightOffset].w;
         float3 lens=vec3bits(rows[lightOffset].xyz);
@@ -223,12 +223,20 @@ fn body() -> string {
     }
     uint width = rows[0].x;
     uint x = pixel % width, y = pixel / width;
-    uint spanPx = rows[0].w;
+    uint spanPx = rows[0].w & 63u;
+    uint background = rows[0].w >> 7u;
+    bool linearize = (rows[0].w & 64u)==0u;
     uint tile = 1u + (y / spanPx) * rows[0].y + x / spanPx;
-    uint link = rows[tile].x;
     uint blockIndex=1u+4u*((y/(4u*spanPx))*rows[0].y+x/(4u*spanPx));
-    uint wideLink=rows[blockIndex].z;
     float2 samplePos = float2(float(x)+0.5f, float(y)+0.5f);
+    float3 accum=float3(0.0f,0.0f,0.0f);
+    float remain=1.0f, nearest=-1.0e30f, previousZ=1.0e30f;
+    uint nearestId=0u, nearestFace=0u, previousFace=0u, cost=0u;
+    // Depth peeling in one pixel lane. No sorting of object centres and
+    // no host-side fragment transfers. Opaque samples exit on pass one.
+    [loop] for(uint peel=0u;peel<64u;peel++){
+    uint link=rows[tile].x, wideLink=rows[blockIndex].z;
+    float opacity=1.0f;
     float best = -1.0e30f;
     uint hit = 0u, pick = 0u;
     uint paintId=0u; float4 paintBase=float4(0,0,0,0);
@@ -236,7 +244,8 @@ fn body() -> string {
     float3 weights = float3(0.0f,0.0f,0.0f);
     while (link != 0u || wideLink != 0u) {
         if (link==0u) { link=wideLink; wideLink=0u; }
-        uint3 refPair = rows[link].xyz;
+        if(++cost>65536u) { result[pixel]=uint4(0u,0xffffffffu,0u,0u); return; }
+        uint4 refPair = rows[link];
         link = refPair.x;
         uint base = refPair.y;
         float3 a = vec3bits(rows[base].xyz);
@@ -250,22 +259,57 @@ fn body() -> string {
         float u = 1.0f-s-t;
         if (min(u,min(s,t)) < -1.0e-6f) continue;
         float z = u*a.z + s*b.z + t*c.z;
+        if(peel>0u && (z>previousZ || (z==previousZ && base<=previousFace))) continue;
         if (z > best || (z==best && base<hit)) {
+            // Half-open edges avoid a second contribution along a shared
+            // diagonal, including clipped fans with identical projected z.
+            if(refPair.w!=0u || (refPair.z!=0u && (rows[refPair.z].y&2u)!=0u)){
+                float2 bc=c.xy-b.xy;
+                float2 e0=bc*sign(area), e1=-ac*sign(area), e2=ab*sign(area);
+                if(u<=1.0e-6f && (e0.y<0.0f || (e0.y==0.0f && e0.x<0.0f))) continue;
+                if(s<=1.0e-6f && (e1.y<0.0f || (e1.y==0.0f && e1.x<0.0f))) continue;
+                if(t<=1.0e-6f && (e2.y<0.0f || (e2.y==0.0f && e2.x<0.0f))) continue;
+            }
 "# + Paint.hit() + r#"
+            opacity=refPair.w==0u?1.0f:vec4bits(refPair).w;
             best=z; hit=base; pick=rows[base].w;
             weights=float3(u,s,t);
         }
     }
-    uint color = 0u;
-    if (hit != 0u) {
+    if (hit==0u) break;
+    {
         float3 rgb = weights.x*vec3bits(rows[hit+3u].xyz)
                    + weights.y*vec3bits(rows[hit+4u].xyz)
                    + weights.z*vec3bits(rows[hit+5u].xyz);
 "# + Paint.shade() + r#"
-        uint3 bytesRGB = uint3(clamp(rgb,0.0f,1.0f)*255.0f);
-        color = 0xff000000u | (bytesRGB.x<<16u) | (bytesRGB.y<<8u) | bytesRGB.z;
+        if(peel==0u){
+            nearestId=pick; nearestFace=hit; nearest=best;
+            if(opacity>=1.0f){
+                uint3 col=uint3(saturate(rgb)*255.0f);
+                result[pixel]=uint4(0xff000000u|(col.x<<16u)|(col.y<<8u)|col.z,pick,depthBits(best),hit);
+                return;
+            }
+        }
+        rgb=saturate(rgb);
+        if(linearize) rgb=vb_from_srgb(rgb);
+        accum+=rgb*(remain*opacity);
+        remain*=1.0f-opacity;
+        previousFace=hit; previousZ=best;
+        if(remain<=0.0001f) break;
+        if(peel==63u){ result[pixel]=uint4(0u,0xffffffffu,0u,0u); return; }
     }
-    result[pixel] = uint4(color,pick,depthBits(best),hit);
+    }
+    uint color=0u;
+    if(nearestId!=0u) {
+        uint bg=rows[background+pixel/4u][pixel%4u];
+        float3 canvas=vb_rgba(bg).zyx;
+        if(linearize) canvas=vb_from_srgb(canvas);
+        accum+=canvas*remain;
+        if(linearize) accum=vb_srgb(accum);
+        uint3 col=uint3(saturate(accum)*255.0f+0.5f);
+        color=0xff000000u|(col.x<<16u)|(col.y<<8u)|col.z;
+    }
+    result[pixel]=uint4(color,nearestId,depthBits(nearest),nearestFace);
 }
 "#;
 }

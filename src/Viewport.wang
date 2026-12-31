@@ -2,6 +2,7 @@
 // picking, visible selection outlines and the BGRA upload on both backends.
 import "Core.wang" as Core;
 import "RasterBins.wang" as Bins;
+import "RasterLayers.wang" as Layers;
 import "ShotFrustum.wang" as Clip;
 import "Cel.wang" as Cel;
 import "CelInk.wang" as Ink;
@@ -305,12 +306,12 @@ class Shadow {
 // so the normal accumulation order matches Render.crease_corner_normals.
 // Memory scales with the largest part, never frame count or number of actors.
 pub class Raster {
-    batch:Bins.Batch;
+    batch:Bins.Batch; translucent:Layers.Layers;
     shot:Clip.Frustum;
     mask_start:int32; mask_end:int32; materials:List<Realtime.Factors>; shader:Realtime.Shader;
     pub fn mask(start:int32,end:int32) { self.mask_start=start; self.mask_end=end; }
     pub fn includes(i:int32) -> bool { return self.mask_end<0 || (i>=self.mask_start && i<self.mask_end); }
-    fn prepare_light(cfg:Realtime.Setup) { self.shader=Realtime.shader(cfg); }
+    fn prepare_light(cfg:Realtime.Setup,layered:bool) { self.shader=Realtime.shader(cfg); self.shader.layered=layered; }
     fn material(m:Core.Mesh,index:int32) {
         while (self.materials.Len()<=index) { self.materials.Push(Realtime.factors(m)); }
         const f=self.materials.Get(index);
@@ -392,7 +393,7 @@ pub class Raster {
 }
 pub fn raster() -> Raster {
     const view=new_view(); view.grid=false;
-    return new Raster {batch:Bins.batch(),shot:Clip.frustum(),paint_index:-1,heat:List.New(),points:List.New(),faces:List.New(),colors:List.New(),head:List.New(),next:List.New(),normal:Core.v3(0,0,0),
+    return new Raster {batch:Bins.batch(),translucent:Layers.layers(),shot:Clip.frustum(),paint_index:-1,heat:List.New(),points:List.New(),faces:List.New(),colors:List.New(),head:List.New(),next:List.New(),normal:Core.v3(0,0,0),
         mask_start:0,mask_end: -1,materials:List.New(),shader:Realtime.shader(Realtime.default_setup()),
         a:Core.v3(0,0,0),b:Core.v3(0,0,0),c:Core.v3(0,0,0),
         shadow:new Shadow {w:0,h:0,buf:Bytes.New(0),tmp:Bytes.New(0)},view:view,p:optics(lens(),16,16),
@@ -831,11 +832,13 @@ pub class Frame {
                 const second=f.points.Get(f.start+i-1); const last=f.points.Get(f.start+i);
                 if (s.batch.active && s.batch.atlas.current!=0) { s.batch.atlas.clipped(first,second,last); }
                 if (s.batch.active) { s.batch.push_face(first.point,second.point,last.point,first.color,second.color,last.color,id); }
+                else if (s.translucent.opacity<1) { s.translucent.push(first.point,second.point,last.point,first.color,second.color,last.color,id); }
                 else { self.triangle(first.point,second.point,last.point,first.color,second.color,last.color,id,wire,ratio); }
             }
             return;
         }
         if (s.batch.active) { s.batch.push_face(a,b,c,ca,cb,cc,id); }
+        else if (s.translucent.opacity<1) { s.translucent.push(a,b,c,ca,cb,cc,id); }
         else { self.triangle(a,b,c,ca,cb,cc,id,wire,ratio); }
     }
 
@@ -846,6 +849,7 @@ pub class Frame {
         for i in 0..n {
             const p=Ptr.Add(result,16*i); const id=Ptr.LoadI32(Ptr.Add(p,4));
             if (id==0) { continue; }
+            if (id<0) { s.batch.layer_limit(); return; }
             if (s.batch.lighting) { s.batch.count_light(Ptr.LoadI32(Ptr.Add(p,12)) as int32); }
             const z=Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,8)) as uint32);
             Ptr.StoreI32(Ptr.Add(self.pixels,i*4),Ptr.LoadI32(p));
@@ -878,12 +882,22 @@ pub class Frame {
             if (b.error!="") { return; }
         }
         if (volume) { s.batch.grid.reset(); }
-        if (pbr_mode) { s.prepare_light(cfg); }
+        const layered=pbr_mode && cfg.ok && s.paint_index<0;
+        s.translucent.begin(self.clip_x,self.clip_y,self.clip_w,self.clip_h,cfg.display);
+        if (pbr_mode) { s.prepare_light(cfg,layered); }
         const wire=view.mode=="wire"; const solid=view.mode=="solid" || wire;
         s.reset_state(parts.Len(),fast,ratio);
         s.size(self.w,self.h);
         if ((studio || (pbr_mode && cfg.shadows)) && p.sp>0.05 && p.look.shadows) {
-            for i in 0..parts.Len() { if (s.includes(i) && visible(view,i)) { s.cast_shadow(parts.Get(i),p); } }
+            for i in 0..parts.Len() {
+                if (!s.includes(i) || !visible(view,i)) { continue; }
+                if (pbr_mode) {
+                    s.material(parts.Get(i),i);
+                    const caster=s.materials.Get(i);
+                    if ((caster.alpha_mode=="cutout" && caster.alpha<caster.alpha_cutoff) || (caster.alpha_mode=="blend" && caster.alpha<=0)) { continue; }
+                }
+                s.cast_shadow(parts.Get(i),p);
+            }
             const radius=Math.Max(2.0,self.h as float64/165.0) as int32;
             s.shadow.blur(radius); s.shadow.blur(radius);
         }
@@ -899,6 +913,11 @@ pub class Frame {
             if (pbr_mode && pf.alpha_mode=="cutout" && pf.alpha<pf.alpha_cutoff) { s.cull_one(); continue; }
             if (screen) { s.batch.surface(m); }
             if (painted) { s.batch.atlas.select(i,true); }
+            var opacity=1.0;
+            if (layered && pf.alpha_mode=="blend") { opacity=sat(pf.alpha); }
+            if (opacity<=0) { s.cull_one(); continue; }
+            if (layered && s.batch.active) { s.batch.alpha(opacity); }
+            else { s.translucent.alpha(opacity); }
             s.project_mesh(m,p,!fast);
             for t in 0..m.tcount() {
                 const k=t*3;
@@ -917,6 +936,7 @@ pub class Frame {
                 }
             }
         }
+        if (s.batch.active) { s.batch.backdrop(self.pixels,cfg.display); }
         if (volume && s.batch.error=="") {
             const b=s.batch;
             var center=Core.v3(p.cx,p.cy,p.cz);
@@ -931,7 +951,10 @@ pub class Frame {
             if (end<0) { return; }
         }
         if (screen) { s.batch.screen(p.sx,p.sy,p.inv_dist/p.scale,cfg.reflections,cfg.bounce,cfg.display); }
-        if (!s.batch.active) { self.finish_view(parts,view,ratio,fast,s); }
+        if (!s.batch.active) {
+            s.translucent.resolve(self.pixels,self.ids,self.depth,self.w);
+            self.finish_view(parts,view,ratio,fast,s);
+        }
     }
 
     fn fill_px(x:int32,y:int32,r:int64,g:int64,b:int64) {
