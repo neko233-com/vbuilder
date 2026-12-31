@@ -94,6 +94,10 @@ Studio sends the same projected triangles used by the software viewport into a b
 
 A second dispatch mode deforms one vertex per lane, using three affine rows per joint and up to four indexed weights. Rebinding or applying a painted skin invalidates the cached basis and weight packet. Active morphs recompute from rest every frame. Joint palettes, CPU fallback, exports and immutable samples use the same sampler. The desktop reads positions back before projection; this is not a zero-copy pipeline.
 
+## Machined edges and fittings
+
+`panel_profile` intersects adjacent offset lines to keep the inset constant along sloped edges. It closes the ends with planar caps or joins the last profile station to the first for an open frame. `ring_profile` uses the same section sweep around a circle. Both retain sharp changes in the section, check for crossing edges, and parameterize the UV strip by perimeter and profile distance. Rotate and translate the result to place it.
+
 ## Material styles and preview shading
 
 BlackEngine delivery uses `wang-gltf` to read the final GLB after batching. `delivery surfaces` quantizes a separate set of engine factors and retains authored controls alongside them. A mesh name or material label need not be unique.

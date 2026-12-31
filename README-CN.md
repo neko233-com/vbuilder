@@ -1,5 +1,7 @@
 # vbuilder
 
+用 `panel_profile` 和 `ring_profile` 建立带倒角、沉槽与通孔的[分层外壳和金属环](docs/cli.md)，两者都生成 UV。
+
 运行 `vbuilder-cli delivery surfaces MODEL.glb --json`，从交付文件提取 [BlackEngine-PBR 材质与图元绑定](docs/delivery.md#blackengine-材质交接)。
 
 同一套绑定可同时保留 PBR 和[逐部件风格化材质](docs/material-graph.md)。例如 `material("steel", npr_style="ink")` 保留金属参数，在 Cel 视口显示排线。还可选赛璐璐 `cel`、平涂 `flat` 和网点 `halftone`。

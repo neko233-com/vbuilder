@@ -1,5 +1,13 @@
 # vbuilder CLI Reference
 
+For machined panels and fittings, save the following as `build/trim.vbuilder` and run `vbuilder-cli verify build/trim.vbuilder --scene --json`.
+
+```vbuilder
+units("mm")
+part "case" = panel_profile([(0,0),(24,0),(24,18),(0,18)],[(1,0),(0,1),(0,5),(1,6),(3,6),(4,5),(4,4)])
+part "bezel" = ring_profile([(4,0),(6,0),(6,1),(5.5,1.5),(4,1.5)],64) |> translate(12,9,4)
+```
+
 Run `vbuilder-cli delivery surfaces MODEL.glb --json` for [BlackEngine-PBR delivery](delivery.md#blackengine-材质交接). It reads the material table and primitive bindings from a static or skinned GLB. Check `ok` before passing the result to `LoadConfig`. Invalid factors or indices return `E_SURFACE`.
 
 Use `verify` to check a [multires](spec.md#multiresolution-sculpting) sculpt script. Use `agent apply` with a [mesh.multires plan](agent.md#multiresolution-sculpting) to keep the finer levels editable or project selected vertices onto a reference mesh.
