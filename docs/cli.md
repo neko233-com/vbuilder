@@ -104,6 +104,7 @@ agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
 agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
 agent devices --json  # CPU availability, compatible GPU adapters and preferred index
 agent look FILE --look FILE.json (--dry-run | -o NEW.png)
+# In the look JSON, set frame_fill to 0.91 to centre the silhouette with a 9% total margin on its limiting axis.
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
 agent export-uv|export-static FILE -o NEW.glb
 assets index|find PROJECT [--type TYPE --name TEXT --source TEXT --tag TAG --state used|unused|missing|invalid --id ID --uses ID --used-by ID --offset N --limit N --thumbnail NEW.png]

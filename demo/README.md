@@ -27,6 +27,18 @@ if ($LASTEXITCODE) { throw 'Bake failed' }
 & $cli anim check build/compass.glb --json
 ```
 
+# Meridian Court
+
+<img src="screenshots/meridian.jpg" width="736" alt="Armillary sphere above the colonnade of Meridian Court">
+
+The [24-part armillary](../examples/levels/armillary.vbuilder) uses the same [model checks](../skills/skill-character-3d/SKILL.md) as the compass. The [layout](../examples/levels/meridian.json) assembles the gallery, inlaid floors, rails and twin staircases. Adding the fixture yields 1,301 closed parts. Both stairways join the same walk network of 26 nodes and 33 links. The level export carries 1,031 collision boxes and 14 doorways.
+
+Follow the [assembly and GLB export commands](../docs/game-assets.md#fixtures), then run this command from the repository root for a new PNG. The image above is a JPEG of that render on Apple M4 Metal at 1,104 × 768, with 20 samples per pixel and three bounces.
+
+```powershell
+& $cli agent look build/court.vbuilder --look examples/levels/meridian.look.json -o build/court.png --json
+```
+
 # Lune · Star Atlas
 
 **Art direction on hold.** These are historical regression fixtures, not an approved likeness or release candidate. [First-frame review policy](../docs/art-review.md).

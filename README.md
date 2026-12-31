@@ -14,6 +14,12 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 
 [Re-time the compass](examples/characters/astrolabe.shot.timeline.json) in a 30 fps shot. Open it quickly, hold north, then play the lid movement backwards. [Project takes](docs/scene-timeline.md#project-takes) keep the original 24 fps animation editable.
 
+## Meridian Court · A two-storey playable space
+
+<a href="demo/README.md#meridian-court"><img src="demo/screenshots/meridian.jpg" width="736" alt="Twin stairs flank a stone arcade. An armillary sphere stands on the inlaid upper terrace."></a>
+
+Follow either staircase to the [armillary sphere](examples/levels/armillary.vbuilder). Load the [layout](examples/levels/meridian.json) in Level design and [place the fixture](docs/game-assets.md#fixtures) at the centre of the upper gallery. The [Metal render](examples/levels/meridian.look.json) fills 91% of the frame height. Export the same scene with collision boxes, doorways and a connected walk graph.
+
 | Task | Workflow |
 | --- | --- |
 | Shade assets | [Group material nodes](docs/material-graph.md#groups), reuse finishes with instance values and bake PBR factors or textures. |

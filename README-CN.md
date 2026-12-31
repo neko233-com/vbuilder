@@ -12,6 +12,12 @@
 
 [30 帧镜头](examples/characters/astrolabe.shot.timeline.json)引用同一份 24 帧[工程动作](docs/scene-timeline.md#project-takes)，加速开盖、指北，再倒放合盖。原动画仍可单独编辑。
 
+## 子午庭院 · 双层可通行关卡
+
+<a href="demo/README.md#meridian-court"><img src="demo/screenshots/meridian.jpg" width="736" alt="双侧楼梯环抱石砌拱廊，浑天仪立在上层镶花露台中央"></a>
+
+沿任意一侧楼梯登上露台，走到[浑天仪](examples/levels/armillary.vbuilder)前。在地编中加载[布局](examples/levels/meridian.json)，按[拼装步骤](docs/game-assets.md#fixtures)将它放在上层中央。[Metal 渲染配方](examples/levels/meridian.look.json)让建筑占画面高度的 91%。同一场景可导出碰撞盒、门洞和连通的通行图。
+
 | 制作环节 | 操作入口 |
 | --- | --- |
 | 材质编辑 | [节点组](docs/material-graph.md#groups)可复用于多件装备和建筑构件，按实例设置颜色、磨损并烘焙贴图。 |

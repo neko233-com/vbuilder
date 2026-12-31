@@ -5,6 +5,8 @@
 [Gas fields](agent.md#smoke-and-fire) are computed during explicit authoring or delivery. Pipe evaluation replays a selected sample as a frozen mesh. This keeps device availability independent of script replay.
 
 [Geometry fields](agent.md#geometry-fields) read immutable positions and area-weighted normals. A small register graph updates at most four vector states per point simultaneously. Replaying a baked snapshot requires no compute device or cached animation state.
+
+Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 
 [USDA layer resolution](exchange-import.md#static-usda-layers) stays in the asset loader. A script can edit a frozen copy without resolving file dependencies during evaluation.
