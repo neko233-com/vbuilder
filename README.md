@@ -4,6 +4,14 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
 
+## Star Atlas · A navigator’s pocket compass
+
+<a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="Open brass pocket compass with a pierced lid, turquoise dial and red needle, rendered in vbuilder on Metal" width="560"></a>
+
+Open the [editable project](examples/characters/astrolabe.vproject) in Motion. The lid swings open in one second and the needle settles north over the next two. The [modeling skill](skills/skill-character-3d/SKILL.md) checks the 41 source parts. An [Agent plan](examples/characters/astrolabe.plan.json) binds the case, lid and pointer and keys the motion.
+
+[Animated GLB](demo/models/astrolabe.glb) · [Geometry](examples/characters/astrolabe.vbuilder) · [GPU lighting](examples/characters/astrolabe.look.json) · [Rebuild and verify](demo/README.md#star-atlas)
+
 | Task | Workflow |
 | --- | --- |
 | Shade assets | [Group material nodes](docs/material-graph.md#groups), reuse finishes with instance values and bake PBR factors or textures. |
@@ -42,7 +50,7 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 **[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. Enable **Short edges** or set Agent `mesh.dyntopo` → `collapse_ratio: 0.35` for local contraction, or **Paired edges** with mirroring. Create voxel and quad copies with `model.remesh`. UV seams, skin and morphs are carried through edits.
 
-**[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches, a 21-node procedural material graph editor and paintable skin weights. In **Render** choose Auto, CPU or GPU. Both backends support [perspective and thin-lens focus](examples/lens.look.json). The GPU runs tracing, guided denoising, bloom and display grading up to 4K UHD within the scene budget. List compatible hardware with `vbuilder-cli agent devices --json`. Windows uses D3D11 compute; the new macOS arm64 Metal backend awaits hardware validation. Use **Nodes → Bake PBR** or [`material.bake_pbr`](docs/agent.md#bake-graph-factors) to bake connected Principled/PBR graph outputs (single sample, multi-sample or UV grid) into materials and GLB/KHR extensions.
+**[Curves, sculpting, weights, material nodes and rendering](docs/studio.md)** are built in, not third-party plug-in loaders. Open `vbuilder examples/curve_studio.vbuilder --workspace render` or [trace the same mesh headlessly](docs/agent.md#look-and-brush) with `agent look`. The native tools include cable braiding, arc-length arrays, NURBS patches, a 21-node procedural material graph editor and paintable skin weights. In **Render** choose Auto, CPU or GPU. Both backends support [perspective and thin-lens focus](examples/lens.look.json). The GPU runs tracing, guided denoising, bloom and display grading up to 4K UHD within the scene budget. List compatible hardware with `vbuilder-cli agent devices --json`. The compass preview above used Metal compute on an Apple M4. The Windows D3D11 compute path still needs a hardware check for this scene. Use **Nodes → Bake PBR** or [`material.bake_pbr`](docs/agent.md#bake-graph-factors) to bake connected Principled/PBR graph outputs (single sample, multi-sample or UV grid) into materials and GLB/KHR extensions.
 
 [Surface mapping and numeric QA](docs/surface.md): transfer skin, shape offsets and UVs between
 different meshes. Check unedited vertices, deformation and clearance over a take without rendering.
@@ -78,7 +86,7 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 **Lune / Star Atlas** is the permanent full-size demo. [Animated GLB](demo/models/lune.glb) · [Editable scene](examples/characters/lune.vbuilder) · [Character guide](docs/lune.md) · [Modeling skill](skills/anime-character/SKILL.md).
 74 UV-mapped layers, 56,420 triangles, 25 joints, 128 baked clips. Use `--preset chibi` only to open the optional miniature.
 
-All embedded model and desktop images below are freshly rendered from the latest `CWANG=0` AOT bake of `demo/models/lune.glb`, `demo/models/hero-champion.glb` and `examples/level_blockout.vbuilder`, plus live Metal captures of the current `build/bin/vbuilder`; the historical fixtures in `demo/README.md` remain for regression only.
+The older Lune, Hero and level images document earlier builds. See the [demo catalog](demo/README.md) for their sources.
 
 Copy [skill-character-3d](skills/skill-character-3d/SKILL.md) into your project's `.agents/skills/` for [headless iteration](skills/skill-character-3d/references/loop.md). The default output is a compact report. A human can watch the same project in the optional editor while the agent checks and commits CLI patches.
 

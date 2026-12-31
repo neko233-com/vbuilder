@@ -2,6 +2,14 @@
 
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
+## 星图 · 领航员的随身星盘
+
+<a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>
+
+在「动画」工作区打开[可编辑工程](examples/characters/astrolabe.vproject)，表盖在第一秒展开，指针随后回摆两秒，停在正北。[角色建模技能](skills/skill-character-3d/SKILL.md)检查了 41 个源部件，[Agent 计划](examples/characters/astrolabe.plan.json)负责绑定表壳、表盖和指针并写入关键帧。
+
+[动画 GLB](demo/models/astrolabe.glb) · [参数化模型](examples/characters/astrolabe.vbuilder) · [GPU 布光](examples/characters/astrolabe.look.json) · [复现与校验](demo/README.md#star-atlas)
+
 | 制作环节 | 操作入口 |
 | --- | --- |
 | 材质编辑 | [节点组](docs/material-graph.md#groups)可复用于多件装备和建筑构件，按实例设置颜色、磨损并烘焙贴图。 |
@@ -40,7 +48,7 @@
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。可启用「折叠短边」或镜像下「成对折叠」，也可以生成独立体素、四边面副本（`model.remesh`）。
 
-**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面、21 节点程序化材质图编辑器和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。「渲染」可选自动、CPU 或 GPU。两种后端均支持[透视镜头与景深](examples/lens.look.json)。GPU 可完成路径追踪、引导降噪、辉光和色调映射，支持预算内的 4K UHD；用 `vbuilder-cli agent devices --json` 查看可用显卡。Windows 使用 D3D11 计算，macOS arm64 新增 Metal 计算路径，待 Mac 真机验证。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把已连接的 Principled/PBR 节点输出（单采样、多样本或 UV 网格平均）写入材质，并导出到 GLB 与 KHR 扩展。
+**[曲线、雕刻、权重、节点、渲染](docs/studio.md)**：`vbuilder examples/curve_studio.vbuilder --workspace render`。内置编织线缆、沿曲线阵列、NURBS 曲面、21 节点程序化材质图编辑器和蒙皮笔刷，不需要安装第三方插件。[Agent 也可以直接出图](docs/agent.md#look-and-brush)。「渲染」可选自动、CPU 或 GPU。两种后端均支持[透视镜头与景深](examples/lens.look.json)。GPU 可完成路径追踪、引导降噪、辉光和色调映射，支持预算内的 4K UHD；用 `vbuilder-cli agent devices --json` 查看可用显卡。上方星盘用 Apple M4 的 Metal 计算渲染。Windows 的 D3D11 计算路径仍需用该场景做真机验证。在「节点 → 写入 PBR」或通过 [`material.bake_pbr`](docs/agent.md#bake-graph-factors) 可把已连接的 Principled/PBR 节点输出（单采样、多样本或 UV 网格平均）写入材质，并导出到 GLB 与 KHR 扩展。
 
 **[跨网格转移与数值验收](docs/surface.md)**：`agent map` 先核对三角面与重心坐标，再转移权重、形态偏移和 UV。可按帧检查受保护表面、边长与面积变化、顶点间隙，无需出图。
 
@@ -68,7 +76,7 @@
 
 ![露弥：从 GLB 回读的待机近景、全身与行走背面](demo/screenshots/lune.jpg)
 
-下方嵌入的全部模型与桌面图片均由最新 `CWANG=0` 纯 AOT 构建的 `demo/models/lune.glb`、`demo/models/hero-champion.glb`、`examples/level_blockout.vbuilder` 重新烘焙渲染，以及当前 `build/bin/vbuilder` 的真实 Metal 桌面捕获生成；`demo/README.md` 中的旧图仅作回归夹具。
+下方的露弥、勇者与地编截图记录了早期版本，来源见[演示目录](demo/README.md)。
 
 官方演示固定为成年长身角色 **露弥 · 星图**。[动画 GLB](demo/models/lune.glb) · [分层源场景](examples/characters/lune.vbuilder) · [角色档案与复现](docs/lune.md) · [建模 Skill](skills/anime-character/SKILL.md)。
 74 个带 UV 的编辑层、56,420 个三角形、25 个关节、128 段烘焙动作。Q 版仅通过 `--preset chibi` 或手动选择打开。

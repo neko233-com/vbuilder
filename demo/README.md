@@ -1,3 +1,32 @@
+# Star Atlas
+
+[Animated compass](models/astrolabe.glb) · [Open in Motion](../examples/characters/astrolabe.vproject) · [Source](../examples/characters/astrolabe.vbuilder) · [Skill](../skills/skill-character-3d/SKILL.md)
+
+<img src="screenshots/astrolabe.jpg" width="480" alt="Openwork lid and compass rose at frame 24">
+
+This original equipment study uses the navigator’s brass and sea-green palette. The image shows the source rest pose, also reached at frame 24. The [GPU recipe](../examples/characters/astrolabe.look.json) sets the studio light and lens. The GLB carries the geometry, materials, skin and three-second `find_north` clip. Viewers supply their own lighting.
+
+The scene uses millimetres. The case origin is the centre of the dial in XY. The suspension bow is at the case bone tail (0, −66, 2). The lid rotates about +X through (0, 50, 19.5), and the needle turns about +Z. Closing the lid leaves a 0.94 mm axial gap between the two central jewels. This measurement covers those two parts only.
+
+The source has 41 closed parts and 32,288 triangles. GLB verification checked 48,963 vertices at each of 73 frames. Peak position error was below 0.000000012 m. To reproduce from the repository root, use new output names under `build/`.
+
+```powershell
+$env:CWANG = 0
+$w = & ./scripts/resolve-wang.ps1
+$cli = './build/bin/vbuilder-cli'
+$src = 'examples/characters/astrolabe'
+& ./skills/skill-character-3d/scripts/loop.ps1 "$src.vbuilder" -Binary $cli -WangExe $w
+& $cli project check "$src.vproject" --json
+& $cli agent look "$src.vbuilder" --look "$src.look.json" -o build/compass.png --json
+$trial = & $cli agent apply "$src.vbuilder" --plan "$src.plan.json" --dry-run --json | ConvertFrom-Json
+if (!$trial.ok) { throw $trial.message }
+& $cli agent apply "$src.vbuilder" --plan "$src.plan.json" --expect-plan $trial.result.plan_sha256 -o build/Compass.vproject --json
+if ($LASTEXITCODE) { throw 'Rig creation failed' }
+& $cli agent bake build/Compass.vproject -o build/compass.glb --json
+if ($LASTEXITCODE) { throw 'Bake failed' }
+& $cli anim check build/compass.glb --json
+```
+
 # Lune · Star Atlas
 
 **Art direction on hold.** These are historical regression fixtures, not an approved likeness or release candidate. [First-frame review policy](../docs/art-review.md).
