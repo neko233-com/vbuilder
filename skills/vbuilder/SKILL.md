@@ -27,6 +27,8 @@ For `timeline scene export`, repeat `--paint-size 256` and compare `actors[].seg
 
 For reviewed shots run `agent export-cast SHOT.timeline.json --expect-source SHA -o NEW.cast.json --json` locally. Supply `revision_sha256` from the reviewed `agent scene` or linked `agent viewport`. On `E_STALE`, inspect the changed inputs before exporting again.
 
+Keep `output_sha256` with the sender's receipt. Run `agent verify-cast FILE.cast.json --manifest-sha256 SHA --json` in the receiving directory. Check `samples_checked` against the inclusive frame count and `streams_checked` against the exported stream count.
+
 For preview, set `viewport_pbr.paint_size` to the same integer. Verify `paint_parts`, `paint_triangles`, and the mask on a moving close-up. Report any CPU fallback explicitly.
 Use Sculpt → Texture paint on a saved rest mesh. Save the plan for Agent replay against that exact project revision, then export the new project.
 

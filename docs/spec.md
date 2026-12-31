@@ -205,6 +205,8 @@ For Agent `bake`, `export-static` and `export-uv`, optional integer `paint_size`
 
 Local `agent export-cast` requires `path`, `expect_source` and `out`. Optional `paint_size` is integer 32–1024. The cast file includes `revision_sha256` for the resolved inputs. The response adds `manifest_sha256` over the published bytes, also available as `output_sha256` on the Agent envelope.
 
+Read-only `agent verify-cast` requires `path` and `manifest_sha256`. It reports `streams_checked`, `actor_streams`, `samples_checked`, `manifest_sha256` and the optional original `revision_sha256`. An invalid delivery fails with `E_ASSERT`.
+
 ## Read-only Blender projects
 
 `cli.mesh_imports` lists `blend`, `blend1`, `glb`, `obj`, `stl`, `ply`. Neither Blender extension is a mesh export or script.

@@ -130,6 +130,8 @@ In MCP call `agent` with `{"action":"scene","path":"examples/characters/astrolab
 
 `export-cast` requires the local CLI and a new output stem. Use the linked scene or viewport `revision_sha256`, including referenced projects and motion, to authorize exactly the reviewed input. The optional `--paint-size 256` embeds [painted actor textures](#painted-delivery). Verify `output_sha256` against the manifest and each GLB against its own digest. `E_STALE` means inputs changed since inspection. Review the new state before retrying. Preview-only constraints and rigid plans must be baked into a saved scene first.
 
+Use read-only `agent verify-cast` or MCP `agent` with `{"action":"verify-cast","path":"patrol.cast.json","manifest_sha256":"<sender output_sha256>"}` to [check the copy](scene-timeline.md#receiving-a-cast) on another machine.
+
 - Check `playback.frames` for visible objects, attachments, array instances, camera binding and cuts. Use `tolerance_m` for the maximum jump on a sampled prop handoff. It defaults to 0.001 author units converted to metres. For all handoffs request every frame.
 - Inspect `actors` for active windows and available equipment and costume segments. Intersect segments with each actor's window. Specify an actor active throughout the requested range and a bone together to observe world transforms. Positions use `unit` and rotations use XYZ degrees.
 - Pass a [constraint graph](scene-constraints.md) as `--plan` or inline `plan`. Compare `world.frames` against the same observation without a graph. With constraints, `playback` describes the authored input. Graph conflicts and cycles fail the request.

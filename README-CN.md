@@ -26,6 +26,8 @@
 
 [Agent 导出](docs/agent.md#inspect-a-shot)可复用预览返回的 `revision_sha256`。角色、庭院或镜头有变更时，先重新检查场景。
 
+拷贝到引擎项目后，可独立[验收交付目录](docs/scene-timeline.md#receiving-a-cast)，核对文件、装备分段和相机切点。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

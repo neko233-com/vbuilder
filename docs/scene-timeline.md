@@ -273,6 +273,16 @@ Enable **Paint slots** before **Export cast** or add `--paint-size 256` on the C
 
 For automation, use [agent export-cast](agent.md#inspect-a-shot) with the reviewed scene revision. Compare `revision_sha256` in the manifest to that review. The root file's `source_sha256` alone cannot detect a changed actor or prop.
 
+### Receiving a cast
+
+Keep the `output_sha256` from the sender's Agent receipt or `manifest_sha256` from the timeline export response. Copy the manifest and GLBs together without renaming them. Run the following in the receiving directory with the original digest.
+
+```powershell
+& $cli agent verify-cast patrol.cast.json --manifest-sha256 $receipt.output_sha256 --json
+```
+
+This checks the manifest bytes (up to 64 MiB), consecutive frame numbers, camera cuts, actor windows, equipment coverage, prop indices and stream totals. Every sibling GLB must have a matching filename, glTF 2 header, declared length and SHA-256. No source projects are required. This check establishes transfer integrity. Engine import and playback need their own tests.
+
 ### Camera GLB
 
 When any sample has an active camera, **Export cast** writes `STEM-cameras.glb` and adds `camera_stream` to the manifest. It counts towards `streams`. `actor_streams` counts only the actor segments. Shots with no active camera emit no camera file.

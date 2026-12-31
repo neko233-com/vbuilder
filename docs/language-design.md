@@ -8,6 +8,8 @@ For linked actors the exporter samples the original project before socket alignm
 
 The cast revision covers scene text, references, actor and prop revisions and resolved motion. A local Agent export must name this revision. The writer checks the motion store again before making the manifest visible.
 
+Receipt verification reads only the manifest and sibling GLBs named by the writer's stem convention. It checks the sender's digest before parsing and shares camera cut reconstruction with the exporter.
+
 The viewport caches the same atlas in bind space by project revision and part offset. Clipping carries original triangle barycentric coordinates. The GPU applies reciprocal-depth interpolation to the reconstructed UVs, filters sRGB maps in linear space and tests alpha before committing a depth or object ID. The cutout test also runs on isolated selection masks.
 
 The host builds or refits a world-space BVH on the CPU from the posed, filtered meshes before camera culling. A GPU pass estimates six directional irradiance lobes at each probe from first-hit diffuse and emissive energy and sky visibility. The screen pass interpolates signed lobes against surface normals and integrates twelve fog samples from the visible surface toward the eye. The probe, raster and lit outputs occupy disjoint ranges. Exceeding a ray traversal budget rejects the GPU frame.
