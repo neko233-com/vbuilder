@@ -45,8 +45,11 @@ try {
                 if ($LASTEXITCODE) { throw "Branch installation failed: $fetch" }
             }
             Copy-Item -LiteralPath wang.toml -Destination $direct.FullName
+            # Supply exact direct branch identities so Wang can look up their
+            # installed slots without using --reachable on a tag.
+            [IO.File]::WriteAllText((Join-Path $direct 'wang.lock'),($locked -replace '^version = 2','version = 3'))
             $fetch=& $wang get $direct.FullName @tags 2>&1
-            if ($LASTEXITCODE) { throw "Tag installation failed: $fetch" }
+            if ($LASTEXITCODE) { throw "Direct dependency installation failed: $fetch" }
             $fresh=Get-Content -Raw -LiteralPath (Join-Path $direct 'wang.lock')
             if (($fresh -replace '^version = 3','version = 2').Replace([string][char]13,'') -cne $locked.Replace([string][char]13,'')) { throw 'Resolved dependency graph differs from wang.lock' }
             # Wang records a typed selector on every verified checkout.

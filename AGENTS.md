@@ -2,6 +2,7 @@
 
 ## Mission
 
+- 产品方向是将游戏 3D 制作工作流内置于 vbuilder，以 BlackEngine 为首要运行时，把模型、骨骼、动作、材质、装备、场景与关卡交付串起来。PBR 和 NPR 是同一份可编辑资产的两种渲染需求，包含卡通和其他风格化着色。通用编解码、格式解析与设备能力优先完善并复用 Wang 库。制作和运行逻辑使用 Wang，禁止引入 bpy 或依赖外部 DCC 才能完成编辑。允许使用真实 DCC 检查导出文件。对标清单作为回归参考，按实际生产工作流验收。
 - 产品优先级：游戏角色（建模、绑定、动画与装备）、模块化建筑、关卡地编及其引擎交付。优先接通同一份可编辑场景的桌面、Agent 与导出流程；视口与渲染优先使用 GPU。区分 GPU 计算、窗口显示与 CPU 回退，不以功能清单百分比替代游戏制作可用性。
 
 `vbuilder` is 100% pure Wang and **CLI-first**: pure AOT headless 3D modeling CLI, project workflow (`project init|check|build`), MCP stdio server, LSP server (`fmt`/`symbols`/`lsp` subcommands), plus a native 3D editor GUI (included by default, omit with `-CliOnly`) built on `wang-gui` native `open_native_window` (macOS Metal / Windows Direct3D 12; GUI is always pure AOT, CLI defaults to pure AOT unless `-Plugins` hybrid is explicitly requested). Its self-maintained scripting

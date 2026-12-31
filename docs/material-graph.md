@@ -1,5 +1,9 @@
 # 材质节点图与卡通材质（MaterialGraph）
 
+静态和蒙皮 GLB 共用材质写入逻辑。金属度、粗糙度、透明模式、双面及发光使用 glTF 标准字段。发光强度、折射率、透射、体积、清漆、绒面、镜面反射、各向异性及虹彩使用对应的 KHR 扩展。未指定有限吸收距离时省略 `attenuationDistance`。着色分阶、脸部遮罩、头发高光和描边保留在 `materials[].extras.vbuilder_pbr` 中。
+
+`agent bake` 发布前用锁定的 [wang-gltf](https://github.com/neko233-com/wang-gltf) 回读材质分配、附加数据及扩展。烘焙的绘制贴图可能已经包含底色和发光倍率。引擎接入时以标准字段和贴图为准，避免重复相乘。自定义风格参数需要消费端着色器解释。普通 glTF 查看器仍可使用 PBR 基础材质。
+
 `MaterialGraph`（`vbuilder.material-graph/1`）用有向无环图描述可复用游戏材质：
 
 - [逐像素烘焙](texture-tools.md#udim)通过 `agent texture` 的 `graph` 或桌面节点面板输出单通道 PNG。只计算所选输出及其依赖，可使用分格图片、全局 UV、绘制遮罩与动画图集。单独生成的 PNG 需要显式绑定到材质。

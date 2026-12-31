@@ -59,6 +59,8 @@ Wang 1.1.0 的 `Ptr.Call*` 需要 1，`Sys.Gui*` 离屏表面需要 0。离屏�
 
 ### Windows 开发验证
 
+共享材质读取使用 `wang-gltf`。依赖锁保留审核过的完整提交；冷缓存安装在临时工程中先按分支恢复精确提交，再使用同一份锁解析标签和直接分支依赖。正式工程的锁不得随分支更新漂移。
+
 手动运行 [Windows x64 工作流](../.github/workflows/windows-native.yml) 会从同一提交交叉编译纯 AOT CLI 和桌面程序，校验散列后在 Windows x64 上执行。验证项包括桌面版本入口、LSP 子进程、6 个 Shader Model 5 内核编译、露弥动画导出和角色转头时的着色变化。中间文件保存一天，不产生安装包。
 
 托管实例只有 Microsoft Basic Render Driver 时，严格 GPU 请求必须失败。此时角色测试显式选 CPU，内核编译通过也不能证明硬件执行。带硬件的 Windows 主机应执行 `pwsh -NoProfile -File scripts/test-character-shading.ps1 -Binary ./build/bin/vbuilder-cli.exe -Device gpu`，另行核对 D3D12 窗口、D3D11 计算和引擎回读。
