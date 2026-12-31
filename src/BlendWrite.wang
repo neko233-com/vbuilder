@@ -1,0 +1,272 @@
+// Materialize evaluated meshes inside an explicit trusted Blender template.
+// SDNA offsets come from that file. All output references are synthetic
+// file keys, never process pointers. Retain the existing scene and workspace.
+import Binary;
+import BinaryFloat;
+import "Core.wang" as C;
+import "BlendFile.wang" as File;
+import "BlendCatalog.wang" as Catalog;
+import "BlendMesh.wang" as Mesh;
+import "ComponentGraph.wang" as Graph;
+import "MovieFile.wang" as Disk;
+import "FsUtil.wang" as Files;
+
+const BASE:int64=17592186044416;
+const LIMIT:int32=67108864;
+
+fn address(at:int32) -> int64 {
+    if (at==0) { return 0; }
+    return BASE+(at as int64)*16;
+}
+fn matches(a:float64,b:float64) -> bool { return Math.Abs(a-b)<=0.000001*Math.Max(1,Math.Abs(a)); }
+fn bounded(x:float64) -> bool { return x==x && Math.Abs(x)<=1000000000.0; }
+
+class Writer {
+    a:File.Archive; buf:bytes; pos:int32; error:string; types:Map<string,int32>;
+    fn field(at:int32,key:string,n:int32) -> int32 {
+        if (!self.a.offsets.Has(key) || self.a.field_width(key)<n) {
+            self.error="incompatible template field "+key; return 0;
+        }
+        return at+self.a.offsets.Get(key);
+    }
+    fn block(code:string,kind:string,n:int32,width:int32) -> int32 {
+        const p=self.pos;
+        var dna=0; var size=width;
+        if (kind!="") { dna=self.types.Get(kind); size=self.a.stride(kind)*n; }
+        const id=code.AsBytes();
+        Binary.copy(self.buf,p,id,0,id.Len());
+        Binary.write_le(self.buf,p+4,4,dna);
+        Binary.write_le(self.buf,p+8,8,address(p+32));
+        Binary.write_le(self.buf,p+16,8,size);
+        Binary.write_le(self.buf,p+24,8,n);
+        self.pos+=32+size;
+        return p+32;
+    }
+    fn raw(n:int32) -> int32 { return self.block("DATA","",1,n); }
+    fn ref(at:int32,key:string,value:int32) {
+        Binary.write_le(self.buf,self.field(at,key,8),8,address(value));
+    }
+    fn number(at:int32,key:string,n:int32,value:int32) {
+        Binary.write_le(self.buf,self.field(at,key,n),n,value);
+    }
+    fn scalar(p:int32,v:float64) { BinaryFloat.write_float32_le(self.buf,p,v as float32); }
+    fn identity(at:int32,key:string) {
+        const p=self.field(at,key,64);
+        for i in 0..4 { self.scalar(p+20*i,1); }
+    }
+    fn unit(at:int32,key:string) {
+        const p=self.field(at,key,12);
+        for i in 0..3 { self.scalar(p+i*4,1); }
+    }
+    fn id(code:string,kind:string,name:string) -> int32 {
+        const p=self.block(code,kind,1,0);
+        const label=(code+name).AsBytes();
+        Binary.copy(self.buf,self.field(p,"ID.name",label.Len()+1),label,0,label.Len());
+        self.number(p,"ID.us",4,1);
+        return p;
+    }
+    fn string_data(text:string) -> int32 {
+        const s=text.AsBytes(); const p=self.raw(s.Len()+1);
+        Binary.copy(self.buf,p,s,0,s.Len()); return p;
+    }
+    fn attr(row:int32,name:string,dtype:int32,domain:int32,count:int32,width:int32) -> int32 {
+        self.ref(row,"Attribute.name",self.string_data(name));
+        self.number(row,"Attribute.data_type",2,dtype);
+        self.number(row,"Attribute.domain",1,domain);
+        self.number(row,"Attribute.storage_type",1,0);
+        const buffer=self.raw(count*width);
+        const arr=self.block("DATA","AttributeArray",1,0);
+        self.ref(row,"Attribute.data",arr);
+        self.ref(arr,"AttributeArray.data",buffer);
+        self.number(arr,"AttributeArray.size",8,count);
+        return buffer;
+    }
+    fn material(m:C.Mesh,name:string) -> int32 {
+        const p=self.id("MA","Material",name);
+        self.scalar(self.field(p,"Material.r",4),m.r);
+        self.scalar(self.field(p,"Material.g",4),m.g);
+        self.scalar(self.field(p,"Material.b",4),m.b);
+        self.scalar(self.field(p,"Material.alpha",4),1);
+        self.scalar(self.field(p,"Material.roughness",4),m.roughness);
+        self.scalar(self.field(p,"Material.metallic",4),m.metallic);
+        return p;
+    }
+    fn mesh(m:C.Mesh,name:string,scale:float64,mat:int32) -> int32 {
+        const edges=Graph.graph(m);
+        const nv=m.vcount(); const nt=m.tcount(); const nc=nt*3; const ne=edges.a.Len();
+        const me=self.id("ME","Mesh",name);
+        self.number(me,"Mesh.totvert",4,nv); self.number(me,"Mesh.totedge",4,ne);
+        self.number(me,"Mesh.totpoly",4,nt); self.number(me,"Mesh.totloop",4,nc);
+        self.number(me,"Mesh.totcol",2,1);
+        self.unit(me,"Mesh.size");
+        const slots=self.raw(8); self.ref(me,"Mesh.mat",slots);
+        Binary.write_le(self.buf,slots,8,address(mat));
+        const offsets=self.raw(4*(nt+1));
+        self.ref(me,"Mesh.poly_offset_indices",offsets);
+        for i in 0..nt+1 { Binary.write_le(self.buf,offsets+4*i,4,i*3); }
+        var n=4; if (m.has_uv) { n=5; }
+        const store=self.field(me,"Mesh.attribute_storage",self.a.stride("AttributeStorage"));
+        const rows=self.block("DATA","Attribute",n,0); const step=self.a.stride("Attribute");
+        self.ref(store,"AttributeStorage.dna_attributes",rows);
+        self.number(store,"AttributeStorage.dna_attributes_num",4,n);
+        const pos=self.attr(rows,"position",7,0,nv,12);
+        const pair=self.attr(rows+step,".edge_verts",4,1,ne,8);
+        const cv=self.attr(rows+step*2,".corner_vert",3,3,nc,4);
+        const ce=self.attr(rows+step*3,".corner_edge",3,3,nc,4);
+        for i in 0..nv {
+            self.scalar(pos+12*i,m.x.Get(i)*scale);
+            self.scalar(pos+12*i+4,m.y.Get(i)*scale);
+            self.scalar(pos+12*i+8,m.z.Get(i)*scale);
+        }
+        for i in 0..ne {
+            Binary.write_le(self.buf,pair+i*8,4,edges.a.Get(i));
+            Binary.write_le(self.buf,pair+i*8+4,4,edges.b.Get(i));
+        }
+        for i in 0..nc {
+            Binary.write_le(self.buf,cv+i*4,4,m.tris.Get(i));
+            Binary.write_le(self.buf,ce+i*4,4,edges.sides.Get(i));
+        }
+        if (m.has_uv) {
+            const uv=self.attr(rows+step*4,"UVMap",6,3,nc,8);
+            self.ref(me,"Mesh.active_uv_map_attribute",self.string_data("UVMap"));
+            self.ref(me,"Mesh.default_uv_map_attribute",self.string_data("UVMap"));
+            for i in 0..nc { self.scalar(uv+8*i,m.uvu.Get(i)); self.scalar(uv+8*i+4,1.0-m.uvv.Get(i)); }
+        }
+        return me;
+    }
+    fn object(name:string,me:int32) -> int32 {
+        const ob=self.id("OB","Object",name);
+        self.number(ob,"Object.type",2,1);
+        self.number(ob,"Object.dt",1,4);
+        self.ref(ob,"Object.data",me);
+        self.number(ob,"Object.totcol",4,1); self.number(ob,"Object.actcol",4,1);
+        self.ref(ob,"Object.mat",self.raw(8)); self.ref(ob,"Object.matbits",self.raw(1));
+        self.unit(ob,"Object.size"); self.unit(ob,"Object.dscale");
+        self.scalar(self.field(ob,"Object.quat",16),1); self.scalar(self.field(ob,"Object.dquat",16),1);
+        self.identity(ob,"Object.parentinv"); self.identity(ob,"Object.constinv");
+        const col=self.field(ob,"Object.col",16);
+        for i in 0..4 { self.scalar(col+i*4,1); }
+        return ob;
+    }
+
+    fn validate(m:C.Mesh,scale:float64) -> string {
+        if (m.vcount()<3 || m.tcount()<1 || m.vcount()>1000000 || m.tcount()>500000 ||
+            m.tris.Len()%3!=0 || m.y.Len()!=m.vcount() || m.z.Len()!=m.vcount() ||
+            (m.has_uv && (m.uvu.Len()!=m.tris.Len() || m.uvv.Len()!=m.tris.Len()))) { return "invalid mesh extent"; }
+        for i in 0..m.vcount() {
+            if (!bounded(m.x.Get(i)*scale) || !bounded(m.y.Get(i)*scale) || !bounded(m.z.Get(i)*scale)) { return "invalid Blender position"; }
+        }
+        for i in 0..m.tris.Len() {
+            const v=m.tris.Get(i);
+            if (v<0 || v>=m.vcount() || v==m.tris.Get((i/3)*3+(i+1)%3)) { return "invalid Blender triangle"; }
+            if (m.has_uv && (!bounded(m.uvu.Get(i)) || !bounded(m.uvv.Get(i)))) { return "invalid Blender UV"; }
+        }
+        for v in [m.r,m.g,m.b,m.metallic,m.roughness] { if (!bounded(v)) { return "invalid Blender material"; } }
+        return "";
+    }
+    fn build(parts:List<C.Mesh>,unit:float64) -> string {
+        const a=self.a;
+        if (a.error!="") { return a.error; }
+        if (!a.large || a.ptr!=8 || a.version<501 || a.version>503 || a.data.Len()>16777216) {
+            return "expected a Blender 5.1 to 5.3 template up to 16 MiB decoded";
+        }
+        if (parts.Len()<1 || parts.Len()>4096 || unit<=0 || !bounded(unit)) { return "expected 1..4096 mesh parts and a positive scale"; }
+        for i in 0..a.structures.Len() { self.types.Set(a.structures.Get(i),i); }
+        var overhead:int64=3072;
+        for name in ["CollectionObject","Object","Material","Mesh","AttributeArray","Attribute","AttributeStorage","ID"] {
+            if (!self.types.Has(name) || a.stride(name)<=0) { return "missing template structure "+name; }
+            overhead+=a.stride(name);
+        }
+        if (a.stride("Object")<a.stride("ID") || a.stride("Mesh")<a.stride("ID") || a.stride("Material")<a.stride("ID")) { return "invalid Blender ID layout"; }
+        overhead+=4*(a.stride("Attribute")+a.stride("AttributeArray"));
+        var scene= -1; var dna= -1;
+        const names:Map<string,bool> = Map.New();
+        for i in 0..a.blocks.Len() {
+            const b=a.blocks.Get(i);
+            if (a.num(b.start-20)==4096) { return "template uses reserved file keys"; }
+            if (b.code=="DNA1") { dna=b.start-32; }
+            if (b.code=="SC") {
+                if (scene>=0) { return "expected a single scene template"; }
+                scene=i;
+            }
+            if (b.code=="TX" || b.code=="LI" || b.code=="ME") { return "use a template without scripts, linked libraries or meshes"; }
+            if (b.code=="OB" || b.code=="MA") { names.Set(Catalog.raw_label(a,i,b.code),true); }
+        }
+        const base=a.typed(scene,"Scene");
+        const root=a.resolve(scene,a.field(base,"Scene.master_collection",8));
+        const collection=a.typed(root,"Collection");
+        const head=a.field(collection,"Collection.gobject",16);
+        if (base<0 || root<=scene || head<0 || !a.empty_ptr(head) || !a.empty_ptr(head+8) || dna<0) {
+            return "expected an empty master object list and embedded master collection";
+        }
+        const insert=a.blocks.Get(root).start+a.blocks.Get(root).size;
+        if (insert>dna) { return "invalid Blender block ordering"; }
+        const scale=unit/Catalog.scale(a,base);
+        var size=a.data.Len() as int64;
+        for m in parts {
+            const issue=self.validate(m,scale); if (issue!="") { return issue; }
+            size+=overhead+12*m.vcount()+76*m.tcount();
+            if (size>LIMIT) { return "Blender output budget exceeded"; }
+        }
+        self.buf=Bytes.New(size as int32);
+        Binary.copy(self.buf,0,a.data,0,insert); self.pos=insert;
+        const links:List<int32> = List.New();
+        var last=0;
+        for i in 0..parts.Len() {
+            const item=self.block("DATA","CollectionObject",1,0);
+            if (last!=0) {
+                self.ref(last,"CollectionObject.next",item); self.ref(item,"CollectionObject.prev",last);
+            } else { Binary.write_le(self.buf,head,8,address(item)); }
+            links.Push(item); last=item;
+        }
+        Binary.write_le(self.buf,head+8,8,address(last));
+        Binary.copy(self.buf,self.pos,a.data,insert,dna-insert); self.pos+=dna-insert;
+        for i in 0..parts.Len() {
+            const m=parts.Get(i);
+            var name=m.name;
+            if (name=="" || name.AsBytes().Len()>240) { name="Part_"+ToString(i+1); }
+            const label=name.AsBytes();
+            for c in 0..label.Len() { if (label[c]<32) { return "invalid object name"; } }
+            const stem=name; var suffix=0;
+            while (names.Has(name)) { suffix+=1; name=stem+"."+ToString(suffix); }
+            names.Set(name,true);
+            const mat=self.material(m,name);
+            const me=self.mesh(m,name,scale,mat);
+            const ob=self.object(name,me);
+            self.ref(links.Get(i),"CollectionObject.ob",ob);
+            if (self.error!="") { return self.error; }
+        }
+        Binary.copy(self.buf,self.pos,a.data,dna,a.data.Len()-dna); self.pos+=a.data.Len()-dna;
+        return "";
+    }
+}
+
+pub fn write(template:string,dest:string,parts:List<C.Mesh>,unit:float64) -> string {
+    if (Files.ext_lower(template)!=".blend" || Files.ext_lower(dest)!=".blend" || Files.exists(dest)) {
+        return "expected a trusted .blend template and a new .blend destination";
+    }
+    const w=new Writer {a:File.read(template),buf:Bytes.New(0),pos:0,error:"",types:Map.New()};
+    const issue=w.build(parts,unit); if (issue!="") { return issue; }
+    const data=w.buf.Slice(0,w.pos);
+    const file=File.validate_buffer(data);
+    if (file.error!="") { return "invalid emitted Blender archive: "+file.error; }
+    const all:List<string> = List.New();
+    const back=Mesh.extract(file,Catalog.members(file,"",""),Catalog.members(file,"",""),all);
+    if (back.error!="" || back.parts.Len()!=parts.Len()) { return "Blender object readback failed: "+back.error; }
+    for i in 0..parts.Len() {
+        const a=parts.Get(i); const b=back.parts.Get(i);
+        if (a.vcount()!=b.vcount() || a.tcount()!=b.tcount() || a.has_uv!=b.has_uv) { return "Blender mesh readback mismatch: "+a.name; }
+        for j in 0..a.vcount() {
+            if (!matches(a.x.Get(j)*unit,b.x.Get(j)*back.scale) || !matches(a.y.Get(j)*unit,b.y.Get(j)*back.scale) ||
+                !matches(a.z.Get(j)*unit,b.z.Get(j)*back.scale)) { return "Blender position mismatch: "+a.name; }
+        }
+        for j in 0..a.tris.Len() {
+            if (a.has_uv && (!matches(a.uvu.Get(j),b.uvu.Get(j)) || !matches(a.uvv.Get(j),b.uvv.Get(j)))) {
+                return "Blender UV mismatch: "+a.name;
+            }
+            if (a.tris.Get(j)!=b.tris.Get(j)) { return "Blender corner readback mismatch: "+a.name; }
+        }
+    }
+    if (!Disk.write_atomic(dest,data,false)) { return "cannot create Blender project"; }
+    return "";
+}

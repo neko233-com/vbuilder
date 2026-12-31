@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+The [Blender writer](blend.md) uses the SDNA of an explicitly selected template. It converts evaluated positions to the scene unit and flips the UV V axis once. Template paths belong to the host `convert` command.
+
 Material view settings, including screen-space reflection, bounce, probe lighting and fog, belong to the host. They do not affect mesh hashes, engine materials or offline path tracing.
 
 [Painted delivery](agent.md#painted-delivery) samples face slots and 3D strokes on the rest surface before deformation. It appends PNG buffer views and rewrites material factors while preserving UV0, lightmap corners, morphs, joints and geometry accessors. The JSON and binary pair comes from the same payload as GLB verification.

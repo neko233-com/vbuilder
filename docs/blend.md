@@ -1,4 +1,17 @@
-# 打开 Blender 工程，导入可编辑的静态模型
+# Blender 工程的静态模型交换
+
+## 写出新工程
+
+```powershell
+$tpl = '/Applications/Blender.app/Contents/Resources/5.3/scripts/startup/bl_app_templates_system/Sculpting/startup.blend'
+./build/bin/vbuilder-cli convert examples/characters/human_180.vbuilder --scene --blend-template $tpl -o build/actor.blend --json
+```
+
+指定可信的本地 Blender 5.1 至 5.3 启动模板。模板中只能有一个场景，主集合不能直接挂对象，子集合可以有相机、灯光等。模板不能包含网格、文本块或链接库，解压后至多 16 MiB。工具会复制模板里的其他内容，请自行确认模板可以随工程交付。只允许一个新的 `.blend` 目标，不能同时指定 `--format`，不覆盖已有文件或写入 `.blend1`。
+
+导出器按模板的 SDNA 写入独立的对象、网格和材质，保留物理尺度、三角形、索引边、逐角 UV、底色、金属度和粗糙度。编辑结果已烘焙到顶点。重名对象自动加后缀。支持 1 至 4096 个网格，单网格上限为 100 万顶点、50 万面，预估输出上限为 64 MiB。输出前在内存中回读坐标、拓扑与 UV。生成的是未压缩静态工程。骨架、动画、修改器栈、外部贴图和材质节点不随模型写入。
+
+## 打开与导入
 
 桌面用 **Open** 输入 `.blend` 或 `.blend1` 路径，或直接把文件作为启动参数。不需要安装 Blender、Python、`bpy` 或转换插件。原工程只读，能检查、导出，或**另存为可编辑的 VBuilder 静态工程**。支持 scoped 修改器/形态键/骨架蒙皮求值与动作候选导出，但不等于完整迁移 Blender 工作区、约束/IK 绑定或动画播放。
 
@@ -12,7 +25,7 @@ vbuilder-cli convert "D:/Assets/scene.blend" -o build/scene.glb --json
 vbuilder-cli inspect build/scene.glb --json
 ```
 
-- 原件不作为脚本及自动保存目标，不能用 Save / Save As 写回。桌面可以 Export GLB；命令行用新的输出路径。即便指定 `--format glb`，`convert` 也会拒绝 `.blend`、`.blend1` 输出。
+- 原件不作为脚本及自动保存目标，不能用 Save / Save As 写回。桌面可以 Export GLB；命令行用新的输出路径。除上面的显式模板导出外，`convert` 拒绝 `.blend`、`.blend1` 输出。
 - 默认转换会检查封闭性。确认是服饰、单面平面等有意开放的表面后，才给 `convert` 加 `--no-strict`。不应把关闭检查当作修复拓扑。
 - 命令行可输出 GLB、glTF + BIN、静态 FBX、DAE、USDA、OBJ、STL、PLY 或 PNG。不同输出格式不保证保留同样的材质和 UV。不要把静态 FBX 当成带动作的 FBX。
 - MCP 使用同一 `inspect` 工具。检查 `blend.imported`、`skipped_meshes`、`non_mesh_objects`、`modifier_stacks`、`modifier_count`、`with_uv`、`with_material`、`compression`、`degraded` 和 `warnings`。成功时仍有 `W_BLEND_STATIC`，有降级元数据时另有 `W_BLEND_DEGRADED`，表示只导入了静态子集。[报告字段](spec.md#read-only-blender-projects)

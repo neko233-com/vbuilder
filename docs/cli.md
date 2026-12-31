@@ -716,6 +716,8 @@ project status [dir|FILE.vproject] [--check [--allow-open]] [--json]
 
 For a Zstandard dictionary use `--zstd-dict PATH --dry-run`, then supply both `--expect-source SHA256` and `--expect-dict SHA256` from that report. Only the explicit local dictionary is used; neither inspect nor MCP looks one up. Check `modifiers[].evaluation_mode` and `shape_key_details[].eval_time` before accepting snapshots. Check Armature constraint receipts and NLA timeline time_map separately; neither implies full IK or NLA stack evaluation.
 
+[Blender export](blend.md) uses `convert MODEL --scene --blend-template EMPTY.blend -o NEW.blend`. Use a trusted Blender 5.1–5.3 single-scene template. Static mesh parts are editable. The output must be new. Omit `--format`.
+
 [Blender import](blend.md) creates a new manifest and self-contained, editable sibling scene. Start with `--dry-run --json` to inventory exact selectors, topology issues and source SHA-256; no destination is required until committing. Use `--expect-source` to reject stale input. Repeated `--object` names form a union within the chosen scene and recursive collection. No overwrites. `project check`, `project status --check` and `project build` accept `--allow-open` for intentional manifold boundaries; strict by default. Other defects and explicit script checks still fail.
 
 Compose creates just a fresh manifest with relative links; files can still be planned. Status inventories inputs without scene evaluation. Add --check for actual project verification. MCP project_status, views_inspect and views_compare are read-only. All views operations also accept a linked .vproject as INPUT; the project supplies its own model to compare/texture, so omit --model.
