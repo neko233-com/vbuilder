@@ -69,7 +69,9 @@
 
 线框、四视图合成和引擎对照预览使用原路径。按画面和网格密度选 4、8、16 像素瓦片，跳过包围框内没有像素中心的微面。单帧超出 2048 像素边长、30 万三角形、1048576 个面与瓦片引用或单瓦片 4096 个面时使用 CPU。设备失败则本窗口停止重试。离线路径追踪有独立设备设置。
 
-**实时 PBR（Material 模式，EEVEE 风格视口）**：视口的 Material 按钮使用 `RealtimePbr.wang` 的解析式实时 PBR，而不是路径追踪：读取扩展 Principled PBR 字段（emission、occlusion、alpha cutout、transmission/体积着色、clearcoat、sheen、specular color、anisotropy、iridescence、subsurface），合成 key/fill/rim 三点灯、演播室环境探针与软阴影，再经共享 `ColorPipeline` 做曝光/ACES 或 AgX/Reinhard/linear 视图变换、look 和 sRGB/linear 输出。插值颜色由 CPU 计算，仍由 GPU 光栅器完成像素覆盖；`StudioUi.viewport_pbr(json)` 可调 `key/fill/rim/env/exposure/rotation/view_transform/look/display/shadows`，`viewport_pbr_json()` 回读规范配置。它不使用屏幕空间反射、GI 探针、体积雾或逐像素贴图；blend alpha 以演播室底色近似，cutout 直接剔面。
+**实时 PBR（Material 模式，EEVEE 风格视口）**：视口的 Material 按钮使用 `RealtimePbr.wang` 的解析式实时 PBR，而不是路径追踪：读取扩展 Principled PBR 字段（emission、occlusion、alpha cutout、transmission/体积着色、clearcoat、sheen、specular color、anisotropy、iridescence、subsurface），合成 key/fill/rim 三点灯、演播室环境探针与软阴影，再经共享 `ColorPipeline` 做曝光/ACES 或 AgX/Reinhard/linear 视图变换、look 和 sRGB/linear 输出。插值颜色由 CPU 计算，仍由 GPU 光栅器完成像素覆盖；`StudioUi.viewport_pbr(json)` 可调 `key/fill/rim/env/exposure/rotation/view_transform/look/display/shadows`，`viewport_pbr_json()` 回读规范配置。混合透明使用演播室底色近似，cutout 直接剔面。
+
+在「视图」中分别开启反射和间接光，或启动时传 `--viewport-pbr examples/characters/noon.viewport.json`。可调 `reflections`（0 到 1）和 `bounce`（0 到 2），默认都为 0。在 GPU 光栅后，第二遍计算读取同帧的可见面、颜色与深度，沿反射方向搜索交点，并按距离、遮挡和法线估算邻近表面的漫反射。屏幕外和被遮挡的光源会缺失。没有场景 GI 探针、体积雾或逐像素纹理采样。捕获 JSON 的 `viewport_gpu.screen_lighting` 单独标记计算后端，`reflected_pixels` 和 `bounce_pixels` 记录有效像素。CPU 回退保留解析光照，无法执行这两项效果。
 
 `vbuilder` 是原生编辑器，`vbuilder-cli` 是独立无窗口入口。两者共享 Wang 的键位解析、动作采样和文件写出实现。普通编辑和导出不需要 Blender、Python 或外部转换器。
 

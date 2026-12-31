@@ -1,5 +1,7 @@
 # vbuilder CLI Reference
 
+`vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` opens Material mode with the [desktop lighting controls](studio.md#gpu-视口). The native editor accepts the same option. Supply one JSON object up to 16 KiB. An explicit shading mode must be `material`.
+
 **[Production](production.md)** — `production prepare RECIPE -o NEW_DIR`, `production deliver PROOF_DIR --review FILE -o NEW_DIR`, `production verify PACKAGE_DIR --expect-sha256 SHA`. Add `--json` for machine output. A proof is not an approval. Failed directories without a final receipt must not be consumed.
 
 **[Shot sheets and H.264 MP4](film.md)** — `vbuilder-cli film spec|init|check|jobs|sample|particles|particle-cache|audit|frame|reel|render|assemble|verify`.

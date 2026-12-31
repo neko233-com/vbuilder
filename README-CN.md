@@ -12,6 +12,8 @@
 
 [让报时员走上东侧楼梯](examples/noon.patrol.timeline.json)。这段 12 秒的镜头直接[引用庭院布局、角色工程与浑天仪](docs/game-assets.md#levels-in-a-shot)。在「动画 → 引用」逐步查看它上楼、挥手和转弯时的落脚位置。
 
+运行 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` 打开[材质预览](docs/studio.md#gpu-视口)。在「视图」中分别切换反射和间接光，检查珐琅与黄铜的明暗。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

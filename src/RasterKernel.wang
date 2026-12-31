@@ -1,10 +1,114 @@
 // One thread owns a screen pixel, including its depth and pick ID.
 // The tile lists are newest first: equality replaces the result so the
 // first submitted face wins a coplanar tie, as in Viewport.triangle.
+// Pass two reads only the completed first plane. The second plane shares
+// its allocation, so no host colour transfer or intermediate map is needed.
+fn screen() -> string {
+    return r#"
+    if (lightOffset!=0u) {
+        uint4 surface=result[pixel];
+        uint dst=lightPixels+pixel;
+        if(surface.y==0u){ result[dst]=surface; return; }
+        uint face=surface.w;
+        uint w=rows[0].x, h=rows[lightOffset].w;
+        float3 lens=vec3bits(rows[lightOffset].xyz);
+        float3 effect=vec3bits(rows[lightOffset+1u].xyz);
+        bool srgb=rows[lightOffset+1u].w==0u;
+        float2 uv=float2(float(pixel%w)+0.5f,float(pixel/w)+0.5f);
+        float z=vec4bits(surface).z;
+        float3 p=float3(uv-lens.xy,z);
+        float3 viewDir=normalize(float3(-p.xy*lens.z,1.0f));
+        float3 a=vec3bits(rows[face].xyz)-float3(lens.xy,0.0f);
+        float3 b=vec3bits(rows[face+1u].xyz)-float3(lens.xy,0.0f);
+        float3 d=vec3bits(rows[face+2u].xyz)-float3(lens.xy,0.0f);
+        a/=max(0.00001f,1.0f+lens.z*a.z);
+        b/=max(0.00001f,1.0f+lens.z*b.z);
+        d/=max(0.00001f,1.0f+lens.z*d.z);
+        float3 N=cross(b-a,d-a);
+        if(dot(N,N)<1e-17f){ surface.w=0u; result[dst]=surface; return; }
+        N=normalize(N);
+        if(dot(N,viewDir)<0.0f) N=-N;
+        float metal=saturate(vec4bits(rows[face+1u]).w);
+        float rough=saturate(vec4bits(rows[face+2u]).w);
+        float3 pigment=saturate(float3(vec4bits(rows[face+3u]).w,vec4bits(rows[face+4u]).w,vec4bits(rows[face+5u]).w));
+        float3 rgb=float3(float((surface.x>>16u)&255u),float((surface.x>>8u)&255u),float(surface.x&255u))/255.0f;
+        if(srgb) rgb*=rgb;
+        uint flags=0u;
+        float radius=clamp(float(min(w,h))*0.17f,18.0f,180.0f);
+        if(effect.y>0.0f && metal<0.999f) {
+            float3 sum=float3(0.0f,0.0f,0.0f);
+            float2 v=float2(1.0f,0.0f);
+            float3 pos=p/max(0.00001f,1.0f+p.z*lens.z);
+            [loop] for(uint k=0u;k<20u;k++){
+                v=float2(-0.737369f*v.x-0.67549f*v.y,0.67549f*v.x-0.737369f*v.y);
+                float t=(float(k)+1.0f)*0.05f;
+                float2 off=v*(1.5f+t*t*radius);
+                float2 q=floor(uv+off);
+                if(q.x<0.0f || q.y<0.0f || q.x>=float(w) || q.y>=float(h)) continue;
+                uint4 other=result[uint(q.y)*w+uint(q.x)];
+                if(other.y==0u || other.w==face) continue;
+                float3 r=float3(q+0.5f-lens.xy,vec4bits(other).z);
+                float3 diff=r/max(0.00001f,1.0f+r.z*lens.z)-pos;
+                float dist=length(diff);
+                if(dist<0.01f || dist>radius) continue;
+                float cosine=dot(N,diff)/dist;
+                if(cosine<0.04f) continue;
+                float2 middle=floor(0.5f*(q+0.5f+uv));
+                uint4 blocker=result[uint(middle.y)*w+uint(middle.x)];
+                if(blocker.y!=0u && vec4bits(blocker).z>0.5f*(z+r.z)+1.5f) continue;
+                float3 incoming=float3(float((other.x>>16u)&255u),float((other.x>>8u)&255u),float(other.x&255u))/255.0f;
+                if(srgb) incoming*=incoming;
+                sum+=incoming*cosine*(1.0f-dist/radius);
+            }
+            if(dot(sum,sum)>0.0000001f){
+                rgb+=sum*effect.y*(1.0f-metal)*pigment*0.12f;
+                flags|=2u;
+            }
+        }
+        if(effect.x>0.0f && rough<0.95f) {
+            float cosine=saturate(dot(viewDir,N));
+            float3 ray=N*(2.0f*cosine)-viewDir;
+            // Project the reflected direction into the same depth space
+            // as the rasterizer. Reject distant silhouettes at crossings.
+            float3 slope=normalize(ray+p*(lens.z*ray.z));
+            float travel=1.0f;
+            [loop] for(uint k=0u;k<36u;k++){
+                float stepLen=1.1f+float(k)*0.22f;
+                travel+=stepLen;
+                if(travel>2.0f*radius) break;
+                float2 at=uv+slope.xy*travel;
+                if(at.x<0.0f || at.y<0.0f || at.x>=float(w) || at.y>=float(h)) break;
+                uint4 other=result[uint(at.y)*w+uint(at.x)];
+                if(other.y==0u || other.w==face) continue;
+                float dz=vec4bits(other).z-z-slope.z*travel;
+                if(dz<0.0f || dz>1.5f+stepLen*1.35f) continue;
+                float2 border=min(at,float2(float(w),float(h))-at);
+                float fade=saturate(min(border.x,border.y)/8.0f)*(1.0f-travel/(2.0f*radius));
+                float3 reflected=float3(float((other.x>>16u)&255u),float((other.x>>8u)&255u),float(other.x&255u))/255.0f;
+                if(srgb) reflected*=reflected;
+                float3 f0=float3(0.04f,0.04f,0.04f)*(1.0f-metal)+metal*pigment;
+                float3 fresnel=f0+(1.0f-f0)*pow(1.0f-cosine,5.0f);
+                rgb+=(reflected-rgb)*fresnel*(effect.x*fade*(1.0f-rough)*(1.0f-rough));
+                flags|=1u; break;
+            }
+        }
+        if(flags!=0u){
+            if(srgb) rgb=sqrt(saturate(rgb));
+            uint3 packedRgb=uint3(saturate(rgb)*255.0f+0.5f);
+            surface.x=0xff000000u|(packedRgb.x<<16u)|(packedRgb.y<<8u)|packedRgb.z;
+        }
+        surface.w=flags;
+        result[dst]=surface;
+        return;
+    }
+"#;
+}
+
 fn body() -> string {
     return r#"
     if (lane >= amount) return;
     uint pixel = first + lane;
+"# + screen() + r#"
     // Channel 3 runs one Jacobi step or reconstructs local rest detail.
     if (rows[0].z == 3u) {
         uint count = rows[0].x;
@@ -151,7 +255,7 @@ fn body() -> string {
         uint3 bytesRGB = uint3(clamp(rgb,0.0f,1.0f)*255.0f);
         color = 0xff000000u | (bytesRGB.x<<16u) | (bytesRGB.y<<8u) | bytesRGB.z;
     }
-    result[pixel] = uint4(color,pick,depthBits(best),0u);
+    result[pixel] = uint4(color,pick,depthBits(best),hit);
 }
 "#;
 }
@@ -162,7 +266,7 @@ pub fn d3d_span(source:string) -> string {
     return r#"
 StructuredBuffer<uint4> rows : register(t0);
 RWStructuredBuffer<uint4> result : register(u0);
-cbuffer Span : register(b0) { uint first; uint amount; uint unused0; uint unused1; };
+cbuffer Span : register(b0) { uint first; uint amount; uint lightOffset; uint lightPixels; };
 float3 vec3bits(uint3 v) { return asfloat(v); }
 float4 vec4bits(uint4 v) { return asfloat(v); }
 uint depthBits(float v) { return asuint(v); }
@@ -186,5 +290,6 @@ kernel void rasterTile(device const uint4* rows [[buffer(0)]],
                        constant uint4& span [[buffer(7)]],
                        uint lane [[thread_position_in_grid]]) {
     uint first = span.x, amount = span.y;
+    uint lightOffset=span.z, lightPixels=span.w;
 "# + source.Replace("[loop] ","");
 }

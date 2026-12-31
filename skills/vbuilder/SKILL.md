@@ -359,6 +359,8 @@ For biped [gait](../../docs/scene-timeline.md#foot-contacts), set both ankle IDs
 
 For an editable level in a shot, put a [level link](../../examples/levels/meridian.level.json) in `props`. Keep the layout and fixture files beside or below that link. Check the [patrol](../../examples/noon.patrol.timeline.json) with `agent scene` and re-probe after changing any source before exporting.
 
+For desktop material checks use `--viewport-pbr examples/characters/noon.viewport.json`. Inspect `viewport_gpu.screen_lighting` independently of skinning and presentation. Zero hit counts are possible on an isolated part.
+
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
 For angle-dependent fabric, inspect `agent graph examples/velvet.material.json --json`, check `result.closure_probes`, then render the graph with `agent look` on `device: auto`. Keep the source graph alongside any PBR bake. Custom reflection runs only during Look rendering.
 

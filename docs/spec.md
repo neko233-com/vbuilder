@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material view settings object](studio.md#gpu-视口). Optional `reflections` (0..1) and `bounce` (0..2) default to zero. Capture `viewport_gpu` reports `screen_lighting` (off, unavailable, paint overlay or the compute backend), `reflected_pixels` and `bounce_pixels`.
+
 The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vbuilder.motion-stack/1`. A `vbuilder.stack-report/1` includes available candidates and, when selected, the edited graph and baked channels.
 
 [Gas recipes](agent.md#smoke-and-fire) use `model.gas`. Reports use `vbuilder.gas/1` and sampled RGB data uses `vbuilder.volume/1` with a linear PNG atlas and a metre-scale box.

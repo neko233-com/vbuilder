@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+Material view settings, including screen-space reflection and bounce, belong to the host. They do not affect mesh hashes, engine materials or offline path tracing.
+
 ## Circular fillets on rigid shells
 
 The optional `rounded_box` keyword `profile="round"` tessellates one triangular grid per spherical octant. Adjacent cylindrical strips and planes reuse boundary indices. With n segments per quarter circle the result has 4(n+1)(n+2) vertices and 8n²+24n+12 triangles. The default `"bevel"` keeps the original polygon operator and index order for stored selections and weights.
