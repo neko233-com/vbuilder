@@ -66,6 +66,8 @@ For [levels in a shot](game-assets.md#levels-in-a-shot), compare `agent scene` â
 Use `shape:"level"` with `mode:"static"` in a [rigid plan](scene-timeline.md#level-colliders). Check `levels[].boxes` in the bake report against the requested subset.
 
 For [actor routes](scene-timeline.md#actor-routes), inspect `timeline scene compose` â†’ `references[].waypoints`, then sample the actor root and attached props with `agent scene`. `--flatten` on compose writes the root correction as regular additive keys.
+
+For [foot contacts](scene-timeline.md#foot-contacts) read `references[].contacts`. Probe each foot with `agent scene FILE --actor ID --bone NAME --range FIRST,LAST --json` across its contact window.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.

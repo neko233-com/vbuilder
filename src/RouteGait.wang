@@ -1,0 +1,244 @@
+// Distance-driven contact planning and two-link leg baking for level routes.
+// All paths and rig points use scene coordinates. Options and error bounds
+// are in metres. Each stair tread gets a contact at its physical top.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+import "Timeline.wang" as tl;
+import "TakeBake.wang" as bake;
+import "TwoBone.wang" as ik;
+
+fn blend(t:float64) -> float64 { const f=Math.Min(1.0,Math.Max(0.0,t)); return f*f*(3-2*f); }
+fn turn(a:float64,b:float64) -> float64 { return b-360*Math.Round((b-a)/360); }
+fn root(r:rig.Rig,foot:int32) -> int32 {
+    if (foot<0) { return -1; }
+    const knee=r.bones.Get(foot).parent; if (knee<0) { return -1; }
+    return r.bones.Get(knee).parent;
+}
+fn point(world:List<float64>,index:int32) -> c.V3 {
+    const a=16*index+12; return c.v3(world.Get(a),world.Get(a+1),world.Get(a+2));
+}
+fn option(q:json,key:string,default_value:float64) -> float64 {
+    if (!Json.Has(q,key)) { return default_value; }
+    if (!j.number(Json.Get(q,key))) { return -1; }
+    return Json.AsF64(Json.Get(q,key));
+}
+
+class Contact {
+    p:c.V3; yaw:float64; centre:float64; tread:int32; first:int32; last:int32;
+}
+class Goal { p:c.V3; yaw:float64; }
+class Planner {
+    feet:List<int32>; hips:List<int32>; spacing:List<float64>; heights:List<float64>;
+    holds:List<Contact>; goals:List<Goal>; drops:List<float64>; poles:List<float64>;
+    scale:float64; heading:float64; step:float64; lift:float64; max_drop:float64;
+    fn parse(r:rig.Rig,q:json) -> string {
+        const bad=j.fields(q,"feet step_m lift_m ankle_m max_drop_m"); if (bad!="") { return bad; }
+        const names=Json.Get(q,"feet");
+        if (Json.Type(names)!="array" || Json.Len(names)!=2) { return "gait needs two ankle bone names"; }
+        self.step=option(q,"step_m",0.42); self.lift=option(q,"lift_m",0.08);
+        self.max_drop=option(q,"max_drop_m",0.32);
+        if (self.step<0.05 || self.step>2 || self.lift<0.005 || self.lift>0.75 || self.max_drop<0 || self.max_drop>1) {
+            return "expected step_m 0.05..2, lift_m 0.005..0.75, max_drop_m 0..1";
+        }
+        const origin=r.bones.Get(0).head;
+        for i in 0..2 {
+            const foot=r.index_of(j.text(names,j.at(i))); const hip=root(r,foot);
+            if (hip<=0) { return "expected ankle below hip and knee on its own branch"; }
+            const ankle=r.bones.Get(foot).head; const rest=c.vRotEuler(c.vSub(ankle,origin),0,0,self.heading);
+            const height=option(q,"ankle_m",ankle.z*self.scale);
+            if (height<0 || height>1) { return "expected ankle_m 0..1 or ankle above bind ground"; }
+            self.heights.Push(height/self.scale); self.spacing.Push(rest.x);
+            self.feet.Push(foot); self.hips.Push(hip);
+        }
+        for i in 0..2 {
+            var ancestor=self.hips.Get(i);
+            while (ancestor>=0) {
+                if (ancestor==self.hips.Get(1-i)) { return "leg chains must occupy separate branches"; }
+                ancestor=r.bones.Get(ancestor).parent;
+            }
+        }
+        return "";
+    }
+    fn anchor(p:c.V3,yaw:float64,time:float64,tread:int32) {
+        self.holds.Push(new Contact {p:c.vMul(p,1),yaw:yaw,centre:time,tread:tread,first:0,last:0});
+    }
+    fn schedule(points:List<c.V3>,ticks:List<int32>,angles:List<float64>,steps:Map<int32,int32>) -> string {
+        self.anchor(points.Get(0),angles.Get(0),ticks.Get(0) as float64,-1);
+        for i in 0..angles.Len() {
+            const a=points.Get(i); const b=points.Get(i+1);
+            const length=c.vLen(c.vSub(b,a))*self.scale;
+            if (length>512*self.step && !steps.Has(i)) { return "gait exceeds 512 contact windows"; }
+            var n=Math.Ceil(length/self.step) as int32;
+            const stairs=steps.Has(i);
+            if (stairs) { n=steps.Get(i); }
+            if (n<1 || n>512) { return "invalid step count"; }
+            const first=ticks.Get(i) as float64; const span=(ticks.Get(i+1)-ticks.Get(i)) as float64;
+            const before=i>0 && steps.Has(i-1); const after=steps.Has(i+1);
+            var shift=0.0; var count=n-1; var divisor=n as float64;
+            if (stairs || before || after) { count=n; shift=0.5; }
+            if (!stairs && before!=after) { divisor+=0.5; if (!before) { shift=0; } }
+            for k in 0..count {
+                const t=(k as float64+1-shift)/divisor;
+                const p=c.vLerp(a,b,t); var tread= -1;
+                if (stairs) {
+                    tread=k; var upper=k+1;
+                    if (a.z>b.z) { upper=k; tread=n-1-k; }
+                    p.z=a.z+(b.z-a.z)*upper as float64/n as float64;
+                }
+                self.anchor(p,angles.Get(i),first+t*span,tread);
+            }
+            if (!stairs && !after) {
+                var yaw=angles.Get(i);
+                if (i+1<angles.Len()) { yaw=(yaw+turn(yaw,angles.Get(i+1)))*0.5; }
+                self.anchor(b,yaw,first+span,-1);
+            }
+            if (self.holds.Len()>512) { return "gait exceeds 512 contact windows"; }
+        }
+        var start=ticks.Get(0);
+        for i in 0..self.holds.Len() {
+            const h=self.holds.Get(i); var end=ticks.Last();
+            if (i+1<self.holds.Len()) { end=Math.Round(0.5*(h.centre+self.holds.Get(i+1).centre)) as int32; }
+            if (end-start<2) { return "gait needs at least two frames per swing, increase route duration"; }
+            h.first=start; h.last=end; start=end;
+        }
+        return "";
+    }
+    fn at(index:int32,side:int32) -> c.V3 {
+        const h=self.holds.Get(index);
+        return c.vAdd(h.p,c.vRotEuler(c.v3(self.spacing.Get(side),0,self.heights.Get(side)),0,0,h.yaw-self.heading));
+    }
+    fn target(index:int32,side:int32,frame:int32) -> Goal {
+        const h=self.holds.Get(index);
+        if (side==index%2) { return new Goal {p:self.at(index,side),yaw:h.yaw}; }
+        var a=index-1; if (a<0) { a=0; }
+        var b=index+1; if (b>=self.holds.Len()) { b=index; }
+        const t=Math.Max(0.0,Math.Min(1.0,(frame-h.first) as float64/(h.last-h.first) as float64));
+        const from=self.at(a,side); const to=self.at(b,side);
+        const point=c.vLerp(from,to,blend(t));
+        var z=blend(t);
+        if (to.z>from.z) { z=blend(t*1.7); }
+        if (to.z<from.z) { z=1-blend((1-t)*1.7); }
+        point.z=from.z+(to.z-from.z)*z+self.lift/self.scale*16*t*t*(1-t)*(1-t);
+        const yaw=self.holds.Get(a).yaw;
+        return new Goal {p:point,yaw:yaw+(turn(yaw,self.holds.Get(b).yaw)-yaw)*blend(t)};
+    }
+
+    fn place(r:rig.Rig,s:tl.Sequence,report:json) -> string {
+        const rate=tl.rate_of(s); var index=0; var peak=0.0;
+        const sample=anim.sampler(r,s.clip);
+        for f in 0..s.frames+1 {
+            while (index+1<self.holds.Len() && f>=self.holds.Get(index).last) { index+=1; }
+            const hold=self.holds.Get(index); var angle=hold.yaw;
+            if (index>0 && (f as float64)<hold.centre) {
+                const prev=self.holds.Get(index-1);
+                angle=prev.yaw+(turn(prev.yaw,angle)-prev.yaw)*blend((f as float64-prev.centre)/(hold.centre-prev.centre));
+            } else if (index+1<self.holds.Len()) {
+                const next=self.holds.Get(index+1);
+                angle+=(turn(angle,next.yaw)-angle)*blend((f as float64-hold.centre)/(next.centre-hold.centre));
+            }
+            self.poles.Push(angle-self.heading); sample.tick(r,s.clip,tl.seconds_at(f,rate));
+            var drop=0.0;
+            for side in 0..2 {
+                const foot=self.feet.Get(side); const goal=self.target(index,side,f);
+                const a=point(sample.worlds.Get(self.hips.Get(side)).m,0);
+                const b=point(sample.worlds.Get(r.bones.Get(foot).parent).m,0); const ankle=point(sample.worlds.Get(foot).m,0);
+                const reach=(c.vLen(c.vSub(b,a))+c.vLen(c.vSub(ankle,b)))*0.996;
+                const delta=c.vSub(a,goal.p);
+                const vertical=reach*reach-delta.x*delta.x-delta.y*delta.y;
+                if (vertical<=0) { return "horizontal stride unreachable at frame "+ToString(f); }
+                drop=Math.Max(drop,delta.z-Math.Sqrt(vertical)); self.goals.Push(goal);
+            }
+            peak=Math.Max(peak,drop*self.scale);
+            if (peak>self.max_drop) { return "required pelvis drop exceeds max_drop_m at frame "+ToString(f); }
+            self.drops.Push(drop);
+        }
+        Json.Set(report,"peak_drop_m",Json.FromF64(peak));
+        const holds=Json.Array();
+        for i in 0..self.holds.Len() {
+            const h=self.holds.Get(i); const row=Json.Object();
+            Json.Set(row,"foot",Json.FromString(r.bones.Get(self.feet.Get(i%2)).name));
+            Json.Set(row,"first",j.idx(h.first)); Json.Set(row,"last",j.idx(h.last));
+            Json.Set(row,"ankle",j.xyz(self.at(i,i%2))); Json.Set(row,"yaw",Json.FromF64(h.yaw));
+            if (h.tread>=0) { Json.Set(row,"tread",j.idx(h.tread)); }
+            Json.Push(holds,row);
+        }
+        Json.Set(report,"contacts",holds); return "";
+    }
+    fn solve(r:rig.Rig,s:tl.Sequence,row:json) -> string {
+        const rate=tl.rate_of(s); const solver=ik.editable(s.clip); const adjustment=anim.track(r.bones.Get(0).name);
+        const sample=anim.sampler(r,s.clip); const world:List<float64> = List.New();
+        for i in 0..r.count()*16 { world.Push(0.0); }
+        for f in 0..s.frames+1 {
+            // Lower in anticipation of the next contact. The envelope is
+            // never higher than the reach limit calculated for this frame.
+            var drop=self.drops.Get(f);
+            for k in 1..5 {
+                const w=1-blend(k as float64/5);
+                if (f>=k) { drop=Math.Max(drop,w*self.drops.Get(f-k)); }
+                if (f+k<=s.frames) { drop=Math.Max(drop,w*self.drops.Get(f+k)); }
+            }
+            adjustment.append(anim.key(0,0,0,0,0,0,-drop));
+            sample.tick(r,s.clip,tl.seconds_at(f,rate));
+            for k in 0..r.count() {
+                const matrix=sample.worlds.Get(k).m;
+                for i in 0..16 { world.Set(16*k+i,matrix.Get(i)); }
+                world.Set(16*k+14,matrix.Get(14)-drop);
+            }
+            const ahead=c.vRotEuler(c.v3(0,1/self.scale,0),0,0,self.poles.Get(f));
+            for side in 0..2 {
+                const goal=self.goals.Get(2*f+side); const pole=c.vAdd(point(world,self.hips.Get(side)),ahead);
+                solver.plant(r,world,self.feet.Get(side),f,goal.p,pole,goal.yaw);
+                if (solver.error!="") { return solver.error; }
+            }
+        }
+        const tracks=Json.Get(row,"tracks");
+        const lower=bake.direct_track(adjustment,rate,0);
+        Json.Set(lower,"id",Json.FromString("vb_gait_pelvis")); Json.Set(lower,"mode",Json.FromString("add"));
+        Json.Push(tracks,lower);
+        for side in 0..2 {
+            var joint=self.feet.Get(side);
+            for k in 0..3 {
+                const track=bake.direct_track(solver.clip.tracks.Get(joint),rate,joint);
+                Json.Set(track,"id",Json.FromString("vb_gait_"+ToString(side)+"_"+ToString(k)));
+                Json.Push(tracks,track); joint=r.bones.Get(joint).parent;
+            }
+        }
+        Json.Set(row,"tracks",tracks); return "";
+    }
+    fn verify(r:rig.Rig,s:tl.Sequence,record:json) -> string {
+        const rate=tl.rate_of(s); var max_error=0.0; var max_axis=0.0;
+        const sample=anim.sampler(r,s.clip);
+        for f in 0..s.frames+1 {
+            sample.tick(r,s.clip,tl.seconds_at(f,rate));
+            for side in 0..2 {
+                const goal=self.goals.Get(2*f+side); const world=sample.worlds.Get(self.feet.Get(side)).m;
+                max_error=Math.Max(max_error,c.vLen(c.vSub(point(world,0),goal.p))*self.scale);
+                const target=rig.mat_rot_t(0,0,goal.yaw,c.v3(0,0,0));
+                for k in 0..12 { max_axis=Math.Max(max_axis,Math.Abs(target.Get(k)-world.Get(k))); }
+                if (max_error>0.00001 || max_axis>0.00001) { return "ankle unreachable after bake at frame "+ToString(f); }
+            }
+        }
+        Json.Set(record,"ankle_samples",j.idx((s.frames+1)*2)); Json.Set(record,"max_ankle_error_m",Json.FromF64(max_error));
+        Json.Set(record,"max_axis_error",Json.FromF64(max_axis)); return "";
+    }
+}
+
+pub fn apply(input:json,slot:int32,row:json,r:rig.Rig,q:json,record:json,points:List<c.V3>,ticks:List<int32>,
+    angles:List<float64>,steps:Map<int32,int32>,unit:float64,yaw:float64) -> string {
+    const planner=new Planner {feet:List.New(),hips:List.New(),spacing:List.New(),heights:List.New(),holds:List.New(),
+        goals:List.New(),drops:List.New(),poles:List.New(),scale:unit,heading:yaw,step:0,lift:0,max_drop:0};
+    const invalid=planner.parse(r,q); if (invalid!="") { return invalid; }
+    const path="objects"+j.at(slot); Json.Set(input,path,row);
+    const name=r.bones.Get(0).name;
+    const s=tl.compile(tl.scene_take(input,slot,name),r); if (!s.ok) { return s.error; }
+    if (s.clip.loop) { return "use a non-looping route for gait"; }
+    if (s.frames>3600 || (s.frames+1)*r.count()>262144) { return "split gait at 3600 frames or 262144 joint samples"; }
+    const why=planner.schedule(points,ticks,angles,steps); if (why!="") { return why; }
+    const plan=planner.place(r,s,record); if (plan!="") { return plan; }
+    const error=planner.solve(r,s,row); if (error!="") { return error; }
+    Json.Set(input,path,row);
+    const checked=tl.compile(tl.scene_take(input,slot,name),r); if (!checked.ok) { return checked.error; }
+    return planner.verify(r,checked,record);
+}

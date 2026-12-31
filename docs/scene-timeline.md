@@ -113,7 +113,22 @@ Choose 2–32 cells from the prop's `level.walk.nodes`. Each leg uses a shortest
 
 The route places the first joint over the path, replacing horizontal displacement while retaining the source pose and vertical bob. Use a single-root, unparented actor. Bake live IK before routing. The default facing is +Y with four frames to turn after a corner. Add `yaw` in degrees to correct a model's facing. Use `turn_frames:0` for instant turns. Optional `start` and `end` frames default to the actor window. Outside that interval the route holds its endpoints. Loop routes must return to the first cell over the entire shot.
 
-The sampler allocates time by distance and keeps exact samples at corners and stair approaches. Stair elevation follows the flight slope. It does not solve individual foot contacts, stride length or moving obstacles. Check carried props and camera motion with [Agent scene inspection](agent.md#inspect-a-shot).
+The sampler allocates time by distance and keeps exact samples at corners and stair approaches. Stair elevation follows the flight slope. Without a gait the lower body keeps the source pose. Moving obstacles require separate checks. Check carried props and camera motion with [Agent scene inspection](agent.md#inspect-a-shot).
+
+### Foot contacts
+
+Add a `gait` object to a non-looping route. The names refer to ankle joints, each with a knee parent and hip grandparent on separate branches below the root.
+
+```json
+{"level":"tower","cells":[[0,-1,0],[0,2,1]],
+ "gait":{"feet":["left_foot","right_foot"],"step_m":0.38,"lift_m":0.08,"max_drop_m":0.32}}
+```
+
+The first foot starts planted. Flat runs use a maximum nominal step length (default 0.42 m, range 0.05–2 m). Stairs use each physical tread centre, including descending flights. Swing height defaults to 0.08 m (0.005–0.75 m). The ankle offset above ground comes from each bind Z or a shared `ankle_m` (0–1 m). Set `yaw` for the rig's forward axis. Foot orientation stays level with the route heading during stance.
+
+**Prev contact** and **Next contact** in References move to contact boundaries. The panel shows the stance foot, inclusive frame range and one-based tread number. The reference receipt uses zero-based `tread`, counted from the bottom. `ankle` is the world target in scene units. `yaw` is in degrees. At a change of support both ankles are pinned.
+
+The bake adds a vertical pelvis correction and six editable leg tracks. It aborts on unreachable targets, excess pelvis drop (`max_drop_m` defaults to 0.32 m, allowed 0–1 m), or position or orientation errors above 0.00001 m or 0.00001 per rotation matrix component. Each swing requires at least two frames. Use up to 512 contact windows, 3,600 frames and 262,144 joint samples. Check toe clearance and footwear separately. Ankle verification covers the joints, not sole triangles.
 
 ## Rigid props
 
