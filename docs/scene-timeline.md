@@ -171,7 +171,26 @@ Use a [`vbuilder.rigid/1` plan](../examples/characters/star-drop.rigid.json) for
 | `kinematic` | A moving platform or socket-driven tool transfers motion at contact. |
 | `dynamic` | Keep authored motion through `release` (default frame zero), then simulate. A positive release inherits point and angular velocities unless `inherit_velocity` is false. Add world-space `velocity_m_s` and `spin_deg_s` vectors. Mass defaults to 1 kg (0.001–100000). |
 
-All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default zero). Gravity defaults to `gravity_m_s2:[0,0,-9.80665]`. Set `hz` to 60–960 (default 180, rounded up to whole substeps per frame) and `iterations` to 1–64 (default 16). Increase the rate for small or fast objects. This discrete solver rejects excessive motion per substep. It supports oriented boxes and spheres, without mesh collision, rolling resistance or joint motors.
+All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default zero). Gravity defaults to `gravity_m_s2:[0,0,-9.80665]`. Set `hz` to 60–960 (default 180, rounded up to whole substeps per frame) and `iterations` to 1–64 (default 16). Increase the rate for small or fast objects. This discrete solver rejects excessive motion per substep. It supports oriented boxes and spheres, without mesh collision or rolling resistance.
+
+### Joint motors
+
+In **Rigid settings** add a `joints` array after setting up the two colliders, or load the [twin suns plan](../examples/noon.gate.rigid.json) in [Noon's gate shot](../examples/noon.gate.timeline.json). Scrub frames 0, 36 and 72 to see the doors open to 87° and return. The desktop shows joint count and the worst anchor error in micrometres.
+
+```powershell
+$shot = "examples/noon.gate.timeline.json"
+$plan = "examples/noon.gate.rigid.json"
+vbuilder-cli agent scene $shot --plan $plan --range 0,72 --step 6 --json
+vbuilder-cli timeline scene rigid $shot --plan $plan --json
+```
+
+Each joint needs distinct box or sphere IDs `a` and `b` and a world XYZ `pivot` in scene units at frame zero. Include at least one dynamic body. Delayed release and repeated pairs are rejected. Connected partners skip mutual contact and still collide with other bodies. The solver accepts up to 128 joints and four million joint iterations per shot.
+
+- `"type":"ball"` keeps the pivot together while allowing free rotation.
+- `"type":"hinge"` also needs a nonzero world `axis`. Positive rotation moves B relative to A by the right-hand rule. Optional `limits_deg:[lo,hi]` constrain travel from the initial pose. Use increasing bounds in ±3600° containing zero.
+- For a powered hinge add `"motor":{"torque_nm":48,"keys":[[0,0],[0.25,118],[1,0]]}`. Supply 1–256 increasing [seconds, degrees per second] pairs starting at zero. Speed interpolates linearly and holds at the end. Zero speed brakes within the torque cap (positive, up to 1,000,000 N·m). Omit the motor to let the hinge swing freely.
+
+`stats.joints` lists each pair and its peak `max_anchor_error_m`. Hinges report final, minimum and maximum angles, peak axis tilt and limit overshoot in degrees, peak motor torque in N·m and substeps applying torque or reaching stops. Anchor gaps above 5 mm or tilt or travel errors above 0.02 radians abort the bake. Increase the rate or iterations and recheck. Export the baked timeline to deliver sampled motion. Engine runtime constraints are outside the cast format.
 
 `device:auto` prefers GPU broad phase. `gpu` requires compute dispatch and `cpu` selects CPU BVH. Check `stats.broadphase`, `gpu_dispatches`, `cpu_rows` and `fallback_reason`. Metal or D3D11 compute screens potential contacts. CPU doubles resolve clipped contact faces, edge contacts, restitution, friction and split penetration impulses. `max_overlap_m` is measured before correction. GPU screening is independent of the desktop display backend.
 

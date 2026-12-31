@@ -603,6 +603,8 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Rigid bodies](scene-timeline.md#rigid-props) use the same world transform and socket sampler as the viewport. Only simulated props change to world keys. The integrator runs at an integer multiple of the rational shot rate, with metre-based contacts and conversion back to scene units.
 
+[Joint motors](scene-timeline.md#joint-motors) resolve a pivot to local anchors once, in the initial pose. The CPU impulse solver interleaves joint and contact corrections. It caps motor impulse across all iterations of one substep, keeping the torque independent of the solver pass count.
+
 [Level stamps](game-assets.md#levels-in-a-shot) are checked against evaluated prop geometry before the first sample. All instances share one copy of the asset-local gameplay data.
 
 Linked level props keep kit and fixture files outside the pipe grammar. The scene resolver reads bounded local inputs, records their content hashes and passes only the built-in kit's expanded stamp to the ordinary static prop checker. This lets the editor and Agent share the same walk graph and export checks.

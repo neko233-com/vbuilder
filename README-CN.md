@@ -53,6 +53,7 @@
 | 多角色场景 | [嵌套引用子场景](docs/scene-timeline.md#scene-references)，逐实例覆盖动作和挂点，在同一时间轴导出多角色与道具。 |
 | 镜头核验 | 用 `agent scene` 或 MCP [逐帧核对关节、换装和相机](docs/agent.md#inspect-a-shot)，对比约束前后的世界姿态。 |
 | 物品抛落 | 通过[星盘掉珠](docs/scene-timeline.md#rigid-props)学习从骨骼挂点释放道具，复用[关卡碰撞盒](docs/scene-timeline.md#level-colliders)模拟落点并烘焙成可编辑关键帧。 |
+| 庭院机关 | 打开报时员的[双日门场景](examples/noon.gate.timeline.json)，用[限扭电机](docs/scene-timeline.md#joint-motors)控制两扇门的开合并烘焙关键帧。 |
 | 模块化布景 | 复用[已校验关卡](docs/game-assets.md#levels-in-a-shot)，让[角色和装备沿通行路线](docs/scene-timeline.md#actor-routes)绕开墙体、上下楼梯。 |
 | 脚部落地 | 按鞋底长度和踏面尺寸[交替固定双脚](docs/scene-timeline.md#foot-contacts)，在「动画 → 引用」逐步检查落脚帧。 |
 | 角色绑定 | [校正关节轴](docs/cli.md#joint-mapping)，用[模块化模板](docs/agent.md#modular-control-rigs)生成控制器，用[全身 IK](docs/agent.md#whole-body-ik)固定脚部、让双手抓取。 |

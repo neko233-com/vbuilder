@@ -73,6 +73,8 @@ Use [`agent scene`](agent.md#inspect-a-shot) with a linked timeline, `--frame N`
 
 `timeline scene rigid SHOT.timeline.json --plan MOTION.rigid.json [--expect-source SHA] [--expect-plan SHA] [-o NEW.timeline.json] --json` simulates [rigid props](scene-timeline.md#rigid-props). Omit the destination for a report. Preview a frame range with `agent scene` and the same plan.
 
+With a [joint plan](scene-timeline.md#joint-motors), compare `stats.joints` against travel, drift and torque tolerances before saving the bake.
+
 For [levels in a shot](game-assets.md#levels-in-a-shot), compare `agent scene` → `result.levels` with `timeline scene export` → `props[].level`. Match by zero-based `asset`.
 
 Use `shape:"level"` with `mode:"static"` in a [rigid plan](scene-timeline.md#level-colliders). Check `levels[].boxes` in the bake report against the requested subset.

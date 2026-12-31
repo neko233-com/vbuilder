@@ -133,6 +133,8 @@ In MCP call `agent` with `{"action":"scene","path":"examples/characters/astrolab
 
 With a [rigid plan](scene-timeline.md#rigid-props) instead of a constraint graph, the action simulates the entire shot and samples the resulting motion in `playback`. The range limits the returned samples. Check `result.rigid.stats` for the actual broad phase and solver.
 
+Inspect `result.rigid.stats.joints` for [hinge travel and anchor error](scene-timeline.md#joint-motors). The statistics span the whole shot even when playback samples a single frame.
+
 ## Inspection and protocol
 
 - `inspect FILE` gives the full revision, separate source hash, parts, bounds,

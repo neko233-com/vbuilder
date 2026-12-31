@@ -351,6 +351,8 @@ For [shot QA](../../docs/agent.md#inspect-a-shot), run `agent scene SHOT.timelin
 
 For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scene SHOT.timeline.json --plan FILE.rigid.json --frame N --json`. Check `rigid.stats`, release, final pose, `revision_sha256` and `plan_sha256`. Pin both when running `timeline scene rigid` and compare `baked_sha256` before cast export.
 
+For a swinging door, set up both bodies first. Use the [twin gates](../../examples/noon.gate.rigid.json) for world pivots, signed axes and torque limits. Check peak anchor and limit errors and sample the closed, open and returned poses before export.
+
 For [level props](../../docs/game-assets.md#levels-in-a-shot), inspect `result.levels[].level.walk` and `untracked_parts` before exporting. Transform local gameplay data once per instance, as for the GLB.
 
 Use [level colliders](../../docs/scene-timeline.md#level-colliders) for a drop. Take exact `parts` from the verified `collision_boxes`, check `rigid.levels[].boxes` and compare the transformed landing height with the prop pose.

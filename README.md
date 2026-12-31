@@ -59,6 +59,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Assemble a cast | [Reference animated scenes](docs/scene-timeline.md#scene-references), override each instance and export a shared playback manifest. |
 | Check a shot | [Inspect a joint, outfit and camera](docs/agent.md#inspect-a-shot) across frames with `agent scene` or MCP. |
 | Drop or throw a prop | [Release a pearl from the compass](docs/scene-timeline.md#rigid-props), simulate contact with [level colliders](docs/scene-timeline.md#level-colliders) and bake editable keys. |
+| Animate a gate | Open the [twin suns](examples/noon.gate.timeline.json) in the court. [Drive both hinges](docs/scene-timeline.md#joint-motors) and bake their motion into the shot. |
 | Stage a modular set | [Reuse a verified level](docs/game-assets.md#levels-in-a-shot) and [route actors](docs/scene-timeline.md#actor-routes) around walls and up stairs with their equipment. |
 | Plant feet | [Bake alternate contacts](docs/scene-timeline.md#foot-contacts) on stair treads with a measured sole length and inspect each stance in Motion → References. |
 | Edit source curves | [Retain imported Actions and NLA strips](docs/blend.md#editable-action-stacks), sample between keys and export a new take. |

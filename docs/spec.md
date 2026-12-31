@@ -694,6 +694,8 @@ Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene
 
 [Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
 
+Optional `joints` connect two full-shot body IDs at a world pivot. A [hinge](scene-timeline.md#joint-motors) accepts an axis, optional limits and a speed curve with a torque cap. A ball joint leaves rotation free. `stats.joints` reports per-pair errors and motion when present.
+
 [Stamped props](game-assets.md#levels-in-a-shot) add `vbuilder.level-delivery/1` in `vbuilder.agent-scene/1.levels[]` entries `{asset,level}`, cast `props[].level` and prop GLB `asset.extras.level`. The data is local to the shared mesh.
 
 A [cast camera stream](scene-timeline.md#camera-glb) is optional in `vbuilder.cast-delivery/1`. `camera_stream` carries `glb`, `sha256`, `animation`, `nodes`, inclusive `cuts[]` with `id/node/from/to`, `keys_checked` and maximum position, axis and clock errors. The GLB adds `asset.extras.camera_cuts`.
