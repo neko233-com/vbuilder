@@ -105,6 +105,8 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 **[Animated textures](docs/texture-tools.md#flipbook)**: sample embedded sprite grids by time on CPU or GPU, or bake UV paint into a PNG sheet and playback descriptor.
 
+[Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, GIF or uncompressed AVI.
+
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 
 Load a [3D display LUT](docs/agent.md#look-and-brush) in Render or pass `--lut examples/visor-grade.cube` to `agent look` for a repeatable grade across characters and levels.

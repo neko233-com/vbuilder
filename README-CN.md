@@ -103,6 +103,8 @@
 
 **[动画贴图](docs/texture-tools.md#flipbook)**：CPU / GPU 按时间采样内嵌图集，UV 绘制结果可烘焙为 PNG 图集和播放参数。
 
+用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、GIF 或未压缩 AVI 中的动画帧。
+
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 
 在渲染面板加载 [3D 调色表](docs/agent.md#look-and-brush)，或为 `agent look` 添加 `--lut examples/visor-grade.cube`，让角色和关卡共用同一套调色设置。

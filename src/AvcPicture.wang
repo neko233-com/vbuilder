@@ -1,0 +1,151 @@
+// Decoder for the exact portable encoder contract in AvcBits.wang.
+// The avc1 entry must match before we accept this restricted slice syntax.
+// No scaling lists, external references, residuals or motion vectors.
+import Binary;
+import "AvcBits.wang" as Avc;
+import "Mp4Index.wang" as Index;
+import "Mp4Mux.wang" as Mux;
+
+class Bits {
+    pos:int32; stop:int32; value:int32; left:int32; zeros:int32; invalid:bool;
+    fn bit(src:bytes) -> int32 {
+        if (self.left==0) {
+            if (self.pos>=self.stop) { self.invalid=true; return 0; }
+            var octet=src[self.pos] as int32; self.pos+=1;
+            if (self.zeros==2 && octet<=3) {
+                if (octet!=3 || self.pos>=self.stop || src[self.pos]>3) { self.invalid=true; return 0; }
+                octet=src[self.pos] as int32; self.pos+=1; self.zeros=0;
+            }
+            if (octet==0) { self.zeros+=1; } else { self.zeros=0; }
+            self.value=octet; self.left=8;
+        }
+        const v=self.value/128; self.value=(self.value%128)*2; self.left-=1; return v;
+    }
+    fn take(src:bytes,n:int32) -> int32 {
+        var v=0;
+        for i in 0..n { v=2*v+self.bit(src); }
+        return v;
+    }
+    fn ue(src:bytes) -> int32 {
+        var width=0; var power=1;
+        while (self.bit(src)==0) {
+            if (self.invalid || width>=16) { self.invalid=true; return -1; }
+            width+=1; power*=2;
+        }
+        return power-1+self.take(src,width);
+    }
+    fn align() -> bool {
+        if (self.invalid || self.value!=0) { return false; }
+        self.left=0; return true;
+    }
+}
+
+fn clamp(value:int32) -> int32 {
+    if (value<0) { return 0; } if (value>65280) { return 255; } return value/256;
+}
+
+pub class Picture {
+    width:int32; height:int32; columns:int32; count:int32; samples:bytes;
+    sequence:int32; error:string;
+    fn read(src:bytes,start:int32,size:int32,key:bool) -> string {
+        if (start<0 || size<7 || size>src.Len()-start || Binary.read_be(src,start,4)!=size-4) { return "invalid portable NAL length"; }
+        const code=src[start+4];
+        if ((key && code!=101) || (!key && (code!=65 || self.sequence<0))) { return "expected indexed IDR or referenced P slice"; }
+        const s=new Bits {pos:start+5,stop:start+size,value:0,left:0,zeros:0,invalid:false};
+        var kind=0; if (key) { kind=2; }
+        if (s.ue(src)!=0 || s.ue(src)!=kind || s.ue(src)!=0) { return "unsupported AVC slice"; }
+        const number=s.take(src,4);
+        if (key) {
+            const id=s.ue(src);
+            if (number!=0 || id<0 || id>1 || s.take(src,2)!=0) { return "invalid IDR header"; }
+        } else if (number!=(self.sequence+1)%16 || s.take(src,3)!=0) { return "invalid P frame reference"; }
+        if (s.ue(src)!=0 || s.ue(src)!=1 || s.invalid) { return "unexpected quantizer or loop filter"; }
+        var block=0;
+        while (block<self.count) {
+            var mode=25;
+            if (!key) {
+                const skip=s.ue(src);
+                if (s.invalid || skip<0 || skip>self.count-block) { return "invalid AVC skip run"; }
+                block+=skip; if (block==self.count) { break; }
+                mode=30;
+            }
+            if (s.ue(src)!=mode || !s.align() || s.stop-s.pos<384) { return "expected a complete aligned I_PCM macroblock"; }
+            // PortableMovie emits limited range 8-bit BT.601 only. A zero
+            // inside a PCM block would require a different escape parser.
+            for j in 0..384 {
+                const v=src[s.pos+j];
+                if (v<16 || v>240 || (j<256 && v>235)) { return "invalid portable video range"; }
+            }
+            Binary.copy(self.samples,block*384,src,s.pos,384); s.pos+=384; s.zeros=0; block+=1;
+        }
+        if (s.bit(src)!=1 || !s.align() || s.pos!=s.stop) { return "bad AVC trailing bits"; }
+        self.sequence=number; return "";
+    }
+    pub fn push(src:bytes,start:int32,size:int32,key:bool) -> bool {
+        if (self.error!="") { return false; }
+        self.error=self.read(src,start,size,key); return self.error=="";
+    }
+    pub fn rgba() -> bytes {
+        if (self.sequence<0 || self.error!="") { return Bytes.New(0); }
+        const image=Bytes.New(self.width*self.height*4);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                const p=((y/16)*self.columns+x/16)*384;
+                const uv=(y%16)/2*8+(x%16)/2;
+                const l=(self.samples[p+(y%16)*16+x%16] as int32-16)*298+128;
+                const cb=self.samples[p+256+uv] as int32-128;
+                const cr=self.samples[p+320+uv] as int32-128;
+                const at=(y*self.width+x)*4;
+                image[at]=clamp(l+409*cr); image[at+1]=clamp(l-100*cb-208*cr);
+                image[at+2]=clamp(l+516*cb); image[at+3]=255;
+            }
+        }
+        return image;
+    }
+}
+
+pub fn decoder(info:Index.Index) -> Picture {
+    const w=info.width; const h=info.height; const num=info.timescale; const den=info.constant_delta;
+    const pic=new Picture {width:w,height:h,columns:0,count:0,samples:Bytes.New(0),sequence:-1,error:"expected VBuilder portable AVC"};
+    if (info.error!="" || w<16 || h<16 || w>4096 || h>4096 || w%2!=0 || h%2!=0 ||
+        num<1 || num>120000 || den<1 || den>1001 || num<den || num>120*den) { return pic; }
+    if (!Mux.same_bytes(info.description,Avc.description(w,h,num,den))) { return pic; }
+    pic.columns=(w+15)/16; pic.count=pic.columns*((h+15)/16);
+    pic.samples=Bytes.New(pic.count*384); pic.error=""; return pic;
+}
+
+pub class Clip {
+    info:Index.Index; offsets:List<int32>; sync:List<bool>; pic:Picture; current:int32;
+    pub fn seek(src:bytes,index:int32) -> string {
+        if (self.pic.error!="") { return self.pic.error; }
+        if (index<0 || index>=self.offsets.Len() || src.Len()!=self.info.bytes_total) { return "frame outside indexed clip"; }
+        var start=index;
+        while (start>0 && !self.sync.Get(start) && start!=self.current) {
+            start-=1;
+            if (index-start>240) { return "portable AVC keyframe distance exceeds 240"; }
+        }
+        if (start==self.current) { start+=1; }
+        for i in start..index+1 {
+            if (!self.pic.push(src,self.offsets.Get(i),self.info.sizes.Get(i),self.sync.Get(i))) { return self.pic.error; }
+            self.current=i;
+        }
+        return "";
+    }
+}
+pub fn open(src:bytes) -> Clip {
+    const info=Index.memory(src);
+    const clip=new Clip {info:info,pic:decoder(info),current:-1,offsets:List.New(),sync:List.New()};
+    if (info.error!="") { clip.pic.error=info.error; return clip; }
+    if (clip.pic.error!="") { return clip; }
+    var key=0;
+    for chunk in info.chunks {
+        var offset=chunk.start as int32;
+        for i in 0..chunk.samples {
+            const n=clip.offsets.Len();
+            const idr=key<info.sync.Len() && info.sync.Get(key)==n+1;
+            if (idr) { key+=1; }
+            clip.offsets.Push(offset); clip.sync.Push(idr); offset+=info.sizes.Get(n);
+        }
+    }
+    return clip;
+}

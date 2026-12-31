@@ -7,6 +7,15 @@ sheet can sequence many takes, actors and cameras without creating a single
 enormous skeletal clip. The same evaluated pose can be probed numerically, shown
 as a single PNG, or streamed to H.264 MP4.
 
+## Decode a frame
+
+```powershell
+$proof = & $cli film decode walk.mp4 --frame 50 --json | ConvertFrom-Json
+if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.revision_sha256 -o build/walk50.png --json }
+```
+
+The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI and single-track MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
+
 ## Non-destructive strip editing
 
 `film sequence` reads a **.sequence.json** sheet and existing silent VBuilder MP4 files, not a film render recipe. No preview or re-encoding is required for byte-range copies. Use a new output. For example, place the following beside an existing 24 fps movie of at least 72 frames with an IDR at frame 48.
@@ -40,7 +49,7 @@ if ($plan.ok) { & $cli film splice cut.sequence.json --expect-source $plan.revis
 ## Audio and frame decode modules
 
 - `WavAudio.wang` provides deterministic PCM WAV editing and mixing without external codecs: `load_wav`/`save_wav` (8/16/24/32-bit mono/stereo PCM input, 16-bit WAV output), `trim`, `gain`, `fade`, `resample`, `adapt_channels`, `mix` (offset, gain, optional looping), `concat`, `reverse`, `normalize`, `peak`/`rms` and `report` (`vbuilder.wav-audio/1`). File helpers `load_wav_file`/`save_wav_file` use explicit `.wav` paths. Mixing is sidecar audio; MP4 muxing remains silent.
-- `VideoFrames.wang` decodes bounded animated `GIF87a/89a` (global/local palettes, transparency, disposal, interlace, LZW) and uncompressed `BI_RGB` 24/32-bit AVI (`decode_gif`, `decode_avi`, file variants) into RGBA `Video` frames with rational `num/den` rate and per-frame delays. Limits: 2048 px GIF / 4096 px AVI, 4096/8192 frames, 64M pixels and 256 MiB decoded output. This is frame decoding for GIF and uncompressed AVI, not a compressed-H.264 decoder.
+- `VideoFrames.wang` decodes bounded animated `GIF87a/89a` (global/local palettes, transparency, disposal, interlace, LZW) and uncompressed `BI_RGB` 24/32-bit AVI (`decode_gif`, `decode_avi`, file variants) into RGBA `Video` frames with rational `num/den` rate and per-frame delays. Limits: 2048 px GIF / 4096 px AVI, 4096/8192 frames, 64M pixels and 256 MiB decoded output. For portable H.264 input use `AvcPicture.wang` via `film decode`.
 
 ## Animated ink
 

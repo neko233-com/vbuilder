@@ -163,6 +163,8 @@ All four curve tools take a flat list of 2..4096 XYZ tuples (coordinates within 
 
 The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe syntax. `vbuilder.builtin/1` returns `id`, `ok`, resolved `args`, `parts`, `sockets`, source text in `result_json` and optional `lod_group` or `layout` ([vbuilder.level/1](game-assets.md#level-layout)); failures contain `error`. `model.lod` is an Agent operation, not a new pipe operator.
 
+[Film decode](film.md#decode-a-frame) returns `vbuilder.film-report/1` with `decoded`, `frame`, `frames`, `width`, `height`, `delay_us`, `rgba_sha256`, `revision_sha256` and optional output `sha256`. GIF delay zero is preserved.
+
 [Send to Unreal](delivery.md#send-to-unreal) is a separate PowerShell entry point. Its `vbuilder.unreal-transfer/1` receipt includes `operation`, `class`, `meshes`, `triangles`, `sha256` and `live_verified`. Live successes include `packages` and `source`. A reimport also reports `previous_sha256`. Offline validation cannot claim live import.
 
 An optional `vbuilder.look/1` field `lut` accepts `cube` (IRIDAS 3D table text), optional `sha256` of that exact text and `strength` from 0 to 1 (default 1). The file importer accepts ASCII up to 4 MiB, 40,000 line breaks and 1,024 bytes per line. Set `LUT_3D_SIZE` to 2..33. Optional `DOMAIN_MIN` and `DOMAIN_MAX` default to black and white. Each channel span must be at least 0.000001. Entries and bounds have maximum absolute value 65,504. Beauty output uses tetrahedral interpolation on the clamped display color and reports `lut_sha256`. Auxiliary passes skip the grade.
