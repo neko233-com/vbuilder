@@ -1,0 +1,92 @@
+// Preflight the bytes consumed by UE's monitored folder, then match a live
+// registry result to the typed package, source filename and import digest.
+import OperatingSystem;
+import "../src/FsUtil.wang" as Files;
+import "../src/EditJson.wang" as J;
+import "../src/ExchangeImport.wang" as Exchange;
+import "../src/FbxSkel.wang" as Skeleton;
+
+fn error(message:string) -> json {
+    const out=Json.Parse(r#"{"ok":false}"#); Json.Set(out,"error",Json.FromString(message)); return out;
+}
+fn preflight(kind:string,path:string) -> json {
+    const bytes_in=Files.bounded_bytes(path,1,33554432);
+    if (bytes_in.Len()==0) { return error("expected a readable FBX up to 32 MiB"); }
+    const out=Json.Object(); var triangles=0; var meshes=0;
+    if (kind=="StaticMesh") {
+        const scene=Exchange.read_fbx_bytes(bytes_in);
+        if (!scene.ok) { return error(scene.error); }
+        meshes=scene.parts.Len();
+        for m in scene.parts { triangles+=m.tcount(); }
+        Json.Set(out,"unit_scale",Json.FromF64(scene.unit_scale));
+    } else if (kind=="SkeletalMesh") {
+        const doc=Skeleton.import_bytes(bytes_in);
+        if (!J.flag(doc,"ok") || J.get_int(doc,"joint_count",0)<1) { return error("invalid or unbound skeletal FBX"); }
+        const parts=Json.Get(doc,"meshes"); meshes=Json.Len(parts);
+        for i in 0..meshes {
+            const part=J.row(parts,i);
+            const total=Json.Len(Json.Get(part,"vertices"))/3;
+            const weights:List<float64> = List.New();
+            for j in 0..total { weights.Push(0.0); }
+            const clusters=Json.Get(part,"weights");
+            for j in 0..Json.Len(clusters) {
+                const group=J.row(clusters,j);
+                const ids=Json.Get(group,"indexes"); const values=Json.Get(group,"weights");
+                if (Json.Len(ids)!=Json.Len(values)) { return error("bad influence count"); }
+                for k in 0..Json.Len(ids) {
+                    const id=J.row(ids,k); const w=Json.AsF64(J.row(values,k));
+                    if (!J.integer(id,0,total-1) || !(w>=0 && w<=1.00001)) { return error("invalid joint influence"); }
+                    const idx=Json.AsI64(id) as int32; weights.Set(idx,weights.Get(idx)+w);
+                }
+            }
+            for w in weights { if (Math.Abs(w-1)>0.0001) { return error("missing or unnormalized vertex weights"); } }
+            triangles+=Json.Len(Json.Get(part,"triangles"))/3;
+        }
+        Json.Set(out,"bones",Json.Get(doc,"joint_count"));
+        Json.Set(out,"tracks",J.idx(Json.Len(Json.Get(doc,"animation.tracks"))));
+    } else { return error("unknown UE mesh class"); }
+    if (meshes<1 || triangles<1) { return error("empty FBX"); }
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"class",Json.FromString(kind));
+    Json.Set(out,"triangles",J.idx(triangles)); Json.Set(out,"meshes",J.idx(meshes));
+    Json.Set(out,"sha256",Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(bytes_in))));
+    return out;
+}
+
+pub fn registry(doc:json) -> json {
+    const kind=J.text(doc,"class"); const prefix=J.text(doc,"folder")+"/";
+    const leaf=J.text(doc,"file"); const hash=J.text(doc,"md5").ToLower();
+    if ((kind!="StaticMesh" && kind!="SkeletalMesh") || !prefix.StartsWith("/Game/VBuilder/") ||
+        hash.Len()!=32 || hash=="00000000000000000000000000000000" || !leaf.EndsWith(".fbx")) {
+        return error("invalid asset identity");
+    }
+    for i in 0..hash.Len() { if (!"0123456789abcdef".Contains(hash.Substr(i,1))) { return error("invalid import digest"); } }
+    const rows=Json.Get(doc,"assets");
+    if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>256) { return error("no bounded asset registry result"); }
+    const seen:Map<string,bool> = Map.New();
+    const paths=Json.Array();
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i); const name=J.text(row,"Name"); const path=J.text(row,"Path");
+        if (name=="" || name.Contains("/") || name.Contains(".") || name.Contains("\\") ||
+            path!=prefix+name+"."+name || J.text(row,"Class")!=kind || seen.Has(path)) { return error("unexpected registry asset"); }
+        const files=Json.Get(row,"source_files");
+        if (Json.Type(files)!="array" || Json.Len(files)!=1) { return error("missing or ambiguous source record"); }
+        const f=J.row(files,0); const source=Files.normalize_sep(J.text(f,"RelativeFilename"));
+        if ((source!=leaf && !source.EndsWith(prefix.Substr(5,prefix.Len()-5)+leaf)) ||
+            J.text(f,"FileHash").ToLower()!=hash) { return error("stale or unrelated import"); }
+        seen.Set(path,true); Json.Push(paths,Json.FromString(path));
+    }
+    const out=Json.Parse(r#"{"ok":true}"#); Json.Set(out,"packages",paths); return out;
+}
+
+fn main() {
+    const args=OperatingSystem.args();
+    var out=error("expected a transfer operation");
+    if (args.Len()==2) {
+        if (args.Get(0)=="registry") {
+            const b=Files.bounded_bytes(args.Get(1),1,1048576);
+            if (b.Len()>0) { out=registry(Json.Parse(b.AsString())); }
+        } else { out=preflight(args.Get(0),args.Get(1)); }
+    }
+    Io.Println(Json.Stringify(out));
+    if (!J.flag(out,"ok")) { OperatingSystem.exit(1 as int64); }
+}

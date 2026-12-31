@@ -204,3 +204,23 @@ $cli = './build/bin/vbuilder-cli'
 | 文件读取/JSON 错误 | 对应当前模式的 schema（validation/projection/losses） |
 
 纯 Wang 测试：`wang test tests/delivery_model_cli.test.wang --native`。
+
+## Send to Unreal
+
+`scripts/send-unreal.ps1` 接受最长 32 MiB 的单个 FBX。静态模型用 `StaticMesh`，带骨骼的角色用 `SkeletalMesh`。脚本先编译纯 AOT Wang 校验程序，再读回网格、骨骼和逐顶点权重。只做离线检查时运行以下命令。
+
+```powershell
+pwsh -NoProfile -File ./scripts/send-unreal.ps1 -Asset build/hero.fbx -Kind SkeletalMesh -ValidateOnly
+```
+
+发送前在本机打开目标项目。编辑器需开启 [Auto Reimport](https://dev.epicgames.com/documentation/en-us/unreal-engine/reimporting-assets-automatically-in-unreal-engine)，监视 Content 并允许自动创建资产。仅在可信本机启用 [Remote Control HTTP](https://dev.epicgames.com/documentation/unreal-engine/remote-control-api-http-reference-for-unreal-engine) 和 Editor Scripting Utilities。适配器只访问 127.0.0.1，默认端口 30010，可指定 `-Port`。它不会启动远程控制服务或修改引擎设置。若 Unreal 弹出导入选项，请在编辑器中完成选择。
+
+```powershell
+$send = @{Project='./Game/Game.uproject'; Name='Hero'; Kind='SkeletalMesh'}
+$first = & ./scripts/send-unreal.ps1 @send -Asset build/hero.fbx | ConvertFrom-Json
+& ./scripts/send-unreal.ps1 @send -Asset build/hero-revised.fbx -ExpectedSha256 $first.sha256
+```
+
+首次发送只新建 `Content/VBuilder/Hero/Hero.fbx`，要求对应目录尚不存在。更新前检查上次内容的 SHA-256 和编辑器登记的来源，再替换该 FBX。替换要求项目和暂存目录位于同一卷。更新时避免同时从其他工具写入同一文件。相同内容只检查，不触发重导。超时不会删除已送达的文件。确认编辑器导入完成后，可用输出文件当前的 SHA-256 和同一 FBX 重新检查。
+
+结果 `vbuilder.unreal-transfer/1` 的 `operation` 为 `validate`、`import`、`reimport` 或 `inspect`。只有打开的项目路径、包名、网格类型、来源和 [FileHash](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FAssetImportInfo/FSourceFile?lang=en-US) 相符时，才会报告 `live_verified=true`。更新还要求之前的网格包集合保持一致。若 [Get Tag Values](https://dev.epicgames.com/documentation/unreal-engine/BlueprintAPI/EditorScripting/Asset/GetTagValues?lang=en-US) 不能提供唯一的 SourceFile 记录，验证失败。此结果不覆盖动画回放、材质、保存包或 GPU 帧。当前已验证本地传输流程，真实编辑器首导和再导仍待验收。
