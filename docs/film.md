@@ -14,7 +14,7 @@ $proof = & $cli film decode walk.mp4 --frame 50 --json | ConvertFrom-Json
 if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.revision_sha256 -o build/walk50.png --json }
 ```
 
-The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI and single-track MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
+The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI, wang-av VP8 keyframe WebM and MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
 
 ## Attach a PCM soundtrack
 
@@ -52,7 +52,8 @@ if ($proof.ok) { & $cli film composite edit.sequence.json --frame 7 --device gpu
 - `rect` is an optional top-left pixel rectangle [x,y,width,height] within the canvas, default full size. Opacity defaults to 100 percent. Fade-in and wipe reach full strength on their Nth frame. Fade-out applies the same ramp in reverse. Lengths default to zero. Sampling uses nearest pixel centres and source-over in display RGB.
 - In Studio use Overlay, At head, the opacity percentage, Fade, Wipe and Base. Next cycles through obscured strips. Red indicates an overrun. The edit `{"op":"overlay","id":"inset","layer":{"start":4,"opacity":60}}` replaces the whole overlay. Use `{"op":"base","id":"inset"}` before splitting. Copy JSON preserves resolved layers. Stream-copy commands reject overlays.
 - CLI and read-only MCP return a decoded frame digest (default frame 0). CLI output renders the whole edit. The revision pins the sheet, every source and the active backend. Default `auto` prefers Metal or D3D12 and reports CPU fallback. Explicit `gpu` requires hardware. AVC decoding and encoding run on CPU.
-- Up to eight MP4 sources totalling 64 MiB, 4096 per side, 2,097,152 pixels per source frame, 15 simultaneous layers under 8,388,608 input pixels. Up to 8192 base frames, 64 Mi output pixels, 512 Mi pixels of seek/decode work and 8 MiB per new MP4. Use matching frame rates.
+- Up to eight portable MP4 or wang-av WebM sources totalling 64 MiB, 4096 per side, 2,097,152 pixels per source frame, 15 simultaneous layers under 8,388,608 input pixels. Up to 8192 base frames, 64 Mi output pixels, 512 Mi pixels of seek/decode work and 8 MiB per new movie. Use matching frame rates.
+- Choose the container with the output extension. The shared [wang-av](https://github.com/neko233-com/wang-av/tree/v0.15.0) adapter supports RGB24 AVI, ARGB32 MOV and intra VP8 WebM. WebM requires width and height divisible by 16. It uses BT.601 limited range, quantizer 12, up to 4 MiB per keyframe and millisecond timestamps rounded from the absolute frame clock. `film decode` and `film composite` read this finite Wang WebM layout, including matching OpenSpine exports. Compositing validates each block time against the edit rate. Stream-copy editing still requires MP4.
 
 ## Non-destructive strip editing
 

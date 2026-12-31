@@ -1,5 +1,6 @@
 // Frame-accurate short edits. Keep immutable inputs and a single texture
 // surface for the duration of a job. Encoded strip copies use VideoSequence.
+import "FilmAv.wang" as Shared;
 import "VideoSequence.wang" as Sequence;
 import "SequenceDesk.wang" as Desk;
 import "VideoBlend.wang" as Blend;
@@ -11,7 +12,7 @@ import "FsUtil.wang" as Files;
 import "EditJson.wang" as J;
 
 class Source {
-    data:bytes; clip:Avc.Clip;
+    data:bytes; clip:Avc.Clip; web:Shared.Webm; width:int32; height:int32; count:int32;
 }
 class Strip {
     source:int32; first:int32; count:int32; offset:int32; period:int32;
@@ -41,17 +42,25 @@ class Timeline {
         const ids:List<string> = List.New(); var left=67108864;
         for i in 0..Json.Len(desk.sources) {
             const source=J.row(desk.sources,i); const name=J.text(source,"path");
-            if (!Sequence.safe(name) || left<=0) { return "expected relative MP4 sources within 64 MiB total"; }
+            if (!Sequence.safe_source(name,true) || left<=0) { return "expected relative MP4 or WebM sources within 64 MiB total"; }
             const data=Files.bounded_bytes(Publish.parent(path)+"/"+name,1,left);
-            if (data.Len()==0) { return "unreadable MP4 or exceeded 64 MiB input limit"; }
+            if (data.Len()==0) { return "unreadable movie or exceeded 64 MiB input limit"; }
             left-=data.Len();
             const hash=digest(data); self.pins+=hash;
             if (Json.Has(source,"expect_sha256") && J.text(source,"expect_sha256").ToLower()!=hash) { return "source digest mismatch: "+name; }
+            ids.Push(J.text(source,"id"));
+            const web=Shared.webm();
+            if (Files.ext_lower(name)==".webm") {
+                const err=web.load(data,self.num,self.den); if (err!="") { return err; }
+                self.sources.Push(new Source {data:Bytes.New(0),clip:Avc.open(Bytes.New(0)),web:web,
+                    width:web.width,height:web.height,count:web.packets.Len()});
+                continue;
+            }
             const clip=Avc.open(data); const m=clip.info;
             if (clip.pic.error!="") { return clip.pic.error; }
             if (m.constant_delta as int64*self.num as int64!=m.timescale as int64*self.den as int64 ||
                 m.width>4096 || m.height>4096 || m.width*m.height>2097152) { return "source resolution or frame clock mismatch"; }
-            ids.Push(J.text(source,"id")); self.sources.Push(new Source {data:data,clip:clip});
+            self.sources.Push(new Source {data:data,clip:clip,web:web,width:m.width,height:m.height,count:m.frames()});
         }
         for pass in 0..2 {
             for i in 0..Json.Len(rows) {
@@ -60,9 +69,9 @@ class Timeline {
                 var index=0;
                 while (index<ids.Len() && ids.Get(index)!=J.text(row,"source")) { index+=1; }
                 if (index==ids.Len()) { return "unknown source"; }
-                const info=self.sources.Get(index).clip.info;
+                const info=self.sources.Get(index);
                 const end=J.get_int(row,"out",0);
-                if (end>info.frames()) { return "strip exceeds source duration"; }
+                if (end>info.count) { return "strip exceeds source duration"; }
                 if (J.flag(row,"muted")) { continue; }
                 if (self.width==0) { self.width=info.width; self.height=info.height; }
                 const layer=Json.Get(row,"overlay"); const rect=Blend.full(self.width,self.height);
@@ -83,7 +92,7 @@ class Timeline {
             var layers=0; var pixels=0;
             for s in self.strips {
                 if (s.first<=f && f<s.first+s.count) {
-                    const inf=self.sources.Get(s.source).clip.info;
+                    const inf=self.sources.Get(s.source);
                     pixels+=inf.width*inf.height; layers+=1;
                     if (layers>15 || pixels>=8388608) { return "frame exceeds the texture budget"; }
                 }
@@ -98,13 +107,21 @@ class Timeline {
             if (t<0 || t>=s.count) { continue; }
             const src=self.sources.Get(s.source); const clip=src.clip; const m=clip.info;
             const pos=s.offset+t%s.period;
+            s.animate(t);
+            if (src.web.packets.Len()>0) {
+                self.work+=src.width as int64*src.height;
+                if (self.work>536870912) { self.error="video decode budget exceeded"; break; }
+                const rgba=src.web.rgba(pos); self.error=src.web.error;
+                if (self.error!="") { break; }
+                if (!canvas.layer(rgba,src.width,src.height,s.rect)) { self.error=canvas.error; break; }
+                continue;
+            }
             // Bound actual decoding work, including alternating seeks into one file.
             var start=pos;
             while (start>0 && !clip.sync.Get(start) && start!=clip.current && pos-start<=240) { start-=1; }
             self.work+=(1+pos-start) as int64*m.width as int64*m.height as int64;
             if (self.work>536870912) { self.error="AVC decode budget exceeded"; break; }
             self.error=clip.seek(src.data,pos); if (self.error!="") { break; }
-            s.animate(t);
             if (!canvas.layer(clip.pic.rgba(),m.width,m.height,s.rect)) { self.error=canvas.error; break; }
         }
         if (self.error!="") { return Bytes.New(0); }
@@ -116,6 +133,18 @@ class Timeline {
             Json.Set(report,"rgba_sha256",Json.FromString(digest(b))); return "";
         }
         if (self.frames as int64*self.width as int64*self.height as int64>67108864) { return "output pixel budget exceeded"; }
+        const ext=Files.ext_lower(dest);
+        if (ext!=".mp4") {
+            const encoder=Shared.writer(ext,self.width,self.height,self.num,self.den);
+            for f in 0..self.frames {
+                const rgba=self.draw(canvas,f); if (self.error!="") { return self.error; }
+                if (f==index) { Json.Set(report,"rgba_sha256",Json.FromString(digest(rgba))); }
+                if (!encoder.push(rgba)) { return encoder.error; }
+            }
+            const result=encoder.finish(); if (encoder.error!="") { return encoder.error; }
+            if (result.Len()==0 || !Disk.write_bounded_new(dest,result)) { return "expected a new writable movie up to 8 MiB"; }
+            Json.Set(report,"sha256",Json.FromString(digest(result))); return "";
+        }
         const movie=Encoder.memory(self.width,self.height,self.num,self.den);
         const pixels=Ptr.Alloc(4*self.width*self.height);
         if (pixels==Ptr.Null()) { return "pixel allocation failed"; }
@@ -142,7 +171,10 @@ fn failure(code:string,msg:string) -> json {
 pub fn request(q:json,can_write:bool) -> json {
     const writing=Json.Has(q,"out"); const dest=J.text(q,"out");
     if (writing && !can_write) { return failure("E_READ_ONLY","use CLI to publish"); }
-    if (writing && Files.ext_lower(dest)!=".mp4") { return failure("E_USAGE","expected -o NEW.mp4"); }
+    const ext=Files.ext_lower(dest);
+    if (writing && ext!=".mp4" && ext!=".webm" && ext!=".avi" && ext!=".mov") {
+        return failure("E_USAGE","expected a new MP4, WebM, AVI or MOV");
+    }
     const t=new Timeline {sources:List.New(),strips:List.New(),width:0,height:0,frames:0,num:0,den:0,pins:"",error:"",work:0};
     const why=t.load(J.text(q,"path"));
     if (why!="") { return failure("E_SEQUENCE",why); }

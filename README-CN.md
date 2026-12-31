@@ -110,9 +110,9 @@
 
 可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV 和视频，用 `film audio` 提取音轨。
 
-用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4。
+用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4、WebM、AVI 或 MOV。
 
-用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、GIF 或未压缩 AVI 中的动画帧。
+用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、wang-av VP8 WebM、GIF 或未压缩 AVI 中的动画帧。
 
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 

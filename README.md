@@ -111,9 +111,9 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Attach a PCM soundtrack](docs/film.md#attach-a-pcm-soundtrack) with `film mux` and inspect it with `film audio`.
 
-[Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4 export.
+[Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4, WebM, AVI or MOV export.
 
-[Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, GIF or uncompressed AVI.
+[Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, wang-av VP8 WebM, GIF or uncompressed AVI.
 
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 
