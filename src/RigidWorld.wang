@@ -1,0 +1,92 @@
+// Same conservative Metal / D3D11 compute BVH as cloth queries. One private
+// triangle slot per body carries its axis-aligned limits. SAT, curved contacts
+// and sequential impulses always use CPU doubles in deterministic tree order.
+import "RigidBody.wang" as rb;
+import "ClothPairs.wang" as pairs;
+import "LookDevice.wang" as device;
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+
+class Pair { a:int32; b:int32; manifold:rb.Manifold; }
+
+pub class World {
+    bodies:List<rb.Body>; proxy:c.Mesh; tree:pairs.Index; gpu:device.Compute;
+    gravity:c.V3; iterations:int32; mode:string; backend:string; reason:string;
+    steps:int32; dispatches:int32; retries:int32; candidates:int32; contacts:int32;
+    peak:float64; error:string;
+
+    pub fn close() { self.gpu.close(); }
+    pub fn stats() -> json {
+        const out=Json.Object();
+        Json.Set(out,"broadphase",Json.FromString(self.backend));
+        Json.Set(out,"fallback_reason",Json.FromString(self.reason));
+        Json.Set(out,"solver",Json.FromString("cpu-f64"));
+        Json.Set(out,"steps",j.idx(self.steps)); Json.Set(out,"gpu_dispatches",j.idx(self.dispatches));
+        Json.Set(out,"cpu_rows",j.idx(self.retries)); Json.Set(out,"candidate_pairs",j.idx(self.candidates));
+        Json.Set(out,"contacts",j.idx(self.contacts)); Json.Set(out,"max_overlap_m",Json.FromF64(self.peak));
+        return out;
+    }
+    fn bounds() {
+        const m=self.proxy;
+        for i in 0..self.bodies.Len() {
+            const body=self.bodies.Get(i); const h=body.bounds(); const p=body.center;
+            if (i>=m.tcount()) {
+                m.add_vert(0,0,0); m.add_vert(0,0,0); m.add_vert(0,0,0);
+                m.add_tri(3*i,3*i+1,3*i+2);
+            }
+            m.set_pt(3*i,c.vSub(p,h)); m.set_pt(3*i+1,c.vAdd(p,h)); m.set_pt(3*i+2,p);
+        }
+        self.tree.refit(m,m);
+    }
+    pub fn step(dt:float64) -> bool {
+        if (self.error!="") { return false; }
+        if (self.bodies.Len()<1 || self.bodies.Len()>256 || (self.steps>0 && self.bodies.Len()!=self.proxy.tcount()) ||
+            !(dt>0 && dt<=0.1) || self.iterations<1 || self.iterations>64) {
+            self.error="Invalid rigid step, iteration count or changed body list"; return false;
+        }
+        for b in self.bodies {
+            b.advance(dt,self.gravity);
+            if (!(c.vLen(b.center)<1e6 && c.vLen(b.velocity)<1e5 && c.vLen(b.spin)<1e5)) {
+                self.error="Rigid body exceeded simulation bounds"; return false;
+            }
+        }
+        self.bounds();
+        const prefer=self.mode!="cpu" && self.reason=="";
+        const rows=self.tree.walk(self.gpu,prefer,self.proxy,self.proxy,self.proxy,true,32768);
+        self.backend=rows.backend; self.retries+=rows.repeats;
+        if (prefer && rows.backend!="cpu-bvh") { self.dispatches+=1; }
+        if (rows.reason!="") { self.reason=rows.reason; }
+        if (self.mode=="gpu" && self.dispatches<=self.steps) { self.error="Rigid GPU broad phase unavailable: "+self.reason; return false; }
+        self.candidates+=rows.ids.Len();
+        if (self.candidates>4000000) { self.error="Rigid pair budget exceeded"; return false; }
+        const active:List<Pair> = List.New();
+        for i in 0..self.bodies.Len() {
+            const a=self.bodies.Get(i);
+            for k in rows.starts.Get(i)..rows.starts.Get(i+1) {
+                const h=rows.ids.Get(k); const b=self.bodies.Get(h);
+                if (a.inv+b.inv==0) { continue; }
+                const manifold=rb.collide(a,b);
+                if (manifold.points.Len()==0) { continue; }
+                for pt in manifold.points { self.peak=Math.Max(self.peak,pt.depth); }
+                self.contacts+=manifold.points.Len();
+                active.Push(new Pair {a:i,b:h,manifold:manifold});
+            }
+        }
+        if (self.contacts>12000000/self.iterations) { self.error="Rigid solver contact budget exceeded"; return false; }
+        for pass in 0..self.iterations {
+            for i in 0..active.Len() {
+                const pair=active.Get(i);
+                const a=self.bodies.Get(pair.a); const b=self.bodies.Get(pair.b);
+                for point in pair.manifold.points { point.solve(a,b,dt); }
+            }
+        }
+        for b in self.bodies { b.correct(dt); }
+        self.steps+=1; return true;
+    }
+}
+
+pub fn create(mode:string) -> World {
+    return new World {bodies:List.New(),proxy:c.new_mesh("broadphase"),tree:pairs.index(),gpu:device.idle(),
+        gravity:c.v3(0,0,-9.80665),iterations:16,mode:mode,backend:"",reason:"",steps:0,dispatches:0,retries:0,
+        candidates:0,contacts:0,peak:0.0,error:""};
+}
