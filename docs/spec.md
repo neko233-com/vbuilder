@@ -12,6 +12,8 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 [`model.text`](agent.md#outline-lettering) also accepts an object `font:{file,sha256,face?,segments?}` for TrueType outlines. The receipt adds `font:"opentype"`, `font_sha256`, `face`, `segments`, `counter_holes`, `islands` and `units_per_em` alongside glyph count, width, height and depth.
 
+Studio context includes `lettering` (the pending operation) and `lettering_result` (its evaluated detail) while the lettering preview is valid.
+
 [Film ink](film.md#animated-ink) accepts empty layers and optional stroke `gaps` containing up to 4,096 distinct hidden frames within the inclusive stroke range.
 
 Optional [`extrude`](agent.md#face-extrusion) names a face mask output. The receipt additionally reports `selected_faces`, `boundary_loops`, `side_triangles` and `topology_backend`.

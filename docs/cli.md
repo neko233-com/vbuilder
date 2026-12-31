@@ -44,6 +44,8 @@ For [face extrusion](agent.md#face-extrusion) use `examples/cornice.field.json` 
 
 For [outline lettering](agent.md#outline-lettering), pin a local font and run `agent apply MODEL --plan build/label.json --dry-run --json`. Inspect the hole count and actual width before committing the label.
 
+Curves → Lettering → Copy label supplies the operation for the plan. A valid preview adds `lettering` and `lettering_result` to the Studio context.
+
 Use Render → Grease → Copy relief to get a complete operation for the active frame. The film sampler and the CLI respect the same [per-frame gaps](film.md#animated-ink).
 
 Use the same operation with [multi-input graphs](agent.md#geometry-graphs). Choose a stage by changing `graph.output` before a dry run.

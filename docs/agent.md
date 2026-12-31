@@ -824,6 +824,10 @@ to publish a new file locally. Use the returned graph in `material.bake_pbr`,
 
 ## Outline lettering
 
+In Studio, open **Curves → Lettering**. Choose **Font file** for a local outline face or **Stroke font** for the built-in alphabet. Edit the text, em size, extrusion depth, origin and tracking. Click **Alignment** to cycle between left, centre and right. For a collection choose **Font face** by index. **Curve samples** controls the quadratic approximation. Check the advance and counter count under the preview.
+
+The draft has its own undo and redo history. **Copy label** copies the operation, including the selected font path and fingerprint. **Bake label** appends a mesh snapshot to the scene. A changed font blocks insertion until the file is selected again. Scene undo removes the inserted part.
+
 Use a local font for a house number, equipment nameplate or other single-line inscription. The plan pins the file's SHA-256. The generated mesh is saved with the model, so recipients can open the result without installing that font.
 
 ```powershell
