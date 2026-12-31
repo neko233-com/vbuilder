@@ -67,10 +67,28 @@ function Get-ExternalDiagnostics([string]$Check, [int]$Code) {
 Push-Location -LiteralPath $work
 try {
     # Do not allow output files or a compiler cache from an earlier adapter run.
-    foreach ($file in 'driver','src','packages','wang.toml','wang-home','bin','input.glb','import.json','metrics.json','cpu.png','frame.png') {
+    foreach ($file in 'reference','walk-reference.bin','human_180.vbuilder','driver','src','packages','wang.toml','wang-home','bin','input.glb','import.json','metrics.json','cpu.png','frame.png') {
         if (Test-Path -LiteralPath $file) { throw "Expected a fresh engine work directory; found $file" }
     }
     $hashes = [ordered]@{}
+    # Construct the reference directly from authored geometry, independent of
+    # the GLB writer and the BlackEngine runtime. Run it in the isolated work dir.
+    Push-Location -LiteralPath $repo
+    try {
+        $source = 'integration/WalkReference.wang'
+        $hashes[$source] = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
+        Copy-Item -LiteralPath 'examples/characters/human_180.vbuilder' -Destination $work
+        $referenceCheck = & $wang check $source 2>&1 | Out-String
+        if ($LASTEXITCODE -or $referenceCheck -notmatch 'ownership: ok \(single-owner model\)') { throw $referenceCheck }
+        & $wang build-bin $source --backend native --no-plugins -o (Join-Path $work 'reference') 2>&1 |
+            Set-Content -LiteralPath (Join-Path $work 'reference-build.log') -Encoding utf8
+        if ($LASTEXITCODE) { throw 'Editor pose reference build failed. See reference-build.log.' }
+    } finally { Pop-Location }
+    & (Join-Path $work "reference/vbuilder$ext")
+    if ($LASTEXITCODE -or (Get-Item -LiteralPath 'walk-reference.bin').Length -ne 1015988) { throw 'Missing editor walk reference.' }
+    foreach ($file in 'human_180.vbuilder','walk-reference.bin',"reference/vbuilder$ext") {
+        $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+    }
     foreach ($rel in $modules) {
         $src = Join-Path $engine $rel
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $rel) | Out-Null
@@ -107,6 +125,9 @@ try {
     $metrics = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json -AsHashtable
     if ($metrics.source_sha256 -ne (Get-FileHash -LiteralPath $asset).Hash -or $metrics.clip -cne 'walk' -or
         $metrics.bones -ne 21 -or $metrics.triangles -ne 1660 -or $metrics.moved_vertices -le 0 -or
+        $metrics.pose_keys -ne 17 -or $metrics.pose_corners -ne 84660 -or $metrics.socket_corners -ne 31212 -or
+        $null -eq $metrics.max_position_error_m -or $null -eq $metrics.max_socket_error_m -or
+        $metrics.max_position_error_m -ge 0.00001 -or $metrics.max_socket_error_m -ge 0.00001 -or
         $metrics.materials -le 0 -or $metrics.height_m -lt 1.9 -or $metrics.height_m -gt 2.0 -or
         $metrics.unit_scale -ne 0.01 -or $metrics.root_path_m -le 0 -or $metrics.root_net_m -gt 0.0001) {
         throw 'BlackEngine read a different asset or the imported walk fixture changed geometry, rig or scale.'

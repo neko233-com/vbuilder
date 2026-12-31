@@ -79,7 +79,7 @@ pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -Unit
 pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixture -UnityPipeline
 ```
 
-`-BlackEngineImportOnly` 仅用于内置 BlackEngine 适配器。它校验新烘焙的 GLB、骨架、比例、根运动和 CPU 蒙皮数据，写入 `import.json` 后退出。成功时 `import_verified=true`，`runtime_verified=false`，引擎整体验收仍为 `untested`。此模式不输出帧，也不能通过 `-RequireComplete`。
+`-BlackEngineImportOnly` 仅用于内置 BlackEngine 适配器。它校验新烘焙的 GLB、骨架、比例、根运动和 CPU 蒙皮数据，写入 `import.json` 后退出。内置适配器单独编译 `integration/WalkReference.wang`，从 `human_180.vbuilder` 和原始动作生成参考位置。BlackEngine 从 GLB 读取 17 个采样时刻，对照 84,660 个三角形角点位置，其中 31,212 个来自挂点。`max_position_error_m` 和 `max_socket_error_m` 均须小于 0.00001 米。此检查不覆盖采样点之间的插值。成功时 `import_verified=true`，`runtime_verified=false`，引擎整体验收仍为 `untested`。此模式不输出帧，也不能通过 `-RequireComplete`。
 
 `-OnlyEngine` 可选 `all`（默认）、`blackengine`、`unity`、`unreal`。脚本在 `build/engine/<run>/<engine>/` 从 `examples/characters/human_180.vbuilder` 重新烘焙 `walk`，不接受旧资产或旧帧。可用 `-Binary`、`-WangExe`、`-BlackEngineRoot`、`-UnityRoot`、`-UnrealRoot` 指定本机工具或引擎。单适配器超时 `-TimeoutSec` 默认 360 秒。
 
