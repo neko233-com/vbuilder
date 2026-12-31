@@ -51,8 +51,7 @@ Wang 1.1.0 的 `Ptr.Call*` 需要 1，`Sys.Gui*` 离屏表面需要 0。离屏�
 
 `-WithGui` 仅用于兼容旧调用；默认已构建 GUI。`-Plugins` 仅对本机 CLI 开启混合 AOT。
 构建脚本将两个入口分别暂存，避免同包同名产物覆盖。在未设置 `WANG_HOME` 时默认使用
-`build/wang-home`；若缺少 typed Git 缓存，仅在隔离的 `build/.gui-dep-bootstrap`
-内预取同名分支或标签。如果分支已前进，脚本会核对缓存来源，补取锁定的 Git 对象，再由 Wang 恢复该提交并确认锁文件未变化。
+`build/wang-home`。空缓存由 `scripts/resolve-packages.ps1` 在 `build/` 下的临时目录精确安装。脚本先用 `--install --commit --reachable` 确认锁定的分支提交可达，再安装正式标签。核对依赖图后，按 Wang 写出的选择器标识填入项目缓存。已有仓库只补取缺少的锁定对象。最后由 `wang get .` 离线核对，项目的 `wang.lock` 保持不变。
 
 跨目标输出在 `build/<target>/bin/`，跳过不能在宿主执行的检查。必须在目标平台重新执行
 [测试流程](testing.md)，跨编译成功不等于在目标平台做过 GUI 或游戏运行验收。
