@@ -2,6 +2,14 @@
 
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
+## Noon · 子午庭院的报时员
+
+<a href="demo/README.md#noon"><img src="demo/screenshots/noon.jpg" width="420" alt="机械兔报时员佩戴象牙白与青绿色护甲、朱红围巾和胸前的黄铜时钟"></a>
+
+在 Motion 中打开[报时员工程](examples/characters/noon.vproject)，播放 `noon_chime`。机械兔转身招手，双耳回弹，胸前的分针走过一圈。[角色建模技能](skills/skill-character-3d/SKILL.md)检查了 118 个源部件，[Agent 计划](examples/characters/noon.plan.json)将它们绑定到 18 根骨骼，并在整个片段中检查双脚支撑。
+
+[动画 GLB](demo/models/noon.glb) · [模型源文件](examples/characters/noon.vbuilder) · [Metal 渲染参数](examples/characters/noon.look.json) · [复现和验证](demo/README.md#noon)
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

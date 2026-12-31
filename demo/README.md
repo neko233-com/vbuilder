@@ -1,3 +1,33 @@
+# Noon
+
+[Animated GLB](models/noon.glb) · [Editable project](../examples/characters/noon.vproject) · [Geometry](../examples/characters/noon.vbuilder) · [Rig and keyframes](../examples/characters/noon.plan.json)
+
+<img src="screenshots/noon.jpg" width="360" alt="Noon in the rest pose, facing the camera at a slight angle">
+
+**Study 1** follows an original brief for a rabbit automaton that keeps time at Meridian Court. The visor, chest dial and independently hinged ears should read at a distance. The boots must rest at Z = 0 with ankle pivots 100 mm above the ground. Each sole measures 195 × 242 mm. The first visor rim broke through the face at the corners. Switching both shells to circular fillets kept the 8 mm central projection, gave the rim 12 mm of border per side and preserved the boot pivots. This is a design study awaiting an independent art reference.
+
+The [character skill](../skills/skill-character-3d/SKILL.md) checked all 118 parts. The source has 19,744 triangles, UVs and 18 rigid joints. The [studio recipe](../examples/characters/noon.look.json) produced the single image above at 800 × 1,000 and 72 samples per pixel on Apple M4 Metal. The GLB contains the three-second `noon_chime` greeting. Its 20,146 exported vertices were checked at all 73 frames with peak position error below 0.00000016 m and zero weight error.
+
+Run from the repository root with fresh output paths under `build/`.
+
+```powershell
+$env:CWANG = 0
+$w = & ./scripts/resolve-wang.ps1
+$cli = './build/bin/vbuilder-cli'
+$src = 'examples/characters/noon'
+& ./skills/skill-character-3d/scripts/loop.ps1 "$src.vbuilder" -Binary $cli -WangExe $w
+& $cli project check "$src.vproject" --json
+& $cli agent look "$src.vbuilder" --look "$src.look.json" -o build/noon.png --json
+$trial = & $cli agent apply "$src.vbuilder" --plan "$src.plan.json" --dry-run --json | ConvertFrom-Json
+if (!$trial.ok) { throw $trial.message }
+& $cli agent apply "$src.vbuilder" --plan "$src.plan.json" --expect-plan $trial.result.plan_sha256 -o build/keeper.vproject --json
+if ($LASTEXITCODE) { throw 'Rig creation failed' }
+& $cli agent bake build/keeper.vproject -o build/keeper.glb --json
+if ($LASTEXITCODE) { throw 'Bake failed' }
+& $cli agent bake "$src.vproject" -o build/noon.glb --json
+if ($LASTEXITCODE -or (Get-FileHash build/noon.glb).Hash -ne (Get-FileHash build/keeper.glb).Hash) { throw 'Check animation' }
+```
+
 # Star Atlas
 
 [Animated compass](models/astrolabe.glb) · [Open in Motion](../examples/characters/astrolabe.vproject) · [Source](../examples/characters/astrolabe.vbuilder) · [Skill](../skills/skill-character-3d/SKILL.md)

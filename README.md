@@ -4,6 +4,14 @@ A native **game-asset editor** and independent **headless tool** written in Wang
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
 
+## Noon · Keeper of Meridian Court
+
+<a href="demo/README.md#noon"><img src="demo/screenshots/noon.jpg" width="420" alt="A clockwork rabbit in ivory and green armour with a red scarf, a luminous face and a brass chest clock"></a>
+
+Open [Noon](examples/characters/noon.vproject) in Motion and play `noon_chime`. The keeper turns to wave, its ears spring back and the minute hand makes one turn. The [character skill](skills/skill-character-3d/SKILL.md) checks the 118 source parts. An [Agent plan](examples/characters/noon.plan.json) binds them to 18 bones and checks both feet through the clip.
+
+[Animated GLB](demo/models/noon.glb) · [Model](examples/characters/noon.vbuilder) · [Metal render settings](examples/characters/noon.look.json) · [Rebuild and verify](demo/README.md#noon)
+
 ## Star Atlas · A navigator’s pocket compass
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="Open brass pocket compass with a pierced lid, turquoise dial and red needle, rendered in vbuilder on Metal" width="560"></a>
