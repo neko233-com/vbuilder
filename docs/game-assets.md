@@ -202,6 +202,14 @@ extents. Directions stay unit length. `grid_m` and `story_m` are exported distan
 `batch_sha256` lists source batch digests in order. `untracked_parts` lists meshes outside
 the batches, including legacy loose stamps. Scenes without any batch markers omit `level`.
 
+#### Levels in a shot
+
+Put a stamped `.vbuilder` script in the [shared prop list](scene-timeline.md#shared-prop-assets). Motion, Agent and cast export replay the recipes and check the evaluated geometry before sampling. A damaged batch stops scene loading. Plain props still use the ordinary static mesh path.
+
+Inspect `agent scene SHOT.timeline.json --json` and look up `result.levels[].asset` in the scene's prop list. The corresponding `level` matches `props[asset].level` in the cast manifest and `asset.extras.level` in its GLB. The exporter compares the encoded JSON on readback. Shared props have one copy per asset even when they appear several times.
+
+The level uses the GLB's local Y-up metres and origin pivot. For each visible instance apply the same placement matrix to its mesh and gameplay data. Convert Z-up scene translations and axes to glTF before composing. Preserve box orientations under rotation. Node positions follow the instance, while link distances describe the unscaled asset. Recompute costs for scaled actors or maps as appropriate.
+
 ### Loose tile kit
 
 `vbuilder-cli asset tilekit --grid 200 --wall 300 --thickness 20` generates 8 seam-safe modular

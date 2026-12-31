@@ -19,6 +19,7 @@
 | 多角色场景 | [嵌套引用子场景](docs/scene-timeline.md#scene-references)，逐实例覆盖动作和挂点，在同一时间轴导出多角色与道具。 |
 | 镜头核验 | 用 `agent scene` 或 MCP [逐帧核对关节、换装和相机](docs/agent.md#inspect-a-shot)，对比约束前后的世界姿态。 |
 | 物品抛落 | [星盘掉珠](docs/scene-timeline.md#rigid-props)演示骨骼挂点释放、桌面碰撞、反弹与可编辑关键帧导出。 |
+| 模块化布景 | 将[已校验关卡](docs/game-assets.md#levels-in-a-shot)作为共享场景道具，随角色镜头交付碰撞盒、门洞和通行路线。 |
 | 角色绑定 | [校正关节轴](docs/cli.md#joint-mapping)，用[模块化模板](docs/agent.md#modular-control-rigs)生成控制器，用[全身 IK](docs/agent.md#whole-body-ik)固定脚部、让双手抓取。 |
 | 蒙皮与表情 | 绘制[分层权重和蒙版](docs/agent.md#weight-layers)，使用[双四元数混合蒙皮](docs/agent.md#dual-quaternion-skinning)、[细节平滑](docs/agent.md#delta-mush)和[表情中间形态](docs/morph.md#in-between-shapes)。可查看 [GPU 一致性检查](docs/gpu-audit.md)。 |
 | 毛发造型 | [绘制头皮密度并调整修改器顺序](docs/agent.md#scalp-grooming)，导出继承头皮权重的发束网格。 |

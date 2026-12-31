@@ -663,6 +663,8 @@ Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene
 
 [Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
 
+[Stamped props](game-assets.md#levels-in-a-shot) add `vbuilder.level-delivery/1` in `vbuilder.agent-scene/1.levels[]` entries `{asset,level}`, cast `props[].level` and prop GLB `asset.extras.level`. The data is local to the shared mesh.
+
 `vbuilder.material-graph/1` supports [named groups](material-graph.md#groups). The `agent graph` result uses `vbuilder.material-edit/1` with `graph`, `compiled` and `outputs`.
 
 `cloth.bake` accepts `settings.layers` for [coupled garments](agent.md#mesh-cloth). Each receipt includes `coupled` when multiple parts share the solve. `parts`, `layer_pairs` and `layer_corrections` identify the solve and its interlayer work.
