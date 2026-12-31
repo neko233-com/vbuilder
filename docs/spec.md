@@ -725,7 +725,7 @@ Linked actors may use [`project_take`](scene-timeline.md#project-takes) with opt
 
 Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene/1` in `result`. `playback` samples the authored scene or rigid bake. Optional `world` reports observed bones and solved constraints. `revision_sha256` covers the shot and dependencies, `source_sha256` the root file and `composition_sha256` the expanded shot.
 
-A [mesh body](scene-timeline.md#level-colliders) accepts `object`, `shape:"mesh"`, `mode` (either `static` or `kinematic`) and optional `friction` and `bounce`. Use a full-length linked prop with constant scale. Only kinematic meshes can translate and rotate. Joint endpoints still require a box or sphere.
+A [mesh body](scene-timeline.md#level-colliders) accepts `object`, `shape:"mesh"`, `mode` (`static`, `kinematic` or `dynamic`) and optional `friction` and `bounce`. Use a full-length linked prop with constant scale. Dynamic meshes must have one closed outward convex shell with 4–128 triangles. They accept `mass`, `release`, `inherit_velocity`, `velocity_m_s` and `spin_deg_s`. The volume centroid determines the centre of mass. Joint endpoints still require a box or sphere.
 
 [Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. `stats.continuous_impacts` counts swept contacts resolved before the substep endpoint. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
 

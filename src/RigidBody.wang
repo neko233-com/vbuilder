@@ -2,6 +2,8 @@
 // Contact normals point from a to b. Split impulses correct penetration
 // without feeding that correction back into kinetic energy.
 import "Core.wang" as C;
+import "RigidHull.wang" as Hull;
+import "Primitives.wang" as Primitive;
 import "PoseMath.wang" as Pose;
 import "Bvh.wang" as Bvh;
 
@@ -20,7 +22,7 @@ fn turn(v:C.V3,n:C.V3,cs:float64,sn:float64) -> C.V3 {
 }
 
 pub class Body {
-    surface:C.Mesh; tree:Bvh.BvhT;
+    surface:C.Mesh; tree:Bvh.BvhT; hull:Hull.Mass;
     // Keep a rigid prop's BVH in scaled local metres. The transform pivot
     // drives contact velocities even when it lies outside the triangle soup.
     reach:float64;
@@ -54,6 +56,31 @@ pub class Body {
         const b=self.tree.bounds;
         self.half.set((b.Get(3)-b.Get(0))*0.5,(b.Get(4)-b.Get(1))*0.5,(b.Get(5)-b.Get(2))*0.5);
         return "";
+    }
+    pub fn convex(parts:List<C.Mesh>,scale:C.V3) -> string {
+        var count=0;
+        for part in parts { count+=part.tcount(); if (count>128) { return "use up to 128 dynamic triangles"; } }
+        const issue=self.attach(parts,scale); if (issue!="") { return issue; }
+        if (Math.Min(self.half.x,Math.Min(self.half.y,self.half.z))<0.0005) { return "thin dynamic mesh"; }
+        const err=self.hull.integrate(self.surface); if (err!="") { return err; }
+        self.center=self.point(self.hull.center);
+        self.tree=Bvh.build(self.surface); self.reach=0;
+        for i in 0..self.surface.vcount() { self.reach=Math.Max(self.reach,C.vLen(self.surface.pt(i))); }
+        return "";
+    }
+    fn poly_from(m:C.Mesh) -> Hull.Poly {
+        const p=Hull.poly();
+        for i in 0..m.vcount() { p.vertices.Push(self.point(m.pt(i))); }
+        for f in 0..m.tcount() { p.face(m.tris.Get(3*f),m.tris.Get(3*f+1),m.tris.Get(3*f+2)); }
+        return p;
+    }
+    pub fn poly() -> Hull.Poly {
+        if (self.hull.active) { return self.poly_from(self.surface); }
+        return self.poly_from(Primitive.box(self.half.x*2,self.half.y*2,self.half.z*2));
+    }
+    pub fn query_radius(n:C.V3) -> float64 {
+        if (self.hull.active) { return self.reach; }
+        return self.radius(n);
     }
     sphere:bool; half:C.V3; inv:float64; inertia:C.V3;
     center:C.V3; basis:List<C.V3>; velocity:C.V3; spin:C.V3;
@@ -115,6 +142,10 @@ pub class Body {
     }
     // Inverse tensor in world space, R * I^-1 * R^T.
     pub fn angular(t:C.V3) -> C.V3 {
+        if (self.hull.active) {
+            const local=C.v3(C.vDot(t,self.basis.Get(0)),C.vDot(t,self.basis.Get(1)),C.vDot(t,self.basis.Get(2)));
+            return self.world(self.hull.apply(local,self.inv));
+        }
         if (self.sphere) { return C.vMul(t,self.inertia.x); }
         return self.world(C.v3(C.vDot(t,self.basis.Get(0))*self.inertia.x,
             C.vDot(t,self.basis.Get(1))*self.inertia.y,C.vDot(t,self.basis.Get(2))*self.inertia.z));
@@ -155,7 +186,7 @@ pub class Body {
 
 pub fn body(center:C.V3,half:C.V3,sphere:bool,mass:float64) -> Body {
     const basis:List<C.V3> = List.New(); for i in 0..3 { basis.Push(axis(i)); }
-    const out=new Body {reach:C.vLen(half),surface:C.new_mesh("collider"),tree:Bvh.empty(),sphere:sphere,half:C.vMul(half,1),center:C.vMul(center,1),basis:basis,
+    const out=new Body {hull:Hull.mass(),reach:C.vLen(half),surface:C.new_mesh("collider"),tree:Bvh.empty(),sphere:sphere,half:C.vMul(half,1),center:C.vMul(center,1),basis:basis,
         inv:0.0,inertia:zero(),velocity:zero(),spin:zero(),correction:zero(),twist:zero(),friction:0.6,bounce:0.0};
     out.set_mass(mass); return out;
 }
@@ -208,7 +239,7 @@ pub class Manifold {
         if (reversed) { self.add(moving,surface,flip(n),p,depth); }
         else { self.add(surface,moving,n,p,depth); }
     }
-    fn triangle(surface:Body,moving:Body,reversed:bool,f:int32,local_center:C.V3) {
+    fn triangle(surface:Body,moving:Body,reversed:bool,f:int32,local_center:C.V3,shape:Hull.Poly) {
         const m=surface.surface;
         if (moving.sphere) {
             const q=Bvh.closest();
@@ -228,6 +259,16 @@ pub class Manifold {
         // A crate straddling a lintel can intersect both side polygons.
         // Back-facing planes must not push it sideways through the jamb.
         if (distance<0) { return; }
+        if (moving.hull.active) {
+            const h=C.vDot(n,poly.Get(0)); const depth=h+shape.support(flip(n));
+            if (depth<0) { return; }
+            for j in 0..shape.normals.Len() {
+                poly=clip(poly,zero(),shape.normals.Get(j),shape.planes.Get(j));
+                if (poly.Len()==0) { return; }
+            }
+            for p in poly { self.witness(surface,moving,reversed,n,p,depth); }
+            return;
+        }
         const depth=moving.radius(n)-distance;
         if (depth<0) { return; }
         for i in 0..3 {
@@ -240,8 +281,9 @@ pub class Manifold {
     }
     fn query(surface:Body,moving:Body,reversed:bool) {
         const p=surface.local(moving.center);
+        var shape=Hull.poly(); if (moving.hull.active) { shape=moving.poly(); }
         const axes=surface.basis;
-        const h=C.v3(moving.radius(axes.Get(0)),moving.radius(axes.Get(1)),moving.radius(axes.Get(2)));
+        const h=C.v3(moving.query_radius(axes.Get(0)),moving.query_radius(axes.Get(1)),moving.query_radius(axes.Get(2)));
         const tree=surface.tree; const b=tree.bounds;
         const stack:List<int32> = List.New(); stack.Push(0);
         while (stack.Len()>0) {
@@ -253,7 +295,7 @@ pub class Manifold {
             }
             for i in 0..tree.count.Get(k) {
                 self.triangles+=1;
-                self.triangle(surface,moving,reversed,tree.order.Get(tree.first.Get(k)+i),p);
+                self.triangle(surface,moving,reversed,tree.order.Get(tree.first.Get(k)+i),p,shape);
                 if (self.triangles>8192 || self.points.Len()>128 || self.hits.Len()>128) { self.overflow=true; return; }
             }
         }
@@ -357,6 +399,17 @@ fn edges(out:Manifold,a:Body,b:Body,n:C.V3,i:int32,k:int32,depth:float64) {
 pub fn collide(a:Body,b:Body) -> Manifold {
     const out=new Manifold {points:List.New(),hits:List.New(),triangles:0,overflow:false};
     if (a.inv+b.inv==0) { return out; }
+    if (a.hull.active || b.hull.active) {
+        if (a.sphere || (b.tree.node_count>0 && !b.hull.active)) { out.query(b,a,true); return out; }
+        if (b.sphere || (a.tree.node_count>0 && !a.hull.active)) { out.query(a,b,false); return out; }
+        const x=a.poly(); const y=b.poly(); const sat=Hull.span();
+        if (!sat.overlap(x,y,zero())) { return out; }
+        const n=sat.normal; const h=x.support(n)-sat.depth*0.5;
+        const patch=Hull.patch(); patch.edges(x,y,n,h); patch.edges(y,x,n,h);
+        if (patch.points.Len()>128 || patch.points.Len()==0) { out.overflow=true; return out; }
+        for p in patch.points { out.add(a,b,n,p,sat.depth); }
+        return out;
+    }
     if (a.tree.node_count>0) { out.query(a,b,false); return out; }
     if (b.tree.node_count>0) { out.query(b,a,true); return out; }
     if (a.sphere) { ball(out,a,b,false); return out; }

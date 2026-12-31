@@ -97,7 +97,7 @@ With a [joint plan](scene-timeline.md#joint-motors), compare `stats.joints` agai
 
 For [levels in a shot](game-assets.md#levels-in-a-shot), compare `agent scene` → `result.levels` with `timeline scene export` → `props[].level`. Match by zero-based `asset`.
 
-Use `shape:"mesh"` with `mode:"static"` or `mode:"kinematic"` for [triangle contacts](scene-timeline.md#level-colliders) on a linked prop. Keep the moving body a box or sphere.
+Use `shape:"mesh"` with `mode:"static"` or `mode:"kinematic"` for [triangle contacts](scene-timeline.md#level-colliders) on a linked prop. For a thrown convex prop use `mode:"dynamic"` with 4–128 triangles.
 
 Use `shape:"level"` with `mode:"static"` in a [rigid plan](scene-timeline.md#level-colliders). Check `levels[].boxes` in the bake report against the requested subset.
 
