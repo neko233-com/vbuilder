@@ -110,7 +110,7 @@ agent devices --json  # CPU availability, compatible GPU adapters and preferred 
 agent look FILE --look FILE.json (--dry-run | -o NEW.png)
 # In the look JSON, set frame_fill to 0.91 to centre the silhouette with a 9% total margin on its limiting axis.
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
-agent export-uv|export-static FILE -o NEW.glb
+agent export-uv|export-static FILE [--part NAME | --parts JSON] -o NEW.glb
 assets index|find PROJECT [--type TYPE --name TEXT --source TEXT --tag TAG --state used|unused|missing|invalid --id ID --uses ID --used-by ID --offset N --limit N --thumbnail NEW.png]
 views panels INPUT.png | register PLAN.json
 views mask PLAN.json (--dry-run | --expect HASH -o NEW.png)

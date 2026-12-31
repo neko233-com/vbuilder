@@ -757,10 +757,16 @@ $op = @{op="model.field"; source="left_plate"; name="rivets"; device="gpu"; grap
 @{schema="vbuilder.agent-edit/1"; base_sha256=$base.revision_sha256; ops=@($op)} |
   ConvertTo-Json -Depth 32 | Set-Content build/rivets.json
 & $cli agent apply $src --plan build/rivets.json -o build/rivets.vproject --json
-& $cli agent export-static build/rivets.vproject -o build/rivets.glb --json
+& $cli agent export-static build/rivets.vproject --part rivets -o build/rivets.glb --json
 ```
 
 This example writes the construction inputs and 24 mirrored rivets to the project. Use the rivet mesh for the symmetric trim. The graph has 1–16 ordered nodes and an `output` ID. Each node has a unique `id` and an `op`. Use `source` or an earlier ID as an operand.
+
+### Static part selection
+
+`agent export-static` and `agent export-uv` accept either `--part rivets` or `--parts '["rivets","left_plate"]'`. The array sets the GLB mesh and node order. Omit both for document order. Empty arrays, duplicate, missing and ambiguous names fail. Full document review, revision and topology checks still apply. With `export-uv`, at least one exported part must have a saved lightmap.
+
+The CLI checks mesh names, node and material indices, positions, corner normals and UV streams in the encoded GLB before publishing. `result` records the exported `parts`, `corners_checked`, conversion `unit_scale` and file `bytes`. Static exports are local CLI writes. MCP can preview edits and inspect scene data.
 
 | op | Parameters |
 | --- | --- |

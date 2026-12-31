@@ -6,6 +6,8 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 [Geometry fields](agent.md#geometry-fields) use `model.field` with a `vbuilder.field/1` graph. Receipts include `requested_device`, `device`, `backend`, `dispatches`, `steps`, `states`, `node_evaluations`, `graph_sha256` and `max_offset`. Auto fallback records `fallback_reason`.
 
+[Static GLB selection](agent.md#static-part-selection) accepts `part` or an ordered, unique, nonempty `parts` array. Both export actions report `parts`, `corners_checked`, `unit_scale` and `bytes`.
+
 Optional [`extrude`](agent.md#face-extrusion) names a face mask output. The receipt additionally reports `selected_faces`, `boundary_loops`, `side_triangles` and `topology_backend`.
 
 `model.field` also accepts [`vbuilder.geometry/1`](agent.md#geometry-graphs) with 1–16 ordered input, field, scatter, transform and join nodes and a named output. The result adds `output` and ordered `stages`.
