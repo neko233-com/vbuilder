@@ -128,7 +128,13 @@ The first foot starts planted. Flat runs use a maximum nominal step length (defa
 
 **Prev contact** and **Next contact** in References move to contact boundaries. The panel shows the stance foot, inclusive frame range and one-based tread number. The reference receipt uses zero-based `tread`, counted from the bottom. `ankle` is the world target in scene units. `yaw` is in degrees. At a change of support both ankles are pinned.
 
-The bake adds a vertical pelvis correction and six editable leg tracks. It aborts on unreachable targets, excess pelvis drop (`max_drop_m` defaults to 0.32 m, allowed 0–1 m), or position or orientation errors above 0.00001 m or 0.00001 per rotation matrix component. Each swing requires at least two frames. Use up to 512 contact windows, 3,600 frames and 262,144 joint samples. Check toe clearance and footwear separately. Ankle verification covers the joints, not sole triangles.
+The bake adds a vertical pelvis correction and six editable leg tracks. It aborts on unreachable targets, excess pelvis drop (`max_drop_m` defaults to 0.32 m, allowed 0–1 m), or position or orientation errors above 0.00001 m or 0.00001 per rotation matrix component. Each swing requires at least two frames. Use up to 512 contact windows, 3,600 frames and 262,144 joint samples. For a stair swing with `sole_m` and a height change, allow at least four frames.
+
+### Shoe clearance
+
+Measure the longest forward or backward reach from the ankle to the shoe edge in metres. Double that value for `sole_m`, a centred length along the stairs. Noon's sole spans −121 to +121 mm, so use `"sole_m":0.242`. The value must be positive, at most 2 m and shorter than a scaled tread. The planner pads the approaches, raises the shoe before advancing on ascent and reverses the transfer on descent.
+
+`sole_samples` counts baked ankle checks against the active flight during each stair contact and its adjacent swings. `min_sole_gap_m` measures the smallest vertical gap to the highest tread under the interval, with the ankle height subtracted. Gaps below −0.00001 m stop the bake. This samples contact planes at frame times. Test actual boot triangles, interpolation between frames, lateral obstacles and decorative trim separately.
 
 ## Rigid props
 

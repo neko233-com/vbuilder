@@ -688,7 +688,7 @@ A [level collider](scene-timeline.md#level-colliders) in `vbuilder.rigid/1` has 
 
 An actor's [`level_route`](scene-timeline.md#actor-routes) selects a `level` prop and ordered `cells`. Optional fields are `start`, `end`, `turn_frames` and `yaw`. A route record in `references` reports `actor`, `asset`, `batch_sha256`, `level_route`, `links`, `flights`, `distance_m` and `waypoints`.
 
-Optional [`gait`](scene-timeline.md#foot-contacts) takes two `feet`, optional `step_m`, `lift_m`, `ankle_m` and `max_drop_m`. The record adds `contacts` (foot, first, last, ankle, yaw and optional tread), `ankle_samples`, `peak_drop_m`, `max_ankle_error_m` and `max_axis_error`.
+Optional [`gait`](scene-timeline.md#foot-contacts) takes two `feet`, optional `step_m`, `lift_m`, `ankle_m`, `sole_m` and `max_drop_m`. The record adds `contacts` (foot, first, last, ankle, yaw and optional tread), `ankle_samples`, `peak_drop_m`, `max_ankle_error_m` and `max_axis_error`. With `sole_m` it reports `sole_samples` and, for nonempty stair samples, `min_sole_gap_m`.
 
 `vbuilder.material-graph/1` supports [named groups](material-graph.md#groups). The `agent graph` result uses `vbuilder.material-edit/1` with `graph`, `compiled` and `outputs`.
 An optional [closure](material-graph.md#closure) is a `vbuilder.closure/1` expression. Graph edits accept `op: closure` with `program` or explicit `null` and return `closure_probes` when active. Look receipts list `closures` with `part`, `instructions` and `sha256` of the compact expression. `material.bake_pbr` records `closure` in `detail.excluded`.

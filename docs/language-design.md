@@ -593,7 +593,7 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Actor routing](scene-timeline.md#actor-routes) runs after project takes and level replay. Shortest paths remain in local level topology until placed in the shot. The root layer corrects horizontal movement and adds ground elevation and heading.
 
-[Foot placement](scene-timeline.md#foot-contacts) samples static tread geometry before solving both legs. It retains upper-body animation and replaces the six leg tracks with ordinary rotations and translations. The solver recompiles the final tracks and measures both world ankle transforms at every frame.
+[Foot placement](scene-timeline.md#foot-contacts) samples static tread geometry before solving both legs. It retains upper-body animation and replaces the six leg tracks with ordinary rotations and translations. The solver recompiles the final tracks and measures both world ankle transforms at every frame. Optional `sole_m` schedules lift before traversal in ascending order and reverses that path for descent. It checks the high end of the centred sole against the measured tread planes after baking.
 
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 An optional [opaque closure](material-graph.md#closure) compiles to two float4 rows per instruction. The IOR row's spare channels point to the first instruction and give the count. CPU and GPU use the same validated opcodes. The last register supplies π times BRDF for light sampling and cancels the cosine PDF for indirect light.

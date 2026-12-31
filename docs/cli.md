@@ -67,7 +67,7 @@ Use `shape:"level"` with `mode:"static"` in a [rigid plan](scene-timeline.md#lev
 
 For [actor routes](scene-timeline.md#actor-routes), inspect `timeline scene compose` → `references[].waypoints`, then sample the actor root and attached props with `agent scene`. `--flatten` on compose writes the root correction as regular additive keys.
 
-For [foot contacts](scene-timeline.md#foot-contacts) read `references[].contacts`. Probe each foot with `agent scene FILE --actor ID --bone NAME --range FIRST,LAST --json` across its contact window.
+For [foot contacts](scene-timeline.md#foot-contacts) read `references[].contacts`. Probe each foot with `agent scene FILE --actor ID --bone NAME --range FIRST,LAST --json` across its contact window. With `sole_m`, confirm a nonzero `sole_samples` count on stairs and inspect `min_sole_gap_m`.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.
