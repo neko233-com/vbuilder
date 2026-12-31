@@ -1,11 +1,23 @@
 # CSG kernel replacement: BVH + parity classification
 
-Status: **BVH is the default boolean path with a verified BSP fallback
+**The default path tries shared planes and prism outlines before BVH and a verified BSP fallback
 (`VB_CSG_KERNEL=bsp` forces the legacy BSP).** Every kernel result is diagnosed before it
 leaves the library: it must be watertight and stay inside the triangle budget the BSP path
 holds, otherwise that operation and every later one in the same script evaluation run on BSP. The legacy
 BSP path and its repair cascade are **not retired**: the current gate report below fails
 its retirement criteria (fallbacks, volume parity and performance are not yet met).
+
+## Architectural solids
+
+`OrthoCsg` compresses face planes in the local basis of rotated orthogonal
+solids. `PrismCsg` handles straight extrusions along a shared axis, including
+nonparallel walls, polygonal bores, interior rings and islands. It splits
+projected edges at crossings and coincident endpoints, classifies the two
+sides by winding, then triangulates each bounded face with its holes.
+Each input must have two cap planes and simple wall contours. The outline
+path handles equal-depth unions, through cuts and overlapping intersections.
+Ambiguous contacts, excessive fragmentation and invalid topology return
+control to the general kernel. Checks live in `ortho_csg` and `prism_csg`.
 
 ## Shared-seam propagation (VB-076)
 
