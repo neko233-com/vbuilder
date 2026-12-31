@@ -2,6 +2,8 @@
 // SDNA offsets come from that file. All output references are synthetic
 // file keys, never process pointers. Retain the existing scene and workspace.
 import Binary;
+import "Timeline.wang" as Tl;
+import "BlendTake.wang" as Take;
 import "Binding.wang" as Binding;
 import "Rig.wang" as Rig;
 import "BlendRest.wang" as Rest;
@@ -27,7 +29,7 @@ fn matches(a:float64,b:float64) -> bool { return Math.Abs(a-b)<=0.000001*Math.Ma
 fn bounded(x:float64) -> bool { return x==x && Math.Abs(x)<=1000000000.0; }
 
 class Writer {
-    binding:Binding.Result;
+    binding:Binding.Result; take:Tl.Sequence;
     a:File.Archive; buf:bytes; pos:int32; error:string; types:Map<string,int32>;
     fn field(at:int32,key:string,n:int32) -> int32 {
         if (!self.a.offsets.Has(key) || self.a.field_width(key)<n) {
@@ -173,6 +175,107 @@ class Writer {
         if (last==0) { Binary.write_le(self.buf,list,8,address(item)); }
         else { self.ref(last,kind+".next",item); self.ref(item,kind+".prev",last); }
         Binary.write_le(self.buf,list+8,8,address(item));
+    }
+    fn prepare() -> string {
+        const a=self.a; const t=self.take; const r=self.binding.r;
+        if (!t.ok) { return t.error; }
+        if (t.frames<1 || t.frames>8192 || t.clip.tracks.Len()<1 || t.clip.tracks.Len()>256 ||
+            (t.frames+1)*t.clip.tracks.Len()>65536) { return "expected 1..8192 frames, 1..256 tracks and at most 65536 joint samples"; }
+        if (t.clip.shapes.items.Len()>0) { return "use a skeletal timeline without shape animation"; }
+        if (Tl.rate_of(t).value()>120) { return "Blender timeline export supports up to 120 fps"; }
+        for tr in t.clip.tracks {
+            if (r.index_of(tr.bone)<0 || tr.bone.Contains("\"") || tr.bone.Contains("\\")) { return "unsupported action bone: "+tr.bone; }
+        }
+        const required:List<string> = ["bAction","FCurve","BezTriple","AnimData","RenderData","ActionLayer","ActionStrip","ActionStripKeyframeData","ActionChannelBag","ActionSlot"];
+        const extra=Catalog.extra(a,required);
+        if (extra.error!="") { return extra.error; }
+        for n in required {
+            if (!extra.sizes.Has(n) || extra.sizes.Get(n)<=0) { return "missing template action structure "+n; }
+            a.sizes.Set(n,extra.sizes.Get(n));
+        }
+        for key in extra.offsets.Keys() {
+            a.offsets.Set(key,extra.offsets.Get(key));
+            a.widths.Set(key,extra.widths.Get(key));
+        }
+        if (a.stride("bAction")<a.stride("ID")) { return "invalid action layout"; }
+        for b in a.blocks { if (b.code=="AC") { return "use a template without existing actions"; } }
+        return "";
+    }
+
+    fn pointer_array(at:int32,key:string,n:int32) -> int32 {
+        const arr=self.raw(8*n); self.ref(at,key,arr); self.number(at,key+"_num",4,n); return arr;
+    }
+    fn child(at:int32,key:string,kind:string) -> int32 {
+        const arr=self.pointer_array(at,key,1);
+        const row=self.block("DATA",kind,1,0);
+        Binary.write_le(self.buf,arr,8,address(row));
+        return row;
+    }
+    fn action(scale:float64) -> int32 {
+        const t=self.take;
+        const ac=self.id("AC","bAction","Motion");
+        self.number(ac,"bAction.last_slot_handle",4,1);
+        self.scalar(self.field(ac,"bAction.frame_start",4),1);
+        self.scalar(self.field(ac,"bAction.frame_end",4),(t.frames+1) as float64);
+        const slot=self.child(ac,"bAction.slot_array","ActionSlot");
+        self.label(slot,"ActionSlot.name","OBRig"); self.number(slot,"ActionSlot.handle",4,1);
+        self.number(slot,"ActionSlot.idtype",2,16975);
+        const layer=self.child(ac,"bAction.layer_array","ActionLayer");
+        self.label(layer,"ActionLayer.name","Motion");
+        self.scalar(self.field(layer,"ActionLayer.influence",4),1);
+        self.number(layer,"ActionLayer.layer_flags",1,1);
+        const strip=self.child(layer,"ActionLayer.strip_array","ActionStrip");
+        self.scalar(self.field(strip,"ActionStrip.frame_start",4),1);
+        self.scalar(self.field(strip,"ActionStrip.frame_end",4),(t.frames+1) as float64);
+        const data=self.child(ac,"bAction.strip_keyframe_data_array","ActionStripKeyframeData");
+        const bag=self.child(data,"ActionStripKeyframeData.channelbag_array","ActionChannelBag");
+        self.number(bag,"ActionChannelBag.slot_handle",4,1);
+        const pointers=self.pointer_array(bag,"ActionChannelBag.fcurve_array",7*t.clip.tracks.Len());
+        const stride=self.a.stride("BezTriple");
+        var ptr_slot=pointers;
+        for tr in t.clip.tracks {
+            const values=Take.samples(self.binding.r,t,tr.bone,scale);
+            const stem="pose.bones[\""+tr.bone+"\"].";
+            for component in 0..7 {
+                var axis=component; var prop="rotation_quaternion";
+                if (component>=4) { prop="location"; axis-=4; }
+                const fc=self.block("DATA","FCurve",1,0);
+                Binary.write_le(self.buf,ptr_slot,8,address(fc)); ptr_slot+=8;
+                self.number(fc,"FCurve.flag",2,4);
+                self.number(fc,"FCurve.array_index",4,axis);
+                self.ref(fc,"FCurve.rna_path",self.string_data(stem+prop));
+                self.number(fc,"FCurve.totvert",4,t.frames+1);
+                const keys=self.block("DATA","BezTriple",t.frames+1,0);
+                self.ref(fc,"FCurve.bezt",keys);
+                for i in 0..t.frames+1 {
+                    const at=keys+stride*i;
+                    const x=(i+1) as float64; const y=values.Get(i*7+component);
+                    if (!bounded(y)) { self.error="invalid action value"; return 0; }
+                    const vec=self.field(at,"BezTriple.vec",36);
+                    for k in 0..3 {
+                        self.scalar(vec+12*k,x+(k-1) as float64/3);
+                        self.scalar(vec+12*k+4,y);
+                    }
+                    self.number(at,"BezTriple.ipo",1,1);
+                    self.number(at,"BezTriple.h1",1,2); self.number(at,"BezTriple.h2",1,2);
+                }
+            }
+        }
+        return ac;
+    }
+    fn bind_action(scene:int32,arm:int32,action_id:int32) {
+        const ad=self.block("DATA","AnimData",1,0);
+        self.ref(arm,"Object.adt",ad); self.ref(ad,"AnimData.action",action_id);
+        self.label(ad,"AnimData.slot_name","OBRig"); self.number(ad,"AnimData.slot_handle",4,1);
+        self.scalar(self.field(ad,"AnimData.act_influence",4),1);
+        const rd=self.field(scene,"Scene.r",self.a.stride("RenderData"));
+        const rate=Tl.rate_of(self.take).value();
+        const fps=Math.Max(1,Math.Round(rate));
+        self.number(rd,"RenderData.frs_sec",2,fps as int32);
+        self.scalar(self.field(rd,"RenderData.frs_sec_base",4),fps/rate);
+        self.scalar(self.field(rd,"RenderData.framelen",4),1);
+        self.number(rd,"RenderData.cfra",4,1); self.number(rd,"RenderData.sfra",4,1);
+        self.number(rd,"RenderData.efra",4,self.take.frames+1);
     }
     fn armature(scale:float64) -> int32 {
         const r=self.binding.r;
@@ -404,6 +507,12 @@ class Writer {
         var size=a.data.Len() as int64;
         const rig=self.binding.r;
         var objects=parts.Len();
+        if (self.take.ok) {
+            const issue=self.prepare(); if (issue!="") { return issue; }
+            size+=4096+a.stride("bAction")+a.stride("ActionLayer")+a.stride("ActionSlot")+a.stride("ActionStrip")+
+                a.stride("ActionStripKeyframeData")+a.stride("ActionChannelBag")+a.stride("AnimData");
+            size+=7*(self.take.clip.tracks.Len() as int64)*(320+a.stride("FCurve")+(self.take.frames+1)*a.stride("BezTriple"));
+        }
         if (rig.count()>0) {
             if (rig.has_mush() || rig.has_dual()) { return "Blender binding export requires linear skinning"; }
             if (names.Has("Rig")) { return "Rig already exists in template"; }
@@ -446,7 +555,10 @@ class Writer {
         Binary.copy(self.buf,self.pos,a.data,insert,dna-insert); self.pos+=dna-insert;
         var arm=0;
         if (rig.count()>0) {
+            var ac=0;
+            if (self.take.ok) { ac=self.action(scale); if (self.error!="") { return self.error; } }
             arm=self.armature(scale);
+            if (self.take.ok) { self.bind_action(base,arm,ac); }
             self.ref(links.Get(parts.Len()),"CollectionObject.ob",arm);
             if (self.error!="") { return self.error; }
         }
@@ -480,10 +592,13 @@ pub fn with_shapes(template:string,dest:string,parts:List<C.Mesh>,unit:float64,p
     return bound(template,dest,parts,unit,path,"","");
 }
 pub fn bound(template:string,dest:string,parts:List<C.Mesh>,unit:float64,path:string,rig_path:string,units:string) -> string {
+    return animated(template,dest,parts,unit,path,rig_path,units,"");
+}
+pub fn animated(template:string,dest:string,parts:List<C.Mesh>,unit:float64,path:string,rig_path:string,units:string,timeline:string) -> string {
     if (Files.ext_lower(template)!=".blend" || Files.ext_lower(dest)!=".blend" || Files.exists(dest)) {
         return "expected a trusted .blend template and a new .blend destination";
     }
-    const w=new Writer {binding:Binding.empty(),a:File.read(template),buf:Bytes.New(0),pos:0,error:"",types:Map.New()};
+    const w=new Writer {binding:Binding.empty(),take:Tl.empty(),a:File.read(template),buf:Bytes.New(0),pos:0,error:"",types:Map.New()};
     if (rig_path!="") {
         w.binding=Binding.load(rig_path,parts,units);
         if (w.binding.error!="") { return w.binding.error; }
@@ -500,6 +615,11 @@ pub fn bound(template:string,dest:string,parts:List<C.Mesh>,unit:float64,path:st
         if (bad!="") { return bad; }
         if (w.binding.r.shapes.items.Len()==0) { return "no shape keys"; }
     }
+    if (timeline!="") {
+        if (rig_path=="") { return "a Blender timeline needs a binding"; }
+        w.take=Tl.load(timeline,w.binding.r);
+        if (!w.take.ok) { return w.take.error; }
+    }
     const issue=w.build(parts,unit); if (issue!="") { return issue; }
     const data=w.buf.Slice(0,w.pos);
     const file=File.validate_buffer(data);
@@ -507,6 +627,12 @@ pub fn bound(template:string,dest:string,parts:List<C.Mesh>,unit:float64,path:st
     const all:List<string> = List.New();
     const back=Mesh.extract(file,Catalog.members(file,"",""),Catalog.members(file,"",""),all);
     if (back.error!="" || back.parts.Len()!=parts.Len()) { return "Blender object readback failed: "+back.error; }
+    if (w.take.ok) {
+        const expected=7*w.take.clip.tracks.Len();
+        if (back.animation_with_curves!=1 || back.animation_channels!=expected || back.animation_keyframes!=expected*(w.take.frames+1)) {
+            return "Blender action readback mismatch: "+ToString(back.animation_with_curves)+"/"+ToString(back.animation_channels)+"/"+ToString(back.animation_keyframes);
+        }
+    }
     if (w.binding.r.count()>0) {
         const issue=Rest.verify(file,w.binding.r,unit/back.scale);
         if (issue!="") { return issue; }
