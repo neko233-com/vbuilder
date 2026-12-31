@@ -171,7 +171,7 @@ Use a [`vbuilder.rigid/1` plan](../examples/characters/star-drop.rigid.json) for
 | `kinematic` | A moving platform or socket-driven tool transfers motion at contact. |
 | `dynamic` | Keep authored motion through `release` (default frame zero), then simulate. A positive release inherits point and angular velocities unless `inherit_velocity` is false. Add world-space `velocity_m_s` and `spin_deg_s` vectors. Mass defaults to 1 kg (0.001–100000). |
 
-All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default zero). Gravity defaults to `gravity_m_s2:[0,0,-9.80665]`. Set `hz` to 60–960 (default 180, rounded up to whole substeps per frame) and `iterations` to 1–64 (default 16). Increase the rate for small or fast objects. This discrete solver rejects excessive motion per substep. It supports oriented boxes and spheres, without mesh collision or rolling resistance.
+All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default zero). Gravity defaults to `gravity_m_s2:[0,0,-9.80665]`. Set `hz` to 60–960 (default 180, rounded up to whole substeps per frame) and `iterations` to 1–64 (default 16). Increase the rate for small or fast objects. This discrete solver rejects excessive motion per substep. Moving bodies use oriented boxes and spheres. Rolling resistance is unavailable.
 
 ### Joint motors
 
@@ -197,6 +197,8 @@ Each joint needs distinct box or sphere IDs `a` and `b` and a world XYZ `pivot` 
 The bake flattens scene references, replaces dynamic attachments and parent spaces with world-space position, rotation and scale keys and reopens every key for verification. Actor motion, shared prop assets, attributes and camera tracks remain available. Keep the source and plan for re-simulation.
 
 ### Level colliders
+
+Select a stationary linked prop and click **Mesh** to collide with its triangles, including openings and slopes. The equivalent entry is `{"object":"bridge","shape":"mesh","mode":"static"}`. All parts participate. Use outward-facing surfaces and start the moving box or sphere outside the solid. Surface contacts are discrete and one-sided. Fast movement across a thin wall can miss contact. Increase `hz` and recheck the baked keys. The solver rejects more than 200,000 faces or 400,000 vertices per collider, 400,000 faces across the shot, or an overloaded contact query. Use simpler geometry when that happens.
 
 Select a stamped set in the rigid panel and click **Level boxes**. The equivalent plan entry is `{"object":"bridge","shape":"level","mode":"static"}`. This uses every verified [level collision box](game-assets.md#levels-in-a-shot) for the selected instance. The instance can be rotated, translated and scaled non-uniformly, but must remain stationary. Untracked meshes have no generated contacts.
 

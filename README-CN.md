@@ -62,7 +62,7 @@
 | 建模与贴图 | 用[多环放样](docs/agent.md#profile-loft)制作袖口和收边，按 [UV 锁定组](docs/uv-tools.md#uv-锁定组)排版并[按 UDIM 分格烘焙](docs/texture-tools.md#udim)。 |
 | 多角色场景 | [嵌套引用子场景](docs/scene-timeline.md#scene-references)，逐实例覆盖动作和挂点，在同一时间轴导出多角色与道具。 |
 | 镜头核验 | 用 `agent scene` 或 MCP [逐帧核对关节、换装和相机](docs/agent.md#inspect-a-shot)，对比约束前后的世界姿态。 |
-| 物品抛落 | 通过[星盘掉珠](docs/scene-timeline.md#rigid-props)学习从骨骼挂点释放道具，复用[关卡碰撞盒](docs/scene-timeline.md#level-colliders)模拟落点并烘焙成可编辑关键帧。 |
+| 物品抛落 | 通过[星盘掉珠](docs/scene-timeline.md#rigid-props)学习从骨骼挂点释放道具，用[关卡碰撞盒或静态三角网格](docs/scene-timeline.md#level-colliders)模拟落点并烘焙成可编辑关键帧。 |
 | 庭院机关 | 打开报时员的[双日门场景](examples/noon.gate.timeline.json)，用[限扭电机](docs/scene-timeline.md#joint-motors)控制两扇门的开合并烘焙关键帧。 |
 | 模块化布景 | 复用[已校验关卡](docs/game-assets.md#levels-in-a-shot)，让[角色和装备沿通行路线](docs/scene-timeline.md#actor-routes)绕开墙体、上下楼梯。 |
 | 脚部落地 | 按鞋底长度和踏面尺寸[交替固定双脚](docs/scene-timeline.md#foot-contacts)，在「动画 → 引用」逐步检查落脚帧。 |

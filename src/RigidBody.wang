@@ -3,6 +3,7 @@
 // without feeding that correction back into kinetic energy.
 import "Core.wang" as C;
 import "PoseMath.wang" as Pose;
+import "Bvh.wang" as Bvh;
 
 fn zero() -> C.V3 { return C.v3(0,0,0); }
 fn flip(v:C.V3) -> C.V3 { return C.v3(-v.x,-v.y,-v.z); }
@@ -19,6 +20,31 @@ fn turn(v:C.V3,n:C.V3,cs:float64,sn:float64) -> C.V3 {
 }
 
 pub class Body {
+    surface:C.Mesh; tree:Bvh.BvhT;
+    // Static linked prop. Store its actual transformed triangles in metres.
+    // The body's AABB is used only to cull pairs in the shared compute BVH.
+    pub fn attach(parts:List<C.Mesh>,scale:C.V3) -> string {
+        if (self.inv!=0 || self.sphere || self.tree.node_count>0) { return "expected a fresh static mesh collider"; }
+        const m=self.surface;
+        for part in parts {
+            if (m.tcount()+part.tcount()>200000 || m.vcount()+part.vcount()>400000) { return "mesh collider exceeds geometry budget"; }
+            m.append(part);
+        }
+        if (m.tcount()==0) { return "empty mesh collider"; }
+        for i in 0..m.vcount() {
+            const p=m.pt(i);
+            const q=C.vAdd(self.center,self.world(C.v3(p.x*scale.x,p.y*scale.y,p.z*scale.z)));
+            if (!(C.vLen(q)<1e6)) { return "mesh collider outside simulation bounds"; }
+            m.set_pt(i,q);
+        }
+        for f in 0..m.tcount() { if (!(C.vLen(m.fnormal(f))>0.99)) { return "degenerate mesh collider triangle"; } }
+        self.tree=Bvh.build(m);
+        const b=self.tree.bounds;
+        self.center.set((b.Get(0)+b.Get(3))*0.5,(b.Get(1)+b.Get(4))*0.5,(b.Get(2)+b.Get(5))*0.5);
+        self.half.set((b.Get(3)-b.Get(0))*0.5,(b.Get(4)-b.Get(1))*0.5,(b.Get(5)-b.Get(2))*0.5);
+        self.set_angles(zero());
+        return "";
+    }
     sphere:bool; half:C.V3; inv:float64; inertia:C.V3;
     center:C.V3; basis:List<C.V3>; velocity:C.V3; spin:C.V3;
     correction:C.V3; twist:C.V3; friction:float64; bounce:float64;
@@ -26,7 +52,8 @@ pub class Body {
         for i in 0..3 { self.basis.Set(i,C.vRotEuler(axis(i),deg.x,deg.y,deg.z)); }
     }
     pub fn set_mass(mass:float64) {
-        self.inv=0.0; if (mass>0) { self.inv=1.0/mass; }
+        if (mass<=0) { self.inv=0; self.inertia.set(0,0,0); return; }
+        self.inv=1.0/mass;
         const x=self.half.x*self.half.x; const y=self.half.y*self.half.y; const z=self.half.z*self.half.z;
         self.inertia.set(3*self.inv/(y+z),3*self.inv/(x+z),3*self.inv/(x+y));
         if (self.sphere) { const k=2.5*self.inv/x; self.inertia.set(k,k,k); }
@@ -118,7 +145,7 @@ pub class Body {
 
 pub fn body(center:C.V3,half:C.V3,sphere:bool,mass:float64) -> Body {
     const basis:List<C.V3> = List.New(); for i in 0..3 { basis.Push(axis(i)); }
-    const out=new Body {sphere:sphere,half:C.vMul(half,1),center:C.vMul(center,1),basis:basis,
+    const out=new Body {surface:C.new_mesh("collider"),tree:Bvh.empty(),sphere:sphere,half:C.vMul(half,1),center:C.vMul(center,1),basis:basis,
         inv:0.0,inertia:zero(),velocity:zero(),spin:zero(),correction:zero(),twist:zero(),friction:0.6,bounce:0.0};
     out.set_mass(mass); return out;
 }
@@ -149,7 +176,12 @@ pub class Contact {
     }
 }
 
+class SphereHit {
+    point:C.V3; normal:C.V3; plane:C.V3; distance:float64; side:float64;
+}
 pub class Manifold {
+    hits:List<SphereHit>;
+    triangles:int32; overflow:bool;
     points:List<Contact>;
     fn add(a:Body,b:Body,n:C.V3,point:C.V3,depth:float64) {
         const ra=C.vSub(point,a.center); const rb=C.vSub(point,b.center);
@@ -161,6 +193,70 @@ pub class Manifold {
         self.points.Push(new Contact {ra:ra,rb:rb,normal:C.vMul(n,1),depth:depth,u:u,v:v,push:0.0,slide:zero(),split:0.0,
             mass:1.0/(a.denominator(ra,n)+b.denominator(rb,n)),mu:1.0/(a.denominator(ra,u)+b.denominator(rb,u)),
             mv:1.0/(a.denominator(ra,v)+b.denominator(rb,v)),speed:speed,friction:Math.Sqrt(a.friction*b.friction)});
+    }
+    fn witness(surface:Body,moving:Body,reversed:bool,n:C.V3,p:C.V3,depth:float64) {
+        if (reversed) { self.add(moving,surface,flip(n),p,depth); }
+        else { self.add(surface,moving,n,p,depth); }
+    }
+    fn triangle(surface:Body,moving:Body,reversed:bool,f:int32) {
+        const m=surface.surface;
+        if (moving.sphere) {
+            const q=Bvh.closest();
+            if (!q.face(m,f,moving.center) || q.side<0 || q.distance2>moving.half.x*moving.half.x) { return; }
+            const point=C.v3(q.x,q.y,q.z); const d=Math.Sqrt(q.distance2);
+            var normal=m.fnormal(f);
+            if (d>1e-10) { normal=C.vMul(C.vSub(moving.center,point),1/d); }
+            self.hits.Push(new SphereHit {point:point,normal:normal,plane:C.v3(q.nx,q.ny,q.nz),distance:d,side:q.side});
+            return;
+        }
+        // Clip the actual triangle against all six half spaces. A plane
+        // crossing outside the finite triangle cannot generate a contact.
+        var poly:List<C.V3> = List.New();
+        for j in 0..3 { poly.Push(m.pt(m.tris.Get(3*f+j))); }
+        const n=m.fnormal(f);
+        const distance=C.vDot(n,C.vSub(moving.center,poly.Get(0)));
+        // A crate straddling a lintel can intersect both side polygons.
+        // Back-facing planes must not push it sideways through the jamb.
+        if (distance<0) { return; }
+        const depth=moving.radius(n)-distance;
+        if (depth<0) { return; }
+        for i in 0..3 {
+            const dir=moving.basis.Get(i);
+            poly=clip(poly,moving.center,dir,moving.extent(i));
+            poly=clip(poly,moving.center,flip(dir),moving.extent(i));
+            if (poly.Len()==0) { return; }
+        }
+        for p in poly { self.witness(surface,moving,reversed,n,p,depth); }
+    }
+    fn query(surface:Body,moving:Body,reversed:bool) {
+        const h=moving.bounds(); const p=moving.center;
+        const tree=surface.tree; const b=tree.bounds;
+        const stack:List<int32> = List.New(); stack.Push(0);
+        while (stack.Len()>0) {
+            const k=stack.Pop(); const j=k*6;
+            if (p.x+h.x<b.Get(j) || p.y+h.y<b.Get(j+1) || p.z+h.z<b.Get(j+2) ||
+                p.x-h.x>b.Get(j+3) || p.y-h.y>b.Get(j+4) || p.z-h.z>b.Get(j+5)) { continue; }
+            if (tree.count.Get(k)==0) {
+                stack.Push(tree.right.Get(k)); stack.Push(tree.left.Get(k)); continue;
+            }
+            for i in 0..tree.count.Get(k) {
+                self.triangles+=1;
+                self.triangle(surface,moving,reversed,tree.order.Get(tree.first.Get(k)+i));
+                if (self.triangles>8192 || self.points.Len()>128 || self.hits.Len()>128) { self.overflow=true; return; }
+            }
+        }
+        // Ignore a diagonal's tangential push when another triangle on the
+        // same plane already supports the sphere at its perpendicular foot.
+        for hit in self.hits {
+            var internal=false;
+            if (hit.distance>hit.side+1e-10) {
+                for other in self.hits {
+                    if (other.distance<=other.side+1e-10 && Math.Abs(other.side-hit.side)<1e-9 &&
+                        C.vDot(other.plane,hit.plane)>0.999999999) { internal=true; break; }
+                }
+            }
+            if (!internal) { self.witness(surface,moving,reversed,hit.normal,hit.point,moving.half.x-hit.distance); }
+        }
     }
 }
 
@@ -247,8 +343,10 @@ fn edges(out:Manifold,a:Body,b:Body,n:C.V3,i:int32,k:int32,depth:float64) {
 }
 
 pub fn collide(a:Body,b:Body) -> Manifold {
-    const out=new Manifold {points:List.New()};
+    const out=new Manifold {points:List.New(),hits:List.New(),triangles:0,overflow:false};
     if (a.inv+b.inv==0) { return out; }
+    if (a.tree.node_count>0) { out.query(a,b,false); return out; }
+    if (b.tree.node_count>0) { out.query(b,a,true); return out; }
     if (a.sphere) { ball(out,a,b,false); return out; }
     if (b.sphere) { ball(out,b,a,true); return out; }
     const delta=C.vSub(b.center,a.center); var depth=1e300; var winner=0; var n=zero();

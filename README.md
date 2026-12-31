@@ -68,7 +68,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Fit equipment | [Replace garments](docs/equip-events.md#garment-meshes), [key socket changes](docs/equip-events.md) and [bake coupled cloth layers](docs/agent.md#mesh-cloth). [Check packed animation between frames](docs/cloth-tri-ccd.md#packed-animation-checks). For secondary motion, check [control meshes](docs/cloth-tri-ccd.md#animated-cloth) and [skinned surfaces](docs/cloth-tri-ccd.md#skinned-garment-pass). |
 | Assemble a cast | [Reference animated scenes](docs/scene-timeline.md#scene-references), override each instance and export a shared playback manifest. |
 | Check a shot | [Inspect a joint, outfit and camera](docs/agent.md#inspect-a-shot) across frames with `agent scene` or MCP. |
-| Drop or throw a prop | [Release a pearl from the compass](docs/scene-timeline.md#rigid-props), simulate contact with [level colliders](docs/scene-timeline.md#level-colliders) and bake editable keys. |
+| Drop or throw a prop | [Release a pearl from the compass](docs/scene-timeline.md#rigid-props), simulate contact with [level boxes or static mesh surfaces](docs/scene-timeline.md#level-colliders) and bake editable keys. |
 | Animate a gate | Open the [twin suns](examples/noon.gate.timeline.json) in the court. [Drive both hinges](docs/scene-timeline.md#joint-motors) and bake their motion into the shot. |
 | Stage a modular set | [Reuse a verified level](docs/game-assets.md#levels-in-a-shot) and [route actors](docs/scene-timeline.md#actor-routes) around walls and up stairs with their equipment. |
 | Plant feet | [Bake alternate contacts](docs/scene-timeline.md#foot-contacts) on stair treads with a measured sole length and inspect each stance in Motion → References. |
