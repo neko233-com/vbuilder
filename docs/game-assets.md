@@ -93,6 +93,7 @@ Grid spacing is 150–600 cm, story height 260–480 cm, human height 100–210 
 | `floor` | Top at floor × story height. Optional `w,d` span 1–16 tiles along +X,+Y from the start cell. No rotation. |
 | `wall`, `window`, `door` | Boundary faces −Y, +X, +Y, −X for turns 0,1,2,3. Corner posts are shared. Sills, piers and lintels are separate boxes; a doorway remains open. |
 | `arch`, `rail` | Same grid edges and turns. An arch reserves an open doorway up to the spring line. A railing blocks walking across its edge. |
+| `fixture` | Embed a [user model](#fixtures) in one body slot. Each closed part supplies its own box collider. |
 | `room`, `house` | Same footprint as floor. Entrance side follows turn. Room has no ceiling; house adds a flat upper deck. Stack by placing another story on that deck. |
 | `kitchen`, `cabinet` | [Fitted runs](#fitted-interiors) backing onto the indicated cell boundary, facing into the cell. |
 | `stairs` | Two cells toward +Y, −X, −Y, +X respectively. Rise at most 18 cm per step. Leave both cells open on the floor above; add a landing one cell beyond the flight. |
@@ -120,6 +121,24 @@ Each box is editable and has its own collider. The `fittings` records give the p
 In Level design choose **Stone arch** or **Railing**. Set the floor and turn, then click **Place at cell** or stamp in the viewport. In a nested module, **Cycle panel** swaps these two kinds. Existing wall, window and door cycles stay unchanged. An edge cannot hold both a cabinet and an arch or railing. The opening persists across saves.
 
 [Meridian Court](../examples/levels/meridian.json) repeats a three-tile gallery with a roof walk and two open stairwells. Each arch has two piers, a lintel and fifteen closed voussoirs. The wider keystone sits on the centre line. Collision uses a conservative box per stone, so use the reported rectangular doorway for clearance. The rail's foot, bars and cap are separate solids.
+
+#### Fixtures
+
+Open **Level design → Load fixture** and choose [armillary.vbuilder](../examples/levels/armillary.vbuilder) on a 240 cm grid with 324 cm stories. Place at cell (0,0) on floor 1 of Meridian Court. The resulting level contains the source text, independent of its former path. Choose **Fixture** to reuse the loaded model. Undo removes one placement.
+
+```powershell
+$q = Get-Content -Raw examples/levels/meridian.json | ConvertFrom-Json -AsHashtable
+$q.pieces += @{kind="fixture"; x=0; y=0; floor=1
+               source=(Get-Content -Raw examples/levels/armillary.vbuilder)}
+$court = & $cli addon builtin level --args ($q | ConvertTo-Json -Depth 24 -Compress) --json | ConvertFrom-Json
+if (!$court.ok) { throw $court.error }
+$court.result_json | Set-Content build/court.vbuilder -NoNewline
+& $cli export build/court.vbuilder --profile level_tile --pivot origin --out build/court.glb --json
+```
+
+Each fixture uses one body slot. Start with `units("cm")` or the same syntax for mm, m, in or ft. Follow with 1–64 independent single-line declarations in the form `part "name" = expression`. Use letters, digits, underscores or hyphens for unique names up to 48 characters. Whole-line comments and `check watertight` are allowed. Keep strings free of escape characters and put comments on separate lines. The source limit is 16 KiB within the existing layout budget. Use up to 50,000 triangles per fixture and 500,000 per batch.
+
+Use closed parts, a local Z range of 0 through story height minus 16 cm, and at least 10 cm of clearance inside the four cell edges. Turn 0 faces +Y. For non-box shapes a per-part AABB is conservative. The walk graph uses these bounds. `fixtures` records include the embedded text digest, source unit, member names, origin and forward vector. Layout positions use Z-up centimetres and the exported records use glTF Y-up metres.
 
 #### Nested modules
 

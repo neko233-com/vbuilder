@@ -41,6 +41,7 @@ Check [walk paths](../../docs/game-assets.md#walk-paths) in the combined level e
 
 For [fitted kitchens and cabinets](../../docs/game-assets.md#fitted-interiors), adapt `examples/levels/kitchen.json` with `addon builtin level`. Leave door openings clear. Use base cabinets below windows and verify `fittings` and `collision_boxes`.
 Build [arched galleries](../../docs/game-assets.md#arcade-construction) with `arch` and `rail` on the same quarter-turn grid. Inspect walk islands and stair issues before attaching a level route. Arc wedges have conservative box colliders.
+Use an inline [fixture](../../docs/game-assets.md#fixtures) for a static one-cell prop. Check `source_sha256`, the filled body slot, walkability and the engine-space origin. Use linked scene props for moving objects.
 
 For [level delivery](../../docs/game-assets.md#level-delivery), preserve batch comments and export GLB/glTF with `--profile level_tile --pivot origin`. Studio, CLI and MCP infer these defaults for stamped static GLB/glTF scenes. Read `asset.extras.level` in glTF metres. Inspect `untracked_parts` before relying on collider coverage. Rebuild edited stamps on `E_LEVEL`.
 

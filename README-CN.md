@@ -35,6 +35,7 @@
 | 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
 | 关卡地编 | 可用 `feet(6)+inches(8)` [混合输入英尺与英寸](docs/spec.md#2-files-units-and-coordinates)。用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点之间的最短路线](docs/game-assets.md#walk-paths)。 |
 | 搭建拱廊 | [子午庭](examples/levels/meridian.json)用[模块化拱门和栏杆](docs/game-assets.md#arcade-construction)连接双楼梯和露台。 |
+| 摆放道具 | 把[黄铜浑仪](examples/levels/armillary.vbuilder)放在一格内，[导出位置与碰撞盒](docs/game-assets.md#fixtures)。 |
 | 关卡交付 | 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。桌面、CLI 和 MCP 会识别已保存的批次，随 GLB/glTF [交付关卡数据](docs/game-assets.md#level-delivery)。 |
 
 **[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。

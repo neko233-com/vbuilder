@@ -37,6 +37,7 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 | Deliver animation | [Export cast](docs/scene-timeline.md#cast-export) writes GLBs and a shared clock. BVH and [skeletal FBX](docs/fbx-skel.md) use the same [fractional frame rates](docs/timeline.md). |
 | Design a level | Use [mixed dimensions](docs/spec.md#2-files-units-and-coordinates) like `feet(6)+inches(8)`. Start [a room at player scale](docs/game-assets.md#level-layout) with `vbuilder --workspace level`. Place [nested modules](docs/game-assets.md#nested-modules) and [kitchens](docs/game-assets.md#fitted-interiors), then [check walk paths and shortest spawn routes](docs/game-assets.md#walk-paths). |
 | Build a gallery | [Meridian Court](examples/levels/meridian.json) connects two stairways, stone arches and balcony rails on [one walkable grid](docs/game-assets.md#arcade-construction). |
+| Furnish a level | Place the [brass armillary](examples/levels/armillary.vbuilder) in a single cell and [export its placement and collisions](docs/game-assets.md#fixtures). |
 | Deliver a level | Use `addon builtin level` for source, colliders and spawn transforms. Studio, CLI and MCP recognize saved batches and [export verified level data](docs/game-assets.md#level-delivery) with GLB/glTF. |
 
 **[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.

@@ -514,6 +514,7 @@ The host stores weight layers as a packed base plus sparse named targets. Mirror
 
 Level modules resolve local instance transforms and path overrides before grid occupancy checks. The optional hash pins the recipe's definitions. Expansion produces the same ordinary named parts as manual stamps and adds no runtime dependency on a module library.
 Arched bays consist of independent extruded wedges with axis-aligned per-piece collision bounds. The rectangular clearance under the spring line supplies a doorway. A rail has no doorway and blocks walk edges.
+[Fixtures](game-assets.md#fixtures) embed bounded independent part expressions. The level generator converts to centimetres, applies the instance turn and translation, validates the resulting solids and emits the transformed parts. Reopening the level never reads a linked file.
 
 Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity. Only the previous ring supplies samples, so input selection order and nearby unattached garments cannot affect the repair.
 
