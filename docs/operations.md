@@ -91,6 +91,6 @@ vbuilder-cli studio ops --parity --json
 pwsh -NoProfile -File ./scripts/check-capability-docs.ps1 -Cli ./build/bin/vbuilder-cli.exe
 ```
 
-脚本以隔离的 `VBUILDER_HOME` 运行，核对：`help` 与 `spec cli` 的顶层命令覆盖；`studio ops --parity` 与 CLI/键位/Agent/MCP 条目数量及参数元数据；`spec cli` 的导入/导出格式表；`compare blender --json` 与 `docs/blender-comparison.md` 的域/状态一致；`DesktopPanels` 16 个工具面板与注册表、文档文件一致；IK / UV / CurveEdit / 骨骼 FBX / glTF+外部 BIN / Morph / 姿势约束对应的源码、测试与文档证据存在，并扫描能力文档中过时的“缺少 IK / 约束 / 曲线编辑 / UV 展开 / FBX”措辞。失败时输出具体检查项并以非零退出。
+脚本以隔离的 `VBUILDER_HOME` 运行，核对：`help` 与 `spec cli` 的顶层命令覆盖；`studio ops --parity` 与 CLI/键位/Agent/MCP 条目数量及参数元数据；`spec cli` 的导入/导出格式表；`compare blender --json` 与 `docs/blender-comparison.md` 的域/状态一致；`DesktopPanels` 17 个工具面板与注册表、文档文件一致；IK / UV / CurveEdit / 骨骼 FBX / glTF+外部 BIN / Morph / 姿势约束对应的源码、测试与文档证据存在，并扫描能力文档中过时的“缺少 IK / 约束 / 曲线编辑 / UV 展开 / FBX”措辞。失败时输出具体检查项并以非零退出。
 
 已知诚实边界：桌面热键分发仍主要由 `StudioPacks`/`StudioDefaults` 的 `bindings`/`action` 驱动，注册表提供统一元数据、查询、校验与冲突编辑数据，但尚未替换 `StudioUi` 的全部内部菜单/热键分支；`spec cli` 的 `animation_exports` 列表尚未列出骨骼 FBX（CLI `anim bake -o out.fbx` 已可写出并由脚本实测）；`help` 顶层文本尚未列出独立的 `asset`/`compare`/`rig` 条目（`spec cli` 已声明并可通过 CLI 调用），脚本将这类差异作为非阻塞 warning 报告。

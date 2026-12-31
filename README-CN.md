@@ -2,6 +2,8 @@
 
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
+[露弥口型示例](docs/lipsync.md)演示如何把音素时间表合到行走动作中，并将下唇形态键导入 Blender。
+
 ## Noon · 子午庭院的报时员
 
 <a href="demo/README.md#noon"><img src="demo/screenshots/noon.jpg" width="420" alt="机械兔报时员佩戴象牙白与青绿色护甲、朱红围巾和胸前的黄铜时钟"></a>

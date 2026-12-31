@@ -988,6 +988,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `geometry retopo DRAFT.json [--reference FILE.vbuilder [--part NAME]] [-o NEW.vbuilder]` | Reopen a surface-snapped retopology draft, build its mesh against a reference scene and optionally write a new `.vbuilder` snapshot. |
 | `geometry branch SPEC.json` | Parse compact JSON branch seam spec, stitch shells/layers into continuous topology and report manifold/watertight counts. |
 | `geometry rebuild PRIOR.json CANDIDATE.json REQUEST.json` | Transactional selective part rebuild with locked boundaries and neighbor approval rules. |
+| `anim lip-sync TIMING.json FACE.json BODY.json [--offset-frames N] -o NEW.timeline.json` | [Merge mouth cues](lipsync.md) with an existing single-character take. |
 | `anim face-presets` | List character-independent face controller presets/channels. |
 | `anim face-eval BINDING.json VALUES.json` | Evaluate abstract expression channels into local bone rotations and shape weights. |
 | `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE]` | Record only changed object/bone/shape/material/controller/custom channels and merge into timeline-style tracks. |

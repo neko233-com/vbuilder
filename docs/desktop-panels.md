@@ -1,10 +1,10 @@
 # 桌面工具面板（DesktopPanels）
 
-`src/DesktopPanels.wang` 把 `OperationRegistry` 中通过 `cli` 与 `menu` 通道注册的 16 个高级工具子命令暴露为桌面面板。它是纯 Wang 数据与命令解析模型：只读取注册表元数据、校验字段并生成 `vbuilder-cli` 参数数组与可复制的命令行文本，不打开窗口，也不执行外部进程。无头测试与 `StudioUi` 命令面板共用同一份模型。
+`src/DesktopPanels.wang` 把 `OperationRegistry` 中通过 `cli` 与 `menu` 通道注册的 17 个高级工具子命令暴露为桌面面板。它是纯 Wang 数据与命令解析模型：只读取注册表元数据、校验字段并生成 `vbuilder-cli` 参数数组与可复制的命令行文本，不打开窗口，也不执行外部进程。无头测试与 `StudioUi` 命令面板共用同一份模型。
 
 ## 面板模型
 
-`DesktopPanels.catalog()` 返回 `vbuilder.desktop.panels/1` 文档，固定 `count: 16`，面板顺序与 `panel_ids()` 一致。每个面板对象包含：
+`DesktopPanels.catalog()` 返回 `vbuilder.desktop.panels/1` 文档，固定 `count: 17`，面板顺序与 `panel_ids()` 一致。每个面板对象包含：
 
 - `id`、`title`、`category`（`delivery`、`assets`、`geometry`、`animation`、`views`、`viewport`、`studio`）；
 - `operation`（与 `OperationRegistry` 逻辑 ID 相同，这里等于面板 `id`）、`operation_title`、`operation_category`、`operation_description`、`docs`、`example`、`examples`、`effect`、`channels`；
@@ -12,23 +12,23 @@
 - `fields`：字段数组，每项含 `name`、`label`、`flag`（空串表示位置参数）、`kind`（`path`/`enum`/`bool`/`int`/`text`/`json`）、`required`、`default`、`choices`、`extensions`；必要时带 `min`/`max`、`modes`、`requires_field`；
 - `workspace_panel`、`dock_side`：到 `WorkspaceLayout` 既有面板 ID 与停靠方向的映射。
 
-`desktop_panels.test.wang` 会核对 16 个面板的 ID、文档路径与示例和 `OperationRegistry.catalog()` 保持一致。
+`desktop_panels.test.wang` 会核对 17 个面板的 ID、文档路径与示例和 `OperationRegistry.catalog()` 保持一致。
 
 ### 公开模块函数
 
 | 函数 | 结果 |
 |---|---|
-| `panel_ids()` | 规范顺序的 16 个面板 ID 列表 |
+| `panel_ids()` | 规范顺序的 17 个面板 ID 列表 |
 | `catalog()` | `vbuilder.desktop.panels/1` 全部面板元数据，确定性输出 |
 | `get(id)` | 单个面板对象；未知 ID 返回 `null` |
 | `is_panel(id)` | 是否为已注册工具面板 |
-| `search(query, ctx)` | 通过 `OperationRegistry.search(query, ctx)` 搜索并过滤到 16 个面板，返回 `vbuilder.desktop.panels.search/1`，每行带 `available`/`unavailable_reason` |
+| `search(query, ctx)` | 通过 `OperationRegistry.search(query, ctx)` 搜索并过滤到 17 个面板，返回 `vbuilder.desktop.panels.search/1`，每行带 `available`/`unavailable_reason` |
 | `availability(id, ctx)` | 返回 `vbuilder.desktop.panels.availability/1`；未知面板为 `E_NOT_FOUND` |
 | `validate_fields(id, values)` | 字段校验结果 `vbuilder.desktop.panels.validate/1`（`ok`/`code`/`panel`/`operation`/`field`/`message`/`errors`） |
 | `build_argv(id, values)` | 校验并生成 `vbuilder.desktop.panels.command/1`：`ok`、`argv` 数组、`command` 文本、错误信息 |
 | `workspace_target(id)` / `dock_side(id)` / `dock_target_valid(id)` / `dock_map()` | `WorkspaceLayout` 面板与停靠方向映射；`dock_map()` 返回 `vbuilder.desktop.panels.docks/1` 的 `entries` |
 
-`search("", ctx)` 返回全部 16 个面板；搜索词按空格拆分并沿用注册表对 ID、标题、说明、分类、文档路径、快捷键与 CLI 用法的匹配。查询 `tool` 也会命中全部工具条目。
+`search("", ctx)` 返回全部 17 个面板；搜索词按空格拆分并沿用注册表对 ID、标题、说明、分类、文档路径、快捷键与 CLI 用法的匹配。查询 `tool` 也会命中全部工具条目。
 
 ### 面板状态
 
@@ -41,7 +41,7 @@
 
 打开顺序保留插入顺序；关闭活动面板会回退到仍打开列表中的最后一个面板，列表为空时 `active` 为空串。字段值按面板隔离保存。
 
-## 16 个工具面板
+## 17 个工具面板
 
 | 面板 ID | 标题 | 分类 | WorkspaceLayout 目标 | 字段（按 argv 顺序） |
 |---|---|---|---|---|
@@ -55,6 +55,7 @@
 | `geometry.rebuild` | Part Rebuild | geometry | inspector | `prior*`、`candidate*`、`request*` |
 | `anim.face-presets` | Face Presets | animation | timeline | 无 |
 | `anim.face-eval` | Face Eval | animation | timeline | `binding*`、`values*` |
+| `anim.lip-sync` | Lip Sync | animation | timeline | `timing*`、`binding*`、`body*`、`offset`（`--offset-frames`）、`output*`（`-o`） |
 | `anim.autokey` | Auto Key | animation | timeline | `prev*`、`next*`、`frame*`（`--frame`，0..10000000）、`forced`（`--forced`）、`tracks`（`--tracks`） |
 | `anim.remap` | Time Remap | animation | timeline | `clip*`、`curve*`、`apply`（`--apply`） |
 | `views.repair` | Texture Repair | views | uv_tools | `file*`、`output`（`-o`，`.png`） |

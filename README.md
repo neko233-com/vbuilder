@@ -3,6 +3,7 @@
 A native **game-asset editor** and independent **headless tool** written in Wang.
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
+Try [Lune's lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
 
 ## Noon · Keeper of Meridian Court
 

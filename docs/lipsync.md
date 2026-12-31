@@ -1,5 +1,22 @@
 # Lip-sync timetable import
 
+## Add dialogue cues to Lune's walk
+
+Use a timed phoneme or viseme list from your dialogue workflow. This command reads JSON only. It does not transcribe audio. In Studio, search for `anim.lip-sync` to prepare the same command in the Tools panel.
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+& $cli anim lip-sync examples/characters/lune.lipsync.json examples/characters/lune.face-binding.json examples/characters/lune.timeline.json --offset-frames 48 -o build/voice.timeline.json --json
+```
+
+The example drives one existing lower-lip target from the `jaw` channel. At 30 fps the first cue lands at 1.6 s and the widest opening lands on frame 57. Use `build/voice.timeline.json` for `--blend-timeline` in the [Blender example](blend.md), with the same Lune binding and shape file. Check the target names against your own rig and test the take in the destination application.
+
+The CLI accepts a single-character body timeline with an integer frame rate matching the cues. It uses only jaw and mouth channels from the face binding. Existing blink and gaze animation stays intact. Existing shape tracks with the same part and name cause an error. The optional offset defaults to zero. Include silent keys at both ends to close the mouth outside the dialogue.
+
+The output path must be new. Limits include 3,600 frames, 128 markers including cues, 1,024 bone tracks and 512 shape tracks. The command validates the merge without loading a skeleton. The timeline compiler checks model-specific targets and ranges when loading or baking.
+
+## Module interface
+
 `src/LipSync.wang` imports a character-independent lip-sync timetable
 (`vbuilder.lipsync/1`) and maps viseme or phoneme keyframes into the abstract
 mouth controls used by [FaceControllers](face-controllers.md). It also exposes
@@ -50,7 +67,7 @@ bindings, and synchronizes keyframes/markers with a body timeline.
 | `to_shapes(doc)` | Canonical `part:"mouth"` shape tracks `jaw_open`, `mouth_wide`, `mouth_pucker`, `mouth_smile` |
 | `to_timeline(doc, binding)` | Evaluates a per-character FaceControllers binding into `shapes`/bone `tracks`; null/empty binding yields canonical shapes |
 | `sync(doc, body, binding, offset)` | Aligns keys by `offset` frames, requires matching body fps and enough body duration, merges body + `lipsync_<viseme>` markers in ascending time order, returns ready-to-merge `shapes`/`tracks`/`markers` |
-| `merge_timeline(doc, body, binding, offset)` | Copies a `vbuilder.timeline/1` body document, appends shapes/tracks with collision-free `ls_N` track ids, and replaces markers with the synced sorted set |
+| `merge_timeline(doc, body, binding, offset)` | Copies a `vbuilder.timeline/1` body, assigns collision-free `ls_N` track IDs and inserts sorted markers. Converts new bone key times from controller frames to seconds. Shape keys stay in frames. |
 
 ## Cross-character reuse
 

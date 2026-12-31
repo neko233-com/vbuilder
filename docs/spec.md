@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+[`anim lip-sync`](lipsync.md) emits a separate `vbuilder.timeline/1` document. Its `vbuilder.lip-sync/1` CLI receipt reports `out`, `offset_frames`, `fps` and `frames`. The model grammar is unchanged.
+
 The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material view settings object](studio.md#gpu-视口). Optional `reflections` (0..1), `bounce` (0..2), `probes` (0..3) and `fog` (0..5) default to zero. Capture `viewport_gpu` reports `screen_lighting` (off, unavailable, paint overlay, cpu for software cel shading or the compute backend), `reflected_pixels`, `bounce_pixels`, `probe_rays`, `indirect_pixels` and `fog_pixels`. Counts can overlap. Set integer `paint_size` to 32..1024 to sample project slots in the GPU Material pass, or zero to disable. `paint_parts` counts uploaded sheets and `paint_triangles` counts submitted textured triangles after clipping.
 
 Optional `face.normals.ellipsoid` settings in an Agent plan are documented in [face attributes](face-attributes.md#椭球引导). The `face_normal_guide` entry in Agent spec describes the vectors and strength range.

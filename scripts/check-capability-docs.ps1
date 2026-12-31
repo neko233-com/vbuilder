@@ -155,7 +155,7 @@ try {
     $docsMatch = [regex]::Match($panelSrc, 'fn tool_docs\(\) -> \[string\] \{[\s\S]*?return \[([^\]]+)\];')
     $panelDocs = @()
     if ($docsMatch.Success) { $panelDocs = @([regex]::Matches($docsMatch.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }) }
-    Check ($panelIds.Count -eq 16) 'DesktopPanels declares 16 tool panels' "count=$($panelIds.Count)"
+    Check ($panelIds.Count -eq 17) 'DesktopPanels declares 17 tool panels' "count=$($panelIds.Count)"
     $studioDoc = Read-RepoText 'docs/studio.md'
     $panelDocText = Read-RepoText 'docs/desktop-panels.md'
     Check ($studioDoc -and $studioDoc.Contains('DesktopPanels') -and $studioDoc.Contains('delivery.model')) 'docs/studio.md describes DesktopPanels command-search tools' ''

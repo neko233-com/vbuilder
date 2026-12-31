@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[`anim lip-sync`](lipsync.md) schedules controller changes outside vbuilder-pipe. The face binding maps a reusable timetable to character targets. Shape keys use integer frames and bone keys use seconds.
+
 `multires` keeps sparse offsets per Catmull-Clark level in the pipe. Coarse edits feed finer levels before their own offsets are added. The current level flows to ordinary downstream operators and exports. Surface projection stores model-space offsets at the current level without introducing a dependency on the source part.
 
 A project normal layer may blend shading toward the gradient of an axis-aligned ellipsoid before applying explicit corner overrides. It leaves positions, topology and geometric normals unchanged.

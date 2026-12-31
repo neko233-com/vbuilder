@@ -224,6 +224,7 @@ The standalone animation data modules are also available under `vbuilder-cli ani
 | Command | Input | Output |
 |---|---|---|
 | `anim face-presets [--json]` | none | `FaceControllers` preset list and channel definitions (`vbuilder.face-presets/1`) |
+| `anim lip-sync TIMING.json FACE.json BODY.json -o NEW.timeline.json` | [Viseme timetable and face binding](lipsync.md) | New timeline with additive bone keys, shape curves and markers |
 | `anim face-eval BINDING.json VALUES.json [--json]` | `vbuilder.face-binding/1` + channel values | evaluated channels/bones/shapes (`vbuilder.face-eval/1`) |
 | `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE] [--json]` | two state snapshots, optional forced selectors and base `vbuilder.autokey.tracks/1` | changed/forced keys plus merged tracks (`vbuilder.autokey/1`) |
 | `anim remap CLIP.json CURVE.json [--apply] [--json]` | `vbuilder.timeline/1` + `vbuilder.time-remap/1` | default curve sample report; `--apply` remapped timeline on stdout (`vbuilder.remap/1`) |
