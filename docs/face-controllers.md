@@ -122,7 +122,7 @@
 
 - `shapes` 行兼容 `Morph.wang` 的形态轨道与 `Timeline.wang` 的 `shapes` 数组：
   `{"part":"face","name":"blink_L","curve":"linear","keys":[[frame,weight],...]}`。
-- `tracks` 行兼容 `Timeline.wang` 的 `tracks` 数组：
+- `tracks` 行使用控制器帧号。写入 `Timeline.wang` 的 `tracks` 数组时，将首列除以帧率换为秒。`LipSync.merge_timeline` 自动完成这一步。下方为转换前的控制器数据。
   `{"id":"fc_0","bone":"eye_L","mode":"add","curve":"linear","keys":[[frame,rx,ry,rz,tx,ty,tz],...]}`。
 - `id` 为互不重复的 `fc_0`、`fc_1`……（满足时间轴 1..48 字符安全标识）；骨骼键始终为 7 列（帧 + 局部旋转 XYZ + 局部平移 XYZ），模式使用 `add`，表示在已有基础动画之上叠加控制器产生的局部姿势增量。
 - 关键帧帧号严格递增；形态权重已被 `weight_range`（限制在 `-4..4`）钳制，可直接被形态权重曲线读取。关键帧之间由时间轴按 `linear` 插值；模块只在给定关键帧上求值，若需要保留通道曲线在关键帧之间的非线性关系，应增加采样帧。
