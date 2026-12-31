@@ -14,6 +14,7 @@ For [imported animation](../../docs/blend.md#editable-action-stacks), list `time
 For [gas](../../docs/agent.md#smoke-and-fire), inspect `assets gas examples/plume.gas.json --json` and verify the compute backend. Use `model.gas` for a final mesh, `assets gas -o NEW.volume.json` for the sampled fields.
 
 For point deformation before binding, use [model.field](../../docs/agent.md#geometry-fields) with an inline graph, e.g. [pleats](../../examples/pleats.field.json). Keep the recipe. Compare topology and UVs, check the measured backend and maximum offset, then publish a new mesh.
+Studio **Curves → Fields** offers node edits, drivers, simulation time and **Copy field**. Reuse the operation from the current preview and pin its source revision.
 
 For [USDA sets](../../docs/exchange-import.md#static-usda-layers), inspect `assets layers FILE --json` first. Reorder only direct sublayers. Check `prims` and metric bounds before writing a mesh copy.
 

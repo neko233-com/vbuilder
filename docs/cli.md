@@ -37,6 +37,7 @@ The same commands honor sliced strips' source phase, fade windows and exclusive 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.
 
 Preview a [geometry field](agent.md#geometry-fields) with `agent apply examples/scatter.vbuilder --plan build/pleats.json --dry-run --json`. Set `device` to `gpu` in the operation to require hardware.
+Studio **Curves → Fields → Copy field** gives the operation for the plan’s `ops` array.
 
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.
 
