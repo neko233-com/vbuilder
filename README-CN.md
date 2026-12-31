@@ -104,6 +104,8 @@
 
 **[动画贴图](docs/texture-tools.md#flipbook)**：CPU / GPU 按时间采样内嵌图集，UV 绘制结果可烘焙为 PNG 图集和播放参数。
 
+[分层浮雕](docs/agent.md#ink-relief) 可把徽章的不同图层变成独立部件，分别调整位置和材质。
+
 [关卡构件](docs/game-assets.md#fixtures) 可选择网格碰撞，让寻路和刚体模拟使用门洞的真实轮廓。
 
 可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV 和视频，用 `film audio` 提取音轨。

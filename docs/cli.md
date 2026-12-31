@@ -56,7 +56,7 @@ For [outline lettering](agent.md#outline-lettering), pin a local TrueType or CFF
 
 Curves → Lettering → Copy label supplies the operation for the plan. A valid preview adds `lettering` and `lettering_result` to the Studio context.
 
-Use Render → Grease → Copy relief to get a complete operation for the active frame. The film sampler and the CLI respect the same [per-frame gaps](film.md#animated-ink).
+Enable Split layers for separate materials and drawing planes. Use Render → Grease → Copy relief to get a complete operation for the active frame. The film sampler and the CLI respect the same [per-frame gaps](film.md#animated-ink).
 
 Use the same operation with [multi-input graphs](agent.md#geometry-graphs). Choose a stage by changing `graph.output` before a dry run.
 Studio **Curves → Fields → Copy field** gives the operation for the plan’s `ops` array.

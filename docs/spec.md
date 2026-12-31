@@ -16,6 +16,8 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 [Static GLB selection](agent.md#static-part-selection) accepts `part` or an ordered, unique, nonempty `parts` array. Both export actions report `parts`, `corners_checked`, `unit_scale` and `bytes`.
 
+`model.ink` accepts optional `planes` for separate drawing-layer parts and returns `detail.planes` in that mode. See the [plane fields](agent.md#ink-relief).
+
 [`model.ink`](agent.md#ink-relief) adds `mode` (ribbon or relief), with optional relief `device`, `grid` and `depth`. Detail includes the mode. Relief adds `grid_width`, `grid_height`, `pitch_px`, `segment_samples`, `depth`, `topology_backend` and device diagnostics.
 
 [`model.text`](agent.md#outline-lettering) also accepts an object `font:{file,sha256,face?,segments?}` for TrueType or CFF 1 outlines. The receipt adds `font:"opentype"`, `font_sha256`, `face`, `segments`, `counter_holes`, `islands` and `units_per_em` alongside glyph count, width, height and depth.

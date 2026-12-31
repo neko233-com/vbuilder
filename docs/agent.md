@@ -810,6 +810,10 @@ The CLI checks mesh names, node and material indices, positions, corner normals 
 
 ### Ink relief
 
+For a layered emblem, add `"planes":[{"layer":"base","material":"brass","color":[0.8,0.55,0.2]},{"layer":"trim","origin":[0,0,2],"material":"enamel"}]` to a drawing with visible layers named `base` and `trim`. Each of the 1–32 unique layer IDs produces a separate part, such as `badge_L1` and `badge_L2`. A row can override `origin`, `right`, `up`, `scale`, `material` and RGB `color` in [0,1]. Hidden or empty layers, duplicate part names and totals above 500,000 triangles reject the operation. Each entry in `detail.planes` records the resulting material, part and conversion details.
+
+Studio's **Split layers** selects visible strokes at the current frame and spaces the layer planes by eight scaled pixels. **Copy relief** copies the editable operation. **Add relief** commits all layers in one undo step.
+
 Use [this drawing](../examples/characters/star-badge.grease.json) as the `ink` in a `model.ink` operation on [the plate](../examples/characters/pauldrons.vbuilder). In the geometry graph example replace the operation before making the plan.
 
 ```powershell

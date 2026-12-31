@@ -34,7 +34,7 @@ Keep `output_sha256` with the sender's receipt. Run `agent verify-cast FILE.cast
 For preview, set `viewport_pbr.paint_size` to the same integer. Verify `paint_parts`, `paint_triangles`, and the mask on a moving close-up. Report any CPU fallback explicitly.
 Use Sculpt → Texture paint on a saved rest mesh. Save the plan for Agent replay against that exact project revision, then export the new project.
 
-For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
+Select `planes` by visible layer ID in `model.ink` to preserve separate materials and spatial transforms. For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
 
 For inscriptions use [model.text](../../docs/agent.md#outline-lettering) with a local TrueType or CFF 1 font file, SHA-256 and optional collection face. Verify `counter_holes`, width and the selected GLB. Use a supported script and split complex outlines before increasing tessellation.
 

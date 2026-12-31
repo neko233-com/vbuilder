@@ -63,6 +63,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Preview a costume | Load the [dial settings](examples/characters/noon.dial.viewport.json) or toggle **Paint slots** in View to check the animated result on the GPU. |
 | Draw a badge | Turn [four pressure strokes](examples/characters/star-badge.grease.json) into a [closed emblem](docs/agent.md#ink-relief) with separate front and back UVs. |
 | Add lettering | In Curves → Lettering, [extrude a local TrueType or CFF 1 font](docs/agent.md#outline-lettering) for a nameplate or sign. Preserve holes, accents and UVs in the exported mesh. |
+| Layer a badge | Use Render → Grease → [Split layers](docs/agent.md#ink-relief) to create separate relief parts. |
 | Animate ink | Open the drawing in Render → Grease. [Trace the previous frame](docs/film.md#animated-ink) and bake a chosen frame with **Add relief**. |
 | Rig a character | [Map joint axes](docs/cli.md#joint-mapping), build [modular controls](docs/agent.md#modular-control-rigs) and pin hands and feet with [Body IK](docs/agent.md#whole-body-ik). |
 | Deform the mesh | Paint [weight layers and masks](docs/agent.md#weight-layers), mix [dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), apply [Delta Mush](docs/agent.md#delta-mush) and key [in-between shapes](docs/morph.md#in-between-shapes). See [GPU parity checks](docs/gpu-audit.md). |

@@ -132,6 +132,8 @@ base-mesh change. GLB delivers sampled weights, not the authoring expressions.
 
 The [level fixture](game-assets.md#fixtures) collision mode belongs to the placement recipe. Traversal and rigid simulation use the same named part as the exported level.
 
+[Ink planes](agent.md#ink-relief) turn selected layers into independent editable mesh snapshots in one transaction.
+
 [PCM track assembly](film.md#attach-a-pcm-soundtrack) uses integer video ticks for offsets and end times. The two-track reader checks sample and chunk tables before exposing video or audio.
 
 [Composite overlays](film.md#composite-overlays) use the sequence sheet and a device-specific revision. Clip I/O and rendering stay outside pipe evaluation.
