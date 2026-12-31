@@ -94,6 +94,8 @@ For a cut strip, `phase` is in source seconds, `fadeWindow` holds elapsed and to
 
 ## Production host contract
 
+Level fixtures accept optional `collision` (`box` or `mesh`). Mesh fixtures expose `fixtures[].collision` and `collision_boxes[].shape` as `mesh` with the named part supplying the collider. Rigid level summaries count them separately in `meshes`.
+
 Level reports and `asset.extras.level` expose [`walk`](game-assets.md#walk-paths) (`vbuilder.level-walk/1`) with node indices, undirected links, islands and spawn or stair issues.
 
 [Fitted interiors](game-assets.md#fitted-interiors) use level pieces `kitchen` and `cabinet`. When present, `layout.fittings` and `asset.extras.level.fittings` contain `kind,part,bays,upper,width,depth,height,worktop,forward` in their respective coordinate spaces.

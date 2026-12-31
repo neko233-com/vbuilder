@@ -103,6 +103,8 @@
 
 **[动画贴图](docs/texture-tools.md#flipbook)**：CPU / GPU 按时间采样内嵌图集，UV 绘制结果可烘焙为 PNG 图集和播放参数。
 
+[关卡构件](docs/game-assets.md#fixtures) 可选择网格碰撞，让寻路和刚体模拟使用门洞的真实轮廓。
+
 用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4。
 
 用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、GIF 或未压缩 AVI 中的动画帧。

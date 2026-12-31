@@ -93,7 +93,7 @@ Grid spacing is 150–600 cm, story height 260–480 cm, human height 100–210 
 | `floor` | Top at floor × story height. Optional `w,d` span 1–16 tiles along +X,+Y from the start cell. No rotation. |
 | `wall`, `window`, `door` | Boundary faces −Y, +X, +Y, −X for turns 0,1,2,3. Corner posts are shared. Sills, piers and lintels are separate boxes; a doorway remains open. |
 | `arch`, `rail` | Same grid edges and turns. An arch reserves an open doorway up to the spring line. A railing blocks walking across its edge. |
-| `fixture` | Embed a [user model](#fixtures) in one body slot. Each closed part supplies its own box collider. |
+| `fixture` | Embed a [user model](#fixtures) in one body slot. Each closed part uses a box by default or its own mesh with `collision: "mesh"`. |
 | `room`, `house` | Same footprint as floor. Entrance side follows turn. Room has no ceiling; house adds a flat upper deck. Stack by placing another story on that deck. |
 | `kitchen`, `cabinet` | [Fitted runs](#fitted-interiors) backing onto the indicated cell boundary, facing into the cell. |
 | `stairs` | Two cells toward +Y, −X, −Y, +X respectively. Rise at most 18 cm per step. Leave both cells open on the floor above; add a landing one cell beyond the flight. |
@@ -137,6 +137,8 @@ if (!$court.ok) { throw $court.error }
 $court.result_json | Set-Content build/court.vbuilder -NoNewline
 & $cli export build/court.vbuilder --profile level_tile --pivot origin --out build/court.glb --json
 ```
+
+For a walkthrough fixture such as [the portal](../examples/levels/portal.vbuilder), select **Mesh collision** before placing it in Studio or set `"collision":"mesh"` on the fixture in a layout or level link. Each matching `collision_boxes` row has `shape:"mesh"`. Use its box for broad-phase bounds and its named part for triangle contact. The walk grid tests actor sweeps against triangles and checks containment. Static rigid levels use the same named parts. The default `"collision":"box"` retains conservative bounds.
 
 Each fixture uses one body slot. Start with `units("cm")` or the same syntax for mm, m, in or ft. Follow with 1–64 independent single-line declarations in the form `part "name" = expression`. Use letters, digits, underscores or hyphens for unique names up to 48 characters. Whole-line comments and `check watertight` are allowed. Keep strings free of escape characters and put comments on separate lines. The source limit is 16 KiB within the existing layout budget. Use up to 50,000 triangles per fixture and 500,000 per batch.
 

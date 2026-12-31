@@ -130,6 +130,8 @@ base-mesh change. GLB delivers sampled weights, not the authoring expressions.
 
 [Production recipes](production.md) are inert host JSON. They bind a source revision, Agent edit plan, shot template and budgets without giving pipe scripts filesystem access or approval authority.
 
+The [level fixture](game-assets.md#fixtures) collision mode belongs to the placement recipe. Traversal and rigid simulation use the same named part as the exported level.
+
 [Composite overlays](film.md#composite-overlays) use the sequence sheet and a device-specific revision. Clip I/O and rendering stay outside pipe evaluation.
 
 [Particles](film.md#particle-fx) are shot-local host data; stable spawn ordinals on the rational film clock make random seeks independent of render order. No particle operator, mutable RNG or I/O is added to the pipe.
