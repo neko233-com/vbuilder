@@ -2,7 +2,7 @@
 # Invoked by engine-fixture-report.ps1 in a separate process for a reviewed GLB.
 # Build only the consumer and its engine modules, never the sibling checkout.
 [CmdletBinding()]
-param([switch]$ImportOnly)
+param([switch]$ImportOnly,[switch]$Masks)
 $ErrorActionPreference = 'Stop'
 $env:CWANG = '0'
 . "$PSScriptRoot/engine-fixture-adapter.ps1"
@@ -67,7 +67,7 @@ function Get-ExternalDiagnostics([string]$Check, [int]$Code) {
 Push-Location -LiteralPath $work
 try {
     # Do not allow output files or a compiler cache from an earlier adapter run.
-    foreach ($file in 'reference','walk-reference.bin','human_180.vbuilder','driver','src','packages','wang.toml','wang-home','bin','input.glb','import.json','metrics.json','cpu.png','frame.png') {
+    foreach ($file in 'reference','walk-reference.bin','engine-poses.bin','gpu-masks.json','masks','human_180.vbuilder','driver','src','packages','wang.toml','wang-home','bin','input.glb','import.json','metrics.json','cpu.png','frame.png') {
         if (Test-Path -LiteralPath $file) { throw "Expected a fresh engine work directory; found $file" }
     }
     $hashes = [ordered]@{}
@@ -83,6 +83,17 @@ try {
         & $wang build-bin $source --backend native --no-plugins -o (Join-Path $work 'reference') 2>&1 |
             Set-Content -LiteralPath (Join-Path $work 'reference-build.log') -Encoding utf8
         if ($LASTEXITCODE) { throw 'Editor pose reference build failed. See reference-build.log.' }
+        if ($Masks) {
+            $probe='integration/BlackEngineMasks.wang'
+            foreach ($file in $probe,'src/StockMask.wang') {
+                $hashes[$file]=(Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            }
+            $checkMasks=& $wang check $probe 2>&1 | Out-String
+            if ($LASTEXITCODE -or $checkMasks -notmatch 'ownership: ok \(single-owner model\)') { throw $checkMasks }
+            & $wang build-bin $probe --backend native --no-plugins -o (Join-Path $work 'masks') 2>&1 |
+                Set-Content -LiteralPath (Join-Path $work 'masks-build.log') -Encoding utf8
+            if ($LASTEXITCODE) { throw 'GPU mask build failed. See masks-build.log.' }
+        }
     } finally { Pop-Location }
     & (Join-Path $work "reference/vbuilder$ext")
     if ($LASTEXITCODE -or (Get-Item -LiteralPath 'walk-reference.bin').Length -ne 1015988) { throw 'Missing editor walk reference.' }
@@ -132,6 +143,7 @@ try {
         $metrics.unit_scale -ne 0.01 -or $metrics.root_path_m -le 0 -or $metrics.root_net_m -gt 0.0001) {
         throw 'BlackEngine read a different asset or the imported walk fixture changed geometry, rig or scale.'
     }
+    if ($metrics.engine_poses_sha256 -ne (Get-FileHash 'engine-poses.bin').Hash) { throw 'Pose buffer checksum mismatch.' }
     $metrics.sources_sha256 = (Get-FileHash -LiteralPath 'sources.json').Hash.ToLowerInvariant()
     $metrics.executable_sha256 = (Get-FileHash -LiteralPath $program).Hash.ToLowerInvariant()
     $metrics.ownership_ok = ($checkCode -eq 0)
@@ -141,7 +153,23 @@ try {
         if ($rc -or (Test-Path 'cpu.png') -or (Test-Path 'frame.png') -or (Test-Path 'metrics.json')) {
             throw 'Import-only execution failed or produced unexpected frame data.'
         }
-        Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason 'BlackEngine verified GLB import and CPU skin deformation. Frame rendering was not requested.'
+        $reason='BlackEngine verified GLB import and CPU skin deformation. Engine frame rendering was not requested.'
+        if ($Masks) {
+            $maskProgram=Join-Path $work "masks/vbuilder$ext"
+            & $maskProgram 2>&1 | Set-Content -LiteralPath 'masks.log' -Encoding utf8
+            if ($LASTEXITCODE) { throw "GPU silhouette check failed: $(Get-Content -Raw 'masks.log')" }
+            $mask=Get-Content -Raw 'gpu-masks.json' | ConvertFrom-Json -AsHashtable
+            $wantedBackend=if ($IsMacOS) { 'Metal' } else { 'D3D12' }
+            if ($mask.backend -cne $wantedBackend -or $mask.mode -cne 'offscreen_wgdl_v2' -or
+                $mask.engine_sha256 -ne $metrics.engine_poses_sha256 -or $mask.engine_sha256 -ne (Get-FileHash 'engine-poses.bin').Hash -or
+                $mask.editor_sha256 -ne $hashes['walk-reference.bin'] -or $mask.samples.Count -ne 51 -or $mask.minimum_iou -lt 0.995) {
+                throw 'GPU silhouette results do not match this import.'
+            }
+            $mask.executable_sha256=(Get-FileHash $maskProgram).Hash.ToLowerInvariant()
+            $metrics.offscreen_masks=$mask
+            $reason+=" VBuilder compared 51 $wantedBackend silhouette masks with the authoring reference."
+        }
+        Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason $reason
         return
     }
     if ($rc) {
