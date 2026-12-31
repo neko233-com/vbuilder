@@ -31,6 +31,7 @@
 | 特效制作 | [模拟烟雾与燃烧](docs/agent.md#smoke-and-fire)，选帧插入闭合网格或导出三维体积贴图。 |
 | 场景合成 | [调整静态 USDA 子层顺序或静音](docs/exchange-import.md#static-usda-layers)，另存分层会话或可编辑网格。 |
 | 道具摆放 | [复用道具网格](docs/scene-timeline.md#shared-prop-assets)，制作[动态阵列](docs/scene-timeline.md#animated-prop-arrays)，也可让角色交接手持物件。 |
+| 实例联动 | [十二颗时标珠](examples/characters/star-orbit.timeline.json)共用一个网格，通过[场景属性](docs/scene-timeline.md#field-driven-props)控制波浪起伏。 |
 | 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
 | 关卡地编 | 可用 `feet(6)+inches(8)` [混合输入英尺与英寸](docs/spec.md#2-files-units-and-coordinates)。用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点之间的最短路线](docs/game-assets.md#walk-paths)。 |
 | 关卡交付 | 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。桌面、CLI 和 MCP 会识别已保存的批次，随 GLB/glTF [交付关卡数据](docs/game-assets.md#level-delivery)。 |

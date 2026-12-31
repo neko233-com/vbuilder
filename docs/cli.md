@@ -920,6 +920,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 ### Multi-object scene timeline
 
 For [animated prop arrays](scene-timeline.md#animated-prop-arrays), read `objects[].instances` in a scene frame. The world matrices already include the parent transform.
+Use `agent scene examples/characters/star-orbit.timeline.json --range 0,72 --step 12 --json` to sample a linked attribute driving twelve instances.
 
 List [shared prop scripts](scene-timeline.md#shared-prop-assets) in `props` to export each static asset once. Match sampled `asset` indices to the manifest.
 

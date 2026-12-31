@@ -33,6 +33,7 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 | Create effects | [Simulate smoke and fire](docs/agent.md#smoke-and-fire), insert a closed surface or export sampled volume textures. |
 | Assemble sets | [Reorder and mute static USDA layers](docs/exchange-import.md#static-usda-layers), then save an editable mesh copy. |
 | Place props | [Share static assets](docs/scene-timeline.md#shared-prop-assets) across handoffs and [animated arrays](docs/scene-timeline.md#animated-prop-arrays). |
+| Animate instances | A [ring of twelve pearls](examples/characters/star-orbit.timeline.json) shares one mesh and responds to [an animated height control](docs/scene-timeline.md#field-driven-props). |
 | Deliver animation | [Export cast](docs/scene-timeline.md#cast-export) writes GLBs and a shared clock. BVH and [skeletal FBX](docs/fbx-skel.md) use the same [fractional frame rates](docs/timeline.md). |
 | Design a level | Use [mixed dimensions](docs/spec.md#2-files-units-and-coordinates) like `feet(6)+inches(8)`. Start [a room at player scale](docs/game-assets.md#level-layout) with `vbuilder --workspace level`. Place [nested modules](docs/game-assets.md#nested-modules) and [kitchens](docs/game-assets.md#fitted-interiors), then [check walk paths and shortest spawn routes](docs/game-assets.md#walk-paths). |
 | Deliver a level | Use `addon builtin level` for source, colliders and spawn transforms. Studio, CLI and MCP recognize saved batches and [export verified level data](docs/game-assets.md#level-delivery) with GLB/glTF. |

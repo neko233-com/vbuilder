@@ -10,6 +10,7 @@ When a Fields preview matches the active selection and document generation, `vbu
 The host reads [USD sessions](exchange-import.md#static-usda-layers) as `vbuilder.usd-layers/1` and reports `vbuilder.usd-composition/1`. A mesh copy uses metre-scale snapshots.
 
 An asset-linked prop can declare an [animated `array`](scene-timeline.md#animated-prop-arrays) of distribution and modifier nodes. Samples include `instances` in stable order as column-major affine matrices in Z-up scene units.
+A `field` modifier accepts a `vbuilder.field/1` graph, optional `drivers`, `channels`, `keys` and `target` (`translate` or `rotate`). See [field-driven props](scene-timeline.md#field-driven-props).
 
 [Shared prop assets](scene-timeline.md#shared-prop-assets) use `props` paths, prop `asset` indices and optional attachment `inherit_rotation`. Cast manifests include prop GLB checksums and geometry readback errors. Desktop `viewport_gpu` reports `prop_gpu_vertices`, `prop_cpu_vertices` and `prop_reason`.
 

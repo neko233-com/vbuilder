@@ -19,6 +19,7 @@ Studio **Curves → Fields** offers node edits, drivers, simulation time and **C
 For [USDA sets](../../docs/exchange-import.md#static-usda-layers), inspect `assets layers FILE --json` first. Reorder only direct sublayers. Check `prims` and metric bounds before writing a mesh copy.
 
 For [motion arrays](../../docs/scene-timeline.md#animated-prop-arrays) put `grid` or `radial` first. Check `instances` on frames before, during and after falloff motion. The object matrix is already included.
+Use [attribute links](../../docs/scene-timeline.md#field-driven-props) to drive `field` offsets and rotations. Verify direction, amplitude, frame order and shared prop count in the cast.
 
 Use [shared prop assets](../../docs/scene-timeline.md#shared-prop-assets) for equipment handoffs. Set `inherit_rotation:true` for bone-relative orientation. Verify the same `asset` survives baking and the GLB digest matches the manifest.
 
