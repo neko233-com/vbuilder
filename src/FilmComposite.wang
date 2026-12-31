@@ -35,11 +35,13 @@ class Timeline {
         const desk=Desk.desk();
         if (!file.ok) { return "unreadable sequence"; }
         if (!desk.load(file.data)) { return desk.notice; }
-        const panel=desk.panel(); const rows=Json.Get(panel,"strips");
-        self.frames=J.get_int(panel,"frames",0); self.num=desk.num; self.den=desk.den;
-        if (self.frames<1 || self.frames>8192 || Json.Len(desk.sources)>8) { return "expected 1..8192 base frames and up to 8 sources"; }
-        self.pins="vbuilder.composite/1:"+Crypto.Sha256(file.data);
-        const ids:List<string> = List.New(); var left=67108864;
+        return self.bind(path,desk,Crypto.Sha256(file.data));
+    }
+    fn bind(path:string,desk:Desk.Desk,hash:string) -> string {
+        self.num=desk.num; self.den=desk.den;
+        if (Json.Len(desk.sources)>8) { return "expected up to 8 sources"; }
+        self.pins="vbuilder.composite/1:"+hash;
+        var left=67108864;
         for i in 0..Json.Len(desk.sources) {
             const source=J.row(desk.sources,i); const name=J.text(source,"path");
             if (!Sequence.safe_source(name,true) || left<=0) { return "expected relative MP4 or WebM sources within 64 MiB total"; }
@@ -48,7 +50,6 @@ class Timeline {
             left-=data.Len();
             const hash=digest(data); self.pins+=hash;
             if (Json.Has(source,"expect_sha256") && J.text(source,"expect_sha256").ToLower()!=hash) { return "source digest mismatch: "+name; }
-            ids.Push(J.text(source,"id"));
             const web=Shared.webm();
             if (Files.ext_lower(name)==".webm") {
                 const err=web.load(data,self.num,self.den); if (err!="") { return err; }
@@ -62,6 +63,15 @@ class Timeline {
                 m.width>4096 || m.height>4096 || m.width*m.height>2097152) { return "source resolution or frame clock mismatch"; }
             self.sources.Push(new Source {data:data,clip:clip,web:web,width:m.width,height:m.height,count:m.frames()});
         }
+        return self.arrange(desk);
+    }
+    fn arrange(desk:Desk.Desk) -> string {
+        self.strips=List.New(); self.width=0; self.height=0; self.work=0; self.error="";
+        const panel=desk.panel(); const rows=Json.Get(panel,"strips");
+        self.frames=J.get_int(panel,"frames",0);
+        if (self.frames<1 || self.frames>8192) { return "expected 1..8192 base frames"; }
+        const ids:List<string> = List.New();
+        for i in 0..Json.Len(desk.sources) { ids.Push(J.text(J.row(desk.sources,i),"id")); }
         for pass in 0..2 {
             for i in 0..Json.Len(rows) {
                 const row=J.row(rows,i);
@@ -175,7 +185,7 @@ pub fn request(q:json,can_write:bool) -> json {
     if (writing && ext!=".mp4" && ext!=".webm" && ext!=".avi" && ext!=".mov") {
         return failure("E_USAGE","expected a new MP4, WebM, AVI or MOV");
     }
-    const t=new Timeline {sources:List.New(),strips:List.New(),width:0,height:0,frames:0,num:0,den:0,pins:"",error:"",work:0};
+    const t=timeline();
     const why=t.load(J.text(q,"path"));
     if (why!="") { return failure("E_SEQUENCE",why); }
     if (Json.Has(q,"frame") && !J.integer(Json.Get(q,"frame"),0,t.frames-1)) { return failure("E_USAGE","frame outside sequence"); }
@@ -196,4 +206,78 @@ pub fn request(q:json,can_write:bool) -> json {
     if (problem!="") { return failure("E_VIDEO",problem); }
     if (canvas.error!="") { return failure("E_DEVICE",canvas.error); }
     return out;
+}
+
+fn timeline() -> Timeline {
+    return new Timeline {sources:List.New(),strips:List.New(),width:0,height:0,frames:0,num:0,den:0,pins:"",error:"",work:0};
+}
+
+// Desktop player uses the same immutable source snapshots, seeking, layer
+// order, transition equations and texture compositor as the CLI. Only the
+// current RGBA readback is retained. Edits invalidate strip layout, not media.
+pub class Player {
+    private edit:Timeline; private surfaces:List<Blend.Canvas>;
+    private start:int64; private origin:int32; private layout:string;
+    width:int32; height:int32; device:string; error:string; rgba:bytes;
+    playing:bool; frame:int32; frames:int32;
+    fn release() {
+        for c in self.surfaces { c.close(); if (c.error!="") { self.error=c.error; } }
+        self.surfaces=List.New(); self.rgba=Bytes.New(0); self.frame= -1; self.playing=false;
+    }
+    pub fn close() {
+        self.release(); self.edit=timeline(); self.frames=0; self.layout=""; self.device="";
+    }
+    fn surface() -> bool {
+        self.frames=self.edit.frames;
+        self.width=self.edit.width; self.height=self.edit.height;
+        const canvas=Blend.open(self.width,self.height,"auto");
+        if (canvas.error!="") { self.error=canvas.error; canvas.close(); return false; }
+        self.device=canvas.device; self.surfaces.Push(canvas);
+        return true;
+    }
+    pub fn bind(path:string,d:Desk.Desk) -> bool {
+        self.close(); self.error="";
+        if (!d.loaded || !path.ToLower().EndsWith(".sequence.json")) { self.error="Open a sequence file"; return false; }
+        self.layout=Json.Stringify(d.strips);
+        self.error=self.edit.bind(path,d,"preview");
+        if (self.error!="") { self.close(); return false; }
+        return self.surface() && self.sync(d);
+    }
+    pub fn sync(d:Desk.Desk) -> bool {
+        if (self.layout=="") { return false; }
+        const current=Json.Stringify(d.strips);
+        if (self.layout!=current) {
+            self.release(); self.layout=current;
+            self.error=self.edit.arrange(d);
+            if (self.error!="" || !self.surface()) { return false; }
+        }
+        if (self.error!="" || self.surfaces.Len()!=1) { return false; }
+        if (d.playhead>=self.frames) { d.set_playhead(self.frames-1); }
+        if (self.frame==d.playhead) { return true; }
+        self.edit.work=0;
+        self.rgba=self.edit.draw(self.surfaces.Get(0),d.playhead);
+        self.error=self.edit.error;
+        if (self.error!="") { self.release(); return false; }
+        self.frame=d.playhead; return true;
+    }
+    pub fn play(d:Desk.Desk,now:int64) -> bool {
+        if (!self.sync(d)) { return false; }
+        if (self.frame==self.frames-1) { d.set_playhead(0); if (!self.sync(d)) { return false; } }
+        self.origin=self.frame; self.start=now; self.playing=true; return true;
+    }
+    pub fn tick(d:Desk.Desk,now:int64) -> bool {
+        if (!self.playing) { return false; }
+        if (now<self.start || d.playhead!=self.frame) { self.playing=false; return true; }
+        const elapsed=now-self.start;
+        const dt=self.edit.den as int64*1000; const rate=self.edit.num as int64;
+        var next=self.frames-1;
+        if (elapsed>=((self.frames-self.origin) as int64*dt+rate-1)/rate) { self.playing=false; }
+        else { next=self.origin+(elapsed*rate/dt) as int32; }
+        if (self.frame==next) { return !self.playing; }
+        d.set_playhead(next); return true;
+    }
+}
+pub fn player() -> Player {
+    return new Player {edit:timeline(),surfaces:List.New(),start:0,origin:0,layout:"",
+        width:0,height:0,device:"",error:"",rgba:Bytes.New(0),playing:false,frame:-1,frames:0};
 }
