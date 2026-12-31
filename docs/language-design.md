@@ -134,6 +134,8 @@ The [level fixture](game-assets.md#fixtures) collision mode belongs to the place
 
 [Ink planes](agent.md#ink-relief) turn selected layers into independent editable mesh snapshots in one transaction.
 
+[Encoded audio](film.md#attach-encoded-aac) stays outside the pipe language. The film adapter maps indexed video samples to wang-av, which checks AVC and ADTS framing, writes the two-track MP4 and reads both tracks back. Publication requires identical compressed payloads and an exact integer 48 kHz presentation clock.
+
 [PCM track assembly](film.md#attach-a-pcm-soundtrack) uses integer video ticks for offsets and end times. The two-track reader checks sample and chunk tables before exposing video or audio.
 
 [Composite overlays](film.md#composite-overlays) use the sequence sheet and a device-specific revision. The wang-av adapter accepts VP8 keyframes and writes WebM, RGB AVI and ARGB MOV. The shared wang-audio library decodes WAV and FLAC to Q31 and resamples timeline sources. The mixer rounds absolute frame boundaries to 48 kHz sample positions before summing stereo contributions. Studio uses the standard Wav peak scanner on the same PCM16 mix that MP4 receives. Clip I/O and rendering stay outside pipe evaluation.

@@ -16,6 +16,20 @@ if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.r
 
 The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI, wang-av VP8 keyframe WebM and MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
 
+## Attach encoded AAC
+
+```powershell
+$proof = & $cli film mux silent.mp4 --audio track.aac --json | ConvertFrom-Json
+if ($proof.ok) { & $cli film mux silent.mp4 --audio track.aac --expect-source $proof.revision_sha256 -o build/mix.mp4 --json }
+& $cli film verify build/mix.mp4 --json
+```
+
+This path accepts a silent constant-rate MP4 with one High 4.1 AVC track, all IDR, four-byte NAL lengths and no reordered frames. Use up to 1,024 frames, an integer number of 48 kHz ticks per frame, and up to 8 MiB per movie. Supply up to 1 MiB of mono or stereo AAC-LC ADTS at 48 kHz without CRC, with at most 1,024 packets. The two durations must agree exactly. Omit `--offset`.
+
+By default the track uses the entire coded duration. If the encoder declares one 1,024-sample delay and a final padding count of 0–1,023, pass both `--priming 1024 --tail N` during preview and export. The shared wang-av muxer writes the edit and final duration. VBuilder compares every video and audio packet against the inputs before writing. `film audio` and `film verify` inspect this profile without decoding or extracting WAV.
+
+Reported samples follow the MP4 presentation clock. Player handling varies. On macOS, `afconvert` applied 2,112 priming samples to the 30-frame wang-av fixture, yielding 47,040 samples for a 48,000-tick movie with declared priming 1,024 and tail 128. Use PCM below when downstream sample counts must match exactly.
+
 ## Attach a PCM soundtrack
 
 ```powershell

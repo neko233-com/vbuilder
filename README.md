@@ -109,6 +109,8 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes through custom gateways.
 
+[Attach encoded AAC](docs/film.md#attach-encoded-aac) to all-IDR High 4.1 MP4 through wang-av, with packet-by-packet readback.
+
 [Attach a PCM soundtrack](docs/film.md#attach-a-pcm-soundtrack) with `film mux` and inspect it with `film audio`.
 
 [Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4, WebM, AVI or MOV export. Mix WAV or FLAC strips in Studio and export stereo sound with MP4.

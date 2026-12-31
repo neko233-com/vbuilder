@@ -75,6 +75,8 @@ Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade t
 
 Use [Send to Unreal](delivery.md#send-to-unreal) for a local editor transfer. `-ValidateOnly` checks a staged FBX without contacting Unreal.
 
+[`film mux VIDEO.mp4 --audio INPUT.aac [--priming 1024 --tail N] [--expect-source SHA -o NEW.mp4]`](film.md#attach-encoded-aac) uses wang-av for all-IDR High 4.1 and 48 kHz AAC-LC. `film audio` and `film verify` inspect packets without decoding.
+
 [`film mux VIDEO.mp4 --audio INPUT.wav|.flac [--offset FRAMES] [--expect-source SHA -o NEW.mp4]`](film.md#attach-a-pcm-soundtrack) attaches PCM audio. `film audio MOVIE.mp4 [--expect-source SHA -o NEW.wav]` inspects or extracts it.
 
 [`film composite FILE.sequence.json [--frame N] [--device auto|gpu|cpu] [--expect-source SHA -o NEW.mp4]`](film.md#composite-overlays) previews or publishes a layered edit. Active WAV or FLAC strips require MP4 output. Silent output may also end in `.webm`, `.avi` or `.mov`. MCP supports inspection only.

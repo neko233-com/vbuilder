@@ -1,0 +1,101 @@
+// Packet-only interchange. wang-av owns the AVC/AAC checks, ADTS reader,
+// MP4 mux and independent track inspection. Do not synthesize codec data.
+import Av;
+import "Mp4Index.wang" as Index;
+import "Mp4Mux.wang" as Mux;
+import "EditJson.wang" as J;
+
+pub class Output {
+    data:bytes; error:string;
+    fn attach(video:bytes,sound:bytes,priming:int32,tail:int32) -> string {
+        if (video.Len()<1 || video.Len()>8388608 || sound.Len()<8 || sound.Len()>1048576) {
+            return "expected up to 8 MiB video and 1 MiB AAC";
+        }
+        const src=Index.memory(video);
+        if (src.error!="") { return src.error; }
+        if (src.frames()>1024 || src.sync.Len()!=src.frames() || src.constant_delta<1 ||
+            src.constant_delta as int64*48000%src.timescale!=0) {
+            return "expected up to 1024 IDR pictures with an exact 48 kHz clock";
+        }
+        const delta=src.constant_delta as int64*48000/src.timescale;
+        var end=sound.Len(); if (end>8191) { end=8191; }
+        const a=Av.ParseAdts(Crypto.HexEncode(sound.Slice(0,end)),0);
+        if (!a.Ok || a.Profile!=2 || a.SampleRate!=48000 || (a.Channels!=1 && a.Channels!=2)) {
+            return "expected mono or stereo 48 kHz AAC-LC ADTS";
+        }
+        var asc=Crypto.HexDecodeBytes("1188");
+        if (a.Channels==2) { asc=Crypto.HexDecodeBytes("1190"); }
+        const config=src.avcc();
+        const frames:[bytes] = [];
+        for chunk in src.chunks {
+            var p=chunk.start as int32;
+            for k in 0..chunk.samples {
+                const next=p+src.sizes.Get(frames.Len());
+                frames.Push(video.Slice(p,next)); p=next;
+            }
+        }
+        var encoded=Bytes.New(0);
+        if (priming==0 && tail==0) {
+            const movie=Av.EncodeMp4AvcAac(config,frames,src.width,src.height,delta,asc,sound,8388608);
+            if (!movie.Ok) { return "wang-av: "+movie.Error; }
+            encoded=movie.Data;
+        } else {
+            const opts=Av.CreateMp4TrimOptions(src.width,src.height,delta,8388608,priming,tail);
+            const trimmed=Av.EncodeMp4AvcAacTrimmed(config,frames,asc,sound,opts);
+            if (!trimmed.Ok) { return "wang-av: "+trimmed.Error; }
+            encoded=trimmed.Data;
+        }
+        const back=Av.InspectClassicMp4(encoded,8388608,1024,8388608);
+        if (back.PrimingSamples!=priming || back.TailSamples!=tail) { return "AAC trim mismatch"; }
+        if (!back.Ok || back.VideoSamples!=src.frames() || back.Width!=src.width || back.Height!=src.height ||
+            back.VideoDeltaTicks!=delta || back.Channels!=a.Channels || back.DurationTicks!=delta*src.frames() ||
+            !Mux.same_bytes(config,back.AvcConfig) || !Mux.same_bytes(asc,back.Asc)) { return "MP4 track mismatch"; }
+        for i in 0..frames.Len() {
+            const v=back.SampleAt(1,i);
+            if (!v.Ok || !v.Idr || !Mux.same_bytes(frames[i],encoded.Slice(v.Offset,v.Offset+v.Bytes))) {
+                return "AVC payload mismatch";
+            }
+        }
+        const reader=Av.NewAacLcAdtsReader(asc,8191,1048576,sound.Len() as int64,1024);
+        var at=0; var count=0;
+        while (at<sound.Len()) {
+            const event=reader.Push(sound,at);
+            if (!event.Ok || event.Consumed<1) { return "invalid ADTS"; }
+            at+=event.Consumed;
+            if (event.Kind==1) {
+                const unit=reader.Take(); const row=back.SampleAt(2,count);
+                if (!unit.Ok || !row.Ok || !Mux.same_bytes(unit.Data,encoded.Slice(row.Offset,row.Offset+row.Bytes))) {
+                    return "AAC payload mismatch";
+                }
+                count+=1;
+            }
+        }
+        if (!reader.Finish() || count!=back.AudioSamples) { return "incomplete audio track"; }
+        self.data=encoded; return "";
+    }
+}
+pub fn mux(video:bytes,sound:bytes) -> Output { return assemble(video,sound,0,0); }
+pub fn assemble(video:bytes,sound:bytes,priming:int32,tail:int32) -> Output {
+    const job=new Output {data:Bytes.New(0),error:""};
+    job.error=job.attach(video,sound,priming,tail);
+    return job;
+}
+
+// The profile has one video chunk with all sync samples. Report the
+// presentation clock after any explicit AAC priming and tail trim.
+pub fn inspect(data:bytes,out:json) -> bool {
+    const plan=Av.InspectClassicMp4(data,8388608,1024,8388608);
+    if (!plan.Ok) { return false; }
+    Json.Set(out,"audio_codec",Json.FromString("aac-lc")); Json.Set(out,"sample_rate",J.idx(48000));
+    Json.Set(out,"channels",J.idx(plan.Channels)); Json.Set(out,"frames",J.idx(plan.VideoSamples));
+    Json.Set(out,"audio_samples",Json.FromI64(plan.DurationTicks));
+    Json.Set(out,"priming",J.idx(plan.PrimingSamples)); Json.Set(out,"tail",J.idx(plan.TailSamples));
+    Json.Set(out,"decoded",Json.FromBool(false));
+    const v=Json.Parse(r#"{"codec":"avc1","chunks":1}"#);
+    Json.Set(v,"width",J.idx(plan.Width)); Json.Set(v,"height",J.idx(plan.Height));
+    Json.Set(v,"timescale",J.idx(plan.Timescale)); Json.Set(v,"ticks",Json.FromI64(plan.DurationTicks));
+    Json.Set(v,"frames",J.idx(plan.VideoSamples)); Json.Set(v,"keyframes",J.idx(plan.VideoSamples));
+    Json.Set(v,"bytes",J.idx(data.Len())); Json.Set(v,"fps",Json.FromF64(48000.0/plan.VideoDeltaTicks as float64));
+    Json.Set(v,"duration",Json.FromF64(plan.DurationTicks as float64/48000.0));
+    Json.Set(out,"video",v); return true;
+}
