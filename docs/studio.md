@@ -73,7 +73,7 @@
 
 **实时 PBR（Material 模式，EEVEE 风格视口）**：视口的 Material 按钮使用 `RealtimePbr.wang` 的解析式实时 PBR，而不是路径追踪：读取扩展 Principled PBR 字段（emission、occlusion、alpha cutout、transmission/体积着色、clearcoat、sheen、specular color、anisotropy、iridescence、subsurface），合成 key/fill/rim 三点灯、演播室环境探针与软阴影，再经共享 `ColorPipeline` 做曝光/ACES 或 AgX/Reinhard/linear 视图变换、look 和 sRGB/linear 输出。插值颜色由 CPU 计算，仍由 GPU 光栅器完成像素覆盖；`StudioUi.viewport_pbr(json)` 可调 `key/fill/rim/env/exposure/rotation/view_transform/look/display/shadows`，`viewport_pbr_json()` 回读规范配置。cutout 按阈值剔面。
 
-Material 视口按像素深度从前向后合成混合透明表面。GPU 对材质和已保存的绘制透明度做深度剥离，透过发片或窗户可见后方几何与视口背景。拾取和屏幕空间光照使用最近的可见表面。最多剥离 64 层，每像素最多访问 65536 个面引用，剩余透射率不高于 0.0001 时提前停止。超出预算会报告原因并走 CPU。CPU 按扫描线合成材质透明度，不采样绘制贴图。两条路径都在线性显示空间混合，软阴影仍为轮廓近似。
+Material 视口按像素深度从前向后合成混合透明表面。GPU 对材质和已保存的绘制透明度做深度剥离，透过发片或窗户可见后方几何与视口背景。拾取保留最近的可见表面。开启屏幕光照时，GPU 在混合前逐层计算反射、漫反射、探针和雾。邻近像素提供第一遍合成的颜色和最近深度。最多剥离 64 层，每像素最多访问 65536 个面引用，剩余透射率不高于 0.0001 时提前停止。超出预算会报告原因并走 CPU。CPU 按扫描线合成材质透明度，不采样绘制贴图。两条路径都在线性显示空间混合，软阴影仍为轮廓近似。
 
 在「视图」中分别开启反射和间接光，或启动时传 `--viewport-pbr examples/characters/noon.viewport.json`。可调 `reflections`（0 到 1）和 `bounce`（0 到 2），默认都为 0。在 GPU 光栅后，第二遍计算读取同帧的可见面、颜色与深度，沿反射方向搜索交点，并按距离、遮挡和法线估算邻近表面的漫反射。这两项只使用屏幕可见信息。捕获 JSON 的 `viewport_gpu.screen_lighting` 单独标记计算后端，`reflected_pixels` 和 `bounce_pixels` 记录有效像素。CPU 回退保留解析光照，跳过这些 GPU 效果。
 

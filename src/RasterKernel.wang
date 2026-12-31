@@ -5,12 +5,10 @@
 // its allocation, so no host colour transfer or intermediate map is needed.
 import "ProbeKernel.wang" as Volume;
 import "PaintKernel.wang" as Paint;
-fn screen() -> string {
+// Shared material lighting for the opaque fast path and each contributing
+// depth peel. Neighbour queries always read the immutable first pass.
+fn light_surface() -> string {
     return r#"
-    if (lightOffset!=0u) {
-        uint4 surface=result[pixel];
-        uint dst=lightPixels+pixel;
-        if(surface.y==0u || surface.y==0xffffffffu){ result[dst]=surface; return; }
         uint face=surface.w;
         uint w=rows[0].x, h=rows[lightOffset].w;
         float3 lens=vec3bits(rows[lightOffset].xyz);
@@ -27,7 +25,8 @@ fn screen() -> string {
         b/=max(0.00001f,1.0f+lens.z*b.z);
         d/=max(0.00001f,1.0f+lens.z*d.z);
         float3 N=cross(b-a,d-a);
-        if(dot(N,N)<1e-17f){ surface.w=0u; result[dst]=surface; return; }
+        surface.w=0u;
+        if(dot(N,N)>=1e-17f){
         N=normalize(N);
         if(dot(N,viewDir)<0.0f) N=-N;
         float metal=saturate(vec4bits(rows[face+1u]).w);
@@ -48,7 +47,7 @@ fn screen() -> string {
                 float2 q=floor(uv+off);
                 if(q.x<0.0f || q.y<0.0f || q.x>=float(w) || q.y>=float(h)) continue;
                 uint4 other=result[uint(q.y)*w+uint(q.x)];
-                if(other.y==0u || other.w==face) continue;
+                if(other.y==0u || (other.w&0x7fffffffu)==face) continue;
                 float3 r=float3(q+0.5f-lens.xy,vec4bits(other).z);
                 float3 diff=r/max(0.00001f,1.0f+r.z*lens.z)-pos;
                 float dist=length(diff);
@@ -81,7 +80,7 @@ fn screen() -> string {
                 float2 at=uv+slope.xy*travel;
                 if(at.x<0.0f || at.y<0.0f || at.x>=float(w) || at.y>=float(h)) break;
                 uint4 other=result[uint(at.y)*w+uint(at.x)];
-                if(other.y==0u || other.w==face) continue;
+                if(other.y==0u || (other.w&0x7fffffffu)==face) continue;
                 float dz=vec4bits(other).z-z-slope.z*travel;
                 if(dz<0.0f || dz>1.5f+stepLen*1.35f) continue;
                 float2 border=min(at,float2(float(w),float(h))-at);
@@ -101,6 +100,16 @@ fn screen() -> string {
             surface.x=0xff000000u|(packedRgb.x<<16u)|(packedRgb.y<<8u)|packedRgb.z;
         }
         surface.w=flags;
+        }
+"#;
+}
+fn screen() -> string {
+    return r#"
+    if (lightOffset!=0u && (result[pixel].w&0x80000000u)==0u) {
+        uint4 surface=result[pixel];
+        uint dst=lightPixels+pixel;
+        if(surface.y==0u || surface.y==0xffffffffu){ result[dst]=surface; return; }
+"# + light_surface() + r#"
         result[dst]=surface;
         return;
     }
@@ -221,6 +230,7 @@ fn body() -> string {
         result[pixel]=uint4(depthBits(posed.x),depthBits(posed.y),depthBits(posed.z),1u);
         return;
     }
+    uint outputPixel=pixel+lightPixels, layerFlags=0u;
     uint width = rows[0].x;
     uint x = pixel % width, y = pixel / width;
     uint spanPx = rows[0].w & 63u;
@@ -244,7 +254,7 @@ fn body() -> string {
     float3 weights = float3(0.0f,0.0f,0.0f);
     while (link != 0u || wideLink != 0u) {
         if (link==0u) { link=wideLink; wideLink=0u; }
-        if(++cost>65536u) { result[pixel]=uint4(0u,0xffffffffu,0u,0u); return; }
+        if(++cost>65536u) { result[outputPixel]=uint4(0u,0xffffffffu,0u,0u); return; }
         uint4 refPair = rows[link];
         link = refPair.x;
         uint base = refPair.y;
@@ -291,7 +301,7 @@ fn body() -> string {
             float wireWidth=vec4bits(rows[hit+2u]).w;
             float3 lengths=float3(length(p2-p1),length(ac),length(ab));
             if (any(weights*twiceArea < lengths*wireWidth)) {
-                result[pixel]=uint4(0xff182433u,pick,depthBits(best),hit);
+                result[outputPixel]=uint4(0xff182433u,pick,depthBits(best),hit);
                 return;
             }
         }
@@ -299,8 +309,21 @@ fn body() -> string {
             nearestId=pick; nearestFace=hit; nearest=best;
             if(opacity>=1.0f){
                 uint3 col=uint3(saturate(rgb)*255.0f);
-                result[pixel]=uint4(0xff000000u|(col.x<<16u)|(col.y<<8u)|col.z,pick,depthBits(best),hit);
+                result[outputPixel]=uint4(0xff000000u|(col.x<<16u)|(col.y<<8u)|col.z,pick,depthBits(best),hit);
                 return;
+            }
+        }
+        if(lightOffset!=0u){
+            // Only pixels marked transparent below reach this pass. Shade
+            // with the current triangle, normal and depth before blending.
+            uint3 packedLayer=uint3(saturate(rgb)*255.0f+0.5f);
+            uint4 surface=uint4((packedLayer.x<<16u)|(packedLayer.y<<8u)|packedLayer.z,pick,depthBits(best),hit);
+            {
+"# + light_surface() + r#"
+            }
+            if(surface.w!=0u){
+                layerFlags|=surface.w;
+                rgb=vb_rgba(surface.x).zyx;
             }
         }
         rgb=saturate(rgb);
@@ -309,7 +332,7 @@ fn body() -> string {
         remain*=1.0f-opacity;
         previousFace=hit; previousZ=best;
         if(remain<=0.0001f) break;
-        if(peel==63u){ result[pixel]=uint4(0u,0xffffffffu,0u,0u); return; }
+        if(peel==63u){ result[outputPixel]=uint4(0u,0xffffffffu,0u,0u); return; }
     }
     }
     uint color=0u;
@@ -322,7 +345,10 @@ fn body() -> string {
         uint3 col=uint3(saturate(accum)*255.0f+0.5f);
         color=0xff000000u|(col.x<<16u)|(col.y<<8u)|col.z;
     }
-    result[pixel]=uint4(color,nearestId,depthBits(nearest),nearestFace);
+    // Only the blended path needs a second traversal. The high bit is
+    // outside the bounded face address range.
+    if(nearestId!=0u) nearestFace|=0x80000000u;
+    result[outputPixel]=uint4(color,nearestId,depthBits(nearest),lightOffset==0u?nearestFace:layerFlags);
 }
 "#;
 }
