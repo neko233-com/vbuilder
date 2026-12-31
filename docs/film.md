@@ -14,7 +14,11 @@ $proof = & $cli film decode walk.mp4 --frame 50 --json | ConvertFrom-Json
 if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.revision_sha256 -o build/walk50.png --json }
 ```
 
-The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI, wang-av VP8 keyframe WebM and MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
+The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI, wang-av VP8 keyframe WebM and MP4 produced by the portable VBuilder AVC encoder. The portable MP4 path checks the codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. Other local MP4 files can use AVFoundation on macOS or Media Foundation on Windows, including inter-frame AVC and HEVC when the system has a decoder. These readers return display-order samples in stored pixel orientation. Color conversion can vary across systems. A device name in the composite report describes blending only.
+
+For system MP4, inspection retains the selected frame. Studio and `film composite` retain decoded video for scrubbing. The limits are 8,192 frames per input, 4,096 pixels per axis, 2,097,152 pixels per frame and 67,108,864 decoded pixels across system clips. The sequence clock must match presentation times within 1 ms. Sound comes from explicit WAV or FLAC strips. Embedded audio is ignored. The portable stream-copy and verification contracts remain unchanged.
+
+PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
 
 ## Attach encoded AAC
 
