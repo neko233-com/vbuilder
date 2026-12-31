@@ -52,7 +52,7 @@ For [face extrusion](agent.md#face-extrusion) use `examples/cornice.field.json` 
 
 [Draw an equipment badge](agent.md#ink-relief) with `model.ink`, `mode:"relief"` in an Agent plan. Choose the GLB parts with `agent export-static FILE --parts '["left_plate","badge"]' -o NEW.glb`.
 
-For [outline lettering](agent.md#outline-lettering), pin a local font and run `agent apply MODEL --plan build/label.json --dry-run --json`. Inspect the hole count and actual width before committing the label.
+For [outline lettering](agent.md#outline-lettering), pin a local TrueType or CFF 1 font and run `agent apply MODEL --plan build/label.json --dry-run --json`. Inspect the hole count and actual width before committing the label.
 
 Curves → Lettering → Copy label supplies the operation for the plan. A valid preview adds `lettering` and `lettering_result` to the Studio context.
 

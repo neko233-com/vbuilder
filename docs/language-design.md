@@ -28,7 +28,7 @@ The optional `rounded_box` keyword `profile="round"` tessellates one triangular 
 
 ## Text outlines
 
-[Font files](agent.md#outline-lettering) are explicit Agent inputs. Resolve the pinned font, expand composite components and flatten quadratic contours in design units. Cap the outline with the polygon-hole kernel and share boundary indices with the walls. Mesh snapshots keep script evaluation independent of host font selection.
+[Font files](agent.md#outline-lettering) are explicit Agent inputs. Resolve the pinned font, expand TrueType composites or bounded CFF 1 subroutines and flatten quadratic or cubic contours in design units. Cap the outline with the polygon-hole kernel and share boundary indices with the walls. Mesh snapshots keep script evaluation independent of host font selection.
 
 Studio keeps draft edits separate from scene history. It checks the font fingerprint again at insertion and emits the same mesh snapshot consumed by the Agent path.
 

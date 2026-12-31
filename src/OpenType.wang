@@ -1,8 +1,38 @@
-// Bounded OpenType reader for the default TrueType outline at design size.
+// Bounded OpenType reader for the default TrueType or CFF 1 outline at design size.
 // No hinting VM, bytecode, font installation or host font service is used.
 // See https://learn.microsoft.com/en-us/typography/opentype/spec/glyf
-import "MovieFile.wang" as Media;
+import "FsUtil.wang" as Files;
+import FileSystem;
+import Binary;
 import "Core.wang" as C;
+import "Cff.wang" as Cff;
+
+// Keep a single checked file handle until the complete snapshot is read.
+// Never switch the Wang filesystem root while a held reader is live.
+fn snapshot(path:string) -> bytes {
+    const handle=Result.UnwrapOr(FileSystem.open_byte_reader(Files.to_fs_path(path)),-1 as int64);
+    if (handle<0) { Files.restore_cwd_root(); return Bytes.New(0); }
+    const size=Result.UnwrapOr(FileSystem.byte_reader_size(handle),0 as int64);
+    var len=0;
+    if (size>=12 && size<=67108864) { len=size as int32; }
+    const data=Bytes.New(len); var pos=0;
+    while (pos<len) {
+        var count=len-pos; if (count>1048576) { count=1048576; }
+        const chunk=Result.UnwrapOr(FileSystem.read_byte_reader_range(handle,pos as int64,count as int64),Bytes.New(0));
+        if (chunk.Len()!=count) { break; }
+        Binary.copy(data,pos,chunk,0,count); pos+=count;
+    }
+    const stable=Result.UnwrapOr(FileSystem.byte_reader_size(handle),0 as int64)==size;
+    const closed=Result.UnwrapOr(FileSystem.close_byte_reader(handle),false);
+    Files.restore_cwd_root();
+    if (!closed || !stable || pos!=len) { return Bytes.New(0); }
+    return data;
+}
+pub fn sha256(path:string) -> string {
+    const data=snapshot(path);
+    if (data.Len()==0) { return ""; }
+    return Crypto.Sha256Hex(Crypto.HexEncode(data));
+}
 
 fn flag(bits:int32,bit:int32) -> bool { return (bits/bit)%2==1; }
 fn u16(b:bytes,i:int32) -> int32 { return (b[i] as int32)*256+b[i+1] as int32; }
@@ -41,6 +71,11 @@ pub fn scalars(text:string) -> List<int32> {
 pub class Outline {
     pts:List<C.V3>; on:List<bool>; ends:List<int32>; components:int32;
     fn component() { self.components+=1; }
+    fn cubic(path:Cff.Path) {
+        const start=self.pts.Len();
+        for p in path.pts { self.pts.Push(C.v3(p.x,p.y,0)); self.on.Push(true); }
+        for k in path.ends { self.ends.Push(start+k); }
+    }
     fn simple(b:bytes,pos:int32,end:int32,loops:int32) -> string {
         if (loops==0) { return ""; }
         if (loops>128 || loops+self.ends.Len()>128 || pos+2*loops+2>end) { return "invalid contour count"; }
@@ -110,19 +145,16 @@ pub fn outline() -> Outline {
 }
 
 pub class Font {
+    cubic:bool; cff:Cff.Font; samples:int32;
     data:bytes; hash:string; em:int32; glyphs:int32; metrics:int32; long_offsets:bool;
     tables:Map<string,int32>; sizes:Map<string,int32>; map:int32; map_end:int32; groups:int32;
     pub fn open(path:string,expected:string,face:int32) -> string {
         const lower=path.ToLower();
         if (!lower.EndsWith(".ttf") && !lower.EndsWith(".ttc") && !lower.EndsWith(".otf")) { return "expected a .ttf, .ttc or .otf font"; }
-        const file=Media.stream();
-        if (!file.open(path,false)) { return "cannot open font"; }
-        if (file.size<12 || file.size>67108864) { file.close(); return "expected a font up to 64 MiB"; }
-        self.hash=file.digest();
-        if (self.hash.Len()!=64 || self.hash!=expected.ToLower()) { file.close(); return "font SHA256 mismatch"; }
-        const size=file.size as int32;
-        self.data=file.read_at(0,size); file.close();
-        if (self.data.Len()!=size) { return "truncated font"; }
+        self.data=snapshot(path);
+        if (self.data.Len()<12) { return "cannot read font of 12 bytes to 64 MiB"; }
+        self.hash=Crypto.Sha256Hex(Crypto.HexEncode(self.data));
+        if (self.hash.Len()!=64 || self.hash!=expected.ToLower()) { return "font SHA256 mismatch"; }
         return self.parse(face);
     }
     fn has(key:string,need:int32) -> bool { return self.sizes.Has(key) && self.sizes.Get(key)>=need; }
@@ -136,25 +168,31 @@ pub class Font {
             dir=offset(self.data,12+4*face);
             if (dir<0 || dir>n-12) { return "invalid collection directory"; }
         } else if (face!=0) { return "face must be zero for standalone fonts"; }
-        if (offset(self.data,dir)!=65536 && tag(self.data,dir)!="true") { return "expected TrueType glyf outlines"; }
+        self.cubic=tag(self.data,dir)=="OTTO";
+        if (!self.cubic && offset(self.data,dir)!=65536 && tag(self.data,dir)!="true") { return "expected OpenType outlines"; }
         const count=u16(self.data,dir+4);
-        if (count<7 || count>512 || dir+12+16*count>n) { return "invalid table directory"; }
+        if (count<6 || count>512 || dir+12+16*count>n) { return "invalid table directory"; }
         for k in 0..count {
             const p=dir+12+16*k; const name=tag(self.data,p);
             const start=offset(self.data,p+8); const size=offset(self.data,p+12);
             if (start<0 || size<0 || start+size>n || self.tables.Has(name)) { return "invalid font table"; }
             self.tables.Set(name,start); self.sizes.Set(name,size);
         }
-        if (!self.has("head",54) || !self.has("hhea",36) || !self.has("maxp",6) || !self.has("cmap",4) || !self.has("glyf",1)) {
-            return "missing required TrueType tables";
+        if (!self.has("head",54) || !self.has("hhea",36) || !self.has("maxp",6) || !self.has("cmap",4) || (!self.cubic && !self.has("glyf",1))) {
+            return "missing required OpenType tables";
         }
         const head=self.tables.Get("head");
         self.em=u16(self.data,head+18); const fmt=u16(self.data,head+50);
         self.long_offsets=fmt==1;
         self.glyphs=u16(self.data,self.tables.Get("maxp")+4); self.metrics=u16(self.data,self.tables.Get("hhea")+34);
         if (self.em<16 || self.em>16384 || fmt>1 || self.glyphs<1 || self.metrics<1 || self.metrics>self.glyphs ||
-            !self.has("hmtx",self.metrics*2+self.glyphs*2) || !self.has("loca",(self.glyphs+1)*2*(1+fmt))) {
+            !self.has("hmtx",self.metrics*2+self.glyphs*2) || (!self.cubic && !self.has("loca",(self.glyphs+1)*2*(1+fmt)))) {
             return "invalid font metrics or location table";
+        }
+        if (self.cubic) {
+            if (!self.has("CFF ",4)) { return "expected CFF 1 outlines, CFF2 is unsupported"; }
+            const why=self.cff.read(self.data,self.tables.Get("CFF "),self.sizes.Get("CFF "),self.glyphs);
+            if (why!="") { return why; }
         }
         const base=self.tables.Get("cmap"); const size=self.sizes.Get("cmap"); const entries=u16(self.data,base+2);
         if (entries>256 || 4+8*entries>size) { return "invalid cmap"; }
@@ -216,6 +254,12 @@ pub class Font {
     pub fn draw(id:int32,out:Outline,depth:int32) -> string {
         if (id<0 || id>=self.glyphs || depth>10 || out.components>=64) { return "invalid glyph or excessive composite depth"; }
         out.component();
+        if (self.cubic) {
+            const path=self.cff.draw(id,self.samples);
+            if (path.error!="") { return path.error; }
+            out.cubic(path);
+            return "";
+        }
         const a=self.location(id); const b=self.location(id+1);
         if (a<0 || b<a || b>self.sizes.Get("glyf")) { return "invalid glyph length"; }
         if (a==b) { return ""; }
@@ -256,6 +300,6 @@ pub class Font {
 }
 
 pub fn font() -> Font {
-    return new Font {data:Bytes.New(0),hash:"",em:0,glyphs:0,metrics:0,long_offsets:false,
+    return new Font {cubic:false,cff:Cff.font(),samples:4,data:Bytes.New(0),hash:"",em:0,glyphs:0,metrics:0,long_offsets:false,
         tables:Map.New(),sizes:Map.New(),map:0,map_end:0,groups:0};
 }

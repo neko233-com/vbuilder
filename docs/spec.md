@@ -18,7 +18,7 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 [`model.ink`](agent.md#ink-relief) adds `mode` (ribbon or relief), with optional relief `device`, `grid` and `depth`. Detail includes the mode. Relief adds `grid_width`, `grid_height`, `pitch_px`, `segment_samples`, `depth`, `topology_backend` and device diagnostics.
 
-[`model.text`](agent.md#outline-lettering) also accepts an object `font:{file,sha256,face?,segments?}` for TrueType outlines. The receipt adds `font:"opentype"`, `font_sha256`, `face`, `segments`, `counter_holes`, `islands` and `units_per_em` alongside glyph count, width, height and depth.
+[`model.text`](agent.md#outline-lettering) also accepts an object `font:{file,sha256,face?,segments?}` for TrueType or CFF 1 outlines. The receipt adds `font:"opentype"`, `font_sha256`, `face`, `segments`, `counter_holes`, `islands` and `units_per_em` alongside glyph count, width, height and depth.
 
 Studio context includes `lettering` (the pending operation) and `lettering_result` (its evaluated detail) while the lettering preview is valid.
 
