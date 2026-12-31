@@ -343,10 +343,10 @@ See [desktop options, Auto Save and capture JSON](cli.md#7-desktop-editor).
   and optional corner UVs. Game `export` applies the target's native axes and units to
   OBJ/STL/PLY, and records `format` and `output_space` in the report and manifest.
   Each split glTF references its accompanying .bin by filename; consult `written`.
-- `assets import` reads ASCII FBX 7.4 and binary 7.4/7.5. The static result reports `static_ascii_subset` or `static_binary_subset`. With `--skeletal` it returns [single-take geometry, skin and curves](fbx-skel.md) as `vbuilder.fbx.import/1` JSON.
-- Skeletal FBX 7.4 ASCII is written by `anim bake ... -o out.fbx` (exactly one clip) and
+- `assets import` reads ASCII FBX 7.4 and binary 7.4/7.5. The static result reports `static_ascii_subset` or `static_binary_subset`. With `--skeletal` it returns [geometry, skin and 1..32 named takes](fbx-skel.md) as `vbuilder.fbx.import/1` JSON.
+- Skeletal FBX 7.4 ASCII is written by `anim bake ... -o out.fbx` (e.g. `--anim idle,walk`) and
   `timeline bake ... -o out.fbx`: bone hierarchy, bind pose, normalized skin weights,
-  UV/base material factors, one linear baked take and fps/loop metadata are retained.
+  UV/base material factors, linear curves and per-take fps/loop metadata are retained. Repeat `--add-take FILE.json` to share the rig across timelines. The bake report includes `take_count` for multiple timelines. `animations` lists all stacks and `animation` selects `Takes.Current`.
   Textures, morph/shape keys, cameras, lights, constraints/IK rigs, material node graphs,
   authoring layers and exact interpolation/easing are not exported; see [fbx-skel](fbx-skel.md).
   `delivery losses fbx` and the MCP `fbx_losses` tool expose the `vbuilder.fbx.loss/1`

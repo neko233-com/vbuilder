@@ -11,7 +11,7 @@ Use `anim dynamics --cloth cape --surface-ccd` for a [skinned garment pass](../.
 
 For [imported animation](../../docs/blend.md#editable-action-stacks), list `timeline stack PROJECT --json`, select a candidate and probe fractional frames before baking. Keep scale companions separately. Apply pose-only curves via `anim.stack`.
 
-Use `assets import hero.fbx --skeletal --json` for the [single-take skeleton and curve subset](../../docs/fbx-skel.md) in ASCII 7.4 or binary 7.4/7.5. Use plain `assets import` to inspect static losses before writing a GLB.
+Use `assets import hero.fbx --skeletal --json` for the [multi-take skeleton and curve subset](../../docs/fbx-skel.md) in ASCII 7.4 or binary 7.4/7.5. Bake `--anim idle,walk` or repeat `timeline bake` option `--add-take FILE.json` for one FBX. Check `animations` and the active `animation`. Use plain `assets import` to inspect static losses before writing a GLB.
 
 For [gas](../../docs/agent.md#smoke-and-fire), inspect `assets gas examples/plume.gas.json --json` and verify the compute backend. Use `model.gas` for a final mesh, `assets gas -o NEW.volume.json` for the sampled fields.
 

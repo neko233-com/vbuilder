@@ -151,7 +151,7 @@ points/face counts/indices, invalid numbers, bad polygon counts or out-of-range 
 
 File import and `read_fbx_bytes` recognize ASCII 7.4 and binary 7.4/7.5. The binary reader checks absolute offsets, nested sentinels, property widths, UTF-8 and raw or zlib array lengths. It maps object IDs and references as exact signed integers while preserving animation ticks. The input and decoded static text limits are each 128 MiB, with 48 nesting levels below the root, 300,000 binary nodes and 24 million properties plus array elements in total. The reader stops at the root sentinel and does not authenticate the footer.
 
-For joint and animation data use `assets import hero.fbx --skeletal --json` with the [single-take skeletal subset](fbx-skel.md). The following table and losses refer to the static path.
+For joint and animation data use `assets import hero.fbx --skeletal --json` with the [multi-take skeletal subset](fbx-skel.md). The following table and losses refer to the static path.
 
 Readable:
 

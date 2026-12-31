@@ -531,15 +531,15 @@ Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
 - Static ASCII FBX 7.4, COLLADA 1.4.1 DAE and USDA are **static mesh subsets** with color and
   optional UV. No textures, material node graphs, cameras/lights, constraints, DCC round-trip
   or universal importer compatibility is implied.
-- Skeletal FBX 7.4 ASCII is written by `anim bake ... --anim <one-clip> -o out.fbx` and
+- Skeletal FBX 7.4 ASCII is written by `anim bake ... --anim idle,walk -o out.fbx` and
   `timeline bake ... -o out.fbx`: hierarchy, bind pose, normalized skin weights, UV/base
-  material factors and one linear baked take (fps/loop) are retained; textures, morph/shape
+  material factors and 1..32 named baked takes (fps/loop) are retained; textures, morph/shape
   keys, cameras, lights, constraints/IK rigs, material nodes and exact easing are not
   exported. See [fbx-skel](fbx-skel.md). `delivery losses fbx [--json]` returns the detailed
   `vbuilder.fbx.loss/1` report (`fields`, `retained`, `lost`, `unsupported`, nested
   `skeletal_fbx`) alongside legacy delivery `features`/`conditional`; MCP `fbx_losses`
   returns the same capability report.
-- `anim bake`: GLB or split glTF for skinned animation (`.fbx` accepts exactly one clip).
+- `anim bake`: GLB or split glTF for skinned animation (`.fbx` accepts 1..32 clips).
   BVH is motion-only (one clip, Y-up, centimeters, near 30 fps). A game-export .rig.json is
   only accepted for GLB/glTF.
   Mesh input: GLB/OBJ/STL/PLY plus read-only uncompressed Blender base meshes.
@@ -785,7 +785,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 | `anim library map GROUP[/CLIP] --target RIG [--map FILE] [--partial] [--group NEW] [--dry-run]` | [Match joint names](#joint-mapping) against a humanoid, creature species or bound project. Preview first. Writing always needs a fresh group ID. |
 | `anim library export GROUP -o NEW.json` | write the installed group to a new manifest, e.g. a repository's motions.json. Never overwrites a file. |
 | `anim spec` | print the naming template plus category, length, playback and intent per clip; `--json` for machines |
-| `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip (or `.fbx` with exactly one clip; see [fbx-skel](fbx-skel.md)) |
+| `anim bake <file.vbuilder> --rig humanoid\|animal_humanoid --height N --anim all\|idle,walk -o out.glb [--scene\|--last]` | eval the script, bind weights, write a skinned GLB with one animation per clip (or `.fbx` with 1..32 clips; see [fbx-skel](fbx-skel.md)) |
 | `anim pose <file.vbuilder> --anim walk --time 0.4 --render out.png --view iso [--size WxH]` | CPU-skin one frame and render it with the built-in rasterizer (`--render` only accepts `.png`) |
 | `anim retarget --anim walk,attack --from humanoid --to animal_humanoid [--height] --json` | report per-clip track mapping (`sourceTracks`, `targetTracks`, `mappedTracks`, `derivedTracks`) |
 | `anim check <char.glb> [--require-core] [--json]` | validate a skinned GLB: joint mapping coverage, channel/sampler bounds, weight sums, quaternion norms, required clip coverage (`schema vbuilder.check/1`); exit 3 when required clips are missing |
@@ -967,6 +967,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `assets layers FILE [--order JSON] [--mute JSON] [-o NEW]` | [Compose a static stage](exchange-import.md#static-usda-layers), inspect winning attributes and save a new session, flat USDA or editable script. |
 | `assets capabilities` | Print the ExchangeImport capability matrix for FBX/DAE/USDA/OBJ/STL/PLY/GLB/glTF. |
 | `assets import FILE [--format FMT] [-o NEW.glb]` | Read static DAE/USDA, ASCII FBX 7.4, binary FBX 7.4/7.5 or delegated OBJ/STL/PLY/GLB/glTF. Report tier, units, parts, normals and losses. Optionally write static GLB. |
+| `timeline bake A.json --model hero.vbuilder --add-take B.json -o set.fbx` | Repeat `--add-take` up to 31 times with distinct clip names. Omit `--events`. Read back `animations` for all takes or `animation` for the current take. |
 | `assets import hero.fbx --skeletal --json` | Return `vbuilder.fbx.import/1` with joints, weights, UVs and baked tracks for the [supported layout](fbx-skel.md). Incompatible with mesh output. |
 | `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |
 | `geometry holes FILE.json [--fix]` | Validate planar multi-loop face with holes, report outer/hole/net areas and triangulate deterministically. |
