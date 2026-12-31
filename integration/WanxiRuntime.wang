@@ -9,6 +9,7 @@ import "Water.wang" as Water;
 import "../../src/Core.wang" as C;
 import "../../src/Viewport.wang" as V;
 import "../../src/GameViewport.wang" as Raster;
+import "../../src/FilmAv.wang" as Film;
 import Png;
 
 fn check(ok:bool,why:string) {
@@ -115,6 +116,15 @@ fn portrait(name:string)->bool {
         name.StartsWith("nose") || name.StartsWith("ear_") || name.StartsWith("clip_") || name=="neck_skin";
 }
 fn draw(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bool,path:string,yaw:float64)->string {
+    var width=680;var height=1200;if(head){width=512;height=512;}
+    const rgba=pixels(a,p,doc,f,wet,head,yaw,width,height,0);
+    const png=Png.encode_rgba8(rgba,0,width,height,width*4,8388608);
+    check(png.ok,"PNG encoding");FileSystem.write_byte_buf(path,png.data);
+    return Crypto.Sha256Hex(Crypto.HexEncode(rgba));
+}
+
+fn pixels(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bool,
+          yaw:float64,width:int32,height:int32,shot:int32)->bytes {
     const parts:List<C.Mesh> = List.New();var base=0;var start=0;
     for mesh in doc.Meshes {
         const q=mesh.Primitives.Get(0);const mat=doc.Materials.Get(q.Material as int32);
@@ -147,9 +157,17 @@ fn draw(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bo
     check(start==a.indices.Len(),"Triangle count");
     const view=V.new_view();view.mode="cel";view.grid=false;view.studio_backdrop=true;
     view.perspective=false;view.yaw=yaw;view.pitch=0;view.zoom=1.18;
-    var width=680;var height=1200;if(head){width=512;height=512;}
     const frame=V.frame(width,height);const device=Raster.session();const scratch=V.raster();
-    device.begin_frame();device.paint(frame,parts,parts,view,1,false,scratch,true);
+    device.begin_frame();
+    if(shot==0){device.paint(frame,parts,parts,view,1,false,scratch,true);}
+    else {
+        // Fix the camera across the shot. Do not refit to animated bounds.
+        const reference:List<C.Mesh> = List.New();
+        const box=C.new_mesh("camera");
+        if(shot==1){box.add_vert(-5,0,0);box.add_vert(-5,0,172);}
+        else {box.add_vert(-2,0,105);box.add_vert(-2,0,172);}
+        reference.Push(box);device.paint(frame,parts,reference,view,1,false,scratch,true);
+    }
     const backend=device.backend;
     const rgba=Bytes.New(4*width*height);
     for i in 0..width*height {
@@ -160,9 +178,7 @@ fn draw(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bo
     device.close(scratch);frame.close();
     check(backend=="metal-compute" || backend=="d3d11-compute","GPU unavailable");
     f.record(backend);
-    const png=Png.encode_rgba8(rgba,0,width,height,width*4,8388608);
-    check(png.ok,"PNG encoding");FileSystem.write_byte_buf(path,png.data);
-    return Crypto.Sha256Hex(Crypto.HexEncode(rgba));
+    return rgba;
 }
 
 // Sample a single facial pose, then copy just its named local transforms
@@ -178,9 +194,81 @@ pub fn overlay(a:GL.Asset,body:Player.Player,face:Player.Player,ids:[string]){
     check(body.pose.Commit(a,1),"Facial overlay");
 }
 
+fn finish(movie:Film.Writer,path:string,count:int32) {
+    const video=movie.finish();check(video.Len()>0,movie.error);
+    const reader=Film.webm();const error=reader.load(video,20,1);
+    check(error=="" && reader.packets.Len()==count,"Preview readback "+error);
+    for i in 0..count {check(reader.rgba(i).Len()==movie.width*movie.height*4,"Decode frame "+ToString(i));}
+    FileSystem.write_byte_buf(path,video);
+}
+
+// Two orthographic cameras sample one published pose. Record world-space
+// joint centres for the same tick, without estimating depth from a picture.
+fn paired(a:GL.Asset,doc:Format.Document,f:Fabric,dir:string){
+    const movie=Film.writer(".webm",640,512,20,1);
+    const body=Player.TryNew(a,Player.Clip(a,"walk"),60);check(body.ok,body.error);
+    const rows=Json.Array();
+    for i in 0..60 {
+        var state="walk";if(i>=30){state="run";}
+        for t in 0..3 {check(body.Advance(a,body.tick+1,Player.Clip(a,state),-1,6,false,false),state);}
+        const frame=Bytes.New(640*512*4);
+        for c in 0..2 {
+            const src=pixels(a,body,doc,f,false,false,(90*c) as float64,320,512,1);
+            for y in 0..512 {
+                for x in 0..1280 {frame[2560*y+1280*c+x]=src[1280*y+x];}
+            }
+        }
+        const ok=movie.push(frame);check(ok,movie.error);
+        const row=Json.Object();
+        Json.Set(row,"tick60",Json.FromI64(body.tick));Json.Set(row,"state",Json.FromString(state));
+        const joints=Json.Object();
+        for index in a.joints {
+            const xyz=Json.Array();
+            for axis in 0..3 {Json.Push(xyz,Json.FromF64(body.pose.world.data.Get(index*16+12+axis)));}
+            Json.Set(joints,a.nodes.Get(index).name,xyz);
+        }
+        Json.Set(row,"world_xyz_m",joints);Json.Push(rows,row);
+    }
+    finish(movie,dir+"/paired.webm",60);
+    FileSystem.write_text(dir+"/paired.json",Json.Stringify(rows));
+}
+
+fn reel(root:string,dir:string,ids:[string]){
+    const movie=Film.writer(".webm",384,640,20,1);
+    const outfits=["patrol","storm","workshop"];
+    const gaits=["walk","run","reverse"];
+    for k in 0..3 {
+        const style=outfits.Get(k);
+        const data=FileSystem.read_byte_buf(root+"/"+style+".glb");
+        const a=GL.Read(data);check(a.ok,a.error);
+        const bundle=Format.ParseGlb(data);check(bundle.Ok,bundle.Error);
+        const f=garment(a,bundle.Document);
+        if(k==0){paired(a,bundle.Document,f,dir);}
+        const gait=Player.Clip(a,gaits.Get(k));
+        const body=Player.TryNew(a,gait,60);check(body.ok,body.error);
+        const face=Player.TryNew(a,0,60);check(face.ok,face.error);
+        for i in 0..60 {
+            const id=ids.Get(4*k+i/15);
+            check(face.Advance(a,face.tick+1,Player.Clip(a,"face_"+id),0,0,false,false),id);
+            for t in 0..3 {
+                check(body.Advance(a,body.tick+1,gait,-1,0,false,false),style);
+            }
+            overlay(a,body,face,ids);
+            var shot=1;var yaw=32.0-(i as float64);
+            if(i>=30){shot=2;yaw= -8+0.55*((i-30) as float64);}
+            const frame=pixels(a,body,bundle.Document,f,false,false,yaw,384,640,shot);
+            const ok=movie.push(frame);check(ok,movie.error);
+        }
+        Io.Println(style+" "+ToString(movie.frames.Len())+" frames");
+    }
+    finish(movie,dir+"/wanxi.webm",180);
+}
+
 fn main(){
     const args=OperatingSystem.args();check(args.Len()==3,"Character folder, style, output");
     const style=args.Get(1);const dir=args.Get(2);FileSystem.mkdir_all(dir);
+    const ids=["smile","laugh","wink","star","pout","cry","dizzy","shock","sleepy","smug","shy","heart"];
+    if(style=="preview"){reel(args.Get(0),dir,ids);return;}
     const data=FileSystem.read_byte_buf(args.Get(0)+"/"+style+".glb");
     const a=GL.Read(data);check(a.ok,a.error);
     const bundle=Format.ParseGlb(data);check(bundle.Ok,bundle.Error);
@@ -241,7 +329,6 @@ fn main(){
     }
     const hashes:List<string> = List.New();
     const body=Player.TryNew(a,Player.Clip(a,"run"),60);check(body.ok,body.error);
-    const ids=["smile","laugh","wink","star","pout","cry","dizzy","shock","sleepy","smug","shy","heart"];
     for id in ids {
         const name="face_"+id;
         check(p.Advance(a,p.tick+1,Player.Clip(a,name),0,0,false,true),name);

@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Character,
+    [switch]$Preview,
     [string]$EngineRoot='../BlackEngine',
     [string]$WangExe=$env:WANG_EXE
 )
@@ -51,6 +52,10 @@ try {
             $report.raster -ne $(if ($IsMacOS) { 'metal-compute' } else { 'd3d11-compute' })) {
             throw "Unexpected playback receipt for $style"
         }
+    }
+    if ($Preview) {
+        & "$d/player/$exe" $Character preview "$d/frames"
+        if ($LASTEXITCODE -or !(Test-Path "$d/frames/wanxi.webm")) { throw 'Preview failed' }
     }
     [ordered]@{ engine=$rev; sources=$hashes; models=$models; wang=(& $w --version | Out-String).Trim()
         cwang=$env:CWANG; host=[Runtime.InteropServices.RuntimeInformation]::OSDescription
