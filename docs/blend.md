@@ -11,6 +11,14 @@ $tpl = '/Applications/Blender.app/Contents/Resources/5.3/scripts/startup/bl_app_
 
 导出器按模板的 SDNA 写入独立的对象、网格和材质，保留物理尺度、三角形、索引边、逐角 UV、底色、金属度和粗糙度。编辑结果已烘焙到顶点。重名对象自动加后缀。支持 1 至 4096 个网格，单网格上限为 100 万顶点、50 万面，预估输出上限为 64 MiB。输出前在内存中回读坐标、拓扑与 UV。生成的是未压缩静态工程。骨架、动画、修改器栈、外部贴图和材质节点不随模型写入。
 
+### 可编辑的脸部与装备形态键
+
+```powershell
+./build/bin/vbuilder-cli convert examples/characters/lune.vbuilder --scene --blend-template $tpl --blend-shapes examples/characters/lune.shapes.json -o build/lune.blend --json
+```
+
+在 Blender 中选择 `lune_head_rouge`，调整形态键 `LowerLip`。输入是[稀疏形态目标](morph.md)数组，上限 8 MiB、1 至 512 个目标。每个目标用唯一部件名 `part`、形态名 `name` 和 `deltas` 指定变化。每条增量按顶点编号、X、Y、Z 排列，采用源模型单位。可指定 `mask`、`default` 和 `weight_range`。写出时把遮罩权重乘入位移，保留默认值与滑块范围，按部件生成共用 Basis 的相对形态键。模板中不能已有形态键。形态名最多 63 个 UTF-8 字节，保留 Basis。驱动器与中间形态需要先转为独立目标。导出前回读带默认权重的网格，检查坐标、索引与 UV。
+
 ## 打开与导入
 
 桌面用 **Open** 输入 `.blend` 或 `.blend1` 路径，或直接把文件作为启动参数。不需要安装 Blender、Python、`bpy` 或转换插件。原工程只读，能检查、导出，或**另存为可编辑的 VBuilder 静态工程**。支持 scoped 修改器/形态键/骨架蒙皮求值与动作候选导出，但不等于完整迁移 Blender 工作区、约束/IK 绑定或动画播放。
