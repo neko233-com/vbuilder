@@ -1,0 +1,130 @@
+// HarfBuzz C API. The font is the exact byte snapshot pinned by model.text.
+// No callbacks or retained Wang pointers. Layout supports one horizontal run.
+import OperatingSystem;
+import "NativeProvider.wang" as Provider;
+import "MediaHost.wang" as H;
+import "FsUtil.wang" as Files;
+
+fn root() -> string {
+    const dir=Files.normalize_sep(OperatingSystem.env("VBUILDER_HARFBUZZ_DIR"));
+    if (OperatingSystem.platform()=="windows") {
+        if (dir.Len()<3 || dir.Substr(1,2)!=":/") { return ""; }
+        return dir;
+    }
+    if (dir=="") { return "/opt/homebrew/lib"; }
+    if (!dir.StartsWith("/")) { return ""; }
+    return dir;
+}
+fn library(dir:string,subset:bool) -> string {
+    if (dir=="") { return ""; }
+    var name="harfbuzz"; if (subset) { name+="-subset"; }
+    if (OperatingSystem.platform()=="windows") { return dir+"/"+name+".dll"; }
+    return dir+"/lib"+name+".0.dylib";
+}
+pub class Run {
+    ids:List<int32>; clusters:List<int32>; dx:List<int32>; dy:List<int32>; advances:List<int32>;
+    variant:bytes; direction:string; version:string; private hb:ptr; private sub:ptr;
+    fn api(name:string) -> ptr { return Provider.symbol(self.hb,"hb_"+name); }
+    fn subset(name:string) -> ptr { return Provider.symbol(self.sub,"hb_subset_"+name); }
+    fn subset_font(face:ptr,codes:List<int32>) -> string {
+        if (Ptr.IsNull(self.sub) || Ptr.CallI32(self.api("version_atleast"),13,0,0)==0) { return "CFF2 requires matching HarfBuzz 13+ and subset libraries"; }
+        for name in ["input_create_or_fail","input_destroy","input_pin_all_axes_to_default","input_glyph_set","input_unicode_set","input_set_flags","or_fail"] {
+            if (Ptr.IsNull(self.subset(name))) { return "missing HarfBuzz subset function "+name; }
+        }
+        const input=Ptr.CallPtr(self.subset("input_create_or_fail"));
+        if (Ptr.IsNull(input)) { return "cannot create CFF2 subset"; }
+        // Keep glyph IDs, drop hinting, downgrade the pinned CFF2 instance to CFF1.
+        Ptr.CallVoid(self.subset("input_set_flags"),input,0x4003);
+        const add=self.api("set_add");
+        const set=Ptr.CallPtr(self.subset("input_glyph_set"),input);
+        for i in 0..self.ids.Len() { Ptr.CallVoid(add,set,self.ids.Get(i)); }
+        const chars=Ptr.CallPtr(self.subset("input_unicode_set"),input);
+        for i in 0..codes.Len() { Ptr.CallVoid(add,chars,codes.Get(i)); }
+        var instance=Ptr.Null();
+        if (Ptr.CallI32(self.subset("input_pin_all_axes_to_default"),input,face)!=0) {
+            instance=Ptr.CallPtr(self.subset("or_fail"),face,input);
+        }
+        Ptr.CallVoid(self.subset("input_destroy"),input);
+        if (Ptr.IsNull(instance)) { return "cannot pin CFF2 default instance"; }
+        const blob=Ptr.CallPtr(self.api("face_reference_blob"),instance);
+        Ptr.CallVoid(self.api("face_destroy"),instance);
+        const n=Ptr.CallI32(self.api("blob_get_length"),blob);
+        const data=Ptr.CallPtr(self.api("blob_get_data"),blob,0);
+        if (n>0 && n<=67108864 && !Ptr.IsNull(data)) {
+            self.variant=Bytes.New(n as int32);
+            for i in 0..n as int32 { self.variant[i]=Ptr.LoadU8(Ptr.Add(data,i)) as int32; }
+        }
+        Ptr.CallVoid(self.api("blob_destroy"),blob);
+        if (self.variant.Len()==0) { return "empty or oversized font instance"; }
+        return "";
+    }
+    fn read(buf:ptr,limit:int32,glyphs:int32) -> string {
+        const count=Ptr.CallI32(self.api("buffer_get_length"),buf);
+        if (count<1 || count>512) { return "shaped run outside 1..512 glyphs"; }
+        const info=Ptr.CallPtr(self.api("buffer_get_glyph_infos"),buf,0);
+        const pos=Ptr.CallPtr(self.api("buffer_get_glyph_positions"),buf,0);
+        if (Ptr.IsNull(info) || Ptr.IsNull(pos)) { return "missing shaped positions"; }
+        self.direction="ltr";
+        if (Ptr.CallI32(self.api("buffer_get_direction"),buf)==5) { self.direction="rtl"; }
+        // Public hb_glyph_info_t and hb_glyph_position_t each have five 32-bit fields.
+        for i in 0..count as int32 {
+            const g=Ptr.Add(info,i*20); const p=Ptr.Add(pos,i*20);
+            const id=Ptr.LoadI32(g); const cluster=Ptr.LoadI32(Ptr.Add(g,8));
+            if (id<=0 || id>=glyphs || cluster<0 || cluster>=limit) { return "missing glyph in shaped run at "+ToString(i); }
+            self.ids.Push(id as int32); self.clusters.Push(cluster as int32);
+            self.advances.Push(Ptr.LoadI32(p) as int32);
+            self.dx.Push(Ptr.LoadI32(Ptr.Add(p,8)) as int32);
+            self.dy.Push(Ptr.LoadI32(Ptr.Add(p,12)) as int32);
+        }
+        return "";
+    }
+    fn layout(face:ptr,codes:List<int32>,mode:string,glyphs:int32,em:int32) -> string {
+        const text=Ptr.Alloc(4*codes.Len());
+        if (Ptr.IsNull(text)) { return "cannot allocate glyph buffer"; }
+        for i in 0..codes.Len() { Ptr.StoreI32(Ptr.Add(text,4*i),codes.Get(i)); }
+        const font=Ptr.CallPtr(self.api("font_create"),face);
+        Ptr.CallVoid(self.api("ot_font_set_funcs"),font);
+        Ptr.CallVoid(self.api("font_set_scale"),font,em,em);
+        const buf=Ptr.CallPtr(self.api("buffer_create"));
+        Ptr.CallVoid(self.api("buffer_add_codepoints"),buf,text,codes.Len(),0,codes.Len()); Ptr.Free(text);
+        if (mode=="ltr") { Ptr.CallVoid(self.api("buffer_set_direction"),buf,4); }
+        if (mode=="rtl") { Ptr.CallVoid(self.api("buffer_set_direction"),buf,5); }
+        Ptr.CallVoid(self.api("buffer_guess_segment_properties"),buf);
+        Ptr.CallVoid(self.api("shape"),font,buf,0,0);
+        const err=self.read(buf,codes.Len(),glyphs);
+        Ptr.CallVoid(self.api("buffer_destroy"),buf); Ptr.CallVoid(self.api("font_destroy"),font);
+        return err;
+    }
+    pub fn prepare(data:bytes,index:int32,codes:List<int32>,mode:string,glyphs:int32,em:int32,cff2:bool) -> string {
+        const dir=root();
+        self.hb=Provider.load(library(dir,false));
+        if (cff2) { self.sub=Provider.load(library(dir,true)); }
+        const err=self.process(data,index,codes,mode,glyphs,em,cff2);
+        Provider.close(self.sub); Provider.close(self.hb); self.hb=Ptr.Null(); self.sub=Ptr.Null();
+        return err;
+    }
+    fn process(data:bytes,index:int32,codes:List<int32>,mode:string,glyphs:int32,em:int32,cff2:bool) -> string {
+        if (Ptr.IsNull(self.hb)) { return "HarfBuzz unavailable, set VBUILDER_HARFBUZZ_DIR"; }
+        for name in ["version_atleast","version","blob_create","blob_destroy","blob_get_length","blob_get_data","face_create","face_destroy","face_reference_blob","face_get_glyph_count","font_create","ot_font_set_funcs","font_set_scale","buffer_create","buffer_add_codepoints","buffer_set_direction","buffer_guess_segment_properties","shape","buffer_destroy","font_destroy","buffer_get_length","buffer_get_direction","buffer_get_glyph_infos","buffer_get_glyph_positions","set_add"] {
+            if (Ptr.IsNull(self.api(name))) { return "missing HarfBuzz function "+name; }
+        }
+        const v=Ptr.Alloc(12); if (Ptr.IsNull(v)) { return "cannot query font backend"; }
+        Ptr.CallVoid(self.api("version"),v,Ptr.Add(v,4),Ptr.Add(v,8));
+        self.version=ToString(Ptr.LoadI32(v))+"."+ToString(Ptr.LoadI32(Ptr.Add(v,4)))+"."+ToString(Ptr.LoadI32(Ptr.Add(v,8)));
+        Ptr.Free(v);
+        const src=H.copy_data(data);
+        if (Ptr.IsNull(src)) { return "cannot copy pinned font"; }
+        const blob=Ptr.CallPtr(self.api("blob_create"),src,data.Len(),1,0,0);
+        const face=Ptr.CallPtr(self.api("face_create"),blob,index);
+        var err="";
+        if (Ptr.CallI32(self.api("face_get_glyph_count"),face)!=glyphs) { err="font face mismatch"; }
+        if (err=="" && mode!="simple") { err=self.layout(face,codes,mode,glyphs,em); }
+        if (err=="" && cff2) { err=self.subset_font(face,codes); }
+        Ptr.CallVoid(self.api("face_destroy"),face); Ptr.CallVoid(self.api("blob_destroy"),blob);
+        Ptr.Free(src); return err;
+    }
+}
+pub fn run() -> Run {
+    return new Run {ids:List.New(),clusters:List.New(),dx:List.New(),dy:List.New(),advances:List.New(),
+        variant:Bytes.New(0),direction:"ltr",version:"",hb:Ptr.Null(),sub:Ptr.Null()};
+}

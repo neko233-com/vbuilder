@@ -36,7 +36,7 @@ Use Sculpt → Texture paint on a saved rest mesh. Save the plan for Agent repla
 
 Select `planes` by visible layer ID in `model.ink` to preserve separate materials and spatial transforms. For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
 
-For inscriptions use [model.text](../../docs/agent.md#outline-lettering) with a local TrueType or CFF 1 font file, SHA-256 and optional collection face. Verify `counter_holes`, width and the selected GLB. Use a supported script and split complex outlines before increasing tessellation.
+For inscriptions use [model.text](../../docs/agent.md#outline-lettering) with a local TrueType, CFF 1 or CFF2 font file, SHA-256 and optional collection face. Set `font.layout` to `auto` for one shaped run. Check `direction` and `harfbuzz`. CFF2 requires HarfBuzz Subset 13+. Verify `counter_holes`, width and the selected GLB. Use a supported script and split complex outlines before increasing tessellation.
 
 In Studio use Curves → Lettering. Read `lettering` and `lettering_result` from a valid preview or use Copy label. Check the local path before sharing the operation.
 

@@ -2,6 +2,8 @@
 // and extrude one indexed shell per connected region before UV projection.
 import "Core.wang" as C;
 import "OpenType.wang" as Tt;
+import "FontShape.wang" as Shape;
+import "PrismCsg.wang" as Planar;
 import "PolyHoles.wang" as Poly;
 import "EditJson.wang" as J;
 import "Diagnostics.wang" as Diag;
@@ -58,6 +60,7 @@ fn solid(m:C.Mesh,cap:Poly.Result,origin:C.V3,scale:float64,depth:float64) {
 }
 
 pub class Lettering {
+    private resolve_ink:bool;
     mesh:C.Mesh; holes:int32; islands:int32; work:int64;
     pub fn glyph(shape:Tt.Outline,n:int32,origin:C.V3,scale:float64,depth:float64) -> string {
         const loops:List<List<C.V3>> = List.New(); const areas:List<float64> = List.New();
@@ -74,6 +77,16 @@ pub class Lettering {
         if (loops.Len()==0) { return "empty contour"; }
         self.work+=(total as int64)*(total as int64);
         if (total>2048 || self.work>16000000 || self.mesh.vcount()+2*total>100000) { return "outline budget exceeded, reduce segments or split text"; }
+        if (self.resolve_ink) {
+            const region=Planar.plan();
+            if (!region.fill_ink(loops)) { return "cannot resolve overlapping glyph contours"; }
+            loops.Clear(); areas.Clear(); parents.Clear();
+            for i in 0..region.rings.Len() {
+                const ring=region.rings.Get(i); const path:List<C.V3> = List.New();
+                for p in ring.points { path.Push(C.vMul(p,1)); }
+                loops.Push(path); areas.Push(ring.area); parents.Push(-1);
+            }
+        }
         for i in 0..loops.Len() {
             for k in 0..i {
                 var outer=i; var inner=k;
@@ -112,7 +125,7 @@ pub class Lettering {
 
     pub fn build(op:json,detail:json,size:float64,depth:float64,spacing:float64,align:string,origin:C.V3) -> string {
         const q=Json.Get(op,"font");
-        const bad=J.fields(q,"file sha256 face segments"); if (bad!="") { return bad; }
+        const bad=J.fields(q,"file sha256 face segments layout"); if (bad!="") { return bad; }
         if (Json.Has(op,"stroke")) { return "stroke applies only to the built-in font"; }
         if ((Json.Has(q,"face") && !J.integer(Json.Get(q,"face"),0,255)) ||
             (Json.Has(q,"segments") && !J.integer(Json.Get(q,"segments"),1,24))) { return "expected face 0..255 and segments 1..24"; }
@@ -125,40 +138,67 @@ pub class Lettering {
         const f=Tt.font(); const error=f.open(path,hash,face); if (error!="") { return error; }
         f.samples=n;
         const scale=size/f.em as float64;
-        const ids:List<int32> = List.New();
+        var mode="simple"; if (Json.Has(q,"layout")) { mode=J.text(q,"layout"); }
+        if (mode!="simple" && mode!="auto" && mode!="rtl" && mode!="ltr") { return "expected layout simple, auto, rtl or ltr"; }
+        const shaped=Shape.run(); const cff2=f.cubic && f.tables.Has("CFF2");
+        self.resolve_ink=cff2 || mode!="simple";
+        if (mode=="simple") {
+            for i in 0..codes.Len() {
+                const id=f.lookup(codes.Get(i));
+                if (id<=0 || id>=f.glyphs) { return "missing glyph at "+ToString(i); }
+                shaped.ids.Push(id); shaped.advances.Push(f.advance(id)); shaped.clusters.Push(i);
+                shaped.dx.Push(0); shaped.dy.Push(0);
+            }
+        }
+        if (mode!="simple" || cff2) {
+            const why=shaped.prepare(f.data,face,codes,mode,f.glyphs,f.em,cff2);
+            if (why!="") { return why; }
+            Json.Set(detail,"harfbuzz",Json.FromString(shaped.version));
+            Json.Set(detail,"direction",Json.FromString(shaped.direction));
+        }
+        const units=f.em; const font_hash=f.hash;
+        var source=f;
+        if (cff2) {
+            const instance=Tt.font(); instance.data=shaped.variant; instance.samples=n;
+            const err=instance.parse(0);
+            if (err!="") { return "CFF2 instance: "+err; }
+            if (!instance.cubic || instance.tables.Has("CFF2") || units!=instance.em) { return "invalid CFF2 instance"; }
+            source=instance;
+        }
+        const ids=shaped.ids;
         var advance=0.0; const gap=spacing*size/6;
-        for i in 0..codes.Len() {
-            const id=f.lookup(codes.Get(i));
-            if (id<=0 || id>=f.glyphs) { return "missing glyph at "+ToString(i); }
-            ids.Push(id); advance+=scale*f.advance(id) as float64; if (i>0) { advance+=gap; }
+        for i in 0..ids.Len() {
+            advance+=scale*shaped.advances.Get(i) as float64;
+            if (i>0 && shaped.clusters.Get(i)!=shaped.clusters.Get(i-1)) { advance+=gap; }
         }
         var x=origin.x; if (align=="center") { x-=advance*0.5; } else if (align=="right") { x-=advance; }
         var drawn=0;
         for i in 0..ids.Len() {
             const id=ids.Get(i); const shape=Tt.outline();
-            const err=f.draw(id,shape,0);
+            if (i>0 && shaped.clusters.Get(i)!=shaped.clusters.Get(i-1)) { x+=gap; }
+            const err=source.draw(id,shape,0);
             if (err!="") { return "glyph "+ToString(i)+": "+err; }
             if (shape.ends.Len()>0) {
-                const why=self.glyph(shape,n,C.v3(x,origin.y,origin.z),scale,depth);
+                const why=self.glyph(shape,n,C.v3(x+scale*shaped.dx.Get(i) as float64,origin.y+scale*shaped.dy.Get(i) as float64,origin.z),scale,depth);
                 if (why!="") { return "glyph "+ToString(i)+": "+why; }
                 drawn+=1;
             }
-            x+=scale*f.advance(id) as float64+gap;
+            x+=scale*shaped.advances.Get(i) as float64;
         }
         if (drawn==0) { return "text has no drawable glyphs"; }
         const report=Diag.diagnose(self.mesh);
         if (!report.watertight || !report.finite || report.degenerate!=0 || report.inconsistent_edges!=0 || report.volume<=0) {
             return "invalid type geometry, adjust spacing or size";
         }
-        Json.Set(detail,"font",Json.FromString("opentype")); Json.Set(detail,"font_sha256",Json.FromString(f.hash));
+        Json.Set(detail,"font",Json.FromString("opentype")); Json.Set(detail,"font_sha256",Json.FromString(font_hash));
         Json.Set(detail,"face",J.idx(face)); Json.Set(detail,"segments",J.idx(n));
         Json.Set(detail,"glyphs",J.idx(drawn)); Json.Set(detail,"counter_holes",J.idx(self.holes));
-        Json.Set(detail,"islands",J.idx(self.islands)); Json.Set(detail,"units_per_em",J.idx(f.em));
+        Json.Set(detail,"islands",J.idx(self.islands)); Json.Set(detail,"units_per_em",J.idx(units));
         Json.Set(detail,"width",Json.FromF64(advance)); Json.Set(detail,"height",Json.FromF64(size));
         Json.Set(detail,"depth",Json.FromF64(depth)); return "";
     }
 }
 
 pub fn lettering() -> Lettering {
-    return new Lettering {mesh:C.new_mesh("lettering"),holes:0,islands:0,work:0};
+    return new Lettering {resolve_ink:false,mesh:C.new_mesh("lettering"),holes:0,islands:0,work:0};
 }
