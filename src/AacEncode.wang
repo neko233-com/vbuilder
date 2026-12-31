@@ -1,0 +1,111 @@
+// Encode one bounded PCM clip with FFmpeg 7's native AAC-LC encoder.
+// wang-audio owns import/resampling, wang-av checks every ADTS unit and
+// writes the MP4 edit list. No file paths or callbacks enter libavcodec.
+import Binary;
+import BinaryFloat;
+import "CodecProvider.wang" as Codec;
+import "WavAudio.wang" as Wave;
+import "Mp4Mux.wang" as Mux;
+
+pub class Output { data:bytes; tail:int32; error:string; }
+class Encoder {
+    api:Codec.Api; ctx:ptr; frame:ptr; packet:ptr; par:ptr; stream:Mux.Boxes; count:int32;
+    fn close() {
+        self.api.release("av_packet_free",self.packet);
+        self.api.release("av_frame_free",self.frame);
+        self.api.release("avcodec_parameters_free",self.par);
+        self.api.release("avcodec_free_context",self.ctx);
+        self.api.close();
+    }
+    fn open(ch:int32) -> string {
+        const a=self.api;
+        const issue=a.open(false); if (issue!="") { return issue; }
+        for key in ["avcodec_find_encoder_by_name","avcodec_parameters_alloc","avcodec_parameters_free",
+            "avcodec_parameters_from_context","av_frame_get_buffer","av_frame_make_writable",
+            "av_channel_layout_default","avcodec_send_frame","avcodec_receive_packet"] {
+            if (Ptr.IsNull(a.get(key))) { return "missing FFmpeg symbol "+key; }
+        }
+        const codec=a.named("avcodec_find_encoder_by_name","aac");
+        if (Ptr.IsNull(codec)) { return "FFmpeg AAC encoder unavailable"; }
+        self.ctx=Ptr.CallPtr(a.get("avcodec_alloc_context3"),codec);
+        self.par=Ptr.CallPtr(a.get("avcodec_parameters_alloc"));
+        self.frame=Ptr.CallPtr(a.get("av_frame_alloc")); self.packet=Ptr.CallPtr(a.get("av_packet_alloc"));
+        if (Ptr.IsNull(self.ctx) || Ptr.IsNull(self.frame) || Ptr.IsNull(self.packet) || Ptr.IsNull(self.par) ||
+            Ptr.CallI32(a.get("avcodec_parameters_from_context"),self.par,self.ctx)<0) { return "cannot allocate AAC encoder"; }
+        // AVCodecParameters 61: sample format FLTP, bit rate, profile LC,
+        // channel layout and sample rate. Retain the codec id from the context.
+        Ptr.StoreI32(Ptr.Add(self.par,44),8); Ptr.StoreI64(Ptr.Add(self.par,48),ch*64000);
+        Ptr.StoreI32(Ptr.Add(self.par,64),1);
+        Ptr.CallVoid(a.get("av_channel_layout_default"),Ptr.Add(self.par,128),ch);
+        Ptr.StoreI32(Ptr.Add(self.par,152),48000);
+        if (Ptr.CallI32(a.get("avcodec_parameters_to_context"),self.ctx,self.par)<0 ||
+            Ptr.CallI32(a.get("avcodec_open2"),self.ctx,codec,0)<0 ||
+            Ptr.CallI32(a.get("avcodec_parameters_from_context"),self.par,self.ctx)<0) { return "cannot open AAC-LC encoder"; }
+        if (Ptr.LoadI32(Ptr.Add(self.par,160))!=1024 || Ptr.LoadI32(Ptr.Add(self.par,164))!=1024 ||
+            Ptr.LoadI32(Ptr.Add(self.par,64))!=1) { return "unsupported AAC frame size, profile or delay"; }
+        // AVFrame 59 (64 bit): nb_samples, format, sample_rate, ch_layout.
+        Ptr.StoreI32(Ptr.Add(self.frame,112),1024); Ptr.StoreI32(Ptr.Add(self.frame,116),8);
+        Ptr.StoreI32(Ptr.Add(self.frame,192),48000);
+        Ptr.CallVoid(a.get("av_channel_layout_default"),Ptr.Add(self.frame,408),ch);
+        if (Ptr.CallI32(a.get("av_frame_get_buffer"),self.frame,0)<0) { return "cannot allocate planar audio frame"; }
+        return "";
+    }
+    fn collect(ch:int32,flush:bool) -> string {
+        const a=self.api;
+        while (true) {
+            const status=Ptr.CallI32(a.get("avcodec_receive_packet"),self.ctx,self.packet);
+            if (flush && status== -541478725) { return ""; }
+            if (!flush && (status== -11 || status== -35)) { return ""; }
+            if (status<0) { return "AAC packet read failed"; }
+            const data=Ptr.LoadPtr(Ptr.Add(self.packet,24));
+            const n=Ptr.LoadI32(Ptr.Add(self.packet,32)) as int32; const size=n+7;
+            const b=self.stream;
+            if (n<1 || n>8184 || Ptr.IsNull(data) || b.pos+size>1048576 || self.count>=1024) { return "AAC packet budget exceeded"; }
+            // MPEG-4 ADTS, no CRC, LC, 48 kHz, one raw data block, VBR.
+            b.octet(255); b.octet(241); b.octet(76); b.octet(ch*64+size/2048);
+            b.octet((size/8)%256); b.octet((size%8)*32+31); b.octet(252);
+            for i in 0..n { b.octet(Ptr.LoadU8(Ptr.Add(data,i)) as int32); }
+            self.count+=1;
+            Ptr.CallVoid(a.get("av_packet_unref"),self.packet);
+        }
+        return "";
+    }
+    fn run(w:Wave.Clip) -> string {
+        const ch=w.channels; const frames=Wave.clip_frames(w); const blocks=(frames+1023)/1024;
+        const error=self.open(ch); if (error!="") { return error; }
+        const a=self.api;
+        const buf=Bytes.New(4);
+        for block in 0..blocks {
+            if (Ptr.CallI32(a.get("av_frame_make_writable"),self.frame)<0) { return "AAC input buffer busy"; }
+            Ptr.StoreI64(Ptr.Add(self.frame,136),block*1024);
+            for c in 0..ch {
+                const p=Ptr.LoadPtr(Ptr.Add(self.frame,c*8));
+                if (Ptr.IsNull(p)) { return "missing AAC channel"; }
+                for j in 0..1024 {
+                    const i=block*1024+j; var v=0.0;
+                    if (i<frames) { v=w.samples.Get(i*ch+c); }
+                    BinaryFloat.write_float32_le(buf,0,v as float32);
+                    Ptr.StoreI32(Ptr.Add(p,j*4),Binary.read_le(buf,0,4));
+                }
+            }
+            if (Ptr.CallI32(a.get("avcodec_send_frame"),self.ctx,self.frame)<0) { return "AAC encoding failed"; }
+            const issue=self.collect(ch,false); if (issue!="") { return issue; }
+        }
+        if (Ptr.CallI32(a.get("avcodec_send_frame"),self.ctx,0)<0) { return "AAC flush failed"; }
+        const issue=self.collect(ch,true); if (issue!="") { return issue; }
+        if (self.count!=blocks+1) { return "AAC packet count mismatch"; }
+        return "";
+    }
+}
+pub fn encode(audio:bytes,ext:string) -> Output {
+    const out=new Output {data:Bytes.New(0),tail:0,error:""};
+    const decoded=Wave.decode(audio,ext,48000,8388608);
+    if (!decoded.ok) { out.error=decoded.error; return out; }
+    const n=Wave.clip_frames(decoded.clip);
+    if (n<1 || n>1023*1024) { out.error="AAC requires 1..1047552 sample frames"; return out; }
+    const job=new Encoder {api:Codec.create(),ctx:Ptr.Null(),frame:Ptr.Null(),packet:Ptr.Null(),par:Ptr.Null(),stream:Mux.boxes(1048576),count:0};
+    out.error=job.run(decoded.clip);
+    job.close();
+    if (out.error=="") { out.data=job.stream.finish(); out.tail=(1024-n%1024)%1024; }
+    return out;
+}

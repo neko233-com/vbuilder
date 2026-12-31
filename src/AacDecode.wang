@@ -1,0 +1,79 @@
+// Decode the exact AAC access units validated by wang-av. Apply the edit
+// once, after decoding the priming packet that seeds the filter bank.
+import Av;
+import "CodecProvider.wang" as Codec;
+import "MediaPcm.wang" as Pcm;
+import "MediaHost.wang" as Host;
+
+class Reader {
+    api:Codec.Api; ctx:ptr; frame:ptr; packet:ptr; par:ptr;
+    fn close() {
+        self.api.release("av_packet_free",self.packet);
+        self.api.release("av_frame_free",self.frame);
+        self.api.release("avcodec_parameters_free",self.par);
+        self.api.release("avcodec_free_context",self.ctx);
+        self.api.close();
+    }
+    fn open(asc:bytes) -> string {
+        const a=self.api;
+        const issue=a.open(false); if (issue!="") { return issue; }
+        for key in ["avcodec_find_decoder_by_name","avcodec_parameters_alloc","avcodec_parameters_free",
+            "avcodec_parameters_from_context","av_mallocz","av_new_packet","avcodec_send_packet","avcodec_receive_frame"] {
+            if (Ptr.IsNull(a.get(key))) { return "missing FFmpeg symbol "+key; }
+        }
+        const codec=a.named("avcodec_find_decoder_by_name","aac");
+        if (Ptr.IsNull(codec)) { return "FFmpeg AAC decoder unavailable"; }
+        self.ctx=Ptr.CallPtr(a.get("avcodec_alloc_context3"),codec);
+        self.par=Ptr.CallPtr(a.get("avcodec_parameters_alloc"));
+        self.frame=Ptr.CallPtr(a.get("av_frame_alloc")); self.packet=Ptr.CallPtr(a.get("av_packet_alloc"));
+        if (Ptr.IsNull(self.ctx) || Ptr.IsNull(self.frame) || Ptr.IsNull(self.packet) || Ptr.IsNull(self.par) ||
+            Ptr.CallI32(a.get("avcodec_parameters_from_context"),self.par,self.ctx)<0) { return "cannot allocate AAC decoder"; }
+        const extra=Ptr.CallPtr(a.get("av_mallocz"),asc.Len()+64);
+        if (Ptr.IsNull(extra)) { return "cannot allocate AAC configuration"; }
+        Host.copy_into(extra,asc);
+        Ptr.StorePtr(Ptr.Add(self.par,16),extra); Ptr.StoreI32(Ptr.Add(self.par,24),asc.Len());
+        if (Ptr.CallI32(a.get("avcodec_parameters_to_context"),self.ctx,self.par)<0 ||
+            Ptr.CallI32(a.get("avcodec_open2"),self.ctx,codec,0)<0) { return "cannot open AAC decoder"; }
+        return "";
+    }
+    fn push(data:bytes,out:Pcm.Stream,start:int32,end:int32) -> bool {
+        const a=self.api;
+        if (data.Len()<1 || data.Len()>8191 || Ptr.CallI32(a.get("av_new_packet"),self.packet,data.Len())<0) {
+            return out.fail("invalid AAC packet extent");
+        }
+        Host.copy_into(Ptr.LoadPtr(Ptr.Add(self.packet,24)),data);
+        const code=Ptr.CallI32(a.get("avcodec_send_packet"),self.ctx,self.packet);
+        Ptr.CallVoid(a.get("av_packet_unref"),self.packet);
+        const f=self.frame;
+        if (code<0 || Ptr.CallI32(a.get("avcodec_receive_frame"),self.ctx,f)<0 ||
+            Ptr.LoadI32(Ptr.Add(f,112))!=1024 || Ptr.LoadI32(Ptr.Add(f,116))!=8 ||
+            Ptr.LoadI32(Ptr.Add(f,192))!=48000 || Ptr.LoadI32(Ptr.Add(f,412))!=out.channels) {
+            return out.fail("expected 1024 AAC-LC sample frames at 48 kHz");
+        }
+        return out.planar(Ptr.LoadPtr(f),Ptr.LoadPtr(Ptr.Add(f,8)),start,end);
+    }
+}
+pub fn read(data:bytes,out:Pcm.Stream) -> bool {
+    if (data.Len()>8388608) { return false; }
+    const plan=Av.InspectClassicMp4(data,8388608,1024,8388608);
+    if (!plan.Ok) { return false; }
+    if (!out.configure(48000,plan.Channels) || plan.DurationTicks*plan.Channels>out.limit) {
+        out.fail("AAC audio budget exceeded"); return true;
+    }
+    const r=new Reader {api:Codec.create(),ctx:Ptr.Null(),frame:Ptr.Null(),packet:Ptr.Null(),par:Ptr.Null()};
+    const issue=r.open(plan.Asc);
+    if (issue!="") { out.fail(issue); }
+    else {
+        for i in 0..plan.AudioSamples {
+            const unit=plan.SampleAt(2,i);
+            if (!unit.Ok) { out.fail("missing AAC unit"); break; }
+            var start=0; var end=1024;
+            if (i==0) { start=plan.PrimingSamples as int32; }
+            if (i==plan.AudioSamples-1) { end-=plan.TailSamples as int32; }
+            if (!r.push(data.Slice(unit.Offset,unit.Offset+unit.Bytes),out,start,end)) { break; }
+        }
+    }
+    r.close();
+    if (out.samples!=plan.DurationTicks*plan.Channels) { out.fail("AAC presentation duration mismatch"); }
+    return true;
+}

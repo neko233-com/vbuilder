@@ -77,6 +77,8 @@ To convert linear Rec.709 into ACEScg use `--look examples/aces-linear.look.json
 
 Use [Send to Unreal](delivery.md#send-to-unreal) for a local editor transfer. `-ValidateOnly` checks a staged FBX without contacting Unreal.
 
+The optional [FFmpeg 7 provider](film.md#attach-encoded-aac) enables `--audio-codec aac` on `film mux` with WAV/FLAC and on `film composite` with active audio. Use the same option in preview and publication. Trim is automatic and offsets are unavailable.
+
 [`film mux VIDEO.mp4 --audio INPUT.aac [--priming 1024 --tail N] [--expect-source SHA -o NEW.mp4]`](film.md#attach-encoded-aac) uses wang-av for all-IDR High 4.1 and 48 kHz AAC-LC. `film audio` and `film verify` inspect packets without decoding.
 
 [`film mux VIDEO.mp4 --audio INPUT.wav|.flac [--offset FRAMES] [--expect-source SHA -o NEW.mp4]`](film.md#attach-a-pcm-soundtrack) attaches PCM audio. `film audio MOVIE.mp4 [--expect-source SHA -o NEW.wav]` inspects or extracts it.

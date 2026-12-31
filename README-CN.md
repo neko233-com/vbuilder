@@ -108,7 +108,7 @@
 
 [关卡构件](docs/game-assets.md#fixtures) 可选择网格碰撞，让寻路和刚体模拟使用门洞的真实轮廓。
 
-[`film mux VIDEO.mp4 --audio INPUT.aac`](docs/film.md#attach-encoded-aac) 复用 wang-av 封装全 IDR 的 High 4.1 视频和 48 kHz AAC-LC 音轨，逐包回读校验。
+[`film mux VIDEO.mp4 --audio INPUT.aac`](docs/film.md#attach-encoded-aac) 复用 wang-av 封装全 IDR 的 High 4.1 视频和 48 kHz AAC-LC 音轨，逐包回读校验。将 `VBUILDER_FFMPEG_DIR` 指向可信的 FFmpeg 7 共享库目录后，`film composite` 和使用 WAV、FLAC 的 `film mux` 支持 `--audio-codec aac`。
 
 可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV、FLAC 和视频，用 `film audio` 提取 PCM 音轨。游戏音效支持通过 wang-audio 读取 IMA 和 Microsoft ADPCM WAV。
 

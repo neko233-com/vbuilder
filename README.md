@@ -109,7 +109,7 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes through custom gateways.
 
-[Attach encoded AAC](docs/film.md#attach-encoded-aac) to all-IDR High 4.1 MP4 through wang-av, with packet-by-packet readback.
+[Attach encoded AAC](docs/film.md#attach-encoded-aac) to all-IDR High 4.1 MP4 through wang-av, with packet-by-packet readback. Set `VBUILDER_FFMPEG_DIR` to a trusted FFmpeg 7 library directory for `film composite` or WAV/FLAC `film mux` with `--audio-codec aac`.
 
 [Attach a PCM soundtrack](docs/film.md#attach-a-pcm-soundtrack) with `film mux` and inspect it with `film audio`. Game sound inputs include IMA and Microsoft ADPCM WAV via wang-audio.
 
