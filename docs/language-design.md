@@ -585,6 +585,8 @@ Path arrays copy geometry; `curve_deform` instead moves each existing vertex in 
 
 `refine` and `mesh.dyntopo` share an indexed edge split. Geometry follows vertex identity rather than welded position, while UVs follow corners. The Agent retains ordered parent pairs for skin and morph interpolation across passes. An optional Agent-only `collapse_ratio` contracts an independent set of short interior edges onto existing endpoints. The old-to-new map applies to skin and interpolated morphs before the brush. All three stages form one replayable edit. A symmetry stroke can require disjoint reciprocal edge pairs. Both contractions must be valid before either is committed. Solid remeshing is separate: the geometry CLI and sculpt tools share the occupancy sampler and BVH signed-distance field. The quad method emits one dual face per crossing, relaxes along perimeter edges rather than storage diagonals, and persists editable pairings in Agent project edits; the field method solves a regularized QEF per dual cell from crossing-edge SDF normals, placing vertices on sharp features before optional relaxation.
 
+Quad flow scores local topology with the signed angle defect and squared valence error. Bend zones raise that error cost linearly toward their centers. Each sweep replaces disjoint two-face disks, preserves the six boundary edges and checks neighboring normals and convexity when sliding endpoints. Final manifold and quad checks precede publication. This is a local CPU pass.
+
 ## Authoring data versus pipe operations
 
 [UV packing groups](uv-tools.md#uv-锁定组) are scoped to the current chart partition. Only final corner coordinates enter the mesh patch.

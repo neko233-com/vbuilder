@@ -1,0 +1,207 @@
+// Local edge rotations on a closed paired dual mesh. Every accepted edit
+// replaces a two-quad disk by a disk on exactly the same six vertices.
+import "Core.wang" as C;
+import "TopologyIndex.wang" as Ix;
+import "EditJson.wang" as J;
+
+pub fn options(op:json,method:string) -> string {
+    if (!Json.Has(op,"flow") && !Json.Has(op,"bend_zones")) { return ""; }
+    if (method=="voxel" || !J.integer(Json.Get(op,"flow"),0,8)) { return "flow requires quad or field and 0..8 sweeps"; }
+    if (!Json.Has(op,"bend_zones")) { return ""; }
+    const zones=Json.Get(op,"bend_zones");
+    if (J.get_int(op,"flow",0)==0 || Json.Type(zones)!="array" || Json.Len(zones)<1 || Json.Len(zones)>32) {
+        return "bend_zones needs flow and 1..32 spheres";
+    }
+    for i in 0..Json.Len(zones) {
+        const z=J.row(zones,i);
+        if (J.fields(z,"center radius")!="" || !J.vector(Json.Get(z,"center"),3) ||
+            !J.number(Json.Get(z,"radius")) || !(Json.AsF64(Json.Get(z,"radius"))>0)) { return "expected bend center and positive radius"; }
+    }
+    return "";
+}
+
+fn corner(m:C.Mesh,f:int32,k:int32) -> int32 {
+    if (k%4==3) { return m.tris.Get(6*f+5); }
+    return m.tris.Get(6*f+k%4);
+}
+
+fn store(m:C.Mesh,f:int32,ring:List<int32>,k:int32) {
+    const a=ring.Get(k%6); const b=ring.Get((k+1)%6);
+    const c=ring.Get((k+2)%6); const d=ring.Get((k+3)%6);
+    m.set_tri(2*f,a,b,c); m.set_tri(2*f+1,a,c,d);
+}
+
+fn quad_cost(m:C.Mesh,ring:List<int32>,k:int32,axis:C.V3) -> float64 {
+    var penalty=0.0;
+    for j in 0..4 {
+        const a=m.pt(ring.Get((k+j)%6));
+        const x=C.vNorm(C.vSub(m.pt(ring.Get((k+(j+1)%4)%6)),a));
+        const y=C.vNorm(C.vSub(m.pt(ring.Get((k+(j+3)%4)%6)),a));
+        const n=C.vCross(x,y);
+        // Reject folds, reversed patches and acute slivers. The projection
+        // also penalizes introducing a diagonal across a curved feature.
+        const projected=C.vDot(n,axis);
+        if (projected<0.28) { return 10000; }
+        penalty+=1.0-projected;
+    }
+    return penalty;
+}
+
+class Layout {
+    // The two former endpoints can be nearly straight after a rotation.
+    // Slide each in its tangent plane at most once. Inspect every adjacent
+    // face, including those outside the disk, against its previous normal.
+    shifted:List<bool>;
+    fn slide(m:C.Mesh,edges:Ix.Edges,c:int32,f:int32,g:int32,delta:C.V3) -> bool {
+        const a=corner(m,c/4,c%4);
+        if (self.shifted.Get(a)) { return false; }
+        var normal=C.v3(0,0,0);
+        const faces:List<int32> = List.New(); const axes:List<C.V3> = List.New();
+        var k=c;
+        for i in 0..self.degree.Get(a) {
+            const h=k/4; const n=C.vNorm(C.vAdd(m.fnormal(2*h),m.fnormal(2*h+1)));
+            normal=C.vAdd(normal,n);
+            if (h!=f && h!=g) { faces.Push(h); axes.Push(m.fnormal(2*h)); axes.Push(m.fnormal(2*h+1)); }
+            k=edges.corner(a,corner(m,h,k%4+3));
+            if (k<0) { return false; }
+        }
+        if (k!=c) { return false; }
+        normal=C.vNorm(normal);
+        const tangent=C.vSub(delta,C.vMul(normal,C.vDot(normal,delta)));
+        m.set_pt(a,C.vAdd(m.pt(a),C.vMul(tangent,0.34)));
+        for i in 0..faces.Len() {
+            const h=faces.Get(i); const axis=axes.Get(2*i);
+            if (C.vDot(axis,normal)<0.65 || C.vDot(axis,m.fnormal(2*h))<0.88 ||
+                C.vDot(axes.Get(2*i+1),m.fnormal(2*h+1))<0.88 || Ix.quad(m,6*h+1,6*h+5)!="") { return false; }
+        }
+        return true;
+    }
+    degree:List<int32>; defect:List<float64>; weight:List<float64>;
+    fn zones_at(m:C.Mesh,zones:json) {
+        for i in 0..m.vcount() { self.weight.Set(i,1.0); }
+        for j in 0..Json.Len(zones) {
+            const z=J.row(zones,j); const p=J.point(Json.Get(z,"center")); const r=Json.AsF64(Json.Get(z,"radius"));
+            for i in 0..m.vcount() {
+                const dist=C.vLen(C.vSub(m.pt(i),p));
+                if (dist<r) { self.weight.Set(i,Math.Max(self.weight.Get(i),1+6*(1-dist/r))); }
+            }
+        }
+    }
+    fn capture(m:C.Mesh,zones:json) {
+        for i in 0..m.vcount() { self.shifted.Push(false); self.degree.Push(0); self.defect.Push(4.0); self.weight.Push(1.0); }
+        self.zones_at(m,zones);
+        // Signed Gaussian angle defect in quarter turns. A positive unit
+        // defect naturally accommodates a three-valent corner, a saddle a five.
+        for f in 0..m.tcount() {
+            for j in 0..3 {
+                const a=m.tris.Get(3*f+j); const p=m.pt(a);
+                const x=C.vSub(m.pt(m.tris.Get(3*f+(j+1)%3)),p);
+                const y=C.vSub(m.pt(m.tris.Get(3*f+(j+2)%3)),p);
+                self.defect.Set(a,self.defect.Get(a)-Math.Atan2(C.vLen(C.vCross(x,y)),C.vDot(x,y))*0.6366197723675814);
+            }
+        }
+        for f in 0..m.tcount()/2 {
+            for j in 0..4 { const i=corner(m,f,j); self.degree.Set(i,self.degree.Get(i)+1); }
+        }
+    }
+    fn cost(i:int32,delta:int32) -> float64 {
+        const d=(self.degree.Get(i)+delta-4) as float64;
+        const k=Math.Max(-1.0,Math.Min(1.0,self.defect.Get(i)));
+        return d*d*self.weight.Get(i)+1.2*d*k;
+    }
+    fn poles(inside:bool) -> int32 {
+        var n=0;
+        for i in 0..self.degree.Len() { if (self.degree.Get(i)!=4 && (!inside || self.weight.Get(i)>1)) { n+=1; } }
+        return n;
+    }
+    fn sweep(m:C.Mesh) -> int32 {
+        const edges=Ix.edges(); const occupied=Ix.edges();
+        const busy:List<bool> = List.New();
+        for i in 0..m.vcount() { busy.Push(false); }
+        for f in 0..m.tcount()/2 {
+            for j in 0..4 {
+                const a=corner(m,f,j); const b=corner(m,f,j+1);
+                edges.add(a,b,4*f+j); occupied.add(a,b,f);
+            }
+            const u=corner(m,f,0); const v=corner(m,f,2);
+            occupied.add(u,v,f); occupied.add(v,u,f);
+        }
+        var changes=0;
+        for f in 0..m.tcount()/2 {
+            for j in 0..4 {
+                const a=corner(m,f,j); const b=corner(m,f,j+1);
+                if (busy.Get(a) || busy.Get(b) || self.degree.Get(a)<4 || self.degree.Get(b)<4) { continue; }
+                const opposite=edges.corner(b,a);
+                if (opposite<0 || opposite/4<=f) { continue; }
+                const g=opposite/4;
+                const ring:List<int32> = List.New(); var skip=false;
+                for s in 1..4 { ring.Push(corner(m,f,j+s)); }
+                for s in 1..4 { ring.Push(corner(m,g,opposite%4+s)); }
+                for s in 0..6 {
+                    if (busy.Get(ring.Get(s))) { skip=true; }
+                    for t in 0..s { if (ring.Get(s)==ring.Get(t)) { skip=true; } }
+                }
+                if (skip) { continue; }
+                const remove=self.cost(a,-1)-self.cost(a,0)+self.cost(b,-1)-self.cost(b,0);
+                var best=0; var improvement=1e-6;
+                const pa=m.pt(a); const pb=m.pt(b);
+                var next_a=m.pt(a); var next_b=m.pt(b);
+                for k in 1..3 {
+                    const u=ring.Get(k); const v=ring.Get(k+3);
+                    if (self.degree.Get(u)>=5 || self.degree.Get(v)>=5) { continue; }
+                    const gain= -remove-self.cost(u,1)+self.cost(u,0)-self.cost(v,1)+self.cost(v,0);
+                    if (gain<=improvement || occupied.corner(u,v)!= -1) { continue; }
+                    var collision=false;
+                    for side in 0..2 {
+                        const t=k+3*side;
+                        const owner=occupied.corner(ring.Get(t),ring.Get((t+2)%6));
+                        if (owner!= -1 && owner!=f && owner!=g) { collision=true; }
+                    }
+                    if (collision) { continue; }
+                    const axis=C.vNorm(C.vAdd(C.vAdd(m.fnormal(2*f),m.fnormal(2*f+1)),C.vAdd(m.fnormal(2*g),m.fnormal(2*g+1))));
+                    var smooth=true;
+                    for face in [2*f,2*f+1,2*g,2*g+1] { if (C.vDot(m.fnormal(face),axis)<0.91) { smooth=false; } }
+                    if (!smooth) { continue; }
+                    var penalty=quad_cost(m,ring,k,axis)+quad_cost(m,ring,k+3,axis);
+                    if (penalty>2.4) {
+                        if (self.slide(m,edges,4*f+j,f,g,C.vSub(pa,pb)) && self.slide(m,edges,opposite,f,g,C.vSub(pb,pa))) {
+                            penalty=quad_cost(m,ring,k,axis)+quad_cost(m,ring,k+3,axis);
+                        }
+                    }
+                    if (penalty<=2.4 && gain-0.65*penalty>improvement) {
+                        best=k; improvement=gain-0.65*penalty;
+                        next_a=m.pt(a); next_b=m.pt(b);
+                    }
+                    m.set_pt(a,pa); m.set_pt(b,pb);
+                }
+                if (best==0) { continue; }
+                m.set_pt(a,next_a); m.set_pt(b,next_b);
+                self.shifted.Set(a,true); self.shifted.Set(b,true);
+                store(m,f,ring,best); store(m,g,ring,best+3);
+                for t in 0..6 { busy.Set(ring.Get(t),true); }
+                for s in [0,3] {
+                    const lose=ring.Get(s); const add=ring.Get(s+best);
+                    self.degree.Set(lose,self.degree.Get(lose)-1); self.degree.Set(add,self.degree.Get(add)+1);
+                }
+                changes+=1; break;
+            }
+        }
+        return changes;
+    }
+}
+
+pub fn optimize(m:C.Mesh,op:json,detail:json) {
+    const flow=new Layout {shifted:List.New(),degree:List.New(),defect:List.New(),weight:List.New()};
+    flow.capture(m,Json.Get(op,"bend_zones"));
+    Json.Set(detail,"poles_before",J.idx(flow.poles(false)));
+    Json.Set(detail,"bend_poles_before",J.idx(flow.poles(true)));
+    var edits=0;
+    for i in 0..J.get_int(op,"flow",0) {
+        const n=flow.sweep(m); edits+=n;
+        if (n==0) { break; }
+    }
+    flow.zones_at(m,Json.Get(op,"bend_zones"));
+    Json.Set(detail,"flow_rotations",J.idx(edits));
+    Json.Set(detail,"poles_after",J.idx(flow.poles(false)));
+    Json.Set(detail,"bend_poles_after",J.idx(flow.poles(true)));
+}
