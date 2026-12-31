@@ -562,6 +562,8 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Agent scene inspection](agent.md#inspect-a-shot) evaluates the same shot for CLI and MCP. Request-specific graph edits have a separate digest so a caller can compare several solves against a single revision.
 
+[Rigid bodies](scene-timeline.md#rigid-props) use the same world transform and socket sampler as the viewport. Only simulated props change to world keys. The integrator runs at an integer multiple of the rational shot rate, with metre-based contacts and conversion back to scene units.
+
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.

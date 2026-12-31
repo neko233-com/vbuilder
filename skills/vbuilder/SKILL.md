@@ -325,6 +325,8 @@ Use an actor `project_take` of `{}` for the project animation on a matching cloc
 
 For [shot QA](../../docs/agent.md#inspect-a-shot), run `agent scene SHOT.timeline.json --actor ID --bone NAME --range 0,24 --step 4 --json`. Pin the returned `revision_sha256` with `--expect-source` when comparing a constraint `--plan`. Compare `world.frames[].bones` by object and bone name.
 
+For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scene SHOT.timeline.json --plan FILE.rigid.json --frame N --json`. Check `rigid.stats`, release, final pose, `revision_sha256` and `plan_sha256`. Pin both when running `timeline scene rigid` and compare `baked_sha256` before cast export.
+
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
 
 For [layered clothing](../../docs/agent.md#mesh-cloth), add peers to `cloth.bake.settings.layers`. Use part-local pins and maps. Check `coupled` before rebaking, clearing or detaching any member. These operations affect the entire set.

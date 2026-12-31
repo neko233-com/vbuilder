@@ -47,6 +47,8 @@ The same commands honor sliced strips' source phase, fade windows and exclusive 
 **[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look|graph|scene`.
 
 Use [`agent scene`](agent.md#inspect-a-shot) with a linked timeline, `--frame N` or inclusive `--range A,B [--step N]`, optional `--actor ID --bone NAME`, `--tolerance-m N`, `--plan GRAPH.json` and `--expect-source SHA`. The MCP action accepts the graph inline.
+
+`timeline scene rigid SHOT.timeline.json --plan MOTION.rigid.json [--expect-source SHA] [--expect-plan SHA] [-o NEW.timeline.json] --json` simulates [rigid props](scene-timeline.md#rigid-props). Omit the destination for a report. Preview a frame range with `agent scene` and the same plan.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.

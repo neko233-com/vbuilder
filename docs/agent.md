@@ -102,8 +102,10 @@ In MCP call `agent` with `{"action":"scene","path":"examples/characters/astrolab
 
 - Check `playback.frames` for visible objects, attachments, array instances, camera binding and cuts. Use `tolerance_m` for the maximum jump on a sampled prop handoff. It defaults to 0.001 author units converted to metres. For all handoffs request every frame.
 - Inspect `actors` for active windows and available equipment and costume segments. Intersect segments with each actor's window. Specify an actor active throughout the requested range and a bone together to observe world transforms. Positions use `unit` and rotations use XYZ degrees.
-- Pass a [constraint graph](scene-constraints.md) as `--plan` or inline `plan`. Compare `world.frames` against the same observation without a graph. `playback` always describes the authored input. Graph conflicts and cycles fail the request.
+- Pass a [constraint graph](scene-constraints.md) as `--plan` or inline `plan`. Compare `world.frames` against the same observation without a graph. With constraints, `playback` describes the authored input. Graph conflicts and cycles fail the request.
 - Use the top-level `revision_sha256` for `expect_source`. It includes references, project and prop revisions, expanded motion and resolved strip poses. A changed child also invalidates it. The optional graph is hashed separately as `result.plan_sha256`.
+
+With a [rigid plan](scene-timeline.md#rigid-props) instead of a constraint graph, the action simulates the entire shot and samples the resulting motion in `playback`. The range limits the returned samples. Check `result.rigid.stats` for the actual broad phase and solver.
 
 ## Inspection and protocol
 

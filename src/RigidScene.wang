@@ -1,0 +1,292 @@
+// Bake scene props only. Retain actors, assets, lights, cuts and unrelated
+// controls verbatim in the expanded shot. Colliders use author units while
+// the solver and velocities use SI. No mesh or animation files are changed.
+import "RigidBody.wang" as rb;
+import "RigidWorld.wang" as sim;
+import "Core.wang" as c;
+import "Timeline.wang" as tl;
+import "CastProjects.wang" as cast;
+import "StudioPacks.wang" as packs;
+import "EditJson.wang" as j;
+import "AgentPublish.wang" as publish;
+import "FsUtil.wang" as files;
+
+fn zero() -> c.V3 { return c.v3(0,0,0); }
+fn factor(a:c.V3,b:c.V3) -> c.V3 { return c.v3(a.x*b.x,a.y*b.y,a.z*b.z); }
+fn vector(q:json,key:string) -> c.V3 { if (!Json.Has(q,key)) { return zero(); } return j.point(Json.Get(q,key)); }
+fn number(q:json,key:string,fallback:float64,lo:float64,hi:float64) -> float64 {
+    if (!Json.Has(q,key)) { return fallback; }
+    const n=Json.Get(q,key); if (!j.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi) { return -1.0; }
+    return Json.AsF64(n);
+}
+fn push(row:json,v:c.V3) {
+    Json.Push(row,Json.FromF64(v.x)); Json.Push(row,Json.FromF64(v.y)); Json.Push(row,Json.FromF64(v.z));
+}
+fn unwrap(a:float64,b:float64) -> float64 { return b-360.0*Math.Round((b-a)/360.0); }
+fn smallest(v:c.V3) -> float64 { return Math.Min(v.x,Math.Min(v.y,v.z)); }
+
+class Driver {
+    id:string; index:int32; mode:string; release:int32; mass:float64; inherit:bool;
+    velocity:c.V3; spin:c.V3; offset:c.V3; scale:c.V3;
+    start:c.V3; end:c.V3; angles:c.V3; target:c.V3; prior:c.V3; keys:json;
+    fn launch(body:rb.Body) {
+        body.release(self.mass,self.inherit,self.velocity,self.spin);
+    }
+    fn frame(mt:tl.MultiTake,f:int32,unit:float64) -> string {
+        const tr=mt.transform_at(self.id,f);
+        if (c.vLen(c.vSub(tr.scale,self.scale))>1e-8) { return self.id+": collider scale must stay constant"; }
+        if (self.mode=="static") {
+            if (c.vLen(c.vSub(c.vMul(tr.pos,unit),self.start))>1e-8 || c.vLen(c.vSub(tr.rot,self.angles))>1e-8) {
+                return self.id+": animated collider requires kinematic mode";
+            }
+            return "";
+        }
+        self.start=c.vMul(self.end,1); self.end=c.vMul(tr.pos,unit); self.angles=c.vMul(self.target,1);
+        self.target=c.v3(unwrap(self.angles.x,tr.rot.x),unwrap(self.angles.y,tr.rot.y),unwrap(self.angles.z,tr.rot.z));
+        return "";
+    }
+    fn drive(b:rb.Body,t:float64,dt:float64) -> bool {
+        const pos=c.vLerp(self.start,self.end,t); const r=c.vLerp(self.angles,self.target,t);
+        const center=c.vAdd(pos,c.vRotEuler(self.offset,r.x,r.y,r.z));
+        return b.drive(center,r,dt);
+    }
+    fn record(b:rb.Body,unit:float64,time:float64) {
+        const p=c.vMul(c.vSub(b.center,b.world(self.offset)),1/unit);
+        b.angles(self.prior);
+        const key=Json.Array(); Json.Push(key,Json.FromF64(time)); push(key,p); push(key,self.prior); push(key,self.scale);
+        Json.Push(self.keys,key);
+    }
+}
+
+class Job {
+    world:sim.World; drivers:List<Driver>; unit:float64; substeps:int32; dt:float64; limit:float64; dynamic:int32;
+    fn append(mt:tl.MultiTake,row:json) -> string {
+        const mode=j.text(row,"mode"); const name=j.text(row,"object"); const shape=j.text(row,"shape");
+        var allowed="object shape mode center friction bounce";
+        if (mode=="dynamic") { allowed+=" mass release inherit_velocity velocity_m_s spin_deg_s"; }
+        else if (mode!="kinematic" && mode!="static") { return "expected dynamic, kinematic or static mode"; }
+        if (shape=="box") { allowed+=" size"; } else if (shape=="sphere") { allowed+=" radius"; }
+        else { return "expected box or sphere"; }
+        const err=j.fields(row,allowed); if (err!="") { return err; }
+        for key in ["velocity_m_s","spin_deg_s","center"] {
+            if (Json.Has(row,key) && !j.vector(Json.Get(row,key),3)) { return "expected XYZ for "+key; }
+        }
+        const i=mt.index_of(name); if (i<0) { return "missing prop "+name; }
+        const o=mt.objects.Get(i);
+        if (o.kind!="prop" || o.distribution.count>0 || o.start!=0 || o.end!=mt.frames) { return "expected one full-length non-array prop"; }
+        for old in self.drivers { if (old.id==name) { return "duplicate body "+name; } }
+        const initial=mt.transform_at(name,0); const s=initial.scale;
+        const offset=c.vMul(factor(vector(row,"center"),s),self.unit); const half=zero();
+        if (shape=="box") {
+            if (!j.vector(Json.Get(row,"size"),3)) { return "expected box size"; }
+            const h=c.vMul(factor(vector(row,"size"),s),self.unit*0.5); half.set(h.x,h.y,h.z);
+        } else {
+            if (Math.Abs(s.x-s.y)>1e-9 || Math.Abs(s.x-s.z)>1e-9) { return "sphere requires uniform scale"; }
+            const r=number(row,"radius",-1,0,1e9)*s.x*self.unit; half.set(r,r,r);
+        }
+        if (smallest(half)<0.0005 || c.vLen(half)>1e4 || c.vLen(offset)>1e4) { return "invalid collider dimensions"; }
+        const mass=number(row,"mass",1,0.001,100000);
+        const friction=number(row,"friction",0.6,0,4); const bounce=number(row,"bounce",0,0,1);
+        if (mass<0 || friction<0 || bounce<0) { return "invalid mass, friction or bounce"; }
+        var release=0;
+        if (Json.Has(row,"release")) {
+            if (!j.integer(Json.Get(row,"release"),0,mt.frames-1)) { return "invalid release frame"; }
+            release=j.get_int(row,"release",0);
+        }
+        if (Json.Has(row,"inherit_velocity") && (release==0 || Json.Type(Json.Get(row,"inherit_velocity"))!="bool")) {
+            return "inherit_velocity requires a positive release and boolean value";
+        }
+        const inherit=release>0 && (!Json.Has(row,"inherit_velocity") || j.flag(row,"inherit_velocity"));
+        const pos=c.vMul(initial.pos,self.unit); const r=initial.rot;
+        const body=rb.body(c.vAdd(pos,c.vRotEuler(offset,r.x,r.y,r.z)),half,shape=="sphere",0);
+        body.friction=friction; body.bounce=bounce; body.set_angles(r);
+        const d=new Driver {id:name,index:i,mode:mode,release:release,mass:mass,inherit:inherit,offset:offset,scale:c.vMul(s,1),
+            velocity:vector(row,"velocity_m_s"),spin:c.vMul(vector(row,"spin_deg_s"),c.deg2rad()),
+            start:c.vMul(pos,1),end:pos,angles:c.vMul(r,1),target:c.vMul(r,1),prior:c.vMul(r,1),keys:Json.Array()};
+        if (mode=="dynamic") {
+            self.dynamic+=1; self.limit=Math.Min(self.limit,smallest(half));
+            if (release==0) { d.launch(body); }
+            d.record(body,self.unit,0);
+        }
+        self.drivers.Push(d); self.world.bodies.Push(body); return "";
+    }
+    fn setup(mt:tl.MultiTake,q:json) -> string {
+        if (!mt.ok) { return mt.error; }
+        if (mt.loop || mt.frames<1 || mt.frames>3600) { return "expected a non-looping timeline with 1..3600 frames"; }
+        const fields=j.fields(q,"schema device hz iterations gravity_m_s2 bodies");
+        if (fields!="" || j.text(q,"schema")!="vbuilder.rigid/1") { return "invalid vbuilder.rigid/1 plan "+fields; }
+        if (Json.Has(q,"device")) { self.world.mode=j.text(q,"device"); }
+        if (self.world.mode!="cpu" && self.world.mode!="gpu" && self.world.mode!="auto") { return "invalid rigid device"; }
+        if (Json.Has(q,"gravity_m_s2")) {
+            if (!j.vector(Json.Get(q,"gravity_m_s2"),3)) { return "expected gravity vector"; }
+            self.world.gravity=vector(q,"gravity_m_s2");
+            if (c.vLen(self.world.gravity)>1000) { return "gravity exceeds 1000 m/s²"; }
+        }
+        if (Json.Has(q,"iterations")) {
+            if (!j.integer(Json.Get(q,"iterations"),1,64)) { return "iterations must be 1..64"; }
+            self.world.iterations=j.get_int(q,"iterations",16);
+        }
+        if (Json.Has(q,"hz") && !j.integer(Json.Get(q,"hz"),60,960)) { return "hz must be 60..960"; }
+        const hz=j.get_int(q,"hz",180);
+        self.substeps=Math.Ceil(hz as float64/mt.rate.value()) as int32;
+        self.dt=1.0/(self.substeps as float64*mt.rate.value());
+        const rows=Json.Get(q,"bodies"); const count=Json.Len(rows);
+        if (Json.Type(rows)!="array" || count<1 || count>128) { return "expected 1..128 bodies"; }
+        if (mt.frames*self.substeps>30000 || (mt.frames+1)*count>65536 || mt.frames*self.substeps*count>1000000) {
+            return "split the shot or reduce the simulation rate";
+        }
+        for i in 0..count {
+            const err=self.append(mt,j.row(rows,i)); if (err!="") { return "bodies"+j.at(i)+": "+err; }
+        }
+        if (self.dynamic==0) { return "expected at least one dynamic body"; }
+        for d in self.drivers {
+            var parent=mt.objects.Get(d.index).parent;
+            while (parent!="") {
+                for p in self.drivers { if (p.id==parent && p.mode=="dynamic") { return "collider cannot depend on a dynamic parent"; } }
+                parent=mt.objects.Get(mt.index_of(parent)).parent;
+            }
+        }
+        return "";
+    }
+    fn advance(mt:tl.MultiTake,f:int32) -> string {
+        for d in self.drivers {
+            if (d.mode=="dynamic" && f>d.release) { continue; }
+            const err=d.frame(mt,f,self.unit); if (err!="") { return err; }
+        }
+        for k in 1..self.substeps+1 {
+            const t=k as float64/self.substeps as float64;
+            for i in 0..self.drivers.Len() {
+                const d=self.drivers.Get(i); const b=self.world.bodies.Get(i);
+                if (d.mode=="static") { continue; }
+                if (d.mode=="kinematic" || f<=d.release) {
+                    if (!d.drive(b,t,self.dt)) { return d.id+": rotate more slowly or increase hz"; }
+                }
+                var speed=c.vLen(b.velocity);
+                if (b.inv>0) { speed+=c.vLen(self.world.gravity)*self.dt; }
+                if (!b.sphere) { speed+=c.vLen(b.spin)*c.vLen(b.half); }
+                if (speed*self.dt>self.limit || c.vLen(b.spin)*self.dt>0.5) {
+                    return d.id+": travel too large per substep, increase hz or reduce speed";
+                }
+            }
+            if (!self.world.step(self.dt)) { return self.world.error; }
+        }
+        for i in 0..self.drivers.Len() {
+            const d=self.drivers.Get(i); if (d.mode!="dynamic") { continue; }
+            const b=self.world.bodies.Get(i);
+            if (d.release==f) { d.launch(b); }
+            d.record(b,self.unit,tl.seconds_at(f,mt.rate));
+        }
+        return "";
+    }
+    fn materialize(src:string,report:json) -> string {
+        const doc=Json.Parse(src); const baked=Json.Array();
+        for i in 0..self.drivers.Len() {
+            const d=self.drivers.Get(i); if (d.mode!="dynamic") { continue; }
+            const path="objects"+j.at(d.index); const row=Json.Get(doc,path); const out=Json.Object();
+            for key in ["id","kind","asset","attributes","start","end"] {
+                if (Json.Has(row,key)) { Json.Set(out,key,Json.Get(row,key)); }
+            }
+            const transform=Json.Object(); Json.Set(transform,"keys",d.keys); Json.Set(out,"transform",transform);
+            Json.Set(doc,path,out);
+            const summary=Json.Object(); Json.Set(summary,"object",Json.FromString(d.id));
+            Json.Set(summary,"release",j.idx(d.release)); Json.Set(summary,"keys",j.idx(Json.Len(d.keys)));
+            Json.Set(summary,"last",j.row(d.keys,Json.Len(d.keys)-1));
+            const body=self.world.bodies.Get(i);
+            Json.Set(summary,"velocity_m_s",j.xyz(body.velocity)); Json.Set(summary,"spin_deg_s",j.xyz(c.vMul(body.spin,1/c.deg2rad())));
+            Json.Push(baked,summary);
+        }
+        if (Json.Has(doc,"space_events")) {
+            const events=Json.Get(doc,"space_events"); const keep=Json.Array();
+            for i in 0..Json.Len(events) {
+                const ev=j.row(events,i); var drop=false;
+                for d in self.drivers { if (d.mode=="dynamic" && j.text(ev,"object")==d.id) { drop=true; } }
+                if (!drop) { Json.Push(keep,ev); }
+            }
+            Json.Set(doc,"space_events",keep);
+        }
+        Json.Set(report,"dynamic",baked); return Json.Stringify(doc)+"\n";
+    }
+    fn verify(mt:tl.MultiTake) -> string {
+        if (!mt.ok) { return mt.error; }
+        for d in self.drivers {
+            if (d.mode!="dynamic") { continue; }
+            for f in 0..mt.frames+1 {
+                const tr=mt.transform_at(d.id,f); const key=j.row(d.keys,f);
+                const observed=[tr.pos.x,tr.pos.y,tr.pos.z,tr.rot.x,tr.rot.y,tr.rot.z,tr.scale.x,tr.scale.y,tr.scale.z];
+                for i in 0..9 {
+                    if (Math.Abs(observed.Get(i)-Json.AsF64(j.row(key,i+1)))>1e-6) { return d.id+": transform mismatch at frame "+ToString(f); }
+                }
+            }
+        }
+        return "";
+    }
+}
+
+pub class Result { text:string; error:string; report:json; }
+
+pub fn solve(sources:cast.Sources,mt:tl.MultiTake,q:json,store:packs.Store) -> Result {
+    const out=new Result {text:"",error:"",report:Json.Parse(r#"{"schema":"vbuilder.rigid-report/1","ok":false}"#)};
+    if (sources.error!="" || sources.models.Len()==0 || !mt.ok) { out.error="Expected linked scene projects"; return out; }
+    const unit=sources.models.Get(0).unit;
+    const job=new Job {world:sim.create("auto"),drivers:List.New(),unit:c.unit_scale(unit),substeps:0,dt:0,limit:1e6,dynamic:0};
+    out.error=job.setup(mt,q);
+    if (out.error=="") {
+        for f in 1..mt.frames+1 {
+            out.error=job.advance(mt,f);
+            if (out.error!="") { out.error="frame "+ToString(f)+": "+out.error; break; }
+        }
+    }
+    const r=out.report;
+    Json.Set(r,"stats",job.world.stats()); job.world.close();
+    if (out.error=="") {
+        out.text=job.materialize(sources.plan.flat,r);
+        if (out.text.Len()>33554432) { out.error="Rigid bake exceeds 32 MiB"; }
+        else { out.error=job.verify(tl.compile_multi(out.text,sources.rigs,store)); }
+    }
+    if (out.error!="") { Json.Set(r,"error",Json.FromString(out.error)); out.text=""; return out; }
+    Json.Set(r,"ok",Json.FromBool(true)); Json.Set(r,"unit",Json.FromString(unit));
+    Json.Set(r,"frames",j.idx(mt.frames)); Json.Set(r,"substeps",j.idx(job.substeps));
+    Json.Set(r,"revision_sha256",Json.FromString(sources.revision(mt)));
+    Json.Set(r,"plan_sha256",Json.FromString(Crypto.Sha256(Json.Stringify(q))));
+    Json.Set(r,"baked_sha256",Json.FromString(Crypto.Sha256(out.text))); return out;
+}
+
+fn fail(why:string) -> json {
+    const r=Json.Parse(r#"{"schema":"vbuilder.rigid-report/1","ok":false}"#);
+    Json.Set(r,"error",Json.FromString(why)); return r;
+}
+
+pub fn run(args:List<string>) -> json {
+    if (args.Len()<2 || !args.Get(1).ToLower().EndsWith(".timeline.json")) { return fail("expected a scene .timeline.json"); }
+    const path=args.Get(1); var spec=""; var dest=""; var revision=""; var digest=""; var i=2;
+    while (i<args.Len()) {
+        const key=args.Get(i); i+=1;
+        if (key=="--json") { continue; }
+        if (i==args.Len() || args.Get(i).Trim()=="" || args.Get(i).StartsWith("-")) { return fail("missing value for "+key); }
+        const arg=args.Get(i); i+=1;
+        if (key=="--plan" && spec=="") { spec=arg; }
+        else if (key=="--expect-source" && revision=="") { revision=arg; }
+        else if (key=="--expect-plan" && digest=="") { digest=arg; }
+        else if ((key=="-o" || key=="--out") && dest=="") { dest=arg; }
+        else { return fail("unexpected option "+key); }
+    }
+    if (spec=="") { return fail("expected --plan FILE.rigid.json"); }
+    if (dest!="" && (!dest.ToLower().EndsWith(".timeline.json") || files.exists(dest))) { return fail("choose a new .timeline.json output"); }
+    const raw=files.read_text_record(path); const file=files.read_text_record(spec);
+    if (!raw.ok || !file.ok || file.data.Len()>1048576 || !j.object(file.data)) { return fail("expected timeline and rigid plan up to 1 MiB"); }
+    const q=Json.Parse(file.data);
+    if (digest!="" && digest!=Crypto.Sha256(Json.Stringify(q))) { return fail("Rigid plan changed"); }
+    const inputs=cast.load(path,raw.data,List.New()); if (inputs.error!="") { return fail(inputs.error); }
+    const store=packs.store(packs.home()); const mt=tl.compile_multi(inputs.plan.flat,inputs.rigs,store);
+    if (!mt.ok) { return fail(mt.error); }
+    if (revision!="" && revision!=inputs.revision(mt)) { return fail("Scene or linked dependency changed"); }
+    const result=solve(inputs,mt,q,store);
+    if (result.error!="") { return fail(result.error); }
+    if (!inputs.current() || files.read_text(path)!=raw.data || files.read_text(spec)!=file.data) { return fail("Scene or plan changed during bake"); }
+    if (dest!="") {
+        const why=inputs.destination(dest); if (why!="") { return fail(why); }
+        if (!publish.write_new(dest,result.text)) { return fail("cannot publish new timeline"); }
+        Json.Set(result.report,"output",Json.FromString(dest));
+    }
+    return result.report;
+}

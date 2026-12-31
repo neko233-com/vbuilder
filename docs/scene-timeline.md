@@ -100,6 +100,35 @@ Scene frames increase from zero through the last frame. Source frames may be fra
 
 In Motion select an animated project actor and open **References → Project take**. Edit the JSON, scrub, undo or redo, then **Save refs** to retain a local override. **Make local** or CLI `--flatten` detaches the motion from its take and keeps the project link for the model and binding. Inspect the take in `references` from `timeline scene compose`. Copy its `revision_sha256` inside `project_take` to reject a changed project on reload.
 
+## Rigid props
+
+The [star drop](../examples/characters/star-drop.timeline.json) carries a pearl on the lid, releases it at frame 12 and lets it bounce and roll across the table. Copy the linked files together when working in a separate directory. Use new filenames beside the shot for all outputs.
+
+```powershell
+$shot = "examples/characters/star-drop.timeline.json"
+$plan = "examples/characters/star-drop.rigid.json"
+$probe = & $cli agent scene $shot --plan $plan --range 0,72 --step 6 --json | ConvertFrom-Json
+if (!$probe.ok) { throw $probe.error }
+$take = "examples/characters/drop-baked.timeline.json"
+$bake = & $cli timeline scene rigid $shot --plan $plan --expect-source $probe.revision_sha256 --expect-plan $probe.result.plan_sha256 -o $take --json | ConvertFrom-Json
+if (!$bake.ok -or $bake.baked_sha256 -ne $probe.result.rigid.baked_sha256) { throw "Check the solve" }
+& $cli timeline scene export $take -o examples/characters/drop.cast.json --json
+```
+
+Use a [`vbuilder.rigid/1` plan](../examples/characters/star-drop.rigid.json) for a non-looping linked scene. List 1–128 unique full-length prop IDs in `bodies`. Each entry needs `object`, `mode` and `shape`. For a `box`, provide XYZ full `size`. For a `sphere`, provide `radius` and use uniform scale. Optional local `center` is the collider centre of mass. Dimensions and centre use scene units before prop scale. The minimum scaled half extent is 0.5 mm. Use constant scale, no arrays or dynamic collider ancestors.
+
+| Mode | Behaviour |
+|---|---|
+| `static` | Fixed floor, wall or obstacle. Animated transforms fail validation. |
+| `kinematic` | A moving platform or socket-driven tool transfers motion at contact. |
+| `dynamic` | Keep authored motion through `release` (default frame zero), then simulate. A positive release inherits point and angular velocities unless `inherit_velocity` is false. Add world-space `velocity_m_s` and `spin_deg_s` vectors. Mass defaults to 1 kg (0.001–100000). |
+
+All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default zero). Gravity defaults to `gravity_m_s2:[0,0,-9.80665]`. Set `hz` to 60–960 (default 180, rounded up to whole substeps per frame) and `iterations` to 1–64 (default 16). Increase the rate for small or fast objects. This discrete solver rejects excessive motion per substep. It supports oriented boxes and spheres, without mesh collision, rolling resistance or joint motors.
+
+`device:auto` prefers GPU broad phase. `gpu` requires compute dispatch and `cpu` selects CPU BVH. Check `stats.broadphase`, `gpu_dispatches`, `cpu_rows` and `fallback_reason`. Metal or D3D11 compute screens potential contacts. CPU doubles resolve clipped contact faces, edge contacts, restitution, friction and split penetration impulses. `max_overlap_m` is measured before correction. GPU screening is independent of the desktop display backend.
+
+The bake flattens scene references, replaces dynamic attachments and parent spaces with world-space position, rotation and scale keys and reopens every key for verification. Actor motion, shared prop assets, attributes and camera tracks remain available. Keep the source and plan for re-simulation.
+
 ## Shared prop assets
 
 Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.
