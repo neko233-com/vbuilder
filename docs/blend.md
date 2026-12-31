@@ -19,13 +19,28 @@ $tpl = '/Applications/Blender.app/Contents/Resources/5.3/scripts/startup/bl_app_
 
 源文件须为模型脚本。提供匹配源单位、部件和几何摘要的线性蒙皮绑定。导出器创建 Rig 对象，写入静止骨架、姿势通道、顶点组，以及各部件上的骨架修改器。进入 Blender 姿势模式即可调整骨骼。输出前逐根复核骨骼父子关系和头尾位置，逐顶点核对组名、关节编号和权重。模板中不能已有骨架或名为 Rig 的对象。父骨须在子骨前，骨名最多 63 个 UTF-8 字节。双四元数、Delta Mush、权重锁定状态和约束不参与本次交换。其中前两种会拒绝导出。绑定自带形态时请省略 `--blend-shapes`。
 
-### 可编辑骨骼动画
+### 骨骼与表情动画
 
 ```powershell
 ./build/bin/vbuilder-cli convert examples/characters/noon.vbuilder --scene --blend-template $tpl --blend-binding examples/characters/noon.binding.json --blend-timeline examples/characters/noon.timeline.json -o build/noon-animated.blend --json
 ```
 
-时间线须对应同一份绑定。模板中不能已有动作。以源帧率从第 1 帧起采样至结束帧，写入 Rig 的 Motion 动作。每根活动骨骼生成 4 条四元数与 3 条位移 F 曲线，使用线性插值。时间线内的动画层合并为单层，不保留源编辑器中的标记、约束、循环设置或分层结构。形态键动画暂不支持。帧率上限 120，帧间隔数 1 至 8192，轨道数 1 至 256，含结束帧最多 65,536 个骨骼采样点。包含双引号或反斜杠的骨名不能用作动画轨道。
+时间线须对应同一份绑定。模板中不能已有动作。以源帧率从第 1 帧起采样至结束帧，写入 Rig 的 Motion 动作。每根活动骨骼生成 4 条四元数与 3 条位移 F 曲线，使用线性插值。时间线内的动画层合并为单层，不保留源编辑器中的标记、约束、循环设置或分层结构。时间线中的 `shapes` 也逐帧采样。每个参与表情动画的网格有独立的 `ShapeMotion_序号` 动作，绑定到该网格的形态键数据块。同名形态按部件名区分，没打关键帧的形态保留默认权重。形态来源可以是绑定文件或独立的 `--blend-shapes` 数组。动画形态名称不能含双引号或反斜杠。帧率上限 120，时间线帧间隔数 1 至 3600，轨道数 1 至 256，含结束帧最多 65,536 个骨骼采样点。包含双引号或反斜杠的骨名不能用作动画轨道。
+
+以下示例在露弥施法时加入下唇动作。骨骼关键帧用秒，形态关键帧用从零开始的帧号。PowerShell 7 在仓库根目录运行，`$tpl` 沿用上面的可信模板路径。
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+$hero = 'examples/characters/lune.vbuilder'
+$rev = & $cli agent inspect $hero --json | ConvertFrom-Json
+@{schema='vbuilder.agent-edit/1';base_sha256=$rev.revision_sha256;ops=@(@{op='rig.create';kind='humanoid';method='capture'})} |
+    ConvertTo-Json -Depth 6 | Set-Content build/lune.plan.json
+& $cli agent apply $hero --plan build/lune.plan.json -o build/lune.vproject --json
+$take = Get-Content examples/characters/lune.timeline.json -Raw | ConvertFrom-Json -AsHashtable
+$take.shapes = @(@{part='lune_head_rouge';name='LowerLip';curve='smooth';keys=@(@(0,0.35),@(50,0.15),@(57,1),@(62,0.25),@(65,0.78),@(69,0.15),@(100,0.35))})
+$take | ConvertTo-Json -Depth 12 | Set-Content build/lune-lips.timeline.json
+& $cli convert $hero --scene --blend-template $tpl --blend-binding build/lune.binding.json --blend-shapes examples/characters/lune.shapes.json --blend-timeline build/lune-lips.timeline.json -o build/lune-animated.blend --json
+```
 
 ### 可编辑的脸部与装备形态键
 

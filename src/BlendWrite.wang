@@ -181,7 +181,9 @@ class Writer {
         if (!t.ok) { return t.error; }
         if (t.frames<1 || t.frames>8192 || t.clip.tracks.Len()<1 || t.clip.tracks.Len()>256 ||
             (t.frames+1)*t.clip.tracks.Len()>65536) { return "expected 1..8192 frames, 1..256 tracks and at most 65536 joint samples"; }
-        if (t.clip.shapes.items.Len()>0) { return "use a skeletal timeline without shape animation"; }
+        for ch in t.clip.shapes.items {
+            if (ch.name.Contains("\"") || ch.name.Contains("\\")) { return "unsupported action shape: "+ch.name; }
+        }
         if (Tl.rate_of(t).value()>120) { return "Blender timeline export supports up to 120 fps"; }
         for tr in t.clip.tracks {
             if (r.index_of(tr.bone)<0 || tr.bone.Contains("\"") || tr.bone.Contains("\\")) { return "unsupported action bone: "+tr.bone; }
@@ -211,15 +213,48 @@ class Writer {
         Binary.write_le(self.buf,arr,8,address(row));
         return row;
     }
-    fn action(scale:float64) -> int32 {
+    fn shape_count(part:string) -> int32 {
+        var n=0;
+        if (self.take.ok) {
+            for ch in self.take.clip.shapes.items { if (ch.part==part) { n+=1; } }
+        }
+        return n;
+    }
+    fn curve(ptr_slot:int32,path:string,axis:int32,values:List<float64>,step:int32,component:int32) {
+        const fc=self.block("DATA","FCurve",1,0);
+        Binary.write_le(self.buf,ptr_slot,8,address(fc));
+        self.number(fc,"FCurve.flag",2,4);
+        self.number(fc,"FCurve.array_index",4,axis);
+        self.ref(fc,"FCurve.rna_path",self.string_data(path));
+        const count=self.take.frames+1;
+        self.number(fc,"FCurve.totvert",4,count);
+        const keys=self.block("DATA","BezTriple",count,0);
+        self.ref(fc,"FCurve.bezt",keys);
+        const stride=self.a.stride("BezTriple");
+        for i in 0..count {
+            const at=keys+stride*i;
+            const x=(i+1) as float64; const y=values.Get(i*step+component);
+            if (!bounded(y)) { self.error="invalid action value"; return; }
+            const vec=self.field(at,"BezTriple.vec",36);
+            for k in 0..3 {
+                self.scalar(vec+12*k,x+(k-1) as float64/3);
+                self.scalar(vec+12*k+4,y);
+            }
+            self.number(at,"BezTriple.ipo",1,1);
+            self.number(at,"BezTriple.h1",1,2); self.number(at,"BezTriple.h2",1,2);
+        }
+    }
+    fn action(scale:float64,part:string,title:string) -> int32 {
         const t=self.take;
-        const ac=self.id("AC","bAction","Motion");
+        const ac=self.id("AC","bAction",title);
         self.number(ac,"bAction.last_slot_handle",4,1);
         self.scalar(self.field(ac,"bAction.frame_start",4),1);
         self.scalar(self.field(ac,"bAction.frame_end",4),(t.frames+1) as float64);
         const slot=self.child(ac,"bAction.slot_array","ActionSlot");
-        self.label(slot,"ActionSlot.name","OBRig"); self.number(slot,"ActionSlot.handle",4,1);
-        self.number(slot,"ActionSlot.idtype",2,16975);
+        var slot_name="OBRig"; var idtype=16975; var count=7*t.clip.tracks.Len();
+        if (part!="") { slot_name="KEFaces"; idtype=17739; count=self.shape_count(part); }
+        self.label(slot,"ActionSlot.name",slot_name); self.number(slot,"ActionSlot.handle",4,1);
+        self.number(slot,"ActionSlot.idtype",2,idtype);
         const layer=self.child(ac,"bAction.layer_array","ActionLayer");
         self.label(layer,"ActionLayer.name","Motion");
         self.scalar(self.field(layer,"ActionLayer.influence",4),1);
@@ -230,44 +265,37 @@ class Writer {
         const data=self.child(ac,"bAction.strip_keyframe_data_array","ActionStripKeyframeData");
         const bag=self.child(data,"ActionStripKeyframeData.channelbag_array","ActionChannelBag");
         self.number(bag,"ActionChannelBag.slot_handle",4,1);
-        const pointers=self.pointer_array(bag,"ActionChannelBag.fcurve_array",7*t.clip.tracks.Len());
-        const stride=self.a.stride("BezTriple");
-        var ptr_slot=pointers;
+        var ptr_slot=self.pointer_array(bag,"ActionChannelBag.fcurve_array",count);
+        if (part!="") {
+            for ch in t.clip.shapes.items {
+                if (ch.part!=part) { continue; }
+                const values:List<float64> = List.New();
+                for frame in 0..t.frames+1 { values.Push(ch.curve.sample(frame as float64)); }
+                self.curve(ptr_slot,"key_blocks[\""+ch.name+"\"].value",0,values,1,0);
+                ptr_slot+=8;
+            }
+            return ac;
+        }
         for tr in t.clip.tracks {
             const values=Take.samples(self.binding.r,t,tr.bone,scale);
             const stem="pose.bones[\""+tr.bone+"\"].";
             for component in 0..7 {
                 var axis=component; var prop="rotation_quaternion";
                 if (component>=4) { prop="location"; axis-=4; }
-                const fc=self.block("DATA","FCurve",1,0);
-                Binary.write_le(self.buf,ptr_slot,8,address(fc)); ptr_slot+=8;
-                self.number(fc,"FCurve.flag",2,4);
-                self.number(fc,"FCurve.array_index",4,axis);
-                self.ref(fc,"FCurve.rna_path",self.string_data(stem+prop));
-                self.number(fc,"FCurve.totvert",4,t.frames+1);
-                const keys=self.block("DATA","BezTriple",t.frames+1,0);
-                self.ref(fc,"FCurve.bezt",keys);
-                for i in 0..t.frames+1 {
-                    const at=keys+stride*i;
-                    const x=(i+1) as float64; const y=values.Get(i*7+component);
-                    if (!bounded(y)) { self.error="invalid action value"; return 0; }
-                    const vec=self.field(at,"BezTriple.vec",36);
-                    for k in 0..3 {
-                        self.scalar(vec+12*k,x+(k-1) as float64/3);
-                        self.scalar(vec+12*k+4,y);
-                    }
-                    self.number(at,"BezTriple.ipo",1,1);
-                    self.number(at,"BezTriple.h1",1,2); self.number(at,"BezTriple.h2",1,2);
-                }
+                self.curve(ptr_slot,stem+prop,axis,values,7,component);
+                ptr_slot+=8;
             }
         }
         return ac;
     }
-    fn bind_action(scene:int32,arm:int32,action_id:int32) {
+    fn attach_action(owner:int32,key:string,slot:string,action_id:int32) {
         const ad=self.block("DATA","AnimData",1,0);
-        self.ref(arm,"Object.adt",ad); self.ref(ad,"AnimData.action",action_id);
-        self.label(ad,"AnimData.slot_name","OBRig"); self.number(ad,"AnimData.slot_handle",4,1);
+        self.ref(owner,key,ad); self.ref(ad,"AnimData.action",action_id);
+        self.label(ad,"AnimData.slot_name",slot); self.number(ad,"AnimData.slot_handle",4,1);
         self.scalar(self.field(ad,"AnimData.act_influence",4),1);
+    }
+    fn bind_action(scene:int32,arm:int32,action_id:int32) {
+        self.attach_action(arm,"Object.adt","OBRig",action_id);
         const rd=self.field(scene,"Scene.r",self.a.stride("RenderData"));
         const rate=Tl.rate_of(self.take).value();
         const fps=Math.Max(1,Math.Round(rate));
@@ -387,10 +415,11 @@ class Writer {
         }
         return ids;
     }
-    fn keys(m:C.Mesh,me:int32,ob:int32,label:string,scale:float64) {
+    fn keys(m:C.Mesh,me:int32,ob:int32,label:string,scale:float64,action_id:int32) {
         const ids=self.targets(m.name);
         if (ids.Len()==0) { return; }
         const key=self.id("KE","Key",label);
+        if (action_id!=0) { self.attach_action(key,"Key.adt","KEFaces",action_id); }
         self.ref(me,"Mesh.key",key);
         self.ref(key,"Key.from",me);
         self.number(key,"Key.type",1,1);
@@ -509,9 +538,12 @@ class Writer {
         var objects=parts.Len();
         if (self.take.ok) {
             const issue=self.prepare(); if (issue!="") { return issue; }
-            size+=4096+a.stride("bAction")+a.stride("ActionLayer")+a.stride("ActionSlot")+a.stride("ActionStrip")+
-                a.stride("ActionStripKeyframeData")+a.stride("ActionChannelBag")+a.stride("AnimData");
-            size+=7*(self.take.clip.tracks.Len() as int64)*(320+a.stride("FCurve")+(self.take.frames+1)*a.stride("BezTriple"));
+            var actions:int64=1;
+            for m in parts { if (self.shape_count(m.name)>0) { actions+=1; } }
+            size+=actions*(4096+a.stride("bAction")+a.stride("ActionLayer")+a.stride("ActionSlot")+a.stride("ActionStrip")+
+                a.stride("ActionStripKeyframeData")+a.stride("ActionChannelBag")+a.stride("AnimData"));
+            const channels=7*(self.take.clip.tracks.Len() as int64)+self.take.clip.shapes.items.Len();
+            size+=channels*(320+a.stride("FCurve")+(self.take.frames+1)*a.stride("BezTriple"));
         }
         if (rig.count()>0) {
             if (rig.has_mush() || rig.has_dual()) { return "Blender binding export requires linear skinning"; }
@@ -556,7 +588,7 @@ class Writer {
         var arm=0;
         if (rig.count()>0) {
             var ac=0;
-            if (self.take.ok) { ac=self.action(scale); if (self.error!="") { return self.error; } }
+            if (self.take.ok) { ac=self.action(scale,"","Motion"); if (self.error!="") { return self.error; } }
             arm=self.armature(scale);
             if (self.take.ok) { self.bind_action(base,arm,ac); }
             self.ref(links.Get(parts.Len()),"CollectionObject.ob",arm);
@@ -571,13 +603,18 @@ class Writer {
             const stem=name; var suffix=0;
             while (names.Has(name)) { suffix+=1; name=stem+"."+ToString(suffix); }
             names.Set(name,true);
+            var expression=0;
+            if (self.shape_count(m.name)>0) {
+                expression=self.action(scale,m.name,"ShapeMotion_"+ToString(i+1));
+                if (self.error!="") { return self.error; }
+            }
             const mat=self.material(m,name);
             const me=self.mesh(m,name,scale,mat);
             if (arm!=0) { self.weights(me,rig.skins.Get(i)); }
             const ob=self.object(name,me,1);
             if (arm!=0) { self.modifier(ob,arm); }
             self.ref(links.Get(i),"CollectionObject.ob",ob);
-            self.keys(m,me,ob,name,scale);
+            self.keys(m,me,ob,name,scale,expression);
             if (self.error!="") { return self.error; }
         }
         Binary.copy(self.buf,self.pos,a.data,dna,a.data.Len()-dna); self.pos+=a.data.Len()-dna;
@@ -628,8 +665,10 @@ pub fn animated(template:string,dest:string,parts:List<C.Mesh>,unit:float64,path
     const back=Mesh.extract(file,Catalog.members(file,"",""),Catalog.members(file,"",""),all);
     if (back.error!="" || back.parts.Len()!=parts.Len()) { return "Blender object readback failed: "+back.error; }
     if (w.take.ok) {
-        const expected=7*w.take.clip.tracks.Len();
-        if (back.animation_with_curves!=1 || back.animation_channels!=expected || back.animation_keyframes!=expected*(w.take.frames+1)) {
+        var actions=1;
+        for m in parts { if (w.shape_count(m.name)>0) { actions+=1; } }
+        const expected=7*w.take.clip.tracks.Len()+w.take.clip.shapes.items.Len();
+        if (back.animation_with_curves!=actions || back.animation_channels!=expected || back.animation_keyframes!=expected*(w.take.frames+1)) {
             return "Blender action readback mismatch: "+ToString(back.animation_with_curves)+"/"+ToString(back.animation_channels)+"/"+ToString(back.animation_keyframes);
         }
     }
