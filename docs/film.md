@@ -24,7 +24,7 @@ if ($proof.ok) { & $cli film mux silent.mp4 --audio track.aac --expect-source $p
 & $cli film verify build/mix.mp4 --json
 ```
 
-This path accepts a silent constant-rate MP4 with one High 4.1 AVC track, all IDR, four-byte NAL lengths and no reordered frames. Use up to 1,024 frames, an integer number of 48 kHz ticks per frame, and up to 8 MiB per movie. Supply up to 1 MiB of mono or stereo AAC-LC ADTS at 48 kHz without CRC, with at most 1,024 packets. The two durations must agree exactly. Omit `--offset`.
+This path accepts a silent constant-rate MP4 with one High 4.1 AVC track, no edit list, all IDR, four-byte NAL lengths and no reordered frames. Use up to 1,024 frames, an integer number of 48 kHz ticks per frame, and up to 8 MiB per movie. Supply up to 1 MiB of mono or stereo AAC-LC ADTS at 48 kHz without CRC, with at most 1,024 packets. The two durations must agree exactly. Omit `--offset`.
 
 By default the track uses the entire coded duration. If the encoder declares one 1,024-sample delay and a final padding count of 0–1,023, pass both `--priming 1024 --tail N` during preview and export. The shared wang-av muxer writes the edit and final duration. VBuilder compares every video and audio packet against the inputs before writing. `film audio` and `film verify` inspect this profile without decoding or extracting WAV.
 
