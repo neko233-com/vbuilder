@@ -701,7 +701,7 @@ Linked actors may use [`project_take`](scene-timeline.md#project-takes) with opt
 
 Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene/1` in `result`. `playback` samples the authored scene or rigid bake. Optional `world` reports observed bones and solved constraints. `revision_sha256` covers the shot and dependencies, `source_sha256` the root file and `composition_sha256` the expanded shot.
 
-A [static mesh body](scene-timeline.md#level-colliders) accepts `object`, `shape:"mesh"`, `mode:"static"` and optional `friction` and `bounce`. The object must reference a full-length stationary prop asset. Joint endpoints still require a box or sphere.
+A [mesh body](scene-timeline.md#level-colliders) accepts `object`, `shape:"mesh"`, `mode` (either `static` or `kinematic`) and optional `friction` and `bounce`. Use a full-length linked prop with constant scale. Only kinematic meshes can translate and rotate. Joint endpoints still require a box or sphere.
 
 [Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
 

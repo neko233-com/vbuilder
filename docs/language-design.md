@@ -623,7 +623,7 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 Linked level props keep kit and fixture files outside the pipe grammar. The scene resolver reads bounded local inputs, records their content hashes and passes only the built-in kit's expanded stamp to the ordinary static prop checker. This lets the editor and Agent share the same walk graph and export checks.
 
-For a static mesh collider, the solver converts prop vertices from asset units to metres, then applies instance scale, rotation and scene translation. GPU-preferred body pair screening uses world bounds. A CPU triangle BVH limits closest-point sphere contacts and box clipping to the intersecting leaves.
+For rigid mesh colliders the solver builds one BVH in scaled local metres. Each substep projects the moving shape into that frame and transforms contact points back to world space. Angular velocity acts about the prop pivot. The furthest vertex bounds rotational travel. GPU-preferred body pair screening uses world bounds. A CPU triangle BVH limits closest-point sphere contacts and box clipping to the intersecting leaves.
 
 [Level collision](scene-timeline.md#level-colliders) expands each selected box into scene space using its prop instance. Translation and rotation apply to the scaled local centre. Size axes use the absolute local extents.
 
