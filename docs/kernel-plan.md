@@ -15,7 +15,10 @@ nonparallel walls, polygonal bores, interior rings and islands. It splits
 projected edges at crossings and coincident endpoints, classifies the two
 sides by winding, then triangulates each bounded face with its holes.
 Each input must have two cap planes and simple wall contours. The outline
-path handles equal-depth unions, through cuts and overlapping intersections.
+path classifies each depth interval independently. It emits caps only at
+occupancy changes, so a blind recess, an enclosed void and a stepped landing
+can use the same projected edges. A single closed cycle around each vertex
+rejects joins that touch at just one point or edge.
 Ambiguous contacts, excessive fragmentation and invalid topology return
 control to the general kernel. Checks live in `ortho_csg` and `prism_csg`.
 
@@ -38,7 +41,8 @@ and `close_loops` (<= 64-edge fan closure) remain as safety nets for mismatches 
 by edge topology (e.g. a vertex landing inside another face away from an original edge).
 Stats are exposed through `CsgKernel.last_seam_stats()` (`shared_points`,
 `tri_point_links`, `topological_propagations`) and embedded in the fallback log under
-`seam`.
+`seam`. The planar paths clear these BVH-only counters. The tilted drill
+test exercises BVH propagation independently of the coaxial bore.
 
 ## Structured fallback log (VB-076)
 

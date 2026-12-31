@@ -46,7 +46,38 @@ class Outline {
 }
 fn outline() -> Outline { return new Outline {edges:List.New(),low:1e30,high:-1e30}; }
 class Span { a:int32; b:int32; left:int32; right:int32; }
-fn inside(op:string,a:bool,b:bool) -> bool {
+fn mask(a:bool,b:bool) -> int32 {
+    var result=0; if (a) { result=1; } if (b) { result+=2; } return result;
+}
+// Each oriented triangle contributes a directed arc to each vertex link.
+// A shared point between otherwise disjoint solids has multiple cycles.
+fn closed_links(m:C.Mesh) -> bool {
+    const links:Map<int64,int32> = Map.New();
+    const start:List<int32> = List.New(); const degree:List<int32> = List.New();
+    for i in 0..m.vcount() { start.Push(-1); degree.Push(0); }
+    const stride=m.vcount() as int64;
+    for t in 0..m.tcount() {
+        for j in 0..3 {
+            const a=m.tris.Get(t*3+j); const b=m.tris.Get(t*3+(j+1)%3); const c=m.tris.Get(t*3+(j+2)%3);
+            const key=a as int64*stride+b as int64;
+            if (links.Has(key)) { return false; }
+            links.Set(key,c); start.Set(a,b); degree.Set(a,degree.Get(a)+1);
+        }
+    }
+    for i in 0..m.vcount() {
+        var id=start.Get(i); if (degree.Get(i)<3) { return false; }
+        for j in 0..degree.Get(i) {
+            const key=i as int64*stride+id as int64;
+            if (!links.Has(key)) { return false; }
+            id=links.Get(key);
+            if ((id==start.Get(i))!=(j+1==degree.Get(i))) { return false; }
+        }
+    }
+    return true;
+}
+fn inside(op:string,profile:int32,depth:int32) -> bool {
+    const a=profile%2==1 && depth%2==1;
+    const b=profile>=2 && depth>=2;
     if (op=="intersect") { return a && b; }
     if (op=="cut") { return a && !b; }
     return a || b;
@@ -54,6 +85,7 @@ fn inside(op:string,a:bool,b:bool) -> bool {
 pub class Plan {
     mesh:C.Mesh; origin:C.V3; u:C.V3; v:C.V3; axis:C.V3; tol:float64;
     points:List<C.V3>; spans:List<Span>; lookup:Map<int64,int32>; rings:List<Loop>;
+    levels:List<float64>; vertices:Map<int64,int32>;
     fn point(x:float64,y:float64) -> int32 {
         for i in 0..self.points.Len() {
             const p=self.points.Get(i);
@@ -153,9 +185,7 @@ pub class Plan {
         }
         return true;
     }
-    fn contours(op:string,a:Outline,b:Outline) -> bool {
-        const next:List<int32> = List.New(); const used:List<bool> = List.New();
-        for i in 0..self.points.Len() { next.Push(-1); used.Push(false); }
+    fn classify(a:Outline,b:Outline) -> bool {
         for edge in self.spans {
             const p=self.points.Get(edge.a); const q=self.points.Get(edge.b);
             const mid=C.v3((p.x+q.x)*0.5,(p.y+q.y)*0.5,0);
@@ -169,7 +199,19 @@ pub class Plan {
                 const w=b.winding(mid,self.points); if (w<0 || w>1) { return false; }
                 bl=w==1; br=bl;
             }
-            const left=inside(op,al,bl); const right=inside(op,ar,br);
+            edge.left=mask(al,bl); edge.right=mask(ar,br);
+        }
+        return true;
+    }
+    // A cap exists only where solid occupancy changes across this plane.
+    // Opposite transitions on one plane need independent loop orientation.
+    fn contours(op:string,solid:int32,empty:int32) -> bool {
+        self.rings.Clear();
+        const next:List<int32> = List.New(); const used:List<bool> = List.New();
+        for i in 0..self.points.Len() { next.Push(-1); used.Push(false); }
+        for edge in self.spans {
+            const left=inside(op,edge.left,solid) && !inside(op,edge.left,empty);
+            const right=inside(op,edge.right,solid) && !inside(op,edge.right,empty);
             if (left==right) { continue; }
             var from=edge.a; var to=edge.b;
             if (right) { from=edge.b; to=edge.a; }
@@ -192,12 +234,16 @@ pub class Plan {
         }
         return true;
     }
-    fn vertex(p:C.V3,z:float64) {
+    fn vertex(id:int32,level:int32) -> int32 {
+        const key=level as int64*2048+id as int64;
+        if (self.vertices.Has(key)) { return self.vertices.Get(key); }
+        const p=self.points.Get(id); const z=self.levels.Get(level);
         const offset=C.vAdd(C.vMul(self.u,p.x),C.vMul(self.v,p.y));
         const q=C.vAdd(self.origin,C.vAdd(offset,C.vMul(self.axis,z)));
-        self.mesh.add_vert(q.x,q.y,q.z);
+        const index=self.mesh.add_vert(q.x,q.y,q.z);
+        self.vertices.Set(key,index); return index;
     }
-    fn emit(lo:float64,hi:float64,budget:int32) -> bool {
+    fn cap(level:int32,up:bool,budget:int32) -> bool {
         for r in self.rings {
             if (r.area>0) { continue; }
             var best=1e60;
@@ -221,24 +267,53 @@ pub class Plan {
             }
             const cap=Poly.triangulate(Poly.make_with_normal(r.points,holes,C.v3(0,0,1)),"cap",false);
             if (!cap.ok) { return false; }
-            const m=cap.mesh; const base=self.mesh.vcount(); const count=m.vcount();
-            if (self.mesh.tcount()+2*(count+m.tcount())>budget) { return false; }
-            for j in 0..count { self.vertex(m.pt(j),lo); }
-            for j in 0..count { self.vertex(m.pt(j),hi); }
+            const m=cap.mesh; const ids:List<int32> = List.New();
+            if (self.mesh.tcount()+m.tcount()>budget) { return false; }
+            for j in 0..m.vcount() {
+                const id=self.point(m.x.Get(j),m.y.Get(j));
+                ids.Push(self.vertex(id,level));
+            }
             for j in 0..m.tcount() {
-                const a=base+m.tris.Get(3*j); const b=base+m.tris.Get(3*j+1); const c=base+m.tris.Get(3*j+2);
-                self.mesh.add_tri(a,c,b); self.mesh.add_tri(a+count,b+count,c+count);
+                const a=ids.Get(m.tris.Get(3*j)); const b=ids.Get(m.tris.Get(3*j+1)); const c=ids.Get(m.tris.Get(3*j+2));
+                if (up) { self.mesh.add_tri(a,b,c); } else { self.mesh.add_tri(a,c,b); }
             }
-            var start=0;
-            for h in 0..holes.Len()+1 {
-                var length=r.points.Len(); if (h>0) { length=holes.Get(h-1).Len(); }
-                for j in 0..length {
-                    const a=base+start+j; const b=base+start+(j+1)%length;
-                    self.mesh.add_tri(a,b,b+count); self.mesh.add_tri(a,b+count,a+count);
-                }
-                start+=length;
+        }
+        return true;
+    }
+    fn level(z:float64) {
+        var i=0;
+        while (i<self.levels.Len()) {
+            const d=self.levels.Get(i)-z;
+            if (Math.Abs(d)<=self.tol) { return; }
+            if (d>0) { break; }
+            i+=1;
+        }
+        self.levels.Insert(i,z);
+    }
+    fn slabs(op:string,p:Outline,q:Outline,budget:int32) -> bool {
+        self.levels.Clear(); self.vertices=Map.New();
+        self.level(p.low); self.level(p.high); self.level(q.low); self.level(q.high);
+        var below=0;
+        for i in 0..self.levels.Len() {
+            var above=0;
+            if (i+1<self.levels.Len()) {
+                const z=(self.levels.Get(i)+self.levels.Get(i+1))*0.5;
+                above=mask(z>p.low && z<p.high,z>q.low && z<q.high);
             }
-            if (start!=count) { return false; }
+            if (below!=0 && (!self.contours(op,below,above) || !self.cap(i,true,budget))) { return false; }
+            if (above!=0 && (!self.contours(op,above,below) || !self.cap(i,false,budget))) { return false; }
+            below=above;
+            if (above==0) { continue; }
+            for e in self.spans {
+                const left=inside(op,e.left,above); const right=inside(op,e.right,above);
+                if (left==right) { continue; }
+                var from=e.a; var to=e.b;
+                if (right) { from=e.b; to=e.a; }
+                const a=self.vertex(from,i); const b=self.vertex(to,i);
+                const c=self.vertex(to,i+1); const d=self.vertex(from,i+1);
+                self.mesh.add_tri(a,b,c); self.mesh.add_tri(a,c,d);
+                if (self.mesh.tcount()>budget) { return false; }
+            }
         }
         return true;
     }
@@ -250,15 +325,9 @@ pub class Plan {
         const p=self.extract(a); if (p.edges.Len()==0) { return false; }
         const q=self.extract(b); if (q.edges.Len()==0) { return false; }
         if (!p.simple(self.points,self.tol) || !q.simple(self.points,self.tol)) { return false; }
-        var low=p.low; var high=p.high;
-        if (op=="intersect") {
-            low=Math.Max(low,q.low); high=Math.Min(high,q.high);
-            if (high<=low+self.tol) { return true; }
-        } else if (op=="cut") {
-            if (q.low>low+self.tol || q.high<high-self.tol) { return false; }
-        } else if (op!="union" || Math.Abs(q.low-low)>self.tol || Math.Abs(q.high-high)>self.tol) { return false; }
-        if (!self.cross_edges(p,q) || !self.split(p,false) || !self.split(q,true) || !self.contours(op,p,q)) { return false; }
-        return self.emit(low,high,budget);
+        if (op!="intersect" && op!="cut" && op!="union") { return false; }
+        if (!self.cross_edges(p,q) || !self.split(p,false) || !self.split(q,true) || !self.classify(p,q)) { return false; }
+        return self.slabs(op,p,q,budget) && closed_links(self.mesh);
     }
     pub fn build(op:string,a:C.Mesh,b:C.Mesh,budget:int32) -> bool {
         if (a.tcount()<4 || b.tcount()<4 || a.vcount()+b.vcount()>4096) { return false; }
@@ -284,5 +353,5 @@ pub class Plan {
 }
 pub fn plan() -> Plan {
     return new Plan {mesh:C.new_mesh(""),origin:C.v3(0,0,0),axis:C.v3(0,0,1),u:C.v3(1,0,0),v:C.v3(0,1,0),
-        tol:1e-10,points:List.New(),spans:List.New(),lookup:Map.New(),rings:List.New()};
+        tol:1e-10,points:List.New(),spans:List.New(),lookup:Map.New(),rings:List.New(),vertices:Map.New(),levels:List.New()};
 }
