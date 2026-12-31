@@ -29,6 +29,34 @@ export an actor. The source scene and binding must still match the open revision
 The graph and baked scene are independent files. Save the graph to retain its
 editable links. The preview has the [same limits as baking](#bake-an-editable-take).
 
+## Holding articulated equipment
+
+Add a second actor for a rigged tool. Use its root joint as the target of a
+**Parent** row and the holder’s hand as the source. In this example the
+[compass](../examples/characters/astrolabe.vproject) uses millimetres. The
+offset places the suspension bow at the hand joint when the case has no
+local rotation. Copy the [lid and pointer tracks](../examples/characters/astrolabe.timeline.json)
+into the equipment actor on the same three-second, 24 fps clock.
+
+```json
+{"schema":"vbuilder.scene-constraints/1","constraints":[
+  {"id":"carry","type":"parent","source":"pilot","bone":"right_hand",
+   "target":"compass","target_bone":"case","offset":[0,66,-2]}
+]}
+```
+
+After each edit, descendant bones inherit the parent's rigid transform.
+The solver preserves animated local motion through intermediate joints.
+Earlier world-space edits pin only the channels they wrote. Later rows,
+attached props and following cameras read the updated pose. A constraint
+driving a parent from its own descendant or attached prop can introduce a
+cycle. The editor rejects that dependency before preview.
+
+For a handoff, set disjoint frame windows on two Parent rows. Check the
+handoff frames before baking. The solver does not align the two hands
+automatically. Bake the scene and export its cast to embed the solved
+motion in each actor GLB.
+
 ## Scalar connections
 
 Choose **Connect**. Set the source and target nodes, then enter one input and one
@@ -101,7 +129,8 @@ Channel tokens are single channels (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`, `sx`,
 is rotated by the source Euler XYZ frame for `copy_transform`, `follow` and
 `aim`. `copy_transform` in `space: "local"` composes the copied transform with
 the target object's parent root transform; `parent` composes the target's
-authored base transform under the source transform. `aim`/`follow.aim` build a
+authored base transform under the source transform. Both operations compose
+the rotation matrices before converting back to XYZ channels. `aim`/`follow.aim` build a
 shortest-arc rigid basis that maps `forward` onto the direction to the aim
 point while aligning its up axis with `up`; Euler XYZ degrees are recovered
 with `PoseMath.euler`.

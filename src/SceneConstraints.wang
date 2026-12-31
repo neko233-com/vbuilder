@@ -5,6 +5,7 @@ import "Timeline.wang" as timeline;
 import "Core.wang" as core;
 import "EditJson.wang" as j;
 import "Rig.wang" as rig;
+import "Binding.wang" as binding;
 import "CastProjects.wang" as cast;
 import "Anim.wang" as anim;
 import "PoseMath.wang" as pose;
@@ -44,6 +45,10 @@ pub class NodeState {
     key:string; obj:string; bone:string; attributes:json; intensity:float64;
     pos:core.V3; rot:core.V3; scale:core.V3;
     forward:core.V3; target:core.V3; has_aim:bool;
+
+    fn matrix() -> List<float64> {
+        return rig.mat_rot_t(self.rot.x,self.rot.y,self.rot.z,self.pos);
+    }
 
     pub fn copy() -> NodeState {
         const attrs=Json.Object();
@@ -209,7 +214,19 @@ fn read_channels(c:Constraint) -> List<string> {
         const base=pos_channels();
         for i in 0..base.Len() { out.Push(base.Get(i)); }
     }
+    if (core.vLen(c.offset)>0 && (c.kind=="copy_transform" || c.kind=="follow" || c.kind=="aim")) {
+        for ch in rot_channels() { if (!out.Contains(ch)) { out.Push(ch); } }
+    }
     return out;
+}
+
+// The object and its first joint expose the same three translation channels.
+fn dependency_key(mt:timeline.MultiTake,key:string,ch:string) -> string {
+    if (ch.StartsWith("t") && key.Contains("::")) {
+        const o=mt.objects.Get(mt.index_of(key_obj(key)));
+        if (key==node_key(o.id,o.rig.bones.Get(0).name)) { return o.id+":"+ch; }
+    }
+    return key+":"+ch;
 }
 
 fn resolve_node(mt:timeline.MultiTake,obj:string,bone:string,tag:string) -> string {
@@ -397,19 +414,30 @@ class Graph {
     }
 
     // Channel-level dependency cycle detection in deterministic declared order.
-    fn cycles() -> json {
+    fn cycles(mt:timeline.MultiTake) -> json {
         const dep=new DepGraph { nodes:List.New(), adj:List.New() };
         for ci in 0..self.constraints.Len() {
             const c=self.constraints.Get(ci);
             if (c.source=="") { continue; }
             for wi in 0..c.channels.Len() {
-                const from=c.target+":"+c.channels.Get(wi);
+                const from=dependency_key(mt,c.target,c.channels.Get(wi));
                 for ri in 0..c.reads_list.Len() {
-                    const to=c.source+":"+c.reads_list.Get(ri);
-                    const fi=dep.ensure(from);
-                    dep.ensure(to);
-                    if (!dep.adj.Get(fi).Contains(to)) { dep.adj.Get(fi).Push(to); }
+                    const to=dependency_key(mt,c.source,c.reads_list.Get(ri));
+                    dep.edge(from,to);
                 }
+            }
+        }
+        // A channel read from a posed child depends on the written world
+        // channels above it, even through bones omitted from the graph.
+        for c in self.constraints {
+            if (c.source=="") { continue; }
+            const o=mt.objects.Get(mt.index_of(key_obj(c.source)));
+            if (o.kind=="actor" && c.source!=o.id) {
+                const name=c.source.Substr(o.id.Len()+2,c.source.Len()-o.id.Len()-2);
+                dep.inherit(mt,c,o.id,name,false,true);
+            }
+            for seg in o.attachments {
+                if (c.from<=seg.end && c.to>=seg.start) { dep.inherit(mt,c,seg.actor,seg.bone,true,seg.inherit_rotation); }
             }
         }
         return dep.find_cycles();
@@ -460,6 +488,28 @@ class Graph {
 class DepGraph {
     nodes:List<string>; adj:List<List<string>>;
 
+    fn edge(a:string,b:string) {
+        const ix=self.ensure(a); self.ensure(b);
+        if (!self.adj.Get(ix).Contains(b)) { self.adj.Get(ix).Push(b); }
+    }
+    fn inherit(mt:timeline.MultiTake,c:Constraint,actor:string,bone:string,socket:bool,rotate:bool) {
+        const r=mt.objects.Get(mt.index_of(actor)).rig;
+        var p=r.index_of(bone);
+        if (!socket) { p=r.bones.Get(p).parent; }
+        while (p>=0) {
+            const key=node_key(actor,r.bones.Get(p).name);
+            for ch in c.reads_list {
+                if (!ch.StartsWith("t") && !(rotate && ch.StartsWith("r"))) { continue; }
+                const from=dependency_key(mt,c.source,ch);
+                for axis in local_channels() {
+                    if (axis!=ch && !axis.StartsWith("r")) { continue; }
+                    const dest=dependency_key(mt,key,axis);
+                    if (self.nodes.Contains(dest)) { self.edge(from,dest); }
+                }
+            }
+            p=r.bones.Get(p).parent;
+        }
+    }
     fn ensure(key:string) -> int32 {
         const ix=find_string(self.nodes,key);
         if (ix>=0) { return ix; }
@@ -569,9 +619,93 @@ fn basis_euler(target_pos:core.V3,aim_point:core.V3,local_fwd:core.V3,world_up:c
     return out;
 }
 
+// Only referenced joints appear in a report. Preserve the sampled relation
+// through all omitted ancestors, including animated intermediate joints.
+class Inheritance {
+    parent:int32; relative:List<float64>; held:List<string>;
+    fn follow(dst:NodeState,world:List<float64>) {
+        const next=dst.copy();
+        next.pos.set(world.Get(12),world.Get(13),world.Get(14));
+        pose.euler(world,next.rot);
+        for ch in local_channels() {
+            if (!self.held.Contains(ch)) { dst.set_channel(ch,next.channel(ch)); }
+        }
+    }
+}
+
 class EvalState {
     error:string;
     nodes:List<NodeState>; base:List<NodeState>;
+    links:List<Inheritance>;
+
+    fn prepare(mt:timeline.MultiTake) {
+        for n in self.nodes {
+            const link=new Inheritance {parent: -1,relative:List.New(),held:List.New()};
+            if (n.bone!="") {
+                const r=mt.objects.Get(mt.index_of(n.obj)).rig;
+                var p=r.bones.Get(r.index_of(n.bone)).parent;
+                while (p>=0) {
+                    link.parent=find_node(self.nodes,node_key(n.obj,r.bones.Get(p).name));
+                    if (link.parent>=0) { break; }
+                    p=r.bones.Get(p).parent;
+                }
+                if (link.parent<0) { link.parent=find_node(self.nodes,n.obj); }
+                link.relative=rig.mat_mul(binding.mat_inv4(self.base.Get(link.parent).matrix()),n.matrix());
+            }
+            self.links.Push(link);
+        }
+    }
+    fn update(c:Constraint,mt:timeline.MultiTake,frame:int32) {
+        if (frame<c.from || frame>c.to || c.weight==0) { return; }
+        const ix=find_node(self.nodes,c.target); if (ix<0) { return; }
+        const held=self.links.Get(ix).held;
+        var moves=false;
+        for ch in c.channels {
+            if (local_channels().Contains(ch)) {
+                moves=true; if (!held.Contains(ch)) { held.Push(ch); }
+            }
+        }
+        if (!moves) { return; }
+        const n=self.nodes.Get(ix);
+        const actor=mt.objects.Get(mt.index_of(n.obj));
+        if (actor.kind!="actor") { return; }
+        const oi=find_node(self.nodes,n.obj);
+        if (n.bone==actor.rig.bones.Get(0).name) {
+            // The object exposes root translation. Refuse two inconsistent
+            // authored values instead of silently dropping one at bake time.
+            for ch in pos_channels() {
+                if (!held.Contains(ch)) { continue; }
+                if (self.links.Get(oi).held.Contains(ch) &&
+                    Math.Abs(self.nodes.Get(oi).channel(ch)-n.channel(ch))>1e-7) {
+                    self.error="actor and root joint positions disagree"; return;
+                }
+                self.nodes.Get(oi).set_channel(ch,n.channel(ch));
+            }
+        }
+        for i in oi+1..self.nodes.Len() {
+            const child=self.nodes.Get(i); if (child.obj!=n.obj) { break; }
+            const link=self.links.Get(i);
+            if (ix==oi && child.bone==actor.rig.bones.Get(0).name) {
+                for ch in pos_channels() {
+                    if (held.Contains(ch) && link.held.Contains(ch) && Math.Abs(n.channel(ch)-child.channel(ch))>1e-7) {
+                        self.error="actor and root joint positions disagree"; return;
+                    }
+                }
+            }
+            // Rig order is parent first. World channels already pinned by an
+            // earlier row remain fixed, including partial position masks.
+            if (i!=ix) { link.follow(child,rig.mat_mul(self.nodes.Get(link.parent).matrix(),link.relative)); }
+        }
+        for prop in mt.objects {
+            for seg in prop.attachments {
+                if (seg.actor!=n.obj || frame<seg.start || frame>seg.end) { continue; }
+                const bi=find_node(self.nodes,node_key(n.obj,seg.bone)); if (bi<0) { continue; }
+                const pi=find_node(self.nodes,prop.id);
+                const tr=timeline.socket_state(seg,prop.transform.sample(frame),self.nodes.Get(bi).matrix());
+                self.links.Get(pi).follow(self.nodes.Get(pi),rig.mat_rot_t(tr.rot.x,tr.rot.y,tr.rot.z,tr.pos));
+            }
+        }
+    }
 
     // Apply one constraint to the live node state. Earlier constraints' results
     // are visible to later ones, so declared order defines chain resolution.
@@ -632,7 +766,7 @@ class EvalState {
                 if (parent_id!="" && parent_id!=c.target) {
                     const pn=read_node(self.nodes,parent_id);
                     desired_pos=core.vAdd(pn.pos,rot_vec(core.vAdd(src.pos,off),pn.rot.x,pn.rot.y,pn.rot.z));
-                    desired_rot=core.v3(pn.rot.x+src.rot.x,pn.rot.y+src.rot.y,pn.rot.z+src.rot.z);
+                    pose.euler(rig.mat_mul(pn.matrix(),src.matrix()),desired_rot);
                     desired_scale=core.v3(pn.scale.x*src.scale.x,pn.scale.y*src.scale.y,pn.scale.z*src.scale.z);
                 }
             }
@@ -650,7 +784,7 @@ class EvalState {
         } else if (c.kind=="parent") {
             const local_pos=core.vAdd(base_t.pos,c.offset);
             desired_pos=core.vAdd(src.pos,rot_vec(local_pos,src.rot.x,src.rot.y,src.rot.z));
-            desired_rot=core.v3(src.rot.x+base_t.rot.x,src.rot.y+base_t.rot.y,src.rot.z+base_t.rot.z);
+            pose.euler(rig.mat_mul(src.matrix(),base_t.matrix()),desired_rot);
             desired_scale=core.v3(src.scale.x*base_t.scale.x,src.scale.y*base_t.scale.y,src.scale.z*base_t.scale.z);
         }
 
@@ -762,10 +896,13 @@ fn frame_report(mt:timeline.MultiTake,graph:Graph,referenced:List<string>,frame:
             }
         }
     }
-    const state=new EvalState { error:"",nodes:nodes, base:base };
+    const state=new EvalState { error:"",nodes:nodes, base:base,links:List.New() };
+    state.prepare(mt);
     var frame_residual=0.0;
     for i in 0..graph.constraints.Len() {
-        const r=state.apply(graph.constraints.Get(i),mt,frame);
+        const link=graph.constraints.Get(i);
+        const r=state.apply(link,mt,frame);
+        if (state.error=="") { state.update(link,mt,frame); }
         if (state.error!="") { const bad=Json.Object(); Json.Set(bad,"error",Json.FromString(state.error)); return bad; }
         frame_residual=Math.Max(frame_residual,r);
     }
@@ -818,7 +955,7 @@ pub fn evaluate(mt:timeline.MultiTake,graph:json,from:int32,to:int32,step:int32)
     const parsed=new Graph { constraints:List.New() };
     const perr=parsed.parse(graph,mt);
     if (perr!="") { fail(out,perr); return out; }
-    const cycles=parsed.cycles();
+    const cycles=parsed.cycles(mt);
     if (Json.Len(cycles)>0) {
         Json.Set(out,"cycles",cycles);
         fail(out,"constraint cycle detected"); return out;
@@ -839,6 +976,10 @@ pub fn evaluate(mt:timeline.MultiTake,graph:json,from:int32,to:int32,step:int32)
     if (Json.Len(conflicts)>0) { fail(out,"constraint channel conflict"); return out; }
     const referenced=parsed.referenced();
     for o in mt.objects {
+        for seg in o.attachments {
+            const key=node_key(seg.actor,seg.bone);
+            if (!referenced.Contains(key)) { referenced.Push(key); }
+        }
         if (o.camera.has_follow) {
             const key=node_key(o.camera.follow.actor,o.camera.follow.bone);
             if (!referenced.Contains(key)) { referenced.Push(key); }
