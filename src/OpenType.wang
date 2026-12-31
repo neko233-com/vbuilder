@@ -1,0 +1,261 @@
+// Bounded OpenType reader for the default TrueType outline at design size.
+// No hinting VM, bytecode, font installation or host font service is used.
+// See https://learn.microsoft.com/en-us/typography/opentype/spec/glyf
+import "MovieFile.wang" as media;
+import "Core.wang" as c;
+
+fn flag(bits:int32,bit:int32) -> bool { return (bits/bit)%2==1; }
+fn u16(b:bytes,i:int32) -> int32 { return (b[i] as int32)*256+b[i+1] as int32; }
+fn i16(b:bytes,i:int32) -> int32 {
+    const n=u16(b,i); if (n>32767) { return n-65536; } return n;
+}
+// Used only for offsets, lengths and Unicode scalars. Reject upper bits
+// before additions so all bounds arithmetic fits a signed int32.
+fn offset(b:bytes,i:int32) -> int32 {
+    const n=u16(b,i); if (n>4096) { return -1; }
+    return n*65536+u16(b,i+2);
+}
+fn tag(b:bytes,i:int32) -> string { return b.Slice(i,i+4).AsString(); }
+
+pub fn scalars(text:string) -> List<int32> {
+    const bytes_in=text.AsBytes(); const result:List<int32> = List.New();
+    var i=0;
+    while (i<bytes_in.Len()) {
+        var code=bytes_in[i] as int32; i+=1; var n=0; var min=0;
+        if (code>=240 && code<=244) { code=code%8; n=3; min=65536; }
+        else if (code>=224 && code<240) { code=code%16; n=2; min=2048; }
+        else if (code>=194 && code<224) { code=code%32; n=1; min=128; }
+        else if (code>=128 || code<32) { return List.New(); }
+        if (i+n>bytes_in.Len()) { return List.New(); }
+        for k in 0..n {
+            const v=bytes_in[i] as int32; i+=1;
+            if (v<128 || v>=192) { return List.New(); }
+            code=code*64+v-128;
+        }
+        if (code<min || code>1114111 || (code>=55296 && code<=57343)) { return List.New(); }
+        result.Push(code);
+    }
+    return result;
+}
+
+pub class Outline {
+    pts:List<c.V3>; on:List<bool>; ends:List<int32>; components:int32;
+    fn component() { self.components+=1; }
+    fn simple(b:bytes,pos:int32,end:int32,loops:int32) -> string {
+        if (loops==0) { return ""; }
+        if (loops>128 || loops+self.ends.Len()>128 || pos+2*loops+2>end) { return "invalid contour count"; }
+        const base=self.pts.Len(); var n=0; var at=pos;
+        for i in 0..loops {
+            const last=u16(b,at); at+=2;
+            if (last<n || last+base>=4096) { return "invalid contour endpoint"; }
+            n=last+1; self.ends.Push(base+last);
+        }
+        at+=2+u16(b,at);
+        const flags:List<int32> = List.New();
+        while (flags.Len()<n) {
+            if (at>=end) { return "truncated point flag"; }
+            const f=b[at] as int32; at+=1; var copies=1;
+            if (flag(f,8)) {
+                if (at>=end) { return "truncated flag repeat"; }
+                copies+=b[at] as int32; at+=1;
+            }
+            if (flags.Len()+copies>n) { return "invalid flag repeat"; }
+            for k in 0..copies { flags.Push(f); self.on.Push(flag(f,1)); }
+        }
+        for axis in 0..2 {
+            var short=2; var same=16; var x=0;
+            if (axis==1) { short=4; same=32; }
+            for i in 0..n {
+                const f=flags.Get(i); var delta=0;
+                if (flag(f,short)) {
+                    if (at>=end) { return "truncated short coordinate"; }
+                    delta=b[at] as int32; at+=1;
+                    if (!flag(f,same)) { delta= -delta; }
+                } else if (!flag(f,same)) {
+                    if (at+2>end) { return "truncated coordinate"; }
+                    delta=i16(b,at); at+=2;
+                }
+                x+=delta;
+                if (x< -32768 || x>32767) { return "coordinate overflow"; }
+                if (axis==0) { self.pts.Push(c.v3(x as float64,0,0)); }
+                else { self.pts.Get(base+i).y=x as float64; }
+            }
+        }
+        return "";
+    }
+    fn transform(first:int32,base:int32,flags:int32,a:int32,b:int32,m:List<float64>) -> string {
+        var dx=a as float64; var dy=b as float64;
+        for i in first..self.pts.Len() {
+            const p=self.pts.Get(i);
+            const x=p.x*m.Get(0)+p.y*m.Get(2); const y=p.x*m.Get(1)+p.y*m.Get(3);
+            p.x=x; p.y=y;
+        }
+        if (!flag(flags,2)) {
+            if (a<0 || b<0 || a+base>=first || b+first>=self.pts.Len()) { return "invalid component anchor"; }
+            const delta=c.vSub(self.pts.Get(base+a),self.pts.Get(first+b)); dx=delta.x; dy=delta.y;
+        } else if (flag(flags,2048)) {
+            if (flag(flags,4096)) { return "conflicting component offset flags"; }
+            const x=dx*m.Get(0)+dy*m.Get(2); dy=dx*m.Get(1)+dy*m.Get(3); dx=x;
+        }
+        for i in first..self.pts.Len() {
+            const p=self.pts.Get(i); p.x+=dx; p.y+=dy;
+            if (Math.Abs(p.x)>100000 || Math.Abs(p.y)>100000) { return "composite glyph overflow"; }
+        }
+        return "";
+    }
+}
+
+pub fn outline() -> Outline {
+    return new Outline {pts:List.New(),on:List.New(),ends:List.New(),components:0};
+}
+
+pub class Font {
+    data:bytes; hash:string; em:int32; glyphs:int32; metrics:int32; long_offsets:bool;
+    tables:Map<string,int32>; sizes:Map<string,int32>; map:int32; map_end:int32; groups:int32;
+    pub fn open(path:string,expected:string,face:int32) -> string {
+        const lower=path.ToLower();
+        if (!lower.EndsWith(".ttf") && !lower.EndsWith(".ttc") && !lower.EndsWith(".otf")) { return "expected a .ttf, .ttc or .otf font"; }
+        const file=media.stream();
+        if (!file.open(path,false)) { return "cannot open font"; }
+        if (file.size<12 || file.size>67108864) { file.close(); return "expected a font up to 64 MiB"; }
+        self.hash=file.digest();
+        if (self.hash.Len()!=64 || self.hash!=expected.ToLower()) { file.close(); return "font SHA256 mismatch"; }
+        const size=file.size as int32;
+        self.data=file.read_at(0,size); file.close();
+        if (self.data.Len()!=size) { return "truncated font"; }
+        return self.parse(face);
+    }
+    fn has(key:string,need:int32) -> bool { return self.sizes.Has(key) && self.sizes.Get(key)>=need; }
+    pub fn parse(face:int32) -> string {
+        const n=self.data.Len() as int32;
+        if (n<12 || n>67108864 || face<0 || face>=256) { return "invalid font size or face"; }
+        var dir=0;
+        if (tag(self.data,0)=="ttcf") {
+            const count=offset(self.data,8);
+            if (face>=count || count>256 || n<12+count*4) { return "invalid collection face"; }
+            dir=offset(self.data,12+4*face);
+            if (dir<0 || dir>n-12) { return "invalid collection directory"; }
+        } else if (face!=0) { return "face must be zero for standalone fonts"; }
+        if (offset(self.data,dir)!=65536 && tag(self.data,dir)!="true") { return "expected TrueType glyf outlines"; }
+        const count=u16(self.data,dir+4);
+        if (count<7 || count>512 || dir+12+16*count>n) { return "invalid table directory"; }
+        for k in 0..count {
+            const p=dir+12+16*k; const name=tag(self.data,p);
+            const start=offset(self.data,p+8); const size=offset(self.data,p+12);
+            if (start<0 || size<0 || start+size>n || self.tables.Has(name)) { return "invalid font table"; }
+            self.tables.Set(name,start); self.sizes.Set(name,size);
+        }
+        if (!self.has("head",54) || !self.has("hhea",36) || !self.has("maxp",6) || !self.has("cmap",4) || !self.has("glyf",1)) {
+            return "missing required TrueType tables";
+        }
+        const head=self.tables.Get("head");
+        self.em=u16(self.data,head+18); const fmt=u16(self.data,head+50);
+        self.long_offsets=fmt==1;
+        self.glyphs=u16(self.data,self.tables.Get("maxp")+4); self.metrics=u16(self.data,self.tables.Get("hhea")+34);
+        if (self.em<16 || self.em>16384 || fmt>1 || self.glyphs<1 || self.metrics<1 || self.metrics>self.glyphs ||
+            !self.has("hmtx",self.metrics*2+self.glyphs*2) || !self.has("loca",(self.glyphs+1)*2*(1+fmt))) {
+            return "invalid font metrics or location table";
+        }
+        const base=self.tables.Get("cmap"); const size=self.sizes.Get("cmap"); const entries=u16(self.data,base+2);
+        if (entries>256 || 4+8*entries>size) { return "invalid cmap"; }
+        var best=0;
+        for i in 0..entries {
+            const r=base+4+8*i; const platform=u16(self.data,r); const enc=u16(self.data,r+2);
+            if (platform!=0 && !(platform==3 && (enc==1 || enc==10))) { continue; }
+            const sub=offset(self.data,r+4); if (sub<0 || sub+16>size) { continue; }
+            const p=base+sub; const kind=u16(self.data,p);
+            if (kind<=best || (kind!=4 && kind!=12)) { continue; }
+            var len=u16(self.data,p+2); var groups=u16(self.data,p+6)/2;
+            if (kind==12) {
+                len=offset(self.data,p+4); groups=offset(self.data,p+12);
+                if (groups<1 || groups>1114112 || len<16+12*groups) { continue; }
+            } else if (groups<1 || u16(self.data,p+6)%2!=0 || len<16+8*groups) { continue; }
+            if (sub+len>size) { continue; }
+            best=kind; self.map=p; self.map_end=p+len; self.groups=groups;
+        }
+        if (best==0) { return "missing Unicode cmap format 4 or 12"; }
+        return "";
+    }
+    pub fn lookup(code:int32) -> int32 {
+        var lo=0; var hi=self.groups; const m=self.map;
+        if (u16(self.data,m)==12) {
+            while (lo<hi) {
+                const mid=(lo+hi)/2; const p=m+16+12*mid;
+                const first=offset(self.data,p); const last=offset(self.data,p+4);
+                if (first<0 || last<first) { return 0; }
+                if (code<first) { hi=mid; }
+                else if (code>last) { lo=mid+1; }
+                else { const g=offset(self.data,p+8); if (g<0) { return 0; } return g+code-first; }
+            }
+            return 0;
+        }
+        if (code>=65535) { return 0; }
+        while (lo<hi) {
+            const mid=(lo+hi)/2;
+            if (u16(self.data,m+14+mid*2)<code) { lo=mid+1; } else { hi=mid; }
+        }
+        if (lo==self.groups) { return 0; }
+        const first_at=m+16+2*self.groups+lo*2; const first=u16(self.data,first_at);
+        if (code<first) { return 0; }
+        const delta=u16(self.data,first_at+2*self.groups); const slot=first_at+4*self.groups;
+        const span=u16(self.data,slot); if (span==0) { return (code+delta)%65536; }
+        const address=slot+span+2*(code-first);
+        if (span%2!=0 || address+2>self.map_end) { return 0; }
+        const g=u16(self.data,address); if (g==0) { return 0; }
+        return (g+delta)%65536;
+    }
+    pub fn advance(id:int32) -> int32 {
+        var k=id; if (k>=self.metrics) { k=self.metrics-1; }
+        return u16(self.data,self.tables.Get("hmtx")+4*k);
+    }
+    fn location(id:int32) -> int32 {
+        const start=self.tables.Get("loca");
+        if (self.long_offsets) { return offset(self.data,start+id*4); }
+        return 2*u16(self.data,start+id*2);
+    }
+    pub fn draw(id:int32,out:Outline,depth:int32) -> string {
+        if (id<0 || id>=self.glyphs || depth>10 || out.components>=64) { return "invalid glyph or excessive composite depth"; }
+        out.component();
+        const a=self.location(id); const b=self.location(id+1);
+        if (a<0 || b<a || b>self.sizes.Get("glyf")) { return "invalid glyph length"; }
+        if (a==b) { return ""; }
+        const start=self.tables.Get("glyf")+a; const end=self.tables.Get("glyf")+b;
+        if (start+10>end) { return "truncated glyph header"; }
+        const loops=i16(self.data,start);
+        if (loops>=0) { return out.simple(self.data,start+10,end,loops); }
+        var pos=start+10; const base=out.pts.Len(); var more=true; var instructions=false;
+        while (more) {
+            if (pos+6>end) { return "truncated component"; }
+            const f=u16(self.data,pos); const child=u16(self.data,pos+2); pos+=4;
+            more=flag(f,32); if (flag(f,256)) { instructions=true; }
+            var x=0; var y=0;
+            if (flag(f,1)) {
+                if (pos+4>end) { return "truncated word arguments"; }
+                x=u16(self.data,pos); y=u16(self.data,pos+2); pos+=4;
+                if (flag(f,2)) { if (x>32767) { x-=65536; } if (y>32767) { y-=65536; } }
+            } else {
+                x=self.data[pos] as int32; y=self.data[pos+1] as int32; pos+=2;
+                if (flag(f,2)) { if (x>127) { x-=256; } if (y>127) { y-=256; } }
+            }
+            var n=0; if (flag(f,8)) { n+=1; } if (flag(f,64)) { n+=2; } if (flag(f,128)) { n+=4; }
+            if (n==3 || n>4 || pos+2*n>end) { return "invalid component matrix"; }
+            const matrix:List<float64> = [1.0,0.0,0.0,1.0];
+            for k in 0..n {
+                const value=i16(self.data,pos) as float64/16384.0; pos+=2;
+                if (n==1) { matrix.Set(0,value); matrix.Set(3,value); }
+                else if (n==2) { matrix.Set(3*k,value); }
+                else { matrix.Set(k,value); }
+            }
+            const first=out.pts.Len();
+            const err=self.draw(child,out,depth+1); if (err!="") { return err; }
+            const why=out.transform(first,base,f,x,y,matrix); if (why!="") { return why; }
+        }
+        if (instructions && (pos+2>end || pos+2+u16(self.data,pos)>end)) { return "truncated composite hints"; }
+        return "";
+    }
+}
+
+pub fn font() -> Font {
+    return new Font {data:Bytes.New(0),hash:"",em:0,glyphs:0,metrics:0,long_offsets:false,
+        tables:Map.New(),sizes:Map.New(),map:0,map_end:0,groups:0};
+}
