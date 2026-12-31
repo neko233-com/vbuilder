@@ -256,7 +256,26 @@ try {
             $metrics.silhouette_iou -lt 0.98 -or $metrics.submitted_vertices -ne $metrics.triangles*3) {
             throw 'Incomplete Metal player readback.'
         }
-        Write-EngineEvidence @proof -Runtime -Backend 'metal' -Frame 'frame.png' -Reason 'BlackEngine MetalPages offscreen first frame with engine CPU skinning and the player geometry layout.'
+        foreach ($key in 'walk_readbacks','guard_readbacks') {
+            $rows=$metrics[$key]
+            $walk=$key -eq 'walk_readbacks'
+            $count=if ($walk) { 17 } else { 7 }
+            $vertices=if ($walk) { 4980 } else { 288 }
+            $unique=if ($walk) { 16 } else { 7 }
+            if ($rows.Count -ne $count) { throw "Missing Metal pose for $key." }
+            $hashesSeen=[Collections.Generic.HashSet[string]]::new()
+            foreach ($row in $rows) {
+                if ($row.vertices -ne $vertices -or $row.covered -le 10000 -or $row.covered -gt 614400 -or
+                    !($row.iou -ge 0.98 -and $row.iou -le 1) -or $row.rgba_sha256 -cnotmatch '^[a-f0-9]{64}$') {
+                    throw "Invalid Metal pose readback for $key."
+                }
+                [void]$hashesSeen.Add($row.rgba_sha256)
+            }
+            if ($hashesSeen.Count -ne $unique -or ($walk -and $rows[0].rgba_sha256 -cne $rows[-1].rgba_sha256)) {
+                throw "Unexpected repeated poses or broken loop in $key."
+            }
+        }
+        Write-EngineEvidence @proof -Runtime -Backend 'metal' -Frame 'frame.png' -Reason 'BlackEngine MetalPages rendered 17 walk keys and seven bracer morph samples offscreen with engine CPU skinning.'
     } elseif ($metrics.runtime -eq $true) {
         Write-EngineEvidence @proof -Runtime -Backend 'vulkan' -Frame 'frame.png' -Reason 'BlackEngine Vulkan offscreen scene, CPU skinning; first-frame coverage only, not final PBR or interactive playback.'
     } else {

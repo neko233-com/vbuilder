@@ -97,7 +97,7 @@ pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixtur
 
 `-OnlyEngine` 可选 `all`（默认）、`blackengine`、`unity`、`unreal`。脚本在 `build/engine/<run>/<engine>/` 从 `examples/characters/human_180.vbuilder` 重新烘焙 `walk`，不接受旧资产或旧帧。可用 `-Binary`、`-WangExe`、`-BlackEngineRoot`、`-UnityRoot`、`-UnrealRoot` 指定本机工具或引擎。单适配器超时 `-TimeoutSec` 默认 360 秒。
 
-- **BlackEngine** 从相邻仓库只读暂存 wang-gltf、Skin 和 Pipeline。纯 AOT 消费 GLB，检查关节、材质、根键路径、事件字段、CPU 蒙皮和正交参考。macOS 将引擎求值后的顶点写入 BE2 布局，使用播放器的 `MetalPages`、深度附件和锁定的 wang-gui Metal 场景，等待命令完成后读取 BGRA 像素。Windows 使用 Vulkan `GpuScene.SceneFrame` 和深度补偿绘制流，得到黑底平面基色。两条路径各自与相同的独立参考比较。首帧结果只覆盖该场景和视角。
+- **BlackEngine** 从相邻仓库只读暂存 wang-gltf、Skin 和 Pipeline。纯 AOT 消费 GLB，检查关节、材质、根键路径、事件字段、CPU 蒙皮和正交参考。macOS 将引擎求值后的顶点写入 BE2 布局，使用播放器的 `MetalPages`、深度附件和锁定的 wang-gui Metal 场景，等待命令完成后读取 BGRA 像素。Windows 使用 Vulkan `GpuScene.SceneFrame` 和深度补偿绘制流，得到黑底平面基色。两条路径都用独立参考检查首帧。macOS 还复用同一离屏目标，逐帧比较 17 个走路姿势和 7 个护臂变形姿势的引擎 CPU 与 Metal 轮廓，检查闭环、帧摘要和提交顶点数。
 - **Unity**：隔离工程用 Editor ModelImporter 导入 FBX，支持旧版 Library/Artifacts + binary2text 和新版 DataStore；后者仅有日志与 ImportResultID 不能排除空模型，须通过 Pipeline 读取实际资产。默认只导入；`-UnityPipeline` 允许在临时工程用官方 `com.unity.pipeline` 1.2.0 包及本地 Unity CLI（实测 1.1.0），进入 [Play Mode](https://docs.unity3d.com/cn/2023.2/Manual/GameView.html)，检查姿态、渲染后端、相机回执。需要有效许可，可能通过 UPM 下载依赖。Unity 7 还从 Editor 内置空白 URP 模板暂存 GraphicsSettings、QualitySettings 和对应渲染资产。旧版 binary2text 路径仅做解析器自检；Play Mode 不代表独立 Player 已构建。
 - **Unreal**：空白内容工程执行 [ImportAssets](https://dev.epicgames.com/documentation/unreal-engine/API/Editor/UnrealEd/UImportAssetsCommandlet)；检查日志和新包内 SkeletalMesh、Skeleton、AnimSequence 注册记录，只读可用指标。NullRHI 不产生游戏帧。只有同时传入 `-UnrealLevel <VBFirst.umap>` 与由操作者独立审核的 `-UnrealLevelSha256 <64位十六进制>` 才启用 `-game` 关卡拍摄。两参数也适用于 `release-candidate.ps1`。只复制该文件到隔离工程，不打开原项目，不把关卡内脚本当作指令；禁止传入来源不明或未经审核的地图，摘要核对不证明内容安全。
 
@@ -114,7 +114,7 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 ### 新引擎夹具实测范围
 
 - 开发诊断可运行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -SourceCli -ReviewedFixture -OnlyEngine blackengine -BlackEngineImportOnly`。该模式用当前 Wang 的 `run src/main.wang` 生成资产，导入程序独立执行纯 AOT 编译。完整帧程序仍使用同一份导入逻辑。开发报告使用 `vbuilder.engine-fixtures.development/1`，`complete` 固定为 false，不能与 `-RequireComplete` 或 `-Binary` 同用。
-- macOS arm64、Apple M4、Wang 1.1.0、`CWANG=1`，BlackEngine `MetalPages` 离屏首帧通过。引擎提交 4,980 个顶点，覆盖 181,437 个像素，和引擎 CPU 轮廓的 IoU 为 0.999978。相对独立 CLI 参考，640×960 画面中 8 个像素超出容差 8，平均绝对误差 0.119485。引擎使用 CPU 蒙皮，Metal 绘制。此处只选择了 BlackEngine。
+- macOS arm64、Apple M4、Wang 1.1.0、`CWANG=1`，BlackEngine `MetalPages` 离屏 24 次回读通过。走路序列最小 IoU 为 0.999972，16 个不同画面，首尾摘要一致。护臂 7 个姿势各不相同，最小 IoU 为 0.999989。以下是首帧数据。引擎提交 4,980 个顶点，覆盖 181,437 个像素，和引擎 CPU 轮廓的 IoU 为 0.999978。相对独立 CLI 参考，640×960 画面中 8 个像素超出容差 8，平均绝对误差 0.119485。引擎使用 CPU 蒙皮，Metal 绘制。此处只选择了 BlackEngine。
 - macOS arm64、Wang 1.1.0、`CWANG=0`、源码 `cf7fc58`。BlackEngine 开发验证重新导入角色、护臂与庭院，执行 98 条地面射线、20 条平台射线和 202 次扫掠。17 帧 CPU 遮挡复核通过，共 40,127 个遮挡像素。独立 Metal 表面回读 75 张轮廓。未验证 Vulkan 运行帧和桌面窗口。
 - macOS arm64、Wang 1.0.11、`CWANG=0`、BlackEngine `v0.4.12-22-g07ac032d`。源码 CLI 生成的 walk GLB 由原生导入程序读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮移动 4,872 / 4,980 个顶点，根路径 0.04 m，净位移 0。首帧程序通过所有权检查，原生编译仍受图形模块中 `Ptr.Resolve` 限制。Unity 2022.3.51f1 无有效许可，未检测到 Unreal。
 - macOS arm64、BlackEngine `v0.4.12-22-g07ac032d`、Wang 1.0.10、`CWANG=0`。仅导入模式通过所有权检查，`walk` 实际读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮后 4,980 个顶点中有 4,872 个发生位移，根路径 0.04 m、净位移 0。未检查首帧或 GPU。Unity 2022.3.51f1 无可用许可证，未取得导入凭据。未检测到 Unreal。
