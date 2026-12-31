@@ -24,7 +24,7 @@ A `vbuilder.face-light/1` object requires a unique visible-scene mesh name in `p
 
 - Positive light angles illuminate the +U cheek. Negative angles mirror the lookup. Zero lights the whole face and ±180 puts it in full shade. Around the threshold, smoothstep spans twice the softness. At zero softness equality is dark.
 - `front` fits X and Z to current mesh bounds. Use `uv` with per-corner UVs for turning heads. Clamp each corner to the unit square, then interpolate through the viewport's RGB channels and sample the grid bilinearly. V=1 is the first row. Use a dedicated face mesh without stacked UV islands.
-- CPU resolves the ramp and outlines after CPU or GPU visibility. The supplied angle stays relative to the head across frames. The viewport preserves the source material, pick IDs and game exports.
+- A GPU viewport resolves the ramp, painted shadows, hair highlights and outlines in a second compute pass before readback. `viewport_gpu.screen_lighting` identifies the actual backend (`metal-compute`, `d3d11-compute` or `cpu` for the software path). The supplied angle stays relative to the head across frames. The viewport preserves the source material, pick IDs and game exports.
 
 ## Material viewport
 

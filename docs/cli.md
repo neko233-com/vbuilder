@@ -486,7 +486,7 @@ vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading c
 vbuilder-cli convert build/hero.glb --view iso --shading cel -o build/turn.png
 ```
 
-For comparison, render the same source again with `--shading studio`, the same view and size, and a different PNG path. MCP `render` also accepts `"shading":"cel"`. In the editor use the **Cel** viewport segment or cycle with the default **Z** binding. Choose **Studio** to return. This is a live material-color approximation, not the texture-graph viewport, a baked outline shell or a guarantee of the downstream engine's lighting. Existing authored material extensions are not stripped. Headless PNGs use software rasterization; desktop GPU visibility and the CPU ink pass are separate.
+For comparison, render the same source again with `--shading studio`, the same view and size, and a different PNG path. MCP `render` also accepts `"shading":"cel"`. In the editor use the **Cel** viewport segment or cycle with the default **Z** binding. Choose **Studio** to return. This is a live material-color approximation, not the texture-graph viewport, a baked outline shell or a guarantee of the downstream engine's lighting. Existing authored material extensions are not stripped. Headless PNGs use software rasterization; desktop and Agent GPU viewports resolve the color bands and ink in a second compute pass.
 
 ### Settings and data packs
 
