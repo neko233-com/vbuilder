@@ -128,7 +128,7 @@
 
 躯干和四肢可用[分叉环线](docs/agent.md#solid-remesh)整圈加密。直肢和中空护具可用[肢体环线](docs/agent.md#solid-remesh)沿关节加密，并自动展开 UV。绑定前可在雕刻面板调整[四边面布线](docs/agent.md#solid-remesh)，也可以在 Agent 计划中标出肘部和膝盖，比较关节区域调整前后的异常顶点数。
 
-用[多级雕刻](docs/studio.md#多级雕刻)在低细分层修改轮廓，在高细分层保留笔刷细节。各级位移随脚本保存。
+用[多级雕刻](docs/studio.md#多级雕刻)在低细分层修改轮廓，在高细分层保留笔刷细节。也可从独立高模回投细节，各级位移随脚本保存。
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。可启用「折叠短边」或镜像下「成对折叠」，也可以生成独立体素、四边面副本（`model.remesh`）。
 

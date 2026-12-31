@@ -129,7 +129,7 @@ Use **Load grade** in Render for [custom compositor nodes](examples/twilight.loo
 
 Use [Branch loops](docs/agent.md#solid-remesh) to refine a connected body and its limbs in one cage. Choose [Limb loops](docs/agent.md#solid-remesh) for continuous elbow or knee rings, or for a hollow cuff with separate inner and outer UVs. Use [Quad flow](docs/agent.md#solid-remesh) in Sculpt or mark elbow and knee regions in an Agent plan to guide pole placement before skinning.
 
-Use [multiresolution sculpting](docs/agent.md#multiresolution-sculpting) to reshape a cage while retaining finer brush detail in the script.
+Use [multiresolution sculpting](docs/agent.md#multiresolution-sculpting) to reshape a cage while retaining finer brush detail in the script. Project detail from a separate reference surface at the active level.
 
 **[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. Enable **Short edges** or set Agent `mesh.dyntopo` → `collapse_ratio: 0.35` for local contraction, or **Paired edges** with mirroring. Create voxel and quad copies with `model.remesh`. UV seams, skin and morphs are carried through edits.
 

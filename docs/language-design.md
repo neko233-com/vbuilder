@@ -1,6 +1,6 @@
 # vbuilder-pipe Language Design
 
-`multires` keeps sparse offsets per Catmull-Clark level in the pipe. Coarse edits feed finer levels before their own offsets are added. The current level flows to ordinary downstream operators and exports.
+`multires` keeps sparse offsets per Catmull-Clark level in the pipe. Coarse edits feed finer levels before their own offsets are added. The current level flows to ordinary downstream operators and exports. Surface projection stores model-space offsets at the current level without introducing a dependency on the source part.
 
 [Face light](agent.md#face-light) is a view setting. It can use a mesh's per-corner UVs without changing the pipe material, mesh or exported shading.
 

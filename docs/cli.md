@@ -1,6 +1,6 @@
 # vbuilder CLI Reference
 
-Use `verify` to check a [multires](spec.md#multiresolution-sculpting) sculpt script. Use `agent apply` with a [mesh.multires plan](agent.md#multiresolution-sculpting) to keep the finer levels editable.
+Use `verify` to check a [multires](spec.md#multiresolution-sculpting) sculpt script. Use `agent apply` with a [mesh.multires plan](agent.md#multiresolution-sculpting) to keep the finer levels editable or project selected vertices onto a reference mesh.
 
 `vbuilder-cli gui examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` opens cel mode. The editor and `agent viewport` accept the same [face light file](agent.md#face-light).
 

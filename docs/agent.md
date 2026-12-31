@@ -14,6 +14,8 @@ Use an unbound explicit part and a dedicated `vbuilder.agent-edit/1` plan contai
 
 Set `level` alone to change display resolution. Optional `detail` replaces all [offset rows](spec.md#multiresolution-sculpting). Alternatively `stroke` uses local `mesh.brush` settings at the current level without an op or part. A final generated stage on its own line holds all offsets in the script. Other geometry stages after that line start a new cage. Each step reports `level` and `detail_rows`. A changed recipe reports `sculpt_source_changed` even if the visible geometry is unchanged. Protecting the part or its vertices prevents stack edits. Geometry checks and budgets measure the displayed level.
 
+For a high-resolution reference in the same scene, use `{"op":"mesh.multires","part":"boot","level":1,"projection":{"source":"boot_high","all":true,"surface":{"tolerance":0.2,"min_dot":0.1},"strength":0.5}}` while level 1 is active. The `projection` object takes the local `mesh.wrap` settings, including a vertex selection, maximum search distance in model units and optional normal offset. It replaces `stroke` or `detail` for this operation. A miss or ambiguous correspondence aborts the operation. The receipt includes the correspondence under `projection`.
+
 ## Face light
 
 `vbuilder-cli agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --ortho --yaw 0 --pitch 0 --dry-run --json` uses the [face light grid](../examples/characters/lune.face-light.json). MCP accepts the same object in `face_light` and the result echoes it. Select cel shading or omit shading. Incompatible with `viewport_pbr`.
