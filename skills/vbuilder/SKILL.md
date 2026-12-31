@@ -16,6 +16,8 @@ For [gas](../../docs/agent.md#smoke-and-fire), inspect `assets gas examples/plum
 For point deformation before binding, use [model.field](../../docs/agent.md#geometry-fields) with an inline graph, e.g. [pleats](../../examples/pleats.field.json). Keep the recipe. Compare topology and UVs, check the measured backend and maximum offset, then publish a new mesh.
 
 For raised trim, set a face mask with [cornice.field.json](../../examples/cornice.field.json). Check selected faces and boundary loops, repack overlapping wall UVs for baking, then test the new part for self-intersections.
+
+For paired gear, start from the [pauldron graph](../../examples/characters/pauldrons.field.json). Check the chosen output, named inputs, per-stage backends and copy counts. A joined mesh takes a single material. Keep construction meshes out of the final asset selection.
 Studio **Curves → Fields** offers node edits, drivers, simulation time and **Copy field**. Reuse the operation from the current preview and pin its source revision.
 
 For [USDA sets](../../docs/exchange-import.md#static-usda-layers), inspect `assets layers FILE --json` first. Reorder only direct sublayers. Check `prims` and metric bounds before writing a mesh copy.

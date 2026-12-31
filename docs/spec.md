@@ -8,6 +8,8 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 Optional [`extrude`](agent.md#face-extrusion) names a face mask output. The receipt additionally reports `selected_faces`, `boundary_loops`, `side_triangles` and `topology_backend`.
 
+`model.field` also accepts [`vbuilder.geometry/1`](agent.md#geometry-graphs) with 1–16 ordered input, field, scatter, transform and join nodes and a named output. The result adds `output` and ordered `stages`.
+
 [Look framing](agent.md#look-and-brush) accepts optional `frame_fill` from 0.05 to 1. The camera result then includes the fraction, sensor offsets `sensor_x` and `sensor_y`, and `pixel_pitch`.
 When a Fields preview matches the active selection and document generation, `vbuilder.studio.context/1` includes the `field` operation and `field_result` compute receipt.
 

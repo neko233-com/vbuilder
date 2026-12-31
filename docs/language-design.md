@@ -8,6 +8,8 @@
 
 A graph with `extrude` uses triangle centroids and face normals instead. The same dispatch computes the mask and offset. Stitching runs once on the CPU after all feedback steps, so newly created faces cannot change a simulation in progress.
 
+A [geometry graph](agent.md#geometry-graphs) connects immutable meshes. Backward traversal from the chosen output marks dependencies. A forward pass executes each marked node once. Per-stage drivers keep parameter names local to a field.
+
 Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 

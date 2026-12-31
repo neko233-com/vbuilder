@@ -39,6 +39,8 @@ The same commands honor sliced strips' source phase, fade windows and exclusive 
 Preview a [geometry field](agent.md#geometry-fields) with `agent apply examples/scatter.vbuilder --plan build/pleats.json --dry-run --json`. Set `device` to `gpu` in the operation to require hardware.
 
 For [face extrusion](agent.md#face-extrusion) use `examples/cornice.field.json` with a scalar height. The reported device evaluates the graph. The topology backend stitches the resulting mesh.
+
+Use the same operation with [multi-input graphs](agent.md#geometry-graphs). Choose a stage by changing `graph.output` before a dry run.
 Studio **Curves → Fields → Copy field** gives the operation for the plan’s `ops` array.
 
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.

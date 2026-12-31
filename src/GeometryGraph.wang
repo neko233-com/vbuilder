@@ -1,0 +1,204 @@
+// Ordered mesh DAG. A source or a named part can feed several branches.
+// Only the chosen output and its ancestors run. Intermediate meshes are
+// immutable, and a failed branch never becomes part of the document.
+import "Core.wang" as c;
+import "GeometryField.wang" as field;
+import "FieldMesh.wang" as bake;
+import "SurfaceScatter.wang" as scatter;
+import "EditJson.wang" as j;
+import "Ops.wang" as ops;
+
+pub fn geometry(graph:json) -> bool { return j.text(graph,"schema")=="vbuilder.geometry/1"; }
+fn overrides(drivers:json,id:string) -> json {
+    if (Json.Has(drivers,id)) { return Json.Get(drivers,id); }
+    return Json.Object();
+}
+fn options(row:json,o:scatter.Options) -> string {
+    if (!j.integer(Json.Get(row,"count"),1,100000)) { return "expected count 1..100000"; }
+    for key in scatter.numeric_keys() {
+        if (!Json.Has(row,key)) { continue; }
+        if (!j.number(Json.Get(row,key))) { return "expected numeric "+key; }
+        const bad=o.number(key,Json.AsF64(Json.Get(row,key))); if (bad!="") { return bad; }
+    }
+    if (Json.Has(row,"align")) {
+        if (Json.Type(Json.Get(row,"align"))!="bool") { return "expected align boolean"; }
+    }
+    return "";
+}
+
+class Plan {
+    ids:List<string>; left:List<int32>; right:List<int32>; live:List<bool>; target:int32;
+    fn parse(graph:json,drivers:json) -> string {
+        const rows=Json.Get(graph,"nodes");
+        if (j.fields(graph,"schema nodes output")!="" || !geometry(graph) || Json.Type(rows)!="array" ||
+            Json.Len(rows)<1 || Json.Len(rows)>16 || Json.Type(drivers)!="object") { return "expected vbuilder.geometry/1 with 1..16 nodes and driver object"; }
+        const driven:List<string> = List.New();
+        self.ids.Push("source"); self.left.Push(0); self.right.Push(0); self.live.Push(false);
+        for i in 0..Json.Len(rows) {
+            const row=j.row(rows,i); const op=j.text(row,"op"); const id=j.text(row,"id");
+            if (!j.label(id) || id.Len()>64 || id.Contains(".") || id.Contains("[") || id.Contains("]") || self.ids.Contains(id)) {
+                return "invalid geometry id at "+j.at(i);
+            }
+            var keys="id op"; var a=0; var b=0;
+            if (op=="input") {
+                keys+=" part"; if (!j.label(j.text(row,"part"))) { return id+": expected part name"; }
+            } else {
+                keys+=" a"; a=self.ids.IndexOf(j.text(row,"a"));
+                if (a<0) { return id+".a requires source or an earlier mesh"; }
+                if (op=="join" || op=="scatter") {
+                    keys+=" b"; b=self.ids.IndexOf(j.text(row,"b"));
+                    if (b<0) { return id+".b requires source or an earlier mesh"; }
+                }
+                if (op=="field") {
+                    keys+=" graph"; driven.Push(id); const g=field.empty();
+                    const error=g.parse(Json.Get(row,"graph"),overrides(drivers,id)); if (error!="") { return id+": "+error; }
+                } else if (op=="scatter") {
+                    keys+=" count seed min_distance min_scale max_scale min_up max_up min_z max_z spin offset align";
+                    const why=options(row,scatter.options()); if (why!="") { return id+": "+why; }
+                } else if (op=="join") {
+                    keys+=" material";
+                    if (j.text(row,"material")!="first" && j.text(row,"material")!="second") { return id+": choose first or second material"; }
+                } else if (op=="transform") {
+                    keys+=" scale rotate translate"; var present=false;
+                    for key in ["scale","rotate","translate"] {
+                        if (!Json.Has(row,key)) { continue; }
+                        present=true; const v=Json.Get(row,key);
+                        if (!j.vector(v,3)) { return id+": expected XYZ "+key; }
+                        if (key=="scale") {
+                            const s=j.point(v);
+                            if (Math.Abs(s.x)<1e-8 || Math.Abs(s.y)<1e-8 || Math.Abs(s.z)<1e-8) { return id+": zero scale"; }
+                        }
+                    }
+                    if (!present) { return id+": empty transform"; }
+                } else { return id+": unknown geometry operation"; }
+            }
+            const invalid=j.fields(row,keys); if (invalid!="") { return id+": "+invalid; }
+            self.ids.Push(id); self.left.Push(a); self.right.Push(b); self.live.Push(false);
+        }
+        for key in Json.Keys(drivers) { if (!driven.Contains(key)) { return "unknown field stage "+key; } }
+        self.target=self.ids.IndexOf(j.text(graph,"output")); if (self.target<=0) { return "expected geometry output node"; }
+        self.live.Set(self.target,true);
+        var i=self.target;
+        while (i>0) {
+            if (self.live.Get(i)) {
+                const kind=j.text(j.row(rows,i-1),"op");
+                if (kind!="input") { self.live.Set(self.left.Get(i),true); }
+                if (kind=="scatter" || kind=="join") { self.live.Set(self.right.Get(i),true); }
+            }
+            i-=1;
+        }
+        return "";
+    }
+}
+fn plan() -> Plan { return new Plan {ids:List.New(),left:List.New(),right:List.New(),live:List.New(),target:0}; }
+pub fn validate(graph:json,drivers:json) -> string {
+    if (geometry(graph)) { return plan().parse(graph,drivers); }
+    return field.empty().parse(graph,drivers);
+}
+pub fn dependencies(graph:json) -> List<string> {
+    const names:List<string> = List.New();
+    if (!geometry(graph)) { return names; }
+    const rows=Json.Get(graph,"nodes");
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i); const part=j.text(row,"part");
+        if (j.text(row,"op")=="input" && !names.Contains(part)) { names.Push(part); }
+    }
+    return names;
+}
+
+fn transform(m:c.Mesh,row:json) -> c.Mesh {
+    var out=m.clone();
+    if (Json.Has(row,"scale")) { const s=j.point(Json.Get(row,"scale")); out=ops.scale(out,s.x,s.y,s.z); }
+    if (Json.Has(row,"rotate")) { const r=j.point(Json.Get(row,"rotate")); out=ops.rotate(out,r.x,r.y,r.z); }
+    if (Json.Has(row,"translate")) { const t=j.point(Json.Get(row,"translate")); out=ops.translate(out,t.x,t.y,t.z); }
+    return out;
+}
+
+pub class Result {
+    mesh:c.Mesh; detail:json; error:string;
+    fn run(parts:List<c.Mesh>,source:c.Mesh,request:json) -> string {
+        const graph=Json.Get(request,"graph");
+        if (!geometry(graph)) {
+            const b=bake.evaluate(source,request); self.mesh=b.mesh; self.detail=b.detail; return b.error;
+        }
+        const bad=j.fields(request,"op name source graph time drivers device");
+        if (bad!="" || j.text(request,"op")!="model.field") { return "invalid geometry request "+bad; }
+        var drivers=Json.Object(); if (Json.Has(request,"drivers")) { drivers=Json.Get(request,"drivers"); }
+        var device="auto"; if (Json.Has(request,"device")) { device=j.text(request,"device"); }
+        if (device!="gpu" && device!="auto" && device!="cpu") { return "expected gpu, cpu or auto"; }
+        var time=0.0;
+        if (Json.Has(request,"time")) {
+            time=Json.AsF64(Json.Get(request,"time"));
+            if (!j.number(Json.Get(request,"time")) || time<0 || time>86400) { return "expected time 0..86400"; }
+        }
+        const p=plan(); const why=p.parse(graph,drivers); if (why!="") { return why; }
+        const rows=Json.Get(graph,"nodes"); const receipts=Json.Array();
+        if (source.vcount()>1000000 || source.tcount()>2000000) { return "source exceeds mesh budget"; }
+        const meshes:List<c.Mesh> = List.New(); meshes.Push(source.clone());
+        var vertices=0; var triangles=0; var calls=0; var total=0; var fields=0;
+        var backend=""; var path="";
+        for i in 1..p.target+1 {
+            if (!p.live.Get(i)) { meshes.Push(c.new_mesh("")); continue; }
+            const row=j.row(rows,i-1); const id=p.ids.Get(i); const kind=j.text(row,"op");
+            const a=meshes.Get(p.left.Get(i)); const b=meshes.Get(p.right.Get(i));
+            var out=c.new_mesh(""); var receipt=Json.Object();
+            Json.Set(receipt,"backend",Json.FromString("cpu-indexed"));
+            if (kind=="input") {
+                const index=j.part_index(parts,j.text(row,"part")); if (index<0) { return id+": missing input part"; }
+                if (parts.Get(index).vcount()>1000000 || parts.Get(index).tcount()>2000000) { return id+": input exceeds mesh budget"; }
+                out=parts.Get(index).clone(); Json.Set(receipt,"part",Json.Get(row,"part"));
+            } else if (kind=="transform") { out=transform(a,row); }
+            else if (kind=="join") {
+                if (a.vcount()+b.vcount()>1000000 || a.tcount()+b.tcount()>2000000) { return id+": join exceeds mesh budget"; }
+                if (a.has_uv!=b.has_uv) { return id+": both inputs need the same UV availability"; }
+                out=a.clone(); out.append(b);
+                if (j.text(row,"material")=="second") { out.copy_material_from(b); }
+                if (a.has_uv) { for k in 0..b.tris.Len() { out.add_corner_uv(b.uvu.Get(k),b.uvv.Get(k)); } }
+            } else if (kind=="scatter") {
+                const o=scatter.options(); const err=options(row,o); if (err!="") { return id+": "+err; }
+                if (Json.Has(row,"align")) { o.align=j.flag(row,"align"); }
+                const result=scatter.scatter(a,b,o); if (result.error!="") { return id+": "+result.error; }
+                out=result.mesh; Json.Set(receipt,"copies",j.idx(o.count)); Json.Set(receipt,"eligible",j.idx(result.eligible));
+            } else {
+                const settings=overrides(drivers,id); const program=field.empty();
+                const error=program.parse(Json.Get(row,"graph"),settings); if (error!="") { return id+": "+error; }
+                var n=a.vcount(); if (program.extrude>=0) { n=a.tcount(); }
+                if (program.cost(n,time)>32000000-total) { return id+": graph exceeds 32M field evaluations"; }
+                const q=Json.Parse(r#"{"op":"model.field"}"#);
+                Json.Set(q,"source",Json.FromString(a.name)); Json.Set(q,"graph",Json.Get(row,"graph"));
+                Json.Set(q,"time",Json.FromF64(time)); Json.Set(q,"device",Json.FromString(device)); Json.Set(q,"drivers",settings);
+                const result=bake.evaluate(a,q); if (result.error!="") { return id+": "+result.error; }
+                out=result.mesh; receipt=result.detail; fields+=1;
+                total+=j.get_int(receipt,"node_evaluations",0); calls+=j.get_int(receipt,"dispatches",0);
+                if (fields==1) { backend=j.text(receipt,"backend"); path=j.text(receipt,"device"); }
+                else if (backend!=j.text(receipt,"backend")) { backend="mixed"; path="mixed"; }
+                if (Json.Has(receipt,"fallback_reason")) { Json.Set(self.detail,"fallback_reason",Json.Get(receipt,"fallback_reason")); }
+            }
+            vertices+=out.vcount(); triangles+=out.tcount();
+            if (out.vcount()>1000000 || out.tcount()>2000000 || vertices>2000000 || triangles>4000000) { return id+": geometry budget exceeded"; }
+            for k in 0..out.vcount() {
+                if (!(Math.Abs(out.x.Get(k))<=1e9 && Math.Abs(out.y.Get(k))<=1e9 && Math.Abs(out.z.Get(k))<=1e9)) { return id+": coordinate outside +/-1e9"; }
+            }
+            if (Json.Has(row,"a")) { Json.Set(receipt,"a",Json.Get(row,"a")); }
+            if (Json.Has(row,"b")) { Json.Set(receipt,"b",Json.Get(row,"b")); }
+            meshes.Push(out); Json.Set(receipt,"id",Json.FromString(id)); Json.Set(receipt,"op",Json.FromString(kind));
+            Json.Set(receipt,"vertices",j.idx(out.vcount())); Json.Set(receipt,"triangles",j.idx(out.tcount())); Json.Push(receipts,receipt);
+        }
+        if (fields==0) {
+            if (device=="gpu") { return "GPU requested without a reachable field"; }
+            backend="cpu-indexed"; path="cpu";
+        }
+        self.mesh=meshes.Get(p.target).clone();
+        Json.Set(self.detail,"stages",receipts); Json.Set(self.detail,"output",Json.Get(graph,"output"));
+        Json.Set(self.detail,"graph_sha256",Json.FromString(Crypto.Sha256(Json.Stringify(graph))));
+        Json.Set(self.detail,"node_evaluations",j.idx(total)); Json.Set(self.detail,"dispatches",j.idx(calls));
+        Json.Set(self.detail,"requested_device",Json.FromString(device)); Json.Set(self.detail,"device",Json.FromString(path));
+        Json.Set(self.detail,"backend",Json.FromString(backend)); return "";
+    }
+}
+pub fn evaluate(parts:List<c.Mesh>,request:json) -> Result {
+    const r=new Result {mesh:c.new_mesh(""),detail:Json.Object(),error:""};
+    const index=j.part_index(parts,j.text(request,"source"));
+    if (index<0) { r.error="expected source part"; return r; }
+    r.error=r.run(parts,parts.Get(index),request); return r;
+}

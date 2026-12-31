@@ -744,6 +744,34 @@ Setting `extrude` to a node ID samples the graph once per triangle, using its ce
 
 Use a closed consistently indexed mesh with up to 1M input faces and non-touching mask loops. Empty masks, absent boundaries, folded walls, reversed caps and failed watertight diagnostics abort the edit. Run a separate self-intersection check before delivery. Prop transform graphs reject extrusion.
 
+### Geometry graphs
+
+[Pauldrons](../examples/characters/pauldrons.vbuilder) supplies a plate and a reusable brass stud. Select `left_plate` under Curves → Fields, open [the geometry graph](../examples/characters/pauldrons.field.json) and choose a node with the arrows. **Set output** previews its branch. Change **Field drivers** to `{"raise":{"height":[0,0,0.3]}}`. **Save field** folds overrides into the parameter defaults. **Chain fields** converts a single field into an editable graph. **Bake field** adds a separate mesh. Keep the original sources for regeneration.
+
+```powershell
+$src = "examples/characters/pauldrons.vbuilder"
+$base = & $cli agent inspect $src --json | ConvertFrom-Json
+$graph = Get-Content examples/characters/pauldrons.field.json -Raw | ConvertFrom-Json
+$op = @{op="model.field"; source="left_plate"; name="rivets"; device="gpu"; graph=$graph
+        drivers=@{raise=@{height=@(0,0,0.3)}}}
+@{schema="vbuilder.agent-edit/1"; base_sha256=$base.revision_sha256; ops=@($op)} |
+  ConvertTo-Json -Depth 32 | Set-Content build/rivets.json
+& $cli agent apply $src --plan build/rivets.json -o build/rivets.vproject --json
+& $cli agent export-static build/rivets.vproject -o build/rivets.glb --json
+```
+
+This example writes the construction inputs and 24 mirrored rivets to the project. Use the rivet mesh for the symmetric trim. The graph has 1–16 ordered nodes and an `output` ID. Each node has a unique `id` and an `op`. Use `source` or an earlier ID as an operand.
+
+| op | Parameters |
+| --- | --- |
+| input | Read the named scene `part`. |
+| field | Apply an inline `vbuilder.field/1` in `graph` to `a`. Key the outer drivers by stage ID, then parameter ID. |
+| scatter | Place `count` copies of `a` on `b`. Accepts numeric scatter options and `align`. |
+| transform | Scale, rotate XYZ in degrees and translate `a` about the origin. Supply at least one XYZ vector. Negative scales reverse winding as needed. |
+| join | Append `b` to `a`. Choose `material:"first"` or `"second"`. Both operands must agree on UV availability. No welding. |
+
+Only ancestors of the output run. The `stages` array reports each executed node, inputs, backend and mesh counts. GPU requests require at least one reachable field and hardware execution for every such field. Assembly runs on CPU. The graph shares 32M field evaluations and allows up to 2M vertices and 4M triangles across stage outputs, with 1M vertices and 2M triangles per mesh.
+
 ## Material graph editing
 
 Run `agent graph examples/lacquer.material.json --json` to inspect a graph up to 1 MiB.
