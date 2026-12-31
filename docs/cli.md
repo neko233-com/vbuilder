@@ -1059,7 +1059,7 @@ Run `studio ops --json` or `studio ops query <term>` to discover these operation
 Use `timeline scene compose SHOT.timeline.json [--overrides FILE.json] [-o NEW.timeline.json] [--flatten] --json` to inspect, edit or flatten [nested scene references](scene-timeline.md#scene-references).
 
 Use `vbuilder-cli agent graph FILE.material.json [--plan EDIT.json] [--expect-source SHA -o NEW.material.json] --json` to [edit and inspect shared materials](agent.md#material-graph-editing).
-Inspect volume absorption and emission with `agent graph examples/crystal.material.json --json`.
+Use `agent graph examples/mist.material.json --json` to inspect height-dependent scattering. Inspect volume absorption and emission with `agent graph examples/crystal.material.json --json`.
 
 Try `agent graph examples/velvet.material.json --json` for three directional [reflection samples](material-graph.md#closure). Use `agent graph examples/visor.material.json --json` to inspect `closure_probes[].transmittance` alongside `pi_brdf`.
 

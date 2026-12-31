@@ -112,7 +112,7 @@ float3 gridSample(VB_SCENE float4 layoutInfo,Hit hit) {
 }
 // Instructions were validated before upload. Each index is either zero
 // (unused operand) or an already evaluated slot.
-float3 evalNetwork(VB_SCENE float4 optics,float3 albedo,float rough,float metalness,float nl,float nv,float nh,float vh) {
+float3 evalNetwork(VB_SCENE float4 optics,float3 albedo,float rough,float metalness,float nl,float nv,float nh,float vh,float3 pos) {
     float3 regs[16]; regs[0]=float3(0,0,0);
     float3 result=regs[0];
     [loop] for(uint k=0;k<(uint)optics.w;k++) {
@@ -120,6 +120,8 @@ float3 evalNetwork(VB_SCENE float4 optics,float3 albedo,float rough,float metaln
         float4 args=scene[at]; uint op=(uint)args.x;
         if(op==0) result=scene[at+1].xyz;
         else if(op==1) result=albedo;
+        else if(op==17) result=pos;
+        else if(op==18) result=pos.zzz;
         else if(op<8) {
             float s=op==2?nl:op==3?nv:op==4?nh:op==5?vh:op==6?rough:metalness;
             result=saturate(float3(s,s,s));
@@ -141,20 +143,45 @@ float3 evalNetwork(VB_SCENE float4 optics,float3 albedo,float rough,float metaln
     return result;
 }
 float3 evalSurface(VB_SCENE float4 optics,float3 albedo,float rough,float metalness,float nl,float nv,float nh,float vh) {
-    return saturate(evalNetwork(VB_SOURCE optics,albedo,rough,metalness,nl,nv,nh,vh));
+    return saturate(evalNetwork(VB_SOURCE optics,albedo,rough,metalness,nl,nv,nh,vh,float3(0,0,0)));
 }
 float3 volumeNode(VB_SCENE float4 optics,float3 color,float rough,float metalness,float cosine,uint divisor) {
     if(optics.w<=0) return float3(0,0,0);
     uint slot=((uint)scene[(uint)optics.z+1u].w/divisor)%32u;
     if(slot==0u) return float3(0,0,0);
     optics.w=(float)slot;
-    return max(float3(0,0,0),evalNetwork(VB_SOURCE optics,color,rough,metalness,cosine,cosine,1.0,cosine));
+    return max(float3(0,0,0),evalNetwork(VB_SOURCE optics,color,rough,metalness,cosine,cosine,1.0,cosine,float3(0,0,0)));
 }
 float integrated(float k,float t,float d) {
     return k*d<0.0001?d*(1.0-0.5*k*d):(1.0-t)/k;
 }
 float3 volumeLength(float3 k,float3 t,float d) {
     return float3(integrated(k.x,t.x,d),integrated(k.y,t.y,d),integrated(k.z,t.z,d));
+}
+struct VolumeLeg { float3 tr; float3 light; };
+VolumeLeg integrateLeg(VB_SCENE uint mat,float4 entry,float3 absorption,float3 glow,float3 o,float3 d,float dist,float power) {
+    float4 optics=scene[mat+4];
+    uint slot=0u;
+    if(optics.w>0) slot=(uint)scene[(uint)optics.z+1u].w/32768u;
+    VolumeLeg leg;
+    if(slot==0u) {
+        leg.tr=exp(-absorption*dist); leg.light=glow*volumeLength(absorption,leg.tr,dist);
+        return leg;
+    }
+    optics.w=(float)slot;
+    float ds=dist/8.0;
+    leg.tr=float3(1,1,1); leg.light=float3(0,0,0);
+    [loop] for(uint j=0;j<8u;++j) {
+        float3 pos=o+d*((float(j)+0.5)*ds);
+        float3 sc=max(float3(0,0,0),evalNetwork(VB_SOURCE optics,entry.xyz,scene[mat].w,scene[mat+1].w,entry.w,entry.w,1.0,entry.w,pos));
+        float3 k=absorption+sc, tr=exp(-k*ds);
+        float3 l=float3(-0.85,-0.95,1.85)-pos;
+        float r2=max(0.000001,dot(l,l));
+        float gain=power*saturate(2.43*l.z/(12.56637061436*r2*sqrt(r2)));
+        leg.light+=leg.tr*(glow+sc*float3(1,0.93,0.84)*gain)*volumeLength(k,tr,ds);
+        leg.tr*=tr;
+    }
+    return leg;
 }
 float3 surfaceBase(VB_SCENE uint mat,Hit h,float3 p) {
     float4 tint=scene[mat+2];
@@ -178,7 +205,7 @@ float3 interfaceTint(VB_SCENE float4 optics,float3 color,float rough,float metal
 float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uint matBase,bool opaque,
                   VB_REF(Pixel) px,VB_REF(uint) work) {
     float3 weight=1;
-    float4 medStack[8];
+    float4 medStack[8], entryStack[8]; uint materialStack[8];
     int medDepth=0;
     [loop] for(uint seg=0;seg<=16;++seg) {
         ++px.counts.z;
@@ -187,7 +214,11 @@ float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uin
         px.counts.w+=tested;
         if(work>65536) return 0;
         if(h.tri==0) return weight;
-        if(medDepth>0) weight*=exp(-medStack[medDepth-1].xyz*h.t);
+        if(medDepth>0) {
+            int top=medDepth-1;
+            VolumeLeg leg=integrateLeg(VB_SOURCE materialStack[top],entryStack[top],medStack[top].xyz,float3(0,0,0),startPos,l,h.t,0.0);
+            weight*=leg.tr;
+        }
         if(opaque || seg==16) return 0;
         uint f=h.tri, mat=matBase+6*(uint)scene[f].w;
         float4 glass=scene[mat+3];
@@ -200,15 +231,18 @@ float3 visibility(VB_SCENE float3 startPos,float3 l,float limit,uint triBase,uin
         else if(medDepth>1) nextIor=medStack[medDepth-2].w;
         float r=(curIor-nextIor)/(curIor+nextIor);
         weight*=glass.w*(1-r*r);
-        float4 optics=scene[mat+4];
+        float4 optics=scene[mat+4], incoming=float4(0,0,0,0);
         if(optics.w>0) {
             float c=abs(dot(raw,l));
             float3 color=surfaceBase(VB_SOURCE mat,h,startPos+l*h.t);
+            incoming=float4(color,c);
             weight*=interfaceTint(VB_SOURCE optics,color,scene[mat].w,scene[mat+1].w,c,c,1.0,c);
             glass.xyz+=volumeNode(VB_SOURCE optics,color,scene[mat].w,scene[mat+1].w,c,32u);
         }
         if(entering) {
-            if(medDepth<8) { medStack[medDepth]=float4(glass.xyz,scene[mat+4].x); medDepth++; }
+            if(medDepth<8) {
+                materialStack[medDepth]=mat; entryStack[medDepth]=incoming;
+                medStack[medDepth]=float4(glass.xyz,scene[mat+4].x); medDepth++; }
         } else if(medDepth>0) medDepth--;
         float advance=h.t+0.000002; limit-=advance;
         if(limit<=0 || dot(weight,float3(0.2126,0.7152,0.0722))<0.00001) return weight;
@@ -222,7 +256,7 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
     float3 throughput=1, radiance=0;
     float4 info=scene[4];
     uint triBase=(uint)info.z;
-    float4 medStack[8];
+    float4 medStack[8], entryStack[8]; uint materialStack[8];
     float3 glowStack[8];
     int medDepth=0;
     bool caustic=false;
@@ -240,9 +274,9 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
                 float lx=o.x+d.x*lt, ly=o.y+d.y*lt;
                 if(lx>=-1.75 && lx<=0.05 && ly>=-1.625 && ly<=-0.275) {
                     if(medDepth>0) {
-                        float3 k=medStack[medDepth-1].xyz, tr=exp(-k*lt);
-                        radiance+=throughput*glowStack[medDepth-1]*volumeLength(k,tr,lt);
-                        throughput*=tr;
+                        int top=medDepth-1;
+                        VolumeLeg leg=integrateLeg(VB_SOURCE materialStack[top],entryStack[top],medStack[top].xyz,glowStack[top],o,d,lt,scene[3].w);
+                        radiance+=throughput*leg.light; throughput*=leg.tr;
                     }
                     return radiance+throughput*float3(1,0.93,0.84)*scene[3].w;
                 }
@@ -287,9 +321,9 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
         if(mode==4) return float3((idx*127+60)%255,(idx*173+157)%255,(idx*49+220)%255)/255.0;
         float4 glass=scene[mat+3], optics=scene[mat+4];
         if(medDepth>0) {
-            float3 k=medStack[medDepth-1].xyz, tr=exp(-k*h.t);
-            radiance+=throughput*glowStack[medDepth-1]*volumeLength(k,tr,h.t);
-            throughput*=tr;
+            int top=medDepth-1;
+            VolumeLeg leg=integrateLeg(VB_SOURCE materialStack[top],entryStack[top],medStack[top].xyz,glowStack[top],o,d,h.t,scene[3].w);
+            radiance+=throughput*leg.light; throughput*=leg.tr;
         }
         radiance+=throughput*emission.xyz;
         bool transmit=false;
@@ -332,6 +366,7 @@ float3 trace(VB_SCENE float3 o,float3 d,uint depth,uint mode,bool recordGuide,
                 if(entering) {
                     if(medDepth<8) {
                         float3 k=glass.xyz+volumeNode(VB_SOURCE optics,color,base.w,emission.w,nvGlass,32u);
+                        materialStack[medDepth]=mat; entryStack[medDepth]=float4(color,nvGlass);
                         glowStack[medDepth]=volumeNode(VB_SOURCE optics,color,base.w,emission.w,nvGlass,1024u);
                         medStack[medDepth]=float4(k,optics.x); medDepth++;
                     }

@@ -49,7 +49,7 @@ In **Walk paths**, use **Blocked arch** to locate four openings against the stai
 | Task | Workflow |
 | --- | --- |
 | Shade assets | [Group material nodes](docs/material-graph.md#groups), reuse finishes with instance values and bake PBR factors or textures. |
-| Light a crystal | Inspect [absorption and emission nodes](examples/crystal.material.json) with `agent graph`. |
+| Light a crystal | Preview [fog by height](examples/mist.material.json). Inspect [absorption and emission nodes](examples/crystal.material.json) with `agent graph`. |
 | Tint a visor | Inspect the [glass graph](examples/visor.material.json) with `agent graph examples/visor.material.json --json`. The three probes report reflection and RGB transmittance per interface. |
 | Preview cloth | Edit [velvet](examples/velvet.material.json) in Nodes → Surface closure and [test reflection at three angles](docs/material-graph.md#closure). |
 | Model and texture | [Loft profiles](docs/agent.md#profile-loft) for cuffs or trim, [group UV charts](docs/uv-tools.md#uv-锁定组) and [bake UDIM tiles](docs/texture-tools.md#udim). |

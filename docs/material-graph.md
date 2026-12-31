@@ -73,7 +73,9 @@
 | pow | a、b | 底数限于 0 到 1，指数下限 0.001 |
 | mix | a、b、factor | 在 a 和 b 之间插值，factor 限于 0 到 1 |
 
-在[水晶示例](../examples/crystal.material.json)中，`closure.volume_absorption` 和 `closure.volume_emission` 分别引用吸收和发光节点。系数为 0 到 32 的线性 RGB，单位距离采用 Look 归一化后的场景单位。进入透射介质时采样颜色及入射角，每一段内保持常量。吸收系数与材质覆盖值相加，直射光阴影也计算吸收。沿折射路径累积自发光。材质需要正透射率，目前不支持空间变化的体积散射。
+在[水晶示例](../examples/crystal.material.json)中，`closure.volume_absorption` 和 `closure.volume_emission` 分别引用吸收和发光节点。系数为 0 到 32 的线性 RGB，单位距离采用 Look 归一化后的场景单位。进入透射介质时采样颜色及入射角，每一段内保持常量。吸收系数与材质覆盖值相加，直射光阴影也计算吸收。沿折射路径累积自发光。材质需要正透射率。
+
+[雾玻璃](../examples/mist.material.json)用 `volume_scattering` 指定 RGB 散射系数。只有这条分支可以读取 `position`（归一化场景坐标）和 `height`（三个通道均取 Z）。`agent graph` 会返回三个采样位置及其散射系数。每个折射和阴影线段等分为八格，在格中心计算消光。折射路径按面积光中心估计单次各向同性散射，未计算光源到采样点的遮挡和多次散射。
 
 最后一个节点控制不透明表面的直接光和余弦采样的间接光。可选的 `closure.transmission` 指向一个节点 ID，输出一次穿过界面后的线性 RGB 透过率，各分量限于 0 到 1。参见[护目镜示例](../examples/visor.material.json)。材质图输出或 Look 覆盖项须提供正的 `transmission`，显式覆盖优先。渲染器按介质折射率和菲涅耳项决定反射或折射，仅在折射时乘入透过率。封闭镜片的进出界面分别计算，内部吸收另按距离处理。
 
