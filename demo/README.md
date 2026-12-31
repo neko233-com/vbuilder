@@ -167,7 +167,7 @@ All models below pass `vbuilder verify` (strict watertightness, finite coordinat
 Always pass `--scene` so every `part` in the script is exported (default exports only the last `part`).
 
 ```powershell
-$env:CWANG = 0
+$env:CWANG = 1
 pwsh -NoProfile -File scripts/build.ps1
 $vb = "./build/bin/vbuilder"
 & $vb verify examples/anime_character.vbuilder --scene --json

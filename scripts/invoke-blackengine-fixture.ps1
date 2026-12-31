@@ -4,8 +4,9 @@
 [CmdletBinding()]
 param([switch]$ImportOnly,[switch]$Masks)
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile $(if ($ImportOnly) { "Surface" } else { "Application" })
 . "$PSScriptRoot/engine-fixture-adapter.ps1"
+Write-Host "BlackEngine consumer CWANG=$env:CWANG (import only: $ImportOnly, masks: $Masks)"
 if (!$env:VBUILDER_FIXTURE_NONCE -or $env:VBUILDER_FIXTURE_ENGINE -ne 'blackengine' -or
     !$env:VBUILDER_FIXTURE_WORK -or !$env:VBUILDER_FIXTURE_ASSET) {
     throw 'Use engine-fixture-report.ps1 -ReviewedFixture.'

@@ -13,7 +13,7 @@ param(
     [switch]$SkipGui
 )
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 if (!$IsWindows -and !$IsMacOS) { throw 'Use Windows x64 or macOS arm64.' }
 
 $root = Split-Path -Parent $PSScriptRoot

@@ -20,7 +20,7 @@ param(
     [switch]$AllowGateFailure
 )
 $ErrorActionPreference = "Stop"
-$env:CWANG = "0"
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 $stamp = Get-Date -Format "yyyyMMddHHmmssfff"

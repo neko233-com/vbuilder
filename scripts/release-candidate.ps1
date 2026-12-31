@@ -32,7 +32,8 @@ param(
     [int]$TimeoutSec = 1200
 )
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
+Write-Host "Candidate application CWANG=$env:CWANG. Stock surface probes run separately with CWANG=0."
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $exeExt = if ($IsWindows) { '.exe' } else { '' }

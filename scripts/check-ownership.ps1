@@ -13,7 +13,7 @@ param(
     [switch]$UpdateBaseline
 )
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 if ([string]::IsNullOrEmpty($BaselinePath)) { $BaselinePath = Join-Path $PSScriptRoot 'ownership-baseline.json' }

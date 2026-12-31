@@ -28,14 +28,15 @@ plus PNG previews.
   explicitly assigned to you.
 - Only `.vbuilder` extension is auto-associated by the VS Code extension; `.vb` is accepted by CLI commands as an input alias but must not hijack VB.NET files.
 - **Platform scope (v0.2.0+)**: vbuilder is a visual desktop tool and ships / verifies **only Windows (x86_64) and macOS (arm64)**. Do NOT release Linux packages, cross-compile for Linux, or validate on Linux. If someone builds from source on Linux anyway, Ubuntu **24.04 LTS (glibc 2.39)** remains the permanent minimum baseline (never target Ubuntu 22.04).
-- Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Cross-compilation from macOS to Windows x64 must work Go `CGO_ENABLED=0`-style with zero host C toolchain/sysroot (Wang built-in freestanding PE linker).
+- Pure AOT (`plugins off`, no cgo/shared-library plugin host) is the default build and package mode for both `vbuilder` and user models (`vbuilder` CLI itself is a pure AOT tool). Hybrid AOT (`-Plugins`) or source interpreter is only for hot-reload/plugin experiments. Prefer the built-in freestanding PE linker for Windows cross-builds. Validate native FFI bindings on their target host and record any actual toolchain prerequisites.
 - Showcase assets: curated models and compressed screenshots MAY live in `demo/` (with `demo/README.md` and embedded previews in `README.md`); binary test meshes elsewhere in git are forbidden and fetched from GitHub Releases (`neko233-com/vbuilder-open-library` Release `models-v1`) via `scripts/fetch-assets.ps1` into `.cache/assets/`.
 - During the current rapid-build phase the owner authorizes phased commits and fast-forward pushes directly to `main` for requested work. Do not push unrelated work or force-push. Development pushes never imply release permission; the conditional release gate below applies.
 
 ## Owner native toolchain policy
 
-- Every ordinary Wang build, check, test, CI, packaging and target validation explicitly uses CWANG=0 (PowerShell: $env:CWANG = 0; POSIX: CWANG=0 wang ...). Default native is Wang-owned standalone code generation/linking; do not require the user external C/C++ toolchain, SDK or toolchain environment.
-- Never silently fall back to CWANG=1. All first-party Wang libraries, including optional standards such as TLS, HTTP/2 and HTTP/3, must ultimately work in CWANG=0. CWANG=1 is only for explicitly user-supplied foreign C ABI or external providers, not official modules or normal CI. Temporarily externally supplied archives are migration evidence only, not final stock acceptance. A stock backend that is unavailable remains an open gate. Preserve prior hosted receipts with their actual mode; do not relabel them as stock. Keep the supported Windows/macOS scope unchanged.
+- Prefer CWANG=0 for Wang-owned native code generation and linking wherever the official APIs meet production requirements. When an industry-standard system API or mature provider is the best fit for correctness, interoperability or performance, CWANG=1 and FFI are authorized in development, tests, CI, packaging and release. Keep implementation code in Wang, isolate ABI calls, validate inputs, manage native resources explicitly and document the choice.
+- Select the provider before compilation. Honor an explicit CWANG setting for the application target. The current full CLI and desktop use CWANG=1 for native window, GPU and system APIs. Build independent stock-only WGDL probes with CWANG=0. Prefer stock for standalone tools and checks. Do not retry a failed job under a different mode or mix incompatible providers in one program. Log actual modes and retain the original attribution of earlier results.
+- FFI is independent of plugin hosting. Keep pure native AOT with plugins disabled by default, both supported hosts, and all existing real GPU, engine and release checks. Require evidence for the selected production configuration. A stock-only implementation of an FFI service is not a separate prerequisite for shipping.
 
 ## Build and test commands
 
@@ -102,9 +103,11 @@ pwsh -NoProfile -File ./scripts/bench.ps1 -Binary ./build/bin/vbuilder-cli [-Bob
 pwsh -NoProfile -File ./scripts/build.ps1 -Target windows -SkipTests -WangExe /path/to/wang
 
 # Direct native build
+$env:CWANG = '1' # Full application uses native system services
 & $w build-bin src/main.wang --backend native --no-plugins -o build/cli
 
-# Headless checks and tests
+# Headless checks and standalone tests without external ABI calls
+$env:CWANG = '0'
 & $w check src/main.wang
 & $w test tests/<name>.test.wang --native
 & $w test tests/<name>.test.wang        # VM interpreter (heavy geometry: ~900x slower)

@@ -32,7 +32,7 @@ param(
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile $(if ($BlackEngineImportOnly) { "Surface" } else { "Application" })
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $exeExt = if ($IsWindows) { '.exe' } else { '' }

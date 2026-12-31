@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param([string]$WangExe, [switch]$Optional)
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+# Resolve the executable only. The calling job owns its ABI selection.
 if (!$WangExe) { $WangExe = $env:WANG_EXE }
 if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
 if ($WangExe) {

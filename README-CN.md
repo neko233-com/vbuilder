@@ -178,11 +178,11 @@
 
 **macOS 安装** 打开 `build/dist/VBuilder-<版本>-macos-arm64.dmg`，将 `VBuilder.app` 拖到“应用程序”。[构建和验证安装包](docs/platforms.md#macos-安装包)时默认使用全局 `wang`。运行时无需编译器。
 
-源码构建需要[全局 Wang v1.1.0 或更高版本](docs/platforms.md)，支持 `const` 和 PascalCase 注解。用 `wang refactor migrate-syntax File.wang` 可预览旧 Wang 源码的迁移结果。场景脚本 `.vbuilder` 仍用 `let`。所有常规构建、检查、测试与打包均显式使用 `CWANG=0`（Wang 自带独立原生代码生成/链接，不依赖外部 C/C++ 工具链或 SDK）。
+源码构建需要[全局 Wang v1.1.0 或更高版本](docs/platforms.md)，支持 `const` 和 PascalCase 注解。用 `wang refactor migrate-syntax File.wang` 可预览旧 Wang 源码的迁移结果。场景脚本 `.vbuilder` 仍用 `let`。独立 Wang 任务优先使用 `CWANG=0`。完整应用为原生窗口、GPU 和系统服务选择 `CWANG=1`，默认关闭插件。详见[原生后端选择](docs/platforms.md#原生后端选择)。
 
 ```powershell
 # PowerShell 7；可用 WANG_EXE 指向已验证的 Wang Release 编译器
-$env:CWANG = 0
+$env:CWANG = 1
 pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder
 ./build/bin/vbuilder --anim run --time 0.33 --bones

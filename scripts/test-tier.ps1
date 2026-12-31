@@ -21,7 +21,7 @@ param(
     [switch]$ReviewedFixture
 )
 $ErrorActionPreference='Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 $arch=[Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
 if (!(($IsWindows -and $arch -eq 'X64') -or ($IsMacOS -and $arch -eq 'Arm64'))) { throw 'Use Windows x64 or macOS arm64.' }
 if ($Tier -eq 'Engine' -and !$ReviewedFixture) { throw 'Engine requires explicit authorization for the reviewed character fixture (-ReviewedFixture).' }
@@ -71,7 +71,12 @@ try {
         }
         Geometry {
             foreach ($test in Get-ChildItem -LiteralPath tests -Filter '*.test.wang' -File | Sort-Object Name) {
-                Run-Step $test.BaseName $WangExe @('test',$test.FullName,'--native')
+                $applicationMode=$env:CWANG
+                try {
+                    $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application -TestFile $test.Name
+                    Write-Host "$($test.Name) CWANG=$env:CWANG"
+                    Run-Step $test.BaseName $WangExe @('test',$test.FullName,'--native')
+                } finally { $env:CWANG=$applicationMode }
             }
             Run-Suite test-production @('-Binary',$Binary)
             Run-Suite test-project @('-Binary',$Binary)

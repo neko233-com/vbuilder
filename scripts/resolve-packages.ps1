@@ -3,7 +3,7 @@
 [CmdletBinding()]
 param([string]$WangExe)
 $ErrorActionPreference='Stop'
-$env:CWANG='0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repo=Split-Path -Parent $PSScriptRoot
 $wang=& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 if (!$env:WANG_HOME) { $env:WANG_HOME=Join-Path $repo 'build/wang-home' }

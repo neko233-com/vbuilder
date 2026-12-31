@@ -15,7 +15,7 @@ param(
     [string]$WangExe=$env:WANG_EXE
 )
 $ErrorActionPreference='Stop'
-$env:CWANG='0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 if (!$IsWindows -and !$IsMacOS) { throw 'Requires macOS arm64 or Windows x64.' }
 $repo=Split-Path -Parent $PSScriptRoot
 function Assert-PlainPath([string]$Path) {

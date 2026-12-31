@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $SkipGui = $SkipGui -or !$WithGui
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 

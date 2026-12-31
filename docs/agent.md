@@ -905,7 +905,6 @@ The draft has its own undo and redo history. **Copy label** copies the operation
 Use a local font for a house number, equipment nameplate or other single-line inscription. The plan pins the file's SHA-256. The generated mesh is saved with the model, so recipients can open the result without installing that font.
 
 ```powershell
-$env:CWANG = 0
 $cli = './build/bin/vbuilder-cli'
 $src = 'examples/characters/pauldrons.vbuilder'
 $file = if ($IsMacOS) { '/System/Library/Fonts/Supplemental/Arial.ttf' } else { "$env:WINDIR/Fonts/arial.ttf" }

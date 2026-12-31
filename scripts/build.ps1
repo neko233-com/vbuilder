@@ -17,11 +17,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$env:CWANG = '0'
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $wang = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
-Write-Host "Wang: $wang"
+Write-Host "Wang: $wang (application CWANG=$env:CWANG)"
 $env:WANG_EXE = $wang
 $targetIsWindows = $Target -match '^(windows|win32|x86_64-pc-windows-(msvc|gnu))$'
 $targetIsApple = $Target -in @('macos', 'aarch64-apple-darwin')
@@ -90,8 +90,12 @@ try {
         $testFiles = Get-ChildItem -Path $testDir -Filter '*.test.wang' | Sort-Object Name
         $failed = 0
         foreach ($tf in $testFiles) {
-            Write-Host "test $($tf.Name)"
-            & $wang test $tf.FullName --native
+            $applicationMode=$env:CWANG
+            try {
+                $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application -TestFile $tf.Name
+                Write-Host "test $($tf.Name) CWANG=$env:CWANG"
+                & $wang test $tf.FullName --native
+            } finally { $env:CWANG=$applicationMode }
             if ($LASTEXITCODE -ne 0) {
                 $failed += 1
                 Write-Host "  FAILED $($tf.Name)"
