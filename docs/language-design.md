@@ -597,6 +597,8 @@ Portable AVC decoding pairs the bounded MP4 sample table with the encoder's exac
 
 The look renderer keeps the display LUT in the saved JSON. File access happens only on explicit import. During GPU setup, scene row 9 points at the LUT domain, inverse range, strength and red-fastest RGB entries. The common Metal and HLSL post stage and CPU path order the fractional RGB components to interpolate four tetrahedron corners. Grading follows the display transform, look and legacy contrast, before byte quantization.
 
+Built-in kit insertion generates ordinary part statements. Replay retains a declaration when its mesh fingerprint matches, otherwise it records the final mesh snapshot. The parser needs no kit-specific syntax.
+
 Limb remeshing projects closed rings through a triangle BVH. Ring spacing decreases toward a chosen joint. On a solid, two projected Coons grids keep exceptional vertices at the ends. On a cuff, paired inner and outer loops join across two annuli. UV seams follow the rims and a single longitudinal cut. A ring starts at vertex `ring * sides` and runs around the signed axis. The operation appends an unbound rest mesh.
 
 Quad flow scores local topology with the signed angle defect and squared valence error. Bend zones raise that error cost linearly toward their centers. Each sweep replaces disjoint two-face disks, preserves the six boundary edges and checks neighboring normals and convexity when sliding endpoints. Final manifold and quad checks precede publication. This is a local CPU pass.

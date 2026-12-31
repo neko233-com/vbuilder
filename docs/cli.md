@@ -916,7 +916,8 @@ Add an [armillary sphere](game-assets.md#fixtures) by embedding its source in th
 
 **No-plugin path**: `vbuilder-cli addon builtin lod --args '{"radius":8,"segments":32,"lod1":50,"lod2":20}' --json`. Omit `--json` for source only. `addon catalog` lists `builtins` with defaults. MCP `addon_builtin` takes `id` and optional `args`. No grants, plugin directories or writes are needed. For [selected mesh LOD](agent.md#built-in-kits-and-auto-lod), use `agent apply`.
 
-- `bevel`: width, depth, height, bevel (mm), segments 1..16, material.
+- `bevel` takes width, depth, height, bevel (mm), segments 1..16, material and up to five decreasing `lod_segments` below the base count.
+- `weapon` takes `length_cm` from 30 through 300 (default 110). Use [model.kit](agent.md#built-in-kits-and-auto-lod) in an Agent plan to insert it at a named hand socket.
 - `lod`: sphere radius (cm), segments 12..192, decreasing lod1 / lod2 percentages 5..99, material. Segment counts approximate the triangle ratios; the report includes the actual sizes.
 - `character`: style human / 8head (80..300 cm) or heroine (120..200 cm), height_cm.
 - `modifier`: preset vase / handle / hollow_box, scale in percent, material.

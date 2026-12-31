@@ -531,7 +531,7 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 - **Blender-style operators** (`src/BlenderOps.wang`, strict watertight gate):
   `curve_tube`, `nurbs_patch`, `curve_array`, `profile_loft`, `rounded_box` (use `profile="round"` for spherical corners), `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
   `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
-- **[Built-in kits](docs/agent.md#built-in-kits-and-auto-lod)**: bevel cases, automatic LOD, socket characters and modifier presets. Use `addon builtin`, MCP `addon_builtin` or Studio’s .wang tab without a plugin host.
+- **[Built-in kits](docs/agent.md#built-in-kits-and-auto-lod)**: bevel cases, automatic LOD, socket characters, weapons and modifier presets. **Insert kit** and `model.kit` preserve editable stages and place gear at named sockets. Use `addon builtin`, MCP `addon_builtin` or Studio’s .wang tab without a plugin host.
 - **Blender-style add-ons** (`vbuilder-cli addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
   four bundled native `.wang` hot-reload add-ons in `examples/addons/` — `quick_hardsurface`,
   `blender_lod_chain`, `blender_character_sockets`, `blender_modifier_stack` — with category,

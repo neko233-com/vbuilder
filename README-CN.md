@@ -483,7 +483,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 - **Blender 风格算子**（`src/BlenderOps.wang`，严格水密门禁）：
   `curve_tube`、`nurbs_patch`、`curve_array`、`profile_loft`、`rounded_box`（用 `profile="round"` 生成球面圆角）、`revolve`/`lathe`、`sweep`/`tube`、`bevel`、`inset`、`subdivide`、
   `smooth`（Taubin）、`decimate`（水密 LOD）、`weld`、`flip`、`recalc`、`hollow`/`solidify`、`uv`。
-- **[内置工具](docs/agent.md#built-in-kits-and-auto-lod)**：倒角外壳、自动 LOD、带挂点角色、修改器预设。通过 `addon builtin`、MCP `addon_builtin` 或桌面 .wang 面板直接使用，无需加载插件。
+- **[内置工具](docs/agent.md#built-in-kits-and-auto-lod)**：倒角外壳、自动 LOD、带挂点角色、武器和修改器预设。用“插入预设”或 `model.kit` 将装备对齐挂点，保留可编辑参数。通过 `addon builtin`、MCP `addon_builtin` 或桌面 .wang 面板直接使用，无需加载插件。
 - **Blender 风格插件包**（`vbuilder-cli addon list|info|run|enable|disable|catalog`，MCP `addon_*`）：
   `examples/addons/` 内置 4 个原生 `.wang` 热加载插件 —— `quick_hardsurface`、
   `blender_lod_chain`、`blender_character_sockets`、`blender_modifier_stack` —— 带分类、属性面板、

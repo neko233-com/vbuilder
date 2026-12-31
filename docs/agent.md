@@ -430,6 +430,20 @@ For game levels use MCP `addon_builtin` with `{"id":"level","args":{"pieces":[{"
 
 `agent spec` exposes `builtins`. Invoke MCP `addon_builtin` with e.g. `{"id":"character","args":{"style":"human","height_cm":180}}`, or [use the CLI](cli.md). The response contains editable source, measured part sizes and socket names; no external code runs.
 
+To insert kits into an existing unbound scene, choose **Insert kit** in Studio. Select a `socket_` part first to use its bounds center. Other selections place the kit at the origin. **New from kit** replaces the scene. Inserted parts share one undo step. Switch between the individual LOD parts in solo mode.
+
+The same Agent plan can add a character, place a weapon and attach a radio blockout to a belt location. Use these entries in `ops`.
+
+```json
+[
+  {"op":"model.kit","id":"character","name":"hero","args":{"style":"human","height_cm":180}},
+  {"op":"model.kit","id":"weapon","name":"sword","anchor":"socket_hero_hand_r","rotation":[0,90,0]},
+  {"op":"model.kit","id":"bevel","name":"radio","args":{"segments":5,"lod_segments":[3,1]},"anchor":"socket_hero_pelvis"}
+]
+```
+
+The operation converts physical units, rotates about the kit origin in XYZ degrees and adds the anchor bounds center plus `offset` in world axes. These placements are static. Bind the gear or author wardrobe events for motion. Source declarations stay parametric until another operation replaces the geometry. The receipt lists `parts`, `sockets`, `origin`, resolved `args`, `unit` and optional `lod_group` with thresholds in scene units. Use a unique prefix and export each LOD separately. **Bevel LOD** varies the number of bevel segments before generating UVs so protected seams can survive.
+
 For an **existing** static closed part use this op in an unbound Agent plan:
 `{"op":"model.lod","source":"body","name":"hero","ratios":[0.5,0.2]}`.
 The original stays LOD0. The operation appends independent snapshots `hero_LOD1`, `hero_LOD2`, etc. and reports `detail.levels` plus a `detail.lod_group` suitable for runtime selection. Distances use model units, with starter coverage and hysteresis thresholds; export levels separately rather than drawing overlapping copies.
