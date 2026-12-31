@@ -234,6 +234,8 @@ the batches, including legacy loose stamps. Scenes without any batch markers omi
 
 Open [Noon's patrol](../examples/noon.patrol.timeline.json) with the [keeper project](../examples/characters/noon.vproject). The shot links directly to [Meridian Court](../examples/levels/meridian.level.json) in its `props` array.
 
+The follow camera looks down the stair run from above the rail and aims 160 mm above the pelvis joint. Recheck it with `agent viewport examples/noon.patrol.timeline.json --shot-camera --actor keeper --range 0,288 --step 1 --width 192 --height 144 --device gpu --dry-run --json`. On Apple M4, all 289 frames kept the visible silhouette inside the image and the highest masked fraction was 2.94% at frame 103. Coverage depends on resolution and backend.
+
 ```json
 {"schema":"vbuilder.level-link/1","layout":"meridian.json",
  "fixtures":[{"file":"armillary.vbuilder","x":0,"y":0,"floor":1}]}
