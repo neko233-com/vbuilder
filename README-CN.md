@@ -110,7 +110,7 @@
 
 [`film mux VIDEO.mp4 --audio INPUT.aac`](docs/film.md#attach-encoded-aac) 复用 wang-av 封装全 IDR 的 High 4.1 视频和 48 kHz AAC-LC 音轨，逐包回读校验。
 
-可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV 和视频，用 `film audio` 提取音轨。
+可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV、FLAC 和视频，用 `film audio` 提取 PCM 音轨。游戏音效支持通过 wang-audio 读取 IMA 和 Microsoft ADPCM WAV。
 
 用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4、WebM、AVI 或 MOV。可在 Studio 中混合 WAV 或 FLAC 音轨，带立体声时输出 MP4。
 
