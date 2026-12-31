@@ -1,4 +1,5 @@
-import Binary;
+import Wav;
+import Av;
 // Deterministic PCM WAV editing and mixing (mono/stereo, 8/16/24/32-bit input).
 import "FsUtil.wang" as Files;
 import "EditJson.wang" as J;
@@ -8,16 +9,6 @@ pub class LoadResult { ok:bool; error:string; clip:Clip; }
 
 pub fn empty_clip(rate:int32,channels:int32) -> Clip {
     return new Clip {sample_rate:rate,channels:channels,samples:List.New()};
-}
-fn tag(data:bytes,p:int32) -> string {
-    if (p<0 || p+4>data.Len()) { return ""; }
-    return data.Slice(p,p+4).AsString();
-}
-fn u16(data:bytes,p:int32) -> int32 {
-    return (data[p] as int32)+(data[p+1] as int32)*256;
-}
-fn u32(data:bytes,p:int32) -> int64 {
-    return (data[p] as int64)+(data[p+1] as int64)*256+(data[p+2] as int64)*65536+(data[p+3] as int64)*16777216;
 }
 fn fail_load(msg:string) -> LoadResult {
     return new LoadResult {ok:false,error:msg,clip:empty_clip(44100,1)};
@@ -42,30 +33,21 @@ fn read_sample(data:bytes,p:int32,bits:int32) -> float64 {
 pub fn load_wav(data:bytes) -> LoadResult {
     if (data.Len()<44) { return fail_load("WAV too short"); }
     if (data.Len()>268435456) { return fail_load("WAV exceeds 256 MiB"); }
-    if (tag(data,0)!="RIFF" || tag(data,8)!="WAVE") { return fail_load("expected RIFF/WAVE"); }
-    var format=0; var channels=0; var rate=0; var bits=0; var block=0; var data_at=-1; var data_size=0;
-    var found_fmt=false;
-    var pos=12;
-    while (pos+8<=data.Len()) {
-        const id=tag(data,pos); const size=u32(data,pos+4);
-        if (size<0 || size>(data.Len() as int64)) { return fail_load("invalid WAV chunk size"); }
-        const sz=size as int32; const body=pos+8; const end=body+sz;
-        if (end>data.Len()) { return fail_load("truncated WAV chunk"); }
-        if (id=="fmt ") {
-            if (size<16) { return fail_load("fmt chunk too short"); }
-            format=u16(data,body); channels=u16(data,body+2); rate=u32(data,body+4) as int32;
-            block=u16(data,body+12); bits=u16(data,body+14); found_fmt=true;
-        } else if (id=="data") { data_at=body; data_size=size as int32; }
-        const pad=(size%2) as int32; pos=end+pad;
+    // Stock PCM16 inspection is zero-copy. The shared AV reader covers
+    // the wider integer formats and noncanonical fmt chunk lengths.
+    const pcm=Wav.inspect_pcm16(data,0,data.Len(),10000000,65536);
+    var channels=pcm.channels; var rate=pcm.sample_rate; var frames=pcm.frames;
+    var data_at=pcm.pcm_offset; var bits=16;
+    if (!pcm.ok) {
+        if (pcm.code!="unsupported_format") { return fail_load("invalid PCM WAV: "+pcm.code); }
+        const fmt=Av.ParseWav(Crypto.HexEncode(data));
+        if (!fmt.Ok) { return fail_load("invalid PCM WAV"); }
+        channels=fmt.Channels; rate=fmt.SampleRate; frames=fmt.Frames; bits=fmt.BitsPerSample; data_at=fmt.DataOffset;
     }
-    if (!found_fmt || data_at<0) { return fail_load("missing fmt or data chunk"); }
-    if (format!=1) { return fail_load("only PCM format 1 is supported"); }
     if (channels<1 || channels>2) { return fail_load("only mono or stereo WAV is supported"); }
     if (rate<1 || rate>192000) { return fail_load("sample rate must be 1..192000"); }
     if (bits!=8 && bits!=16 && bits!=24 && bits!=32) { return fail_load("bits must be 8, 16, 24 or 32 PCM"); }
     const bytes_per=bits/8;
-    if (block!=channels*bytes_per || data_size%block!=0) { return fail_load("invalid WAV block alignment"); }
-    const frames=data_size/block;
     if (frames>10000000) { return fail_load("WAV exceeds 10000000 frames"); }
     const clip=new Clip {sample_rate:rate,channels:channels,samples:List.New()};
     var p=data_at;
@@ -82,35 +64,18 @@ pub fn duration(clip:Clip) -> float64 {
     if (clip.sample_rate<1) { return 0.0; }
     return clip_frames(clip) as float64/clip.sample_rate as float64;
 }
-pub fn pcm16(rate:int32,channels:int32,frames:int32) -> bytes {
-    if (rate<1 || rate>192000 || (channels!=1 && channels!=2) || frames<0 || frames>10000000) { return Bytes.New(0); }
-    const data_len=frames*channels*2;
-    const total=44+data_len;
-    if (total>268435456) { return Bytes.New(0); }
-    const data=Bytes.New(total);
-    data[0]=82; data[1]=73; data[2]=70; data[3]=70;
-    Binary.write_le(data,4,4,(total-8) as int64);
-    data[8]=87; data[9]=65; data[10]=86; data[11]=69;
-    data[12]=102; data[13]=109; data[14]=116; data[15]=32;
-    Binary.write_le(data,16,4,(16) as int64); Binary.write_le(data,20,2,(1) as int64); Binary.write_le(data,22,2,channels as int64);
-    Binary.write_le(data,24,4,rate as int64); Binary.write_le(data,28,4,(rate*channels*2) as int64);
-    Binary.write_le(data,32,2,(channels*2) as int64); Binary.write_le(data,34,2,(16) as int64);
-    data[36]=100; data[37]=97; data[38]=116; data[39]=97;
-    Binary.write_le(data,40,4,data_len as int64);
-    return data;
-}
 pub fn save_wav(clip:Clip) -> bytes {
-    if (clip.channels<1 || clip.samples.Len()%clip.channels!=0) { return Bytes.New(0); }
-    const data=pcm16(clip.sample_rate,clip.channels,clip_frames(clip));
-    if (data.Len()==0) { return data; }
-    var p=44;
+    const ch=clip.channels; const rate=clip.sample_rate; const n=clip_frames(clip);
+    if (rate<1 || rate>192000 || (ch!=1 && ch!=2) || n>10000000 || clip.samples.Len()%ch!=0) { return Bytes.New(0); }
+    const data=Bytes.New(clip.samples.Len()*2);
+    var p=0;
     for i in 0..clip.samples.Len() {
         var v=clip.samples.Get(i); if (v>1.0) { v=1.0; } if (v<-1.0) { v=-1.0; }
         const s=Math.Round(v*32767.0) as int32;
         var u=s; if (u<0) { u+=65536; }
         data[p]=(u%256) as int32; data[p+1]=(u/256) as int32; p+=2;
     }
-    return data;
+    return Wav.encode_pcm16(data,0,n,ch,rate,data.Len()+44).data;
 }
 pub fn load_wav_file(path:string) -> LoadResult {
     if (Files.ext_lower(path)!=".wav") { return fail_load("expected a .wav path"); }

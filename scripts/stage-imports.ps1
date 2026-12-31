@@ -13,16 +13,14 @@ try {
     if ($EngineFiles) {
         $files=@($EngineFiles | ForEach-Object { [IO.Path]::GetRelativePath($repo,$_).Replace('\','/') })
     } else {
-        $report=& $wang get . 2>&1
-        if ($LASTEXITCODE) { throw "Cannot resolve locked Gui dependency: $report" }
+        $report=& "$PSScriptRoot/resolve-packages.ps1" -WangExe $wang
         $slots=@($report | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '[/\\]selector-v2-[0-9a-f]{64}$' })
-        if ($slots.Count -ne 1) { throw "Cannot identify locked Gui cache: $report" }
-        $pkg=$slots[0]
         $lock=Get-Content -Raw -LiteralPath wang.lock
         if ($lock -cnotmatch '(?s)name\s*=\s*"Gui"[^[]+?commit\s*=\s*"([a-f0-9]{40})"') { throw 'No locked Gui revision' }
         $commit=$Matches[1]
-        $head=git -C $pkg rev-parse HEAD
-        if ($LASTEXITCODE -or $head -cne $commit) { throw 'Wrong Gui cache revision' }
+        $matching=@($slots | Where-Object { (git -C $_ rev-parse HEAD) -ceq $commit })
+        if ($matching.Count -ne 1) { throw "Cannot identify locked Gui cache: $report" }
+        $pkg=$matching[0]
         $paths=@(git -C $pkg ls-tree --name-only "$($commit):src")
         if ($LASTEXITCODE -or 'gui.wang' -cnotin $paths) { throw 'Missing Gui entry' }
         $folder=New-Item -ItemType Directory -Force build/gui-source

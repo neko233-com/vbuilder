@@ -33,6 +33,8 @@ macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `l
 
 Wang `v1.0.10` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` 或 `uint64` 字段组成的宽局部值结构。按声明顺序自然对齐后，总大小须为 20 至 32 字节，对齐为 4 或 8 字节。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
 
+CLI 和桌面共用 OpenSpine 采用的 [wang-av](https://github.com/neko233-com/wang-av/tree/v0.15.0) 框架，锁定 `v0.15.0` 和传递依赖。首次手动运行检查或原生测试前，设置 `$env:CWANG=0`、`$env:WANG_HOME="$PWD/build/wang-home"`，执行 `pwsh -NoProfile -File scripts/resolve-packages.ps1`。构建脚本会自动恢复依赖，只有冷缓存需要联网。PCM16 用标准库 `Wav`，其他整数 PCM、内存 MP4 顶层盒及 AVC 参数集解析用 `Av`。可编辑浮点音轨、片段时间表、I_PCM/P_Skip 图像和 ipcm 交付约束留在 Film 层。
+
 桌面依赖 `wang-gui` 的 `v0.7.0` 标签。`wang.lock` 保留该标签解析出的提交供完整性检查。在 macOS arm64 上使用分平台正式版 Wang `v1.0.11` 和同一提交的文档。Windows x64 尚待对应正式包。新版要求模块键和别名使用 PascalCase。首次直接检查 GUI 前运行 `pwsh -NoProfile -File scripts/stage-imports.ps1`。构建脚本会自动执行这一步，从锁定提交读取源码，只在 `build/gui-source/` 中迁移导入。BlackEngine 适配器保留原始和编译输入两份 SHA-256。
 
 当前限制：Wang 1.0.11 的 `CWANG=0` 后端拒绝现有窗口、GPU 计算和文件服务用到的动态 `Ptr.Call*`。CLI 和 GUI 均通过所有权检查，原生构建仍被该限制阻断。官方离屏表面只接受 WGDL 绘制指令，无法承载这些计算内核。下文的早期构建、真机和引擎结果仅对应各自标注的版本。

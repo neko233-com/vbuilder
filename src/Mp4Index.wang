@@ -2,6 +2,7 @@
 // untrusted movie importer. Read only headers and the bounded moov index;
 // validate every sample, sync table and chunk extent before copying media.
 import Binary;
+import Av;
 import "MovieFile.wang" as IoMod;
 import "EditJson.wang" as J;
 
@@ -37,19 +38,21 @@ fn count(b:bytes,p:int32,stride:int32) -> int32 {
 // AVCDecoderConfigurationRecord with complete SPS/PPS length fields. This
 // reader is deliberately restricted to VBuilder's 4-byte NAL length format.
 fn config_ok(b:bytes,first:int32,end:int32) -> bool {
-    if (end-first<11 || b[first]!=1 || b[first+4]%4!=3) { return false; }
-    var n=b[first+5] as int32%32; var p=first+6;
-    for i in 0..2 {
-        if (i==1) { if (p>=end) { return false; } n=b[p] as int32; p+=1; }
-        if (n<1) { return false; }
-        for k in 0..n {
-            if (end-p<4) { return false; }
-            const size=Binary.read_be(b,p,2) as int32; p+=2;
-            if (size<2 || size>end-p || b[p]%32!=7+i || b[p]>=128) { return false; }
-            p+=size;
-        }
+    if (end-first<11 || end-first>1048576) { return false; }
+    const cfg=Av.ParseAvcConfig(Crypto.HexEncode(b.Slice(first,end)));
+    if (!cfg.Ok || cfg.NalLengthSize!=4 || cfg.Sps.Len()<1 || cfg.Pps.Len()<1) { return false; }
+    var size=7;
+    for unit in cfg.Sps {
+        const bytes_in=Crypto.HexDecodeBytes(unit);
+        if (bytes_in.Len()<2 || bytes_in[0]>=128 || bytes_in[0]%32!=7) { return false; }
+        size+=2+bytes_in.Len();
     }
-    return p==end;
+    for unit in cfg.Pps {
+        const bytes_in=Crypto.HexDecodeBytes(unit);
+        if (bytes_in.Len()<2 || bytes_in[0]>=128 || bytes_in[0]%32!=8) { return false; }
+        size+=2+bytes_in.Len();
+    }
+    return size==end-first;
 }
 
 pub class Chunk {
@@ -252,26 +255,32 @@ pub fn read(path:string) -> Index { return inspect(path,false); }
 pub fn memory(data:bytes) -> Index {
     const index=empty(); index.bytes_total=data.Len() as int64;
     index.error="invalid movie box layout";
-    var pos=0; var boxes=0; var movie=Bytes.New(0); var typed=false;
-    while (pos<data.Len()) {
-        if (data.Len()-pos<8 || boxes>=1024) { return index; }
-        const tag=kind(data,pos); var n=Binary.read_be(data,pos,4); var head=8;
-        if (n==1) {
-            if (data.Len()-pos<16) { return index; }
-            head=16; n=Binary.read_be(data,pos+8,8);
+    const reader=Av.CreateIsoBoxReader(index.bytes_total,index.bytes_total,1024,1048576);
+    var base=0; var movie=Bytes.New(0); var typed=false;
+    while (base<data.Len()) {
+        var end=data.Len(); if (end-base>1048576) { end=base+1048576; }
+        const chunk=data.Slice(base,end); var cursor=0;
+        while (cursor<chunk.Len()) {
+            const event=reader.Push(chunk,cursor);
+            if (!event.Ok || event.Consumed<1) { return index; }
+            cursor+=event.Consumed;
+            if (event.Kind!=1) { continue; }
+            if (event.BoxSize<event.HeaderSize) { return index; }
+            const tag=kind(data,event.BoxStart as int32);
+            if (tag=="ftyp") { if (typed) { return index; } typed=true; }
+            if (tag=="mdat") {
+                if (index.media_start!=0) { return index; }
+                index.media_start=event.BoxStart+event.HeaderSize;
+                index.media_end=event.BoxStart+event.BoxSize;
+            }
+            if (tag=="moov") {
+                if (event.HeaderSize!=8 || event.BoxSize>67108864 || movie.Len()!=0) { return index; }
+                movie=data.Slice(event.BoxStart as int32,(event.BoxStart+event.BoxSize) as int32);
+            }
         }
-        if (n<head || n>data.Len()-pos) { return index; }
-        if (tag=="ftyp") { if (typed) { return index; } typed=true; }
-        if (tag=="mdat") {
-            if (index.media_start!=0) { return index; }
-            index.media_start=(pos+head) as int64; index.media_end=pos as int64+n;
-        }
-        if (tag=="moov") {
-            if (head!=8 || n>67108864 || movie.Len()!=0) { return index; }
-            movie=data.Slice(pos,pos+n as int32);
-        }
-        boxes+=1; pos+=n as int32;
+        base=end;
     }
+    if (!reader.Finish().Ok) { return index; }
     if (!typed || movie.Len()<16 || index.media_start==0) { return index; }
     index.error=index.metadata(movie);
     return index;
