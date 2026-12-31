@@ -85,6 +85,8 @@ pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixtur
 
 可在下方导入诊断命令中追加 `-BlackEngineMasks`。VBuilder 将 BlackEngine 的 CPU 蒙皮结果从正面、侧面和斜向投影，使用 Wang 的 [WGDL v2](https://github.com/neko233-com/wang-gui/blob/5b7ef5e224f224d157bd3d6e689634d22bb07b38/drawlist/TextureProviderV2.md) 离屏接口在 GPU 绘制三角形轮廓。按平台请求 Metal 或 D3D12，后端不可用时失败。每个角度对行走角色回读 17 次、对护腕回读 7 次 512×512 RGBA，逐帧与编辑器独立投影计算交并比，最低要求 0.995。每个角度还须有至少四种不同的轮廓。静态关卡 Meridian Court 另有三个角度，分批绘制并保留前一批的覆盖。BlackEngine 导入 1,277 个场景实体和 23,748 个三角形，逐面角核对世界坐标，并检查 GLB 携带的碰撞盒、门洞、楼梯与步行图。`court.physics` 使用 BlackEngine `Physics3d` 的 1,007 个静态刚体检查节点、路径中点、36 级踏步与门洞内外的支撑面。适配器按角色高度筛选碰撞盒，使用引擎 `StaticSweep` 检查双向净空及门框接触，并在验证后的交付图上遍历 27 个节点。该测试没有运行引擎导航控制器。结果位于 `offscreen_masks`。该诊断仅验证离屏三角形覆盖，不验证深度、材质、计算着色器、桌面窗口或引擎运行帧。
 
+导入诊断的 `court_frames` 使用 BlackEngine 的 `Pipeline.RenderOrtho` 在 CPU 绘制角色和庭院。适配器逐帧平移跟踪相机，让 17 个行走姿态依次经过三处门洞和两根立柱。每帧分别绘制两层，再按两种顺序共用深度缓冲，逐像素比较最近面的颜色与深度。位置偏移由用例指定，不能用于衡量步幅或根运动。这里的 CPU 数据和下方 GPU 离屏覆盖均不满足 Vulkan 运行帧门禁。
+
 护腕用例由 `integration/GearReference.wang` 从绑定数据和原始动作独立计算参考位置，同时导出带两个关节、双四元数修正和单帧扣件形变的 GLB。适配器用 BlackEngine 的 glTF 访问器解码 6 个形变目标和两块 UV 之间的 8 个共享顶点，按权重在绑定空间应用位置增量，再交给 BlackEngine 蒙皮。7 个非等间隔采样共检查 2,016 个三角形角点，误差须小于 0.000001 米。报告中的 `guard` 和 `offscreen_masks.guard` 不代表引擎自行播放形变轨或读取贴图。
 
 `-BlackEngineImportOnly` 仅用于内置 BlackEngine 适配器。它校验新烘焙的 GLB、骨架、比例、根运动和 CPU 蒙皮数据，写入 `import.json` 后退出。内置适配器单独编译 `integration/WalkReference.wang`，从 `human_180.vbuilder` 和原始动作生成参考位置。BlackEngine 从 GLB 读取 17 个采样时刻，对照 84,660 个三角形角点位置，其中 31,212 个来自挂点。`max_position_error_m` 和 `max_socket_error_m` 均须小于 0.00001 米。此检查不覆盖采样点之间的插值。成功时 `import_verified=true`，`runtime_verified=false`，引擎整体验收仍为 `untested`。此模式不输出帧，也不能通过 `-RequireComplete`。

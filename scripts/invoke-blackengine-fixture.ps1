@@ -122,7 +122,7 @@ try {
     foreach ($rel in $modules) { $hashes["compiled/$rel"]=(Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant() }
     New-Item -ItemType Directory -Path driver | Out-Null
     $driver = if ($ImportOnly) { 'driver/BlackEngineImport.wang' } else { 'driver/BlackEngineRuntime.wang' }
-    foreach ($entry in 'CourtPhysics.wang','BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
+    foreach ($entry in 'CourtPhysics.wang','CourtFrames.wang','BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
         Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver
         $hashes["driver/$entry"] = (Get-FileHash -LiteralPath "driver/$entry").Hash.ToLowerInvariant()
     }
@@ -167,6 +167,26 @@ try {
     $metrics.upstream_ownership_diagnostics = $diagnostics
     $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
     if ($ImportOnly) {
+        $frames=$metrics.court_frames
+        if ($frames.backend -cne 'BlackEngine Pipeline.RenderOrtho CPU' -or $frames.samples.Count -ne 17 -or
+            $frames.checked_pixels -ne 783360 -or $frames.unique -lt 12 -or $frames.visible -lt 90000 -or
+            $frames.occluded -lt 35000 -or @($frames.samples.rgb_sha256 | Sort-Object -Unique).Count -ne $frames.unique) {
+            throw 'Missing courtyard actor samples or inadequate occlusion.'
+        }
+        [long]$shown=0
+        [long]$hidden=0
+        for ($i=0;$i -lt 17;$i++) {
+            $frame=$frames.samples[$i]
+            if ($frame.step -ne $i -or [Math]::Abs($frame.x_m+2.4-0.3*$i) -gt 1e-6 -or
+                $frame.rgb_sha256 -cnotmatch '^[a-f0-9]{64}$' -or $frame.visible -le 0 -or $frame.occluded -lt 0 -or
+                ($i%8 -eq 0 -and ($frame.visible -lt 7000 -or $frame.occluded -ne 0)) -or
+                ($i%8 -eq 4 -and ($frame.visible -gt 1000 -or $frame.occluded -lt 7000))) {
+                throw "Unexpected terrace or pillar visibility at step $i."
+            }
+            $shown+=$frame.visible
+            $hidden+=$frame.occluded
+        }
+        if ($shown -ne $frames.visible -or $hidden -ne $frames.occluded) { throw 'Invalid actor coverage totals.' }
         $court=$metrics.court
         $p=$court.physics
         if ($p.bodies -ne 1007 -or $p.reachable -ne 27 -or $p.floor_rays -ne 98 -or $p.treads -ne 36 -or
@@ -181,7 +201,7 @@ try {
         if ($rc -or (Test-Path 'cpu.png') -or (Test-Path 'frame.png') -or (Test-Path 'metrics.json')) {
             throw 'Import-only execution failed or produced unexpected frame data.'
         }
-        $reason='BlackEngine verified GLB import and CPU skin deformation. Engine frame rendering was not requested.'
+        $reason='BlackEngine verified GLB import, CPU skin deformation, court physics and 17 CPU depth frames. GPU runtime remains unverified.'
         if ($Masks) {
             $maskProgram=Join-Path $work "masks/vbuilder$ext"
             & $maskProgram 2>&1 | Set-Content -LiteralPath 'masks.log' -Encoding utf8
