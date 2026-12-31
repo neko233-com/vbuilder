@@ -22,6 +22,8 @@ For paired gear, start from the [pauldron graph](../../examples/characters/pauld
 Use `agent export-static FILE --parts '["rivets","left_plate"]' -o NEW.glb` to omit construction inputs. Match the receipt order to the requested list and compare `corners_checked` with three times the selected triangle count.
 
 For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
+
+Use **Copy relief** for the exact Studio frame and scale. Preserve the drawing separately. Verify neighbouring frames after erasure, including any `gaps` on keyed strokes.
 Studio **Curves → Fields** offers node edits, drivers, simulation time and **Copy field**. Reuse the operation from the current preview and pin its source revision.
 
 For [USDA sets](../../docs/exchange-import.md#static-usda-layers), inspect `assets layers FILE --json` first. Reorder only direct sublayers. Check `prims` and metric bounds before writing a mesh copy.

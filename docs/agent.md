@@ -782,6 +782,8 @@ Export `--parts '["left_plate","badge"]'`. Scale is scene units per pixel. Origi
 
 Relief merges overlapping strokes by sampling the outer envelope of spheres with radius equal to half the pressure-adjusted stroke width. Pressure has a 3% floor. `depth` (0.05..4, default 1) scales thickness perpendicular to the page. CPU assembly clips both surfaces to a shared rim and writes front and back to the left and right halves of UV0. The combined mesh uses one width- and opacity-weighted colour. It represents one sampled frame.
 
+In Render → Grease, **Copy relief** makes this operation from the current frame. **Add relief** inserts an undoable snapshot at the origin, centred on the canvas in XY, with 0.5 mm per pixel and depth factor 0.6. Grid cycles through 96, 192 and 384. Save the editable drawing separately. Stroke [frame gaps](film.md#animated-ink) apply to both commands.
+
 `device` is `auto`, `gpu` or `cpu`. `grid` controls samples across the longest ink span (32..384, default 192). Thin strokes need radius ≥ 0.8 grid cells. Use at most 4,096 segments and 64M segment samples. Use `device`, `grid` and `depth` only with relief. Omitting `mode` keeps the double-sided ribbon.
 
 | op | Parameters |

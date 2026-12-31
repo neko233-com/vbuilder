@@ -30,6 +30,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Build paired equipment | Feed the [plate and stud](examples/characters/pauldrons.vbuilder) into an [editable graph](examples/characters/pauldrons.field.json) to [raise, place and mirror 24 rivets](docs/agent.md#geometry-graphs). |
 | Deliver the trim | [Export only the rivets](docs/agent.md#static-part-selection) with `agent export-static build/rivets.vproject --part rivets -o build/rivets.glb`. |
 | Draw a badge | Turn [four pressure strokes](examples/characters/star-badge.grease.json) into a [closed emblem](docs/agent.md#ink-relief) with separate front and back UVs. |
+| Animate ink | Open the drawing in Render → Grease. [Trace the previous frame](docs/film.md#animated-ink) and bake a chosen frame with **Add relief**. |
 | Rig a character | [Map joint axes](docs/cli.md#joint-mapping), build [modular controls](docs/agent.md#modular-control-rigs) and pin hands and feet with [Body IK](docs/agent.md#whole-body-ik). |
 | Deform the mesh | Paint [weight layers and masks](docs/agent.md#weight-layers), mix [dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), apply [Delta Mush](docs/agent.md#delta-mush) and key [in-between shapes](docs/morph.md#in-between-shapes). See [GPU parity checks](docs/gpu-audit.md). |
 | Style hair | [Paint scalp density and order modifiers](docs/agent.md#scalp-grooming). Generated strands inherit the scalp skin and export as tapered meshes. |

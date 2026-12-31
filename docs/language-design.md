@@ -14,6 +14,8 @@ Static export filters apply only to the GLB streams. Names resolve to original p
 
 Ink relief samples signed squared height from tapered planar strokes on the compute device. Shared edge crossings close the two halves on CPU. The result enters the pipe as an ordinary mesh snapshot.
 
+Stroke `gaps` control visibility independently of keyed interpolation. Blank frames freeze existing implicit end points before extending the drawing.
+
 Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 

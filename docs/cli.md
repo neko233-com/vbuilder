@@ -42,6 +42,8 @@ For [face extrusion](agent.md#face-extrusion) use `examples/cornice.field.json` 
 
 [Draw an equipment badge](agent.md#ink-relief) with `model.ink`, `mode:"relief"` in an Agent plan. Choose the GLB parts with `agent export-static FILE --parts '["left_plate","badge"]' -o NEW.glb`.
 
+Use Render → Grease → Copy relief to get a complete operation for the active frame. The film sampler and the CLI respect the same [per-frame gaps](film.md#animated-ink).
+
 Use the same operation with [multi-input graphs](agent.md#geometry-graphs). Choose a stage by changing `graph.output` before a dry run.
 Studio **Curves → Fields → Copy field** gives the operation for the plan’s `ops` array.
 
