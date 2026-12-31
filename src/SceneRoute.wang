@@ -1,0 +1,212 @@
+// A shot links actor locomotion to a verified level instance. Resolve the
+// shortest paths before generating any keys. Preserve each corner and both
+// approaches to every stair flight as exact frame samples.
+import "Core.wang" as c;
+import "Timeline.wang" as tl;
+import "SceneRefs.wang" as refs;
+import "LevelRoutes.wang" as nav;
+import "EditJson.wang" as j;
+import "Anim.wang" as anim;
+import "Rig.wang" as rig;
+import "StudioPacks.wang" as packs;
+import "TakeBake.wang" as bake;
+
+fn nearby(a:float64,b:float64) -> float64 { return b-360*Math.Round((b-a)/360); }
+
+fn cell(nodes:json,point:json) -> int32 {
+    if (Json.Type(point)!="array" || Json.Len(point)!=3) { return -1; }
+    for k in 0..3 { if (!j.integer(j.row(point,k),-4096,4096)) { return -1; } }
+    const x=j.get_int(point,"[0]",0); const y=j.get_int(point,"[1]",0); const z=j.get_int(point,"[2]",0);
+    for i in 0..Json.Len(nodes) {
+        const p=Json.Get(j.row(nodes,i),"cell");
+        if (j.get_int(p,"[0]",0)==x && j.get_int(p,"[1]",0)==y && j.get_int(p,"[2]",0)==z) { return i; }
+    }
+    return -1;
+}
+
+fn placement(q:json,tr:tl.TransformState,unit:float64) -> c.V3 {
+    const p=j.point(q);
+    const v=c.vMul(c.v3(p.x,-p.z,p.y),tr.scale.x/unit);
+    return c.vAdd(c.vRotEuler(v,0,0,tr.rot.z),tr.pos);
+}
+
+class Rail {
+    points:List<c.V3>; distance:List<float64>; ticks:List<int32>; yaw:List<float64>;
+    length:float64; links:int32; stairs:int32; unit:float64;
+    fn add(p:c.V3) {
+        if (self.points.Len()>0) {
+            const d=c.vSub(p,self.points.Last()); const n=c.vLen(d);
+            if (n*self.unit<1e-8) { return; }
+            self.length+=n*self.unit;
+            if (self.points.Len()>1) {
+                const before=c.vSub(self.points.Last(),self.points.Get(self.points.Len()-2));
+                if (c.vDot(c.vNorm(before),c.vNorm(d))>1.0-1e-10) {
+                    self.points.Set(self.points.Len()-1,c.vMul(p,1));
+                    self.distance.Set(self.distance.Len()-1,self.length); return;
+                }
+            }
+        }
+        self.points.Push(c.vMul(p,1)); self.distance.Push(self.length);
+    }
+    fn leg(level:json,tr:tl.TransformState,a:int32,b:int32) -> string {
+        if (a<0 || b<0 || a==b) { return "expected two different walkable cells"; }
+        const nodes=Json.Get(level,"walk.nodes"); const links=Json.Get(level,"walk.links");
+        const pair=Json.Array(); Json.Push(pair,j.idx(a)); Json.Push(pair,j.idx(b));
+        const graph=Json.Object(); Json.Set(graph,"nodes",nodes); Json.Set(graph,"links",links);
+        Json.Set(graph,"spawn_nodes",pair); Json.Set(graph,"routes",nav.routes(nodes,links,pair));
+        const path=nav.path(graph,1);
+        if (!j.flag(path,"reachable")) { return "no walkable connection"; }
+        const order=Json.Get(path,"nodes"); const steps=Json.Get(path,"links");
+        self.links+=Json.Len(steps); if (self.links>8192) { return "route exceeds 8192 links"; }
+        for i in 0..Json.Len(order) {
+            const id=j.get_int(order,j.at(i),-1);
+            self.add(placement(Json.Get(j.row(nodes,id),"position"),tr,self.unit));
+            if (i>=Json.Len(steps)) { break; }
+            const edge=j.row(links,j.get_int(steps,j.at(i),-1));
+            if (Json.Has(edge,"stairs")) {
+                const flight=Json.Get(level,"stairs"+j.at(j.get_int(edge,"stairs",-1)));
+                const start=placement(Json.Get(flight,"start"),tr,self.unit);
+                const end=placement(Json.Get(flight,"end"),tr,self.unit);
+                if (j.get_int(edge,"a",-1)==id) { self.add(start); self.add(end); }
+                else { self.add(end); self.add(start); }
+                self.stairs+=1;
+            }
+        }
+        return "";
+    }
+    fn schedule(first:int32,last:int32,offset:float64) -> string {
+        const n=self.points.Len()-1;
+        if (n<1 || self.length<=0 || last-first<n) { return "allow at least one frame per straight run and stair approach"; }
+        self.ticks.Push(first);
+        for i in 0..n {
+            const diff=c.vSub(self.points.Get(i+1),self.points.Get(i));
+            var yaw=Math.Atan2(-diff.x,diff.y)/c.deg2rad()+offset;
+            if (i>0) { yaw=nearby(self.yaw.Last(),yaw); }
+            self.yaw.Push(yaw);
+            const goal=first+Math.Round(self.distance.Get(i+1)/self.length*(last-first) as float64) as int32;
+            var tick=goal; if (tick<=self.ticks.Last()) { tick=self.ticks.Last()+1; }
+            if (tick>last-(n-i-1)) { tick=last-(n-i-1); }
+            self.ticks.Push(tick);
+        }
+        return "";
+    }
+    fn heading(i:int32,f:int32,width:int32,loop:bool) -> float64 {
+        if (width<1 || (i==0 && !loop)) { return self.yaw.Get(i); }
+        const start=self.ticks.Get(i); const span=self.ticks.Get(i+1)-start;
+        var frames=width; if (frames>span) { frames=span; }
+        const t=Math.Min(1.0,(f-start) as float64/frames as float64);
+        var prior=nearby(self.yaw.Get(i),self.yaw.Last());
+        if (i>0) { prior=self.yaw.Get(i-1); }
+        return prior+(self.yaw.Get(i)-prior)*t*t*(3-2*t);
+    }
+    fn keyframes(mt:tl.MultiTake,actor:tl.MultiObject,row:json,turn:int32) -> string {
+        const root=actor.rig.bones.Get(0);
+        const track=anim.track(root.name);
+        var segment=0;
+        for f in 0..mt.frames+1 {
+            while (segment+1<self.yaw.Len() && f>=self.ticks.Get(segment+1)) { segment+=1; }
+            const a=self.ticks.Get(segment); const b=self.ticks.Get(segment+1);
+            const t=Math.Max(0.0,Math.Min(1.0,(f-a) as float64/(b-a) as float64));
+            const p=c.vLerp(self.points.Get(segment),self.points.Get(segment+1),t);
+            const yaw=self.heading(segment,f,turn,mt.loop);
+            var dx=0.0; var dy=0.0;
+            if (actor.seq.clip.tracks.Len()>0) {
+                const channel=actor.seq.clip.tracks.Get(0);
+                if (channel.bone!=root.name || channel.keys.Len()!=mt.frames+1) { return "expected sampled root motion"; }
+                const key=channel.keys.Get(f); dx=key.tx; dy=key.ty;
+            }
+            track.append(anim.key(0,0,0,yaw,p.x-root.head.x-dx,p.y-root.head.y-dy,p.z));
+        }
+        const layer=bake.direct_track(track,mt.rate,0);
+        Json.Set(layer,"id",Json.FromString("vb_level_route")); Json.Set(layer,"mode",Json.FromString("add"));
+        var tracks=Json.Array(); if (Json.Has(row,"tracks")) { tracks=Json.Get(row,"tracks"); }
+        for i in 0..Json.Len(tracks) { if (j.text(j.row(tracks,i),"id")=="vb_level_route") { return "duplicate vb_level_route layer"; } }
+        Json.Push(tracks,layer); Json.Set(row,"tracks",tracks); return "";
+    }
+
+    fn apply(mt:tl.MultiTake,slot:int32,assets:List<json>,q:json,row:json,record:json) -> string {
+        const actor=mt.objects.Get(slot);
+        const err=j.fields(q,"level cells start end turn_frames yaw");
+        if (err!="") { return err; }
+        const index=mt.index_of(j.text(q,"level"));
+        if (index<0) { return "missing level instance"; }
+        const o=mt.objects.Get(index);
+        if (o.kind!="prop" || o.asset<0 || o.asset>=assets.Len() || Json.Type(assets.Get(o.asset))!="object" ||
+            o.parent!="" || o.attachments.Len()>0 || o.distribution.count>0 || o.transform.keys.Len()!=1) {
+            return "expected a stationary verified level prop";
+        }
+        const place=mt.transform_at(o.id,0); const s=place.scale;
+        if (Math.Abs(place.rot.x)>1e-8 || Math.Abs(place.rot.y)>1e-8 || Math.Abs(s.x-s.y)>1e-8 || Math.Abs(s.x-s.z)>1e-8) {
+            return "level route requires uniform scale and Z rotation";
+        }
+        if (actor.rig.count()==0 || actor.parent!="" || Json.Len(Json.Get(row,"ik"))>0) { return "use an unparented actor, bake IK first"; }
+        for bone in actor.rig.bones {
+            if (bone.parent<0 && bone.name!=actor.rig.bones.Get(0).name) { return "route requires a single root"; }
+        }
+        for key in ["start","end"] {
+            if (Json.Has(q,key) && !j.integer(Json.Get(q,key),actor.start,actor.end)) { return "invalid "+key+" frame"; }
+        }
+        if (Json.Has(q,"turn_frames") && !j.integer(Json.Get(q,"turn_frames"),0,3600)) { return "invalid turn_frames"; }
+        const first=j.get_int(q,"start",actor.start); const last=j.get_int(q,"end",actor.end);
+        if (first>=last || o.start>actor.start || o.end<actor.end) { return "invalid actor or level window"; }
+        var yaw=0.0;
+        if (Json.Has(q,"yaw")) {
+            if (!j.number(Json.Get(q,"yaw"))) { return "expected yaw in degrees"; }
+            yaw=Json.AsF64(Json.Get(q,"yaw")); if (Math.Abs(yaw)>360) { return "expected yaw within one turn"; }
+        }
+        const cells=Json.Get(q,"cells");
+        if (Json.Type(cells)!="array" || Json.Len(cells)<2 || Json.Len(cells)>32) { return "expected 2..32 route cells"; }
+        const level=assets.Get(o.asset); const nodes=Json.Get(level,"walk.nodes");
+        if (Json.Len(nodes)*Json.Len(cells)>262144) { return "split this route into shorter legs"; }
+        var previous=cell(nodes,j.row(cells,0)); const initial=previous;
+        for k in 1..Json.Len(cells) {
+            const next=cell(nodes,j.row(cells,k));
+            const reason=self.leg(level,place,previous,next);
+            if (reason!="") { return "leg "+ToString(k)+": "+reason; }
+            previous=next;
+        }
+        if (mt.loop && (initial!=previous || first!=0 || last!=mt.frames)) { return "loop routes must close over the whole shot"; }
+        const why=self.schedule(first,last,yaw); if (why!="") { return why; }
+        const issue=self.keyframes(mt,actor,row,j.get_int(q,"turn_frames",4));
+        if (issue!="") { return issue; }
+        const markers=Json.Array();
+        for i in 0..self.points.Len() {
+            const item=Json.Object(); Json.Set(item,"frame",j.idx(self.ticks.Get(i)));
+            Json.Set(item,"position",j.xyz(self.points.Get(i))); Json.Push(markers,item);
+        }
+        Json.Set(record,"actor",Json.FromString(actor.id)); Json.Set(record,"level_route",q);
+        Json.Set(record,"asset",j.idx(o.asset)); Json.Set(record,"batch_sha256",Json.Get(level,"batch_sha256"));
+        Json.Set(record,"distance_m",Json.FromF64(self.length)); Json.Set(record,"waypoints",markers);
+        Json.Set(record,"links",j.idx(self.links)); Json.Set(record,"flights",j.idx(self.stairs));
+        return "";
+    }
+}
+
+pub fn resolve(plan:refs.Plan,input:json,assets:List<json>,rigs:List<rig.Rig>,unit:string) -> string {
+    const rows=Json.Get(input,"objects"); const slots:List<int32> = List.New(); const specs:List<json> = List.New();
+    var changed=false;
+    for i in 0..Json.Len(rows) {
+        const row=j.row(rows,i); if (!Json.Has(row,"level_route")) { continue; }
+        if (j.text(row,"kind")!="actor") { return "level_route requires an actor"; }
+        const option=Json.Get(row,"level_route"); changed=true;
+        if (Json.Type(option)!="bool" || Json.AsBool(option)) {
+            if (slots.Len()>=16) { return "expected up to 16 actor routes"; }
+            specs.Push(option); slots.Push(i);
+        }
+        const item=Json.Object();
+        for key in Json.Keys(row) { if (key!="level_route") { Json.Set(item,key,Json.Get(row,key)); } }
+        Json.Set(input,"objects"+j.at(i),item);
+    }
+    if (!changed) { return ""; }
+    if (slots.Len()==0) { return plan.materialize(input); }
+    const base=tl.compile_multi(Json.Stringify(input),rigs,packs.store(packs.home()));
+    if (!base.ok) { return base.error; }
+    for k in 0..slots.Len() {
+        const slot=slots.Get(k); const row=Json.Get(input,"objects"+j.at(slot)); const record=Json.Object();
+        const rail=new Rail {points:List.New(),ticks:List.New(),distance:List.New(),yaw:List.New(),length:0,links:0,stairs:0,unit:c.unit_scale(unit)};
+        const err=rail.apply(base,slot,assets,specs.Get(k),row,record);
+        if (err!="") { return j.text(row,"id")+".level_route: "+err; }
+        Json.Push(plan.records,record); Json.Set(input,"objects"+j.at(slot),row);
+    }
+    return plan.materialize(input);
+}

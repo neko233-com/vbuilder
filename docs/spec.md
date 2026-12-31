@@ -667,6 +667,8 @@ Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene
 
 A [level collider](scene-timeline.md#level-colliders) in `vbuilder.rigid/1` has `shape:"level"`, `mode:"static"` and optional `parts`. The rigid report adds `levels[]` records with `object`, `asset`, `boxes` and `batch_sha256`.
 
+An actor's [`level_route`](scene-timeline.md#actor-routes) selects a `level` prop and ordered `cells`. Optional fields are `start`, `end`, `turn_frames` and `yaw`. A route record in `references` reports `actor`, `asset`, `batch_sha256`, `level_route`, `links`, `flights`, `distance_m` and `waypoints`.
+
 `vbuilder.material-graph/1` supports [named groups](material-graph.md#groups). The `agent graph` result uses `vbuilder.material-edit/1` with `graph`, `compiled` and `outputs`.
 
 `cloth.bake` accepts `settings.layers` for [coupled garments](agent.md#mesh-cloth). Each receipt includes `coupled` when multiple parts share the solve. `parts`, `layer_pairs` and `layer_corrections` identify the solve and its interlayer work.

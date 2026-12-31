@@ -568,6 +568,8 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Level collision](scene-timeline.md#level-colliders) expands each selected box into scene space using its prop instance. Translation and rotation apply to the scaled local centre. Size axes use the absolute local extents.
 
+[Actor routing](scene-timeline.md#actor-routes) runs after project takes and level replay. Shortest paths remain in local level topology until placed in the shot. The root layer corrects horizontal movement and adds ground elevation and heading.
+
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.

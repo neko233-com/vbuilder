@@ -100,6 +100,21 @@ Scene frames increase from zero through the last frame. Source frames may be fra
 
 In Motion select an animated project actor and open **References → Project take**. Edit the JSON, scrub, undo or redo, then **Save refs** to retain a local override. **Make local** or CLI `--flatten` detaches the motion from its take and keeps the project link for the model and binding. Inspect the take in `references` from `timeline scene compose`. Copy its `revision_sha256` inside `project_take` to reject a changed project on reload.
 
+## Actor routes
+
+Place a [stamped level](game-assets.md#levels-in-a-shot) in the scene as a prop. In Motion choose **References → Level route** on the actor. The editor suggests a connected pair of cells. Edit the level object ID and the list of `[x,y,story]` waypoints. Enter `false` to disable a route. Use **Undo**, **Redo** and **Save refs** to retain the live route. **Make local** writes an editable `vb_level_route` additive root track.
+
+```json
+{"id":"pilot","kind":"actor","project_take":{},
+ "level_route":{"level":"tower","cells":[[0,-1,0],[0,2,1],[1,2,1]],"turn_frames":4}}
+```
+
+Choose 2–32 cells from the prop's `level.walk.nodes`. Each leg uses a shortest traversable route on the [walk graph](game-assets.md#walk-paths). Missing cells, disconnected legs and repeated adjacent cells fail. Check each record in `references` for distance in metres, traversed links, stair flights and world-space ground waypoints in scene units. The level instance must remain stationary and unparented with uniform scale and only Z rotation. Use at most 16 routed actors.
+
+The route places the first joint over the path, replacing horizontal displacement while retaining the source pose and vertical bob. Use a single-root, unparented actor. Bake live IK before routing. The default facing is +Y with four frames to turn after a corner. Add `yaw` in degrees to correct a model's facing. Use `turn_frames:0` for instant turns. Optional `start` and `end` frames default to the actor window. Outside that interval the route holds its endpoints. Loop routes must return to the first cell over the entire shot.
+
+The sampler allocates time by distance and keeps exact samples at corners and stair approaches. Stair elevation follows the flight slope. It does not solve individual foot contacts, stride length or moving obstacles. Check carried props and camera motion with [Agent scene inspection](agent.md#inspect-a-shot).
+
 ## Rigid props
 
 Open a linked scene in Motion and choose **Constraints → Rigid bodies**. **Next prop** cycles through eligible objects. Hold Shift to cycle backwards. Choose **Static**, **Kinematic** or **Dynamic** to add a collider. The initial box uses the asset's local bounds converted to scene units. A transform-only prop starts with a 10 cm cube. Click the shape to switch to a sphere. Use **Edit collider** for exact dimensions, friction or velocity. **Release here** uses the current frame.
