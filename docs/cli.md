@@ -36,6 +36,8 @@ The same commands honor sliced strips' source phase, fade windows and exclusive 
 
 **[Surface scatter](spec.md#surface-scatter)**: `vbuilder-cli eval examples/scatter.vbuilder --json`. To query individual placement transforms, dry-run a [model.scatter plan](agent.md#surface-scatter) with `transforms:true`.
 
+Preview a [geometry field](agent.md#geometry-fields) with `agent apply examples/scatter.vbuilder --plan build/pleats.json --dry-run --json`. Set `device` to `gpu` in the operation to require hardware.
+
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.
 
 **[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` (optional `"collapse_ratio":0.35` to contract short edges; add `paired_collapse:true` for symmetry) or `model.remesh` for a voxel / quad / field (QEF signed-distance dual contouring) copy with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.

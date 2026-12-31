@@ -15,6 +15,7 @@
 | 制作环节 | 操作入口 |
 | --- | --- |
 | 材质编辑 | [节点组](docs/material-graph.md#groups)可复用于多件装备和建筑构件，按实例设置颜色、磨损并烘焙贴图。 |
+| 网格变形 | 用[几何场](docs/agent.md#geometry-fields)驱动[褶皱](examples/pleats.field.json)，选取模拟时刻并烘焙成保留 UV 的网格。 |
 | 布料预览 | 用「节点 → 反射公式」编辑[丝绒](examples/velvet.material.json)，在三个角度[检查反射颜色](docs/material-graph.md#closure)。 |
 | 建模与贴图 | 用[多环放样](docs/agent.md#profile-loft)制作袖口和收边，按 [UV 锁定组](docs/uv-tools.md#uv-锁定组)排版并[按 UDIM 分格烘焙](docs/texture-tools.md#udim)。 |
 | 多角色场景 | [嵌套引用子场景](docs/scene-timeline.md#scene-references)，逐实例覆盖动作和挂点，在同一时间轴导出多角色与道具。 |

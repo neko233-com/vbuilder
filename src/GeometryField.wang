@@ -1,0 +1,134 @@
+// Point-domain expressions. The only backwards edges are explicit memory
+// writes. A sample owns scratch registers, never the source geometry.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+
+pub class Node {
+    code:int32; a:int32; b:int32; t:int32; value:c.V3;
+}
+fn bound(x:float64) -> float64 { return Math.Min(1e6,Math.Max(-1e6,x)); }
+fn scalar(code:int32,x:float64,y:float64,t:float64) -> float64 {
+    if (code==10) { return Math.Abs(x); }
+    if (code==11) { return Math.Sin(x); }
+    if (code==12) { return Math.Cos(x); }
+    if (code==13) { return Math.Floor(x); }
+    if (code==14) { return x-Math.Floor(x); }
+    if (code==15) { return Math.Min(1.0,Math.Max(0.0,x)); }
+    if (code==18) { return bound(x+y); }
+    if (code==19) { return bound(x-y); }
+    if (code==20) { return bound(x*y); }
+    if (code==21) { if (Math.Abs(y)<1e-8) { return 0; } return bound(x/y); }
+    if (code==22) { return Math.Min(x,y); }
+    if (code==23) { return Math.Max(x,y); }
+    if (code==26) { if (x<y) { return 1; } return 0; }
+    return bound(x+(y-x)*Math.Min(1.0,Math.Max(0.0,t)));
+}
+fn vector(raw:json) -> c.V3 {
+    if (j.vector(raw,3)) { return j.point(raw); }
+    if (j.number(raw)) { const x=Json.AsF64(raw); return c.v3(x,x,x); }
+    return c.v3(1e30,0,0);
+}
+fn fill(out:c.V3,x:float64) { out.set(x,x,x); }
+fn assign(out:c.V3,v:c.V3) { out.set(v.x,v.y,v.z); }
+
+pub class Program {
+    nodes:List<Node>; slots:List<c.V3>; states:List<c.V3>; memory:List<int32>; writes:List<int32>;
+    rate:int32; limit:int32; target:int32;
+    pub fn parse(graph:json,drivers:json) -> string {
+        if (j.fields(graph,"schema nodes offset zone")!="" || j.text(graph,"schema")!="vbuilder.field/1" ||
+            Json.Type(drivers)!="object") { return "expected vbuilder.field/1 and driver object"; }
+        const rows=Json.Get(graph,"nodes"); const n=Json.Len(rows);
+        if (Json.Type(rows)!="array" || n<1 || n>32) { return "expected 1..32 field nodes"; }
+        const ids:List<string> = List.New(); const inputs:List<string> = List.New();
+        const types=["value","position","normal","index","time","dt","memory","x","y","z",
+            "abs","sin","cos","floor","fract","saturate","length","normalize","add","sub","mul","div","min","max","dot","cross","less","mix","combine","parameter"];
+        for i in 0..n {
+            const row=j.row(rows,i); const id=j.text(row,"id"); const code=types.IndexOf(j.text(row,"op"));
+            if (!j.label(id) || id.Len()>64 || id.Contains(".") || id.Contains("[") || id.Contains("]") ||
+                ids.Contains(id) || code<0) { return "invalid field id or op at nodes"+j.at(i); }
+            const node=new Node {code:code,a:0,b:0,t:0,value:c.v3(0,0,0)};
+            var fields="id op";
+            if (code==0 || code==6 || code==29) {
+                fields+=" value"; node.value=vector(Json.Get(row,"value"));
+                if (c.vLen(node.value)>1e6) { return id+" needs a scalar or XYZ up to 1e6"; }
+                if (code==29) {
+                    inputs.Push(id);
+                    if (Json.Has(drivers,id)) {
+                        node.value=vector(Json.Get(drivers,id));
+                        if (c.vLen(node.value)>1e6) { return "invalid driver "+id; }
+                    }
+                }
+                if (code==6) {
+                    fields+=" next"; if (self.memory.Len()==4) { return "at most four memory nodes"; }
+                    node.a=self.memory.Len(); self.memory.Push(i); self.states.Push(c.v3(0,0,0));
+                }
+            } else if (code>=7) {
+                fields+=" a"; node.a=ids.IndexOf(j.text(row,"a")); if (node.a<0) { return id+".a requires an earlier node"; }
+                if (code>=18) {
+                    fields+=" b"; node.b=ids.IndexOf(j.text(row,"b")); if (node.b<0) { return id+".b requires an earlier node"; }
+                }
+                if (code>=27) {
+                    fields+=" t"; node.t=ids.IndexOf(j.text(row,"t")); if (node.t<0) { return id+".t requires an earlier node"; }
+                }
+            }
+            const bad=j.fields(row,fields); if (bad!="") { return id+": "+bad; }
+            ids.Push(id); self.nodes.Push(node); self.slots.Push(c.v3(0,0,0));
+        }
+        for id in Json.Keys(drivers) { if (!inputs.Contains(id)) { return "unknown field parameter "+id; } }
+        self.target=ids.IndexOf(j.text(graph,"offset"));
+        if (self.target<0) { return "unknown field offset output"; }
+        if (self.memory.Len()>0) {
+            const zone=Json.Get(graph,"zone");
+            if (j.fields(zone,"rate steps")!="" || !j.integer(Json.Get(zone,"rate"),1,240) || !j.integer(Json.Get(zone,"steps"),1,240)) {
+                return "memory requires a simulation zone with rate and steps in 1..240";
+            }
+            self.rate=j.get_int(zone,"rate",0); self.limit=j.get_int(zone,"steps",0);
+            for index in self.memory {
+                const dest=ids.IndexOf(j.text(j.row(rows,index),"next"));
+                if (dest<0) { return "unknown memory input for "+ids.Get(index); }
+                self.writes.Push(dest);
+            }
+        } else if (Json.Has(graph,"zone")) { return "a simulation zone needs memory"; }
+        return "";
+    }
+    pub fn steps(time:float64) -> int32 {
+        return Math.Min(self.limit as float64,Math.Max(0.0,Math.Floor(time*self.rate as float64+1e-8))) as int32;
+    }
+    pub fn cost(count:int32,time:float64) -> int64 {
+        return count as int64*(self.steps(time)+1) as int64*self.nodes.Len() as int64;
+    }
+    pub fn sample(p:c.V3,n:c.V3,index:int32,time:float64) -> c.V3 {
+        const count=self.steps(time); const dt=1.0/self.rate as float64;
+        for i in 0..self.memory.Len() { assign(self.states.Get(i),self.nodes.Get(self.memory.Get(i)).value); }
+        for tick in 0..count+1 {
+            var seconds=time; if (tick<count) { seconds=tick as float64*dt; }
+            for k in 0..self.nodes.Len() {
+                const op=self.nodes.Get(k); const code=op.code; const out=self.slots.Get(k);
+                if (code==0 || code==29) { assign(out,op.value); }
+                else if (code==1) { out.set(bound(p.x),bound(p.y),bound(p.z)); }
+                else if (code==2) { assign(out,n); }
+                else if (code==3) { fill(out,index as float64); }
+                else if (code==4) { fill(out,seconds); }
+                else if (code==5) { fill(out,dt); }
+                else if (code==6) { assign(out,self.states.Get(op.a)); }
+                else {
+                    const a=self.slots.Get(op.a); const b=self.slots.Get(op.b); const t=self.slots.Get(op.t);
+                    if (code==7) { fill(out,a.x); }
+                    else if (code==8) { fill(out,a.y); }
+                    else if (code==9) { fill(out,a.z); }
+                    else if (code==16) { fill(out,bound(c.vLen(a))); }
+                    else if (code==17) { out.unit(a.x,a.y,a.z); }
+                    else if (code==24) { fill(out,bound(c.vDot(a,b))); }
+                    else if (code==25) { out.set(bound(a.y*b.z-a.z*b.y),bound(a.z*b.x-a.x*b.z),bound(a.x*b.y-a.y*b.x)); }
+                    else if (code==28) { out.set(a.x,b.x,t.x); }
+                    else { out.set(scalar(code,a.x,b.x,t.x),scalar(code,a.y,b.y,t.y),scalar(code,a.z,b.z,t.z)); }
+                }
+            }
+            for i in 0..self.memory.Len() { assign(self.states.Get(i),self.slots.Get(self.writes.Get(i))); }
+        }
+        return c.vMul(self.slots.Get(self.target),1);
+    }
+}
+pub fn empty() -> Program {
+    return new Program {nodes:List.New(),slots:List.New(),states:List.New(),memory:List.New(),writes:List.New(),rate:1,limit:0,target:0};
+}

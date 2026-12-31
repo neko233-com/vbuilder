@@ -706,6 +706,35 @@ The solver stores positive face velocities and uses trilinear semi-Lagrangian tr
 
 **Engine sampling**. Read the new `.volume.json` and adjacent PNG as linear data with sRGB conversion and mip generation disabled. The descriptor records the file and decoded pixel SHA-256 values, per-frame seconds, grid size and origin. For cell (x,y,z) use tile `first_tile+z`, column `tile % columns`, row `floor(tile / columns)`. Multiply each tile coordinate by `grid` and add x rightward and y downward from the upper left. Multiply normalized RGB by the three `scale` values for smoke, heat and fuel. Sample at texel centers and interpolate within the same tile before blending slices and frames. Alpha is 255 for used texels. The atlas carries scalar samples. GLB carries the selected surface.
 
+## Geometry fields
+
+Deform an unbound part into a new editable mesh. The operation preserves indices, material and UVs. Keep the input and the plan for another simulation. The selected result is a snapshot and requires no shader at runtime.
+
+```powershell
+$source = & $cli agent inspect examples/scatter.vbuilder --json | ConvertFrom-Json
+$graph = Get-Content examples/pleats.field.json -Raw | ConvertFrom-Json
+$op = @{op="model.field"; source="posts"; name="folds"; graph=$graph
+        time=0.5; drivers=@{height=@(0,0,0.25)}; device="auto"}
+@{schema="vbuilder.agent-edit/1"; base_sha256=$source.revision_sha256; ops=@($op)} |
+  ConvertTo-Json -Depth 32 | Set-Content build/pleats.json
+& $cli agent apply examples/scatter.vbuilder --plan build/pleats.json --dry-run --json
+```
+
+The [pleat graph](../examples/pleats.field.json) settles toward a sinusoidal profile with a damped spring. Inspect `result.steps[].detail` for the compute backend, node evaluations, peak offset in scene units and a hash of the inline graph. `device` defaults to `auto`. Use `gpu` to reject fallback or `cpu` for the float64 implementation. GPU math is float32. The CPU prepares area-weighted normals and checks for collapsed triangles on both paths.
+
+A `vbuilder.field/1` object contains 1–32 ordered `nodes`, an `offset` node ID and an optional `zone`. Unique IDs are up to 64 bytes without brackets or dots. Node values are XYZ. Scalars broadcast across XYZ. Each input names an earlier node except a memory write. Components saturate at ±1 million, angles use radians and indices start at zero.
+
+| op | Inputs and result |
+| --- | --- |
+| value, parameter | Set `value` to a scalar or triple. Only parameter nodes accept a `drivers` override keyed by ID. |
+| position, normal, index, time, dt | Rest point, unit normal, point index, seconds and fixed timestep. Without a zone the timestep is 1. |
+| x, y, z, abs, sin, cos, floor, fract, saturate, length, normalize | Unary `a`. Components and lengths broadcast. Saturate clamps to 0–1. Zero normalizes to zero. |
+| add, sub, mul, div, min, max, dot, cross, less | Binary `a` and `b`. Divisors smaller than 1e−8 in magnitude give zero. Less emits a per-component 0 or 1. |
+| mix, combine | Inputs `a`, `b`, `t`. Mix interpolates with t clamped to 0–1. Combine gathers the first component of each operand. |
+| memory | Initial `value` and `next` node ID, including later nodes. Up to four vector registers per point. |
+
+Memory requires a `zone` with integer `rate` and `steps` in 1–240. Start from rest and advance floor(time × rate) whole steps up to the cap. Each update reads the previous states, evaluates the graph at the step start, then commits all writes simultaneously. Evaluate once more at the requested time for the displacement. The default time is zero. Each operation allows up to 1M vertices, 2M triangles and 32M node evaluations including the final sample.
+
 ## Material graph editing
 
 Run `agent graph examples/lacquer.material.json --json` to inspect a graph up to 1 MiB.
