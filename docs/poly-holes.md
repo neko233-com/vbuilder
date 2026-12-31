@@ -11,10 +11,10 @@ editor, GUI, scene documents or existing polygon operators.
 ## Representation
 
 ```wang
-import "PolyHoles.wang" as holes;
+import "PolyHoles.wang" as Holes;
 
-const f = holes.make(outer_points, hole_loops);                 // zero normal: derive from outer
-const f2 = holes.make_with_normal(outer_points, hole_loops, n); // n fixes the front side
+const f = Holes.make(outer_points, hole_loops);                 // zero normal: derive from outer
+const f2 = Holes.make_with_normal(outer_points, hole_loops, n); // n fixes the front side
 ```
 
 - `Face` stores `outer: List<core.V3>`, `holes: List<List<core.V3>>` and
@@ -31,8 +31,8 @@ const f2 = holes.make_with_normal(outer_points, hole_loops, n); // n fixes the f
 ## Validation and report
 
 ```wang
-const rep = holes.check(face, false); // strict: wrong orientation is an error
-const fixed = holes.check(face, true); // auto-reverse wrong outer / hole loops
+const rep = Holes.check(face, false); // strict: wrong orientation is an error
+const fixed = Holes.check(face, true); // auto-reverse wrong outer / hole loops
 ```
 
 `Report` fields:
@@ -97,7 +97,7 @@ pub fn signed_area(pts: List<core.V3>, normal: core.V3) -> float64
 ## Triangulation
 
 ```wang
-const tr = holes.triangulate(face, "plate", true);
+const tr = Holes.triangulate(face, "plate", true);
 if (tr.ok) {
     const m = tr.mesh; // Core.Mesh, name = "plate"
 }
@@ -143,7 +143,7 @@ them.
 
 ## JSON input
 
-`holes.parse(doc)` uses `EditJson` strict helpers and returns `Parsed`
+`Holes.parse(doc)` uses `EditJson` strict helpers and returns `Parsed`
 (`ok`, `code`, `error`, `face`). It parses structure only; call `check` for
 geometry validation.
 
@@ -196,8 +196,8 @@ geometry validation.
 vbuilder-cli geometry holes build/face.json [--fix] [--json]
 ```
 
-The `.json` file is parsed with `holes.parse` and triangulated with
-`holes.triangulate(face, "holes", fix)`. Without `--fix`, wrong loop orientation
+The `.json` file is parsed with `Holes.parse` and triangulated with
+`Holes.triangulate(face, "holes", fix)`. Without `--fix`, wrong loop orientation
 is rejected with `code:"E_INPUT"` and `detail:"orientation"`; with `--fix` the
 report records `reversed_outer` / `reversed_holes`. Success returns
 `schema:"vbuilder.geometry/1"`, `operation:"holes"`, `fix`, `report`,

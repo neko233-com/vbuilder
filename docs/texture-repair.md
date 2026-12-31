@@ -79,15 +79,15 @@ UV 岛判定沿用 [UvTools/UvAnalysis](uv-tools.md) 的规则：仅当一条几
 ## 调用示例
 
 ```wang
-import "Core.wang" as c;
-import "TextureRepair.wang" as tr;
+import "Core.wang" as C;
+import "TextureRepair.wang" as Tr;
 
-const job = tr.job(256);
-job.add_view(tr.front_view(128, 128, front_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
-job.add_view(tr.side_view(128, 128, side_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
-job.add_view(tr.back_view(128, 128, back_rgba, c.v3(0.5, 0.5, 0.0), 128.0));
-job.add_view(tr.extra_view("extra:left", 128, 128, left_rgba,
-    c.v3(0.5, 0.5, 0.5), c.v3(0.0, 1.0, 0.0), c.v3(0.0, 0.0, 1.0), 128.0));
+const job = Tr.job(256);
+job.add_view(Tr.front_view(128, 128, front_rgba, C.v3(0.5, 0.5, 0.0), 128.0));
+job.add_view(Tr.side_view(128, 128, side_rgba, C.v3(0.5, 0.5, 0.0), 128.0));
+job.add_view(Tr.back_view(128, 128, back_rgba, C.v3(0.5, 0.5, 0.0), 128.0));
+job.add_view(Tr.extra_view("extra:left", 128, 128, left_rgba,
+    C.v3(0.5, 0.5, 0.5), C.v3(0.0, 1.0, 0.0), C.v3(0.0, 0.0, 1.0), 128.0));
 job.set_default("front");
 job.assign_face(3, "side");                 // 单面覆盖
 job.assign_rect(0, 0, 64, 64, "extra:left"); // 像素矩形区域覆盖（优先级更高）
@@ -95,7 +95,7 @@ job.lock_rect(16, 16, 32, 32);               // 手绘区域禁止改动
 job.set_image(atlas_rgba, covered_mask, locked_mask);
 job.set_fallback(24, 24, 24, 255);
 job.set_options(true, 1, true);
-const out = job.repair(mesh);                  // mesh: c.Mesh，含 UV 角点
+const out = job.repair(mesh);                  // mesh: C.Mesh，含 UV 角点
 if (!out.ok()) { /* out.error 是拒绝原因 */ }
 const pixels = out.pixels;                     // 修复后 RGBA8
 const mask = out.covered;                      // 修复后覆盖遮罩
@@ -144,7 +144,7 @@ const report = out.data;                       // 确定性 JSON
 
 - **产品入口有限**：只有 `views repair FILE.json [-o NEW.png]` 这一 CLI 入口；没有 MCP 工具、Agent 操作、工程存储或图形界面。CLI 仅在显式给出 `-o` 时原子发布新 PNG，模块 API 调用方仍需自行处理 `out.png_data()`。
 - **仅正交投影、无遮挡求解**：不读取深度、法线、相机内外参或透视矩阵；不做自动法线选面；不处理背面剔除、透明边缘羽化或抗锯齿；复制视图 RGBA 原值，不做 sRGB/线性转换。
-- **单网格、单 RGBA 通道组**：只处理一个 `c.Mesh` 的当前 UV 层和一组 RGBA 像素，不处理多部件图集、多 UV 层、法线/粗糙度等分通道，也不生成或修改 GLB 材质。
+- **单网格、单 RGBA 通道组**：只处理一个 `C.Mesh` 的当前 UV 层和一组 RGBA 像素，不处理多部件图集、多 UV 层、法线/粗糙度等分通道，也不生成或修改 GLB 材质。
 - **接缝修补能力有限**：只做已覆盖岛边界 Texel 的一圈确定性平均，不保证跨岛几何接缝颜色连续，不推断被遮挡区域，不是内容感知填充；会平滑边界的 1 像素细节（包括有意绘制的高频纹理）。
 - **填充能力有限**：邻域填充是同步 8 邻域均值膨胀，非最近邻/距离场/图像修补；兜底颜色会覆盖所有剩余未锁定空白，包括岛外背景与岛内孔洞；不会跨锁定区域传播。
 - **重叠处理简单**：UV 重叠时只有先光栅化到的面拥有 Texel，其它面的投影不会混合或融合，仅统计 `overlap_samples`。

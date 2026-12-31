@@ -66,10 +66,10 @@ topology. Edit `src/plugin.wang` inside an add-on and the next call loads the ne
 ```
 
 ```wang
-import "PluginHost.wang" as ph;
+import "PluginHost.wang" as Ph;
 
-pub fn run(req: json, host: ph.HostState) -> json {
-    const args = ph.arg_json(req);
+pub fn run(req: json, host: Ph.HostState) -> json {
+    const args = Ph.arg_json(req);
     const src = "part \"p\" = rounded_box(10, 10, 10, 1)\ncheck watertight\n";
     const report = host.eval_script(src);
     if (report.StartsWith("E_DENIED")) { return host.envelope(false, "E_DENIED", report); }

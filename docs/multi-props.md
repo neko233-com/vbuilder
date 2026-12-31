@@ -11,7 +11,7 @@
 ## 公开 API
 
 ```wang
-import "src/MultiProps.wang" as mp;
+import "src/MultiProps.wang" as Mp;
 ```
 
 | 函数 | 说明 |
@@ -76,7 +76,7 @@ import "src/MultiProps.wang" as mp;
 ## 选区与属性探测 `probe`
 
 ```wang
-const report = mp.probe(state, selection, properties, units);
+const report = Mp.probe(state, selection, properties, units);
 ```
 
 - `selection`：非空、无重复的行 ID 数组；所有 ID 必须存在。内部按字节序排序后输出，顺序不影响结果。
@@ -122,7 +122,7 @@ const report = mp.probe(state, selection, properties, units);
 ## 属性事务 `apply`
 
 ```wang
-const result = mp.apply(state, selection, ops);
+const result = Mp.apply(state, selection, ops);
 if (Json.AsBool(Json.Get(result, "ok"))) {
     const nextState = Json.Get(result, "state");
     const receipt = Json.Get(result, "receipt");

@@ -55,12 +55,12 @@ Each part is reduced to:
 ## API
 
 ```wang
-import "ViewportCache.wang" as vc;
+import "ViewportCache.wang" as Vc;
 
-const cache = vc.cache();                          // enabled, 4096 entries, 64 MiB
-const first = vc.plan(cache, vc.empty_snapshot(), sceneA);
-const next  = vc.plan(cache, sceneA, sceneB);      // stateful cache transition
-const delta = vc.diff(sceneA, sceneB);             // stateless: sceneA is the baseline
+const cache = Vc.cache();                          // enabled, 4096 entries, 64 MiB
+const first = Vc.plan(cache, Vc.empty_snapshot(), sceneA);
+const next  = Vc.plan(cache, sceneA, sceneB);      // stateful cache transition
+const delta = Vc.diff(sceneA, sceneB);             // stateless: sceneA is the baseline
 ```
 
 `plan(cache, previous, next)` and `diff(previous, next)` return a `Result` with `error` (`""` on success) and `data` (the plan JSON). Invalid input returns a non-empty `error`, `data.ok == false` and leaves cache counters/entries untouched.

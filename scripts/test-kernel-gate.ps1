@@ -33,27 +33,27 @@ $probeExe = ""
 $reportPath = Join-Path $work "kernel-gate-report.json"
 
 $probe = @'
-import os;
-import "../../../src/Core.wang" as core;
-import "../../../src/Primitives.wang" as prim;
-import "../../../src/Ops.wang" as ops;
-import "../../../src/Csg.wang" as csg;
-import "../../../src/Diagnostics.wang" as diag;
+import OperatingSystem;
+import "../../../src/Core.wang" as Core;
+import "../../../src/Primitives.wang" as Prim;
+import "../../../src/Ops.wang" as Ops;
+import "../../../src/Csg.wang" as Csg;
+import "../../../src/Diagnostics.wang" as Diag;
 
-fn measure_case(name: string, op: string, a: core.Mesh, b: core.Mesh, expect_empty: bool, expected: float64, tol: float64) -> json {
+fn measure_case(name: string, op: string, a: Core.Mesh, b: Core.Mesh, expect_empty: bool, expected: float64, tol: float64) -> json {
     const reps = 6;
-    var m = core.new_mesh("");
+    var m = Core.new_mesh("");
     var dt = 0;
     for r in 0..reps {
-        csg.reset_kernel_state();
-        const t0 = os.monotonic_ms();
-        if (op == "union") { m = csg.union(a, b); }
-        else if (op == "cut") { m = csg.cut(a, b); }
-        else { m = csg.intersect(a, b); }
-        dt += os.monotonic_ms() - t0;
+        Csg.reset_kernel_state();
+        const t0 = OperatingSystem.monotonic_ms();
+        if (op == "union") { m = Csg.union(a, b); }
+        else if (op == "cut") { m = Csg.cut(a, b); }
+        else { m = Csg.intersect(a, b); }
+        dt += OperatingSystem.monotonic_ms() - t0;
     }
-    const d = diag.diagnose(m);
-    const log = csg.kernel_fallback_log();
+    const d = Diag.diagnose(m);
+    const log = Csg.kernel_fallback_log();
     const seam = Json.Get(log, "seam");
     var ok = false;
     if (expect_empty) {
@@ -87,8 +87,8 @@ fn measure_case(name: string, op: string, a: core.Mesh, b: core.Mesh, expect_emp
     return row;
 }
 
-fn degenerate_cutter() -> core.Mesh {
-    const m = core.new_mesh("degenerate_cutter");
+fn degenerate_cutter() -> Core.Mesh {
+    const m = Core.new_mesh("degenerate_cutter");
     m.add_vert(0.0, 0.0, 0.0);
     m.add_vert(1.0, 0.0, 0.0);
     m.add_vert(2.0, 0.0, 0.0);
@@ -98,32 +98,32 @@ fn degenerate_cutter() -> core.Mesh {
 
 fn main() {
     const cases = Json.Array();
-    const b2 = prim.box(2.0, 2.0, 2.0);
-    const b2x = ops.translate(b2, 1.0, 0.5, 0.3);
+    const b2 = Prim.box(2.0, 2.0, 2.0);
+    const b2x = Ops.translate(b2, 1.0, 0.5, 0.3);
     Json.Push(cases, measure_case("box_box_union", "union", b2, b2x, false, 13.45, 0.01));
-    const b2s = ops.translate(b2, 1.0, 0.0, 0.0);
+    const b2s = Ops.translate(b2, 1.0, 0.0, 0.0);
     Json.Push(cases, measure_case("box_box_cut", "cut", b2, b2s, false, 4.0, 0.0001));
-    const b2i = ops.translate(b2, 0.8, 0.0, 0.0);
+    const b2i = Ops.translate(b2, 0.8, 0.0, 0.0);
     Json.Push(cases, measure_case("box_box_intersect", "intersect", b2, b2i, false, 4.8, 0.0001));
-    const c1 = prim.cyl(1.0, 2.0, 24);
-    const c2 = prim.cyl(0.5, 3.0, 24);
+    const c1 = Prim.cyl(1.0, 2.0, 24);
+    const c2 = Prim.cyl(0.5, 3.0, 24);
     Json.Push(cases, measure_case("cyl_hole_cut", "cut", c1, c2, false, 4.71239, 0.1));
-    const b2c = prim.box(2.0, 2.0, 2.0);
-    const hole = prim.cyl(0.5, 4.0, 24);
+    const b2c = Prim.box(2.0, 2.0, 2.0);
+    const hole = Prim.cyl(0.5, 4.0, 24);
     Json.Push(cases, measure_case("box_cyl_cut", "cut", b2c, hole, false, 6.42920, 0.05));
-    const b2touch = ops.translate(b2, 2.0, 0.0, 0.0);
+    const b2touch = Ops.translate(b2, 2.0, 0.0, 0.0);
     Json.Push(cases, measure_case("coplanar_face_union", "union", b2, b2touch, false, 16.0, 0.0001));
     Json.Push(cases, measure_case("touching_bar_cut", "cut", b2, b2touch, false, 8.0, 0.0001));
-    const far = ops.translate(prim.box(1.0, 1.0, 1.0), 10.0, 0.0, 0.0);
-    Json.Push(cases, measure_case("disjoint_union", "union", prim.box(1.0, 1.0, 1.0), far, false, 2.0, 0.0001));
-    const sliver = prim.box(0.02, 2.2, 2.2);
+    const far = Ops.translate(Prim.box(1.0, 1.0, 1.0), 10.0, 0.0, 0.0);
+    Json.Push(cases, measure_case("disjoint_union", "union", Prim.box(1.0, 1.0, 1.0), far, false, 2.0, 0.0001));
+    const sliver = Prim.box(0.02, 2.2, 2.2);
     Json.Push(cases, measure_case("sliver_cut", "cut", b2, sliver, false, 7.92, 0.02));
-    Json.Push(cases, measure_case("empty_intersect", "intersect", prim.box(1.0, 1.0, 1.0), far, true, 0.0, 0.0));
+    Json.Push(cases, measure_case("empty_intersect", "intersect", Prim.box(1.0, 1.0, 1.0), far, true, 0.0, 0.0));
     Json.Push(cases, measure_case("coincident_intersect", "intersect", b2, b2, false, 8.0, 0.0001));
-    const big = prim.box(4.0, 4.0, 4.0);
-    const cavity = prim.box(2.0, 2.0, 2.0);
+    const big = Prim.box(4.0, 4.0, 4.0);
+    const cavity = Prim.box(2.0, 2.0, 2.0);
     Json.Push(cases, measure_case("nested_cut", "cut", big, cavity, false, 56.0, 0.001));
-    const overlap = ops.translate(b2, 1.99, 0.0, 0.0);
+    const overlap = Ops.translate(b2, 1.99, 0.0, 0.0);
     Json.Push(cases, measure_case("thin_overlap_union", "union", b2, overlap, false, 15.96, 0.01));
     Json.Push(cases, measure_case("degenerate_cutter_cut", "cut", b2, degenerate_cutter(), false, 8.0, 0.001));
     var total_ms = 0;
@@ -137,14 +137,14 @@ fn main() {
     }
     const root = Json.Object();
     Json.Set(root, "schema", Json.FromString("vbuilder.kernel_gate_probe/1"));
-    var envk = os.env("VB_CSG_KERNEL");
+    var envk = OperatingSystem.env("VB_CSG_KERNEL");
     if (envk == "") { envk = "default"; }
     Json.Set(root, "mode", Json.FromString(envk));
     Json.Set(root, "cases", cases);
     Json.Set(root, "total_ms", Json.FromI64(total_ms as int64));
     Json.Set(root, "fallback_total", Json.FromI64(fallback_total as int64));
     Json.Set(root, "all_cases_ok", Json.FromBool(all_ok));
-    os.stdio_write("stdout", Json.Stringify(root) + "\n");
+    OperatingSystem.stdio_write("stdout", Json.Stringify(root) + "\n");
 }
 '@
 Set-Content -LiteralPath $probeSrc -Value $probe -Encoding utf8

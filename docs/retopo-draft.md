@@ -18,9 +18,9 @@ JSON and embedded in snapshots written by `geometry retopo -o`.
 ## Workflow
 
 ```wang
-import "RetopoDraft.wang" as retopo;
+import "RetopoDraft.wang" as Retopo;
 
-const d = retopo.create();
+const d = Retopo.create();
 d.configure(Json.Parse(r#"{"max_deviation":0.05,"offset":0.0,"inside_tolerance":0.01,"outside_tolerance":0.05,"symmetry_axis":"x","symmetry_origin":0.0,"symmetry_tolerance":0.05,"uv_axis":"z","uv_scale":1.0}"#));
 
 // Snap points: closest point or ray (offset/inside/outside may be overridden per call).
@@ -36,7 +36,7 @@ if (out.error != "") { /* reject */ }
 const mesh = out.mesh;
 
 const saved = d.save();
-const loaded = retopo.reopen(saved);
+const loaded = Retopo.reopen(saved);
 ```
 
 ## API
@@ -314,7 +314,7 @@ byte-stable.
 ## CLI usage (`geometry retopo`)
 
 ```powershell
-vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder --part body -o build/retopo.vbuilder --json
+vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder --part body -o build/Retopo.vbuilder --json
 vbuilder-cli geometry retopo build/draft.json --offset 0 --inside-tolerance 0.04 --outside-tolerance 0.08 --symmetry-axis x --symmetry-origin 0 --symmetry-tolerance 0.05 --json
 ```
 

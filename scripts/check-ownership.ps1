@@ -18,6 +18,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 if ([string]::IsNullOrEmpty($BaselinePath)) { $BaselinePath = Join-Path $PSScriptRoot 'ownership-baseline.json' }
 $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home'
+if (!(Test-Path (Join-Path $repoRoot 'build/gui-source/gui.wang'))) { & "$PSScriptRoot/stage-imports.ps1" -WangExe $WangExe }
 $targets = @(
     'src/main.wang','src/gui.wang',
     'src/Csg.wang','src/CsgKernel.wang','src/Bvh.wang',

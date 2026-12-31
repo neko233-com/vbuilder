@@ -61,8 +61,8 @@ try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     $reported = & $wang --version
     if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch '^wang (\d+\.\d+\.\d+)$' -or
-        [version]$Matches[1] -lt [version]'1.0.10') {
-        throw "Expected a global Wang release >= 1.0.10 at $wang. Found '$reported'."
+        [version]$Matches[1] -lt [version]'1.0.11') {
+        throw "Expected a global Wang release >= 1.0.11 at $wang. Found '$reported'."
     }
     if (!$env:WANG_HOME) { $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home' }
     $env:WANG_HOME = [IO.Path]::GetFullPath($env:WANG_HOME, $repoRoot)
@@ -74,7 +74,7 @@ try {
         # Populate the named slot in a scratch package. Locked get restores
         # the pinned revision even when the branch has advanced.
         $lockText = Get-Content -Raw -Path (Join-Path $repoRoot 'wang.lock')
-        $guiBlock = ($lockText -split '\[\[packages\]\]' | Where-Object { $_ -match 'name\s*=\s*"gui"' } | Select-Object -First 1)
+        $guiBlock = ($lockText -split '\[\[packages\]\]' | Where-Object { $_ -match 'name\s*=\s*"Gui"' } | Select-Object -First 1)
         if (-not $guiBlock) { Write-Error 'Could not find gui block in wang.lock'; exit 1 }
         $gmRepo = [regex]::Match($guiBlock, 'git\s*=\s*"([^"]+)"')
         $gmTag = [regex]::Match($guiBlock, 'tag\s*=\s*"([^"]+)"')
@@ -98,7 +98,7 @@ version = "0.2.3"
 entry = "src/main.wang"
 
 [dependencies]
-gui = { git = "$guiRepo", $guiSelector = "$guiTag" }
+Gui = { git = "$guiRepo", $guiSelector = "$guiTag" }
 "@ | Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'wang.toml')
         Set-Content -Encoding UTF8 -Path (Join-Path $bootDir 'src/main.wang') -Value 'fn main() -> int { return 0; }'
         Push-Location $bootDir
@@ -139,6 +139,7 @@ gui = { git = "$guiRepo", $guiSelector = "$guiTag" }
         Write-Host "Bootstrapped typed git cache for gui @ $guiCommit (wang.lock unchanged)"
     }
 
+    if ($buildGui) { & "$PSScriptRoot/stage-imports.ps1" -WangExe $wang }
     $cliArgs = @('build-bin', 'src/main.wang', '--backend', $Backend)
     if ($Backend -eq 'native') { if ($Plugins) { $cliArgs += '--plugins' } else { $cliArgs += '--no-plugins' } }
     & $wang @cliArgs @targetArgs -o $cliOut

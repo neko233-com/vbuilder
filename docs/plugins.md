@@ -24,7 +24,7 @@ when a hard sandbox boundary is desired.
 | `lifecycle` activate/deactivate, `commands.run`, `event-handler` | `plugin enable/disable`, `plugin call`, `plugin grant/revoke`, `plugin reset`; activation events recorded in manifest |
 | Crash backoff / Failed / idle reclaim | `.vbuilder/plugin-state.json`: activations, crashes, `Active`/`Failed` after 3 consecutive crashes, `plugin reset <id>` recovers |
 | `ide-host::plugins` shared by desktop & `openidea-server` | `src/Plugin.wang` shared by CLI and MCP stdio server; no GUI import |
-| Sandbox: no preopened dirs / env / net; host calls only | WASM imports restricted to `vb:host/*`; `.wang` plugins receive a capability-gated `ph.HostState`; `fs:*` resolves inside workspace root with `..` rejection |
+| Sandbox: no preopened dirs / env / net; host calls only | WASM imports restricted to `vb:host/*`; `.wang` plugins receive a capability-gated `Ph.HostState`; `fs:*` resolves inside workspace root with `..` rejection |
 
 **Trust boundary (honest):** a native `.wang` plugin runs in a Wang VM child process with
 the workspace as cwd; the `HostState` methods enforce declared capability grants, but the
@@ -62,11 +62,11 @@ src/plugin.wang
 `src/plugin.wang` (no mutable globals, native-AOT ownership clean):
 
 ```wang
-import "PluginHost.wang" as ph;
+import "PluginHost.wang" as Ph;
 
-pub fn run(req: json, host: ph.HostState) -> json {
-    const args = ph.arg_json(req);
-    const width = ph.arg_num(args, "width", 60);
+pub fn run(req: json, host: Ph.HostState) -> json {
+    const args = Ph.arg_json(req);
+    const width = Ph.arg_num(args, "width", 60);
     const src = "part \"box\" = box(width=" + ToString(width) + ", depth=40, height=8)\n";
     const report = host.eval_script(src);   // requires "script:eval" grant
     if (report.StartsWith("E_DENIED")) { return host.envelope(false, "E_DENIED", report); }

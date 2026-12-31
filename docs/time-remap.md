@@ -35,7 +35,7 @@
 
 ## API
 
-导入：`import "TimeRemap.wang" as tr;`
+导入：`import "TimeRemap.wang" as Tr;`
 
 ### 校验与帧率
 

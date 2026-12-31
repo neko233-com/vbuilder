@@ -13,7 +13,7 @@ mesh parts as per-corner `PartNormals` layers instead of being silently dropped.
 ## Public API
 
 ```wang
-import "ExchangeImport.wang" as exchange;
+import "ExchangeImport.wang" as Exchange;
 
 pub fn capability_matrix() -> json       // vbuilder.exchange.capabilities/1
 pub fn capabilities() -> json            // alias of capability_matrix()

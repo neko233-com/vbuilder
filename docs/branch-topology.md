@@ -26,18 +26,18 @@ A \`Spec\` owns a list of \`Shell\` records and a list of \`Seam\` records:
 Construction:
 
 \`\`\`wang
-import "Core.wang" as core;
-import "BranchTopology.wang" as bt;
+import "Core.wang" as Core;
+import "BranchTopology.wang" as Bt;
 
-const spec = bt.new_spec();
+const spec = Bt.new_spec();
 const torso = spec.add_shell("torso", "body", torso_mesh);
 const neck = spec.add_shell("neck", "body", neck_mesh);
 // ... add more shells ...
-const rt = bt.analyze(torso_mesh);
-const rn = bt.analyze(neck_mesh);
+const rt = Bt.analyze(torso_mesh);
+const rn = Bt.analyze(neck_mesh);
 // pick loop indices from rt.loops / rn.loops (by centroid or inspection)
 spec.add_seam(torso, 3, neck, 0, 0, 1); // samples=0, rows=1
-const report = bt.stitch(spec);
+const report = Bt.stitch(spec);
 \`\`\`
 
 By default every input boundary loop must be sewn and every layer must end as
@@ -49,7 +49,7 @@ non-manifold edges, and inconsistent winding.
 
 ## Winding and orientation
 
-\`bt.analyze(mesh)\` extracts each boundary loop in the directed order of the
+\`Bt.analyze(mesh)\` extracts each boundary loop in the directed order of the
 adjacent face winding (boundary edge \`ids[i] -> ids[i+1]\`). Two loops are
 connected with the B loop traversed backwards relative to A, so the bridge strip
 uses every A and B boundary edge with opposite orientation to the shell face.
@@ -102,7 +102,7 @@ before geometry changes, returning \`ok = false\` with an error message and no
 layers. Validation failures after assembly return \`ok = false\` with layers and
 partial counts available for inspection.
 
-\`bt.analyze(mesh)\` is also public on its own: it reports edges, boundary and
+\`Bt.analyze(mesh)\` is also public on its own: it reports edges, boundary and
 non-manifold counts, inconsistent edges, components, Euler characteristic,
 signed volume, and ordered boundary loops with centroids/lengths.
 

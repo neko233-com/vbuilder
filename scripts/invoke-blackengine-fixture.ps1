@@ -77,6 +77,9 @@ try {
         Copy-Item -LiteralPath $src -Destination $rel
         $hashes[$rel] = (Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant()
     }
+    $staged=@($modules | ForEach-Object { Join-Path $work $_ })
+    & "$PSScriptRoot/stage-imports.ps1" -WangExe $wang -EngineFiles $staged
+    foreach ($rel in $modules) { $hashes["compiled/$rel"]=(Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant() }
     New-Item -ItemType Directory -Path driver | Out-Null
     foreach ($entry in 'BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
         Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver

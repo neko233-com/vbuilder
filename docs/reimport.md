@@ -69,7 +69,7 @@
 ## API
 
 ```wang
-import "ReimportMerge.wang" as rm;
+import "ReimportMerge.wang" as Rm;
 ```
 
 | 函数 | 作用 |
@@ -154,10 +154,10 @@ import "ReimportMerge.wang" as rm;
 调用示例：
 
 ```wang
-import "EditJson.wang" as j;
-const plan=rm.plan(local,previous,incoming);
-if (j.flag(plan,"ok") && j.flag(plan,"ready")) {
-    const merged=rm.apply(plan);
+import "EditJson.wang" as J;
+const plan=Rm.plan(local,previous,incoming);
+if (J.flag(plan,"ok") && J.flag(plan,"ready")) {
+    const merged=Rm.apply(plan);
     // 写回或继续处理 merged
 }
 ```
