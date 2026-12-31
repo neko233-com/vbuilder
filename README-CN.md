@@ -106,6 +106,8 @@
 
 [关卡构件](docs/game-assets.md#fixtures) 可选择网格碰撞，让寻路和刚体模拟使用门洞的真实轮廓。
 
+可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV 和视频，用 `film audio` 提取音轨。
+
 用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4。
 
 用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、GIF 或未压缩 AVI 中的动画帧。

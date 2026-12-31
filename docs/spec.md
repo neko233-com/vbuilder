@@ -165,6 +165,8 @@ All four curve tools take a flat list of 2..4096 XYZ tuples (coordinates within 
 
 The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe syntax. `vbuilder.builtin/1` returns `id`, `ok`, resolved `args`, `parts`, `sockets`, source text in `result_json` and optional `lod_group` or `layout` ([vbuilder.level/1](game-assets.md#level-layout)); failures contain `error`. `model.lod` is an Agent operation, not a new pipe operator.
 
+[PCM film actions](film.md#attach-a-pcm-soundtrack) `mux` and `audio` report `frames`, `audio_codec`, `sample_rate`, `channels`, `audio_samples` per channel, `revision_sha256`, `wav_sha256` and optional file `sha256`. `mux` also reports `delay_samples` and `copied_samples`. `verify` includes audio format and sample count for this layout.
+
 [Film composite](film.md#composite-overlays) accepts `vbuilder.sequence/1` with explicit `out` and optional `overlay` strip objects. The `vbuilder.film-report/1` response includes `device`, `decoded`, `frame`, `frames`, `width`, `height`, `rgba_sha256`, `revision_sha256` and optional output `sha256`.
 
 [Film decode](film.md#decode-a-frame) returns `vbuilder.film-report/1` with `decoded`, `frame`, `frames`, `width`, `height`, `delay_us`, `rgba_sha256`, `revision_sha256` and optional output `sha256`. GIF delay zero is preserved.

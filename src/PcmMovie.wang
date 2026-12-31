@@ -1,0 +1,167 @@
+// Bounded AVC + signed little-endian PCM. The video and audio chunks
+// precede moov, so the video offsets are independent of the sound table.
+import Binary;
+import "Mp4Mux.wang" as Mux;
+import "Mp4Index.wang" as Index;
+import "AvcPicture.wang" as Avc;
+import "WavAudio.wang" as Wave;
+import "FsUtil.wang" as Files;
+import "MovieFile.wang" as Disk;
+import "EditJson.wang" as J;
+
+class Layout {
+    rate:int32; channels:int32; offset:int32;
+    fn track(duration:int64,hz:int32,ch:int32,n:int32,at:int32) -> bytes {
+        const b=Mux.boxes(1024);
+        const trak=b.begin("trak"); const tk=b.begin("tkhd");
+        b.word(0x01000007); b.skip(16); b.word(2); b.skip(4); b.big(duration);
+        b.skip(12); b.half(256); b.skip(2); b.matrix(); b.skip(8); b.end(tk);
+        const mdia=b.begin("mdia"); const md=b.begin("mdhd");
+        b.word(0x01000000); b.skip(16); self.rate=b.pos; b.word(hz); b.big(n);
+        b.half(0x55c4); b.half(0); b.end(md);
+        const handler=b.begin("hdlr"); b.skip(8); b.text("soun"); b.skip(12); b.text("VBuilder PCM"); b.octet(0); b.end(handler);
+        const minf=b.begin("minf"); const sm=b.begin("smhd"); b.skip(8); b.end(sm);
+        const dir=b.begin("dinf"); const ref=b.begin("dref"); b.word(0); b.word(1);
+        const url=b.begin("url "); b.word(1); b.end(url); b.end(ref); b.end(dir);
+        const stbl=b.begin("stbl"); const sd=b.begin("stsd"); b.word(0); b.word(1);
+        const entry=b.begin("ipcm"); b.skip(6); b.half(1); b.skip(8);
+        self.channels=b.pos; b.half(ch); b.half(16); b.skip(4); b.word(hz as int64*65536);
+        const cfg=b.begin("pcmC"); b.word(0); b.octet(1); b.octet(16); b.end(cfg);
+        const channels=b.begin("chnl"); b.word(0); b.octet(1); b.octet(ch); b.big(0); b.end(channels);
+        b.end(entry); b.end(sd);
+        const stts=b.begin("stts"); b.word(0); b.word(1); b.word(n); b.word(1); b.end(stts);
+        const stsc=b.begin("stsc"); b.word(0); b.word(1); b.word(1); b.word(n); b.word(1); b.end(stsc);
+        const stsz=b.begin("stsz"); b.word(0); b.word(ch*2); b.word(n); b.end(stsz);
+        const co=b.begin("co64"); b.word(0); b.word(1); self.offset=b.pos; b.big(at);
+        b.end(co); b.end(stbl); b.end(minf); b.end(mdia); b.end(trak); return b.finish();
+    }
+}
+fn layout() -> Layout { return new Layout {rate:0,channels:0,offset:0}; }
+fn samples(ticks:int64,hz:int32,scale:int32) -> int64 {
+    return (ticks*hz as int64+scale as int64/2)/scale as int64;
+}
+fn movie(info:Index.Index) -> bytes {
+    return Mux.movie_at(info,info.timescale,info.constant_delta,false);
+}
+fn mark(moov:bytes,length:int32,tracks:int32) {
+    Binary.write_be(moov,0,4,length);
+    const end=8+Binary.read_be(moov,8,4) as int32;
+    Binary.write_be(moov,end-4,4,tracks+1);
+}
+fn digest(b:bytes) -> string { return Crypto.Sha256Hex(Crypto.HexEncode(b)); }
+pub class Media {
+    video:bytes; wav:bytes; rate:int32; channels:int32; frames:int32; samples_count:int32;
+    error:string;
+    // Only accept the exact tables and offsets emitted by this writer.
+    // Rebuild the single-track movie before passing it to the AVC reader.
+    fn load(data:bytes) -> string {
+        const desc=layout(); const length=desc.track(1,1,1,1,48).Len();
+        if (data.Len()<48+length+136 || data.Len()>8388608 || !Mux.same_bytes(data.Slice(0,32),Mux.ftyp())) { return "expected a VBuilder PCM MP4"; }
+        const size=Binary.read_be(data,40,8);
+        if (size<=16 || size>data.Len()-32-length-136 || !Mux.same_bytes(data.Slice(32,48),Mux.media_header(size-16))) { return "invalid PCM media extent"; }
+        const pos=32+size as int32; const audio=data.Len()-length;
+        const track=data.Slice(audio,data.Len());
+        const at=Binary.read_be(track,desc.offset,8);
+        const hz=Binary.read_be(track,desc.rate,4); const ch=Binary.read_be(track,desc.channels,2);
+        if (at<=48 || at>=pos || hz<8000 || hz>48000 || ch<1 || ch>2) { return "invalid PCM format or chunk"; }
+        const index=data.Slice(pos,audio);
+        if (Binary.read_be(index,0,4)!=data.Len()-pos || Binary.read_be(index,8,4)!=120 ||
+            Binary.read_be(index,124,4)!=3) { return "invalid movie header"; }
+        mark(index,index.Len(),1);
+        const output=Mux.boxes(at as int32+index.Len());
+        output.bytes_in(Mux.ftyp()); output.bytes_in(Mux.media_header(at-48)); output.bytes_in(data.Slice(48,at as int32)); output.bytes_in(index);
+        const info=Index.memory(output.data);
+        if (info.error!="" || info.frames()>8192 || Avc.decoder(info).error!="" || !Mux.same_bytes(index,movie(info))) { return "invalid video time or chunk table"; }
+        const n=samples(info.ticks,hz as int32,info.timescale);
+        if (n*ch*2!=pos-at || !Mux.same_bytes(track,desc.track(info.ticks,hz as int32,ch as int32,n as int32,at as int32))) { return "audio timeline or layout mismatch"; }
+        self.rate=hz as int32; self.channels=ch as int32; self.samples_count=n as int32; self.frames=info.frames();
+        self.video=output.data; self.wav=Wave.pcm16(self.rate,self.channels,self.samples_count);
+        Binary.copy(self.wav,44,data,at as int32,pos-at as int32); return "";
+    }
+}
+pub fn read(data:bytes) -> Media {
+    const out=new Media {video:Bytes.New(0),wav:Bytes.New(0),rate:0,channels:0,frames:0,samples_count:0,error:""};
+    out.error=out.load(data); return out;
+}
+pub class Output {
+    data:bytes; delay:int32; copied:int32; error:string;
+    fn encode(src:bytes,audio:bytes,offset:int32) -> string {
+        if (src.Len()>8388608 || audio.Len()>8388608) { return "input exceeds 8 MiB"; }
+        const clip=Avc.open(src); const v=clip.info;
+        if (clip.pic.error!="" || v.frames()>8192 || offset<0 || offset>=v.frames()) { return "expected portable silent AVC and an offset inside the movie"; }
+        if (v.frames() as int64*v.width as int64*v.height as int64>67108864) { return "video exceeds 64 Mi pixels"; }
+        for i in 0..v.frames() { const err=clip.seek(src,i); if (err!="") { return err; } }
+        const sound=Wave.load_wav(audio); const w=sound.clip; const hz=w.sample_rate; const ch=w.channels;
+        if (!sound.ok || hz<8000 || hz>48000 || Wave.clip_frames(w)==0) { return "expected mono or stereo PCM WAV at 8000..48000 Hz"; }
+        const count=samples(v.ticks,hz,v.timescale);
+        var length=48; for segment in v.chunks { length+=segment.size as int32; }
+        if (count<1 || count*ch as int64*2+length>8388608) { return "output exceeds 8 MiB"; }
+        const n=count as int32;
+        self.delay=samples(offset as int64*v.constant_delta as int64,hz,v.timescale) as int32;
+        self.copied=Wave.clip_frames(w); if (self.copied>n-self.delay) { self.copied=n-self.delay; }
+        const video=movie(v); const track=layout().track(v.ticks,hz,ch,n,length);
+        if (video.Len()<136 || length+n*ch*2+video.Len()+track.Len()>8388608) { return "movie exceeds 8 MiB"; }
+        mark(video,video.Len()+track.Len(),2);
+        const b=Mux.boxes(length+n*ch*2+video.Len()+track.Len()); b.bytes_in(Mux.ftyp()); b.bytes_in(Mux.media_header(length-48+n*ch*2));
+        for segment in v.chunks { b.bytes_in(src.Slice(segment.start as int32,(segment.start+segment.size) as int32)); }
+        b.skip(self.delay*ch*2);
+        for i in 0..self.copied*ch {
+            var value=Math.Round(w.samples.Get(i)*32768) as int32;
+            if (value>32767) { value=32767; } if (value<0) { value+=65536; }
+            Binary.write_le(b.data,b.pos,2,value); b.skip(2);
+        }
+        b.skip((n-self.delay-self.copied)*ch*2); b.bytes_in(video); b.bytes_in(track);
+        self.data=b.finish(); return "";
+    }
+}
+pub fn mux(src:bytes,audio:bytes,offset:int32) -> Output {
+    const out=new Output {data:Bytes.New(0),delay:0,copied:0,error:""};
+    out.error=out.encode(src,audio,offset); return out;
+}
+
+fn fail(out:json,code:string,msg:string) -> json {
+    const err=Json.Parse(Json.Stringify(out)); Json.Set(err,"ok",Json.FromBool(false));
+    Json.Set(err,"code",Json.FromString(code)); Json.Set(err,"message",Json.FromString(msg)); return err;
+}
+pub fn request(q:json,can_write:bool) -> json {
+    const action=J.text(q,"action"); const path=J.text(q,"path"); const audio=J.text(q,"audio");
+    const writing=Json.Has(q,"out"); const dest=J.text(q,"out");
+    const out=Json.Parse(r#"{"schema":"vbuilder.film-report/1","ok":true,"audio_codec":"ipcm"}"#);
+    Json.Set(out,"action",Json.FromString(action));
+    if (writing && !can_write) { return fail(out,"E_READ_ONLY","CLI only"); }
+    const create=action=="mux"; var ext=".wav"; if (create) { ext=".mp4"; }
+    if (Files.ext_lower(path)!=".mp4" || (writing && Files.ext_lower(dest)!=ext) ||
+        (create && Files.ext_lower(audio)!=".wav") || (Json.Has(q,"offset") && !J.integer(Json.Get(q,"offset"),0,8191))) {
+        return fail(out,"E_USAGE","film mux VIDEO.mp4 --audio INPUT.wav [--offset FRAMES] or film audio MOVIE.mp4");
+    }
+    const data=Files.bounded_bytes(path,1,8388608);
+    if (data.Len()==0) { return fail(out,"E_READ","expected MP4 up to 8 MiB"); }
+    var revision=digest(data); const offset=J.get_int(q,"offset",0);
+    var sound=Bytes.New(0);
+    if (create) {
+        sound=Files.bounded_bytes(audio,44,8388608);
+        if (sound.Len()==0) { return fail(out,"E_READ","expected WAV up to 8 MiB"); }
+        revision=Crypto.Sha256("vbuilder.mux/1:"+revision+":"+digest(sound)+":"+ToString(offset));
+    }
+    if ((writing || Json.Has(q,"expect_source")) && J.text(q,"expect_source").ToLower()!=revision) {
+        return fail(out,"E_REVISION","inspect first and pass revision_sha256 via --expect-source");
+    }
+    var result=Bytes.New(0);
+    if (create) {
+        const job=mux(data,sound,offset);
+        if (job.error!="") { return fail(out,"E_MUX",job.error); }
+        Json.Set(out,"delay_samples",J.idx(job.delay)); Json.Set(out,"copied_samples",J.idx(job.copied));
+        result=job.data;
+    } else { result=data; }
+    const m=read(result);
+    if (m.error!="") { return fail(out,"E_AUDIO",m.error); }
+    Json.Set(out,"sample_rate",J.idx(m.rate)); Json.Set(out,"channels",J.idx(m.channels));
+    Json.Set(out,"frames",J.idx(m.frames)); Json.Set(out,"audio_samples",J.idx(m.samples_count));
+    Json.Set(out,"revision_sha256",Json.FromString(revision)); Json.Set(out,"wav_sha256",Json.FromString(digest(m.wav)));
+    if (!create) { result=m.wav; }
+    if (writing) {
+        if (!Disk.write_bounded_new(dest,result)) { return fail(out,"E_WRITE","expected an unused destination"); }
+        Json.Set(out,"sha256",Json.FromString(digest(result)));
+    }
+    return out;
+}

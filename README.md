@@ -108,6 +108,8 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes through custom gateways.
 
+[Attach a PCM soundtrack](docs/film.md#attach-a-pcm-soundtrack) with `film mux` and inspect it with `film audio`.
+
 [Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4 export.
 
 [Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, GIF or uncompressed AVI.

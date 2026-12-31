@@ -16,6 +16,21 @@ if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.r
 
 The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI and single-track MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
 
+## Attach a PCM soundtrack
+
+```powershell
+$job = & $cli film mux walk.mp4 --audio foley.wav --offset 2 --json | ConvertFrom-Json
+if ($job.ok) { & $cli film mux walk.mp4 --audio foley.wav --offset 2 --expect-source $job.revision_sha256 -o build/mix.mp4 --json }
+& $cli film verify build/mix.mp4 --json
+& $cli film audio build/mix.mp4 --json
+```
+
+Start with silent VBuilder portable AVC, up to 8192 frames and 64 Mi pixels total. After validating every video sample, the writer copies the AVC data unchanged. It converts mono or stereo integer PCM WAV at 8000–48000 Hz to signed little-endian 16-bit `ipcm`. The sample entry follows the [FFmpeg PCM configuration reference](https://github.com/FFmpeg/FFmpeg/blob/master/libavformat/movenc.c). Player support varies.
+
+The optional offset is in whole video frames, starting at zero. Both delay and final duration round independently to the nearest sample on the rational video clock. Short inputs receive trailing silence. Long inputs end with the video. The revision pins both input files and the offset.
+
+Use `film audio` to inspect this exact two-track layout. Add `--expect-source SHA -o NEW.wav` to extract it. Both actions allow read-only MCP inspection and CLI publication to new paths. Each input and output is limited to 8 MiB. `film decode` reads video frames from this layout and `film verify` checks the audio tables and decodes the video. Finish splicing and compositing before attaching audio.
+
 ## Composite overlays
 
 Use this `edit.sequence.json` beside two silent portable AVC movies at 24 fps. The first active base clip sets the canvas. Here it must be at least 80 × 48 pixels.
@@ -71,7 +86,7 @@ if ($plan.ok) { & $cli film splice cut.sequence.json --expect-source $plan.revis
 
 ## Audio and frame decode modules
 
-- `WavAudio.wang` provides deterministic PCM WAV editing and mixing without external codecs: `load_wav`/`save_wav` (8/16/24/32-bit mono/stereo PCM input, 16-bit WAV output), `trim`, `gain`, `fade`, `resample`, `adapt_channels`, `mix` (offset, gain, optional looping), `concat`, `reverse`, `normalize`, `peak`/`rms` and `report` (`vbuilder.wav-audio/1`). File helpers `load_wav_file`/`save_wav_file` use explicit `.wav` paths. Mixing is sidecar audio; MP4 muxing remains silent.
+- `WavAudio.wang` provides deterministic PCM WAV editing and mixing without external codecs: `load_wav`/`save_wav` (8/16/24/32-bit mono/stereo PCM input, 16-bit WAV output), `trim`, `gain`, `fade`, `resample`, `adapt_channels`, `mix` (offset, gain, optional looping), `concat`, `reverse`, `normalize`, `peak`/`rms` and `report` (`vbuilder.wav-audio/1`). File helpers `load_wav_file`/`save_wav_file` use explicit `.wav` paths. Use `film mux` to attach the edited WAV to a short portable AVC MP4.
 - `VideoFrames.wang` decodes bounded animated `GIF87a/89a` (global/local palettes, transparency, disposal, interlace, LZW) and uncompressed `BI_RGB` 24/32-bit AVI (`decode_gif`, `decode_avi`, file variants) into RGBA `Video` frames with rational `num/den` rate and per-frame delays. Limits: 2048 px GIF / 4096 px AVI, 4096/8192 frames, 64M pixels and 256 MiB decoded output. For portable H.264 input use `AvcPicture.wang` via `film decode`.
 
 ## Animated ink
