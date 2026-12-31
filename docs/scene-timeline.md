@@ -133,6 +133,12 @@ All bodies accept `friction` (0–4, default 0.6) and `bounce` (0–1, default z
 
 The bake flattens scene references, replaces dynamic attachments and parent spaces with world-space position, rotation and scale keys and reopens every key for verification. Actor motion, shared prop assets, attributes and camera tracks remain available. Keep the source and plan for re-simulation.
 
+### Level colliders
+
+Select a stamped set in the rigid panel and click **Level boxes**. The equivalent plan entry is `{"object":"bridge","shape":"level","mode":"static"}`. This uses every verified [level collision box](game-assets.md#levels-in-a-shot) for the selected instance. The instance can be rotated, translated and scaled non-uniformly, but must remain stationary. Untracked meshes have no generated contacts.
+
+For a large set, add a non-empty `parts` array of unique exact part names from the level's `collision_boxes`. Omitted boxes cannot block objects. Invalid names fail the entire solve. The limit is 256 expanded colliders including dynamic bodies, with a budget of one million body substeps. Check `levels` in the rigid report for the source batch hashes and number of active boxes per set.
+
 ## Shared prop assets
 
 Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.

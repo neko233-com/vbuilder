@@ -329,6 +329,8 @@ For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scen
 
 For [level props](../../docs/game-assets.md#levels-in-a-shot), inspect `result.levels[].level.walk` and `untracked_parts` before exporting. Transform local gameplay data once per instance, as for the GLB.
 
+Use [level colliders](../../docs/scene-timeline.md#level-colliders) for a drop. Take exact `parts` from the verified `collision_boxes`, check `rigid.levels[].boxes` and compare the transformed landing height with the prop pose.
+
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
 
 For [layered clothing](../../docs/agent.md#mesh-cloth), add peers to `cloth.bake.settings.layers`. Use part-local pins and maps. Check `coupled` before rebaking, clearing or detaching any member. These operations affect the entire set.

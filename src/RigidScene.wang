@@ -59,8 +59,47 @@ class Driver {
 }
 
 class Job {
+    levels:json;
     world:sim.World; drivers:List<Driver>; unit:float64; substeps:int32; dt:float64; limit:float64; dynamic:int32;
+    // Verified level boxes are asset-local glTF metres. Convert back to
+    // Z-up author units here. append applies the prop's placement once.
+    fn level(mt:tl.MultiTake,row:json,assets:List<json>) -> string {
+        const id=j.text(row,"object"); const index=mt.index_of(id);
+        if (index<0 || j.text(row,"mode")!="static" || j.fields(row,"object shape mode friction bounce parts")!="") {
+            return "expected static level prop and optional parts, friction or bounce";
+        }
+        const asset=mt.objects.Get(index).asset;
+        if (asset<0 || asset>=assets.Len() || Json.Type(assets.Get(asset))!="object") { return "expected a verified level asset"; }
+        const names:List<string> = List.New();
+        if (Json.Has(row,"parts")) {
+            const filter=Json.Get(row,"parts");
+            if (Json.Type(filter)!="array" || Json.Len(filter)<1 || Json.Len(filter)>256) { return "expected 1..256 collider part names"; }
+            for i in 0..Json.Len(filter) {
+                const value=j.text(filter,j.at(i));
+                if (value=="" || names.Contains(value)) { return "invalid or repeated collider part"; }
+                names.Push(value);
+            }
+        }
+        const info=assets.Get(asset); const boxes=Json.Get(info,"collision_boxes"); const start=self.drivers.Len();
+        for i in 0..Json.Len(boxes) {
+            const box=j.row(boxes,i); const name=j.text(box,"part");
+            if (names.Len()>0 && !names.Contains(name)) { continue; }
+            const p=j.point(Json.Get(box,"center")); const s=j.point(Json.Get(box,"size"));
+            const part=Json.Parse(r#"{"shape":"box","mode":"static"}"#);
+            Json.Set(part,"object",Json.FromString(id));
+            Json.Set(part,"center",j.xyz(c.vMul(c.v3(p.x,-p.z,p.y),1/self.unit)));
+            Json.Set(part,"size",j.xyz(c.vMul(c.v3(s.x,s.z,s.y),1/self.unit)));
+            for key in ["friction","bounce"] { if (Json.Has(row,key)) { Json.Set(part,key,Json.Get(row,key)); } }
+            const err=self.append(mt,part); if (err!="") { return name+": "+err; }
+        }
+        const count=self.drivers.Len()-start;
+        if (count==0 || (names.Len()>0 && count!=names.Len())) { return "missing level collision boxes or unknown part name"; }
+        const summary=Json.Object(); Json.Set(summary,"object",Json.FromString(id)); Json.Set(summary,"asset",j.idx(asset));
+        Json.Set(summary,"boxes",j.idx(count)); Json.Set(summary,"batch_sha256",Json.Get(info,"batch_sha256"));
+        Json.Push(self.levels,summary); return "";
+    }
     fn append(mt:tl.MultiTake,row:json) -> string {
+        if (self.drivers.Len()>=256) { return "expected at most 256 expanded colliders, select fewer level parts"; }
         const mode=j.text(row,"mode"); const name=j.text(row,"object"); const shape=j.text(row,"shape");
         var allowed="object shape mode center friction bounce";
         if (mode=="dynamic") { allowed+=" mass release inherit_velocity velocity_m_s spin_deg_s"; }
@@ -74,7 +113,6 @@ class Job {
         const i=mt.index_of(name); if (i<0) { return "missing prop "+name; }
         const o=mt.objects.Get(i);
         if (o.kind!="prop" || o.distribution.count>0 || o.start!=0 || o.end!=mt.frames) { return "expected one full-length non-array prop"; }
-        for old in self.drivers { if (old.id==name) { return "duplicate body "+name; } }
         const initial=mt.transform_at(name,0); const s=initial.scale;
         const offset=c.vMul(factor(vector(row,"center"),s),self.unit); const half=zero();
         if (shape=="box") {
@@ -110,7 +148,7 @@ class Job {
         }
         self.drivers.Push(d); self.world.bodies.Push(body); return "";
     }
-    fn setup(mt:tl.MultiTake,q:json,draft:bool) -> string {
+    fn setup(mt:tl.MultiTake,q:json,draft:bool,assets:List<json>) -> string {
         if (!mt.ok) { return mt.error; }
         if (mt.loop || mt.frames<1 || mt.frames>3600) { return "expected a non-looping timeline with 1..3600 frames"; }
         const fields=j.fields(q,"schema device hz iterations gravity_m_s2 bodies");
@@ -135,9 +173,16 @@ class Job {
         if (mt.frames*self.substeps>30000 || (mt.frames+1)*count>65536 || mt.frames*self.substeps*count>1000000) {
             return "split the shot or reduce the simulation rate";
         }
+        const seen:List<string> = List.New();
         for i in 0..count {
-            const err=self.append(mt,j.row(rows,i)); if (err!="") { return "bodies"+j.at(i)+": "+err; }
+            const row=j.row(rows,i); const name=j.text(row,"object");
+            if (seen.Contains(name)) { return "duplicate body "+name; } seen.Push(name);
+            var err="";
+            if (j.text(row,"shape")=="level") { err=self.level(mt,row,assets); }
+            else { err=self.append(mt,row); }
+            if (err!="") { return "bodies"+j.at(i)+": "+err; }
         }
+        if (mt.frames*self.substeps*self.drivers.Len()>1000000) { return "reduce level parts or simulation rate"; }
         if (!draft && self.dynamic==0) { return "expected at least one dynamic body"; }
         for d in self.drivers {
             var parent=mt.objects.Get(d.index).parent;
@@ -149,7 +194,10 @@ class Job {
         return "";
     }
     fn advance(mt:tl.MultiTake,f:int32) -> string {
+        var previous="";
         for d in self.drivers {
+            if (d.id==previous) { continue; }
+            previous=d.id;
             if (d.mode=="dynamic" && f>d.release) { continue; }
             const err=d.frame(mt,f,self.unit); if (err!="") { return err; }
         }
@@ -225,11 +273,11 @@ class Job {
 pub class Result { text:string; error:string; report:json; }
 
 fn create(unit:string) -> Job {
-    return new Job {world:sim.create("auto"),drivers:List.New(),unit:c.unit_scale(unit),substeps:0,dt:0,limit:1e6,dynamic:0};
+    return new Job {world:sim.create("auto"),drivers:List.New(),levels:Json.Array(),unit:c.unit_scale(unit),substeps:0,dt:0,limit:1e6,dynamic:0};
 }
 
-pub fn validate(mt:tl.MultiTake,q:json,unit:string,draft:bool) -> string {
-    const job=create(unit); const err=job.setup(mt,q,draft); job.world.close(); return err;
+pub fn validate(mt:tl.MultiTake,q:json,unit:string,draft:bool,assets:List<json>) -> string {
+    const job=create(unit); const err=job.setup(mt,q,draft,assets); job.world.close(); return err;
 }
 
 pub fn solve(sources:cast.Sources,mt:tl.MultiTake,q:json,store:packs.Store) -> Result {
@@ -237,7 +285,7 @@ pub fn solve(sources:cast.Sources,mt:tl.MultiTake,q:json,store:packs.Store) -> R
     if (sources.error!="" || sources.models.Len()==0 || !mt.ok) { out.error="Expected linked scene projects"; return out; }
     const unit=sources.models.Get(0).unit;
     const job=create(unit);
-    out.error=job.setup(mt,q,false);
+    out.error=job.setup(mt,q,false,sources.levels);
     if (out.error=="") {
         for f in 1..mt.frames+1 {
             out.error=job.advance(mt,f);
@@ -246,6 +294,7 @@ pub fn solve(sources:cast.Sources,mt:tl.MultiTake,q:json,store:packs.Store) -> R
     }
     const r=out.report;
     Json.Set(r,"stats",job.world.stats()); job.world.close();
+    if (Json.Len(job.levels)>0) { Json.Set(r,"levels",job.levels); }
     if (out.error=="") {
         out.text=job.materialize(sources.plan.flat,r);
         if (out.text.Len()>33554432) { out.error="Rigid bake exceeds 32 MiB"; }

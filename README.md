@@ -26,6 +26,7 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 | Check a shot | [Inspect a joint, outfit and camera](docs/agent.md#inspect-a-shot) across frames with `agent scene` or MCP. |
 | Drop or throw a prop | [Release a pearl from the compass](docs/scene-timeline.md#rigid-props), solve contact on a tabletop and export editable world keys. |
 | Stage a modular set | [Reuse a verified level](docs/game-assets.md#levels-in-a-shot) across cast instances with collision boxes, doorways and walk routes intact. |
+| Test a drop | [Use the set's verified boxes](docs/scene-timeline.md#level-colliders) as static colliders. Select individual steps and platforms by part name. |
 | Edit source curves | [Retain imported Actions and NLA strips](docs/blend.md#editable-action-stacks), sample between keys and export a new take. |
 | Animate a shot | [Stage actors](docs/scene-timeline.md#editing-one-actor) with [camera cuts](docs/scene-timeline.md), [edit constraints](docs/scene-constraints.md#desktop-graph-editor), [connect attributes](docs/scene-constraints.md#scalar-connections) and [bake keys](docs/scene-constraints.md#bake-an-editable-take). |
 | Create effects | [Simulate smoke and fire](docs/agent.md#smoke-and-fire), insert a closed surface or export sampled volume textures. |

@@ -566,6 +566,8 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Level stamps](game-assets.md#levels-in-a-shot) are checked against evaluated prop geometry before the first sample. All instances share one copy of the asset-local gameplay data.
 
+[Level collision](scene-timeline.md#level-colliders) expands each selected box into scene space using its prop instance. Translation and rotation apply to the scaled local centre. Size axes use the absolute local extents.
+
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.
