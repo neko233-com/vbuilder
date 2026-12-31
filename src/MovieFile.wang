@@ -1,8 +1,9 @@
-// Bounded binary streaming for media larger than a Wang bytes buffer.
-// Wang's fs.Writer currently accepts UTF-8 strings, not binary chunks.
-// Keep this platform bridge in Wang, use only system libraries and never
-// interpret a media payload as text. Offsets and handles are 64-bit.
+// Stock held readers and checksums. Buffer new outputs up to Wang's
+// no-replace syscall limit. The existing large-file backend is used only
+// once a write extends past that limit.
 import OperatingSystem;
+import Binary;
+import FileSystem;
 import "FsUtil.wang" as Files;
 
 fn win(name:string) -> ptr { return Ptr.Resolve("kernel32.dll",name); }
@@ -25,15 +26,6 @@ pub fn proc(h:ptr,name:string) -> ptr {
     if (Ptr.IsNull(h)) { return Ptr.Null(); }
     const s=Ptr.ToCstr(name); const p=Ptr.CallPtr(win("GetProcAddress"),h,s); Ptr.Free(s); return p;
 }
-fn digest_text(data:ptr) -> string {
-    const alphabet="0123456789abcdef".AsBytes(); const out=Bytes.New(64);
-    for i in 0..32 {
-        const v=Ptr.LoadU8(Ptr.Add(data,i)) as int32;
-        out[2*i]=alphabet[v/16]; out[2*i+1]=alphabet[v%16];
-    }
-    return out.AsString();
-}
-
 pub fn clean(path:string) -> bool {
     if (path.Trim()=="") { return false; }
     const s=Files.normalize_sep(path);
@@ -77,70 +69,86 @@ pub fn write_bounded_new(path:string,data:bytes) -> bool {
     return Json.AsBool(Json.Get(result,"ok"));
 }
 pub fn write_atomic(path:string,data:bytes,replace:bool) -> bool {
-    if (!replace && data.Len()<=8388608) { return write_bounded_new(path,data); }
+    if (data.Len()<=8388608) {
+        if (!replace) { return write_bounded_new(path,data); }
+        if (!clean(path)) { return false; }
+        Files.ensure_parent(path);
+        const result=Sys.FsWriteByteBufAtomic(Files.to_fs_path(path),data);
+        Files.restore_cwd_root(); return Json.AsBool(Json.Get(result,"ok"));
+    }
     if (!clean(path) || (!replace && Files.exists(path))) { return false; }
+    Files.ensure_parent(path);
     const partial=path+".partial-"+ToString(Time.NowMs());
     const f=stream();
     if (!f.open(partial,true)) { return false; }
     const wrote=f.write(data);
     f.close();
     if (wrote && f.error=="" && publish(partial,path,replace)) { return true; }
-    Files.remove_path(partial);
+    if (f.created) { Files.remove_path(partial); }
     return false;
 }
 
 pub class Stream {
-    handle:ptr; scratch:ptr; buffer:ptr; windows:bool; writing:bool;
-    call:ptr; size:int64; pos:int64; error:string;
+    handle:ptr; scratch:ptr; buffer:ptr; windows:bool;
+    call:ptr; size:int64; pos:int64; error:string; path:string; pending:bytes; created:bool;
 
     pub fn open(path:string,writing:bool) -> bool {
-        if (!clean(path) || (writing && Files.exists(path))) { self.error="invalid path or output already exists: "+path; return false; }
-        self.windows=OperatingSystem.platform()=="windows"; self.writing=writing;
-        if (writing) { Files.ensure_parent(path); }
-        const absolute=Files.abs_path(path);
+        if (!writing || self.path!="" || !clean(path) || Json.AsBool(Json.Get(Sys.FsStat(Files.abs_path(path),false),"ok"))) { self.error="invalid path or output already exists: "+path; return false; }
+        self.windows=OperatingSystem.platform()=="windows"; self.path=Files.abs_path(path);
+        self.size=0; self.pos=0; self.error=""; self.created=false;
+        return true;
+    }
+
+    fn spill() -> bool {
+        const absolute=self.path;
         self.scratch=Ptr.Alloc(16);
         if (self.windows) {
             const p=wide(absolute.Replace("/",r#"\"#));
-            var id:int64 = -1;
-            if (writing) {
-                id=Ptr.CallI64(win("CreateFileW"),p,1073741824,0,0,1,128,0);
-                self.call=win("WriteFile");
-            } else {
-                id=Ptr.CallI64(win("CreateFileW"),p,2147483648,1,0,3,128,0);
-                self.call=win("ReadFile");
-            }
-            Ptr.Free(p);
-            if (id != -1 && id!=0) {
-                Ptr.StoreI64(self.scratch,id); self.handle=Ptr.LoadPtr(self.scratch);
-                if (!writing) {
-                    if (Ptr.CallI32(win("GetFileSizeEx"),self.handle,self.scratch)==0) { self.error="cannot size media"; }
-                    self.size=Ptr.LoadI64(self.scratch);
-                }
-            }
+            const id=Ptr.CallI64(win("CreateFileW"),p,1073741824,0,0,1,128,0);
+            self.call=win("WriteFile"); Ptr.Free(p);
+            if (id != -1 && id!=0) { Ptr.StoreI64(self.scratch,id); self.handle=Ptr.LoadPtr(self.scratch); }
         } else if (OperatingSystem.platform()=="macos" || OperatingSystem.platform()=="darwin") {
-            const p=Ptr.ToCstr(absolute);
-            var mode="rb"; if (writing) { mode="wbx"; }
-            const fmt=Ptr.ToCstr(mode); self.handle=Ptr.CallPtr(mac("fopen"),p,fmt);
-            Ptr.Free(p); Ptr.Free(fmt);
-            if (writing) { self.call=mac("fwrite"); }
-            else {
-                self.call=mac("fread");
-                if (!Ptr.IsNull(self.handle)) {
-                    if (Ptr.CallI32(mac("fseeko"),self.handle,0,2)!=0) { self.error="cannot seek to end of media"; }
-                    self.size=Ptr.CallI64(mac("ftello"),self.handle);
-                    if (self.size<0 || Ptr.CallI32(mac("fseeko"),self.handle,0,0)!=0) { self.error="cannot size media"; }
-                }
-            }
+            const p=Ptr.ToCstr(absolute); const fmt=Ptr.ToCstr("wbx");
+            self.handle=Ptr.CallPtr(mac("fopen"),p,fmt); Ptr.Free(p); Ptr.Free(fmt);
+            self.call=mac("fwrite");
         }
-        if (Ptr.IsNull(self.handle)) { self.error="cannot open local movie: "+path; }
-        if (self.error!="") { self.close(); return false; }
-        self.buffer=Ptr.Alloc(1048584); return true;
+        if (Ptr.IsNull(self.handle)) { self.error="cannot open movie: "+absolute; return false; }
+        self.created=true; self.buffer=Ptr.Alloc(1048584);
+        if (Ptr.IsNull(self.buffer)) { self.error="cannot allocate transfer window"; return false; }
+        const restore=self.pos; self.pos=0;
+        if (!self.transfer(self.pending,self.size as int32) || !self.seek(restore)) { return false; }
+        self.pending=Bytes.New(0); return true;
+    }
+
+    // Hold the output root only during the single-file commit. Input
+    // readers may have lived under other project directories.
+    pub fn close_movie() {
+        if (self.error!="") { self.close(); return; }
+        if (self.size>8388608 || self.path=="") { self.error="invalid movie commit"; self.close(); return; }
+        Files.ensure_parent(self.path);
+        const p=Files.to_fs_path(self.path);
+        const lock=Sys.FsLockExclusive(".vbuilder-film.lock");
+        if (!Json.AsBool(Json.Get(lock,"ok"))) { self.error="cannot lock movie directory"; }
+        else {
+            const receipt=Sys.FsWriteByteBufNewAtomic(p,self.pending.Slice(0,self.size as int32));
+            const released=Sys.FsUnlock(Json.AsI64(Json.Get(lock,"value")));
+            self.created=Json.AsBool(Json.Get(receipt,"ok"));
+            if (!self.created) { self.error="cannot create new movie"; }
+            else if (!Json.AsBool(Json.Get(released,"ok"))) { self.error="movie published but cannot release lock"; }
+        }
+        Files.restore_cwd_root();
+        self.path=""; self.pending=Bytes.New(0);
     }
 
     pub fn close() {
+        if (self.path!="" && Ptr.IsNull(self.handle) && self.error=="") {
+            self.created=write_bounded_new(self.path,self.pending.Slice(0,self.size as int32));
+            if (!self.created) { self.error="cannot create new binary output"; }
+        }
+        self.path=""; self.pending=Bytes.New(0);
         if (!Ptr.IsNull(self.handle)) {
             if (self.windows) {
-                if (self.writing && Ptr.CallI32(win("FlushFileBuffers"),self.handle)==0) { self.error="flush failed"; }
+                if (Ptr.CallI32(win("FlushFileBuffers"),self.handle)==0) { self.error="flush failed"; }
                 if (Ptr.CallI32(win("CloseHandle"),self.handle)==0) { self.error="close failed"; }
             } else if (Ptr.CallI32(mac("fclose"),self.handle)!=0) { self.error="close failed"; }
             self.handle=Ptr.Null();
@@ -150,8 +158,8 @@ pub class Stream {
     }
 
     pub fn seek(position:int64) -> bool {
-        if (self.error!="" || Ptr.IsNull(self.handle) || position<0 || position>self.size) { return false; }
-        if (position==self.pos) { return true; }
+        if (self.error!="" || self.path=="" || position<0 || position>self.size) { return false; }
+        if (position==self.pos || Ptr.IsNull(self.handle)) { self.pos=position; return true; }
         var ok=false;
         if (self.windows) { ok=Ptr.CallI32(win("SetFilePointerEx"),self.handle,position,0,0)!=0; }
         else { ok=Ptr.CallI32(mac("fseeko"),self.handle,position,0)==0; }
@@ -167,13 +175,28 @@ pub class Stream {
         } else { ok=Ptr.CallI64(self.call,data,1,count,self.handle)==count; }
         if (!ok) { self.error="incomplete binary transfer"; return false; }
         self.pos+=count as int64;
-        if (self.writing && self.pos>self.size) { self.size=self.pos; }
+        if (self.pos>self.size) { self.size=self.pos; }
         return true;
     }
 
     pub fn write(data:bytes) -> bool { return self.write_n(data,data.Len()); }
     pub fn write_n(data:bytes,count:int32) -> bool {
-        if (!self.writing || Ptr.IsNull(self.buffer) || count<0 || count>data.Len()) { return false; }
+        if (self.error!="" || self.path=="" || count<0 || count>data.Len()) { self.error="invalid binary write"; return false; }
+        if (Ptr.IsNull(self.handle)) {
+            if (self.pos+count<=8388608) {
+                if (self.pos+count>self.pending.Len()) {
+                    var cap=4096; while (cap<self.pos+count) { cap*=2; }
+                    const b=Bytes.New(cap); Binary.copy(b,0,self.pending,0,self.size as int32); self.pending=b;
+                }
+                if (count>0) { Binary.copy(self.pending,self.pos as int32,data,0,count); }
+                self.pos+=count; if (self.pos>self.size) { self.size=self.pos; }
+                return true;
+            }
+            if (!self.spill()) { return false; }
+        }
+        return self.transfer(data,count);
+    }
+    fn transfer(data:bytes,count:int32) -> bool {
         var i=0;
         while (i<count) {
             var n=count-i; if (n>1048576) { n=1048576; }
@@ -189,97 +212,94 @@ pub class Stream {
         return true;
     }
 
-    // Window for sequential validation. Valid until the next stream read.
-    pub fn fill(position:int64) -> int32 {
-        if (self.writing || !self.seek(position)) { return 0; }
-        var n=1048576;
-        if (self.size-position<1048576) { n=(self.size-position) as int32; }
-        if (n<=0 || !self.chunk(self.buffer,n)) { return 0; }
-        return n;
-    }
+}
 
-    pub fn read_at(position:int64,count:int32) -> bytes {
-        if (self.writing || count<0 || position<0 || position>self.size-count || !self.seek(position)) {
-            self.error="invalid binary read range"; return Bytes.New(0);
+// Keep the descriptor across metadata, content validation, hashing and copy.
+// FileSystem roots must remain stable until close. Buffer-backed views are
+// used to run the same verifier on a completed movie before publishing it.
+pub class Reader {
+    handle:int64; size:int64; pos:int64; error:string; memory:bytes;
+    pub fn open(path:string) -> bool {
+        if (self.handle>=0 || self.memory.Len()>0 || !clean(path)) { self.error="invalid reader or path"; return false; }
+        self.handle=Result.UnwrapOr(FileSystem.open_byte_reader(Files.to_fs_path(path)),-1 as int64);
+        if (self.handle<0) { Files.restore_cwd_root(); self.error="cannot open local file: "+path; return false; }
+        self.size=Result.UnwrapOr(FileSystem.byte_reader_size(self.handle),-1 as int64);
+        if (self.size<0) { self.error="cannot size file"; self.close(); return false; }
+        self.pos=0; self.error=""; return true;
+    }
+    pub fn close() {
+        if (self.handle>=0) {
+            const same=Result.UnwrapOr(FileSystem.byte_reader_size(self.handle),-1 as int64)==self.size;
+            const closed=Result.UnwrapOr(FileSystem.close_byte_reader(self.handle),false);
+            self.handle= -1; Files.restore_cwd_root();
+            if (!same || !closed) { self.error="input changed or cannot close reader"; }
         }
-        const out=Bytes.New(count);
-        var i=0;
+        self.memory=Bytes.New(0);
+    }
+    fn valid(position:int64,count:int64) -> bool {
+        return self.error=="" && (self.handle>=0 || self.memory.Len()>0) && position>=0 && count>=0 && position<=self.size-count;
+    }
+    fn page(at:int64,n:int32) -> bytes {
+        if (self.memory.Len()>0) { return self.memory.Slice(at as int32,at as int32+n); }
+        const b=Result.UnwrapOr(FileSystem.read_byte_reader_range(self.handle,at,n as int64),Bytes.New(0));
+        if (b.Len()!=n) { self.error="short binary read"; }
+        return b;
+    }
+    pub fn read_at(position:int64,count:int32) -> bytes {
+        if (!self.valid(position,count as int64)) { self.error="invalid binary read range"; return Bytes.New(0); }
+        self.pos=position;
+        if (count==0) { return Bytes.New(0); }
+        if (count<=1048576) {
+            const data=self.page(position,count);
+            if (self.error!="") { return Bytes.New(0); }
+            self.pos+=count; return data;
+        }
+        const out=Bytes.New(count); var i=0;
         while (i<count) {
             var n=count-i; if (n>1048576) { n=1048576; }
-            if (!self.chunk(self.buffer,n)) { return Bytes.New(0); }
-            for k in 0..n { out[i+k]=Ptr.LoadU8(Ptr.Add(self.buffer,k)) as int32; }
-            i+=n;
+            const data=self.page(self.pos,n);
+            if (self.error!="") { return Bytes.New(0); }
+            Binary.copy(out,i,data,0,n); self.pos+=n; i+=n;
         }
         return out;
     }
-
-    // Hash the same open handle used for assembly, streaming through the
-    // platform implementation. Do not convert gigabytes of AVC to hex.
-    fn feed(update:ptr,context:ptr) -> bool {
-        while (self.pos<self.size) {
-            const left=self.size-self.pos;
-            var n=1048576; if (left<1048576) { n=left as int32; }
-            if (!self.chunk(self.buffer,n)) { return false; }
-            if (self.windows) { if (Ptr.CallI32(update,context,self.buffer,n,0)!=0) { return false; } }
-            else if (Ptr.CallI32(update,context,self.buffer,n)!=1) { return false; }
-        }
-        return true;
-    }
-
-    fn windows_sha256(dll:ptr,out:ptr) -> bool {
-        const open=proc(dll,"BCryptOpenAlgorithmProvider"); const close=proc(dll,"BCryptCloseAlgorithmProvider");
-        const create=proc(dll,"BCryptCreateHash"); const release=proc(dll,"BCryptDestroyHash");
-        const update=proc(dll,"BCryptHashData"); const finish=proc(dll,"BCryptFinishHash");
-        if (Ptr.IsNull(open) || Ptr.IsNull(close) || Ptr.IsNull(create) || Ptr.IsNull(release) ||
-            Ptr.IsNull(update) || Ptr.IsNull(finish)) { return false; }
-        const name=wide("SHA256"); const ready=Ptr.CallI32(open,self.scratch,name,0,0)==0;
-        Ptr.Free(name); if (!ready) { return false; }
-        const provider=Ptr.LoadPtr(self.scratch); var ok=false;
-        if (Ptr.CallI32(create,provider,self.scratch,0,0,0,0,0)==0) {
-            const context=Ptr.LoadPtr(self.scratch);
-            ok=self.feed(update,context) && Ptr.CallI32(finish,context,out,32,0)==0;
-            Ptr.CallI32(release,context);
-        }
-        Ptr.CallI32(close,provider,0); return ok;
-    }
-
     pub fn digest() -> string {
-        const restore=self.pos;
-        if (self.writing || !self.seek(0)) { return ""; }
-        const out=Ptr.Alloc(32); var ok=false;
-        if (self.windows) {
-            const dll=system_dll("bcrypt.dll"); ok=self.windows_sha256(dll,out); close_dll(dll);
-        } else {
-            const init=mac("CC_SHA256_Init"); const update=mac("CC_SHA256_Update"); const finish=mac("CC_SHA256_Final");
-            if (!Ptr.IsNull(init) && !Ptr.IsNull(update) && !Ptr.IsNull(finish)) {
-                const ctx=Ptr.Alloc(256);
-                ok=Ptr.CallI32(init,ctx)==1 && self.feed(update,ctx) && Ptr.CallI32(finish,out,ctx)==1;
-                Ptr.Free(ctx);
+        if (!self.valid(0,self.size)) { return ""; }
+        const h=Result.UnwrapOr(Crypto.Sha256Begin(self.size),-1 as int64);
+        if (h<0) { self.error="cannot start checksum"; return ""; }
+        var p:int64=0;
+        while (p<self.size) {
+            var n=1048576; if (self.size-p<n) { n=(self.size-p) as int32; }
+            const block=self.page(p,n);
+            if (block.Len()!=n || Result.UnwrapOr(Crypto.Sha256Append(h,p,block),-1 as int64)!=p+n) {
+                Crypto.Sha256Abort(h); self.error="cannot hash media"; return "";
             }
+            p+=n;
         }
-        var text=""; if (ok && self.seek(restore)) { text=digest_text(out); }
-        Ptr.Free(out); return text;
+        const sum=Result.UnwrapOr(Crypto.Sha256Finish(h),"");
+        if (sum=="") { self.error="incomplete checksum"; }
+        return sum;
     }
-
-    // Transfer media without materializing its contents as a Wang string or
-    // keeping long films in memory. Only the source stream owns the buffer.
     pub fn pipe_to(dest:Stream,position:int64,count:int64) -> bool {
-        if (self.writing || !dest.writing || count<0 || position<0 || position>self.size-count || !self.seek(position)) { return false; }
-        var left=count;
+        if (!self.valid(position,count)) { return false; }
+        self.pos=position; var left=count;
         while (left>0) {
-            var n=1048576; if (left<1048576) { n=left as int32; }
-            if (!self.chunk(self.buffer,n) || !dest.chunk(self.buffer,n)) { return false; }
-            left-=n as int64;
+            var n=1048576; if (left<n) { n=left as int32; }
+            const block=self.read_at(self.pos,n);
+            if (block.Len()!=n || !dest.write(block)) { return false; }
+            left-=n;
         }
         return true;
     }
 }
-
+pub fn reader() -> Reader {
+    return new Reader {handle:-1,size:0,pos:0,error:"",memory:Bytes.New(0)};
+}
 pub fn sha256(path:string) -> string {
-    const s=stream(); if (!s.open(path,false)) { return ""; }
-    const hash=s.digest(); s.close(); return hash;
+    const s=reader(); if (!s.open(path)) { return ""; }
+    const hash=s.digest(); s.close(); if (s.error!="") { return ""; } return hash;
 }
 
 pub fn stream() -> Stream {
-    return new Stream {handle:Ptr.Null(),scratch:Ptr.Null(),buffer:Ptr.Null(),windows:false,writing:false,call:Ptr.Null(),size:0,pos:0,error:""};
+    return new Stream {handle:Ptr.Null(),scratch:Ptr.Null(),buffer:Ptr.Null(),windows:false,path:"",pending:Bytes.New(0),created:false,call:Ptr.Null(),size:0,pos:0,error:""};
 }

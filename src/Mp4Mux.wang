@@ -1,5 +1,5 @@
 // Seekable ISO BMFF assembly, one random-access chunk per reel. No frame
-// re-encoding, no whole-movie buffer. The output clock is the exact project
+// re-encoding. Short movies stay in RAM until verification. The clock is the project
 // fraction (timescale = numerator, sample delta = denominator).
 import Binary;
 import "Mp4Index.wang" as Mp4;
@@ -141,39 +141,63 @@ pub class Assembly {
         }
         for i in 0..self.reels.Len() {
             const reel=self.reels.Get(i);
-            const input=IoMod.stream();
-            if (!input.open(reel.path,false)) { return input.error; }
+            const input=IoMod.reader();
+            if (!input.open(reel.path)) { return input.error; }
             if (input.size!=reel.length) { input.close(); return "reel size changed before assembly"; }
             if (reel.digest!="" && input.digest()!=reel.digest) { input.close(); return "reel checksum changed: "+reel.path; }
             for k in 0..reel.chunks.Len() {
                 const c=reel.chunks.Get(k);
                 if (!input.pipe_to(output,c.start,c.size)) { input.close(); return "cannot assemble reel "+ToString(i); }
             }
-            input.close();
+            input.close(); if (input.error!="") { return input.error; }
         }
         if (output.size!=self.size+48+index.Len()) { return "size mismatch after assembly"; }
         return "";
     }
 
+    fn check(actual:Mp4.Index) -> string {
+        if (actual.error!="" || actual.frames()!=self.info.frames() || actual.sync.Len()!=self.info.sync.Len() ||
+            actual.ticks!=self.info.frames() as int64*self.den as int64 || actual.timescale!=self.num ||
+            actual.media_end-actual.media_start!=self.size || !same_bytes(actual.description,self.info.description)) {
+            return "assembled movie verification failed: "+actual.error;
+        }
+        return "";
+    }
     pub fn save(path:string) -> string {
         if (self.reels.Len()==0 || Files.ext_lower(path)!=".mp4" || Files.exists(path)) { return "expected reels and a new .mp4 destination"; }
         const index=movie_at(self.info,self.num,self.den,true);
         if (index.Len()==0) { return "movie index too large"; }
-        const temp=path+".partial-"+ToString(Time.NowMs());
+        const bounded=self.size+48+index.Len()<=8388608;
+        var temp=path; if (!bounded) { temp+=".partial-"+ToString(Time.NowMs()); }
+        Files.ensure_parent(path);
         const out=IoMod.stream();
         if (!out.open(temp,true)) { return out.error; }
-        var error=self.write(out,index); out.close();
+        var error=self.write(out,index);
+        if (bounded) {
+            if (error=="") {
+                const data=out.pending.Slice(0,out.size as int32);
+                const actual=Mp4.memory(data);
+                const source=IoMod.reader(); source.memory=data; source.size=out.size;
+                if (actual.error=="" && actual.payload(source)=="") { error=self.check(actual); }
+                else { error="assembled movie verification failed"; }
+                source.close();
+            }
+            if (error!="") { out.error=error; }
+            out.close_movie(); return out.error;
+        }
+        if (error!="") { out.error=error; }
+        out.close();
         if (out.error!="") { error=out.error; }
+        if (error=="") { error=self.check(Mp4.verify(temp)); }
         if (error=="") {
-            const actual=Mp4.verify(temp);
-            if (actual.error!="" || actual.frames()!=self.info.frames() || actual.sync.Len()!=self.info.sync.Len() ||
-                actual.ticks!=self.info.frames() as int64*self.den as int64 || actual.timescale!=self.num ||
-                actual.media_end-actual.media_start!=self.size || !same_bytes(actual.description,self.info.description)) {
-                error="assembled movie verification failed: "+actual.error;
+            const lock=Files.lock_exclusive(Files.parent_of(Files.abs_path(path))+"/.vbuilder-film.lock");
+            if (lock<0) { error="cannot lock movie directory"; }
+            else {
+                if (!IoMod.promote(temp,path)) { error="output exists or movie publication failed"; }
+                Files.unlock(lock);
             }
         }
-        if (error=="" && !IoMod.promote(temp,path)) { error="output exists or movie publication failed"; }
-        if (error!="") {
+        if (error!="" && out.created) {
             const removed=Sys.FsRemove(Files.to_fs_path(temp)); Files.restore_cwd_root();
         }
         return error;
