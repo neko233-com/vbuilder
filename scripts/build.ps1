@@ -61,8 +61,8 @@ try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     $reported = & $wang --version
     if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch '^wang (\d+\.\d+\.\d+)$' -or
-        [version]$Matches[1] -lt [version]'1.0.11') {
-        throw "Expected a global Wang release >= 1.0.11 at $wang. Found '$reported'."
+        [version]$Matches[1] -lt [version]'1.1.0') {
+        throw "Expected a global Wang release >= 1.1.0 at $wang. Found '$reported'."
     }
     if (!$env:WANG_HOME) { $env:WANG_HOME = Join-Path $repoRoot 'build/wang-home' }
     $env:WANG_HOME = [IO.Path]::GetFullPath($env:WANG_HOME, $repoRoot)

@@ -29,17 +29,17 @@ pwsh -NoProfile -File ./scripts/build.ps1 -CliOnly -Target windows -SkipTests
 默认使用 PATH 中全局安装的 `wang`。可用 `Get-Command wang -CommandType Application` 查看位置。显式指定时按 `-WangExe`、进程 `WANG_EXE`、Windows 用户级 `WANG_EXE` 的顺序解析，路径无效直接报错。构建、测试和发布共用 `scripts/resolve-wang.ps1`。
 
 macOS 使用 `~/.local/share/wang/versions/<版本>` 管理编译器和同版 `libwang_host.dylib`，由 `~/.local/bin/wang` 链接到 `~/.local/share/wang/current/wang`。可用 `wang update --list` 查看活动版本。本机的标签版安装还包含 `current/docs/language-reference.md` 和 `current/docs/style-guide.md`。格式化、语言服务和所有权检查分别运行 `wang format`、`wang lsp` 和 `wang check`。
-源码使用 `const` 声明和 PascalCase 注解。请安装 [Wang v1.0.11](https://github.com/neko233-com/wang-mig/tree/v1.0.11) 或更高的正式标签版本。用 `wang --version` 核对编译器版本，用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
+源码使用 `const` 声明和 PascalCase 注解。请安装 [Wang v1.1.0 macOS arm64](https://github.com/neko233-com/wang-mig/releases/tag/v1.1.0-macos-arm64) 或更高的正式标签版本。用 `wang --version` 核对编译器版本，用 `wang refactor migrate-syntax File.wang` 预览旧源码迁移。脚本语言 `.vbuilder` 仍用 `let`。
 
 Wang `v1.0.10` 支持由 3 到 8 个 `int32`、`uint32`、`float32`、`int64` 或 `uint64` 字段组成的宽局部值结构。按声明顺序自然对齐后，总大小须为 20 至 32 字节，对齐为 4 或 8 字节。只在同步普通函数内部构造、读取和整值复制或替换，各副本独立。跨函数传参、返回、嵌套、泛型、全局变量、集合、异步与 FFI 均不支持这种布局。
 
 CLI 和桌面共用 OpenSpine 采用的 [wang-av](https://github.com/neko233-com/wang-av/tree/v0.15.0) 框架，锁定 `v0.15.0` 和传递依赖。首次手动运行检查或原生测试前，设置 `$env:CWANG=0`、`$env:WANG_HOME="$PWD/build/wang-home"`，执行 `pwsh -NoProfile -File scripts/resolve-packages.ps1`。构建脚本会自动恢复依赖，只有冷缓存需要联网。PCM16 检查、编码和波形用标准库 `Wav`。音轨解码和重采样用 [wang-audio v0.27.0](https://github.com/neko233-com/wang-audio/tree/v0.27.0)，内存 MP4 顶层盒及 AVC 参数集解析用 `Av`。可编辑浮点音轨、片段时间表、I_PCM/P_Skip 图像和 ipcm 交付约束留在 Film 层。
 
-桌面依赖 `wang-gui` 的 `v0.7.0` 标签。`wang.lock` 保留该标签解析出的提交供完整性检查。在 macOS arm64 上使用分平台正式版 Wang `v1.0.11` 和同一提交的文档。Windows x64 尚待对应正式包。新版要求模块键和别名使用 PascalCase。首次直接检查 GUI 前运行 `pwsh -NoProfile -File scripts/stage-imports.ps1`。构建脚本会自动执行这一步，从锁定提交读取源码，只在 `build/gui-source/` 中迁移导入。BlackEngine 适配器保留原始和编译输入两份 SHA-256。
+桌面依赖 `wang-gui` 的 `v0.7.0` 标签。`wang.lock` 保留该标签解析出的提交供完整性检查。在 macOS arm64 上使用分平台正式版 Wang `v1.1.0-macos-arm64`（`bebbe160bc9efd292821e17ca1ce5c0285b776d4`）和同一提交的文档。Windows x64 尚待对应正式包。新版要求模块键和别名使用 PascalCase。首次直接检查 GUI 前运行 `pwsh -NoProfile -File scripts/stage-imports.ps1`。构建脚本会自动执行这一步，从锁定提交读取源码，只在 `build/gui-source/` 中迁移导入。BlackEngine 适配器保留原始和编译输入两份 SHA-256。
 
 视频、glTF、角色清单和 Blender 字典共用 Wang 文件句柄，单次读取和 SHA-256 更新不超过 1 MiB。短片拼接在内存中检查帧表和 NAL 数据，锁定输出目录后独占写入新文件，最大 8 MiB。更大的流式写入仍需平台后端。
 
-当前限制：Wang 1.0.11 的 `CWANG=0` 后端拒绝现有窗口、GPU 计算和文件服务用到的动态 `Ptr.Call*`。CLI 和 GUI 均通过所有权检查，原生构建仍被该限制阻断。官方离屏表面只接受 WGDL 绘制指令，无法承载这些计算内核。下文的早期构建、真机和引擎结果仅对应各自标注的版本。
+当前限制：Wang 1.1.0 的 `CWANG=0` 后端拒绝现有窗口、GPU 计算和文件服务用到的动态 `Ptr.Call*`。CLI 和 GUI 均通过所有权检查，原生构建仍被该限制阻断。官方离屏表面只接受 WGDL 绘制指令，无法承载这些计算内核。下文的早期构建、真机和引擎结果仅对应各自标注的版本。
 
 运行 `pwsh -NoProfile -File scripts/check-wang-syntax.ps1` 可只读检查仓库内的 Wang 源码。脚本逐文件比对全局编译器的迁移预览，能识别 `@Test` 和 `@Editor.Button` 各段的大小写，也会检查 `const` 绑定。注释和字符串内容保持原样。该检查不覆盖类型、所有权或原生执行。
 
@@ -110,6 +110,7 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 ### 新引擎夹具实测范围
 
 - 开发诊断可运行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -SourceCli -ReviewedFixture -OnlyEngine blackengine -BlackEngineImportOnly`。该模式用当前 Wang 的 `run src/main.wang` 生成资产，导入程序独立执行纯 AOT 编译。完整帧程序仍使用同一份导入逻辑。开发报告使用 `vbuilder.engine-fixtures.development/1`，`complete` 固定为 false，不能与 `-RequireComplete` 或 `-Binary` 同用。
+- macOS arm64、Wang 1.1.0、`CWANG=0`、源码 `cf7fc58`。BlackEngine 开发验证重新导入角色、护臂与庭院，执行 98 条地面射线、20 条平台射线和 202 次扫掠。17 帧 CPU 遮挡复核通过，共 40,127 个遮挡像素。独立 Metal 表面回读 75 张轮廓。未验证 Vulkan 运行帧和桌面窗口。
 - macOS arm64、Wang 1.0.11、`CWANG=0`、BlackEngine `v0.4.12-22-g07ac032d`。源码 CLI 生成的 walk GLB 由原生导入程序读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮移动 4,872 / 4,980 个顶点，根路径 0.04 m，净位移 0。首帧程序通过所有权检查，原生编译仍受图形模块中 `Ptr.Resolve` 限制。Unity 2022.3.51f1 无有效许可，未检测到 Unreal。
 - macOS arm64、BlackEngine `v0.4.12-22-g07ac032d`、Wang 1.0.10、`CWANG=0`。仅导入模式通过所有权检查，`walk` 实际读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮后 4,980 个顶点中有 4,872 个发生位移，根路径 0.04 m、净位移 0。未检查首帧或 GPU。Unity 2022.3.51f1 无可用许可证，未取得导入凭据。未检测到 Unreal。
 

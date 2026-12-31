@@ -44,7 +44,7 @@ Use the **latest user-wide formal Wang release on PATH** and the **latest publis
 validation. This is a hard requirement, not an optional upgrade:
 
 - Verify the compiler with `wang --version` and `wang update --list`; select the newest
-  stable formal release (currently `v1.0.10`, never older cached/preview builds for
+  stable formal release (currently `v1.1.0`, never older cached/preview builds for
   ordinary work). Install the compiler, matching host library and reference docs together.
 - Verify the newest `wang-gui` tag with
   `git ls-remote --tags https://github.com/neko233-com/wang-gui`, pin that tag and its
@@ -61,7 +61,7 @@ On macOS use `~/.local/share/wang/versions/<version>`, the managed `current` lin
 `~/.local/bin/wang`. Keep build intermediates in `build/`. Never select a sibling checkout,
 debug binary or project-local compiler automatically. An explicit `-WangExe` or `WANG_EXE`
 pin takes priority and must fail if invalid. Resolve via `scripts/resolve-wang.ps1`.
-Use a stable Wang tag (v1.0.10 or newer). See [platforms](docs/platforms.md).
+Use a stable Wang tag (v1.1.0 or newer). See [platforms](docs/platforms.md).
 
 ```powershell
 $w = & ./scripts/resolve-wang.ps1
