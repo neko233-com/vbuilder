@@ -1,0 +1,40 @@
+# 万汐 · Wanxi
+
+[七向设定](art/views.png) · [故事与表演](story.md) · [角色索引](character.json) · [服装](art/wardrobe.png) · [十二种表情](expressions.json) · [非商用许可](LICENSE.md)
+
+19 岁的澜港巡检员。原型包含一套共用骨架、三种装束和原创表情。概念图由 AI 辅助制作，插画和实时模型分开评审。角色素材仅供非商用，分享和改编请标明来源、许可和改动。
+
+## 从哪里改
+
+| 文件或标记 | 可编辑内容 | 同步检查 |
+| --- | --- | --- |
+| [wanxi.vbuilder](wanxi.vbuilder) 的 HEAD 和 HAIR | 五官壳、独立发束和两节马尾 | 角色面向 −Y，左侧在 +X。保留左额两枚青夹。 |
+| `# FACE`、`fx_表情_侧别_部件` | 眉眼、口形和图形化表情 | [十二格参考](art/reactions.png) 按行读取。未启用的面部组在颅内收纳。 |
+| `# @outfit patrol` 以下 | 日巡装、袖口、黑靴、腰包和电台 | 修改时注意相对骨架的偏移。 |
+| [storm.vbuilder](storm.vbuilder)、[workshop.vbuilder](workshop.vbuilder) | 仅衣装与身体替换段 | 头和表情取自日巡源。三个完整工程在构建后生成。 |
+| [motion.wang](motion.wang) | 骨名、骨点、步幅、时序、表情切换 | 三套装束需维持相同的关节顺序。 |
+| [bake.wang](bake.wang) | 组合、逐件检查、权重和多动作导出 | 几何修改后重建。旧绑定的几何摘要会失效。 |
+
+每个 `part "ID" = ...` 独立命名。材质在下一行。保留分组注释和每行一个声明的约定。长度单位 cm。角色配方读取 `# @bind A` 作为刚性归属。写成 `# @bind A B 39 49` 时，Z 不高于 39 的顶点归 B，不低于 49 的归 A，区间用平滑权重。此约定由本目录的构建工具读取，普通建模脚本仍将它视为注释。先改一组，检查轮廓和动画，再考虑相邻组。
+
+## 本地构建
+
+从仓库根用 PowerShell 7 执行。输出目录须为新的 build 子目录。Wang 1.1.0 下原生 GLB 原子写入调用 Ptr.CallI32，应用编译配置为 1。工具不在失败后更换模式。
+
+```powershell
+$w = & ./scripts/resolve-wang.ps1
+$src = 'examples/characters/wanxi'
+$out = 'build/wanxi-' + [guid]::NewGuid().ToString('N')
+$old = $env:CWANG
+try {
+    $env:CWANG = & ./scripts/wang-mode.ps1 -Profile Application
+    & $w check "$src/bake.wang" && & $w build-bin "$src/bake.wang" --backend native --no-plugins -o "$out-tools"
+    if ($LASTEXITCODE) { throw 'Wanxi build failed' }
+    $exe = if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
+    & "$out-tools/$exe" $src $out
+    if ($LASTEXITCODE) { throw 'Wanxi export failed' }
+    $out
+} finally { $env:CWANG = $old }
+```
+
+打开输出目录的 patrol、storm 或 workshop 对应的 .vproject。工程时间线默认是呼吸待机。多动作 GLB 由本配方从同一几何和绑定烘焙。换装按整套模型切换。每个 GLB 含 idle、walk、run、sprint、reverse、crouch、jump、land、turn_left、turn_right 和十二个 face_ 动作。移动循环以原地步态为主，实际位移由宿主控制。表情动作直接切换，避免在收纳位置间做缓慢交叉淡化。当前样件未合并材质批次，尚需在目标场景评估性能。
