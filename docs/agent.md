@@ -318,6 +318,8 @@ Sampled equality does not extend to arbitrary subframes. Split large clips befor
 
 ## Dual quaternion skinning
 
+When a GLB contains shapes or baked skin corrections, its rotation, translation and morph channels share a sample clock. The exporter merges skeletal keys, shape keys and the regular bake samples in animation time. This preserves short equipment movements and independent shape pulses even when the first bone has only two keys. Times that resolve to the same binary32 second share a sample. Split clips above 16,384 distinct times or the existing corrective mesh budget. The error check at authored keys does not bound interpolation between keys.
+
 In Weights, use **DQ blend** to paint volume preservation around twisting joints. Ctrl-drag to paint toward linear skinning. The heat map shows the blend fraction. Save the character project to keep the field. An Agent edit can use the same selection and falloff rules as weight paint.
 
 ```json

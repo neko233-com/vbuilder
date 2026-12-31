@@ -14,6 +14,39 @@ pub fn samples(clip:Anim.Clip) -> int32 {
     return 17;
 }
 
+// Bone tracks and shape envelopes can be keyed independently. Preserve the
+// authored knot when a uniform sample lands on the same binary32 second.
+pub class Clock {
+    times:List<float64>; duration:float64; valid:bool;
+    fn add(u:float64) {
+        if (!self.valid) { return; }
+        if (!(u>=0 && u<=1)) { self.valid=false; return; }
+        const key=(u*self.duration) as float32;
+        var lo=0; var hi=self.times.Len();
+        while (lo<hi) {
+            const mid=(lo+hi)/2; const t=(self.times.Get(mid)*self.duration) as float32;
+            if (key==t) { return; }
+            if (key<t) { hi=mid; } else { lo=mid+1; }
+        }
+        if (self.times.Len()>=16384) { self.valid=false; return; }
+        self.times.Insert(lo,u);
+    }
+}
+pub fn clock(clip:Anim.Clip) -> Clock {
+    const out=new Clock {times:List.New(),duration:clip.duration,valid:clip.duration>0};
+    out.add(0); out.add(1);
+    for track in clip.tracks { for k in track.keys { out.add(k.u); } }
+    if (clip.shapes.frames>0) {
+        for t in clip.shapes.items {
+            for x in t.curve.x { out.add(x/clip.shapes.frames as float64); }
+        }
+    }
+    const count=samples(clip);
+    for k in 1..count-1 { out.add(k as float64/(count-1) as float64); }
+    if (out.times.Len()<2) { out.valid=false; }
+    return out;
+}
+
 class Affine {
     x:C.V3; y:C.V3; z:C.V3; t:C.V3;
     pub fn read(p:Anim.Sampler,w:Rig.Weight) -> float64 {
@@ -42,22 +75,23 @@ class Affine {
 pub class Result {
     mush_added:int32; mush_rebound:int32;
     r:Rig.Rig; clips:List<Anim.Clip>; error:string; rebound:int32; added:int32; points:int64;
-    fn append(shape:Morph.Target,clip:int32,frame:int32,last:int32) -> string {
+    fn append(shape:Morph.Target,clip:int32,frame:int32,times:List<float64>) -> string {
+        const last=times.Len()-1;
         if (shape.ids.Len()==0) { return ""; }
         if (self.r.shapes.items.Len()>=512) { return "Corrective target budget exceeded. Split the animation"; }
         if (self.r.shapes.find(shape.part,shape.name)>=0) { return "Reserved corrective name "+shape.name; }
         const tracks=self.clips.Get(clip).shapes;
         if (tracks.frames==0) { tracks.frames=last; }
         while (tracks.slots.Len()<self.r.shapes.items.Len()) { tracks.slots.Push(-1); }
-        const curve=Morph.curve(); const scale=tracks.frames as float64/(last as float64);
-        if (frame>0) { curve.x.Push((frame-1) as float64*scale); curve.y.Push(0); }
-        curve.x.Push(frame as float64*scale); curve.y.Push(1);
-        if (frame<last) { curve.x.Push((frame+1) as float64*scale); curve.y.Push(0); }
+        const curve=Morph.curve(); const scale=tracks.frames as float64;
+        if (frame>0) { curve.x.Push(times.Get(frame-1)*scale); curve.y.Push(0); }
+        curve.x.Push(times.Get(frame)*scale); curve.y.Push(1);
+        if (frame<last) { curve.x.Push(times.Get(frame+1)*scale); curve.y.Push(0); }
         tracks.slots.Push(tracks.items.Len());
         tracks.items.Push(new Morph.Track {part:shape.part,name:shape.name,curve:curve});
         self.added+=1; return "";
     }
-    fn part(r:Rig.Rig,m:C.Mesh,index:int32) -> string {
+    fn part(r:Rig.Rig,m:C.Mesh,index:int32,clocks:List<Clock>) -> string {
         const input=r.skins.Get(index); const output=self.r.skins.Get(index);
         const smooth=input.mush.strength>0; output.mush.strength=0;
         const original_rebound=self.rebound; const original_added=self.added;
@@ -72,9 +106,9 @@ pub class Result {
         // The same weights must be valid on every frame of every exported clip.
         for pass in 0..2 {
             for ci in 0..self.clips.Len() {
-                const clip=self.clips.Get(ci); const n=samples(clip); const p=Anim.sampler(r,clip);
-                for frame in 0..n {
-                    p.tick(r,clip,clip.duration*(frame as float64)/((n-1) as float64));
+                const clip=self.clips.Get(ci); const times=clocks.Get(ci).times; const p=Anim.sampler(r,clip);
+                for frame in 0..times.Len() {
+                    p.tick(r,clip,clip.duration*times.Get(frame));
                     var name="vb_dq_"; if (smooth) { name="vb_mush_"; }
                     const target=Morph.target(m.name,name+ToString(ci)+"_"+ToString(frame));
                     for vi in 0..ids.Len() {
@@ -97,7 +131,7 @@ pub class Result {
                     if (pass==1 && target.ids.Len()>0) {
                         self.points+=m.vcount() as int64;
                         if (self.points>8000000) { return "Corrective vertex budget exceeded. Split the animation"; }
-                        const error=self.append(target,ci,frame,n-1); if (error!="") { return error; }
+                        const error=self.append(target,ci,frame,times); if (error!="") { return error; }
                         self.r.shapes.items.Push(target);
                     }
                 }
@@ -113,10 +147,15 @@ pub class Result {
         if (clips.Len()==0 && r.has_mush()) { return "Delta Mush export requires an animated take"; }
         if (clips.Len()==0) { return "DQ export requires an animated take"; }
         if (r.skins.Len()!=parts.Len()) { return "Expected bound meshes for DQ export"; }
-        for i in 0..clips.Len() { self.clips.Push(Anim.time_scale(clips.Get(i),1.0)); }
+        const clocks:List<Clock> = List.New();
+        for i in 0..clips.Len() {
+            const schedule=clock(clips.Get(i));
+            if (!schedule.valid) { return "Invalid or oversized corrective clock. Split the animation"; }
+            clocks.Push(schedule); self.clips.Push(Anim.time_scale(clips.Get(i),1.0));
+        }
         for i in 0..parts.Len() {
             if (r.skins.Get(i).weights.Len()!=parts.Get(i).vcount()) { return "Mismatched DQ vertex count"; }
-            const reason=self.part(r,parts.Get(i),i); if (reason!="") { return reason; }
+            const reason=self.part(r,parts.Get(i),i,clocks); if (reason!="") { return reason; }
         }
         return "";
     }
