@@ -4,6 +4,8 @@ The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material vi
 
 The [Agent viewport](agent.md#material-viewport) reports `vbuilder.agent-viewport/1` with the evaluated frame, normalized view settings, compute paths, visible part count, pixel coverage and RGBA digest. Local publication adds the PNG digest. The input revision matches `agent inspect` or `agent scene`.
 
+For linked scenes, `shot_camera:true` selects the active timeline camera. `viewport_gpu.shot_camera` reports the binding and `viewport_gpu.frustum` counts culled, clipped and emitted triangles. See [shot projection](scene-timeline.md#shot-viewport).
+
 The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vbuilder.motion-stack/1`. A `vbuilder.stack-report/1` includes available candidates and, when selected, the edited graph and baked channels.
 
 [Gas recipes](agent.md#smoke-and-fire) use `model.gas`. Reports use `vbuilder.gas/1` and sampled RGB data uses `vbuilder.volume/1` with a linear PNG atlas and a metre-scale box.

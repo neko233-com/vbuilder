@@ -2,7 +2,7 @@
 
 ## Material viewport
 
-Use the desktop pose and raster paths without opening a window. A project uses its authored animation and equipment. A linked shot resolves its cast, routes and prop instances. The free view frames the rest bounds or the shot's movement bounds. This mode does not use shot camera cuts.
+Use the desktop pose and raster paths without opening a window. A project uses its authored animation and equipment. A linked shot resolves its cast, routes and prop instances. The free view frames the rest bounds or the shot's movement bounds. For the [active scene camera](scene-timeline.md#shot-viewport) use `--shot-camera` (MCP `shot_camera:true`) without free view options. The action rejects frames with no active camera.
 
 ```powershell
 $shot = 'examples/noon.patrol.timeline.json'

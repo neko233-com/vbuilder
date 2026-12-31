@@ -16,6 +16,8 @@
 
 用 `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json` [测量楼梯对 Noon 的遮挡](docs/agent.md#material-viewport)，无需打开窗口。
 
+把 `--yaw 90` 换成 [`--shot-camera`](docs/scene-timeline.md#shot-viewport)，可检查桌面时间轴实际使用的跟随相机。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

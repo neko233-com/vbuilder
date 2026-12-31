@@ -363,6 +363,8 @@ For desktop material checks use `--viewport-pbr examples/characters/noon.viewpor
 
 For [offscreen coverage](../../docs/agent.md#material-viewport) pin the scene revision and call `agent viewport SHOT.timeline.json --frame N --actor ID --device gpu --dry-run --json`. Check isolated, visible, occluded and unmatched pixels before changing the pose. Use `--part` to locate hidden gear. Never treat a visibility count as art approval.
 
+For a director's view use `--shot-camera` in place of free-view options. Verify the cut ID, follow joint and frame in `viewport_gpu.shot_camera`, then check actor and equipment coverage at stair approaches and turns.
+
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
 For angle-dependent fabric, inspect `agent graph examples/velvet.material.json --json`, check `result.closure_probes`, then render the graph with `agent look` on `device: auto`. Keep the source graph alongside any PBR bake. Custom reflection runs only during Look rendering.
 

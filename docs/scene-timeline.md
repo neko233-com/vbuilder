@@ -70,6 +70,14 @@ in-memory overrides for trials without modifying the source file. Output schemas
 carrying per-object space/transform, camera cut and follow aim error, space switch frames,
 camera cut frames, worst handoff jump and a deterministic frame checksum.
 
+## Shot viewport
+
+In Motion, open a linked scene and enable **View → Shot camera** (on by default). The desktop follows the active cut, pin or camera window. Disable it to orbit freely. The free camera stays intact while the shot plays. Quad view, solo and rig editing retain their own projections.
+
+`agent viewport examples/noon.patrol.timeline.json --shot-camera --frame 120 --actor keeper --device gpu --dry-run --json` uses the same frame and optics. The shot uses vertical `fov` in degrees, the frame aspect ratio, camera position and forward direction, world Z up and explicit `roll` in degrees around forward. Distances `near` and `far` are in scene units. The view excludes the editor grid and synthetic ground shadow.
+
+Triangles are clipped against the six camera planes before perspective division, retaining source part IDs and interpolated corner colours. `viewport_gpu.shot_camera` carries the active binding. `frustum.culled` counts fully rejected triangles, `clipped` counts surviving triangles that crossed a plane, and `emitted` counts triangles after splitting. These counts precede pixel coverage tests. An unsupported precision range causes an Agent error and a reported free-view fallback on desktop.
+
 ## Linked projects
 
 Place the timeline beside the bound projects or above them in the directory tree.

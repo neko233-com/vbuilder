@@ -18,6 +18,8 @@ Open the [Material preview](docs/studio.md#gpu-视口) with `vbuilder-cli gui ex
 
 [Measure how much of Noon is visible](docs/agent.md#material-viewport) at a stair landing with `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json`.
 
+Replace `--yaw 90` with [`--shot-camera`](docs/scene-timeline.md#shot-viewport) to inspect the follow camera used by the desktop timeline.
+
 ## Star Atlas · A navigator’s pocket compass
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="Open brass pocket compass with a pierced lid, turquoise dial and red needle, rendered in vbuilder on Metal" width="560"></a>
