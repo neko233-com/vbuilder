@@ -79,7 +79,7 @@ Use [Send to Unreal](delivery.md#send-to-unreal) for a local editor transfer. `-
 
 [`film mux VIDEO.mp4 --audio INPUT.wav|.flac [--offset FRAMES] [--expect-source SHA -o NEW.mp4]`](film.md#attach-a-pcm-soundtrack) attaches PCM audio. `film audio MOVIE.mp4 [--expect-source SHA -o NEW.wav]` inspects or extracts it.
 
-[`film composite FILE.sequence.json [--frame N] [--device auto|gpu|cpu] [--expect-source SHA -o NEW.mp4]`](film.md#composite-overlays) previews or publishes a layered edit. Active WAV (including IMA and Microsoft ADPCM) or FLAC strips require MP4 output. Silent output may also end in `.webm`, `.avi` or `.mov`. MCP supports inspection only.
+[`film composite FILE.sequence.json [--frame N] [--device auto|gpu|cpu] [--expect-source SHA -o NEW.mp4]`](film.md#composite-overlays) previews or publishes a layered edit. GPU dispatch uses Metal or D3D11 compute. Active WAV (including IMA and Microsoft ADPCM) or FLAC strips require MP4 output. Silent output may also end in `.webm`, `.avi` or `.mov`. MCP supports inspection only.
 
 In level kit arguments use [mesh fixture collision](game-assets.md#fixtures) to keep door openings traversable. The `collision` option also applies to level link fixtures.
 

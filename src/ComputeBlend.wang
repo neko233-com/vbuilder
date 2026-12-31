@@ -1,0 +1,129 @@
+// Native application profile. One integer source-over pass for the full
+// layer stack, using the same device/session as the programmable viewport.
+import "LookDevice.wang" as Device;
+import "VideoLayer.wang" as Layer;
+
+// Row zero holds canvas width and layer count. Fifteen pairs describe
+// placement and texture coordinates. Four RGBA8 pixels fit each later row.
+fn program() -> string {
+    return r#"
+    if (lane>=amount) return;
+    uint i=first+lane, x=i%rows[0].x, y=i/rows[0].x;
+    uint3 rgb=uint3(0u,0u,0u);
+    [loop] for (uint k=0u; k<rows[0].y; ++k) {
+        uint4 rect=rows[1u+2u*k], src=rows[2u+2u*k];
+        if (x<rect.x || y<rect.y || x-rect.x>=src.z || y-rect.y>=rect.w) continue;
+        uint tx=(2u*(x-rect.x)+1u)*src.x/(2u*rect.z);
+        uint ty=(2u*(y-rect.y)+1u)*src.y/(2u*rect.w);
+        uint at=ty*src.x+tx, word=rows[(src.w>>8u)+(at>>2u)][at&3u];
+        uint a=(word>>24u)*(src.w&255u);
+        uint3 color=uint3(word&255u,(word>>8u)&255u,(word>>16u)&255u);
+        rgb=(color*a+rgb*(65025u-a)+32512u)/65025u;
+    }
+    result[i]=uint4(rgb,0x56000000u+i);
+}
+"#;
+}
+pub class Canvas {
+    gpu:Device.Compute; dst:Layer.Image; width:int32; height:int32;
+    device:string; error:string; frames:int32; active:bool; connected:bool;
+    count:int32; entries:int32; capacity:int32; data:ptr;
+
+    fn reserve(rows:int32) -> bool {
+        if (rows<=self.capacity) { return true; }
+        var size=64;
+        while (size<rows) { size*=2; }
+        if (size>2097200) { size=2097200; }
+        if (size<rows) { self.error="frame exceeds the texture budget"; return false; }
+        const next=Ptr.Alloc(size*16);
+        if (Ptr.IsNull(next)) { self.error="cannot allocate video rows"; return false; }
+        if (!Ptr.IsNull(self.data)) {
+            if (self.count>0) {
+                for k in 0..self.entries*2 { Ptr.StoreI64(Ptr.Add(next,8*k),Ptr.LoadI64(Ptr.Add(self.data,8*k))); }
+            }
+            Ptr.Free(self.data);
+        }
+        self.data=next; self.capacity=size; return true;
+    }
+    fn row(index:int32,a:int32,b:int32,c:int32,d:int32) {
+        const p=Ptr.Add(self.data,index*16);
+        Ptr.StoreI32(p,a); Ptr.StoreI32(Ptr.Add(p,4),b);
+        Ptr.StoreI32(Ptr.Add(p,8),c); Ptr.StoreI32(Ptr.Add(p,12),d);
+    }
+    pub fn begin() {
+        if (self.error!="") { return; }
+        self.count=0; self.entries=31;
+        if (self.device=="cpu") { self.dst.clear(self.width*self.height); }
+        else if (!self.connected || !self.reserve(31)) { self.error="video device unavailable"; return; }
+        self.active=true;
+    }
+    pub fn layer(src:bytes,w:int32,h:int32,r:Layer.Rect) -> bool {
+        if (self.error!="") { return false; }
+        if (!self.active || !Layer.extent(w,h) || src.Len()!=4*w*h || !r.valid(self.width,self.height)) {
+            self.error="invalid compositing layer or rectangle"; return false;
+        }
+        if (r.opacity==0 || r.reveal==0) { return true; }
+        const next=self.entries+(w*h+3)/4;
+        if (self.count>=15 || next>2097200) { self.error="frame exceeds the texture budget"; return false; }
+        if (self.device=="cpu") { self.dst.blend(src,w,h,r,self.width); }
+        else {
+            if (!self.reserve(next)) { return false; }
+            self.row(1+2*self.count,r.x,r.y,r.w,r.h);
+            self.row(2+2*self.count,w,h,r.reveal,self.entries*256+r.opacity);
+            const p=Ptr.Add(self.data,16*self.entries);
+            for k in 0..w*h {
+                const q=k*4;
+                const rgba=src[q] as int64+256*src[q+1] as int64+65536*src[q+2] as int64+16777216*src[q+3] as int64;
+                Ptr.StoreI32(Ptr.Add(p,q),rgba);
+            }
+        }
+        self.entries=next; self.count+=1; return true;
+    }
+    pub fn finish() -> bytes {
+        if (self.error!="") { return Bytes.New(0); }
+        if (!self.active) { self.error="begin a frame first"; return Bytes.New(0); }
+        self.active=false;
+        if (self.device=="cpu") { self.frames+=1; return self.dst.data.Slice(0,self.dst.data.Len()); }
+        self.row(0,self.width,self.count,0,self.height);
+        const n=self.width*self.height;
+        const p=self.gpu.rasterize(self.data,self.entries,n);
+        if (Ptr.IsNull(p)) { self.error="video dispatch failed: "+self.gpu.error; return Bytes.New(0); }
+        const out=Bytes.New(4*n);
+        for i in 0..n {
+            const pixel=Ptr.Add(p,16*i);
+            if (Ptr.LoadI32(Ptr.Add(pixel,12))!=1442840576+i) { self.error="incomplete video readback"; break; }
+            out[4*i]=Ptr.LoadU8(pixel) as int32;
+            out[4*i+1]=Ptr.LoadU8(Ptr.Add(pixel,4)) as int32;
+            out[4*i+2]=Ptr.LoadU8(Ptr.Add(pixel,8)) as int32;
+            out[4*i+3]=255;
+        }
+        self.gpu.unmap();
+        if (self.error!="") { return Bytes.New(0); }
+        self.frames+=1; return out;
+    }
+    pub fn close() {
+        self.active=false;
+        if (self.connected) { self.gpu.close(); self.connected=false; }
+        if (!Ptr.IsNull(self.data)) { Ptr.Free(self.data); self.data=Ptr.Null(); self.capacity=0; }
+    }
+}
+pub fn open(width:int32,height:int32,device:string) -> Canvas {
+    const out=new Canvas {gpu:Device.idle(),dst:Layer.image(),width:width,height:height,device:"cpu",
+        error:"",frames:0,active:false,connected:false,count:0,entries:0,capacity:0,data:Ptr.Null()};
+    if (!Layer.extent(width,height)) { out.error="invalid frame size"; return out; }
+    if (device=="cpu") { return out; }
+    if (device!="gpu" && device!="auto") { out.error="expected cpu, gpu or auto"; return out; }
+    var reason="";
+    if (out.gpu.apple) {
+        out.connected=out.gpu.mac.open_span(program()); reason=out.gpu.mac.error;
+        if (out.connected) { out.device="Metal"; }
+    } else {
+        out.connected=out.gpu.win.open_span(false,program()); reason=out.gpu.win.error;
+        if (out.connected) { out.device="D3D11"; }
+    }
+    if (!out.connected) {
+        out.gpu.close();
+        if (device=="gpu") { out.error="GPU compositor unavailable: "+reason; }
+    }
+    return out;
+}

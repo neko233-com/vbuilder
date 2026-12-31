@@ -112,7 +112,7 @@
 
 可用 [`film mux`](docs/film.md#attach-a-pcm-soundtrack) 按帧对齐 WAV、FLAC 和视频，用 `film audio` 提取 PCM 音轨。游戏音效支持通过 wang-audio 读取 IMA 和 Microsoft ADPCM WAV。
 
-用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4、WebM、AVI 或 MOV。可在 Studio 中混合 WAV 或 FLAC 音轨，带立体声时输出 MP4。
+用 [`film composite edit.sequence.json --device gpu --json`](docs/film.md#composite-overlays) 通过 Metal 或 D3D11 计算检查叠加、淡入淡出和擦除转场，再按预览版本输出 MP4、WebM、AVI 或 MOV。可在 Studio 中混合 WAV 或 FLAC 音轨，带立体声时输出 MP4。
 
 用 [`film decode FILE --frame N --json`](docs/film.md#decode-a-frame) 检查便携编码器输出的 AVC、wang-av VP8 WebM、GIF 或未压缩 AVI 中的动画帧。
 
