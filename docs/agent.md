@@ -880,3 +880,20 @@ if ($LASTEXITCODE) { throw 'Label creation failed' }
 Choose a local `.ttf`, `.ttc` or `.otf` with TrueType [glyph outlines](https://learn.microsoft.com/en-us/typography/opentype/spec/glyf) and a Unicode [format 4 or 12 character map](https://learn.microsoft.com/en-us/typography/opentype/spec/cmap). The reader accepts files up to 64 MiB. `face` is the zero-based collection index (0–255). `segments` (1–24, default 4) controls subdivisions per quadratic segment. The mesh preserves islands and counter holes. `size` is one em in scene units and `spacing` adds tracking in sixths of an em (default zero). Alignment uses the total advance. The baseline is +X, the face points along +Z, and depth grows from the origin towards +Z.
 
 Use up to 256 Unicode scalars. Glyphs advance individually in input order at the default instance. CFF outlines, kerning, contextual shaping and font hint execution are outside this reader. Missing glyphs, touching or overlapping contours within a glyph, and excessive tessellation stop the edit. A glyph may have up to 128 contours and 2,048 flattened points. Check spacing between neighbouring letters before manufacturing. Use the built-in stroke mode if you need a stroke width.
+
+### Painted delivery
+
+Use `--paint-size N` with `agent export-static`, `agent export-uv` or `agent bake` to carry [material slots and strokes](texture-tools.md) into the asset. Match the hashes of the dial's base-colour and packed ORM images between these two exports. Use a fresh output directory to keep linked files together.
+
+```powershell
+$dir = "build/dial-$([DateTime]::Now.Ticks)"
+New-Item -ItemType Directory $dir | Out-Null
+Copy-Item examples/characters/noon.* $dir
+& $cli agent apply "$dir/noon.vproject" --plan "$dir/noon.dial.plan.json" -o "$dir/night.vproject" --json
+& $cli agent export-static "$dir/night.vproject" --part dial --paint-size 256 -o "$dir/dial.glb" --json
+& $cli agent bake "$dir/night.vproject" --paint-size 256 -o "$dir/night.glb" --json
+```
+
+The CPU samples each painted part in bind space. The base PNG stores sRGB colour and coverage. Occlusion, roughness and metallic share the red, green and blue channels of a linear PNG. Authored tangent normals and LDR emission add separate maps. Four rings of padding extend chart edges. The material uses bilinear clamp. Each PNG is extracted from the packed bytes, decoded and compared with the source pixels before publication.
+
+Use 32–1024 pixels per side and up to 4 Mi texels across painted parts. Use UV0 in [0,1] with distinct charts. A collapsed triangle, sampled interior overlap, an entire slot without samples or an empty selection of painted parts rejects the export. Check `sampled_faces` against the original triangle count for subpixel faces. Split multi-tile UVs, freeze flipbooks and separate incompatible backface rules before baking. A skinned batch must correspond to a single original part. Unassigned parts retain their original materials. Without the option the existing export behavior is unchanged.

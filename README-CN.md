@@ -47,6 +47,7 @@
 | 挤出檐口 | [筛选朝上的三角面](examples/cornice.field.json)，按高度参数[挤出连通选区](docs/agent.md#face-extrusion)。 |
 | 制作成对装备 | 将[肩甲和铆钉](examples/characters/pauldrons.vbuilder)接入[几何图](examples/characters/pauldrons.field.json)，[挤出、散布并镜像 24 颗铆钉](docs/agent.md#geometry-graphs)。 |
 | 单独交付配件 | 使用 [`--part rivets`](docs/agent.md#static-part-selection) 导出铆钉，母件保留在工程内。 |
+| 绘制月相表盘 | 用[新月和星点笔触](examples/characters/noon.dial.plan.json)装饰报时员的胸表，给静态配件和绑定角色[烘焙相同贴图](docs/agent.md#painted-delivery)。 |
 | 绘制徽章 | 用[四条带压力的笔画](examples/characters/star-badge.grease.json)制作[闭合浮雕](docs/agent.md#ink-relief)，正反面 UV 分开。 |
 | 制作铭牌 | 在「曲线 → 铭牌」用[本地字体生成立体文字](docs/agent.md#outline-lettering)，将内孔、重音部件和 UV 一起导出。 |
 | 手绘动画 | 在「渲染 → 手绘」打开画稿，用[运动残影](docs/film.md#animated-ink)描摹上一帧，再将选中的帧添加为浮雕。 |

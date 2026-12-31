@@ -21,6 +21,8 @@ For paired gear, start from the [pauldron graph](../../examples/characters/pauld
 
 Use `agent export-static FILE --parts '["rivets","left_plate"]' -o NEW.glb` to omit construction inputs. Match the receipt order to the requested list and compare `corners_checked` with three times the selected triangle count.
 
+Use `--paint-size 256` on Agent static, UV or bound exports to bake per-face base and ORM, plus authored emission and normals. Verify `painted_parts` and compare the channel hashes on both exports. Fix overlapping UVs and increase resolution for undersampled faces. See [Noon's dial](../../docs/agent.md#painted-delivery).
+
 For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
 
 For inscriptions use [model.text](../../docs/agent.md#outline-lettering) with a local font file, SHA-256 and optional collection face. Verify `counter_holes`, width and the selected GLB. Use a supported script and split complex outlines before increasing tessellation.

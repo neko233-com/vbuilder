@@ -107,6 +107,8 @@ vertices and sampled error. Only then write with `--expect-source SHA -o NEW.vpr
 `agent bake FILE.vproject -o NEW.gltf` publishes a verified JSON + BIN pair;
 `--allow-open` allows clean sheets in `agent bake` and `timeline bake`.
 
+Pass `--paint-size 256` to `agent bake`, `agent export-static` or `agent export-uv` for a [verified PBR texture bake](agent.md#painted-delivery). Choose 32–1024 pixels per side.
+
 The default **desktop** executable is `build/bin/vbuilder`. All headless commands below
 use `build/bin/vbuilder-cli` (also `wang run src/main.wang -- ...`). They do not initialize
 a window. The explicit `gui` launcher is the exception. Both binaries are pure AOT by default.
@@ -135,7 +137,7 @@ agent devices --json  # CPU availability, compatible GPU adapters and preferred 
 agent look FILE --look FILE.json (--dry-run | -o NEW.png)
 # In the look JSON, set frame_fill to 0.91 to centre the silhouette with a 9% total margin on its limiting axis.
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
-agent export-uv|export-static FILE [--part NAME | --parts JSON] -o NEW.glb
+agent export-uv|export-static FILE [--part NAME | --parts JSON] [--paint-size N] -o NEW.glb
 assets index|find PROJECT [--type TYPE --name TEXT --source TEXT --tag TAG --state used|unused|missing|invalid --id ID --uses ID --used-by ID --offset N --limit N --thumbnail NEW.png]
 views panels INPUT.png | register PLAN.json
 views mask PLAN.json (--dry-run | --expect HASH -o NEW.png)

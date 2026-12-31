@@ -1,6 +1,6 @@
 # 面材质、纹理和高低模烘焙
 
-`agent apply` 把材质槽、已解码验证的 PNG 原始字节和笔触存入工程 `materialSlots`。每个槽按活动 `source`、`part`、`name` 定位，并绑定 `topology_sha256`。三维索引改变后要更新面列表或删除失效槽。此数据用于 `agent texture` 输出 UV 空间的 PNG，不会自动改变普通渲染、静态或动画 GLB 的材质；需要逐面材质拆分导出时使用下述 `TextureTools.export_slots_glb` 或在交付流程中读取同一份槽数据。
+`agent apply` 把材质槽、已解码验证的 PNG 原始字节和笔触存入工程 `materialSlots`。每个槽按活动 `source`、`part`、`name` 定位，并绑定 `topology_sha256`。三维索引改变后要更新面列表或删除失效槽。用 `agent texture` 输出 UV 空间的 PNG，或用 [`--paint-size`](agent.md#painted-delivery) 把多槽和笔触烘进静态或动画 GLB。需要逐面材质拆分导出时使用下述 `TextureTools.export_slots_glb` 或在交付流程中读取同一份槽数据。
 
 ## 材质计划
 

@@ -51,6 +51,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Raise trim | [Select upward faces](examples/cornice.field.json) and [extrude the region](docs/agent.md#face-extrusion) with a height driver. |
 | Build paired equipment | Feed the [plate and stud](examples/characters/pauldrons.vbuilder) into an [editable graph](examples/characters/pauldrons.field.json) to [raise, place and mirror 24 rivets](docs/agent.md#geometry-graphs). |
 | Deliver the trim | [Export only the rivets](docs/agent.md#static-part-selection) with `agent export-static build/rivets.vproject --part rivets -o build/rivets.glb`. |
+| Paint the dial | Apply [the crescent and stars](examples/characters/noon.dial.plan.json) and [bake matching textures](docs/agent.md#painted-delivery) for the loose dial and animated keeper. |
 | Draw a badge | Turn [four pressure strokes](examples/characters/star-badge.grease.json) into a [closed emblem](docs/agent.md#ink-relief) with separate front and back UVs. |
 | Add lettering | In Curves → Lettering, [extrude a local font](docs/agent.md#outline-lettering) for a nameplate or sign. Preserve holes, accents and UVs in the exported mesh. |
 | Animate ink | Open the drawing in Render → Grease. [Trace the previous frame](docs/film.md#animated-ink) and bake a chosen frame with **Add relief**. |

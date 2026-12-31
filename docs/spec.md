@@ -199,6 +199,8 @@ Numbers in that map are in native author units, not already scaled.
 No script URI is executed. `mesh_snapshot` and validated binding/timeline
 documents are the editable output. `agent bake` writes GLB or glTF + BIN.
 
+For Agent `bake`, `export-static` and `export-uv`, optional integer `paint_size` (32–1024) enables [UV0 atlas delivery](agent.md#painted-delivery). The result reports `paint_size`, `textures` (embedded image count), `texture_bytes`, `texture_decoded_bytes` and `painted_parts` entries with part, slots, covered texels, sampled faces and each PNG SHA-256.
+
 ## Read-only Blender projects
 
 `cli.mesh_imports` lists `blend`, `blend1`, `glb`, `obj`, `stl`, `ply`. Neither Blender extension is a mesh export or script.
