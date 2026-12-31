@@ -858,6 +858,8 @@ Generate [fitted cabinetry](game-assets.md#fitted-interiors) with `vbuilder-cli 
 
 Generate a [nested shop layout](game-assets.md#nested-modules) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/arcade.json) --json`. Inspect `layout.resolved` before reusing the returned `layout.modules_sha256` to guard another placement. Keep the generated batch comments if you want to [reload the layout in Studio](game-assets.md#nested-modules).
 
+Build [Meridian Court](../examples/levels/meridian.json) using the same command with `examples/levels/meridian.json`. The `arch` and `rail` edge kinds share the panel grid. Inspect `layout.walk` before using the stair landings.
+
 **Game levels**: `vbuilder --workspace level` starts an editable room with a character. `vbuilder map.vbuilder --workspace level` edits an existing source. `vbuilder-cli addon builtin level --json` returns the source plus [layout metadata](game-assets.md#level-layout); omit `--json` for plain pipe. Level `--args` accepts up to 32768 characters subject to host command-line limits.
 
 **No-plugin path**: `vbuilder-cli addon builtin lod --args '{"radius":8,"segments":32,"lod1":50,"lod2":20}' --json`. Omit `--json` for source only. `addon catalog` lists `builtins` with defaults. MCP `addon_builtin` takes `id` and optional `args`. No grants, plugin directories or writes are needed. For [selected mesh LOD](agent.md#built-in-kits-and-auto-lod), use `agent apply`.

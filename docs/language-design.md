@@ -513,6 +513,7 @@ The [dual quaternion blend field](agent.md#dual-quaternion-skinning) belongs to 
 The host stores weight layers as a packed base plus sparse named targets. Mirroring copies targets with their mask values and remaps joint pairs before evaluation on the receiving side. Each target can have a per-vertex mask, independent of the layer opacity. It verifies the effective rows before publication. The pipeline evaluates ordinary bound meshes. Dynamics guides use the original rest mesh, and motion maps can explicitly change each local joint basis before retargeting. None of these project options add pipe tokens.
 
 Level modules resolve local instance transforms and path overrides before grid occupancy checks. The optional hash pins the recipe's definitions. Expansion produces the same ordinary named parts as manual stamps and adds no runtime dependency on a module library.
+Arched bays consist of independent extruded wedges with axis-aligned per-piece collision bounds. The rectangular clearance under the spring line supplies a doorway. A rail has no doorway and blocks walk edges.
 
 Studio Hammer and Agent `skin.hammer` use mesh adjacency, not spatial proximity. Only the previous ring supplies samples, so input selection order and nearby unattached garments cannot affect the repair.
 
