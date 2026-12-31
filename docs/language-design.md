@@ -571,6 +571,7 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 [Actor routing](scene-timeline.md#actor-routes) runs after project takes and level replay. Shortest paths remain in local level topology until placed in the shot. The root layer corrects horizontal movement and adds ground elevation and heading.
 
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
+An optional [opaque closure](material-graph.md#closure) compiles to two float4 rows per instruction. The IOR row's spare channels point to the first instruction and give the count. CPU and GPU use the same validated opcodes. The last register supplies π times BRDF for light sampling and cancels the cosine PDF for indirect light.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.
 

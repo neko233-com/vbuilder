@@ -11,6 +11,7 @@ import "TextureMaterial.wang" as image;
 import "AgentDoc.wang" as doc;
 import "Flipbook.wang" as flip;
 import "MaterialGraph.wang" as mg;
+import "SurfaceClosure.wang" as closures;
 import "PbrMaterial.wang" as pm;
 import "ColorPipeline.wang" as color;
 import "EditJson.wang" as j;
@@ -71,6 +72,7 @@ fn check(q:json) -> string {
 }
 
 class Surface {
+    closure:closures.Program;
     color:c.V3; emission:c.V3; rough:float64; metal:float64;
     pattern:string; scale:float64; tint:c.V3;
     transmission:float64; ior:float64; absorption:c.V3; maps:List<image.Texture>;
@@ -111,10 +113,10 @@ class Surface {
 }
 fn surface(color:c.V3,metal:float64,rough:float64) -> Surface {
     return new Surface {color:c.vMul(color,1),metal:metal,rough:rough,emission:gray(0),pattern:"solid",scale:8,tint:gray(0.05),
-        transmission:0,ior:1.5,absorption:gray(0),maps:List.New(),tiles:List.New()};
+        transmission:0,ior:1.5,absorption:gray(0),maps:List.New(),tiles:List.New(),closure:closures.empty()};
 }
 class Palette {
-    items:List<Surface>; texels:int32; sampled:json;
+    items:List<Surface>; texels:int32; sampled:json; programs:json;
     fn collect(parts:List<c.Mesh>,q:json,project:doc.Document) -> string {
         var retained:int64=0;
         for i in 0..parts.Len() {
@@ -196,6 +198,14 @@ class Palette {
                 var inputs=Json.Object(); if (Json.Has(row,"inputs")) { inputs=Json.Get(row,"inputs"); }
                 const fields=mg.to_material_fields(Json.Get(row,"graph"),inputs);
                 if (!j.flag(fields,"ok")) { return "material graph: "+j.text(fields,"error"); }
+                if (Json.Has(row,"graph.closure")) {
+                    const program=Json.Get(row,"graph.closure"); s.closure=closures.compile(program);
+                    if (s.closure.error!="") { return s.closure.error; }
+                    const detail=Json.Object(); Json.Set(detail,"part",Json.Get(row,"part"));
+                    Json.Set(detail,"instructions",j.idx(s.closure.ops.Len()));
+                    Json.Set(detail,"sha256",Json.FromString(Crypto.Sha256(Json.Stringify(program))));
+                    Json.Push(self.programs,detail);
+                }
                 s.color=c.vMul(j.point(Json.Get(fields,"base_color")),num(fields,"occlusion",1));
                 s.emission=j.point(Json.Get(fields,"emission")); s.rough=num(fields,"roughness",0.5); s.metal=num(fields,"metallic",0);
             }
@@ -432,14 +442,21 @@ class Scene {
                     const h=c.vNorm(c.vAdd(l,v)); const nh=clamp(c.vDot(n,h));
                     const fr=fresnel(f0,c.vDot(h,v)); const t=nh*nh*(a2-1)+1;
                     const spec=a2/(c.pi()*t*t)*smith(nl,a2)*smith(nv,a2)/(4*nl*nv);
-                    const brdf=add(c.vMul(mul(diffuse,c.vSub(gray(1),fr)),1/c.pi()),fr,spec);
+                    var brdf=add(c.vMul(mul(diffuse,c.vSub(gray(1),fr)),1/c.pi()),fr,spec);
+                    if (mat.closure.ops.Len()>0) {
+                        brdf=c.vMul(mat.closure.sample(color,mat.rough,mat.metal,nl,nv,nh,c.vDot(h,v)),1/c.pi());
+                    }
                     const light=c.vMul(c.v3(1,0.93,0.84),self.intensity*2.43*l.z*nl/(r*r));
                     radiance=c.vAdd(radiance,mul(throughput,mul(visibility,mul(light,brdf))));
                 }
             }
             if (bounce==self.bounces) { break; }
             const chance=0.18+0.8*mat.metal; const phi=self.rng()*2*c.pi(); const u=self.rng();
-            if (self.rng()<chance) {
+            if (mat.closure.ops.Len()>0) {
+                // Cosine-weighted PDF cancels nl / pi.
+                dir=local(n,phi,Math.Sqrt(1-u)); const h=c.vNorm(c.vAdd(dir,v));
+                throughput=mul(throughput,mat.closure.sample(color,mat.rough,mat.metal,c.vDot(n,dir),nv,c.vDot(n,h),c.vDot(v,h)));
+            } else if (self.rng()<chance) {
                 const h=local(n,phi,Math.Sqrt((1-u)/(1+(a2-1)*u)));
                 const vh=c.vDot(v,h); dir=add(dir,h,2*vh);
                 const ns=c.vDot(n,dir);
@@ -541,6 +558,7 @@ pub class Job {
         var texels=0;
         for i in 0..size {
             const maps=scene.mats.Get(i).maps;
+            texels+=2*scene.mats.Get(i).closure.ops.Len();
             if (scene.mats.Get(i).tiled()) { texels+=101; }
             for k in 0..maps.Len() { texels+=maps.Get(k).width*maps.Get(k).height; }
         }
@@ -585,7 +603,13 @@ pub class Job {
             else if (mat.pattern=="bands") { scale=mat.scale; }
             data.row(row+2,mat.tint,scale);
             data.row(row+3,mat.absorption,mat.transmission);
-            data.row(row+4,c.v3(mat.ior,has_glass,0),0);
+            const ops=mat.closure.ops;
+            data.row(row+4,c.v3(mat.ior,has_glass,cursor as float64),ops.Len() as float64);
+            for k in 0..ops.Len() {
+                const op=ops.Get(k);
+                data.row(cursor,c.v3(op.code as float64,op.a as float64,op.b as float64),op.factor as float64);
+                data.row(cursor+1,op.value,0); cursor+=2;
+            }
             if (mat.maps.Len()==0) { data.row(row+5,gray(0),0); continue; }
             var table=row+5;
             if (mat.tiled()) {
@@ -747,7 +771,8 @@ pub fn start_with_project(parts:List<c.Mesh>,q:json,project:doc.Document) -> Job
     if (device=="cpu") { out.error=cpu_error; }
     else { out.error=gpu.check(w,h,spp,smooth); }
     if (out.error!="") { return job; }
-    const palette=new Palette {items:List.New(),texels:0,sampled:Json.Array()}; out.error=palette.collect(parts,q,project);
+    const palette=new Palette {items:List.New(),texels:0,sampled:Json.Array(),programs:Json.Array()}; out.error=palette.collect(parts,q,project);
+    if (Json.Len(palette.programs)>0) { Json.Set(out.report,"closures",palette.programs); }
     if (out.error!="") { return job; }
     const ids:List<int32> = List.New(); const mesh=c.new_mesh("world");
     for i in 0..parts.Len() {

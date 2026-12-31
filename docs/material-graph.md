@@ -55,3 +55,22 @@
 - 图最多嵌套 8 层，共 128 个实例，展开后最多 64 个计算节点和 256 条连线。递归定义、未使用的错误定义、重名、重复接线和未知端口都会报错。展开放在像素采样之前，组由已有节点组成，不加载外部渲染器代码。
 
 见 [Agent 操作示例](agent.md#material-graph-editing)。
+
+## Closure
+
+在「节点 → Open graph」打开 [velvet.material.json](../examples/velvet.material.json)，点「Surface closure」修改反射公式。用「Use in render」在模型上预览，或把图放进 `agent look` 的 `overrides[].graph`。图文件保留完整公式。输入 `null` 可恢复默认 GGX。也可用 [Agent](agent.md#material-graph-editing) 编辑并比较三个角度的数值。
+
+图顶层的 `closure` 采用 `{"schema":"vbuilder.closure/1","nodes":[{"id":"matte","op":"base"}]}`。按顺序计算 1 至 16 个节点，每个节点用唯一的 `id` 命名，只能引用已经出现的节点。最后一个节点输出线性 RGB 的 π × BRDF，各分量限制在 0 到 1。其余节点必须参与输出。
+
+| op | 参数 | 含义 |
+|---|---|---|
+| constant | value | 标量或 RGB，各分量在 −32 到 32 之间 |
+| base | 无 | 乘过遮蔽、花纹和图像后的颜色 |
+| roughness、metallic | 无 | 材质的粗糙度或金属度 |
+| nl、nv、nh、vh | 无 | 法线 N、入射方向 L、视线 V、半角方向 H 之间的点积，限于 0 到 1 |
+| one_minus、saturate | a | 用 1 减去输入，或限制在 0 到 1 |
+| add、sub、mul、min、max | a、b | 逐分量计算，运算结果限于 −32 到 32 |
+| pow | a、b | 底数限于 0 到 1，指数下限 0.001 |
+| mix | a、b、factor | 在 a 和 b 之间插值，factor 限于 0 到 1 |
+
+公式控制不透明表面的直接光和余弦采样的间接光。透射仍由玻璃路径处理。着色器只解释经过校验的数据，不运行用户代码。公式允许风格化的非互易响应。导出 PBR 系数和贴图时保留静态输出，单独保存原图以便再编辑。
