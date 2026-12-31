@@ -109,6 +109,8 @@ vertices and sampled error. Only then write with `--expect-source SHA -o NEW.vpr
 
 Pass `--paint-size 256` to `agent bake`, `agent export-static` or `agent export-uv` for a [verified PBR texture bake](agent.md#painted-delivery). Choose 32–1024 pixels per side.
 
+Preview the same saved model with `agent viewport build/night.vproject --viewport-pbr examples/characters/noon.dial.viewport.json --device gpu --dry-run --json`. Use its actual output path.
+
 The default **desktop** executable is `build/bin/vbuilder`. All headless commands below
 use `build/bin/vbuilder-cli` (also `wang run src/main.wang -- ...`). They do not initialize
 a window. The explicit `gui` launcher is the exception. Both binaries are pure AOT by default.

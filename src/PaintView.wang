@@ -1,0 +1,110 @@
+// Cache bind-space atlas pixels across poses. The current posed mesh
+// supplies UV corners, including seams and the post-clip barycentric basis.
+import "PaintAtlas.wang" as atlas;
+import "AgentDoc.wang" as doc;
+import "Core.wang" as c;
+import "RealtimePbr.wang" as pbr;
+import "ShotFrustum.wang" as clip;
+import "EditJson.wang" as j;
+
+fn put(p:ptr,i:int32,x:float64) { Ptr.StoreI32(Ptr.Add(p,i*4),Math.Float32ToBits(x as float32) as int64); }
+fn rgba(p:ptr,k:int32,b:bytes,i:int32) {
+    Ptr.StoreI32(Ptr.Add(p,k*4),b[i] as int64+b[i+1] as int64*256+b[i+2] as int64*65536+b[i+3] as int64*16777216);
+}
+pub class Cache {
+    key:string; error:string; size:int32; live:bool; slots:List<int32>; sheets:List<atlas.Sheet>; faces:List<int32>;
+    ptrs:Map<int32,int32>; current:int32; inv:float64; au:float64; av:float64; bu:float64; bv:float64; cu:float64; cv:float64;
+    uv0:c.V3; uv1:c.V3; uv2:c.V3;
+    pub fn reset() { self.live=false; self.current=0; self.ptrs.Clear(); }
+    pub fn begin(revision:string,n:int32) -> bool {
+        self.reset(); self.live=n>0;
+        if (!self.live || (self.key==revision && self.size==n)) { return false; }
+        self.key=revision; self.size=n; self.error=""; self.slots.Clear(); self.sheets.Clear(); self.faces.Clear();
+        return true;
+    }
+    pub fn collect(d:doc.Document,offset:int32) {
+        if (!self.live || self.error!="") { return; }
+        if (d.error!="") { self.error=d.error; return; }
+        if (Json.Len(Json.Get(d.links.doc,"materialSlots"))==0) { return; }
+        for i in 0..d.parts.Len() {
+            const m=d.parts.Get(i);
+            if (!atlas.assigned(d,m.name)) { continue; }
+            if ((self.sheets.Len()+1)*self.size*self.size>4194304) { self.error="Reduce paint size to fit 4 Mi texels"; return; }
+            const sheet=atlas.sheet();
+            const bad=sheet.bake(d,m,self.size);
+            if (bad!="") { self.error=m.name+": "+bad; return; }
+            self.slots.Push(i+offset); self.sheets.Push(sheet); self.faces.Push(m.tcount());
+        }
+    }
+    pub fn project(d:doc.Document,n:int32) {
+        if (self.begin("project/"+d.revision,n)) { self.collect(d,0); }
+    }
+    pub fn local(path:string,digest:string,source:string,generation:int64,n:int32) {
+        if (!self.begin("local/"+path+"/"+digest+"/"+ToString(generation),n)) { return; }
+        if (path=="") { self.error="Open a saved project with material slots"; return; }
+        const d=doc.read(path);
+        if (d.error!="" || d.links.fingerprint!=digest || d.source!=source) { self.error="Reload the saved paint revision"; return; }
+        self.collect(d,0);
+    }
+    pub fn reserve(count:int32) -> int32 {
+        if (!self.live || self.error!="") { return 0; }
+        return (self.size*self.size+3)*self.sheets.Len()+count*2;
+    }
+    pub fn write(data:ptr,start:int32,capacity:int32,parts:List<c.Mesh>,cfg:pbr.Setup,sx:float64,sy:float64,inv:float64) -> int32 {
+        self.current=0; self.ptrs.Clear(); self.inv=inv;
+        if (!self.live || self.size!=cfg.paint_size || self.error!="") { return -1; }
+        if (self.sheets.Len()==0) { self.error="No active painted parts"; return -1; }
+        const light=pbr.shader(cfg); var at=start;
+        for i in 0..self.sheets.Len() {
+            const a=self.sheets.Get(i); const index=self.slots.Get(i);
+            if (index>=parts.Len()) { self.error="Missing painted part"; return -1; }
+            const m=parts.Get(index);
+            if (m.name!=a.name || m.tcount()!=self.faces.Get(i) || !m.has_uv || m.uvu.Len()!=m.tris.Len() || m.uvv.Len()!=m.tris.Len()) {
+                self.key=""; self.error="Paint target changed "+a.name; return -1;
+            }
+            if (at+3+self.size*self.size>capacity) { self.error="Paint buffer full"; return -1; }
+            self.ptrs.Set(index,at);
+            const p=Ptr.Add(data,16*at); var flags=0;
+            if (a.mode=="mask") { flags=1; } else if (a.mode=="blend") { flags=2; }
+            if (a.normal) { flags+=4; } if (cfg.display!=0) { flags+=8; }
+            flags+=16*cfg.view+64*cfg.look;
+            Ptr.StoreI32(p,self.size); Ptr.StoreI32(Ptr.Add(p,4),flags); put(p,2,sx); put(p,3,sy);
+            put(p,4,light.key.x); put(p,5,-light.key.y); put(p,6,light.key.z); put(p,7,cfg.key);
+            put(p,8,cfg.env); put(p,9,cfg.fill); put(p,10,Math.Pow(2.0,cfg.exposure)); put(p,11,inv);
+            at+=3;
+            for k in 0..self.size*self.size {
+                const t=Ptr.Add(data,16*(at+k));
+                rgba(t,0,a.base,k*4); rgba(t,1,a.orm,k*4);
+                Ptr.StoreI64(Ptr.Add(t,8),0);
+                if (a.emission) { rgba(t,2,a.light,k*4); }
+                if (a.normal) { rgba(t,3,a.bump,k*4); }
+            }
+            at+=self.size*self.size;
+        }
+        return at;
+    }
+    pub fn select(index:int32,enabled:bool) {
+        self.current=0;
+        if (enabled && self.ptrs.Has(index)) { self.current=self.ptrs.Get(index); }
+    }
+    pub fn triangle(m:c.Mesh,k:int32) {
+        self.au=m.uvu.Get(k); self.av=m.uvv.Get(k);
+        self.bu=m.uvu.Get(k+1); self.bv=m.uvv.Get(k+1);
+        self.cu=m.uvu.Get(k+2); self.cv=m.uvv.Get(k+2);
+        self.uv0.set(self.au,self.av,0); self.uv1.set(self.bu,self.bv,0); self.uv2.set(self.cu,self.cv,0);
+    }
+    fn mix(v:c.V3,k:clip.Vertex) {
+        v.set(self.au+(self.bu-self.au)*k.u+(self.cu-self.au)*k.v,self.av+(self.bv-self.av)*k.u+(self.cv-self.av)*k.v,0);
+    }
+    pub fn clipped(a:clip.Vertex,b:clip.Vertex,d:clip.Vertex) {
+        self.mix(self.uv0,a); self.mix(self.uv1,b); self.mix(self.uv2,d);
+    }
+    pub fn corners(p:ptr) {
+        put(p,0,self.uv0.x); put(p,1,self.uv0.y); put(p,2,self.uv1.x); put(p,3,self.uv1.y);
+        put(p,4,self.uv2.x); put(p,5,self.uv2.y); put(p,6,self.inv); Ptr.StoreI32(Ptr.Add(p,28),self.current);
+    }
+}
+pub fn cache() -> Cache {
+    return new Cache {key:"",error:"",size:0,live:false,slots:List.New(),sheets:List.New(),faces:List.New(),ptrs:Map.New(),
+        current:0,inv:0,au:0,av:0,bu:0,bv:0,cu:0,cv:0,uv0:c.v3(0,0,0),uv1:c.v3(0,0,0),uv2:c.v3(0,0,0)};
+}

@@ -1,6 +1,6 @@
 # vbuilder-pipe Specification
 
-The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material view settings object](studio.md#gpu-视口). Optional `reflections` (0..1), `bounce` (0..2), `probes` (0..3) and `fog` (0..5) default to zero. Capture `viewport_gpu` reports `screen_lighting` (off, unavailable, paint overlay or the compute backend), `reflected_pixels`, `bounce_pixels`, `probe_rays`, `indirect_pixels` and `fog_pixels`. Counts can overlap.
+The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material view settings object](studio.md#gpu-视口). Optional `reflections` (0..1), `bounce` (0..2), `probes` (0..3) and `fog` (0..5) default to zero. Capture `viewport_gpu` reports `screen_lighting` (off, unavailable, paint overlay or the compute backend), `reflected_pixels`, `bounce_pixels`, `probe_rays`, `indirect_pixels` and `fog_pixels`. Counts can overlap. Set integer `paint_size` to 32..1024 to sample project slots in the GPU Material pass, or zero to disable. `paint_parts` counts uploaded sheets and `paint_triangles` counts submitted textured triangles after clipping.
 
 The [Agent viewport](agent.md#material-viewport) reports `vbuilder.agent-viewport/1` with the evaluated frame, normalized view settings, compute paths, visible part count, pixel coverage and RGBA digest. Local publication adds the PNG digest. The input revision matches `agent inspect` or `agent scene`.
 
