@@ -12,6 +12,8 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 
 [Animated GLB](demo/models/astrolabe.glb) · [Geometry](examples/characters/astrolabe.vbuilder) · [GPU lighting](examples/characters/astrolabe.look.json) · [Rebuild and verify](demo/README.md#star-atlas)
 
+[Re-time the compass](examples/characters/astrolabe.shot.timeline.json) in a 30 fps shot. Open it quickly, hold north, then play the lid movement backwards. [Project takes](docs/scene-timeline.md#project-takes) keep the original 24 fps animation editable.
+
 | Task | Workflow |
 | --- | --- |
 | Shade assets | [Group material nodes](docs/material-graph.md#groups), reuse finishes with instance values and bake PBR factors or textures. |

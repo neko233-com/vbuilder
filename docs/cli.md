@@ -916,6 +916,8 @@ Use `vbuilder-cli timeline scene export SHOT.timeline.json -o NEW.cast.json --js
 
 With [linked projects](scene-timeline.md#linked-projects), omit `--rig` for scene sampling, replacement and constraint baking. Keep new timelines beside their source.
 
+Try `timeline scene compose examples/characters/astrolabe.shot.timeline.json --json` to inspect [project takes](scene-timeline.md#project-takes). Add `--flatten -o NEW.timeline.json` beside the shot to write editable motion keys for its mapped actor.
+
 `vbuilder-cli timeline scene FILE.timeline.json [--rig FILE.binding.json] [--frame N |
 --from A --to B --step N] [--camera ID] [--space OBJECT=SPACE@FRAME] [--cut FRAME=CAMERA]
 [--tolerance M]` evaluates `vbuilder.timeline/1` objects, controller space switches,

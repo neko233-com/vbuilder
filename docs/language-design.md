@@ -558,6 +558,8 @@ Job IDs are operational, not script inputs: a canceled batch may be continued on
 
 [Scene composition](scene-timeline.md#scene-references) resolves relative timelines, namespaces and instance edits before binding actors. It shares project data and leaves pipe evaluation unchanged.
 
+[Project takes](scene-timeline.md#project-takes) expand after scene overrides. Matching clocks retain authoring layers. An explicit frame map resamples the solved local motion and shapes before scene constraints.
+
 [Material groups](material-graph.md#groups) have scoped ports and acyclic instance dependencies. Studio and Agent compile them before sampling and send baked factors to ordinary pipe materials.
 
 [Coupled garment simulation](agent.md#mesh-cloth) combines the vertex ranges only during XPBD. The project keeps separate authored meshes, local pin indices and shape tracks for every layer.

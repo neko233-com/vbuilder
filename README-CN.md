@@ -10,6 +10,8 @@
 
 [动画 GLB](demo/models/astrolabe.glb) · [参数化模型](examples/characters/astrolabe.vbuilder) · [GPU 布光](examples/characters/astrolabe.look.json) · [复现与校验](demo/README.md#star-atlas)
 
+[30 帧镜头](examples/characters/astrolabe.shot.timeline.json)引用同一份 24 帧[工程动作](docs/scene-timeline.md#project-takes)，加速开盖、指北，再倒放合盖。原动画仍可单独编辑。
+
 | 制作环节 | 操作入口 |
 | --- | --- |
 | 材质编辑 | [节点组](docs/material-graph.md#groups)可复用于多件装备和建筑构件，按实例设置颜色、磨损并烘焙贴图。 |

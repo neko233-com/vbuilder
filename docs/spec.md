@@ -657,6 +657,8 @@ An opt-in `project build --job ID` exposes `vbuilder.build-job/1` through `proje
 
 [Scene references](scene-timeline.md#scene-references) extend `vbuilder.timeline/1` with ordered `references` and `overrides`. `timeline scene compose` reports `vbuilder.scene-composition/1`. Linked cast manifests include `composition_sha256` and `references` in addition to `source_sha256`.
 
+Linked actors may use [`project_take`](scene-timeline.md#project-takes) with optional `map` and `revision_sha256`. Each take contributes a reference record with `actor`, `project` index, `revision_sha256`, `timeline_sha256`, `source_frames` (last frame), `remapped` and `project_take`.
+
 `vbuilder.material-graph/1` supports [named groups](material-graph.md#groups). The `agent graph` result uses `vbuilder.material-edit/1` with `graph`, `compiled` and `outputs`.
 
 `cloth.bake` accepts `settings.layers` for [coupled garments](agent.md#mesh-cloth). Each receipt includes `coupled` when multiple parts share the solve. `parts`, `layer_pairs` and `layer_corrections` identify the solve and its interlayer work.

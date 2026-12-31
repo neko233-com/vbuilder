@@ -1,0 +1,131 @@
+// Materialize a linked project's motion before compiling a shot. The scene
+// clock is authoritative. A map explicitly chooses source frames, including
+// fractional frames, reverse travel and held poses.
+import "AgentDoc.wang" as doc;
+import "Timeline.wang" as tl;
+import "Anim.wang" as anim;
+import "TakeBake.wang" as bake;
+import "SceneRefs.wang" as refs;
+import "EditJson.wang" as j;
+
+class Mapping {
+    at:List<float64>; samples:int32;
+    fn read(keys:json,frames:int32,last:int32) -> string {
+        if (Json.Type(keys)!="array" || Json.Len(keys)<2 || Json.Len(keys)>frames+1) {
+            return "map requires two or more [scene frame, source frame] pairs";
+        }
+        var previous= -1; var value=0.0;
+        for i in 0..Json.Len(keys) {
+            const pair=j.row(keys,i);
+            if (!j.vector(pair,2) || !j.integer(j.row(pair,0),0,frames)) { return "invalid scene frame at "+j.at(i); }
+            const f=Json.AsI64(j.row(pair,0)) as int32;
+            const source=Json.AsF64(j.row(pair,1));
+            if (f<=previous || (i==0 && f!=0) || source<0 || source>last as float64) {
+                return "map needs increasing scene frames starting at zero and in-range source frames";
+            }
+            for k in previous+1..f { self.at.Push(value+(source-value)*((k-previous) as float64/(f-previous) as float64)); }
+            self.at.Push(source); previous=f; value=source;
+        }
+        if (previous!=frames) { return "map must end at the last scene frame"; }
+        return "";
+    }
+    fn retime(d:doc.Document,rate:tl.Rate,row:json,loop:bool) -> string {
+        if (Json.Has(d.links.doc,"equipEvents") || Json.Len(Json.Get(d.links.doc,"clothBakes"))>0) {
+            return "cannot remap equipment events or cloth receipts; author them on the scene clock";
+        }
+        const clip=d.seq.clip; const last=d.frames();
+        if (loop && self.at.Get(0)!=self.at.Last() && !(clip.loop && self.at.Get(0)==0 && self.at.Last()==last as float64)) {
+            return "a loop must return to its first sample";
+        }
+        const tracks=Json.Array();
+        for i in 0..clip.tracks.Len() {
+            const src=clip.tracks.Get(i); const track=anim.track(src.bone);
+            if (src.keys.Len()!=last+1) { return "expected a sampled project clip"; }
+            for point in self.at {
+                const lo=Math.Floor(point) as int32;
+                const sample=anim.rot_key(0,0,0,0);
+                if (lo>=last) { sample.set_from(src.keys.Get(last)); }
+                else { sample.interpolate(src.keys.Get(lo),src.keys.Get(lo+1),point-lo as float64); }
+                if (track.keys.Len()>0) {
+                    const prior=track.keys.Last();
+                    if (Math.Abs(sample.rx-prior.rx)>180 || Math.Abs(sample.ry-prior.ry)>180 || Math.Abs(sample.rz-prior.rz)>180) {
+                        return "rotation jumps over 180 degrees; use more scene frames";
+                    }
+                }
+                track.append(sample);
+            }
+            Json.Push(tracks,bake.direct_track(track,rate,i));
+        }
+        if (Json.Len(tracks)>0) { Json.Set(row,"tracks",tracks); }
+        const shapes=Json.Array();
+        for channel in clip.shapes.items {
+            const shape=Json.Object(); const pairs=Json.Array();
+            Json.Set(shape,"part",Json.FromString(channel.part)); Json.Set(shape,"name",Json.FromString(channel.name));
+            for f in 0..self.at.Len() {
+                const pair=Json.Array(); Json.Push(pair,j.idx(f));
+                Json.Push(pair,Json.FromF64(channel.curve.sample(self.at.Get(f)))); Json.Push(pairs,pair);
+            }
+            Json.Set(shape,"keys",pairs); Json.Push(shapes,shape);
+        }
+        if (Json.Len(shapes)>0) { Json.Set(row,"shapes",shapes); }
+        return "";
+    }
+    fn expand(d:doc.Document,rate:tl.Rate,frames:int32,loop:bool,row:json,out:json) -> string {
+        if (!d.animated() || !bake.single(Json.Parse(d.take_text))) { return "expected one animated project take"; }
+        const option=Json.Get(row,"project_take");
+        if (Json.Type(option)!="object" || j.fields(option,"revision_sha256 map")!="") {
+            return "expected project_take with optional revision_sha256 and map";
+        }
+        if (Json.Has(option,"revision_sha256") && j.text(option,"revision_sha256")!=d.revision) {
+            return "project revision changed";
+        }
+        const keys=["tracks","shapes","strips","ik","metadata"];
+        for key in Json.Keys(row) {
+            if (keys.Contains(key)) { return "choose project_take or inline "+key; }
+            if (key!="project_take") { Json.Set(out,key,Json.Get(row,key)); }
+        }
+        const source=Json.Parse(d.take_text);
+        if (Json.Has(option,"map")) {
+            const why=self.read(Json.Get(option,"map"),frames,d.frames());
+            if (why!="") { return why; }
+            const channels=d.seq.clip.tracks.Len()+d.seq.clip.shapes.items.Len();
+            if (channels>1048576/(frames+1)) { return "take exceeds one million channel samples"; }
+            self.samples=channels*(frames+1);
+            return self.retime(d,rate,out,loop);
+        }
+        const old=d.rate();
+        if (old.num as int64*rate.den as int64!=rate.num as int64*old.den as int64 ||
+            d.frames()!=frames || loop!=d.seq.clip.loop) { return "different scene clock; specify a project_take map"; }
+        for key in keys { if (Json.Has(source,key)) { Json.Set(out,key,Json.Get(source,key)); } }
+        return "";
+    }
+}
+
+pub fn resolve(plan:refs.Plan,input:json,models:List<doc.Document>) -> string {
+    const actors=Json.Get(input,"objects"); var changed=false; var total=0; var bytes=0;
+    for i in 0..Json.Len(actors) {
+        const row=j.row(actors,i); if (!Json.Has(row,"project_take")) { continue; }
+        const id=j.text(row,"id"); var index=0;
+        if (Json.Has(row,"rig")) { index=j.get_int(row,"rig",-1); }
+        if (j.text(row,"kind")!="actor" || index<0 || index>=models.Len()) { return "expected a linked actor for "+id; }
+        const d=models.Get(index); const rate=tl.parse_rate_value(Json.Get(input,"fps"));
+        if (!rate.ok || !j.number(Json.Get(input,"duration"))) { return "invalid scene clock"; }
+        const frames=tl.frame_at(Json.AsF64(Json.Get(input,"duration")),rate.rate);
+        if (frames<1 || frames>3600 || Json.Len(actors)>128) { return "scene clock or object count outside limits"; }
+        const out=Json.Object(); const map=new Mapping {at:List.New(),samples:0};
+        const why=map.expand(d,rate.rate,frames,j.flag(input,"loop"),row,out);
+        if (why!="") { return id+": "+why; }
+        total+=map.samples; bytes+=Json.Stringify(out).Len();
+        if (total>1048576 || bytes>33554432) { return "expanded project takes exceed scene budget"; }
+        const record=Json.Object();
+        Json.Set(record,"actor",Json.FromString(id)); Json.Set(record,"project",j.idx(index));
+        Json.Set(record,"revision_sha256",Json.FromString(d.revision));
+        Json.Set(record,"timeline_sha256",Json.FromString(Crypto.Sha256(d.take_text)));
+        Json.Set(record,"source_frames",j.idx(d.frames()));
+        Json.Set(record,"project_take",Json.Get(row,"project_take"));
+        Json.Set(record,"remapped",Json.FromBool(map.at.Len()>0)); Json.Push(plan.records,record);
+        Json.Set(input,"objects"+j.at(i),out); changed=true;
+    }
+    if (changed) { return plan.materialize(input); }
+    return "";
+}

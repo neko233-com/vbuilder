@@ -86,6 +86,20 @@ Each actor selects a zero-based project index with `rig` (default 0). Reuse the 
 
 Omit explicit rig arguments. Open a listed project first in Motion. The desktop selects its active or first matching actor. Picking another actor loads its project at the same frame, including its equipment events. Save local edits first. Changes to a referenced project on disk require a reload. Save scene copies and constraint bakes beside the original so relative paths resolve identically.
 
+## Project takes
+
+An actor can play the animation saved in its bound project. Set `"project_take":{}` to reuse tracks, strips, IK, shapes and clip metadata with the same frame rate, final frame and loop flag. Use the scene for markers. Keep inline animation off that actor. The source must be a single take.
+
+The [compass shot](../examples/characters/astrolabe.shot.timeline.json) maps 24 fps onto 30 fps. Each pair is a scene frame and a source frame.
+
+```json
+{"id":"compass","kind":"actor","project_take":{"map":[[0,0],[15,24],[60,72],[75,24],[90,0]]}}
+```
+
+Scene frames increase from zero through the last frame. Source frames may be fractional, repeat to hold a pose, or decrease to reverse motion. The map interpolates linearly between pairs and samples solved local keys and shape weights. Looping shots must return to the first sample or span a complete source loop. A mapped take drops clip metadata and rejects projects with equipment events or cloth bakes. Use matching clocks for those. The composition allows up to 1,048,576 mapped channel samples and 32 MiB expanded JSON.
+
+In Motion select an animated project actor and open **References → Project take**. Edit the JSON, scrub, undo or redo, then **Save refs** to retain a local override. **Make local** or CLI `--flatten` detaches the motion from its take and keeps the project link for the model and binding. Inspect the take in `references` from `timeline scene compose`. Copy its `revision_sha256` inside `project_take` to reject a changed project on reload.
+
 ## Shared prop assets
 
 Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.
