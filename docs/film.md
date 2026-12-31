@@ -52,8 +52,19 @@ if ($proof.ok) { & $cli film composite edit.sequence.json --frame 7 --device gpu
 - `rect` is an optional top-left pixel rectangle [x,y,width,height] within the canvas, default full size. Opacity defaults to 100 percent. Fade-in and wipe reach full strength on their Nth frame. Fade-out applies the same ramp in reverse. Lengths default to zero. Sampling uses nearest pixel centres and source-over in display RGB.
 - In Studio use Overlay, At head, the opacity percentage, Fade, Wipe and Base. Next cycles through obscured strips. Red indicates an overrun. The edit `{"op":"overlay","id":"inset","layer":{"start":4,"opacity":60}}` replaces the whole overlay. Use `{"op":"base","id":"inset"}` before splitting. Copy JSON preserves resolved layers. Stream-copy commands reject overlays.
 - CLI and read-only MCP return a decoded frame digest (default frame 0). CLI output renders the whole edit. The revision pins the sheet, every source and the active backend. Default `auto` prefers Metal or D3D12 and reports CPU fallback. Explicit `gpu` requires hardware. AVC decoding and encoding run on CPU.
-- Up to eight portable MP4 or wang-av WebM sources totalling 64 MiB, 4096 per side, 2,097,152 pixels per source frame, 15 simultaneous layers under 8,388,608 input pixels. Up to 8192 base frames, 64 Mi output pixels, 512 Mi pixels of seek/decode work and 8 MiB per new movie. Use matching frame rates.
+- Up to eight portable MP4, wang-av WebM or PCM WAV sources totalling 64 MiB, 4096 per side, 2,097,152 pixels per source frame, 15 simultaneous layers under 8,388,608 input pixels. Up to 8192 base frames, 64 Mi output pixels, 512 Mi pixels of seek/decode work and 8 MiB per new movie. Use matching frame rates.
 - Choose the container with the output extension. The shared [wang-av](https://github.com/neko233-com/wang-av/tree/v0.15.0) adapter supports RGB24 AVI, ARGB32 MOV and intra VP8 WebM. WebM requires width and height divisible by 16. It uses BT.601 limited range, quantizer 12, up to 4 MiB per keyframe and millisecond timestamps rounded from the absolute frame clock. `film decode` and `film composite` read this finite Wang WebM layout, including matching OpenSpine exports. Compositing validates each block time against the edit rate. Stream-copy editing still requires MP4.
+
+### Sound strips
+
+Add a source such as `{"id":"fx","path":"steps.wav"}` and a strip such as
+`{"id":"foot","source":"fx","in":0,"out":8,"repeat":2,"audio":{"start":4,"gain":80,"pan":-25,"fade_in":1,"fade_out":2}}`.
+The video timeline must cover all 16 frames starting at frame 4. WAV sources require an audio layer. Audio and overlay layers are mutually exclusive. Use `{"op":"audio","id":"foot","layer":{"start":2}}` to replace the layer. Split only unrepeated audio without fades. The second half retains its original output time.
+
+- Set the start in output frames. The gain range is 0–400 percent (default 100). Pan attenuates the opposite channel linearly from centre (0) to full left (−100) or right (+100). Fades span the whole strip including repeats. The mixer rounds absolute times independently, trimming or holding one final sample at repeat boundaries when necessary.
+- Studio shows two rows of audio clips, a stereo peak display and the video playhead. Select a clip or cycle with **Next**, then use **At head**, gain, **Pan**, **Fade** or **Mute**. Speaker playback is unavailable. **Copy JSON** preserves the edit for CLI rendering.
+- Use up to 16 active PCM WAV strips, mono or stereo, 8–48 kHz, 8/16/24/32-bit integer, up to 8 MiB per WAV and 8,388,608 decoded channel samples total after resampling. Mix on CPU, clip once at PCM16 conversion and mux 48 kHz stereo into MP4. Other destinations reject active audio. The 8 MiB movie cap includes both tracks.
+- Preview reports `audio_strips`, `audio_samples` (stereo sample frames) and `wav_sha256` for the entire mix. Compare the latter with `film audio` after export.
 
 ## Non-destructive strip editing
 

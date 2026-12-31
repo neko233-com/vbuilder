@@ -1,5 +1,7 @@
 // Frame-accurate short edits. Keep immutable inputs and a single texture
 // surface for the duration of a job. Encoded strip copies use VideoSequence.
+import "SequenceAudio.wang" as Audio;
+import "PcmMovie.wang" as Pcm;
 import "FilmAv.wang" as Shared;
 import "VideoSequence.wang" as Sequence;
 import "SequenceDesk.wang" as Desk;
@@ -27,7 +29,7 @@ class Strip {
 }
 fn digest(b:bytes) -> string { return Crypto.Sha256Hex(Crypto.HexEncode(b)); }
 class Timeline {
-    sources:List<Source>; strips:List<Strip>; width:int32; height:int32;
+    mix:Audio.Mix; sources:List<Source>; strips:List<Strip>; width:int32; height:int32;
     frames:int32; num:int32; den:int32; pins:string; error:string; work:int64;
     fn load(path:string) -> string {
         if (!path.ToLower().EndsWith(".sequence.json")) { return "expected .sequence.json"; }
@@ -38,19 +40,25 @@ class Timeline {
         return self.bind(path,desk,Crypto.Sha256(file.data));
     }
     fn bind(path:string,desk:Desk.Desk,hash:string) -> string {
-        self.num=desk.num; self.den=desk.den;
+        self.num=desk.num; self.den=desk.den; self.mix=Audio.mix(self.num,self.den);
         if (Json.Len(desk.sources)>8) { return "expected up to 8 sources"; }
         self.pins="vbuilder.composite/1:"+hash;
         var left=67108864;
         for i in 0..Json.Len(desk.sources) {
             const source=J.row(desk.sources,i); const name=J.text(source,"path");
-            if (!Sequence.safe_source(name,true) || left<=0) { return "expected relative MP4 or WebM sources within 64 MiB total"; }
+            if (!Sequence.safe_source(name,true) || left<=0) { return "expected relative MP4, WebM or WAV sources within 64 MiB total"; }
             const data=Files.bounded_bytes(Publish.parent(path)+"/"+name,1,left);
             if (data.Len()==0) { return "unreadable movie or exceeded 64 MiB input limit"; }
             left-=data.Len();
             const hash=digest(data); self.pins+=hash;
             if (Json.Has(source,"expect_sha256") && J.text(source,"expect_sha256").ToLower()!=hash) { return "source digest mismatch: "+name; }
             const web=Shared.webm();
+            if (Files.ext_lower(name)==".wav") {
+                const issue=self.mix.add(data); if (issue!="") { return issue; }
+                self.sources.Push(new Source {data:Bytes.New(0),clip:Avc.open(Bytes.New(0)),web:web,width:0,height:0,count:0});
+                continue;
+            }
+            self.mix.add(Bytes.New(0));
             if (Files.ext_lower(name)==".webm") {
                 const err=web.load(data,self.num,self.den); if (err!="") { return err; }
                 self.sources.Push(new Source {data:Bytes.New(0),clip:Avc.open(Bytes.New(0)),web:web,
@@ -75,7 +83,7 @@ class Timeline {
         for pass in 0..2 {
             for i in 0..Json.Len(rows) {
                 const row=J.row(rows,i);
-                if (Json.Has(row,"overlay")!=(pass==1)) { continue; }
+                if (Json.Has(row,"audio") || Json.Has(row,"overlay")!=(pass==1)) { continue; }
                 var index=0;
                 while (index<ids.Len() && ids.Get(index)!=J.text(row,"source")) { index+=1; }
                 if (index==ids.Len()) { return "unknown source"; }
@@ -108,7 +116,7 @@ class Timeline {
                 }
             }
         }
-        return "";
+        return self.mix.arrange(rows,ids,self.frames);
     }
     fn draw(canvas:Blend.Canvas,f:int32) -> bytes {
         canvas.begin();
@@ -138,6 +146,11 @@ class Timeline {
         const data=canvas.finish(); self.error=canvas.error; return data;
     }
     fn render(canvas:Blend.Canvas,index:int32,report:json,dest:string) -> string {
+        if (self.mix.tracks>0) {
+            Json.Set(report,"audio_strips",J.idx(self.mix.tracks)); Json.Set(report,"audio_samples",J.idx(self.mix.length));
+            Json.Set(report,"wav_sha256",Json.FromString(digest(self.mix.wav)));
+            if (dest!="" && Files.ext_lower(dest)!=".mp4") { return "active audio requires MP4 output"; }
+        }
         if (dest=="") {
             const b=self.draw(canvas,index); if (self.error!="") { return self.error; }
             Json.Set(report,"rgba_sha256",Json.FromString(digest(b))); return "";
@@ -169,7 +182,12 @@ class Timeline {
         }
         Ptr.Free(pixels);
         if (self.error!="") { return self.error; }
-        const bytes_out=movie.finish();
+        var bytes_out=movie.finish();
+        if (self.mix.tracks>0) {
+            const combined=Pcm.mux(bytes_out,self.mix.wav,0);
+            if (combined.error!="") { return combined.error; }
+            bytes_out=combined.data;
+        }
         if (bytes_out.Len()==0 || !Disk.write_bounded_new(dest,bytes_out)) { return "expected a new writable MP4 up to 8 MiB"; }
         Json.Set(report,"sha256",Json.FromString(digest(bytes_out))); return "";
     }
@@ -209,7 +227,7 @@ pub fn request(q:json,can_write:bool) -> json {
 }
 
 fn timeline() -> Timeline {
-    return new Timeline {sources:List.New(),strips:List.New(),width:0,height:0,frames:0,num:0,den:0,pins:"",error:"",work:0};
+    return new Timeline {mix:Audio.mix(24,1),sources:List.New(),strips:List.New(),width:0,height:0,frames:0,num:0,den:0,pins:"",error:"",work:0};
 }
 
 // Desktop player uses the same immutable source snapshots, seeking, layer
@@ -259,6 +277,12 @@ pub class Player {
         self.error=self.edit.error;
         if (self.error!="") { self.release(); return false; }
         self.frame=d.playhead; return true;
+    }
+    pub fn blocks() -> int32 { return self.edit.mix.left.Len(); }
+    pub fn peak(index:int32,right:bool) -> int32 {
+        if (index<0 || index>=self.blocks()) { return 0; }
+        if (right) { return self.edit.mix.right.Get(index); }
+        return self.edit.mix.left.Get(index);
     }
     pub fn play(d:Desk.Desk,now:int64) -> bool {
         if (!self.sync(d)) { return false; }

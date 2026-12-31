@@ -136,7 +136,7 @@ The [level fixture](game-assets.md#fixtures) collision mode belongs to the place
 
 [PCM track assembly](film.md#attach-a-pcm-soundtrack) uses integer video ticks for offsets and end times. The two-track reader checks sample and chunk tables before exposing video or audio.
 
-[Composite overlays](film.md#composite-overlays) use the sequence sheet and a device-specific revision. The wang-av adapter accepts VP8 keyframes and writes WebM, RGB AVI and ARGB MOV. Clip I/O and rendering stay outside pipe evaluation.
+[Composite overlays](film.md#composite-overlays) use the sequence sheet and a device-specific revision. The wang-av adapter accepts VP8 keyframes and writes WebM, RGB AVI and ARGB MOV. For WAV strips the mixer rounds absolute frame boundaries to 48 kHz sample positions before summing stereo contributions. Studio uses the standard Wav peak scanner on the same PCM16 mix that MP4 receives. Clip I/O and rendering stay outside pipe evaluation.
 
 [Particles](film.md#particle-fx) are shot-local host data; stable spawn ordinals on the rational film clock make random seeks independent of render order. No particle operator, mutable RNG or I/O is added to the pipe.
 
