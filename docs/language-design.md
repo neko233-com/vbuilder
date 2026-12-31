@@ -2,7 +2,7 @@
 
 [Face light](agent.md#face-light) is a view setting. It can use a mesh's per-corner UVs without changing the pipe material, mesh or exported shading.
 
-The [Blender writer](blend.md) uses the SDNA of an explicitly selected template. It converts evaluated positions to the scene unit and flips the UV V axis once. The host `convert` command owns template and `--blend-shapes` paths. It binds sparse deltas to evaluated vertex indices and bakes masks in rest space.
+The [Blender writer](blend.md) uses the SDNA of an explicitly selected template. It converts evaluated positions to the scene unit and flips the UV V axis once. The host `convert` command owns template and `--blend-shapes` paths. It verifies `--blend-binding` against source units and indexed geometry, converts child bones into their parent frame at the tail and writes vertex group weights. It binds sparse deltas to evaluated vertex indices and bakes masks in rest space.
 
 Material view settings, including screen-space reflection, bounce, probe lighting and fog, belong to the host. They do not affect mesh hashes, engine materials or offline path tracing.
 
