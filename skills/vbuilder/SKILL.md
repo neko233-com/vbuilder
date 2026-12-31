@@ -39,6 +39,8 @@ Use [shared prop assets](../../docs/scene-timeline.md#shared-prop-assets) for eq
 
 Use `timeline scene export SHOT.timeline.json -o NEW.cast.json --json` for a [linked cast](../../docs/scene-timeline.md#cast-export). Verify stream hashes and losses. Seek the selected GLB at absolute scene time and apply root motion once.
 
+When `camera_stream` is present, load its camera GLB and use [inclusive node intervals](../../docs/scene-timeline.md#camera-glb) from `cuts`. Validate the named node, orientation and absolute playback time across every cut.
+
 For dense `cloth-tri-ccd` queries check `broadphase`, `fallback_reason` and `cpu_rows`. Only box screening uses GPU compute. At 1,024+ faces on either side the budget counts overlapping swept boxes.
 
 Use `timeline scene replace-take SCENE --actor ID --take MOTION -o NEW.timeline.json` to [replace one actor](../../docs/scene-timeline.md#editing-one-actor) on the same scene clock. Desktop Motion draws concurrent actors. For a scene with [linked projects](../../docs/scene-timeline.md#linked-projects), omit `--rig` and save in the scene directory. Inspect `viewport_gpu.scene_actors` for the active window. Otherwise supply the same `--rig` files in order and check the new scene with `timeline scene NEW.timeline.json --frame N --json`.

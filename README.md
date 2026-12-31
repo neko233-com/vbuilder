@@ -22,6 +22,8 @@ Replace `--yaw 90` with [`--shot-camera`](docs/scene-timeline.md#shot-viewport) 
 
 [Scan the shot](docs/agent.md#visibility-over-time) with `--range 0,288 --step 6` in place of `--frame 120` to find when the staircase hides the most of the character.
 
+Export [the patrol and its animated camera](docs/scene-timeline.md#camera-glb) with `vbuilder-cli timeline scene export examples/noon.patrol.timeline.json -o build/patrol.cast.json --json`. Use the manifest to select the active camera in your engine.
+
 ## Star Atlas · A navigator’s pocket compass
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="Open brass pocket compass with a pierced lid, turquoise dial and red needle, rendered in vbuilder on Metal" width="560"></a>

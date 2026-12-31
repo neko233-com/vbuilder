@@ -1,0 +1,232 @@
+// One glTF camera node per active camera ID. The cast manifest owns cuts:
+// engines select the named node at absolute scene time, never tween a cut.
+import binary;
+import binary_float;
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "ShotFrustum.wang" as shot;
+import "GltfFile.wang" as gltf;
+import "GlbPose.wang" as reader;
+import "Timeline.wang" as tl;
+
+fn axis(v:c.V3) -> c.V3 { return c.v3(v.x,v.z,-v.y); }
+
+fn quat(f:shot.Frustum) -> List<float64> {
+    const a=axis(f.right); const b=axis(f.up); const d=axis(c.vMul(f.dir,-1));
+    const trace=a.x+b.y+d.z;
+    var x=0.0; var y=0.0; var z=0.0; var w=0.0;
+    if (trace>0) {
+        const s=2.0*Math.Sqrt(trace+1);
+        w=s/4; x=(b.z-d.y)/s; y=(d.x-a.z)/s; z=(a.y-b.x)/s;
+    } else if (a.x>b.y && a.x>d.z) {
+        const s=2.0*Math.Sqrt(1+a.x-b.y-d.z);
+        x=s/4; w=(b.z-d.y)/s; y=(a.y+b.x)/s; z=(d.x+a.z)/s;
+    } else if (b.y>d.z) {
+        const s=2.0*Math.Sqrt(1+b.y-a.x-d.z);
+        y=s/4; w=(d.x-a.z)/s; x=(a.y+b.x)/s; z=(b.z+d.y)/s;
+    } else {
+        const s=2.0*Math.Sqrt(1+d.z-a.x-b.y);
+        z=s/4; w=(a.y-b.x)/s; x=(d.x+a.z)/s; y=(b.z+d.y)/s;
+    }
+    const n=Math.Sqrt(x*x+y*y+z*z+w*w);
+    return [x/n,y/n,z/n,w/n];
+}
+
+fn orientation_error(q:List<float64>,f:shot.Frustum) -> float64 {
+    const x=q.Get(0); const y=q.Get(1); const z=q.Get(2); const w=q.Get(3);
+    const up=c.v3(2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w));
+    const forward=c.v3(-2*(x*z+y*w),-2*(y*z-x*w),2*(x*x+y*y)-1);
+    return Math.Max(c.vLen(c.vSub(forward,axis(f.dir))),c.vLen(c.vSub(up,axis(f.up))));
+}
+
+fn optics(f:shot.Frustum,cam:json) -> bool {
+    return f.configure(j.point(Json.Get(cam,"position")),j.point(Json.Get(cam,"forward")),
+        Json.AsF64(Json.Get(cam,"roll")),Json.AsF64(Json.Get(cam,"fov")),
+        Json.AsF64(Json.Get(cam,"near")),Json.AsF64(Json.Get(cam,"far")),2,2);
+}
+fn number(x:float64) -> json {
+    const a=Json.Array(); Json.Push(a,Json.FromF64((x as float32) as float64)); return a;
+}
+pub class Sheet {
+    views:json; accessors:json; samplers:json; channels:json; cameras:json; nodes:json; roots:json;
+    pub fn finish(size:int32,scale:float64,cuts:json) -> json {
+        const root=Json.Parse(r#"{"scene":0}"#);
+        const asset=Json.Parse(r#"{"version":"2.0","generator":"vbuilder"}"#);
+        const extras=Json.Object(); Json.Set(extras,"unit_scale",Json.FromF64(scale));
+        Json.Set(extras,"camera_cuts",cuts); Json.Set(asset,"extras",extras); Json.Set(root,"asset",asset);
+        const scene=Json.Object(); Json.Set(scene,"nodes",self.roots);
+        const scenes=Json.Array(); Json.Push(scenes,scene); Json.Set(root,"scenes",scenes);
+        const track=Json.Parse(r#"{"name":"shot"}"#);
+        Json.Set(track,"samplers",self.samplers); Json.Set(track,"channels",self.channels);
+        const animations=Json.Array(); Json.Push(animations,track); Json.Set(root,"animations",animations);
+        const buffer=Json.Object(); Json.Set(buffer,"byteLength",j.idx(size));
+        const buffers=Json.Array(); Json.Push(buffers,buffer); Json.Set(root,"buffers",buffers);
+        Json.Set(root,"nodes",self.nodes); Json.Set(root,"cameras",self.cameras);
+        Json.Set(root,"accessors",self.accessors); Json.Set(root,"bufferViews",self.views);
+        return root;
+    }
+}
+fn accessor(root:Sheet,offset:int32,n:int32,width:int32,first:float64,last:float64) {
+    const view=Json.Parse(r#"{"buffer":0}"#); const acc=Json.Parse(r#"{"componentType":5126}"#);
+    const views=root.views;
+    Json.Set(acc,"bufferView",j.idx(Json.Len(views))); Json.Set(acc,"count",j.idx(n));
+    var ty="VEC3"; if (width==4) { ty="VEC4"; }
+    if (width==1) { ty="SCALAR"; Json.Set(acc,"min",number(first)); Json.Set(acc,"max",number(last)); }
+    Json.Set(acc,"type",Json.FromString(ty));
+    Json.Set(view,"byteOffset",j.idx(offset)); Json.Set(view,"byteLength",j.idx(n*width*4));
+    Json.Push(views,view); Json.Push(root.accessors,acc);
+}
+fn channel(root:Sheet,node:int32,path:string) {
+    const samplers=root.samplers;
+    const sampler=Json.Parse(r#"{"interpolation":"LINEAR"}"#);
+    const row=Json.Parse(r#"{"target":{}}"#);
+    var delta=1; if (path=="rotation") { delta=2; }
+    Json.Set(sampler,"input",j.idx(node*3)); Json.Set(sampler,"output",j.idx(node*3+delta));
+    Json.Set(row,"sampler",j.idx(Json.Len(samplers)));
+    const target=Json.Get(row,"target");
+    Json.Set(target,"node",j.idx(node)); Json.Set(target,"path",Json.FromString(path));
+    Json.Set(row,"target",target); Json.Push(samplers,sampler); Json.Push(root.channels,row);
+}
+
+pub class Track {
+    id:string; keys:List<int32>;
+    pub fn pack(root:Sheet,bin:bytes,start:int32,node:int32,rows:json,scale:float64,rate:tl.Rate) -> string {
+        const n=self.keys.Len(); const f=shot.frustum();
+        const camera=Json.Parse(r#"{"type":"perspective","perspective":{}}"#);
+        const lens=Json.Get(camera,"perspective"); Json.Set(camera,"name",Json.FromString(self.id));
+        const object=Json.Object(); Json.Set(object,"name",Json.FromString(self.id)); Json.Set(object,"camera",j.idx(node));
+        const prev=[0.0,0.0,0.0,0.0];
+        for k in 0..n {
+            const frame=self.keys.Get(k); const cam=Json.Get(j.row(rows,frame),"camera_binding");
+            if (!optics(f,cam)) { return "Invalid shot camera optics"; }
+            const p=c.vMul(axis(f.eye),scale); const q=quat(f);
+            if (k>0) {
+                var dot=0.0; for i in 0..4 { dot+=prev.Get(i)*q.Get(i); }
+                if (dot<0) { for i in 0..4 { q.Set(i,-q.Get(i)); } }
+            } else {
+                Json.Set(lens,"yfov",Json.FromF64(c.deg2rad()*Json.AsF64(Json.Get(cam,"fov"))));
+                Json.Set(lens,"znear",Json.FromF64(f.near*scale)); Json.Set(lens,"zfar",Json.FromF64(f.far*scale));
+                Json.Set(object,"translation",j.xyz(p));
+                const rot=Json.Array(); for i in 0..4 { Json.Push(rot,Json.FromF64(q.Get(i))); } Json.Set(object,"rotation",rot);
+            }
+            for i in 0..4 { prev.Set(i,q.Get(i)); }
+            binary_float.write_float32_le(bin,start+4*k,tl.seconds_at(frame,rate) as float32);
+            const pos=start+4*n+12*k;
+            binary_float.write_float32_le(bin,pos,p.x as float32);
+            binary_float.write_float32_le(bin,pos+4,p.y as float32);
+            binary_float.write_float32_le(bin,pos+8,p.z as float32);
+            for i in 0..4 { binary_float.write_float32_le(bin,start+16*n+16*k+4*i,q.Get(i) as float32); }
+        }
+        Json.Set(camera,"perspective",lens);
+        Json.Push(root.cameras,camera); Json.Push(root.nodes,object); Json.Push(root.roots,j.idx(node));
+        accessor(root,start,n,1,tl.seconds_at(self.keys.Get(0),rate),tl.seconds_at(self.keys.Last(),rate));
+        accessor(root,start+4*n,n,3,0,0); accessor(root,start+16*n,n,4,0,0);
+        channel(root,node,"translation"); channel(root,node,"rotation");
+        return "";
+    }
+}
+
+pub class Product {
+    data:bytes; report:json; error:string; tracks:List<Track>; count:int32;
+    fn collect(rows:json) -> string {
+        const cuts=Json.Array(); var active= -1; var current=Json.Object();
+        for i in 0..Json.Len(rows) {
+            const row=j.row(rows,i); const id=j.text(row,"camera");
+            if (j.get_int(row,"frame",-1)!=i) { return "Camera delivery requires consecutive frames"; }
+            if (id=="") {
+                if (active>=0) { Json.Push(cuts,current); }
+                active= -1; continue;
+            }
+            if (j.text(row,"camera_binding.id")!=id || !j.flag(row,"camera_binding.ok")) { return "Camera binding mismatch"; }
+            var slot= -1;
+            for k in 0..self.tracks.Len() { if (self.tracks.Get(k).id==id) { slot=k; break; } }
+            if (slot<0) {
+                slot=self.tracks.Len(); self.tracks.Push(new Track {id:id,keys:List.New()});
+            }
+            self.tracks.Get(slot).keys.Push(i); self.count+=1;
+            if (active!=slot) {
+                if (active>=0) { Json.Push(cuts,current); }
+                active=slot; current=Json.Object(); Json.Set(current,"id",Json.FromString(id));
+                Json.Set(current,"node",j.idx(slot)); Json.Set(current,"from",j.idx(i));
+            }
+            Json.Set(current,"to",j.idx(i));
+        }
+        if (active>=0) { Json.Push(cuts,current); }
+        Json.Set(self.report,"cuts",cuts); return "";
+    }
+
+    pub fn verify(rows:json,scale:float64,rate:tl.Rate) -> string {
+        const bytes_in=self.data;
+        if (bytes_in.Len()<28 || binary.read_le(bytes_in,0,4)!=0x46546c67 || binary.read_le(bytes_in,4,4)!=2 ||
+            binary.read_le(bytes_in,8,4)!=bytes_in.Len() || binary.read_le(bytes_in,16,4)!=0x4e4f534a) { return "Bad camera container"; }
+        const n=binary.read_le(bytes_in,12,4) as int32;
+        if (n<2 || n>bytes_in.Len()-28 || binary.read_le(bytes_in,n+24,4)!=0x004e4942 ||
+            binary.read_le(bytes_in,n+20,4)!=self.count*32 || bytes_in.Len()-n-28!=self.count*32) { return "Bad camera buffer"; }
+        const raw=bytes_in.Slice(20,20+n).AsString().Trim();
+        if (!j.object(raw)) { return "Bad camera JSON"; }
+        const root=Json.Parse(raw); const bin=bytes_in.Slice(28+n,bytes_in.Len());
+        if (Json.Stringify(Json.Get(root,"asset.extras.camera_cuts"))!=Json.Stringify(Json.Get(self.report,"cuts")) ||
+            j.get_int(root,"buffers[0].byteLength",-1)!=bin.Len() || j.text(root,"animations[0].name")!="shot" ||
+            Json.Len(Json.Get(root,"nodes"))!=self.tracks.Len() || Json.Len(Json.Get(root,"cameras"))!=self.tracks.Len()) {
+            return "Camera layout mismatch";
+        }
+        var peak=0.0; var angular=0.0; var clock=0.0; var checked=0;
+        const f=shot.frustum();
+        for i in 0..self.tracks.Len() {
+            const track=self.tracks.Get(i); const obj=j.row(Json.Get(root,"nodes"),i);
+            if (j.get_int(root,"scenes[0].nodes"+j.at(i),-1)!=i) { return "Camera missing from scene"; }
+            const cam=j.row(Json.Get(root,"cameras"),i);
+            if (j.text(obj,"name")!=track.id || j.get_int(obj,"camera",-1)!=i || j.text(cam,"type")!="perspective") { return "Camera node mismatch"; }
+            for k in 0..2 {
+                const link=j.row(Json.Get(root,"animations[0].channels"),2*i+k);
+                var prop="translation"; if (k==1) { prop="rotation"; }
+                if (j.get_int(link,"target.node",-1)!=i || j.text(link,"target.path")!=prop ||
+                    j.get_int(link,"sampler",-1)!=2*i+k) { return "Camera channel mismatch"; }
+            }
+            const path="animations[0].samplers";
+            const pos=reader.read_signal(root,bin,path+j.at(2*i),"translation",3);
+            const rot=reader.read_signal(root,bin,path+j.at(2*i+1),"rotation",4);
+            if (pos.times.Len()!=track.keys.Len() || rot.times.Len()!=track.keys.Len()) { return "Camera key count mismatch"; }
+            for k in 0..track.keys.Len() {
+                const frame=track.keys.Get(k); const expected=Json.Get(j.row(rows,frame),"camera_binding");
+                if (!optics(f,expected) || j.text(expected,"id")!=track.id) { return "Camera source changed"; }
+                const time=tl.seconds_at(frame,rate); const t=pos.times.Get(k);
+                if (t!=rot.times.Get(k) || t!=(time as float32) as float64 || !pos.tick(t) || !rot.tick(t)) { return "Camera clock mismatch"; }
+                clock=Math.Max(clock,Math.Abs(t-time));
+                const p=c.v3(pos.current.Get(0),pos.current.Get(1),pos.current.Get(2));
+                peak=Math.Max(peak,c.vLen(c.vSub(p,c.vMul(axis(f.eye),scale))));
+                angular=Math.Max(angular,orientation_error(rot.current,f));
+                const lens=Json.Get(cam,"perspective");
+                if (Math.Abs(Json.AsF64(Json.Get(lens,"yfov"))-Json.AsF64(Json.Get(expected,"fov"))*c.deg2rad())>1e-8 ||
+                    Math.Abs(Json.AsF64(Json.Get(lens,"znear"))-f.near*scale)>1e-8 ||
+                    Math.Abs(Json.AsF64(Json.Get(lens,"zfar"))-f.far*scale)>1e-8) { return "Camera optics mismatch"; }
+                checked+=1;
+            }
+        }
+        if (checked!=self.count || !(peak<=1e-5 && angular<=1e-6)) { return "Camera pose exceeds precision limits"; }
+        Json.Set(self.report,"keys_checked",j.idx(checked));
+        Json.Set(self.report,"max_position_error_m",Json.FromF64(peak));
+        Json.Set(self.report,"max_axis_error",Json.FromF64(angular));
+        Json.Set(self.report,"max_time_error_s",Json.FromF64(clock)); return "";
+    }
+
+    fn build(rows:json,scale:float64,rate:tl.Rate) -> string {
+        const err=self.collect(rows); if (err!="" || self.count==0) { return err; }
+        const root=new Sheet {views:Json.Array(),accessors:Json.Array(),samplers:Json.Array(),channels:Json.Array(),cameras:Json.Array(),nodes:Json.Array(),roots:Json.Array()};
+        const bin=Bytes.New(self.count*32);
+        var offset=0;
+        for i in 0..self.tracks.Len() {
+            const tr=self.tracks.Get(i); const bad=tr.pack(root,bin,offset,i,rows,scale,rate);
+            if (bad!="") { return bad; }
+            offset+=32*tr.keys.Len();
+        }
+        self.data=gltf.pack(Json.Stringify(root.finish(bin.Len(),scale,Json.Get(self.report,"cuts"))),bin);
+        Json.Set(self.report,"animation",Json.FromString("shot")); Json.Set(self.report,"nodes",j.idx(self.tracks.Len()));
+        return self.verify(rows,scale,rate);
+    }
+}
+
+pub fn encode(rows:json,scale:float64,rate:tl.Rate) -> Product {
+    const out=new Product {data:Bytes.New(0),report:Json.Object(),error:"",tracks:List.New(),count:0};
+    out.error=out.build(rows,scale,rate); return out;
+}

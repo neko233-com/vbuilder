@@ -6,6 +6,8 @@ Material view settings, including screen-space reflection and bounce, belong to 
 
 Shot camera cuts resolve before projection. Both rasterizers share camera-space clipping and carry the original part index through triangle subdivision. The model and exported scene remain in the authored coordinate system.
 
+The [camera GLB](scene-timeline.md#camera-glb) samples the same resolved bindings, remaps the right, up and backward axes into glTF coordinates and aligns consecutive quaternion signs. The manifest selects one node per cut interval.
+
 Visibility ranges pin the source once. The sampler reuses the pose buffers and device while advancing the transport to absolute frame numbers, including the last requested frame. The isolated mask pass borrows the same camera and never becomes the next frame's lighting configuration.
 
 ## Circular fillets on rigid shells

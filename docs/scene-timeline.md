@@ -250,6 +250,14 @@ Read `vbuilder.cast-delivery/1` as follows.
 
 One shot can contain up to 65,536 object-frame combinations and 512 GLB streams. Equipment keys use the scene frame numbers and must fit the shot.
 
+### Camera GLB
+
+When any sample has an active camera, **Export cast** writes `STEM-cameras.glb` and adds `camera_stream` to the manifest. It counts towards `streams`. `actor_streams` counts only the actor segments. Shots with no active camera emit no camera file.
+
+1. Verify `camera_stream.sha256` and load `glb` relative to the manifest. Play animation `shot` at absolute scene time. Each active camera ID has one node with a perspective camera, translation and normalized quaternion keys. Positions and clip distances are metres. Vertical field of view is in radians. Set the aspect ratio from the render target. The camera faces local −Z with local +Y up, following the [glTF camera convention](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#cameras).
+2. Select `cuts[].node` for the inclusive interval `from..to`. Gaps leave the engine camera in control. Repeated IDs reuse their node. The intervals also appear in `asset.extras.camera_cuts`. Applications must handle camera selection themselves. Loading animation alone does not switch the active view.
+3. The exporter reads back every active key, checking the clock, lens and forward and up axes. `keys_checked`, `max_position_error_m`, `max_axis_error` (vector length) and `max_time_error_s` report the differences. Maximum accepted position and axis errors are 0.00001 m and 0.000001. A collision with an existing camera file cancels publication and leaves the existing file intact.
+
 ## Desktop
 
 Use **Open timeline** or `vbuilder --timeline FILE.timeline.json [--scene-rig FILE.binding.json]`
