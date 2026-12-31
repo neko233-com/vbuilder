@@ -1,0 +1,106 @@
+name: Windows native process checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  cross:
+    name: Cross-build Windows x64 on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the checked formal compiler for this job
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64') { throw 'Expected arm64' }
+          $dest = New-Item -ItemType Directory -Force build/host
+          $archive = "$PWD/build/wang.tar.gz"
+          try {
+            Invoke-WebRequest 'https://github.com/neko233-com/wang-mig/releases/download/v1.1.0-macos-arm64/wang-1.1.0-aarch64-apple-darwin.tar.gz' -OutFile $archive -MaximumRetryCount 2
+            if ((Get-FileHash $archive).Hash -ne 'dcaa2b132033a474f923e611d51934e6d48604c8fae2b6150afeb1809fe5251f') { throw 'Wang checksum mismatch' }
+            tar -xzf $archive -C $dest.FullName
+            if ($LASTEXITCODE) { throw 'Cannot extract Wang' }
+          } finally {
+            if (Test-Path $archive) { Remove-Item -LiteralPath $archive }
+          }
+          $wang = @(Get-ChildItem $dest -File -Recurse -Filter wang)
+          if ($wang.Count -ne 1) { throw 'Expected one compiler' }
+          "WANG_EXE=$($wang[0].FullName)" >> $env:GITHUB_ENV
+      - name: Build both programs without packaging
+        run: |
+          $env:TMPDIR = $env:TEMP = $env:TMP = "$PWD/build"
+          $w = & ./scripts/resolve-wang.ps1
+          if ((& $w --version) -ne 'wang 1.1.0') { throw 'Unexpected compiler' }
+          & ./scripts/build.ps1 -Target windows -SkipTests -SkipPackage -WangExe $w
+          if ($LASTEXITCODE) { throw 'Cross-build failed' }
+          $dir = 'build/windows/bin'
+          $hashes = @{ commit = $env:GITHUB_SHA }
+          foreach ($file in 'vbuilder.exe','vbuilder-cli.exe') {
+            $hashes[$file] = (Get-FileHash "$dir/$file").Hash
+          }
+          $hashes | ConvertTo-Json | Set-Content "$dir/source.json"
+          git diff --exit-code -- wang.toml wang.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: win-process-${{ github.sha }}
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            build/windows/bin/vbuilder-cli.exe
+            build/windows/bin/vbuilder.exe
+            build/windows/bin/source.json
+
+  windows:
+    name: Windows x64 CLI, LSP and editor startup
+    needs: cross
+    runs-on: windows-2025
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: win-process-${{ github.sha }}
+          path: build/windows/bin
+      - name: Verify identity and execute Windows binaries
+        id: verified
+        run: |
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Expected x64' }
+          $dir = 'build/windows/bin'
+          $source = Get-Content "$dir/source.json" -Raw | ConvertFrom-Json -AsHashtable
+          if ($source.commit -ne $env:GITHUB_SHA) { throw 'Revision mismatch' }
+          foreach ($file in 'vbuilder.exe','vbuilder-cli.exe') {
+            if ((Get-FileHash "$dir/$file").Hash -ne $source[$file]) { throw "Checksum mismatch for $file" }
+          }
+          "VBUILDER_HOME=$PWD/build/user" >> $env:GITHUB_ENV
+          $env:VBUILDER_HOME = "$PWD/build/user"
+          $spec = & "$dir/vbuilder-cli.exe" spec --json | ConvertFrom-Json
+          if ($LASTEXITCODE -or $spec.language -ne 'vbuilder-pipe') { throw "CLI failed with $LASTEXITCODE" }
+          $p = Start-Process "$dir/vbuilder.exe" -ArgumentList '--version' -PassThru
+          if (!$p.WaitForExit(30000)) { $p.Kill(); throw 'Editor version timed out' }
+          if ($p.ExitCode) { throw "Editor version failed with $($p.ExitCode)" }
+      - name: LSP through real stdio
+        run: ./scripts/test-editor-lsp.ps1 -Binary ./build/windows/bin/vbuilder-cli.exe
+      - name: Exercise character viewport and skeletal motion
+        if: always() && steps.verified.outcome == 'success'
+        run: |
+          $cli = './build/windows/bin/vbuilder-cli.exe'
+          & $cli agent devices --json
+          if ($LASTEXITCODE) { throw 'Adapter enumeration failed' }
+          $shot = & $cli agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device cpu --ortho --width 320 --height 640 --yaw 0 --pitch 0 --part lune_head_porcelain --dry-run --json | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$shot.ok -or $shot.result.visible_pixels -lt 800 -or $shot.result.shading -ne 'cel') { throw 'No cel face' }
+          $take = & $cli timeline bake examples/characters/lune.timeline.json --model examples/characters/lune.vbuilder -o build/lune.glb --json | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$take.ok) { throw 'Timeline bake failed' }
+          & $cli anim check build/lune.glb --json
+          if ($LASTEXITCODE) { throw 'GLB verification failed' }
