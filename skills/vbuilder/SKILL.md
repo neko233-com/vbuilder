@@ -66,6 +66,8 @@ Use [`connect`](../../docs/scene-constraints.md#scalar-connections) for a single
 
 Motion > Constraints can load or save graph JSON. Check the source revision before previewing and save the graph separately to preserve editable links. Use `timeline scene constraints TAKE --graph GRAPH --bake NEW.timeline.json` to [bake a complete take](../../docs/scene-constraints.md#bake-an-editable-take). Reuse the source rigs when reopening `baked_timeline`. Keep the input for live IK and attachment edits.
 
+Use `walk.doorways[].status` to classify arches. Follow `blocker` back to a part and use `connected` for through routes.
+
 Check [walk paths](../../docs/game-assets.md#walk-paths) in the combined level export. Compare `walk.nodes[i].island` across spawn destinations and inspect `walk.issues` before engine navigation baking.
 
 For [fitted kitchens and cabinets](../../docs/game-assets.md#fitted-interiors), adapt `examples/levels/kitchen.json` with `addon builtin level`. Leave door openings clear. Use base cabinets below windows and verify `fittings` and `collision_boxes`.

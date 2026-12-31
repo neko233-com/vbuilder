@@ -178,6 +178,14 @@ Enable **Walk paths** in Level design to show traversable floor centres on the s
 Turquoise lines join neighbours and amber lines cross stories. Centre colours cycle by connected
 island. The panel counts islands and flags missing or obstructed stairs and off-grid spawns.
 
+Check `walk.doorways` before relying on an arch. Each entry refers to its architectural `door` by zero-based index. `inside` and `outside` give walk nodes on the negative and positive side of the outward normal. A missing node has index −1. The 64 cm wide character needs a clear quarter-tile approach on both sides at full standing height.
+
+- `connected` has a clear centre-to-centre link and a landing on each side.
+- `open_edge` has one landing. A blue square marks the edge. `unsupported` has neither.
+- `blocked` identifies the blocking part. Use **Blocked arch** to cycle through red crosses, switch stories and select the obstacle.
+
+Meridian Court has three connected arches, seven open edges and four openings against the sides of the stairs. Their collision checks do not remove architectural geometry.
+
 With two or more character spawns, use **Spawn route** to cycle through
 destinations from the first spawn. The overlay highlights the shortest route
 on the current floor in gold. A green square marks the start. A red destination

@@ -33,7 +33,7 @@ $ext = if ($IsWindows) { '.exe' } else { '' }
 $wang = & "$PSScriptRoot/resolve-wang.ps1"
 $asset = (Resolve-Path -LiteralPath $env:VBUILDER_FIXTURE_ASSET).Path
 $env:WANG_HOME = Join-Path $work 'wang-home'
-$modules = @('packages/wang-gltf/src/lib.wang')
+$modules = @('packages/wang-gltf/src/lib.wang','src/physics/StaticSweep.wang','src/physics/Physics3d.wang')
 foreach ($name in 'Bmath','Scene','Image','Png','Deflate','Texture','TextureAstc','TextureAstcColor',
                   'TextureAstcWeights','TextureBc','TextureBc7','TextureEtc2') { $modules += "src/core/$name.wang" }
 foreach ($name in 'Pipeline','Skin','Shade','Raster','Shadow','Post') { $modules += "src/render/$name.wang" }
@@ -122,7 +122,7 @@ try {
     foreach ($rel in $modules) { $hashes["compiled/$rel"]=(Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant() }
     New-Item -ItemType Directory -Path driver | Out-Null
     $driver = if ($ImportOnly) { 'driver/BlackEngineImport.wang' } else { 'driver/BlackEngineRuntime.wang' }
-    foreach ($entry in 'BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
+    foreach ($entry in 'CourtPhysics.wang','BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
         Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver
         $hashes["driver/$entry"] = (Get-FileHash -LiteralPath "driver/$entry").Hash.ToLowerInvariant()
     }
@@ -168,6 +168,12 @@ try {
     $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
     if ($ImportOnly) {
         $court=$metrics.court
+        $p=$court.physics
+        if ($p.bodies -ne 1007 -or $p.reachable -ne 27 -or $p.floor_rays -ne 98 -or $p.treads -ne 36 -or
+            $null -eq $p.max_floor_error_m -or $p.max_floor_error_m -gt 0.00001 -or
+            $p.landing_rays -ne 20 -or $p.sweeps -ne 202 -or $p.contacts -ne 32 -or $p.connected -ne 3 -or $p.open_edges -ne 7 -or $p.blocked -ne 4) {
+            throw 'Meridian Court support, clearance or doorway classification mismatch.'
+        }
         if ($court.source_sha256 -ne $hashes['court.glb'] -or $court.engine_sha256 -ne (Get-FileHash 'court-engine.bin').Hash -or
             $court.entities -ne 1277 -or $court.triangles -ne 23748 -or $court.collision_boxes -ne 1007 -or
             $court.stairs -ne 2 -or $court.doorways -ne 14 -or $court.walk_nodes -ne 27 -or $court.walk_links -ne 37 -or

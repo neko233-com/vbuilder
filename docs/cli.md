@@ -908,6 +908,8 @@ Generate [fitted cabinetry](game-assets.md#fitted-interiors) with `vbuilder-cli 
 
 Generate a [nested shop layout](game-assets.md#nested-modules) with `vbuilder-cli addon builtin level --args (Get-Content -Raw examples/levels/arcade.json) --json`. Inspect `layout.resolved` before reusing the returned `layout.modules_sha256` to guard another placement. Keep the generated batch comments if you want to [reload the layout in Studio](game-assets.md#nested-modules).
 
+Inspect `layout.walk.doorways` before placing spawn routes across arches. Only `connected` confirms floor access on both sides.
+
 Build [Meridian Court](../examples/levels/meridian.json) using the same command with `examples/levels/meridian.json`. The `arch` and `rail` edge kinds share the panel grid. Inspect `layout.walk` before using the stair landings.
 To use plain floors or stairs, remove `inlay` on those pieces. The level kit checks every generated part for watertight topology.
 Add an [armillary sphere](game-assets.md#fixtures) by embedding its source in the level recipe. The desktop offers **Level design → Load fixture**.

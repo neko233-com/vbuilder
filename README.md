@@ -44,7 +44,7 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 
 <a href="demo/README.md#meridian-court"><img src="demo/screenshots/meridian.jpg" width="736" alt="Twin stairs flank a stone arcade. An armillary sphere stands on the inlaid upper terrace."></a>
 
-Follow either staircase to the [armillary sphere](examples/levels/armillary.vbuilder). Load the [layout](examples/levels/meridian.json) in Level design and [place the fixture](docs/game-assets.md#fixtures) at the centre of the upper gallery. The [Metal render](examples/levels/meridian.look.json) fills 91% of the frame height. Export the same scene with collision boxes, doorways and a connected walk graph.
+In **Walk paths**, use **Blocked arch** to locate four openings against the stair flanks. Follow either staircase to the [armillary sphere](examples/levels/armillary.vbuilder). Load the [layout](examples/levels/meridian.json) in Level design and [place the fixture](docs/game-assets.md#fixtures) at the centre of the upper gallery. The [Metal render](examples/levels/meridian.look.json) fills 91% of the frame height. Export the same scene with collision boxes, doorways and a connected walk graph.
 
 | Task | Workflow |
 | --- | --- |

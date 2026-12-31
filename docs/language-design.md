@@ -615,6 +615,8 @@ Quad flow scores local topology with the signed angle defect and squared valence
 
 [Constraint baking](scene-constraints.md#bake-an-editable-take) writes another timeline. Transform scale channels and camera targets follow its rational frame clock. Baking has no effect on pipe evaluation or rest vertices.
 
+Door clearance uses a quarter-tile approach on each side of the threshold, then checks the whole link between adjacent walk nodes. Door indices and blocking part names survive export rotation and scale.
+
 [Walk paths](game-assets.md#walk-paths) derive from collision boxes in layout coordinates before the exporter changes axes or scales distances. The desktop invalidates its graph with the scene generation.
 
 [Cabinet runs](game-assets.md#fitted-interiors) expand in a wall-local coordinate system. Their dimensions and appliance positions rotate with the containing module. The host derives the geometry and box colliders from the same solids.
