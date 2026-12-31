@@ -599,6 +599,8 @@ The look renderer keeps the display LUT in the saved JSON. File access happens o
 
 Built-in kit insertion generates ordinary part statements. Replay retains a declaration when its mesh fingerprint matches, otherwise it records the final mesh snapshot. The parser needs no kit-specific syntax.
 
+Branch remeshing traces opposite edges across the whole quad cage. Each closed strip gets one shared midpoint per edge. Intersections add one face centre. New vertices have valence four and preserve the valence of existing vertices. Signed-distance projection is limited by edge scale. A folded pair triggers local retreat toward the original interpolation.
+
 Limb remeshing projects closed rings through a triangle BVH. Ring spacing decreases toward a chosen joint. On a solid, two projected Coons grids keep exceptional vertices at the ends. On a cuff, paired inner and outer loops join across two annuli. UV seams follow the rims and a single longitudinal cut. A ring starts at vertex `ring * sides` and runs around the signed axis. The operation appends an unbound rest mesh.
 
 Quad flow scores local topology with the signed angle defect and squared valence error. Bend zones raise that error cost linearly toward their centers. Each sweep replaces disjoint two-face disks, preserves the six boundary edges and checks neighboring normals and convexity when sliding endpoints. Final manifold and quad checks precede publication. This is a local CPU pass.

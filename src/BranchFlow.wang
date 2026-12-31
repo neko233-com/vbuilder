@@ -1,0 +1,183 @@
+// Opposite edges of every paired quad form a strip. In a closed cage each
+// strip must return to its first edge. Bisect whole strips only, including
+// a four-way split wherever two selected strips meet.
+import "Core.wang" as C;
+import "VoxelField.wang" as Voxel;
+import "TopologyIndex.wang" as Ix;
+import "EditJson.wang" as J;
+
+fn vertex(m:C.Mesh,k:int32) -> int32 {
+    var j=k%4; if (j==3) { j=5; }
+    return m.tris.Get(k/4*6+j);
+}
+fn next(k:int32) -> int32 { return k/4*4+(k+1)%4; }
+fn across(k:int32) -> int32 { return k/4*4+(k+2)%4; }
+
+pub fn validate(op:json) -> string {
+    if (!Json.Has(op,"rings")) { return ""; }
+    const rows=Json.Get(op,"rings");
+    if (J.text(op,"method")!="branch" || Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>32) {
+        return "rings requires branch mode and 1..32 guides";
+    }
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i);
+        if (J.fields(row,"center axis radius")!="" || !J.vector(Json.Get(row,"center"),3) ||
+            !J.vector(Json.Get(row,"axis"),3) || !J.number(Json.Get(row,"radius")) ||
+            !(Json.AsF64(Json.Get(row,"radius"))>0) || !(C.vLen(J.point(Json.Get(row,"axis")))>1e-10)) {
+            return "expected ring center, nonzero axis and positive radius";
+        }
+    }
+    return "";
+}
+
+class Band {
+    path:List<int32>; chosen:bool; guide:int32;
+    fn score(m:C.Mesh,c:C.V3,n:C.V3,r:float64,step:float64) -> float64 {
+        var total=0.0; var dx=0.0; var dy=0.0; var dz=0.0;
+        for k in self.path {
+            const a=m.pt(vertex(m,k)); const b=m.pt(vertex(m,next(k)));
+            const p=C.vSub(C.vLerp(a,b,0.5),c);
+            const height=C.vDot(p,n);
+            if (Math.Abs(height)>step || C.vLen(p)>r || Math.Abs(C.vDot(C.vNorm(C.vSub(b,a)),n))<0.5) { return 1e100; }
+            total+=height*height; dx+=p.x; dy+=p.y; dz+=p.z;
+        }
+        const count=self.path.Len() as float64;
+        return total/count+(dx*dx+dy*dy+dz*dz)/(count*count);
+    }
+}
+
+pub class Plan {
+    bands:List<Band>; twin:List<int32>; split:List<int32>;
+    rest:List<C.V3>; parent:List<int32>; out:C.Mesh; projected:int32;
+    fn trace(m:C.Mesh) -> string {
+        const index=Ix.edges(); const used:List<bool> = List.New();
+        const n=m.tcount()*2;
+        for k in 0..n {
+            index.add(vertex(m,k),vertex(m,next(k)),k);
+            used.Push(false); self.split.Push(-1);
+        }
+        for k in 0..n {
+            const reverse=index.corner(vertex(m,next(k)),vertex(m,k));
+            if (reverse<0) { return "expected paired manifold quad edges"; }
+            self.twin.Push(reverse);
+        }
+        for start in 0..n {
+            if (used.Get(start)) { continue; }
+            const band=new Band {path:List.New(),chosen:false,guide:-1};
+            var k=start;
+            while (!used.Get(k)) {
+                band.path.Push(k); used.Set(k,true); used.Set(self.twin.Get(k),true);
+                k=self.twin.Get(across(k));
+            }
+            if (k!=start || band.path.Len()<3) { return "incomplete quad loop"; }
+            self.bands.Push(band);
+        }
+        return "";
+    }
+    fn choose(m:C.Mesh,rings:json,step:float64) -> string {
+        if (Json.Len(rings)==0) {
+            for band in self.bands { band.chosen=true; }
+            return "";
+        }
+        for i in 0..Json.Len(rings) {
+            const guide=J.row(rings,i); const c=J.point(Json.Get(guide,"center"));
+            const n=C.vNorm(J.point(Json.Get(guide,"axis"))); const r=Json.AsF64(Json.Get(guide,"radius"));
+            var choice= -1; var cost=1e99;
+            for j in 0..self.bands.Len() {
+                const score=self.bands.Get(j).score(m,c,n,r,step);
+                if (score<cost) { cost=score; choice=j; }
+            }
+            if (choice<0) { return "no closed strip near ring "+ToString(i)+", adjust radius, axis or grid"; }
+            const band=self.bands.Get(choice);
+            if (band.chosen) { return "two ring guides select the same strip"; }
+            band.chosen=true; band.guide=i;
+        }
+        return "";
+    }
+    fn add(field:Voxel.Field,p:C.V3,scale:float64) -> int32 {
+        const d=field.distance(p); const step=field.hull.step;
+        var q=C.v3(p.x,p.y,p.z);
+        if (Math.Abs(d)>step*1e-7 && Math.Abs(d)<0.32*scale) {
+            const normal=field.normal(p,step*0.01);
+            const candidate=C.vSub(p,C.vMul(normal,d));
+            if (Math.Abs(field.distance(candidate))<Math.Abs(d)*0.5) { q=candidate; self.projected+=1; }
+        }
+        self.rest.Push(C.v3(p.x,p.y,p.z));
+        return self.out.add_vert(q.x,q.y,q.z);
+    }
+    fn face(f:int32,a:int32,b:int32,c:int32,d:int32) {
+        self.out.add_tri(a,b,c); self.out.add_tri(a,c,d); self.parent.Push(f);
+    }
+    fn emit(field:Voxel.Field,m:C.Mesh,detail:json) -> string {
+        var n=0; var cuts=0;
+        for band in self.bands { if (band.chosen) { n+=1; cuts+=band.path.Len(); } }
+        if (m.tcount()/2+cuts>100000 || cuts as int64*field.models.Len()>1000000) { return "reduce branch grid or ring count"; }
+        for i in 0..m.vcount() {
+            const p=m.pt(i); self.out.add_vert(p.x,p.y,p.z); self.rest.Push(p);
+        }
+        const selected=Json.Array();
+        for band in self.bands {
+            if (!band.chosen) { continue; }
+            const first=self.out.vcount();
+            for k in band.path {
+                const a=m.pt(vertex(m,k)); const b=m.pt(vertex(m,next(k)));
+                const mid=self.add(field,C.vLerp(a,b,0.5),C.vLen(C.vSub(a,b)));
+                self.split.Set(k,mid); self.split.Set(self.twin.Get(k),mid);
+            }
+            if (n<=32) {
+                const row=Json.Object(); Json.Set(row,"first_vertex",J.idx(first));
+                Json.Set(row,"count",J.idx(band.path.Len())); Json.Set(row,"guide",J.idx(band.guide)); Json.Push(selected,row);
+            }
+        }
+        var crossings=0;
+        for f in 0..m.tcount()/2 {
+            const p=4*f;
+            const a=vertex(m,p); const b=vertex(m,p+1); const c=vertex(m,p+2); const d=vertex(m,p+3);
+            const i=self.split.Get(p); const j=self.split.Get(p+1); const k=self.split.Get(p+2); const l=self.split.Get(p+3);
+            if (i>=0 && j>=0) {
+                const center=C.vLerp(C.vLerp(m.pt(a),m.pt(c),0.5),C.vLerp(m.pt(b),m.pt(d),0.5),0.5);
+                const o=self.add(field,center,field.hull.step); crossings+=1;
+                self.face(f,a,i,o,l); self.face(f,b,j,o,i); self.face(f,c,k,o,j); self.face(f,d,l,o,k);
+            } else if (i>=0) { self.face(f,a,i,k,d); self.face(f,i,b,c,k); }
+            else if (j>=0) { self.face(f,b,j,l,a); self.face(f,j,c,d,l); }
+            else { self.face(f,a,b,c,d); }
+            if (self.parent.Len()>100000) { return "branch output exceeds 100000 quads"; }
+        }
+        Json.Set(detail,"projection_candidates",J.idx(self.projected));
+        Json.Set(detail,"solver",Json.FromString("branch_loops"));
+        Json.Set(detail,"coarse_quads",J.idx(m.tcount()/2)); Json.Set(detail,"closed_strips",J.idx(self.bands.Len()));
+        Json.Set(detail,"split_strips",J.idx(n)); Json.Set(detail,"crossings",J.idx(crossings));
+        if (n<=32) { Json.Set(detail,"ring_ranges",selected); }
+        return "";
+    }
+    fn check(m:C.Mesh,detail:json) -> string {
+        const dst=self.out;
+        for attempt in 0..6 {
+            var ok=true;
+            for f in 0..self.parent.Len() {
+                const src=self.parent.Get(f);
+                const normal=C.vNorm(C.vAdd(m.fnormal(src*2),m.fnormal(src*2+1)));
+                if (C.vDot(normal,dst.fnormal(f*2))>0.18 && C.vDot(normal,dst.fnormal(f*2+1))>0.18 &&
+                    Ix.quad(dst,6*f+1,6*f+5)=="") { continue; }
+                ok=false;
+                for r in 0..4 {
+                    const id=vertex(dst,4*f+r);
+                    if (id>=m.vcount()) { dst.set_pt(id,C.vLerp(dst.pt(id),self.rest.Get(id),0.65)); }
+                }
+            }
+            if (ok) { Json.Set(detail,"repair_passes",J.idx(attempt)); return ""; }
+        }
+        return "folded branch loop, adjust grid or relax";
+    }
+    pub fn refine(field:Voxel.Field,op:json,detail:json) -> string {
+        const m=field.hull.mesh;
+        var error=self.trace(m);
+        if (error=="") { error=self.choose(m,Json.Get(op,"rings"),field.hull.step); }
+        if (error=="") { error=self.emit(field,m,detail); }
+        if (error=="") { error=self.check(m,detail); }
+        return error;
+    }
+}
+pub fn plan() -> Plan {
+    return new Plan {bands:List.New(),twin:List.New(),split:List.New(),rest:List.New(),parent:List.New(),out:C.new_mesh(""),projected:0};
+}

@@ -468,6 +468,14 @@ Use one standard vertex selector. The full part defines the source axial extent,
 
 Generate one static part from the union of 1..64 outward, watertight single solids on an unbound scene. Source parts stay unchanged. For the voxel-based methods, the copy inherits the first material factors, not UVs, indexed layers, skins or animation. Re-unwrap before texturing. `grid` is 16..96 samples across the longest dimension (default 32). `quad` builds dual surface nets with 0..8 perimeter relaxation steps (default 2); `field` keeps the same manifold all-quad topology but solves a regularized per-cell QEF from the union signed-distance field's crossing-edge normals, snaps sharp features and reports `detail.solver:"qef_distance_field"`; both `quad` and `field` allow 0..8 relaxation steps and write editable face pairings to `faceAttributes`. `voxel` uses marching tetrahedra instead and disallows `relax`. All methods are deterministic built-in solvers (not third-party QuadriFlow code).
 
+Use **Branch loops** for one branched source or **Branch all** to take the union of all scene solids, starting with the selected material. Each command adds a new copy in one undo step. These controls split all closed strips. To concentrate geometry around an elbow or knee, supply ring guides in scene units through the Agent.
+
+```json
+{"op":"model.remesh","method":"branch","name":"skin","sources":["arms","chest"],"grid":24,"rings":[{"center":[510,0,0],"axis":[1,0,0],"radius":140}]}
+```
+
+The guide selects the closest complete strip crossing the region within one grid step of the guide plane. Each cut edge must point within 60 degrees of the axis in either direction and its midpoint must lie inside the guide sphere. No match or duplicate selection rejects the edit. Each range lists the new edge midpoints in loop order. Crossing strips also share a face centre between consecutive midpoints. The output must fit 100,000 quads. Use a grid fine enough to separate fingers and preserve thin connections. This tool does not infer a skeleton.
+
 For a tapered forearm, shin or solid armour blank choose **Limb loops** in Sculpt, or supply the axis and joint location in the plan.
 
 ```json
