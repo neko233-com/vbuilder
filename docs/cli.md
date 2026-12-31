@@ -2,7 +2,7 @@
 
 Use `verify` to check a [multires](spec.md#multiresolution-sculpting) sculpt script. Use `agent apply` with a [mesh.multires plan](agent.md#multiresolution-sculpting) to keep the finer levels editable or project selected vertices onto a reference mesh.
 
-`vbuilder-cli gui examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` opens cel mode. The editor and `agent viewport` accept the same [face light file](agent.md#face-light).
+`vbuilder-cli gui examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` opens cel mode. The editor and `agent viewport` accept the same [face light file](agent.md#face-light). To export the angle thresholds, pass the parsed object as `profile` in [agent texture](texture-tools.md#脸部转光贴图) with `channel:"face_light"`.
 
 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` opens Material mode with the [desktop lighting controls](studio.md#gpu-视口). The native editor accepts the same option. Supply one JSON object up to 16 KiB. An explicit shading mode must be `material`.
 

@@ -90,3 +90,18 @@ vbuilder-cli agent texture build/Next.vproject --part shell --texture '{"channel
 - 从左上角逐行编号，`columns/rows/frames` 均为 1..256，网格整除 PNG 尺寸，总格数不得小于帧数。整数 `fps` 1..240；`mode` 默认 `loop`，可用 `hold` 停在末帧或 `pingpong` 不重复端点地往返。每格四边可有 0..16 像素 `gutter`，不含在采样区。双线性采样与重复寻址不会跨格。
 - `agent texture` 和 `agent look` 的 `time` 为 0..86400 秒，默认 0，按各图片的帧率独立选帧。Look 例：`{"schema":"vbuilder.look/1","device":"gpu","time":0.25,"overrides":[{"part":"shell","image_slot":"paint"}]}`。只读取该槽内嵌的基色贴图，乘到整个部件上，不读取外部路径；无需改动源网格或导出 GLB。
 - 交付：`agent texture FILE --part shell --texture '{"channel":"base","size":256,"time":0,"sheet":{"columns":4,"frames":8,"fps":12,"mode":"loop","gutter":1}}' -o build/sheet.png --json`。从 time 起逐帧烘焙，保持面分配和 UV 绘制。适用于图片通道、pack 和 preview；输出按行填充，边缘像素向外复制，末行空格不播放。每帧边长为 size，实际单元边长为 size + 2 × gutter；返回整图 width、height、sha256 和可复用的 flipbook 对象。覆盖、重叠及采样预算按整张图累计。整图每边 ≤4096、≤4 Mi 像素、编码后 ≤8 MiB。请将返回的播放参数与 PNG 一同交付，PNG 自身不是视频。
+
+## 脸部转光贴图
+
+把[转光配置](agent.md#face-light)烘到角色现有 UV 上。以下命令在仓库根目录运行，输出路径需要是新文件。
+
+```powershell
+$face = Get-Content examples/characters/lune.face-light.json -Raw | ConvertFrom-Json
+$texture = @{ channel="face_light"; size=512; profile=$face } | ConvertTo-Json -Depth 6 -Compress
+./build/bin/vbuilder-cli agent texture examples/characters/lune.vbuilder --part $face.part --texture $texture -o build/lune-face.png --json
+```
+
+- 使用单张 0..1 UV，尺寸 8..2048。部件名必须和配置一致。遇到退化 UV 三角形或检测到内部像素重叠时拒绝写入。覆盖检查按目标分辨率采样，不能排除小于一个纹素的重叠。
+- `front` 从当前模型的 X、Z 投影读取阈值，`uv` 使用 UV 本身。两者都按逐角 UV 生成 PNG，沿用其他纹理的行序。建议在绑定前的正脸姿态烘焙，保留这套 UV。
+- 按线性数据导入 RGBA8，关闭 sRGB。R、G 分别存正、负方向的角度阈值除以 180，B 是当前配置角度下的受光比例，A 是覆盖标记。未覆盖像素全零。没有自动扩边，启用缩小过滤前应检查接缝。
+- 在游戏材质中计算相对头部的水平来光角度。正向取 R，负向取 G，无需翻转整张 UV。阈值乘 180 再减去角度绝对值，得到 `d`。柔和宽度为 `s` 度时取 `smoothstep(-s,s,d)`，宽度为零时仅 `d>0` 亮。正面 0° 全亮，背面 ±180° 全暗。8 位阈值量化误差最多约 0.36°。材质接线与目标引擎验收单独进行。

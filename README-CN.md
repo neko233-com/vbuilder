@@ -120,7 +120,7 @@
 
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 
-在[脸部转光示例](docs/studio.md#脸部转光)中用 Shift 加滚轮控制 Lune 的脸部阴影，编辑角度表可单独调整鼻梁和脸颊。
+在[脸部转光示例](docs/studio.md#脸部转光)中用 Shift 加滚轮控制 Lune 的脸部阴影，编辑角度表可单独调整鼻梁和脸颊。[把左右来光阈值烘成一张贴图](docs/texture-tools.md#脸部转光贴图)供游戏材质采样。
 
 在渲染面板调整「焦散光子数」或在[渲染配置](docs/agent.md#look-and-brush)中设置 `photons`，可模拟玻璃聚光。
 

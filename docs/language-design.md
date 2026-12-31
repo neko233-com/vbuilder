@@ -2,7 +2,7 @@
 
 `multires` keeps sparse offsets per Catmull-Clark level in the pipe. Coarse edits feed finer levels before their own offsets are added. The current level flows to ordinary downstream operators and exports. Surface projection stores model-space offsets at the current level without introducing a dependency on the source part.
 
-[Face light](agent.md#face-light) is a view setting. It can use a mesh's per-corner UVs without changing the pipe material, mesh or exported shading.
+[Face light](agent.md#face-light) is a view setting. It can use a mesh's per-corner UVs without changing the pipe material, mesh or exported shading. An explicit texture bake stores both threshold directions at the same UV so the shader does not need to mirror the character atlas.
 
 The [Blender writer](blend.md) uses the SDNA of an explicitly selected template. It converts evaluated positions to the scene unit and flips the UV V axis once. The host `convert` command owns template and `--blend-shapes` paths. It verifies `--blend-binding` against source units and indexed geometry, converts child bones into their parent frame at the tail and writes vertex group weights. The optional `--blend-timeline` resamples bone transforms in edit-bone coordinates at source frame times and keeps adjacent quaternion signs continuous. It binds sparse deltas to evaluated vertex indices and bakes masks in rest space.
 

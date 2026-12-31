@@ -381,7 +381,7 @@ For [shot QA](../../docs/agent.md#inspect-a-shot), run `agent scene SHOT.timelin
 
 Compare `viewport_gpu.residency.uploaded_bytes` to `logical_bytes` within one session. Measure timings separately.
 
-For cel face lighting use `agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --dry-run --json`. Check both signs of the angle. Verify `viewport_gpu.screen_lighting` matches the compute backend for GPU cel shading.
+For cel face lighting use `agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --dry-run --json`. Check both signs of the angle. Verify `viewport_gpu.screen_lighting` matches the compute backend for GPU cel shading. For engine materials, bake `agent texture` with `channel:"face_light"` and the parsed `profile` on the named part. Use the linear R/G thresholds for positive/negative light angles.
 
 Use `agent viewport MODEL --shading wire --dry-run --device gpu --json` to check visible triangle edges. Other modes are `studio`, `solid`, `cel` and the default `material`. Pass `viewport_pbr` only in Material mode.
 

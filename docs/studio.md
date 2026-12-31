@@ -8,7 +8,7 @@
 
 ## 脸部转光
 
-用 `vbuilder examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` 打开卡通视图。在单视口内按住 Shift 滚轮，每格转光 5°。改[角度表](../examples/characters/lune.face-light.json)中的数值可以逐行控制额头、鼻梁和脸颊的阴影。数值越大，进入阴影越晚。当前配置随启动载入，仅用于预览。角色转头时推荐使用独立脸部 UV，按[坐标和范围约定](agent.md#face-light)绘制。
+用 `vbuilder examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` 打开卡通视图。在单视口内按住 Shift 滚轮，每格转光 5°。改[角度表](../examples/characters/lune.face-light.json)中的数值可以逐行控制额头、鼻梁和脸颊的阴影。数值越大，进入阴影越晚。当前配置随启动载入，可另行[烘焙成游戏贴图](texture-tools.md#脸部转光贴图)。角色转头时推荐使用独立脸部 UV，按[坐标和范围约定](agent.md#face-light)绘制。
 
 ## 长发、布料与飘絮
 
