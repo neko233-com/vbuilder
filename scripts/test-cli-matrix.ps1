@@ -24,7 +24,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
+$previousWangMode = $env:CWANG
+try {
+$env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile $(if ($InterpEntry) { "Application" } else { "Core" })
 $SkipGui = $SkipGui -or !$WithGui
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
@@ -925,3 +927,4 @@ if (-not $KeepWorkDir -and $ok) {
     }
 }
 exit $(if ($ok) { 0 } else { 1 })
+} finally { $env:CWANG = $previousWangMode }

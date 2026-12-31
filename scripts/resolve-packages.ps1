@@ -3,6 +3,8 @@
 [CmdletBinding()]
 param([string]$WangExe)
 $ErrorActionPreference='Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repo=Split-Path -Parent $PSScriptRoot
 $wang=& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
@@ -56,3 +58,4 @@ try {
     if ((Get-Content -Raw -LiteralPath wang.lock) -cne $locked) { throw 'Dependency resolution changed wang.lock' }
     $report
 } finally { Pop-Location }
+} finally { $env:CWANG = $previousWangMode }

@@ -13,6 +13,8 @@ param(
     [switch]$UpdateBaseline
 )
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
@@ -88,3 +90,4 @@ try {
     }
     if ($failed) { exit 1 } else { exit 0 }
 } finally { Pop-Location }
+} finally { $env:CWANG = $previousWangMode }

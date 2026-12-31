@@ -32,6 +32,8 @@ param(
     [int]$TimeoutSec = 1200
 )
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 Write-Host "Candidate application CWANG=$env:CWANG. Stock surface probes run separately with CWANG=0."
 
@@ -777,3 +779,4 @@ $out = [ordered]@{
 }
 Write-Host ('RELEASE-CANDIDATE-RESULT ' + ($out | ConvertTo-Json -Depth 8 -Compress))
 if ($ok) { exit 0 } else { exit 1 }
+} finally { $env:CWANG = $previousWangMode }

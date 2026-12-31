@@ -13,6 +13,8 @@ param(
     [switch]$SkipGui
 )
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 if (!$IsWindows -and !$IsMacOS) { throw 'Use Windows x64 or macOS arm64.' }
 
@@ -454,3 +456,4 @@ try {
     $env:VBUILDER_HOME = $previousHome
     Pop-Location
 }
+} finally { $env:CWANG = $previousWangMode }

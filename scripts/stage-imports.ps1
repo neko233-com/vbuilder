@@ -4,6 +4,8 @@
 param([string]$WangExe,
       [Parameter(ParameterSetName='Engine',Mandatory)][string[]]$EngineFiles)
 $ErrorActionPreference='Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repo=Split-Path -Parent $PSScriptRoot
 $wang=& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
@@ -63,3 +65,4 @@ try {
     try { if ($created) { Remove-Item -LiteralPath $created.FullName -Recurse -Force } }
     finally { Pop-Location }
 }
+} finally { $env:CWANG = $previousWangMode }

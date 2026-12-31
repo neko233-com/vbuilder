@@ -21,6 +21,8 @@ param(
     [switch]$ReviewedFixture
 )
 $ErrorActionPreference='Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 $arch=[Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
 if (!(($IsWindows -and $arch -eq 'X64') -or ($IsMacOS -and $arch -eq 'Arm64'))) { throw 'Use Windows x64 or macOS arm64.' }
@@ -102,3 +104,4 @@ try {
         ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $report -Encoding utf8
     Write-Host $report
 }
+} finally { $env:CWANG = $previousWangMode }

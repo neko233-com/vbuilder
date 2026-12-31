@@ -13,7 +13,6 @@ The [character skill](../skills/skill-character-3d/SKILL.md) checked all 118 par
 Run from the repository root with fresh output paths under `build/`.
 
 ```powershell
-$env:CWANG = 0
 $w = & ./scripts/resolve-wang.ps1
 $cli = './build/bin/vbuilder-cli'
 $src = 'examples/characters/noon'
@@ -60,7 +59,6 @@ The scene uses millimetres. The case origin is the centre of the dial in XY. The
 The source has 41 closed parts and 32,288 triangles. GLB verification checked 48,963 vertices at each of 73 frames. Peak position error was below 0.000000012 m. To reproduce from the repository root, use new output names under `build/`.
 
 ```powershell
-$env:CWANG = 0
 $w = & ./scripts/resolve-wang.ps1
 $cli = './build/bin/vbuilder-cli'
 $src = 'examples/characters/astrolabe'
@@ -167,9 +165,8 @@ All models below pass `vbuilder verify` (strict watertightness, finite coordinat
 Always pass `--scene` so every `part` in the script is exported (default exports only the last `part`).
 
 ```powershell
-$env:CWANG = 1
-pwsh -NoProfile -File scripts/build.ps1
-$vb = "./build/bin/vbuilder"
+pwsh -NoProfile -File scripts/build.ps1 -SkipPackage
+$vb = "./build/bin/vbuilder-cli"
 & $vb verify examples/anime_character.vbuilder --scene --json
 & $vb eval examples/anime_character.vbuilder --scene -o demo/models/anime-character.glb
 & $vb eval examples/anime_character.vbuilder --scene --render demo/screenshots/anime-front.png --view front --size 1200x900

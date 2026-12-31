@@ -15,6 +15,8 @@ param(
     [string]$WangExe=$env:WANG_EXE
 )
 $ErrorActionPreference='Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 if (!$IsWindows -and !$IsMacOS) { throw 'Requires macOS arm64 or Windows x64.' }
 $repo=Split-Path -Parent $PSScriptRoot
@@ -174,3 +176,4 @@ try {
     Pop-Location
     Remove-Item -LiteralPath $run -Force -Recurse
 }
+} finally { $env:CWANG = $previousWangMode }

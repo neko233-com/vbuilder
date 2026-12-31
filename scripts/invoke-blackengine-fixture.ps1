@@ -4,6 +4,8 @@
 [CmdletBinding()]
 param([switch]$ImportOnly,[switch]$Masks)
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile $(if ($ImportOnly) { "Surface" } else { "Application" })
 . "$PSScriptRoot/engine-fixture-adapter.ps1"
 Write-Host "BlackEngine consumer CWANG=$env:CWANG (import only: $ImportOnly, masks: $Masks)"
@@ -308,3 +310,4 @@ try {
 } finally {
     Pop-Location
 }
+} finally { $env:CWANG = $previousWangMode }

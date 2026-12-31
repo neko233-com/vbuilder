@@ -3,6 +3,8 @@
 [CmdletBinding()]
 param([string]$WangExe, [string[]]$Path)
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $root = Split-Path -Parent $PSScriptRoot
 $compiler = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
@@ -40,3 +42,4 @@ foreach ($item in $Path) {
 }
 if ($changed) { throw "$changed files need migration. Review each with wang refactor migrate-syntax <file>." }
 Write-Host "Wang syntax is current in $($Path.Count) files."
+} finally { $env:CWANG = $previousWangMode }

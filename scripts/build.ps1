@@ -17,6 +17,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Application
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -134,3 +136,4 @@ finally {
     $env:VBUILDER_HOME = $priorStudioHome
     Pop-Location
 }
+} finally { $env:CWANG = $previousWangMode }

@@ -32,6 +32,8 @@ param(
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile $(if ($BlackEngineImportOnly) { "Surface" } else { "Application" })
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -885,3 +887,4 @@ $summaryOut = [ordered]@{
 }
 Write-Host ('ENGINE-FIXTURE-RESULT ' + ($summaryOut | ConvertTo-Json -Depth 8 -Compress))
 if ($ok) { exit 0 } else { exit 1 }
+} finally { $env:CWANG = $previousWangMode }

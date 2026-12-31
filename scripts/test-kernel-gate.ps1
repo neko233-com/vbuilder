@@ -20,6 +20,8 @@ param(
     [switch]$AllowGateFailure
 )
 $ErrorActionPreference = "Stop"
+$previousWangMode = $env:CWANG
+try {
 $env:CWANG = & "$PSScriptRoot/wang-mode.ps1" -Profile Core
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
@@ -292,3 +294,4 @@ foreach ($r in $rows) {
 Write-Host ("gate_passed={0} report={1}" -f $gatePassed, $reportPath)
 if (-not $gatePassed -and -not $AllowGateFailure) { exit 1 }
 exit 0
+} finally { $env:CWANG = $previousWangMode }
