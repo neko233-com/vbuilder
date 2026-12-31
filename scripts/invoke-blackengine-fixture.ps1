@@ -85,7 +85,7 @@ try {
             if (Test-Path -LiteralPath (Join-Path $work $file)) { throw "Stale fixture $file" }
         }
         $hashes['integration/CourtReference.wang'] = (Get-FileHash 'integration/CourtReference.wang').Hash.ToLowerInvariant()
-        if ($ImportOnly) { Copy-Item -LiteralPath 'examples/levels/meridian.json' -Destination $work }
+        if ($ImportOnly -or $metalPlayer) { Copy-Item -LiteralPath 'examples/levels/meridian.json' -Destination $work }
         $hashes['integration/GearReference.wang'] = (Get-FileHash 'integration/GearReference.wang').Hash.ToLowerInvariant()
         $source = 'integration/WalkReference.wang'
         $hashes[$source] = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
@@ -112,7 +112,7 @@ try {
     foreach ($file in 'human_180.vbuilder','walk-reference.bin','guard.glb','guard-reference.bin',"reference/vbuilder$ext") {
         $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
     }
-    if ($ImportOnly) {
+    if ($ImportOnly -or $metalPlayer) {
         foreach ($file in 'meridian.json','court.glb','court-reference.bin','court-reference.json') {
             $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
         }
@@ -187,7 +187,7 @@ try {
     $metrics.ownership_ok = ($checkCode -eq 0)
     $metrics.upstream_ownership_diagnostics = $diagnostics
     $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
-    if ($ImportOnly) {
+    if ($ImportOnly -or $metalPlayer) {
         $frames=$metrics.court_frames
         if ($frames.backend -cne 'BlackEngine Pipeline.RenderOrtho CPU' -or $frames.samples.Count -ne 17 -or
             $frames.checked_pixels -ne 783360 -or $frames.unique -lt 12 -or $frames.visible -lt 90000 -or
@@ -219,6 +219,8 @@ try {
             $court.entities -ne 1277 -or $court.triangles -ne 23748 -or $court.collision_boxes -ne 1007 -or
             $court.stairs -ne 2 -or $court.doorways -ne 14 -or $court.walk_nodes -ne 27 -or $court.walk_links -ne 37 -or
             $null -eq $court.max_error_m -or $court.max_error_m -ge 0.00001) { throw 'Meridian Court geometry or metadata mismatch.' }
+    }
+    if ($ImportOnly) {
         if ($rc -or (Test-Path 'cpu.png') -or (Test-Path 'frame.png') -or (Test-Path 'metrics.json')) {
             throw 'Import-only execution failed or produced unexpected frame data.'
         }
@@ -275,7 +277,29 @@ try {
                 throw "Unexpected repeated poses or broken loop in $key."
             }
         }
-        Write-EngineEvidence @proof -Runtime -Backend 'metal' -Frame 'frame.png' -Reason 'BlackEngine MetalPages rendered 17 walk keys and seven bracer morph samples offscreen with engine CPU skinning.'
+        if ($metrics.court_readbacks.Count -ne 17) { throw 'Missing Metal courtyard poses.' }
+        $overlap=0
+        $combined=0
+        $confirmed=0
+        foreach ($i in 0..16) {
+            $r=$metrics.court_readbacks[$i]
+            $reference=$frames.samples[$i]
+            if ($r.step -ne $i -or $r.interior_errors -ne 0 -or $r.submission_orders -ne 2 -or
+                $r.mask_sha256 -cnotmatch '^[a-f0-9]{64}$' -or $r.confirmed_occluded -lt 0 -or
+                $r.confirmed_occluded -gt $reference.occluded -or $r.intersection -le 0 -or
+                $r.intersection -gt $reference.visible -or $r.intersection -gt $r.visible -or
+                $r.union_pixels -ne ($reference.visible+$r.visible-$r.intersection) -or
+                [math]::Abs($r.iou-$r.intersection/$r.union_pixels) -gt 1e-9) {
+                throw "Invalid Metal courtyard visibility at step $i."
+            }
+            $overlap+=$r.intersection
+            $combined+=$r.union_pixels
+            $confirmed+=$r.confirmed_occluded
+        }
+        if ($overlap/$combined -lt 0.995 -or $confirmed -lt 0.98*$frames.occluded) {
+            throw 'Insufficient agreement on the Metal courtyard path.'
+        }
+        Write-EngineEvidence @proof -Runtime -Backend 'metal' -Frame 'frame.png' -Reason 'BlackEngine MetalPages rendered 17 walk keys, seven bracer samples and both courtyard draw orders for 17 poses with engine CPU skinning.'
     } elseif ($metrics.runtime -eq $true) {
         Write-EngineEvidence @proof -Runtime -Backend 'vulkan' -Frame 'frame.png' -Reason 'BlackEngine Vulkan offscreen scene, CPU skinning; first-frame coverage only, not final PBR or interactive playback.'
     } else {

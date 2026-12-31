@@ -91,6 +91,93 @@ fn evaluate(host:Metal.MetalHost,scene:Metal.MetalScene,sc:Scene.Scene,pixels:pt
     Json.Set(out,"silhouette_iou",Json.FromF64(agreement));
     return row;
 }
+// Visibility test. Keep all 1,277 imported court entities resident while
+// advancing the camera. The actor and the court share a depth attachment.
+// Red identifies character samples and green identifies the level.
+fn view(vp:ptr,x:float64,z:float64) {
+    for i in 0..16 { Ptr.StoreF64(Ptr.Add(vp,8*i),0.0); }
+    Ptr.StoreF64(vp,-2.5/2.4); Ptr.StoreF64(Ptr.Add(vp,40),2.0/2.4);
+    Ptr.StoreF64(Ptr.Add(vp,80),1.0/99.99);
+    Ptr.StoreF64(Ptr.Add(vp,96),x*2.5/2.4); Ptr.StoreF64(Ptr.Add(vp,104),-0.97*2.0/2.4);
+    Ptr.StoreF64(Ptr.Add(vp,112),(7.9-z-0.01)/99.99); Ptr.StoreF64(Ptr.Add(vp,120),1.0);
+}
+// CPU raster includes exact edge ties. Metal uses a top-left fill rule.
+// Preserve raw IoU and also reject any disagreement beyond a one-pixel edge.
+fn interior(expected:bytes,got:bytes) -> int64 {
+    var errors:int64=0;
+    for j in 0..192*240 {
+        const a=expected[j]==1; const b=got[j]==1;
+        if (a==b) { continue; }
+        var edge=false;
+        for k in 0..9 {
+            const x=j%192+k%3-1; const y=j/192+k/3-1;
+            if (x<0 || y<0 || x>=192 || y>=240) { continue; }
+            const at=y*192+x;
+            if ((a && got[at]==1) || (b && expected[at]==1)) { edge=true; break; }
+        }
+        if (!edge) { errors+=1; }
+    }
+    return errors;
+}
+fn terrace(host:Metal.MetalHost,more:Asset.Extra,first:Scene.Scene) -> json {
+    const scene=Metal.new_scene(host,192,240); Assert(Metal.scene_valid(scene));
+    const vp=Ptr.Alloc(128); const pixels=Ptr.Alloc(192*240*4);
+    Assert(!Ptr.IsNull(vp) && !Ptr.IsNull(pixels));
+    const cam=Frame.camera(); const packet=Desktop.Empty(); const texture=Assets.Load("");
+    const level=geometry(more.room,cam,2.4); Assert(level.Len()==21+11*23748*3);
+    for j in 0..23748*3 { level.Set(27+11*j,65280.0); }
+    const court=Pages.Open(host.device,level,21,texture); Assert(court.Valid());
+    const report=Json.Array(); Assert(more.occlusion.masks.Len()==17);
+    for step in 0..17 {
+        var actor=first; if (step>0) { actor=more.walk.Get(step-1); }
+        const v=geometry(actor,cam,2.4);
+        for j in 0..4980 { v.Set(27+11*j,16711680.0); }
+        const hero=Pages.Open(host.device,v,21,texture); Assert(hero.Valid());
+        Assert(Metal.begin_scene(scene,0));
+        // Alternate submission order to exercise actual depth testing.
+        if (step%2==0) { view(vp,0,0); Assert(hero.Draw(scene.encoder,v,packet,vp,1.25,true)); }
+        view(vp,-2.4+0.3*step as float64,4.8);
+        Assert(court.Draw(scene.encoder,level,packet,vp,1.25,true));
+        if (step%2==1) { view(vp,0,0); Assert(hero.Draw(scene.encoder,v,packet,vp,1.25,true)); }
+        Assert(Metal.end_scene(scene) && Metal.scene_read(scene,0,0,192,240,pixels));
+        const expected=more.occlusion.masks.Get(step); const mask=Bytes.New(192*240);
+        var shown:int64=0; var hidden:int64=0; var intersection:int64=0; var combined:int64=0;
+        for j in 0..192*240 {
+            const pixel=Ptr.Add(pixels,j*4);
+            const r=Ptr.LoadU8(Ptr.Add(pixel,2)); const g=Ptr.LoadU8(Ptr.Add(pixel,1));
+            if (r>g) { mask[j]=1; shown+=1; }
+            if (g>r && expected[j]==2) { hidden+=1; }
+            if (r>g && expected[j]==1) { intersection+=1; }
+            if (r>g || expected[j]==1) { combined+=1; }
+        }
+        // Repeat the identical pose with the opposite submission order.
+        Assert(Metal.begin_scene(scene,0));
+        if (step%2==1) { view(vp,0,0); Assert(hero.Draw(scene.encoder,v,packet,vp,1.25,true)); }
+        view(vp,-2.4+0.3*step as float64,4.8);
+        Assert(court.Draw(scene.encoder,level,packet,vp,1.25,true));
+        if (step%2==0) { view(vp,0,0); Assert(hero.Draw(scene.encoder,v,packet,vp,1.25,true)); }
+        Assert(Metal.end_scene(scene) && Metal.scene_read(scene,0,0,192,240,pixels));
+        hero.Close();
+        for j in 0..192*240 {
+            const pixel=Ptr.Add(pixels,j*4);
+            Assert((Ptr.LoadU8(Ptr.Add(pixel,2))>Ptr.LoadU8(Ptr.Add(pixel,1)))==(mask[j]==1));
+        }
+        Assert(combined>0);
+        const iou=intersection as float64/combined as float64;
+        Io.Println("court step "+ToString(step)+" shown "+ToString(shown)+" hidden "+ToString(hidden)+" IoU "+ToString(iou));
+        const row=Json.Object();
+        Json.Set(row,"step",Json.FromI64(step as int64)); Json.Set(row,"visible",Json.FromI64(shown));
+        Json.Set(row,"confirmed_occluded",Json.FromI64(hidden)); Json.Set(row,"iou",Json.FromF64(iou));
+        Json.Set(row,"submission_orders",Json.FromI64(2));
+        Json.Set(row,"intersection",Json.FromI64(intersection)); Json.Set(row,"union_pixels",Json.FromI64(combined));
+        Json.Set(row,"interior_errors",Json.FromI64(interior(expected,mask)));
+        Json.Set(row,"mask_sha256",Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(mask))));
+        Json.Push(report,row);
+    }
+    court.Close(); Ptr.Free(pixels); Ptr.Free(vp); Metal.close_scene(scene);
+    return report;
+}
+
 fn main() {
     const out=Json.Object(); const more=Asset.extra(true); const sc=Asset.collect(out,more);
     Assert(more.walk.Len()==16 && more.bracer.Len()==7);
@@ -102,7 +189,9 @@ fn main() {
     Json.Push(walk,evaluate(host,scene,sc,pixels,out,false,true));
     for pose in more.walk { Json.Push(walk,evaluate(host,scene,pose,pixels,Json.Object(),false,false)); }
     for pose in more.bracer { Json.Push(gear,evaluate(host,scene,pose,pixels,Json.Object(),true,false)); }
-    Ptr.Free(pixels); Metal.close_scene(scene); Metal.close(host);
+    Ptr.Free(pixels); Metal.close_scene(scene);
+    Json.Set(out,"court_readbacks",terrace(host,more,sc));
+    Metal.close(host);
     Json.Set(out,"walk_readbacks",walk); Json.Set(out,"guard_readbacks",gear);
     Json.Set(out,"renderer",Json.FromString("BlackEngine MetalPages"));
     Json.Set(out,"runtime",Json.FromBool(true));

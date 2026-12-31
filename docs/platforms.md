@@ -114,6 +114,7 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 ### 新引擎夹具实测范围
 
 - 开发诊断可运行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -SourceCli -ReviewedFixture -OnlyEngine blackengine -BlackEngineImportOnly`。该模式用当前 Wang 的 `run src/main.wang` 生成资产，导入程序独立执行纯 AOT 编译。完整帧程序仍使用同一份导入逻辑。开发报告使用 `vbuilder.engine-fixtures.development/1`，`complete` 固定为 false，不能与 `-RequireComplete` 或 `-Binary` 同用。
+- macOS arm64、Apple M4、Wang 1.1.0、`CWANG=1`，BlackEngine `MetalPages` 在庭院中复用 1,277 个实体。17 个机位各用两种顺序绘制角色与建筑，角色可见掩码完全一致。相对引擎 CPU 参考，总交并比为 99,893 / 100,282，柱后最小单帧交并比为 568 / 707。389 个像素的差异都在一像素边界内。测试要求总交并比至少 0.995，边界外差异为零，且 CPU 判为遮挡的位置至少 98% 读回建筑标记。这里检查深度和遮挡，材质效果另行验收。
 - macOS arm64、Apple M4、Wang 1.1.0、`CWANG=1`，BlackEngine `MetalPages` 离屏 24 次回读通过。走路序列最小 IoU 为 0.999972，16 个不同画面，首尾摘要一致。护臂 7 个姿势各不相同，最小 IoU 为 0.999989。以下是首帧数据。引擎提交 4,980 个顶点，覆盖 181,437 个像素，和引擎 CPU 轮廓的 IoU 为 0.999978。相对独立 CLI 参考，640×960 画面中 8 个像素超出容差 8，平均绝对误差 0.119485。引擎使用 CPU 蒙皮，Metal 绘制。此处只选择了 BlackEngine。
 - macOS arm64、Wang 1.1.0、`CWANG=0`、源码 `cf7fc58`。BlackEngine 开发验证重新导入角色、护臂与庭院，执行 98 条地面射线、20 条平台射线和 202 次扫掠。17 帧 CPU 遮挡复核通过，共 40,127 个遮挡像素。独立 Metal 表面回读 75 张轮廓。未验证 Vulkan 运行帧和桌面窗口。
 - macOS arm64、Wang 1.0.11、`CWANG=0`、BlackEngine `v0.4.12-22-g07ac032d`。源码 CLI 生成的 walk GLB 由原生导入程序读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮移动 4,872 / 4,980 个顶点，根路径 0.04 m，净位移 0。首帧程序通过所有权检查，原生编译仍受图形模块中 `Ptr.Resolve` 限制。Unity 2022.3.51f1 无有效许可，未检测到 Unreal。
