@@ -51,6 +51,8 @@ Stroke `gaps` control visibility independently of keyed interpolation. Blank fra
 Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 
+[FBX imports](exchange-import.md#fbx-fbx) resolve binary object references and validate arrays in the asset loader. `--skeletal` returns joints and tracks independently of script evaluation.
+
 [USDA layer resolution](exchange-import.md#static-usda-layers) stays in the asset loader. A script can edit a frozen copy without resolving file dependencies during evaluation.
 
 [Animated arrays](scene-timeline.md#animated-prop-arrays) run after the parent pose is solved. A distribution owns local placements, falloff masks act in stack order, and one shared affine evaluator feeds both the desktop GPU palette and cast samples.

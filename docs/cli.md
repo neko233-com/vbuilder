@@ -943,7 +943,8 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `assets gas FILE [-o NEW.volume.json]` | [Simulate smoke and fire](agent.md#smoke-and-fire) from a recipe or volume descriptor. Export a sampled 3D atlas and verify all pixels. |
 | `assets layers FILE [--order JSON] [--mute JSON] [-o NEW]` | [Compose a static stage](exchange-import.md#static-usda-layers), inspect winning attributes and save a new session, flat USDA or editable script. |
 | `assets capabilities` | Print the ExchangeImport capability matrix for FBX/DAE/USDA/OBJ/STL/PLY/GLB/glTF. |
-| `assets import FILE [--format FMT] [-o NEW.glb]` | Import static ASCII DAE/USDA/FBX (or delegated OBJ/STL/PLY/GLB/glTF), report tier/units/parts/normals/losses; optionally write static GLB. |
+| `assets import FILE [--format FMT] [-o NEW.glb]` | Read static DAE/USDA, ASCII FBX 7.4, binary FBX 7.4/7.5 or delegated OBJ/STL/PLY/GLB/glTF. Report tier, units, parts, normals and losses. Optionally write static GLB. |
+| `assets import hero.fbx --skeletal --json` | Return `vbuilder.fbx.import/1` with joints, weights, UVs and baked tracks for the [supported layout](fbx-skel.md). Incompatible with mesh output. |
 | `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |
 | `geometry holes FILE.json [--fix]` | Validate planar multi-loop face with holes, report outer/hole/net areas and triangulate deterministically. |
 | `geometry retopo DRAFT.json [--reference FILE.vbuilder [--part NAME]] [-o NEW.vbuilder]` | Reopen a surface-snapped retopology draft, build its mesh against a reference scene and optionally write a new `.vbuilder` snapshot. |

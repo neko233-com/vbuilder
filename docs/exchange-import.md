@@ -4,7 +4,7 @@
 
 1. a capability matrix for FBX / DAE / USD plus OBJ / STL / PLY / GLB / glTF;
 2. real static ASCII readers for the text formats emitted by this repository
-   (COLLADA `.dae`, USDA `.usda` and ASCII FBX 7.4 `.fbx`);
+   (COLLADA `.dae`, USDA `.usda` and ASCII 7.4 or binary 7.4/7.5 `.fbx`);
 3. loss/degradation reporting and precise malformed/unsupported errors.
 
 Core.Mesh has no normal layer. Imported normals are therefore returned beside the
@@ -22,6 +22,7 @@ pub fn field_matrix_report() -> json     // alias of field_matrix()
 pub fn read_dae(text: string) -> ImportResult
 pub fn read_usda(text: string) -> ImportResult
 pub fn read_fbx(text: string) -> ImportResult
+pub fn read_fbx_bytes(data: bytes) -> ImportResult
 pub fn import_text(text: string, format: string) -> ImportResult
 pub fn import_file(path: string) -> ImportResult
 ```
@@ -47,7 +48,7 @@ a `formats` array. Every format entry reports `tier`, `static_mesh`, `hierarchy`
 |---|---|---|---|---|---|---|---|---|
 | DAE `.dae` | `static_ascii_subset` | yes | yes | yes (`unit/@meter`) | yes (separate corner layer) | yes (set 0) | diffuse color | no / no / no |
 | USDA `.usda` | `static_ascii_subset` | yes | yes | yes (`metersPerUnit`) | yes (separate corner layer) | yes (`primvars:st`) | `displayColor` | no / no / no |
-| FBX `.fbx` | `static_ascii_subset` | yes (ASCII 7.4) | yes | yes (`UnitScaleFactor`) | yes (separate corner layer) | yes (first layer) | color + metallic + roughness | no / no / no |
+| FBX `.fbx` | `static_ascii_subset` or `static_binary_subset` | ASCII 7.4, binary 7.4/7.5 | yes | yes (`UnitScaleFactor`) | yes (separate corner layer) | yes (first layer) | color + metallic + roughness | no / no / no |
 | OBJ `.obj` | `delegated_to_formats` | yes | names only | no | no | yes | no | no / no / no |
 | STL `.stl` | `delegated_to_formats` | yes | no | no | no | no | no | no / no / no |
 | PLY `.ply` | `delegated_to_formats` | yes | no | no | no | no | no | no / no / no |
@@ -56,7 +57,7 @@ a `formats` array. Every format entry reports `tier`, `static_mesh`, `hierarchy`
 
 OBJ / STL / PLY / GLB use the existing `Formats.read_model` readers; the module adds unit/
 loss metadata and does not pretend those tiers preserve hierarchy, normals or textures.
-Binary FBX, binary USD crates (`.usd`, `.usdc`, `.usdz`) and glTF JSON containers are
+Binary USD crates (`.usd`, `.usdc`, `.usdz`) and glTF JSON containers are
 rejected with `E_EXCHANGE_UNSUPPORTED` rather than guessed.
 
 ## Per-format field matrix (VB-070)
@@ -78,7 +79,7 @@ The report also contains `fields`, `statuses`, `legend`, and per-field `summary`
 
 | Format | topology | normals | uv | skin | animation | textures |
 |---|---|---|---|---|---|---|
-| `fbx` (ASCII 7.4) | retained | retained (corner layer) | retained (set 0) | lost | lost | lost |
+| `fbx` (ASCII 7.4, binary 7.4/7.5) | retained | retained (corner layer) | retained (set 0) | lost | lost | lost |
 | `dae` (COLLADA 1.4/1.5) | retained | retained (corner layer) | retained (first set) | lost | lost | lost |
 | `usd` (`.usda` ASCII) | retained | retained (corner layer) | retained (first set) | lost | lost | lost |
 | `obj` (delegated) | retained | lost | retained | unsupported | unsupported | lost |
@@ -87,7 +88,7 @@ The report also contains `fields`, `statuses`, `legend`, and per-field `summary`
 | `glb` (delegated) | retained (transforms baked) | lost | retained (`TEXCOORD_0`) | lost | lost | lost |
 | `gltf` (JSON container) | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
 
-Notable honest limits: `fbx` is ASCII 7.4 only (binary FBX rejected); `usd` reads `.usda`
+Notable honest limits: static `fbx` skips skin and animation; `usd` reads `.usda`
 only (binary `.usd/.usdc/.usdz` rejected); normals in ASCII readers live in
 `ImportResult.normals` rather than `Core.Mesh`; delegated OBJ/STL/PLY/GLB readers keep only
 their documented static subset; glTF JSON import is not implemented. `tests/subdiv_kernel_exchange.test.wang`
@@ -146,7 +147,11 @@ unterminated metadata/arrays, unsupported prim specifiers (`over` / `class`), mi
 points/face counts/indices, invalid numbers, bad polygon counts or out-of-range indices,
 `upAxis X`, missing prim names.
 
-### ASCII FBX 7.4 `.fbx`
+### FBX `.fbx`
+
+File import and `read_fbx_bytes` recognize ASCII 7.4 and binary 7.4/7.5. The binary reader checks absolute offsets, nested sentinels, property widths, UTF-8 and raw or zlib array lengths. It maps object IDs and references as exact signed integers while preserving animation ticks. The input and decoded static text limits are each 128 MiB, with 48 nesting levels below the root, 300,000 binary nodes and 24 million properties plus array elements in total. The reader stops at the root sentinel and does not authenticate the footer.
+
+For joint and animation data use `assets import hero.fbx --skeletal --json` with the [single-take skeletal subset](fbx-skel.md). The following table and losses refer to the static path.
 
 Readable:
 
@@ -168,8 +173,8 @@ curves/takes), `textures` (Texture/Video objects), `audio`, cameras/lights, `con
 unsupported geometry subtypes, unknown model subtypes, multi-geometry/multi-material models,
 empty mesh models and extra unsupported layers.
 
-Rejected: binary FBX magic, non-ASCII/wrong header, malformed object headers, duplicate
-object ids, unterminated blocks, unsupported FBX version (only 7400), unexpected top-level
+Rejected: malformed binary offsets and arrays, wrong header, malformed object headers, duplicate
+object ids, unterminated blocks, unsupported FBX version, unexpected top-level
 sections, malformed/unknown connection ids, unsupported object kinds, bad array counts,
 malformed vertex/normal/UV data, non-Mesh `Geometry` only fails if no triangle geometry
 remains (otherwise it is reported as dropped), invalid or out-of-range polygon indices,
@@ -198,8 +203,7 @@ of:
 - `E_EXCHANGE_LIMIT` — text/part/vertex/triangle/node limits exceeded
   (128 MiB, 256 parts, 1,000,000 vertices, 2,000,000 triangles, 12,000,000 scalar values, 4096 nodes);
 - `E_EXCHANGE_MALFORMED` — syntax/count/index/reference error;
-- `E_EXCHANGE_UNSUPPORTED` — recognised format outside the readable subset (binary FBX,
-  binary USD, `.gltf`, unsupported version/axis/primitive/object).
+- `E_EXCHANGE_UNSUPPORTED` — recognised format outside the readable subset (binary USD, `.gltf`, unsupported version/axis/primitive/object).
 
 `ImportResult.scene` (`vbuilder.exchange.scene/1`) keeps `format`, `up_axis`,
 `converted_up`, `unit`, `unit_scale`, `parts`, plus `nodes` with `{name, kind, parent,
@@ -213,8 +217,7 @@ parent_name, depth, path, mesh}`, `roots` indices, and format extras (`visual_sc
 - Node transforms are not applied; positions remain in file-derived local coordinates
   (plus unit factor and up-axis conversion).
 - DAE supports `triangles` + `polylist` only (no `polygons`/NURBS/splines); USDA supports
-  tuple point/primvar arrays and the listed mesh attrs; FBX is ASCII 7.4 static only, no
-  binary FBX, no multi-layer primitives beyond the first normal/UV layer.
+  tuple point/primvar arrays and the listed mesh attrs; static FBX imports the first normal and UV layers.
 - Normals live in `ImportResult.normals`, not in `core.Mesh`; exporting the imported
   Core.Mesh parts through existing writers recomputes face normals rather than consuming
   this layer.
@@ -227,7 +230,7 @@ The assets CLI wires this module under `vbuilder assets`:
 
 ```powershell
 vbuilder-cli assets capabilities [--json]
-vbuilder-cli assets import FILE [--format fbx|dae|usda|obj|stl|ply|glb|gltf] [--mesh-out NEW.glb|-o NEW.glb] [--json]
+vbuilder-cli assets import FILE [--format fbx|dae|usda|obj|stl|ply|glb|gltf] [--skeletal | --mesh-out NEW.glb|-o NEW.glb] [--json]
 ```
 
 `assets capabilities` returns the `vbuilder.exchange.capabilities/1` matrix plus `ok`/`errors`.

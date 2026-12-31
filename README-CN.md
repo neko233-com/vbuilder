@@ -76,6 +76,7 @@
 | 场景合成 | [调整静态 USDA 子层顺序或静音](docs/exchange-import.md#static-usda-layers)，另存分层会话或可编辑网格。 |
 | 道具摆放 | [复用道具网格](docs/scene-timeline.md#shared-prop-assets)，制作[动态阵列](docs/scene-timeline.md#animated-prop-arrays)，也可让角色交接手持物件。 |
 | 实例联动 | [十二颗时标珠](examples/characters/star-orbit.timeline.json)共用一个网格，通过[场景属性](docs/scene-timeline.md#field-driven-props)控制波浪起伏。 |
+| FBX 导入 | `assets import hero.fbx --skeletal --json` 读取 ASCII 7.4 或二进制 7.4/7.5 的[单动作骨骼子集](docs/fbx-skel.md)。省略 `--skeletal` 可读取静态几何和损失报告。 |
 | 动画交付 | [导出角色组](docs/scene-timeline.md#cast-export)生成 GLB 和共享时间轴。BVH 和[骨骼 FBX](docs/fbx-skel.md) 同样支持[有理帧率](docs/timeline.md)。 |
 | 关卡地编 | 可用 `feet(6)+inches(8)` [混合输入英尺与英寸](docs/spec.md#2-files-units-and-coordinates)。用 `vbuilder --workspace level` 打开[带 175 cm 角色的房间](docs/game-assets.md#level-layout)，放置[嵌套建筑模块](docs/game-assets.md#nested-modules)和[成套厨房](docs/game-assets.md#fitted-interiors)，检查[门、楼梯和出生点之间的最短路线](docs/game-assets.md#walk-paths)。 |
 | 搭建拱廊 | [子午庭](examples/levels/meridian.json)用[模块化拱门和栏杆](docs/game-assets.md#arcade-construction)连接双楼梯和露台。 |

@@ -1,0 +1,211 @@
+// Bounded binary FBX 7.4/7.5 reader. Share the semantic validators with
+// the text readers. No untrusted strings are emitted as structural tokens.
+import Binary;
+import BinaryFloat;
+import Utf8;
+import Zlib;
+
+pub class Document { version:int32; text:string; error:string; code:string; }
+
+pub fn matches(data:bytes) -> bool {
+    const magic="Kaydara FBX Binary".AsBytes();
+    if (data.Len()<magic.Len()) { return false; }
+    for i in 0..magic.Len() { if (data[i]!=magic[i]) { return false; } }
+    return true;
+}
+
+fn failure(code:string,why:string) -> Document {
+    return new Document {version:0,text:"",error:"fbx: "+why,code:code};
+}
+
+class Reader {
+    data:bytes; pos:int32; width:int32; version:int32;
+    error:string; code:string; nodes:int32; remaining:int32; values:int32;
+    ids:Map<string,int32>; next:int32;
+    chunks:List<string>; tokens:List<string>;
+
+    fn fail(why:string) { if (self.error=="") { self.error=why+" at byte "+ToString(self.pos); } }
+    fn limit() { self.code="E_EXCHANGE_LIMIT"; self.fail("binary FBX budget exceeded"); }
+    fn put(s:string) {
+        self.remaining-=s.AsBytes().Len();
+        if (self.remaining<0) { self.limit(); return; }
+        self.tokens.Push(s);
+        if (self.tokens.Len()>=1024) { self.chunks.Push(self.tokens.Join("")); self.tokens=List.New(); }
+    }
+    // All legal offsets and counts fit signed int32 under the input budget.
+    // Check high bits before narrowing, including 7.5 unsigned 64-bit offsets.
+    fn size(n:int32) -> int32 {
+        const v=Binary.read_signed_le(self.data,self.pos,n);
+        self.pos+=n;
+        if (v<0 || v>2147483647) { self.limit(); return 0; }
+        return v as int32;
+    }
+    fn zeros(p:int32,end:int32) -> bool {
+        for i in p..end { if (self.data[i]!=0) { return false; } }
+        return true;
+    }
+    fn quoted(n:int32) {
+        if (n>65536) { self.limit(); return; }
+        const b=self.data.Slice(self.pos,self.pos+n);
+        self.pos+=n;
+        var sep = -1;
+        var i=0;
+        while (i<n) {
+            if (b[i]==0 && i+1<n && b[i+1]==1 && sep<0) { sep=i; i+=2; continue; }
+            if (b[i]<32 && b[i]!=9 && b[i]!=10 && b[i]!=13) { self.fail("invalid control byte in FBX string"); return; }
+            i+=1;
+        }
+        if (!Utf8.valid(b)) { self.fail("invalid UTF-8"); return; }
+        var s="";
+        if (sep<0) { s=b.AsString(); }
+        else { s=b.Slice(sep+2,n).AsString()+"::"+b.Slice(0,sep).AsString(); }
+        self.put("\""+s.Replace("\\","\\\\").Replace("\"","\\\"").Replace("\r","\\r").Replace("\n","\\n").Replace("\t","\\t")+"\"");
+    }
+    fn number(b:bytes,p:int32,n:int32,real:bool,id:bool) {
+        if (real) {
+            var x=0.0;
+            if (n==4) { x=BinaryFloat.read_float32_le(b,p) as float64; }
+            else { x=BinaryFloat.read_float64_le(b,p); }
+            if (x!=x || x>1e300 || x< -1e300) { self.fail("invalid floating point value"); return; }
+            self.put(ToString(x)); return;
+        }
+        const v=Binary.read_signed_le(b,p,n);
+        const key=ToString(v);
+        if (!id || v==0) { self.put(key); return; }
+        // Keep references exact even above 2^53. Never remap animation ticks.
+        if (!self.ids.Has(key)) { self.ids.Set(key,self.next); self.next+=1; }
+        self.put(ToString(self.ids.Get(key)));
+    }
+    fn array_values(b:bytes,start:int32,n:int32,count:int32,real:bool) {
+        self.put("*"+ToString(count)+r#" {"#+"\na: ");
+        for i in 0..count {
+            if (i>0) { self.put(","); }
+            self.number(b,start+i*n,n,real,false);
+            if (self.error!="") { return; }
+        }
+        self.put("\n"+r#"}"#);
+    }
+    fn array_prop(end:int32,tag:int32) {
+        if (end-self.pos<12) { self.fail("truncated array header"); return; }
+        const count=self.size(4); const enc=self.size(4); const size=self.size(4);
+        if (self.error!="") { return; }
+        if (count>12000000 || count>self.values) { self.limit(); return; }
+        self.values-=count;
+        if (size>end-self.pos) { self.fail("array overrun"); return; }
+        var n=1;
+        if (tag==100 || tag==108) { n=8; }
+        if (tag==102 || tag==105) { n=4; }
+        const real=tag==100 || tag==102;
+        const expected=count*n;
+        if (enc==0) {
+            if (size!=expected) { self.fail("raw array length mismatch"); return; }
+            self.array_values(self.data,self.pos,n,count,real);
+        } else if (enc==1) {
+            const dec=Zlib.decode_window(self.data,self.pos,size,size,expected,2000000000);
+            if (!dec.ok || dec.data.Len()!=expected) { self.fail("invalid compressed array "+dec.code); return; }
+            self.array_values(dec.data,0,n,count,real);
+        } else { self.fail("unknown array encoding"); return; }
+        self.pos+=size;
+    }
+    fn prop(end:int32,id:bool,single:bool) {
+        if (self.pos>=end) { self.fail("missing property"); return; }
+        const tag=self.data[self.pos] as int32; self.pos+=1;
+        if (id && tag!=76 && tag!=73) { self.fail("non-integral object id"); return; }
+        if (tag==83 || tag==82) {
+            if (end-self.pos<4) { self.fail("missing string length"); return; }
+            const len=self.size(4);
+            if (len>end-self.pos) { self.fail("string overrun"); return; }
+            if (tag==83) { self.quoted(len); }
+            else { self.pos+=len; self.put("\"\""); } // raw blob, e.g. embedded Video.Content
+            return;
+        }
+        if (tag==100 || tag==102 || tag==105 || tag==108 || tag==98 || tag==99) {
+            if (!single) { self.fail("expected standalone array"); return; }
+            self.array_prop(end,tag); return;
+        }
+        var n=0;
+        if (tag==67 || tag==66) { n=1; }
+        if (tag==89) { n=2; }
+        if (tag==73 || tag==70) { n=4; }
+        if (tag==76 || tag==68) { n=8; }
+        if (n==0 || n>end-self.pos) { self.fail("unsupported or truncated property"); return; }
+        self.number(self.data,self.pos,n,tag==70 || tag==68,id);
+        self.pos+=n;
+    }
+    fn node(bound:int32,depth:int32,parent:string) {
+        self.nodes+=1;
+        if (depth>48 || self.nodes>300000) { self.limit(); return; }
+        const head=3*self.width+1;
+        if (bound-self.pos<head) { self.fail("truncated node"); return; }
+        const end=self.size(self.width); const props=self.size(self.width); const size=self.size(self.width);
+        const len=self.data[self.pos] as int32; self.pos+=1;
+        if (self.error!="") { return; }
+        if (end>bound || len==0 || end-self.pos<len || size>end-self.pos-len || props>size) { self.fail("invalid node bounds"); return; }
+        if (props>65536 || props>self.values) { self.limit(); return; }
+        self.values-=props;
+        for i in self.pos..self.pos+len {
+            const c=self.data[i] as int32;
+            if (!(c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==95 || c==45)) { self.fail("invalid node name"); return; }
+        }
+        const name=self.data.Slice(self.pos,self.pos+len).AsString();
+        self.pos+=len;
+        const stop=self.pos+size;
+        const meta=depth==0 && (name=="FileId" || name=="CreationTime" || name=="Creator");
+        if (meta && stop!=end) { self.fail("unexpected metadata children"); return; }
+        if (meta) { self.put("; "); }
+        self.put(name+": ");
+        for i in 0..props {
+            if (i>0) { self.put(", "); }
+            const id=(depth==1 && parent=="Objects" && i==0) ||
+                (parent=="Connections" && name=="C" && (i==1 || i==2)) ||
+                (parent=="PoseNode" && name=="Node" && i==0);
+            self.prop(stop,id,props==1 && end==stop);
+            if (self.error!="") { return; }
+        }
+        if (self.pos!=stop) { self.fail("property block length mismatch"); return; }
+        if (stop<end || depth==0 && !meta || depth==1 && parent=="Objects") {
+            self.put(r#" {"#+"\n");
+            if (stop<end) {
+                if (end-stop<head || !self.zeros(end-head,end)) { self.fail("invalid child sentinel"); return; }
+                while (self.pos<end-head && self.error=="") { self.node(end-head,depth+1,name); }
+                if (self.error!="") { return; }
+                self.pos=end;
+            }
+            self.put(r#"}"#);
+        }
+        self.put("\n");
+    }
+    fn run() -> Document {
+        const head=3*self.width+1;
+        if (self.version==7400) { self.put("; FBX 7.4.0 binary\n"); }
+        else { self.put("; FBX 7.5.0 binary\n"); }
+        while (self.error=="") {
+            if (self.data.Len()-self.pos<head) { self.fail("missing root sentinel"); break; }
+            if (self.zeros(self.pos,self.pos+head)) {
+                self.chunks.Push(self.tokens.Join(""));
+                return new Document {version:self.version,text:self.chunks.Join(""),error:"",code:""};
+            }
+            self.node(self.data.Len(),0,"");
+        }
+        return failure(self.code,self.error);
+    }
+}
+
+pub fn decode(data:bytes,max_text:int32) -> Document {
+    if (data.Len()>134217728 || max_text<1 || max_text>134217728) { return failure("E_EXCHANGE_LIMIT","input budget exceeded"); }
+    if (!matches(data)) {
+        if (data.Len()>max_text) { return failure("E_EXCHANGE_LIMIT","text budget exceeded"); }
+        if (!Utf8.valid(data)) { return failure("E_EXCHANGE_MALFORMED","invalid UTF-8 text"); }
+        return new Document {version:0,text:data.AsString(),error:"",code:""};
+    }
+    if (data.Len()<27 || data[18]!=32 || data[19]!=32 || data[20]!=0 || data[21]!=26 || data[22]!=0) {
+        return failure("E_EXCHANGE_MALFORMED","invalid binary header");
+    }
+    const version=Binary.read_le(data,23,4) as int32;
+    if (version!=7400 && version!=7500) { return failure("E_EXCHANGE_UNSUPPORTED","unsupported binary version "+ToString(version)); }
+    var width=4;
+    if (version==7500) { width=8; }
+    const r=new Reader {data:data,pos:27,width:width,version:version,error:"",code:"E_EXCHANGE_MALFORMED",nodes:0,
+        remaining:max_text,values:24000000,ids:Map.New(),next:1,chunks:List.New(),tokens:List.New()};
+    return r.run();
+}
