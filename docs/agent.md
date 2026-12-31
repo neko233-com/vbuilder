@@ -833,7 +833,7 @@ Only ancestors of the output run. The `stages` array reports each executed node,
 ## Material graph editing
 
 Run `agent graph examples/lacquer.material.json --json` to inspect a graph up to 1 MiB.
-To replace the [reflection network](material-graph.md#closure), pass `{"ops":[{"op":"closure","program":{"schema":"vbuilder.closure/1","nodes":[{"id":"diffuse","op":"base"}]}}]}`. Set `program` to `null` to restore GGX. `result.closure_probes` samples linear `pi_brdf` for a coaxial camera and light at cosines 1, 0.5 and 0.1.
+To replace the [reflection network](material-graph.md#closure), pass `{"ops":[{"op":"closure","program":{"schema":"vbuilder.closure/1","nodes":[{"id":"diffuse","op":"base"}]}}]}`. Set `program` to `null` to restore GGX. `result.closure_probes` samples linear `pi_brdf` for a coaxial camera and light at cosines 1, 0.5 and 0.1. Set `closure.transmission` to a node ID to see per-interface `transmittance` at the same angles. The [visor](../examples/visor.material.json) supplies both outputs and a positive glass fraction.
 The response contains `revision_sha256` and a `vbuilder.material-edit/1` result
 with the editable `graph`, sampled `outputs` and a `compiled` node summary.
 Pass `--plan edits.json` to preview up to 64 ordered edits. MCP accepts

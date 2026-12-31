@@ -389,7 +389,7 @@ For a director's view use `--shot-camera` in place of free-view options. Verify 
 Audit a whole take with [visibility ranges](../../docs/agent.md#visibility-over-time) at reduced resolution. Inspect the worst frame again at delivery resolution. The maximum occluded fraction excludes empty isolated masks, so always read `invisible_frames` as well.
 
 Use `agent graph FILE.material.json --json` to inspect a [shared material](../../docs/agent.md#material-graph-editing). Preview `--plan` edits, keep the editable graph and pin the source digest when saving to a new file. Use `material.bake_pbr` for GLB factors and `agent texture` on UV-mapped parts for PNGs.
-For angle-dependent fabric, inspect `agent graph examples/velvet.material.json --json`, check `result.closure_probes`, then render the graph with `agent look` on `device: auto`. Keep the source graph alongside any PBR bake. Custom reflection runs only during Look rendering.
+For angle-dependent fabric, inspect `agent graph examples/velvet.material.json --json`, check `result.closure_probes`, then render the graph with `agent look` on `device: auto`. Keep the source graph alongside any PBR bake. For glass, use `examples/visor.material.json`, check `transmittance` and set positive transmission in the graph or look. Custom reflection and transmission run during Look rendering.
 
 For [layered clothing](../../docs/agent.md#mesh-cloth), add peers to `cloth.bake.settings.layers`. Use part-local pins and maps. Check `coupled` before rebaking, clearing or detaching any member. These operations affect the entire set.
 
