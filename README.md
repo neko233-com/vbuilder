@@ -1,5 +1,7 @@
 # vbuilder
 
+[Wanxi](examples/characters/wanxi/README.md) is an editable game character with three outfits, twelve expressions and a BlackEngine playback test. The character assets carry a separate [noncommercial license](examples/characters/wanxi/LICENSE.md).
+
 Combine PBR with [per-part stylization](docs/cli.md#cel-preview-without-changing-an-export) in one rig. `material("steel", npr_style="ink")` keeps the metal surface and selects hatching for Cel. Other styles include `cel`, `flat` and `halftone`.
 
 Build [stepped panels and machined bezels](docs/cli.md) with `panel_profile` and `ring_profile`. Both include UVs.

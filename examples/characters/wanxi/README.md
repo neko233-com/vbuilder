@@ -38,3 +38,19 @@ try {
 ```
 
 打开输出目录的 patrol、storm 或 workshop 对应的 .vproject。工程时间线默认是呼吸待机。多动作 GLB 由本配方从同一几何和绑定烘焙。换装按整套模型切换。每个 GLB 含 idle、walk、run、sprint、reverse、crouch、jump、land、turn_left、turn_right 和十二个 face_ 动作。移动循环以原地步态为主，实际位移由宿主控制。表情动作直接切换，避免在收纳位置间做缓慢交叉淡化。当前样件未合并材质批次，尚需在目标场景评估性能。
+
+## 运动、换装与布料
+
+三套装束保持相同的 37 关节顺序。日巡和夜潮把 `# @bind hips left_hem right_hem front` 用于前裙褶、衬里、斜带和腰包。权重由顶点高度与前后位置决定，中心线混合两侧。屈髋时左右裙摆独立抬升。修造装的裤腿直接跟随腿骨。新增衣装时，从最接近的替换段开始，保留头部边界与骨名，更新 character.json 和 bake.wang 的衣装列表，给下方测试添加对应样本。
+
+在上面的构建命令之后执行以下命令。可通过 `-EngineRoot` 指向其他 BlackEngine 检出目录。已验证的引擎提交为 `771a46de5ae3d55c925fabb81dc858673bd46d73`。脚本在 build 下创建隔离目录，输出每套装束的 JSON、帧图、工具版本和源文件摘要。
+
+```powershell
+& ./scripts/test-wanxi.ps1 -Character $out -EngineRoot ../BlackEngine
+```
+
+[运行示例](../../../integration/WanxiRuntime.wang) 使用 BlackEngine 的 SkeletalAnimator、SkinPose 和 Water。示例在 60 Hz 下按有符号速度、转向、接地和蹲伏输入选择动作，步态之间用 6 个时钟步混合。跑步时额外取样表情，把十二个面部关节的局部变换叠到稳定步态，检查脚的位置不受影响。表情的触发、台词和建议时长可查 expressions.json。此处的状态选择由示例实现。尚未覆盖完整 ALS 的八向移动、地形锁足、翻越或联网预测。
+
+日巡与夜潮的 `left_stkg` 和 `right_stkg` 接收水滴。引擎记录碰撞，示例把接触投到 2.8 cm 内的衣料顶点，分三级改变明度和粗糙度。湿痕跟随蒙皮移动，240 步后消退。修造装作为无该材质的对照。GLB 自身包含原始材质，动态湿痕和表情叠加由宿主执行。此测试没有运行 AnimGirl 的专用着色器，也没有验证织物透射和各向异性纤维光泽。
+
+测试使用 BlackEngine CPU 骨骼求值与顶点取样，交给 vbuilder 计算着色器绘制，遇到软件光栅回退会失败。它只覆盖两个组件的交接。完整游戏场景、桌面窗口与目标设备帧率仍需另测。

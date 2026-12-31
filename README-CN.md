@@ -1,5 +1,7 @@
 # vbuilder
 
+[万汐](examples/characters/wanxi/README.md) 提供可编辑角色、三套换装、十二种表情和 BlackEngine 动作验证。角色素材按[署名、非商用许可](examples/characters/wanxi/LICENSE.md)单独提供。
+
 用 `panel_profile` 和 `ring_profile` 建立带倒角、沉槽与通孔的[分层外壳和金属环](docs/cli.md)，两者都生成 UV。
 
 运行 `vbuilder-cli delivery surfaces MODEL.glb --json`，从交付文件提取 [BlackEngine-PBR 材质与图元绑定](docs/delivery.md#blackengine-材质交接)。
