@@ -73,7 +73,7 @@ For a limb or hollow cuff, use `agent apply` with `"method":"limb"` on a single 
 
 **[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check `detail.set`, `detail.excluded` and `detail.samples` before writing a new project.
 
-Use `--look examples/twilight.look.json` for an ordered shader grade with warm highlights and cool shadows. Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade to the beauty pass. The result reports `lut_sha256`.
+To convert linear Rec.709 into ACEScg use `--look examples/aces-linear.look.json --ocio examples/aces-linear.ocio`. See [OCIO profiles](agent.md#ocio-profiles). Use `--look examples/twilight.look.json` for an ordered shader grade with warm highlights and cool shadows. Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade to the beauty pass. The result reports `lut_sha256`.
 
 Use [Send to Unreal](delivery.md#send-to-unreal) for a local editor transfer. `-ValidateOnly` checks a staged FBX without contacting Unreal.
 
@@ -158,7 +158,7 @@ agent probe FILE --rig JSON
 agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
 agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
 agent devices --json  # CPU availability, compatible GPU adapters and preferred index
-agent look FILE --look FILE.json [--lut FILE.cube] (--dry-run | -o NEW.png)
+agent look FILE --look FILE.json [--lut FILE.cube] [--ocio FILE.ocio] (--dry-run | -o NEW.png)
 # In the look JSON, set frame_fill to 0.91 to centre the silhouette with a 9% total margin on its limiting axis.
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
 agent export-uv|export-static FILE [--part NAME | --parts JSON] [--paint-size N] -o NEW.glb

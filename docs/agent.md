@@ -951,3 +951,15 @@ Use 32–1024 pixels per side and up to 4 Mi texels across painted parts. Use di
 A tiled part shares one square atlas across the smallest whole-tile rectangle that contains its UVs. The side length applies to the whole rectangle, so widely spaced tiles reduce detail. Faces may cross tile boundaries. Bilinear sampling can blend neighbouring tiles at a shared edge. The GLB retains authored UV0 and lightmap UV1 if present. Each painted texture selects a separate normalized UV set with `texCoord` for tiled parts. Check that the target importer reads this channel, especially UV2 on lightmapped props.
 
 Check the result with `agent viewport` on the same project or a linked shot. Use `--viewport-pbr examples/characters/noon.dial.viewport.json`, or pass `viewport_pbr:{"paint_size":256}` to MCP. This requires GPU compute and at least one painted part. Check `viewport_gpu.paint_parts` and `paint_triangles` separately from visible pixels. Masked texels expose geometry behind them. Transparent blends use the studio background. The shader approximates direct material lighting, and the optional reflection and irradiance passes still use part-level material factors.
+
+## OCIO profiles
+
+In Render, choose **Load grade** and [aces-linear.look.json](../examples/aces-linear.look.json), then supply [aces-linear.ocio](../examples/aces-linear.ocio). **Save look** embeds the profile. The matching CLI command is
+
+```powershell
+& $cli agent look examples/bracket.vbuilder --look examples/aces-linear.look.json --ocio examples/aces-linear.ocio --dry-run --json
+```
+
+A stage names `src` and `dst` exactly. An optional lowercase `sha256` pins the UTF-8 configuration text. For MCP use the embedded `config` field. Limit the profile to 512 KiB. When targeting a display space like sRGB, set both `view_transform` and `display` to `linear` to avoid a second display transfer. PNG output remains eight-bit.
+
+The importer reads the indented OCIO v2 block format used by Blender, with inline transform properties. It resolves scene spaces and display spaces connected by the default view, group children, named color space references, RGB matrices with offsets, exponent and exponent-with-linear curves, and the ACEScg-to-AP0 and Bradford AP0-to-XYZ-D65 builtins. Routes may expand to eight nested references and at most 16 total compositor stages. Aliases, roles as space names, external resources, alpha mixing, custom negative styles and arbitrary YAML constructs are outside the supported subset. A referenced file transform requires a different route. Independent `.cube` grading remains available after display conversion.

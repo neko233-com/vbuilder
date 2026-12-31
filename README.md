@@ -119,7 +119,7 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 
-Use **Load grade** in Render for [custom compositor nodes](examples/twilight.look.json). Load a [3D display LUT](docs/agent.md#look-and-brush) in Render or pass `--lut examples/visor-grade.cube` to `agent look` for a repeatable grade across characters and levels.
+Use **Load grade** in Render for [custom compositor nodes](examples/twilight.look.json) or a [named OCIO conversion](docs/agent.md#ocio-profiles). Load a [3D display LUT](docs/agent.md#look-and-brush) in Render or pass `--lut examples/visor-grade.cube` to `agent look` for a repeatable grade across characters and levels.
 
 Use [Branch loops](docs/agent.md#solid-remesh) to refine a connected body and its limbs in one cage. Choose [Limb loops](docs/agent.md#solid-remesh) for continuous elbow or knee rings, or for a hollow cuff with separate inner and outer UVs. Use [Quad flow](docs/agent.md#solid-remesh) in Sculpt or mark elbow and knee regions in an Agent plan to guide pole placement before skinning.
 

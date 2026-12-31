@@ -1,0 +1,273 @@
+// Bounded OCIO v2 scene and display color-space transforms. Read only the
+// selected paths, never resolve files, environment strings or executable code.
+import "Core.wang" as C;
+import "EditJson.wang" as J;
+import "JsonGuard.wang" as Guard;
+import "FsUtil.wang" as Files;
+
+fn after(s:string,n:int32) -> string { return s.Substr(n,s.Len()-n).Trim(); }
+fn scalar(s:string) -> string {
+    const t=s.Trim();
+    if (t.Len()>=2 && ((t.StartsWith("\"") && t.EndsWith("\"")) || (t.StartsWith("'") && t.EndsWith("'")))) {
+        return t.Substr(1,t.Len()-2);
+    }
+    return t;
+}
+fn fields(line:string) -> json {
+    const start=line.IndexOf(r#"{"#);
+    if (start<0 || !line.EndsWith(r#"}"#)) { return Json.Null(); }
+    const s=line.Substr(start+1,line.Len()-start-2)+",";
+    const out=Json.Object(); var at=0; var level=0;
+    for i in 0..s.Len() {
+        const ch=s.Substr(i,1);
+        if (ch=="[") { level+=1; }
+        if (ch=="]") { level-=1; }
+        if (level<0 || level>1) { return Json.Null(); }
+        if (ch!="," || level==1) { continue; }
+        const item=s.Substr(at,i-at).Trim(); at=i+1;
+        const mid=item.IndexOf(":"); if (mid<1) { return Json.Null(); }
+        const key=item.Substr(0,mid).Trim();
+        if (!J.label(key) || key.Contains(".") || Json.Has(out,key)) { return Json.Null(); }
+        const value=after(item,mid+1);
+        if (key=="matrix" || key=="offset" || key=="gamma" || key=="value") {
+            if (!Guard.valid(value)) { return Json.Null(); }
+            Json.Set(out,key,Json.Parse(value));
+        } else { Json.Set(out,key,Json.FromString(scalar(value))); }
+    }
+    if (level!=0) { return Json.Null(); }
+    return out;
+}
+pub class Step {
+    curve:bool; reverse:bool; a:C.V3; b:C.V3; c:C.V3; offset:C.V3;
+    fn apply(p:C.V3) -> C.V3 { return C.v3(C.vDot(self.a,p),C.vDot(self.b,p),C.vDot(self.c,p)); }
+    fn invert() -> bool {
+        const u=C.vCross(self.b,self.c); const v=C.vCross(self.c,self.a); const w=C.vCross(self.a,self.b);
+        const det=C.vDot(self.a,u); if (Math.Abs(det)<1e-12) { return false; }
+        self.a=C.vMul(C.v3(u.x,v.x,w.x),1/det);
+        self.b=C.vMul(C.v3(u.y,v.y,w.y),1/det);
+        self.c=C.vMul(C.v3(u.z,v.z,w.z),1/det);
+        self.offset=C.vMul(self.apply(self.offset),-1);
+        return true;
+    }
+}
+fn identity() -> Step {
+    return new Step {curve:false,reverse:false,a:C.v3(1,0,0),b:C.v3(0,1,0),c:C.v3(0,0,1),offset:C.v3(0,0,0)};
+}
+fn matrix(a:C.V3,b:C.V3,c:C.V3) -> Step {
+    const s=identity(); s.a=C.vMul(a,1); s.b=C.vMul(b,1); s.c=C.vMul(c,1); return s;
+}
+fn triple(arr:json,i:int32) -> C.V3 {
+    return C.v3(Json.AsF64(J.row(arr,i)),Json.AsF64(J.row(arr,i+1)),Json.AsF64(J.row(arr,i+2)));
+}
+fn vec(v:json,alpha:float64) -> C.V3 {
+    if (J.number(v)) { const x=Json.AsF64(v); return C.v3(x,x,x); }
+    if (J.vector(v,4) && Json.AsF64(J.row(v,3))==alpha) { return triple(v,0); }
+    return C.v3(-1,-1,-1);
+}
+fn slope(g:float64,o:float64) -> float64 {
+    if (!(g>=0.01 && g<=100 && o>=0 && o<=1)) { return -1; }
+    if (o==0) { return 0; }
+    if (g<=1 || g>10 || o>g-1) { return -1; }
+    const t=o/(g-1); return Math.Pow((t+o)/(1+o),g)/t;
+}
+// ACES AP0 to CIE XYZ D65 via Bradford adaptation. The matrices below
+// use AP0 and AP1 primaries and ACES white, independently of the display.
+fn builtin(style:string) -> Step {
+    if (style=="ACEScg_to_ACES2065-1") {
+        return matrix(C.v3(0.6954522414,0.1406786965,0.1638690622),
+            C.v3(0.0447945634,0.8596711185,0.0955343182),C.v3(-0.0055258826,0.0040252103,1.0015006723));
+    }
+    const ap0=matrix(C.v3(0.9525523959,0,0.0000936786),C.v3(0.3439664498,0.7281660966,-0.0721325464),C.v3(0,0,1.0088251844));
+    const bfd=matrix(C.v3(0.8951,0.2664,-0.1614),C.v3(-0.7502,1.7135,0.0367),C.v3(0.0389,-0.0685,1.0296));
+    const source=bfd.apply(ap0.apply(C.v3(1,1,1))); const target=bfd.apply(C.v3(0.9504559271,1,1.0890577508));
+    const unadapt=matrix(bfd.a,bfd.b,bfd.c); unadapt.invert();
+    const columns:List<C.V3> = List.New();
+    for i in 0..3 {
+        const p=C.v3(0,0,0); if (i==0) { p.x=1; } else if (i==1) { p.y=1; } else { p.z=1; }
+        const l=bfd.apply(ap0.apply(p));
+        columns.Push(unadapt.apply(C.v3(l.x*target.x/source.x,l.y*target.y/source.y,l.z*target.z/source.z)));
+    }
+    const x=columns.Get(0); const y=columns.Get(1); const z=columns.Get(2);
+    return matrix(C.v3(x.x,y.x,z.x),C.v3(x.y,y.y,z.y),C.v3(x.z,y.z,z.z));
+}
+class Space {
+    name:string; display:bool; view:bool; seen_to:bool; seen_from:bool; to:List<string>; from:List<string>; error:string;
+}
+fn space() -> Space { return new Space {name:"",display:false,view:false,seen_to:false,seen_from:false,to:List.New(),from:List.New(),error:""}; }
+
+pub class Profile {
+    steps:List<Step>; error:string; private spaces:List<Space>; private default_view:string; private visits:int32;
+    fn index(text:string) -> string {
+        if (text.Len()<1 || text.Len()>524288) { return "expected an OCIO profile up to 512 KiB"; }
+        const lines=text.Split("\n"); if (lines.Len()>12000) { return "too many OCIO lines"; }
+        var block=""; var active=false; var group=0; var version=false;
+        for i in 0..lines.Len() {
+            const line=lines.Get(i); if (line.Len()>8192 || line.Contains("\t")) { return "invalid OCIO line"; }
+            const s=line.Split("#").Get(0).Trim(); if (s=="") { continue; }
+            if (!line.StartsWith(" ")) {
+                active=false; block="";
+                if (s.StartsWith("ocio_profile_version:")) {
+                    const v=after(s,21); if (version || (v!="2" && !v.StartsWith("2."))) { return "expected OCIO version 2"; }
+                    version=true;
+                }
+                if (s.StartsWith("default_view_transform:")) { self.default_view=scalar(after(s,23)); }
+                if (s=="colorspaces:" || s=="display_colorspaces:" || s=="view_transforms:") { block=s; }
+                continue;
+            }
+            if (block=="") { continue; }
+            if (line.StartsWith("  - ")) {
+                const entry=space(); entry.display=block=="display_colorspaces:"; entry.view=block=="view_transforms:";
+                active=true; group=0;
+                if (s!="- !<ColorSpace>" && s!="- !<ViewTransform>") { entry.error="unsupported OCIO space header"; }
+                self.spaces.Push(entry); if (self.spaces.Len()>512) { return "too many OCIO spaces"; }
+                continue;
+            }
+            if (!active) { continue; }
+            const current=self.spaces.Last();
+            if (line.StartsWith("    ") && !line.StartsWith("     ")) {
+                group=0;
+                if (s.StartsWith("name:")) { current.name=scalar(after(s,5)); }
+                if (s.StartsWith("to_reference:") || s.StartsWith("from_reference:") ||
+                    s.StartsWith("to_scene_reference:") || s.StartsWith("from_scene_reference:") ||
+                    s.StartsWith("to_display_reference:") || s.StartsWith("from_display_reference:")) {
+                    const transform=after(s,s.IndexOf(":")+1);
+                    if (s.StartsWith("to_")) {
+                        if (current.seen_to) { current.error="duplicate OCIO transform"; }
+                        current.seen_to=true; group=1;
+                    } else {
+                        if (current.seen_from) { current.error="duplicate OCIO transform"; }
+                        current.seen_from=true; group=2;
+                    }
+                    if (transform=="!<GroupTransform>") { continue; }
+                    if (group==1) { current.to.Push(transform); } else { current.from.Push(transform); }
+                    group=0;
+                }
+            } else if (s.Contains("_reference:") || s.StartsWith("from_") || s.StartsWith("to_")) {
+                current.error="unsupported OCIO nesting";
+            } else if (group!=0) {
+                if (s=="children:") { continue; }
+                if (!s.StartsWith("- !<")) { current.error="unsupported OCIO group"; continue; }
+                if (group==1) { current.to.Push(after(s,2)); } else { current.from.Push(after(s,2)); }
+            }
+        }
+        if (!version) { return "missing OCIO version"; }
+        return "";
+    }
+    fn transform(line:string,reverse:bool,depth:int32) -> string {
+        const obj=fields(line);
+        if (Json.Type(obj)!="object") { return "unsupported inline OCIO transform"; }
+        var inv=reverse;
+        if (Json.Has(obj,"direction")) {
+            const way=J.text(obj,"direction");
+            if (way=="inverse") { inv=!inv; } else if (way!="forward") { return "invalid OCIO direction"; }
+        }
+        var step=identity();
+        if (line.StartsWith("!<MatrixTransform>")) {
+            if (J.fields(obj,"matrix offset direction")!="") { return "unsupported matrix property"; }
+            if (Json.Has(obj,"matrix")) {
+                const values=Json.Get(obj,"matrix");
+                if (!J.vector(values,16)) { return "expected 4x4 matrix"; }
+                for k in [3,7,11,12,13,14] { if (Json.AsF64(J.row(values,k))!=0) { return "OCIO alpha mixing unsupported"; } }
+                if (Json.AsF64(J.row(values,15))!=1) { return "expected alpha identity"; }
+                step=matrix(triple(values,0),triple(values,4),triple(values,8));
+            }
+            if (Json.Has(obj,"offset")) {
+                const offset=Json.Get(obj,"offset");
+                if (!J.vector(offset,4) || Json.AsF64(J.row(offset,3))!=0) { return "invalid OCIO offset"; }
+                step.offset=triple(offset,0);
+            }
+        } else if (line.StartsWith("!<BuiltinTransform>")) {
+            const style=J.text(obj,"style");
+            if (J.fields(obj,"style direction")!="" || (style!="ACEScg_to_ACES2065-1" && style!="UTILITY - ACES-AP0_to_CIE-XYZ-D65_BFD")) {
+                return "unsupported OCIO builtin "+style;
+            }
+            step=builtin(style);
+        } else if (line.StartsWith("!<ExponentTransform>") || line.StartsWith("!<ExponentWithLinearTransform>")) {
+            step.curve=true; step.reverse=inv;
+            if (line.StartsWith("!<ExponentTransform>")) {
+                if (J.fields(obj,"value direction")!="") { return "unsupported exponent property"; }
+                step.a=vec(Json.Get(obj,"value"),1); step.b=C.v3(0,0,0);
+            } else {
+                if (J.fields(obj,"gamma offset direction")!="") { return "unsupported transfer curve"; }
+                step.a=vec(Json.Get(obj,"gamma"),1); step.b=vec(Json.Get(obj,"offset"),0);
+            }
+            const g=step.a; const o=step.b;
+            step.c=C.v3(slope(g.x,o.x),slope(g.y,o.y),slope(g.z,o.z));
+            if (step.c.x<0 || step.c.y<0 || step.c.z<0) { return "invalid OCIO exponent or offset"; }
+        } else if (line.StartsWith("!<ColorSpaceTransform>")) {
+            if (J.fields(obj,"src dst direction")!="") { return "unsupported OCIO reference"; }
+            var a=J.text(obj,"src"); var b=J.text(obj,"dst");
+            if (inv) { a=J.text(obj,"dst"); b=J.text(obj,"src"); }
+            const err=self.route(a,true,false,depth+1);
+            if (err!="") { return err; }
+            return self.route(b,false,false,depth+1);
+        } else { return "unsupported OCIO transform "+line.Split(">").Get(0)+">"; }
+        if (!step.curve) {
+            if (inv && !step.invert()) { return "singular OCIO matrix"; }
+            if (!(C.vLen(step.a)<10000 && C.vLen(step.b)<10000 && C.vLen(step.c)<10000 && C.vLen(step.offset)<10000)) { return "invalid OCIO matrix"; }
+        }
+        self.steps.Push(step);
+        if (self.steps.Len()>16) { return "OCIO transform budget exceeded"; }
+        return "";
+    }
+    fn route(name:string,to_ref:bool,view:bool,depth:int32) -> string {
+        self.visits+=1;
+        if (depth>8 || self.visits>64) { return "cyclic or excessive OCIO references"; }
+        if (name=="" || name.Len()>256) { return "missing OCIO color space"; }
+        var found= -1;
+        for i in 0..self.spaces.Len() {
+            const s=self.spaces.Get(i);
+            if (s.name==name && s.view==view) {
+                if (found>=0) { return "duplicate OCIO space "+name; }
+                found=i;
+            }
+        }
+        if (found<0) { return "unknown OCIO space "+name; }
+        const selected=self.spaces.Get(found);
+        if (selected.error!="") { return selected.error+" in "+name; }
+        if ((selected.seen_from && selected.from.Len()==0) || (selected.seen_to && selected.to.Len()==0)) {
+            return "empty OCIO transform in "+name;
+        }
+        if (selected.display && !to_ref) {
+            const why=self.route(self.default_view,false,true,depth+1); if (why!="") { return why; }
+        }
+        var forward=to_ref;
+        if (selected.to.Len()==0) { forward=false; }
+        if (selected.from.Len()==0) { forward=true; }
+        var count=selected.from.Len(); if (forward) { count=selected.to.Len(); }
+        for i in 0..count {
+            var k=i; if (forward!=to_ref) { k=count-1-i; }
+            var line="";
+            if (forward) { line=selected.to.Get(k); } else { line=selected.from.Get(k); }
+            const why=self.transform(line,forward!=to_ref,depth);
+            if (why!="") { return why+" in "+name; }
+        }
+        if (selected.display && to_ref) { return self.route(self.default_view,true,true,depth+1); }
+        return "";
+    }
+}
+pub fn compile(node:json) -> Profile {
+    const p=new Profile {steps:List.New(),spaces:List.New(),error:"",default_view:"",visits:0};
+    const text=J.text(node,"config");
+    if (J.fields(node,"op src dst config sha256")!="" || text.Len()>524288 || text=="") { p.error="expected a bounded embedded OCIO config"; return p; }
+    if (Json.Has(node,"sha256") && J.text(node,"sha256")!=Crypto.Sha256(text)) { p.error="OCIO digest mismatch"; return p; }
+    p.error=p.index(text);
+    if (p.error=="") { p.error=p.route(J.text(node,"src"),true,false,0); }
+    if (p.error=="") { p.error=p.route(J.text(node,"dst"),false,false,0); }
+    return p;
+}
+pub fn attach(look:json,path:string) -> string {
+    if (Files.ext_lower(path)!=".ocio") { return "expected .ocio config"; }
+    const raw=Files.bounded_bytes(path,1,524288);
+    if (raw.Len()==0) { return "unreadable OCIO profile or exceeded 512 KiB"; }
+    const text=raw.AsString(); const nodes=Json.Get(look,"compositor"); var found= -1;
+    if (Json.Type(nodes)!="array" || Json.Len(nodes)>16) { return "invalid compositor for OCIO"; }
+    for i in 0..Json.Len(nodes) {
+        if (J.text(J.row(nodes,i),"op")!="ocio") { continue; }
+        if (found>=0 || Json.Has(J.row(nodes,i),"config")) { return "expected one unbound OCIO stage"; }
+        found=i;
+    }
+    if (found<0) { return "expected an OCIO stage with src and dst"; }
+    Json.Set(look,"compositor"+J.at(found)+".config",Json.FromString(text));
+    return "";
+}
