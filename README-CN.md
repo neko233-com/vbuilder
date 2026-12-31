@@ -103,6 +103,8 @@
 
 **[动画贴图](docs/texture-tools.md#flipbook)**：CPU / GPU 按时间采样内嵌图集，UV 绘制结果可烘焙为 PNG 图集和播放参数。
 
+在渲染面板加载 [3D 调色表](docs/agent.md#look-and-brush)，或为 `agent look` 添加 `--lut examples/visor-grade.cube`，让角色和关卡共用同一套调色设置。
+
 绑定前可在雕刻面板调整[四边面布线](docs/agent.md#solid-remesh)，也可以在 Agent 计划中标出肘部和膝盖，比较关节区域调整前后的异常顶点数。
 
 **[动态拓扑雕刻](docs/agent.md#adaptive-sculpt)**：在雕刻面板打开「动态拓扑」，或在脚本使用 `refine(2,passes=2)`。Agent 的 `mesh.dyntopo` 会插值接缝两侧的 UV、蒙皮权重和形态键。可启用「折叠短边」或镜像下「成对折叠」，也可以生成独立体素、四边面副本（`model.remesh`）。

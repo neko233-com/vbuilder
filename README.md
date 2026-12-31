@@ -105,6 +105,8 @@ Run `vbuilder-cli compare maya --json` or `vbuilder-cli compare plugins --json` 
 
 **[Animated textures](docs/texture-tools.md#flipbook)**: sample embedded sprite grids by time on CPU or GPU, or bake UV paint into a PNG sheet and playback descriptor.
 
+Load a [3D display LUT](docs/agent.md#look-and-brush) in Render or pass `--lut examples/visor-grade.cube` to `agent look` for a repeatable grade across characters and levels.
+
 Use [Quad flow](docs/agent.md#solid-remesh) in Sculpt or mark elbow and knee regions in an Agent plan to guide pole placement before skinning.
 
 **[Adaptive sculpt](docs/agent.md#adaptive-sculpt)**: split long edges under a brush, or use `refine(2,passes=2)` in scripts. Enable **Short edges** or set Agent `mesh.dyntopo` → `collapse_ratio: 0.35` for local contraction, or **Paired edges** with mirroring. Create voxel and quad copies with `model.remesh`. UV seams, skin and morphs are carried through edits.

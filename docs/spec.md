@@ -163,6 +163,8 @@ All four curve tools take a flat list of 2..4096 XYZ tuples (coordinates within 
 
 The native [tool kits](agent.md#built-in-kits-and-auto-lod) emit existing pipe syntax. `vbuilder.builtin/1` returns `id`, `ok`, resolved `args`, `parts`, `sockets`, source text in `result_json` and optional `lod_group` or `layout` ([vbuilder.level/1](game-assets.md#level-layout)); failures contain `error`. `model.lod` is an Agent operation, not a new pipe operator.
 
+An optional `vbuilder.look/1` field `lut` accepts `cube` (IRIDAS 3D table text), optional `sha256` of that exact text and `strength` from 0 to 1 (default 1). The file importer accepts ASCII up to 4 MiB, 40,000 line breaks and 1,024 bytes per line. Set `LUT_3D_SIZE` to 2..33. Optional `DOMAIN_MIN` and `DOMAIN_MAX` default to black and white. Each channel span must be at least 0.000001. Entries and bounds have maximum absolute value 65,504. Beauty output uses tetrahedral interpolation on the clamped display color and reports `lut_sha256`. Auxiliary passes skip the grade.
+
 `mesh.brush` is a replayable mesh edit; `vbuilder.look/1` is a separate [render request](agent.md#look-and-brush), not a pipe token. The [Agent operation `material.bake_pbr`](agent.md#bake-graph-factors) takes one sample, a sample array or a UV grid and records every connected PBR output socket. The comparison API reports `native`, `partial` or `missing`; `counts.not_goal` remains zero for older readers.
 
 `mesh.circle`, `mesh.space` and `mesh.straighten` are [Agent plan operations](agent.md#loop-tools), not new pipeline syntax. The desktop and Agent both encode their result with the existing `mesh_patch` stage. Neither glass appearance nor `--ui-map` capture metadata is part of a scene file.

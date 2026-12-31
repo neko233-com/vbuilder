@@ -69,6 +69,8 @@ Use `agent apply` with [model.remesh](agent.md#solid-remesh), `"flow":4` and opt
 
 **[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check `detail.set`, `detail.excluded` and `detail.samples` before writing a new project.
 
+Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade to the beauty pass. The result reports `lut_sha256`.
+
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. Use `--look examples/lens.look.json` on the same model for perspective and depth of field, or `--look examples/glass.look.json` for refractive glass on a hardware GPU. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file. For strict GPU tracing (Windows D3D11 or macOS arm64 Metal) use `--look examples/gpu.look.json` and inspect `result.device`, `result.gpu_name`, `result.dispatches` and `result.post_dispatches`. See `agent spec --json` → `result.look.gpu_limits` for UHD budgets.
 
 **[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look|graph|scene`.
@@ -140,7 +142,7 @@ agent probe FILE --rig JSON
 agent probe FILE --part NAME [--component JSON | --uv JSON | --attributes JSON]
 agent apply FILE --plan FILE [--expect-plan SHA] (--dry-run | -o NEW.vproject)
 agent devices --json  # CPU availability, compatible GPU adapters and preferred index
-agent look FILE --look FILE.json (--dry-run | -o NEW.png)
+agent look FILE --look FILE.json [--lut FILE.cube] (--dry-run | -o NEW.png)
 # In the look JSON, set frame_fill to 0.91 to centre the silhouette with a 9% total margin on its limiting axis.
 agent texture FILE --part NAME --texture JSON [-o NEW.png]
 agent export-uv|export-static FILE [--part NAME | --parts JSON] [--paint-size N] -o NEW.glb
