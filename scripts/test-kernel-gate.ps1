@@ -157,7 +157,8 @@ if ($LASTEXITCODE -ne 0) {
     Get-Content -LiteralPath $buildLog | Write-Host
     throw "probe build failed (exit $LASTEXITCODE); log: $buildLog"
 }
-$builtExe = Get-ChildItem -LiteralPath $probeBinDir -Filter "*.exe" -File | Select-Object -First 1
+$probeName = if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
+$builtExe = Get-Item -LiteralPath (Join-Path $probeBinDir $probeName) -ErrorAction SilentlyContinue
 if ($null -eq $builtExe) {
     Get-Content -LiteralPath $buildLog | Write-Host
     throw "probe build produced no executable in $probeBinDir"

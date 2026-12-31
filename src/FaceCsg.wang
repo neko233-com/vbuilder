@@ -1,0 +1,235 @@
+// Local face arrangements for coplanar solids and open sheets. Keep double
+// precision through classification. Insert shared edge points before emitting
+// triangles, so no cap is invented at the boundary of an architectural sheet.
+import "Core.wang" as C;
+import "Bvh.wang" as B;
+import "Diagnostics.wang" as D;
+
+fn mapped(m:C.Mesh) -> bool {
+    return m.has_uv && m.uvu.Len()==m.tris.Len() && m.uvv.Len()==m.tris.Len();
+}
+fn corner(m:C.Mesh,f:int32,i:int32) -> C.V3 { return m.pt(m.tris.Get(f*3+i)); }
+class Plane {
+    n:C.V3; d:float64; bound:List<C.V3>;
+    fn dist(p:C.V3) -> float64 { return C.vDot(self.n,p)-self.d; }
+}
+class Face {
+    plane:Plane; cuts:List<Plane>;
+    // 0 coincident, 1 straddles or touches, 2 separated.
+    fn relation(m:C.Mesh,f:int32,tol:float64) -> int32 {
+        var lo=1e30; var hi= -1e30;
+        for j in 0..3 {
+            const t=self.plane.dist(corner(m,f,j));
+            lo=Math.Min(lo,t); hi=Math.Max(hi,t);
+        }
+        if (lo>tol || hi< -tol) { return 2; }
+        if (lo>= -tol && hi<=tol) { return 0; }
+        return 1;
+    }
+    fn include(p:Plane,m:C.Mesh,f:int32) {
+        const bound:List<C.V3> = List.New();
+        for i in 0..3 { bound.Push(corner(m,f,i)); }
+        self.cuts.Push(new Plane {n:C.vMul(p.n,1),d:p.d,bound:bound});
+    }
+    fn edges(m:C.Mesh,f:int32) {
+        for i in 0..3 {
+            const a=corner(m,f,i); const b=corner(m,f,(i+1)%3);
+            const n=C.vNorm(C.vCross(self.plane.n,C.vSub(b,a)));
+            const bound:List<C.V3> = List.New(); bound.Push(a); bound.Push(b);
+            self.cuts.Push(new Plane {n:n,d:C.vDot(n,a),bound:bound});
+        }
+    }
+}
+fn faces(m:C.Mesh) -> List<Face> {
+    const out:List<Face> = List.New();
+    for i in 0..m.tcount() {
+        const n=m.fnormal(i);
+        const plane=new Plane {n:n,d:C.vDot(n,corner(m,i,0)),bound:List.New()};
+        out.Push(new Face {plane:plane,cuts:List.New()});
+    }
+    return out;
+}
+class Piece {
+    points:List<C.V3>;
+    fn center() -> C.V3 {
+        var sum=C.v3(0,0,0);
+        for p in self.points { sum=C.vAdd(sum,p); }
+        return C.vMul(sum,1.0/self.points.Len() as float64);
+    }
+    fn bisect(cut:Plane,normal:C.V3,tol:float64) -> Piece {
+        const right=new Piece {points:List.New()};
+        var lo=1e30; var hi= -1e30;
+        for p in self.points {
+            const t=cut.dist(p); lo=Math.Min(lo,t); hi=Math.Max(hi,t);
+        }
+        if (lo>= -tol || hi<=tol) { return right; }
+        // A plane through a distant edge can cross the cell even when the
+        // edge cannot. Reject separated convex footprints before splitting.
+        for k in 0..self.points.Len() {
+            const a=self.points.Get(k); const b=self.points.Get((k+1)%self.points.Len());
+            const n=C.vNorm(C.vCross(normal,C.vSub(b,a)));
+            var beyond=true;
+            for p in cut.bound { if (C.vDot(n,C.vSub(p,a))>= -tol) { beyond=false; break; } }
+            if (beyond) { return right; }
+        }
+        const left:List<C.V3> = List.New();
+        for i in 0..self.points.Len() {
+            const a=self.points.Get(i); const b=self.points.Get((i+1)%self.points.Len());
+            const x=cut.dist(a); const y=cut.dist(b);
+            if (x<=tol) { left.Push(C.vMul(a,1)); }
+            if (x>= -tol) { right.points.Push(C.vMul(a,1)); }
+            if ((x>tol && y< -tol) || (x< -tol && y>tol)) {
+                const v=C.vLerp(a,b,x/(x-y)); left.Push(v); right.points.Push(C.vMul(v,1));
+            }
+        }
+        self.points=left;
+        return right;
+    }
+}
+class Patch { face:int32; second:bool; ids:List<int32>; }
+fn keep(op:string,sheet:bool,second:bool,other:C.Mesh,bvh:B.BvhT,p:C.V3,n:C.V3,tol:float64) -> bool {
+    const align=B.surface_align(other,bvh,p,n.x,n.y,n.z,tol);
+    if (align!=0) {
+        if (sheet) { return op=="intersect"; }
+        if (second) { return false; }
+        if (op=="cut") { return align==2; }
+        return align==1;
+    }
+    const inside=B.inside(other,bvh,p);
+    if (op=="intersect" || (second && op=="cut")) { return inside; }
+    return !inside;
+}
+pub class Plan {
+    mesh:C.Mesh; private patches:List<Patch>; private tol:float64; private uv:bool;
+    private flips:bool; private work:int32;
+    fn vertex(p:C.V3) -> int32 {
+        for i in 0..self.mesh.vcount() {
+            if (Math.Abs(self.mesh.x.Get(i)-p.x)<=self.tol && Math.Abs(self.mesh.y.Get(i)-p.y)<=self.tol &&
+                Math.Abs(self.mesh.z.Get(i)-p.z)<=self.tol) { return i; }
+        }
+        return self.mesh.add_vert(p.x,p.y,p.z);
+    }
+    fn split(op:string,sheet:bool,second:bool,m:C.Mesh,cuts:List<Face>,other:C.Mesh,bvh:B.BvhT,budget:int32) -> bool {
+        for i in 0..m.tcount() {
+            const f=cuts.Get(i); const cells:List<Piece> = List.New();
+            const tri=new Piece {points:List.New()};
+            for v in 0..3 { tri.points.Push(corner(m,i,v)); }
+            cells.Push(tri);
+            for plane in f.cuts {
+                const count=cells.Len(); self.work+=count;
+                if (self.work>200000 || count>512) { return false; }
+                for k in 0..count {
+                    const piece=cells.Get(k).bisect(plane,f.plane.n,self.tol);
+                    if (piece.points.Len()>=3) { cells.Push(piece); }
+                }
+            }
+            for cell in cells {
+                if (!keep(op,sheet,second,other,bvh,cell.center(),f.plane.n,self.tol*2)) { continue; }
+                const patch=new Patch {face:i,second:second,ids:List.New()};
+                for p in cell.points {
+                    const id=self.vertex(p);
+                    if (!patch.ids.Contains(id)) { patch.ids.Push(id); }
+                }
+                if (patch.ids.Len()>=3) { self.patches.Push(patch); }
+                if (self.patches.Len()>budget || self.mesh.vcount()>4096) { return false; }
+            }
+        }
+        return true;
+    }
+    fn tex(m:C.Mesh,f:int32,idx:int32) {
+        const a=corner(m,f,0); const u=C.vSub(corner(m,f,1),a); const v=C.vSub(corner(m,f,2),a);
+        const p=C.vSub(self.mesh.pt(idx),a); const n=C.vCross(u,v); const den=C.vDot(n,n);
+        const y=C.vDot(n,C.vCross(p,v))/den; const z=C.vDot(n,C.vCross(u,p))/den; const x=1-y-z;
+        const k=f*3;
+        self.mesh.add_corner_uv(x*m.uvu.Get(k)+y*m.uvu.Get(k+1)+z*m.uvu.Get(k+2),
+            x*m.uvv.Get(k)+y*m.uvv.Get(k+1)+z*m.uvv.Get(k+2));
+    }
+    fn emit(m:C.Mesh,patch:Patch,a:int32,b:int32,c:int32) {
+        var v=b; var w=c;
+        if (self.flips && patch.second) { v=c; w=b; }
+        self.mesh.add_tri(a,v,w);
+        if (self.uv) { self.tex(m,patch.face,a); self.tex(m,patch.face,v); self.tex(m,patch.face,w); }
+    }
+    fn sew(patch:Patch,limit:int32,m:C.Mesh) -> bool {
+        const loop_ids:List<int32> = List.New();
+        for i in 0..patch.ids.Len() {
+            const ia=patch.ids.Get(i); const ib=patch.ids.Get((i+1)%patch.ids.Len());
+            const a=self.mesh.pt(ia); const edge=C.vSub(self.mesh.pt(ib),a);
+            const den=C.vDot(edge,edge); if (den<=self.tol*self.tol) { return false; }
+            loop_ids.Push(ia);
+            const hits:List<int32> = List.New(); const dist:List<float64> = List.New();
+            for k in 0..limit {
+                if (k==ia || k==ib) { continue; }
+                const x=self.mesh.x.Get(k)-a.x; const y=self.mesh.y.Get(k)-a.y; const z=self.mesh.z.Get(k)-a.z;
+                const t=(x*edge.x+y*edge.y+z*edge.z)/den;
+                if (t<=0 || t>=1 || Math.Abs(x-t*edge.x)>self.tol || Math.Abs(y-t*edge.y)>self.tol || Math.Abs(z-t*edge.z)>self.tol) { continue; }
+                var pos=hits.Len(); hits.Push(k); dist.Push(t);
+                while (pos>0 && dist.Get(pos-1)>t) {
+                    hits.Set(pos,hits.Get(pos-1)); dist.Set(pos,dist.Get(pos-1)); pos-=1;
+                }
+                hits.Set(pos,k); dist.Set(pos,t);
+            }
+            for k in hits { loop_ids.Push(k); }
+        }
+        // Use a corner fan only when none of its triangles would collapse.
+        const n=loop_ids.Len();
+        for start in 0..n {
+            const id=loop_ids.Get(start); const a=self.mesh.pt(id); var ok=true;
+            for k in 1..n-1 {
+                const u=C.vSub(self.mesh.pt(loop_ids.Get((start+k)%n)),a);
+                const v=C.vSub(self.mesh.pt(loop_ids.Get((start+k+1)%n)),a);
+                if (C.vLen(C.vCross(u,v))<=self.tol*(C.vLen(u)+C.vLen(v))) { ok=false; break; }
+            }
+            if (ok) {
+                for k in 1..n-1 { self.emit(m,patch,id,loop_ids.Get((start+k)%n),loop_ids.Get((start+k+1)%n)); }
+                return true;
+            }
+        }
+        var center=C.v3(0,0,0);
+        for k in 0..n { center=C.vAdd(center,self.mesh.pt(loop_ids.Get(k))); }
+        const c=C.vMul(center,1.0/n as float64); const mid=self.mesh.add_vert(c.x,c.y,c.z);
+        for i in 0..n { self.emit(m,patch,mid,loop_ids.Get(i),loop_ids.Get((i+1)%n)); }
+        return true;
+    }
+    pub fn build(op:string,a:C.Mesh,b:C.Mesh,budget:int32) -> bool {
+        if (a.tcount()==0 || b.tcount()==0 || a.tcount()+b.tcount()>1536) { return false; }
+        const db=D.diagnose(b); if (!db.watertight || db.signed_volume<=0) { return false; }
+        const da=D.diagnose(a); const sheet=da.boundary_edges>0;
+        if ((!sheet && !da.watertight) || (sheet && op=="union") || da.degenerate>0 || da.non_manifold_edges>0 || da.inconsistent_edges>0) { return false; }
+        self.mesh=C.new_mesh(a.name); self.mesh.copy_material_from(a);
+        self.uv=mapped(a) && (sheet || mapped(b)); self.flips=op=="cut";
+        self.patches=List.New(); self.work=0;
+        const ta=B.build(a); const tb=B.build(b); const pairs=B.pair_list(ta,tb,self.tol);
+        if (pairs.Len()>131072) { return false; }
+        const fa=faces(a); const fb=faces(b); var flat=false;
+        for i in 0..pairs.Len()/2 {
+            const ia=pairs.Get(2*i); const ib=pairs.Get(2*i+1);
+            const x=fa.Get(ia); const y=fb.Get(ib);
+            const ax=x.relation(b,ib,self.tol); if (ax==2) { continue; }
+            const by=y.relation(a,ia,self.tol); if (by==2) { continue; }
+            if (ax==0 && by==0) {
+                flat=true; x.edges(b,ib);
+                if (!sheet) { y.edges(a,ia); }
+            } else {
+                x.include(y.plane,b,ib);
+                if (!sheet) { y.include(x.plane,a,ia); }
+            }
+            if (x.cuts.Len()>512 || y.cuts.Len()>512) { return false; }
+        }
+        if (!flat && !sheet) { return false; }
+        if (!self.split(op,sheet,false,a,fa,b,tb,budget)) { return false; }
+        if (!sheet && !self.split(op,false,true,b,fb,a,ta,budget)) { return false; }
+        const initial=self.mesh.vcount();
+        for patch in self.patches {
+            var src=a; if (patch.second) { src=b; }
+            if (!self.sew(patch,initial,src) || self.mesh.tcount()>budget) { return false; }
+        }
+        if (self.mesh.tcount()==0) { return op!="union"; }
+        const d=D.diagnose(self.mesh);
+        if (sheet) { return d.degenerate==0 && d.non_manifold_edges==0 && d.inconsistent_edges==0; }
+        return d.watertight && d.signed_volume>0;
+    }
+}
+pub fn plan() -> Plan {
+    return new Plan {mesh:C.new_mesh(""),patches:List.New(),tol:1e-8,uv:false,flips:false,work:0};
+}

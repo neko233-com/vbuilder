@@ -1,11 +1,10 @@
 # CSG kernel replacement: BVH + parity classification
 
-**The default path tries shared planes and prism outlines before BVH and a verified BSP fallback
-(`VB_CSG_KERNEL=bsp` forces the legacy BSP).** Every kernel result is diagnosed before it
+**The default path tries shared planes, prism outlines and local face arrangements before the general BVH kernel and a verified BSP fallback
+(`VB_CSG_KERNEL=bsp` forces the legacy BSP).** Every nonempty solid result is diagnosed before it
 leaves the library: it must be watertight and stay inside the triangle budget the BSP path
 holds, otherwise that operation and every later one in the same script evaluation run on BSP. The legacy
-BSP path and its repair cascade are **not retired**: the current gate report below fails
-its retirement criteria (fallbacks, volume parity and performance are not yet met).
+BSP path and its repair cascade are **not retired**: the historical Windows run needs a fresh check on the target host.
 
 ## Architectural solids
 
@@ -21,6 +20,23 @@ can use the same projected edges. A single closed cycle around each vertex
 rejects joins that touch at just one point or edge.
 Ambiguous contacts, excessive fragmentation and invalid topology return
 control to the general kernel. Checks live in `ortho_csg` and `prism_csg`.
+
+### Coplanar faces and sheets
+
+`FaceCsg` partitions candidate faces by the other mesh's supporting planes and
+the edges of coincident triangles. Each cut tests the finite footprint against
+the current convex cell. BVH parity and face orientation decide ownership.
+Inserting shared vertices into edges before triangulation avoids T-junctions.
+Closed results require positive signed volume. For an open first operand,
+`cut` and `intersect` keep only pieces of that sheet, without generating
+cutter walls. Boundary contact belongs to the intersection. The sheet retains
+its material and interpolated corner UVs. Strict watertight export checks
+still reject an open result.
+
+The arrangement handles up to 1,536 total input triangles, 4,096 welded
+vertices before triangulation and 200,000 cell tests. The usual output
+triangle budget also applies. Out-of-budget cases defer to the existing
+general kernel and fallback. See `tests/face_csg.test.wang`.
 
 ## Shared-seam propagation (VB-076)
 
@@ -82,7 +98,13 @@ coplanar faces, empty disjoint intersect, nested cavity, sliver cut, thin overla
 union, and a zero-area degenerate cutter. The script exits 1 when the gate criteria fail
 unless `-AllowGateFailure` is passed; it never removes or disables the BSP fallback.
 
-### Current gate status (run on this commit, Windows x64, release Wang compiler)
+### macOS arm64, Wang 1.1.0
+
+The native 14-case corpus passed strict checks on both paths, including
+the zero-area cutter. The default path had zero fallbacks. Total measured
+times were 30 ms for the kernel and 62 ms for forced BSP on this run.
+
+### Historical Windows x64 run, release Wang compiler
 
 `pwsh -NoProfile -File scripts/test-kernel-gate.ps1 -AllowGateFailure`:
 
