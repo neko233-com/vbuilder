@@ -121,7 +121,7 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 
-To light Lune's face, open the [cel lighting example](docs/agent.md#face-light) and use Shift + scroll in the single desktop viewport. [Bake both light directions](docs/texture-tools.md#脸部转光贴图) for a game shader.
+Use [ellipsoid normals](docs/face-attributes.md#椭球引导) to soften the cheek lighting in a saved rest pose and static GLB. To light Lune's face, open the [cel lighting example](docs/agent.md#face-light) and use Shift + scroll in the single desktop viewport. [Bake both light directions](docs/texture-tools.md#脸部转光贴图) for a game shader.
 
 For glass caustics choose **Caustic photons** in Render or set `photons` in a [beauty look](docs/agent.md#look-and-brush).
 
