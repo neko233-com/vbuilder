@@ -81,27 +81,26 @@ try {
     & "$PSScriptRoot/stage-imports.ps1" -WangExe $wang -EngineFiles $staged
     foreach ($rel in $modules) { $hashes["compiled/$rel"]=(Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant() }
     New-Item -ItemType Directory -Path driver | Out-Null
-    foreach ($entry in 'BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
+    $driver = if ($ImportOnly) { 'driver/BlackEngineImport.wang' } else { 'driver/BlackEngineRuntime.wang' }
+    foreach ($entry in 'BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
         Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver
         $hashes["driver/$entry"] = (Get-FileHash -LiteralPath "driver/$entry").Hash.ToLowerInvariant()
     }
     $hashes | ConvertTo-Json | Set-Content -LiteralPath 'sources.json' -Encoding utf8
-    @('[package]','name = "befixture"','version = "0.1.0"','entry = "driver/BlackEngineRuntime.wang"') |
+    @('[package]','name = "befixture"','version = "0.1.0"',('entry = "'+$driver+'"')) |
         Set-Content -LiteralPath 'wang.toml' -Encoding utf8
     Copy-Item -LiteralPath $asset -Destination 'input.glb'
-    $check = & $wang check driver/BlackEngineRuntime.wang 2>&1 | Out-String
+    $check = & $wang check $driver 2>&1 | Out-String
     $checkCode = $LASTEXITCODE
     $check | Set-Content -LiteralPath 'check.log' -Encoding utf8
     $diagnostics = Get-ExternalDiagnostics $check $checkCode
-    & $wang build-bin driver/BlackEngineRuntime.wang --backend native --no-plugins -o bin 2>&1 |
+    & $wang build-bin $driver --backend native --no-plugins -o bin 2>&1 |
         Set-Content -LiteralPath 'build.log' -Encoding utf8
     if ($LASTEXITCODE -or (Get-Content -Raw 'bin/wang.pack.json' | ConvertFrom-Json).target -ne 'bin-aot') {
         throw "BlackEngine consumer build failed: $(Get-Content -Raw 'build.log')"
     }
     $program = Join-Path $work "bin/befixture$ext"
-    $runtimeArgs = @()
-    if ($ImportOnly) { $runtimeArgs += '--import-only' }
-    & $program @runtimeArgs 2>&1 | Set-Content -LiteralPath 'runtime.log' -Encoding utf8
+    & $program 2>&1 | Set-Content -LiteralPath 'runtime.log' -Encoding utf8
     $rc = $LASTEXITCODE
     if (!(Test-Path -LiteralPath 'import.json')) { throw "BlackEngine import failed ($rc): $(Get-Content -Raw 'runtime.log')" }
     $result = if ($rc -or $ImportOnly) { 'import.json' } else { 'metrics.json' }

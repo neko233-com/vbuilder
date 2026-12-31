@@ -99,6 +99,8 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 
 ### 新引擎夹具实测范围
 
+- 开发诊断可运行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -SourceCli -ReviewedFixture -OnlyEngine blackengine -BlackEngineImportOnly`。该模式用当前 Wang 的 `run src/main.wang` 生成资产，导入程序独立执行纯 AOT 编译。完整帧程序仍使用同一份导入逻辑。开发报告使用 `vbuilder.engine-fixtures.development/1`，`complete` 固定为 false，不能与 `-RequireComplete` 或 `-Binary` 同用。
+- macOS arm64、Wang 1.0.11、`CWANG=0`、BlackEngine `v0.4.12-22-g07ac032d`。源码 CLI 生成的 walk GLB 由原生导入程序读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮移动 4,872 / 4,980 个顶点，根路径 0.04 m，净位移 0。首帧程序通过所有权检查，原生编译仍受图形模块中 `Ptr.Resolve` 限制。Unity 2022.3.51f1 无有效许可，未检测到 Unreal。
 - macOS arm64、BlackEngine `v0.4.12-22-g07ac032d`、Wang 1.0.10、`CWANG=0`。仅导入模式通过所有权检查，`walk` 实际读回 21 骨、23 材质、1,660 三角形，高 1.9638 m。CPU 蒙皮后 4,980 个顶点中有 4,872 个发生位移，根路径 0.04 m、净位移 0。未检查首帧或 GPU。Unity 2022.3.51f1 无可用许可证，未取得导入凭据。未检测到 Unreal。
 
 - Windows x64、BlackEngine `v0.3.0-273-gcf805c3`、RTX 5070 Ti：`walk` 实际加载 21 骨、23 材质、1,660 三角形，含挂点高 1.9638 m。根键总路径 0.04 m、净位移 0，未发现事件字段。Vulkan 离屏首帧与 CLI GLB 回读的轮廓 IoU 0.999978，GPU 平涂与参考色差 MAE 29.38（`within_profile=false`）；灯光 CPU 对照 MAE 0.000255。顶部挂点在固定画幅边缘有裁切。

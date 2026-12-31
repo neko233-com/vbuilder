@@ -24,6 +24,7 @@ param(
     [string]$UnrealLevel = '',
     [string]$UnrealLevelSha256 = '',
     [switch]$RequireComplete,
+    [switch]$SourceCli,
     [string]$Binary = '',
     [string]$WangExe = $env:WANG_EXE,
     [ValidateRange(1,3600)][int]$TimeoutSec = 360,
@@ -374,7 +375,12 @@ function Read-EngineEvidence {
 
 function Invoke-FixtureCli {
     param($Fixture, [string[]]$CliArgs)
-    $r = Invoke-ProcessCapture -Exe $Binary -Arguments ($CliArgs + '--json') -WorkingDirectory $repoRoot -TimeoutSec 60 -EnvOverrides $Fixture.env
+    $program = $Binary
+    if ($SourceCli) {
+        $program = $WangExe
+        $CliArgs = @('run','src/main.wang','--') + $CliArgs
+    }
+    $r = Invoke-ProcessCapture -Exe $program -Arguments ($CliArgs + '--json') -WorkingDirectory $repoRoot -TimeoutSec 60 -EnvOverrides $Fixture.env
     if ($r.exit -ne 0) { throw ('Fixture CLI failed: ' + (Limit-Text ($r.stderr + $r.stdout) 450)) }
     $j = $r.stdout | ConvertFrom-Json -AsHashtable -Depth 20
     if ($j.ok -ne $true) { throw 'Invalid CLI fixture response.' }
@@ -647,7 +653,13 @@ if ($SelfTest) {
     if ($ok) { exit 0 } else { exit 1 }
 }
 
-if ($ReviewedFixture) {
+if ($SourceCli) {
+    if (!$ReviewedFixture -or $RequireComplete -or $Binary) {
+        throw 'Development source checks require -ReviewedFixture and cannot attest a native release binary.'
+    }
+    $WangExe = & "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
+    if (!$ReportPath) { $ReportPath = 'build/engine-dev/source-cli.json' }
+} elseif ($ReviewedFixture) {
     if (!$Binary) { $Binary = Join-Path $repoRoot ("build/bin/vbuilder-cli" + $exeExt) }
     $Binary = (Resolve-Path -LiteralPath $Binary).Path
     if (!$WangExe -and $IsWindows) { $WangExe = [Environment]::GetEnvironmentVariable('WANG_EXE','User') }
@@ -806,11 +818,11 @@ $complete = @($engines | Where-Object { $_.selected -and $_.status -ne 'passed' 
 $ok = ($failed.Count -eq 0) -and (!$RequireComplete -or $complete)
 
 $report = [ordered]@{
-    schema = 'vbuilder.engine-fixtures/1'
+    schema = $(if ($SourceCli) { 'vbuilder.engine-fixtures.development/1' } else { 'vbuilder.engine-fixtures/1' })
     generated_at = (Get-Date).ToUniversalTime().ToString('o')
     ok = [bool]$ok
     run_id = $runId
-    complete = $complete
+    complete = $complete -and !$SourceCli
     environment = [ordered]@{
         id = $hostId
         platform = $hostOs
@@ -822,6 +834,7 @@ $report = [ordered]@{
         timeout_sec = $TimeoutSec
         selection = $OnlyEngine
         reviewed_fixture = [bool]$ReviewedFixture
+        source_cli = [bool]$SourceCli
         blackengine_import_only = [bool]$BlackEngineImportOnly
         require_complete = [bool]$RequireComplete
         unity_pipeline = [bool]$UnityPipeline
@@ -857,7 +870,7 @@ $report | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $ReportPath -Encod
 $summaryOut = [ordered]@{
     schema = 'vbuilder.engine-fixtures.summary/1'
     ok = [bool]$ok
-    complete = $complete
+    complete = $report.complete
     passed = $passed
     failed = $failed
     untested = $untested
