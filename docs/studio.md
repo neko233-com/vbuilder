@@ -69,7 +69,7 @@
 
 动画播放、时间轴拖动、姿态和 IK 预览也优先用 GPU 计算四权重线性蒙皮。CPU 求骨骼矩阵与形态键，GPU 变形后回读顶点，再进入视口绘制。超过 100 万顶点或 4096 个关节、关闭 GPU 或遇到设备错误时改用 CPU。捕获数据的 `viewport_gpu.skinning` 和 `skin_reason` 与光栅后端独立。此路径不改变导出、离线采样或引擎对照。
 
-线框、四视图合成和引擎对照预览使用原路径。按画面和网格密度选 4、8、16 像素瓦片，跳过包围框内没有像素中心的微面。单帧超出 2048 像素边长、30 万三角形、1048576 个面与瓦片引用或单瓦片 4096 个面时使用 CPU。设备失败则本窗口停止重试。离线路径追踪有独立设备设置。
+线框模式在 GPU 上按每个可见像素到三条边的屏幕距离着色，保留实体模式的深度和拾取。四视图合成和引擎对照预览使用原路径。按画面和网格密度选 4、8、16 像素瓦片，跳过包围框内没有像素中心的微面。单帧超出 2048 像素边长、30 万三角形、1048576 个面与瓦片引用或单瓦片 4096 个面时使用 CPU。设备失败则本窗口停止重试。离线路径追踪有独立设备设置。
 
 **实时 PBR（Material 模式，EEVEE 风格视口）**：视口的 Material 按钮使用 `RealtimePbr.wang` 的解析式实时 PBR，而不是路径追踪：读取扩展 Principled PBR 字段（emission、occlusion、alpha cutout、transmission/体积着色、clearcoat、sheen、specular color、anisotropy、iridescence、subsurface），合成 key/fill/rim 三点灯、演播室环境探针与软阴影，再经共享 `ColorPipeline` 做曝光/ACES 或 AgX/Reinhard/linear 视图变换、look 和 sRGB/linear 输出。插值颜色由 CPU 计算，仍由 GPU 光栅器完成像素覆盖；`StudioUi.viewport_pbr(json)` 可调 `key/fill/rim/env/exposure/rotation/view_transform/look/display/shadows`，`viewport_pbr_json()` 回读规范配置。cutout 按阈值剔面。
 

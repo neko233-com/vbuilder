@@ -2,6 +2,8 @@
 
 ## Material viewport
 
+Use `--shading material|studio|solid|wire|cel` on `agent viewport` or pass `shading` to MCP. Material is the default and the only mode that accepts `viewport_pbr`. Wire shades visible triangle edges while retaining solid view depth and pick IDs. Read `result.shading` and `result.viewport_gpu.backend` separately.
+
 Use the desktop pose and raster paths without opening a window. A project uses its authored animation and equipment. A linked shot resolves its cast, routes and prop instances. The free view frames the rest bounds or the shot's movement bounds. For the [active scene camera](scene-timeline.md#shot-viewport) use `--shot-camera` (MCP `shot_camera:true`) without free view options. The action rejects frames with no active camera.
 
 ```powershell

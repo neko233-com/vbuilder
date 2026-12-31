@@ -86,7 +86,7 @@
 | 摆放道具 | 把[黄铜浑仪](examples/levels/armillary.vbuilder)放在一格内，[导出位置与碰撞盒](docs/game-assets.md#fixtures)。 |
 | 关卡交付 | 用 `addon builtin level` 获取场景源码、碰撞盒和出生点。桌面、CLI 和 MCP 会识别已保存的批次，随 GLB/glTF [交付关卡数据](docs/game-assets.md#level-delivery)。 |
 
-**[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。
+**[GPU 视口](docs/studio.md#gpu-viewport)**：角色动画预览、建筑与地编单视口（含线框和卡通着色）默认优先用 GPU 计算三角形覆盖、深度、插值和拾取。角色播放、姿态与 IK 预览支持 GPU 四权重蒙皮。可在「视图 → GPU 视口」查看实际后端。
 
 **[视频片段剪辑](docs/film.md#non-destructive-strip-editing)**：对已有等帧率静音 AVC 素材做关键帧裁剪、拆分、重排、重复及撤销，Agent 可逐帧查来源。拼接不重新编码。
 

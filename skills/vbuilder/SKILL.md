@@ -374,6 +374,8 @@ Use an actor `project_take` of `{}` for the project animation on a matching cloc
 
 For [shot QA](../../docs/agent.md#inspect-a-shot), run `agent scene SHOT.timeline.json --actor ID --bone NAME --range 0,24 --step 4 --json`. Pin the returned `revision_sha256` with `--expect-source` when comparing a constraint `--plan`. Compare `world.frames[].bones` by object and bone name.
 
+Use `agent viewport MODEL --shading wire --dry-run --device gpu --json` to check visible triangle edges. Other modes are `studio`, `solid`, `cel` and the default `material`. Pass `viewport_pbr` only in Material mode.
+
 For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scene SHOT.timeline.json --plan FILE.rigid.json --frame N --json`. Check `rigid.stats.continuous_impacts`, release, final pose, `revision_sha256` and `plan_sha256`. Pin both when running `timeline scene rigid` and compare `baked_sha256` before cast export.
 
 For a swinging door, set up both bodies first. Use the [twin gates](../../examples/noon.gate.rigid.json) for world pivots, signed axes and torque limits. Check peak anchor and limit errors and sample the closed, open and returned poses before export.

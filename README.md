@@ -89,7 +89,7 @@ In **Walk paths**, use **Blocked arch** to locate four openings against the stai
 | Furnish a level | Place the [brass armillary](examples/levels/armillary.vbuilder) in a single cell and [export its placement and collisions](docs/game-assets.md#fixtures). |
 | Deliver a level | Use `addon builtin level` for source, colliders and spawn transforms. Studio, CLI and MCP recognize saved batches and [export verified level data](docs/game-assets.md#level-delivery) with GLB/glTF. |
 
-**[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.
+**[GPU viewport](docs/studio.md#gpu-viewport)**: Studio, Material, Wire, Cel and Solid use tiled GPU depth, shading interpolation and object picking when available. Playback, pose and IK previews also support four-weight GPU skinning. See View → GPU viewport for the actual backend.
 
 **[Video strip editing](docs/film.md#non-destructive-strip-editing)**: trim, split and reorder existing constant-rate silent AVC footage without re-encoding. Query the frame map from CLI or MCP.
 
