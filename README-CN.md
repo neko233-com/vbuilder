@@ -173,9 +173,9 @@
 - [时间轴](docs/timeline.md)：非线性混合、骨骼遮罩、事件、可撤销的局部关键帧、[双骨 IK](docs/ik.md)、GLB/glTF/BVH 烘焙；[交付检查](docs/delivery.md) 支持 GLB 预算及像素差。
 - 纯工具验证：`pwsh -NoProfile -File scripts/test-editor-core.ps1`，不求值模型、不出图。
 
-新角色按[夜希建模手册与三视图](skills/skill-character-3d/references/three-views.md)校准体型、头发和分层衣装。模型经独立首帧评审后再进入展示区。
+新角色按[夜希建模手册与多视图](skills/skill-character-3d/SKILL.md)校准体型、头发和分层衣装。模型经独立首帧评审后再进入展示区。
 
-新角色可将 [skill-character-3d](skills/skill-character-3d/SKILL.md) 整目录复制到项目的 `.agents/skills/`。[无头迭代](skills/skill-character-3d/references/loop.md)默认只输出数据摘要；需要时人用编辑器看同一工程，Agent 用 CLI 验证并提交修改。
+新角色可将 [skill-character-3d](skills/skill-character-3d/SKILL.md) 整目录复制到项目的 `.agents/skills/`。[无头迭代](skills/skill-character-3d/scripts/loop.ps1)默认只输出数据摘要；需要时人用编辑器看同一工程，Agent 用 CLI 验证并提交修改。
 
 [赛璐璐预览](docs/cli.md#cel-preview-without-changing-an-export)：给 `eval --render` 加 `--shading cel`，或在视口点 **Cel**。切回 **Studio** 即可对照。预览风格不写入导出的模型。
 

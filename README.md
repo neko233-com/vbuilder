@@ -177,9 +177,9 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 - **Animation**: [timeline check/sample/key/bake/render](docs/timeline.md), masked strips, transitions, markers, [two-bone IK](docs/ik.md), undoable local key layers, GLB/glTF/BVH and single-frame-first preview. **Delivery**: [audit budgets and compare frames](docs/delivery.md).
 - Headless editor checks without model generation: `pwsh -NoProfile -File scripts/test-editor-core.ps1`.
 
-Use the [character guide and three-view calibration](skills/skill-character-3d/references/three-views.md) to check proportions, hair and clothing layers. Review a first frame against independent reference art before featuring a character.
+Use the [character PDF and multi-view calibration](skills/skill-character-3d/SKILL.md) to check proportions, hair and clothing layers. Review a first frame against independent reference art before featuring a character.
 
-Copy [skill-character-3d](skills/skill-character-3d/SKILL.md) into your project's `.agents/skills/` for [headless iteration](skills/skill-character-3d/references/loop.md). The default output is a compact report. A human can watch the same project in the optional editor while the agent checks and commits CLI patches.
+Copy [skill-character-3d](skills/skill-character-3d/SKILL.md) into your project's `.agents/skills/` for [headless iteration](skills/skill-character-3d/scripts/loop.ps1). The default output is a compact report. A human can watch the same project in the optional editor while the agent checks and commits CLI patches.
 
 For an [anime cel preview](docs/cli.md#cel-preview-without-changing-an-export), add `--shading cel` to `eval --render` or choose **Cel** in the viewport. The style never changes the exported model.
 

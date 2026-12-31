@@ -188,8 +188,8 @@ For game work prioritize character, building and level workflows. For a greybox,
 
 - For anime previews: `vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading cel --render build/hero.png -o build/hero.glb`. Only the PNG uses this look. Use `studio` for a control; never alter the source to toggle a preview. Only launch the desktop on request (`--shading cel`, or **Cel** on the viewport).
 
-- Use [skill-character-3d](../skill-character-3d/SKILL.md) for [headless character iteration](../skill-character-3d/references/loop.md). Open a desktop only on explicit request. A human can watch the project while the agent previews and commits guarded edits to its active source via CLI.
-- Start new characters from the [modeling manual](../skill-character-3d/references/edition.md) and [matched views](../skill-character-3d/references/three-views.md). Legacy `atelier` layers are for compatibility only. Never promote unreviewed models or renders.
+- Use [skill-character-3d](../skill-character-3d/SKILL.md) for [headless character iteration](../skill-character-3d/scripts/loop.ps1). Open a desktop only on explicit request. A human can watch the project while the agent previews and commits guarded edits to its active source via CLI.
+- Start new characters from the [modeling manual](../skill-character-3d/SKILL.md) and [matched views](../skill-character-3d/assets/nyxie.views.json). Legacy `atelier` layers are for compatibility only. Never promote unreviewed models or renders.
 
 ## Binary lookup
 
