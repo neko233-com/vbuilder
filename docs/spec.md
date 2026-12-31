@@ -8,6 +8,8 @@ The host stores [Action and NLA sources](blend.md#editable-action-stacks) as `vb
 
 [Static GLB selection](agent.md#static-part-selection) accepts `part` or an ordered, unique, nonempty `parts` array. Both export actions report `parts`, `corners_checked`, `unit_scale` and `bytes`.
 
+[`model.ink`](agent.md#ink-relief) adds `mode` (ribbon or relief), with optional relief `device`, `grid` and `depth`. Detail includes the mode. Relief adds `grid_width`, `grid_height`, `pitch_px`, `segment_samples`, `depth`, `topology_backend` and device diagnostics.
+
 Optional [`extrude`](agent.md#face-extrusion) names a face mask output. The receipt additionally reports `selected_faces`, `boundary_loops`, `side_triangles` and `topology_backend`.
 
 `model.field` also accepts [`vbuilder.geometry/1`](agent.md#geometry-graphs) with 1–16 ordered input, field, scatter, transform and join nodes and a named output. The result adds `output` and ordered `stages`.

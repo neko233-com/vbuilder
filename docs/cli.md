@@ -40,6 +40,8 @@ Preview a [geometry field](agent.md#geometry-fields) with `agent apply examples/
 
 For [face extrusion](agent.md#face-extrusion) use `examples/cornice.field.json` with a scalar height. The reported device evaluates the graph. The topology backend stitches the resulting mesh.
 
+[Draw an equipment badge](agent.md#ink-relief) with `model.ink`, `mode:"relief"` in an Agent plan. Choose the GLB parts with `agent export-static FILE --parts '["left_plate","badge"]' -o NEW.glb`.
+
 Use the same operation with [multi-input graphs](agent.md#geometry-graphs). Choose a stage by changing `graph.output` before a dry run.
 Studio **Curves → Fields → Copy field** gives the operation for the plan’s `ops` array.
 

@@ -1,0 +1,184 @@
+// A drawing lies in one plane. The union of its pressure-varying
+// spheres is a pair of height fields sharing one clipped boundary.
+import "Core.wang" as c;
+import "EditJson.wang" as j;
+import "Diagnostics.wang" as diag;
+import "FilmInk.wang" as ink;
+import "LookDevice.wang" as device;
+import "TopologyIndex.wang" as ix;
+
+fn power(a:c.V3,b:c.V3,x:float64,y:float64) -> float64 {
+    const u=x-a.x; const v=y-a.y; const s=x-b.x; const t=y-b.y;
+    var h=Math.Max(a.z*a.z-u*u-v*v,b.z*b.z-s*s-t*t);
+    const dx=b.x-a.x; const dy=b.y-a.y; const dr=b.z-a.z;
+    const denom=dx*dx+dy*dy-dr*dr;
+    if (denom>1e-10) {
+        const f=Math.Max(0.0,Math.Min(1.0,(u*dx+v*dy+a.z*dr)/denom));
+        const r=a.z+f*dr; const q=u-f*dx; const w=v-f*dy;
+        h=Math.Max(h,r*r-q*q-w*w);
+    }
+    return h;
+}
+fn store(p:ptr,x:float64) { Ptr.StoreI32(p,Math.Float32ToBits(x as float32) as int64); }
+
+class Grid {
+    pts:List<c.V3>; values:List<float64>; w:int32; h:int32; x:float64; y:float64; pitch:float64;
+    fn prepare(lines:List<ink.Line>,height:float64,grid:int32) -> string {
+        var x0=1e9; var x1= -1e9; var y0=1e9; var y1= -1e9; var thin=1e9;
+        for k in 0..lines.Len() {
+            const line=lines.Get(k); const n=line.points.Len();
+            if (n<2) { continue; }
+            if (self.pts.Len()+2*(n-1)>8192) { return "relief exceeds 4096 segments"; }
+            for i in 0..n {
+                const p=line.points.Get(i); const r=line.width*0.5*Math.Max(0.03,p.z);
+                const y=height-p.y; thin=Math.Min(thin,r);
+                x0=Math.Min(x0,p.x-r); x1=Math.Max(x1,p.x+r); y0=Math.Min(y0,y-r); y1=Math.Max(y1,y+r);
+                if (i>0) { self.pts.Push(c.v3(p.x,y,r)); }
+                if (i<n-1) { self.pts.Push(c.v3(p.x,y,r)); }
+            }
+        }
+        if (self.pts.Len()==0) { return "no relief segments"; }
+        self.pitch=Math.Max(x1-x0,y1-y0)/grid as float64;
+        if (thin<self.pitch*0.8) { return "stroke below relief resolution, increase grid or width"; }
+        self.x=x0-1.5*self.pitch; self.y=y0-1.5*self.pitch;
+        self.w=Math.Ceil((x1-x0)/self.pitch) as int32+4; self.h=Math.Ceil((y1-y0)/self.pitch) as int32+4;
+        if (self.w*self.h*(self.pts.Len()/2)>64000000) { return "relief exceeds 64M segment samples"; }
+        for i in 0..self.pts.Len() {
+            const p=self.pts.Get(i); p.set((p.x-self.x)/self.pitch,(p.y-self.y)/self.pitch,p.z/self.pitch);
+        }
+        return "";
+    }
+    fn hardware(gpu:device.Compute) -> bool {
+        const rows=self.pts.Len()+1; const input=Ptr.Alloc(rows*16);
+        if (Ptr.IsNull(input)) { return false; }
+        Ptr.StoreI32(input,0); Ptr.StoreI32(Ptr.Add(input,4),self.w);
+        Ptr.StoreI32(Ptr.Add(input,8),self.pts.Len()/2); Ptr.StoreI32(Ptr.Add(input,12),0);
+        for k in 0..self.pts.Len() {
+            const q=Ptr.Add(input,16+16*k); const p=self.pts.Get(k);
+            store(q,p.x); store(Ptr.Add(q,4),p.y); store(Ptr.Add(q,8),p.z); Ptr.StoreI32(Ptr.Add(q,12),0);
+        }
+        const data=gpu.rasterize(input,rows,self.w*self.h); Ptr.Free(input);
+        if (Ptr.IsNull(data)) { return false; }
+        var ok=true;
+        for i in 0..self.w*self.h {
+            const row=Ptr.Add(data,16*i);
+            const value=Math.Float32FromBits(Ptr.LoadI32(row) as uint32) as float64;
+            if (Ptr.LoadI32(Ptr.Add(row,12))!=3469+i || !(Math.Abs(value)<1e9)) { ok=false; break; }
+            self.values.Push(value);
+        }
+        gpu.unmap(); return ok;
+    }
+    fn sample(request:string,detail:json) -> string {
+        Json.Set(detail,"requested_device",Json.FromString(request));
+        Json.Set(detail,"grid_width",j.idx(self.w)); Json.Set(detail,"grid_height",j.idx(self.h));
+        Json.Set(detail,"segment_samples",j.idx(self.w*self.h*(self.pts.Len()/2)));
+        Json.Set(detail,"pitch_px",Json.FromF64(self.pitch));
+        if (request!="cpu") {
+            const gpu=device.idle();
+            const ok=gpu.open_fields() && self.hardware(gpu);
+            if (ok) { gpu.identify(detail); gpu.counters(detail); }
+            gpu.close();
+            if (ok) { return ""; }
+            self.values.Clear(); var why=gpu.error; if (why=="") { why="invalid relief readback"; }
+            if (request=="gpu") { return why; }
+            Json.Set(detail,"fallback_reason",Json.FromString(why));
+        }
+        const n=self.pts.Len()/2;
+        for i in 0..self.w*self.h {
+            const x=(i%self.w) as float64; const y=(i/self.w) as float64;
+            var value= -1e20;
+            for k in 0..n { value=Math.Max(value,power(self.pts.Get(2*k),self.pts.Get(2*k+1),x,y)); }
+            self.values.Push(value);
+        }
+        Json.Set(detail,"device",Json.FromString("cpu")); Json.Set(detail,"backend",Json.FromString("cpu-f64"));
+        Json.Set(detail,"dispatches",j.idx(0)); return "";
+    }
+}
+
+class Relief {
+    grid:Grid; mesh:c.Mesh; origin:c.V3; right:c.V3; up:c.V3; normal:c.V3;
+    above:List<int32>; below:List<int32>; rims:Map<int64,int32>; u:List<float64>; v:List<float64>;
+    fn vertex(x:float64,y:float64,z:float64) -> int32 {
+        const g=self.grid;
+        const a=g.x+x*g.pitch; const b=g.y+y*g.pitch; const h=z*g.pitch;
+        const p=self.origin; const r=self.right; const t=self.up; const n=self.normal;
+        self.u.Push(x/(g.w-1) as float64); self.v.Push(y/(g.h-1) as float64);
+        return self.mesh.add_vert(p.x+a*r.x+b*t.x+h*n.x,p.y+a*r.y+b*t.y+h*n.y,p.z+a*r.z+b*t.z+h*n.z);
+    }
+    fn rim(a:int32,b:int32) -> int32 {
+        // a is always the interior sample, independent of triangle order.
+        const id=ix.key(a,b);
+        if (self.rims.Has(id)) { return self.rims.Get(id); }
+        const g=self.grid; const f=g.values.Get(a);
+        const t=Math.Min(0.99,Math.Max(0.01,f/(f-g.values.Get(b))));
+        const k=self.vertex((a%g.w) as float64+t*((b%g.w)-(a%g.w)) as float64,
+            (a/g.w) as float64+t*((b/g.w)-(a/g.w)) as float64,0);
+        self.rims.Set(id,k); self.below.Push(k);
+        return k;
+    }
+    fn face(a:int32,b:int32,d:int32) {
+        self.mesh.add_tri(a,b,d); self.mesh.add_tri(self.below.Get(a),self.below.Get(d),self.below.Get(b));
+        self.mesh.add_corner_uv(self.u.Get(a)*0.5,self.v.Get(a)); self.mesh.add_corner_uv(self.u.Get(b)*0.5,self.v.Get(b));
+        self.mesh.add_corner_uv(self.u.Get(d)*0.5,self.v.Get(d));
+        self.mesh.add_corner_uv(1-self.u.Get(a)*0.5,self.v.Get(a)); self.mesh.add_corner_uv(1-self.u.Get(d)*0.5,self.v.Get(d));
+        self.mesh.add_corner_uv(1-self.u.Get(b)*0.5,self.v.Get(b));
+    }
+    fn one(a:int32,b:int32,d:int32) { self.face(self.above.Get(a),self.rim(a,b),self.rim(a,d)); }
+    fn two(a:int32,b:int32,d:int32) {
+        const u=self.above.Get(a); const v=self.above.Get(b); const r=self.rim(b,d);
+        self.face(u,v,r); self.face(u,r,self.rim(a,d));
+    }
+    fn clip(a:int32,b:int32,d:int32) {
+        const x=self.above.Get(a); const y=self.above.Get(b); const z=self.above.Get(d);
+        if (x>=0 && y>=0 && z>=0) { self.face(x,y,z); }
+        else if (x>=0 && y>=0) { self.two(a,b,d); }
+        else if (y>=0 && z>=0) { self.two(b,d,a); }
+        else if (z>=0 && x>=0) { self.two(d,a,b); }
+        else if (x>=0) { self.one(a,b,d); }
+        else if (y>=0) { self.one(b,d,a); }
+        else if (z>=0) { self.one(d,a,b); }
+    }
+    fn assemble() -> string {
+        const g=self.grid;
+        for i in 0..g.values.Len() {
+            const f=g.values.Get(i);
+            if (f<=0) { self.above.Push(-1); continue; }
+            const x=(i%g.w) as float64; const y=(i/g.w) as float64;
+            const h=Math.Sqrt(Math.Max(0.0001,f));
+            const top=self.vertex(x,y,h); const bottom=self.vertex(x,y,-h);
+            self.above.Push(top); self.below.Push(bottom); self.below.Push(bottom);
+        }
+        for y in 0..g.h-1 {
+            for x in 0..g.w-1 {
+                const a=y*g.w+x;
+                self.clip(a,a+1,a+g.w+1); self.clip(a,a+g.w+1,a+g.w);
+            }
+        }
+        const audit=diag.diagnose(self.mesh);
+        if (!audit.watertight || audit.signed_volume<=0) { return "invalid relief shell, adjust grid or scale"; }
+        return "";
+    }
+}
+
+pub fn build(lines:List<ink.Line>,height:float64,origin:c.V3,right:c.V3,up:c.V3,scale:float64,op:json,mesh:c.Mesh,detail:json) -> string {
+    var samples=192; var depth=1.0; var device="auto";
+    if (Json.Has(op,"grid")) { samples=j.get_int(op,"grid",0); }
+    if (Json.Has(op,"depth")) {
+        if (!j.number(Json.Get(op,"depth"))) { return "expected depth factor"; }
+        depth=Json.AsF64(Json.Get(op,"depth"));
+    }
+    if (Json.Has(op,"device")) { device=j.text(op,"device"); }
+    if (device!="auto" && device!="cpu" && device!="gpu") { return "expected auto, gpu or cpu"; }
+    if (samples<32 || samples>384 || depth<0.05 || depth>4) { return "expected grid 32..384 and depth 0.05..4"; }
+    if (Math.Abs(c.vDot(right,up))>1e-6) { return "relief axes must be orthogonal"; }
+    const grid=new Grid {pts:List.New(),values:List.New(),w:0,h:0,x:0,y:0,pitch:0};
+    const why=grid.prepare(lines,height,samples); if (why!="") { return why; }
+    const failure=grid.sample(device,detail); if (failure!="") { return failure; }
+    const shell=new Relief {grid:grid,mesh:c.new_mesh("relief"),origin:c.vMul(origin,1),right:c.vMul(right,scale),
+        up:c.vMul(up,scale),normal:c.vMul(c.vCross(right,up),depth*scale),
+        above:List.New(),below:List.New(),rims:Map.New(),u:List.New(),v:List.New()};
+    const bad=shell.assemble(); if (bad!="") { return bad; }
+    mesh.append(shell.mesh); mesh.copy_uv_from(shell.mesh);
+    Json.Set(detail,"depth",Json.FromF64(depth)); Json.Set(detail,"topology_backend",Json.FromString("cpu-indexed"));
+    return "";
+}

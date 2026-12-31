@@ -768,6 +768,22 @@ This example writes the construction inputs and 24 mirrored rivets to the projec
 
 The CLI checks mesh names, node and material indices, positions, corner normals and UV streams in the encoded GLB before publishing. `result` records the exported `parts`, `corners_checked`, conversion `unit_scale` and file `bytes`. Static exports are local CLI writes. MCP can preview edits and inspect scene data.
 
+### Ink relief
+
+Use [this drawing](../examples/characters/star-badge.grease.json) as the `ink` in a `model.ink` operation on [the plate](../examples/characters/pauldrons.vbuilder). In the geometry graph example replace the operation before making the plan.
+
+```powershell
+$op = @{op="model.ink"; name="badge"; mode="relief"; device="gpu"; grid=192
+        scale=0.05; origin=@(17,-4,143); depth=0.6
+        ink=(Get-Content examples/characters/star-badge.grease.json -Raw | ConvertFrom-Json)}
+```
+
+Export `--parts '["left_plate","badge"]'`. Scale is scene units per pixel. Origin is the bottom-left of the canvas. Unit directions from `right` and `up` must be orthogonal. The front faces their cross product. The default frame is 0.
+
+Relief merges overlapping strokes by sampling the outer envelope of spheres with radius equal to half the pressure-adjusted stroke width. Pressure has a 3% floor. `depth` (0.05..4, default 1) scales thickness perpendicular to the page. CPU assembly clips both surfaces to a shared rim and writes front and back to the left and right halves of UV0. The combined mesh uses one width- and opacity-weighted colour. It represents one sampled frame.
+
+`device` is `auto`, `gpu` or `cpu`. `grid` controls samples across the longest ink span (32..384, default 192). Thin strokes need radius ≥ 0.8 grid cells. Use at most 4,096 segments and 64M segment samples. Use `device`, `grid` and `depth` only with relief. Omitting `mode` keeps the double-sided ribbon.
+
 | op | Parameters |
 | --- | --- |
 | input | Read the named scene `part`. |

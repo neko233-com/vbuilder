@@ -66,5 +66,6 @@
 - `model.fluid`：在封闭矩形水池内做确定性的浅水高度场流体求解并生成水密水面—侧壁—底面网格快照。必填 `name` 与 `size:[width,depth,height]`；`grid:8..64`（默认 24）、`fill:0..1`（初始充水高度比例，默认 0.55）、`dam:0..1`（初始左侧水柱占 X 比例，默认 0.5）、`steps:1..600`（默认 60）、`dt:0.0001..0.25`（默认 0.016）、`gravity:0..100`（默认 9.81 标量向下重力）、`damping:0..1`、`viscosity:0..1`、`skin>0`（最小网格厚度，防止干单元退化）。求解器使用交错面速度、CFL 自动子步和反射壁，网格顶点/三角数与质量误差回执位于 `detail`（`solver:"staggered_shallow_water"`、`substeps`、`mass_start/mass_end/mass_error`、`volume`、`max_depth`、`kinetic_energy` 等）；输出仅依赖参数，可重复生成相同网格，不读取或写入外部 Mantaflow/第三方缓存。
 
 - `model.ink`：把 `vbuilder.grease/1` 文档或 FilmInk 图层数组（`ink`）在指定帧采样为三维双面带状网格并作为新部件追加。可选 `frames`（默认取文档 frames 或 1）、`frame`（默认 0）、`height`（1..4096，用于把画布向下的 Y 映射为向上，默认文档/360）、`origin`、`right`、`up` 和 `scale`（正数，画布像素到模型单位，默认 0.01）。每条可见笔画的压力控制局部半宽，颜色按笔画宽度/透明度加权写入平均材质颜色；回执 `detail` 含 `schema:"vbuilder.grease.mesh/1"`、strokes、ribbon_points、vertices、triangles 与 `double_sided:true`。输出是开口双面带状几何，不生成闭合体积或 UV。
+- [闭合浮雕](agent.md#ink-relief)使用 `mode:"relief"`，同平面笔画在交叉处合并。GPU 优先采样，CPU 生成正反面、共用轮廓和 UV。
 
 已有骨链的发辫或裙摆可用 [anim.spring](pose-constraints.md#发辫与裙摆次级运动) 烘焙次级运动。生成网格不会自动添加绑定或骨链。

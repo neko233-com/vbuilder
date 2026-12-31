@@ -12,6 +12,8 @@ A [geometry graph](agent.md#geometry-graphs) connects immutable meshes. Backward
 
 Static export filters apply only to the GLB streams. Names resolve to original part indices, which also select saved UV layers and corner normals. The editable document and revision stay intact.
 
+Ink relief samples signed squared height from tapered planar strokes on the compute device. Shared edge crossings close the two halves on CPU. The result enters the pipe as an ordinary mesh snapshot.
+
 Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 
