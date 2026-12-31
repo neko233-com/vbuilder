@@ -32,5 +32,5 @@
 VB-045 | partial | evidence: scripts/compare-platform-samples.ps1, docs/platforms.md, build/release-fixtures/platform-samples-windows-x64.json | gap: Windows x64 19/19 样例通过；macOS arm64 环境不可用，跨平台基线对比与实机散列仍标记 unverified_environment。
 VB-046 | partial | evidence: scripts/test-release-chain.ps1, docs/platforms.md, build/release-chain/report-windows-x64.json | gap: Windows 自包含发布链 17/17 检查通过、交叉构建路径 18/18；macOS 构建/打包端不可用未验证。
 VB-189 | partial | evidence: scripts/engine-fixture-report.ps1, scripts/test-engine-handoff.ps1, docs/delivery.md | gap: BlackEngine GLB 与 Unity FBX 的骨架、比例和动作已实测；缺 Unreal 实机导入。
-VB-190 | partial | evidence: scripts/engine-fixture-report.ps1, docs/delivery.md, scripts/test-character-workflow.ps1 | gap: BlackEngine Vulkan 与 Unity D3D12 Play Mode 的首帧几何对照通过，颜色差异未达阈值；缺 Unreal 实机帧。详见 [测量值和边界](platforms.md#新引擎夹具实测范围)。
+VB-190 | partial | evidence: scripts/engine-fixture-report.ps1, docs/delivery.md, scripts/test-character-workflow.ps1 | gap: BlackEngine 在 Apple M4 上的 Metal 首帧通过。Windows Vulkan 和 Unity D3D12 的历史颜色差异仍需复验，缺 Unreal 实机帧。详见 [测量值和边界](platforms.md#新引擎夹具实测范围)。
 VB-200 | partial | evidence: scripts/release-candidate.ps1, build/release-candidate/windows-x64-batch9-final/report.json, docs/testing.md | gap: Windows x64 Full 模式 12/12 suites 通过（13 passed / 0 failed / 1 untested），旧轮次跳过三引擎；新门禁待齐备三引擎及 macOS arm64 实机证据。

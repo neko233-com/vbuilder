@@ -35,6 +35,11 @@ $wang = & "$PSScriptRoot/resolve-wang.ps1"
 $asset = (Resolve-Path -LiteralPath $env:VBUILDER_FIXTURE_ASSET).Path
 $env:WANG_HOME = Join-Path $work 'wang-home'
 $modules = @('packages/wang-gltf/src/lib.wang','src/physics/StaticSweep.wang','src/physics/Physics3d.wang')
+$metalPlayer = $IsMacOS -and !$ImportOnly
+if ($metalPlayer) {
+    $modules += 'src/graphics/MetalPages.wang','src/graphics/GeometryPages.wang','src/graphics/PageAssets.wang',
+                'src/runtime/DesktopFrame.wang','src/runtime/ExecutionPlan.wang'
+}
 foreach ($name in 'Bmath','Scene','Image','Png','Deflate','Texture','TextureAstc','TextureAstcColor',
                   'TextureAstcWeights','TextureBc','TextureBc7','TextureEtc2') { $modules += "src/core/$name.wang" }
 foreach ($name in 'Pipeline','Skin','Shade','Raster','Shadow','Post') { $modules += "src/render/$name.wang" }
@@ -123,6 +128,20 @@ try {
     foreach ($rel in $modules) { $hashes["compiled/$rel"]=(Get-FileHash -LiteralPath $rel).Hash.ToLowerInvariant() }
     New-Item -ItemType Directory -Path driver | Out-Null
     $driver = if ($ImportOnly) { 'driver/BlackEngineImport.wang' } else { 'driver/BlackEngineRuntime.wang' }
+    if ($metalPlayer) {
+        $driver='driver/BlackEngineMetal.wang'
+        $savedHome=$env:WANG_HOME
+        try {
+            $env:WANG_HOME=Join-Path $repo 'build/wang-home'
+            & "$PSScriptRoot/stage-imports.ps1" -WangExe $wang
+        } finally { $env:WANG_HOME=$savedHome }
+        Copy-Item -LiteralPath (Join-Path $repo 'build/gui-source/metal_host.wang') -Destination driver
+        Copy-Item -LiteralPath (Join-Path $repo 'integration/BlackEngineMetal.wang') -Destination driver
+        foreach ($file in $driver,'driver/metal_host.wang') {
+            $hashes[$file]=(Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+        }
+        $hashes['vbuilder/wang.lock']=(Get-FileHash -LiteralPath (Join-Path $repo 'wang.lock')).Hash.ToLowerInvariant()
+    }
     foreach ($entry in 'CourtPhysics.wang','CourtFrames.wang','BlackEngineImport.wang','BlackEngineRuntime.wang','BlackEngineRuntimeFrame.wang') {
         Copy-Item -LiteralPath (Join-Path $repo "integration/$entry") -Destination driver
         $hashes["driver/$entry"] = (Get-FileHash -LiteralPath "driver/$entry").Hash.ToLowerInvariant()
@@ -231,7 +250,13 @@ try {
         throw "BlackEngine frame failed ($rc): $(Get-Content -Raw 'runtime.log')"
     }
     $proof = @{ Imported=$true; Metrics=$metrics; EngineLog='runtime.log'; CpuFrame='cpu.png' }
-    if ($metrics.runtime -eq $true) {
+    if ($metalPlayer -and $metrics.runtime -eq $true) {
+        if (!$metrics.device -or $metrics.renderer -cne 'BlackEngine MetalPages' -or $metrics.gpu_pixels -le 10000 -or
+            $metrics.silhouette_iou -lt 0.98 -or $metrics.submitted_vertices -ne $metrics.triangles*3) {
+            throw 'Incomplete Metal player readback.'
+        }
+        Write-EngineEvidence @proof -Runtime -Backend 'metal' -Frame 'frame.png' -Reason 'BlackEngine MetalPages offscreen first frame with engine CPU skinning and the player geometry layout.'
+    } elseif ($metrics.runtime -eq $true) {
         Write-EngineEvidence @proof -Runtime -Backend 'vulkan' -Frame 'frame.png' -Reason 'BlackEngine Vulkan offscreen scene, CPU skinning; first-frame coverage only, not final PBR or interactive playback.'
     } else {
         Write-EngineEvidence @proof -Reason "Imported and skinned by BlackEngine; CPU reference only. $($metrics.reason)"
