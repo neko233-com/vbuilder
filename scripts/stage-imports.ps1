@@ -45,6 +45,8 @@ try {
     & (Join-Path $out $exe) @files
     if ($LASTEXITCODE) { throw 'Failed to stage dependency imports' }
     if (!$EngineFiles) {
+        Copy-Item -LiteralPath src/Tablet.wang -Destination "$scratch/VBuilderPen.wang"
+        $files+="$scratch/VBuilderPen.wang"
         # Keep raw upstream imports out of the active module tree. Publish
         # the entry last so a cold reader cannot observe missing siblings.
         foreach ($file in ($files | Sort-Object { [int]($_ -ceq "$scratch/gui.wang") })) {

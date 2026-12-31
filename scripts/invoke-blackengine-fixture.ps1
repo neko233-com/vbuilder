@@ -135,9 +135,10 @@ try {
             $env:WANG_HOME=Join-Path $repo 'build/wang-home'
             & "$PSScriptRoot/stage-imports.ps1" -WangExe $wang
         } finally { $env:WANG_HOME=$savedHome }
+        Copy-Item -LiteralPath (Join-Path $repo 'build/gui-source/VBuilderPen.wang') -Destination driver
         Copy-Item -LiteralPath (Join-Path $repo 'build/gui-source/metal_host.wang') -Destination driver
         Copy-Item -LiteralPath (Join-Path $repo 'integration/BlackEngineMetal.wang') -Destination driver
-        foreach ($file in $driver,'driver/metal_host.wang') {
+        foreach ($file in $driver,'driver/metal_host.wang','driver/VBuilderPen.wang') {
             $hashes[$file]=(Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
         }
         $hashes['vbuilder/wang.lock']=(Get-FileHash -LiteralPath (Join-Path $repo 'wang.lock')).Hash.ToLowerInvariant()
