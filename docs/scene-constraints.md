@@ -35,8 +35,10 @@ Add a second actor for a rigged tool. Use its root joint as the target of a
 **Parent** row and the holder’s hand as the source. In this example the
 [compass](../examples/characters/astrolabe.vproject) uses millimetres. The
 offset places the suspension bow at the hand joint when the case has no
-local rotation. Copy the [lid and pointer tracks](../examples/characters/astrolabe.timeline.json)
-into the equipment actor on the same three-second, 24 fps clock.
+local rotation. Set `"project_take":{}` on the equipment actor for the
+same three-second, 24 fps clock or [map the source frames](scene-timeline.md#project-takes).
+Use [Agent scene inspection](agent.md#inspect-a-shot) with `--actor compass --bone lid`
+and the graph below to check how the lid follows the hand.
 
 ```json
 {"schema":"vbuilder.scene-constraints/1","constraints":[

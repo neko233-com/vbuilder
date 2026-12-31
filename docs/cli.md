@@ -44,7 +44,9 @@ The same commands honor sliced strips' source phase, fade windows and exclusive 
 
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. Use `--look examples/lens.look.json` on the same model for perspective and depth of field, or `--look examples/glass.look.json` for refractive glass on a hardware GPU. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file. For strict GPU tracing (Windows D3D11 or macOS arm64 Metal) use `--look examples/gpu.look.json` and inspect `result.device`, `result.gpu_name`, `result.dispatches` and `result.post_dispatches`. See `agent spec --json` → `result.look.gpu_limits` for UHD budgets.
 
-**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look`.
+**[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look|graph|scene`.
+
+Use [`agent scene`](agent.md#inspect-a-shot) with a linked timeline, `--frame N` or inclusive `--range A,B [--step N]`, optional `--actor ID --bone NAME`, `--tolerance-m N`, `--plan GRAPH.json` and `--expect-source SHA`. The MCP action accepts the graph inline.
 Use `agent inspect` to acquire the complete revision before any exact edit. A project may link
 `--binding FILE.binding.json` in `project compose`; the same file can accompany `--model` on standalone
 `timeline` commands. MCP tool `agent` accepts read operations and inline dry runs only.

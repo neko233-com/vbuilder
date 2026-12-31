@@ -23,6 +23,7 @@ Open the [editable project](examples/characters/astrolabe.vproject) in Motion. T
 | Style hair | [Paint scalp density and order modifiers](docs/agent.md#scalp-grooming). Generated strands inherit the scalp skin and export as tapered meshes. |
 | Fit equipment | [Replace garments](docs/equip-events.md#garment-meshes), [key socket changes](docs/equip-events.md) and [bake coupled cloth layers](docs/agent.md#mesh-cloth). [Check packed animation between frames](docs/cloth-tri-ccd.md#packed-animation-checks). For secondary motion, check [control meshes](docs/cloth-tri-ccd.md#animated-cloth) and [skinned surfaces](docs/cloth-tri-ccd.md#skinned-garment-pass). |
 | Assemble a cast | [Reference animated scenes](docs/scene-timeline.md#scene-references), override each instance and export a shared playback manifest. |
+| Check a shot | [Inspect a joint, outfit and camera](docs/agent.md#inspect-a-shot) across frames with `agent scene` or MCP. |
 | Edit source curves | [Retain imported Actions and NLA strips](docs/blend.md#editable-action-stacks), sample between keys and export a new take. |
 | Animate a shot | [Stage actors](docs/scene-timeline.md#editing-one-actor) with [camera cuts](docs/scene-timeline.md), [edit constraints](docs/scene-constraints.md#desktop-graph-editor), [connect attributes](docs/scene-constraints.md#scalar-connections) and [bake keys](docs/scene-constraints.md#bake-an-editable-take). |
 | Create effects | [Simulate smoke and fire](docs/agent.md#smoke-and-fire), insert a closed surface or export sampled volume textures. |

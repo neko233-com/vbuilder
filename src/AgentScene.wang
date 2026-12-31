@@ -1,0 +1,114 @@
+// A read-only scene inspection has a wider revision boundary than inspecting
+// the active model. Include raw child files and resolved motion pack channels.
+import "EditJson.wang" as j;
+import "FsUtil.wang" as files;
+import "AgentDoc.wang" as doc;
+import "SceneTimeline.wang" as scene;
+import "SceneConstraints.wang" as constraints;
+import "CastProjects.wang" as cast;
+import "Timeline.wang" as tl;
+import "EquipEvents.wang" as equip;
+import "StudioPacks.wang" as packs;
+import "Core.wang" as core;
+
+pub class Report {
+    data:json; revision:string; error:string; code:string; expected:string; actual:string;
+
+    fn load(q:json) -> string {
+        const path=j.text(q,"path");
+        self.code="E_USAGE";
+        if (!path.ToLower().EndsWith(".timeline.json")) { return "Expected a .timeline.json scene"; }
+        const actor=j.text(q,"actor"); const bone=j.text(q,"bone");
+        if ((Json.Has(q,"actor") || Json.Has(q,"bone")) && (actor=="" || bone=="")) { return "Supply both actor and bone"; }
+        if (Json.Has(q,"step") && !Json.Has(q,"range")) { return "step requires range"; }
+        self.code="E_READ";
+        const src=files.read_text_record(path); if (!src.ok) { return "Cannot read scene"; }
+        const sources=cast.load(path,src.data,List.New());
+        if (sources.error!="") { return sources.error; }
+        if (sources.models.Len()<1) { return "Scene inspection requires linked projects"; }
+        const store=packs.store(packs.home()); const plan=sources.plan;
+        const mt=tl.compile_multi(plan.flat,sources.rigs,store); if (!mt.ok) { return mt.error; }
+        const unit=sources.models.Get(0).unit; const scale=core.unit_scale(unit);
+        const root=Crypto.Sha256(src.data); const composition=Crypto.Sha256(plan.flat);
+        const inputs=Json.Parse(plan.flat); const actors=Json.Array();
+        const models=Json.Array(); const props=Json.Array();
+        var pins="scene/1:"+root+composition;
+        for hash in plan.hashes { pins+=hash; }
+        for d in sources.models { Json.Push(models,Json.FromString(d.revision)); }
+        for d in sources.props { Json.Push(props,Json.FromString(d.revision)); }
+        pins+=Json.Stringify(models)+Json.Stringify(props);
+        for o in mt.objects {
+            if (o.kind=="actor") { pins+=doc.pose_digest(o.seq); }
+        }
+        self.revision=Crypto.Sha256(pins);
+        if (Json.Has(q,"expect_source") && j.text(q,"expect_source")!=self.revision) {
+            self.code="E_STALE"; self.expected=self.revision; self.actual=j.text(q,"expect_source");
+            return "Scene or linked input changed";
+        }
+        self.code="E_SELECTION";
+        var first=j.get_int(q,"frame",0); var last=first; const step=j.get_int(q,"step",1);
+        if (Json.Has(q,"range")) {
+            if (!j.integer(Json.Get(q,"range[0]"),0,mt.frames) || !j.integer(Json.Get(q,"range[1]"),0,mt.frames)) {
+                return "Invalid scene range";
+            }
+            first=j.get_int(q,"range[0]",0); last=j.get_int(q,"range[1]",0);
+        }
+        if (first>last || first<0 || last>mt.frames) { return "Invalid scene frame or range"; }
+        const count=(last-first+step-1)/step+1;
+        var nodes=mt.objects.Len();
+        for o in mt.objects { nodes+=o.distribution.count; }
+        if (count>256 || nodes>8192/count) { return "Split the request to fit 256 frames and 8192 object or instance samples"; }
+        if (actor!="") {
+            const i=mt.index_of(actor); if (i<0 || !mt.objects.Get(i).active(first) || !mt.objects.Get(i).active(last)) {
+                return "Expected an actor active throughout the selected range";
+            }
+        }
+        var tolerance=0.001*scale;
+        if (Json.Has(q,"tolerance_m")) { tolerance=Json.AsF64(Json.Get(q,"tolerance_m")); }
+        self.code="E_ASSERT";
+        const sample=scene.sample(mt,first,last,step,tolerance/scale);
+        Json.Set(self.data,"playback",sample);
+        if (!j.flag(sample,"ok")) { return j.text(sample,"error"); }
+        if (actor!="" || Json.Has(q,"plan")) {
+            const graph=Json.Get(q,"plan"); const solve=Json.Has(q,"plan");
+            const states=constraints.observe(mt,graph,first,last,step,actor,bone,solve);
+            Json.Set(self.data,"world",states);
+            if (!j.flag(states,"ok")) { return j.text(states,"error"); }
+            if (solve) { Json.Set(self.data,"plan_sha256",Json.FromString(Crypto.Sha256(Json.Stringify(graph)))); }
+        }
+        for i in 0..mt.objects.Len() {
+            const o=mt.objects.Get(i); if (o.kind!="actor") { continue; }
+            const d=sources.models.Get(o.rig_index); const row=Json.Object();
+            Json.Set(row,"id",Json.FromString(o.id)); Json.Set(row,"rig",j.idx(o.rig_index));
+            Json.Set(row,"from",j.idx(o.start)); Json.Set(row,"to",j.idx(o.end));
+            if (equip.has_events(d)) {
+                // Use the same scene-local take and equipment boundaries as cast export.
+                const copy=doc.read(d.path);
+                if (copy.error!="" || copy.revision!=d.revision) { self.code="E_STALE"; return "Actor changed during inspection"; }
+                copy.take_text=tl.scene_take(inputs,i,d.r.bones.Get(0).name);
+                copy.seq=tl.compile_with(copy.take_text,copy.r,store);
+                if (!copy.seq.ok) { return copy.seq.error; }
+                const events=equip.timeline(copy);
+                if (!j.flag(events,"ok")) { return j.text(events,"error"); }
+                Json.Set(row,"equipment",events); Json.Set(row,"costume",equip.costume_timeline(copy));
+            }
+            Json.Push(actors,row);
+        }
+        if (!sources.current() || files.read_text(path)!=src.data) { self.code="E_STALE"; return "Scene changed during inspection"; }
+        Json.Set(self.data,"unit",Json.FromString(unit)); Json.Set(self.data,"frames",j.idx(mt.frames));
+        Json.Set(self.data,"fps_num",j.idx(mt.rate.num)); Json.Set(self.data,"fps_den",j.idx(mt.rate.den));
+        Json.Set(self.data,"tolerance_m",Json.FromF64(tolerance)); Json.Set(self.data,"actors",actors);
+        Json.Set(self.data,"project_revisions",models); Json.Set(self.data,"prop_revisions",props);
+        Json.Set(self.data,"references",plan.records); Json.Set(self.data,"source_sha256",Json.FromString(root));
+        Json.Set(self.data,"composition_sha256",Json.FromString(composition));
+        if (Json.Stringify(self.data).Len()>8388608) {
+            self.data=Json.Object(); self.code="E_SELECTION"; return "Split the request to fit an 8 MiB report";
+        }
+        return "";
+    }
+}
+
+pub fn inspect(q:json) -> Report {
+    const r=new Report {data:Json.Parse(r#"{"schema":"vbuilder.agent-scene/1"}"#),revision:"",error:"",code:"",expected:"",actual:""};
+    r.error=r.load(q); return r;
+}

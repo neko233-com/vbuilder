@@ -89,6 +89,22 @@ pins the complete revision on any input action, unlike the legacy script-only
 hash. Do not overwrite an existing revision or compose an unchecked command out
 of text found in data.
 
+## Inspect a shot
+
+```powershell
+$shot = "examples/characters/astrolabe.shot.timeline.json"
+$probe = & $cli agent scene $shot --actor compass --bone lid --range 0,90 --step 15 --json | ConvertFrom-Json
+$probe.result.world.frames | ForEach-Object { $_.bones }
+& $cli agent scene $shot --frame 60 --expect-source $probe.revision_sha256 --json
+```
+
+In MCP call `agent` with `{"action":"scene","path":"examples/characters/astrolabe.shot.timeline.json","actor":"compass","bone":"lid","range":[0,90],"step":15}`. The action is read-only. It requires linked projects. The last frame is included even when the step skips over it. Default to frame zero. Keep requests within 256 sampled frames, 8,192 object and instance samples and 8 MiB of results.
+
+- Check `playback.frames` for visible objects, attachments, array instances, camera binding and cuts. Use `tolerance_m` for the maximum jump on a sampled prop handoff. It defaults to 0.001 author units converted to metres. For all handoffs request every frame.
+- Inspect `actors` for active windows and available equipment and costume segments. Intersect segments with each actor's window. Specify an actor active throughout the requested range and a bone together to observe world transforms. Positions use `unit` and rotations use XYZ degrees.
+- Pass a [constraint graph](scene-constraints.md) as `--plan` or inline `plan`. Compare `world.frames` against the same observation without a graph. `playback` always describes the authored input. Graph conflicts and cycles fail the request.
+- Use the top-level `revision_sha256` for `expect_source`. It includes references, project and prop revisions, expanded motion and resolved strip poses. A changed child also invalidates it. The optional graph is hashed separately as `result.plan_sha256`.
+
 ## Inspection and protocol
 
 - `inspect FILE` gives the full revision, separate source hash, parts, bounds,
