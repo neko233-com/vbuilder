@@ -111,7 +111,7 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Attach a PCM soundtrack](docs/film.md#attach-a-pcm-soundtrack) with `film mux` and inspect it with `film audio`.
 
-[Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4, WebM, AVI or MOV export. Mix WAV strips in Studio and export stereo sound with MP4.
+[Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips before MP4, WebM, AVI or MOV export. Mix WAV or FLAC strips in Studio and export stereo sound with MP4.
 
 [Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, wang-av VP8 WebM, GIF or uncompressed AVI.
 
