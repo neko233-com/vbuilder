@@ -115,7 +115,7 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Composite a shot](docs/film.md#composite-overlays) with `film composite edit.sequence.json --device gpu --json` to check overlapping strips on Metal or D3D11 compute before MP4, WebM, AVI or MOV export. Mix WAV, FLAC, M4A or MP4 audio strips in Studio and export stereo sound with MP4.
 
-[Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, system MP4, wang-av VP8 WebM, GIF or uncompressed AVI.
+[Inspect an animation frame](docs/film.md#decode-a-frame) with `film decode FILE --frame N --json` for portable AVC, system MP4, wang-av VP8 WebM, optional FFmpeg 7 VP9 WebM, GIF or uncompressed AVI.
 
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 

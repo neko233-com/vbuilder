@@ -1,0 +1,145 @@
+// Matroska demux and inter-frame VP9 via FFmpeg 7. In-memory AVIO only.
+// Public layouts: libavformat 61 AVFormatContext/AVStream/AVIOContext,
+// libavcodec 61 AVPacket/AVCodecParameters and libavutil 59 AVFrame.
+import Av;
+import "MediaHost.wang" as Host;
+import "CodecProvider.wang" as Codec;
+import "MediaFrames.wang" as Samples;
+
+pub fn candidate(b:bytes) -> bool {
+    if (b.Len()<32 || b.Len()>67108864 || b[0]!=26 || b[1]!=69 || b[2]!=223 || b[3]!=163) { return false; }
+    var end=b.Len(); if (end>1048576) { end=1048576; }
+    for i in 4..end-4 {
+        if (b[i]==86 && b[i+1]==95 && b[i+2]==86 && b[i+3]==80 && b[i+4]==57) { return true; }
+    }
+    return false;
+}
+
+fn field(p:ptr,offset:int32) -> int32 { return Ptr.LoadI32(Ptr.Add(p,offset)) as int32; }
+
+fn picture(out:Samples.Frames,f:ptr) -> bool {
+    const w=field(f,104); const h=field(f,108);
+    if (field(f,116)!=0 || w%2!=0 || h%2!=0 || w!=out.width || h!=out.height) {
+        return out.fail("expected fixed 8-bit I420 VP9 frames");
+    }
+    if (!out.needed()) { return true; }
+    const pixels=w*h; const planes=Bytes.New(pixels+pixels/2);
+    var at=0;
+    for plane in 0..3 {
+        const src=Ptr.LoadPtr(Ptr.Add(f,8*plane));
+        const stride=field(f,64+4*plane);
+        var width=w; var height=h;
+        if (plane>0) { width=w/2; height=h/2; }
+        if (Ptr.IsNull(src) || stride<width || stride>65536) { return out.fail("invalid VP9 plane"); }
+        for y in 0..height {
+            const line=Ptr.Add(src,stride*y);
+            for x in 0..width { planes[at]=Ptr.LoadU8(Ptr.Add(line,x)) as int32; at+=1; }
+        }
+    }
+    const rgba=Av.I420ToRgba8Bt601Limited(planes,w,h,2097152,8388608);
+    if (!rgba.Ok) { return out.fail(rgba.Error); }
+    return out.rgba(rgba.Rgba);
+}
+
+class Reader {
+    api:Codec.Api; io:ptr; fmt:ptr; ctx:ptr; frame:ptr; packet:ptr;
+    fn close() {
+        self.api.release("av_packet_free",self.packet);
+        self.api.release("av_frame_free",self.frame);
+        self.api.release("avcodec_free_context",self.ctx);
+        self.api.release("avformat_close_input",self.fmt);
+        if (!Ptr.IsNull(self.io)) {
+            Ptr.CallVoid(self.api.get("av_freep"),Ptr.Add(self.io,8));
+            self.api.release("avio_context_free",self.io);
+        }
+        self.api.close();
+    }
+    fn input(b:bytes) -> string {
+        const a=self.api;
+        const issue=a.open(true); if (issue!="") { return issue; }
+        for key in ["avformat_alloc_context","avformat_open_input","avformat_close_input","avio_alloc_context",
+            "avio_context_free","av_freep","av_free","av_mallocz","av_find_input_format","av_read_frame",
+            "avcodec_find_decoder_by_name","avcodec_descriptor_get_by_name","avcodec_send_packet","avcodec_receive_frame"] {
+            if (Ptr.IsNull(a.get(key))) { return "missing FFmpeg symbol "+key; }
+        }
+        const format=a.named("av_find_input_format","matroska");
+        if (Ptr.IsNull(format)) { return "FFmpeg Matroska demuxer unavailable"; }
+        const buf=Ptr.CallPtr(a.get("av_mallocz"),b.Len()+64);
+        if (Ptr.IsNull(buf)) { return "cannot allocate WebM input"; }
+        Host.copy_into(buf,b);
+        self.io=Ptr.CallPtr(a.get("avio_alloc_context"),buf,b.Len(),0,0,0,0,0);
+        if (Ptr.IsNull(self.io)) { Ptr.CallVoid(a.get("av_free"),buf); return "cannot allocate WebM reader"; }
+        const fmt=Ptr.CallPtr(a.get("avformat_alloc_context"));
+        if (Ptr.IsNull(fmt)) { return "cannot allocate WebM demuxer"; }
+        Ptr.StorePtr(Ptr.Add(fmt,32),self.io);
+        const ref=Ptr.Alloc(8); Ptr.StorePtr(ref,fmt);
+        const status=Ptr.CallI32(a.get("avformat_open_input"),ref,0,format,0);
+        self.fmt=Ptr.LoadPtr(ref); Ptr.Free(ref);
+        if (status<0 || Ptr.IsNull(self.fmt)) { return "invalid WebM header"; }
+        return "";
+    }
+    fn read(out:Samples.Frames) -> bool {
+        const a=self.api;
+        const n=field(self.fmt,44);
+        if (n<1 || n>16) { return out.fail("expected 1..16 WebM streams"); }
+        const streams=Ptr.LoadPtr(Ptr.Add(self.fmt,48));
+        const desc=a.named("avcodec_descriptor_get_by_name","vp9");
+        const codec=a.named("avcodec_find_decoder_by_name","vp9");
+        if (Ptr.IsNull(desc) || Ptr.IsNull(codec) || Ptr.IsNull(streams)) { return out.fail("FFmpeg VP9 decoder unavailable"); }
+        var stream=Ptr.Null(); var index= -1;
+        for i in 0..n {
+            const st=Ptr.LoadPtr(Ptr.Add(streams,8*i));
+            const par=Ptr.LoadPtr(Ptr.Add(st,16));
+            if (field(par,0)!=0) { continue; }
+            if (index>=0 || field(par,4)!=field(desc,0)) { return out.fail("expected one VP9 video stream"); }
+            index=i; stream=st;
+        }
+        if (index<0) { return out.fail("missing VP9 stream"); }
+        const num=field(stream,32); const den=field(stream,36);
+        if (num<=0 || den<=0) { return out.fail("invalid WebM clock"); }
+        const scale=1000000.0*num as float64/den as float64;
+        self.ctx=Ptr.CallPtr(a.get("avcodec_alloc_context3"),codec);
+        self.frame=Ptr.CallPtr(a.get("av_frame_alloc")); self.packet=Ptr.CallPtr(a.get("av_packet_alloc"));
+        if (Ptr.IsNull(self.ctx) || Ptr.IsNull(self.frame) || Ptr.IsNull(self.packet) ||
+            Ptr.CallI32(a.get("avcodec_parameters_to_context"),self.ctx,Ptr.LoadPtr(Ptr.Add(stream,16)))<0 ||
+            !a.option(self.ctx,"max_pixels",2097152) || !a.option(self.ctx,"threads",2) ||
+            Ptr.CallI32(a.get("avcodec_open2"),self.ctx,codec,0)<0) { return out.fail("cannot configure bounded VP9 decoder"); }
+        const read=a.get("av_read_frame"); const send=a.get("avcodec_send_packet"); const recv=a.get("avcodec_receive_frame");
+        var delay:int64=0;
+        for i in 0..65537 {
+            const code=Ptr.CallI32(read,self.fmt,self.packet);
+            const eof=code== -541478725;
+            var packet=self.packet;
+            if (eof) { packet=Ptr.Null(); }
+            else if (code<0) { return out.fail("damaged WebM packet"); }
+            else if (field(packet,36)!=index) { Ptr.CallVoid(a.get("av_packet_unref"),packet); continue; }
+            else {
+                if (field(packet,32)<1 || field(packet,32)>4194304) { return out.fail("VP9 packet exceeds bounds"); }
+                const duration=Ptr.LoadI64(Ptr.Add(packet,64)) as float64*scale;
+                if (duration>0 && duration<=10000000) { delay=Math.Round(duration) as int64; }
+            }
+            const sent=Ptr.CallI32(send,self.ctx,packet);
+            if (!eof) { Ptr.CallVoid(a.get("av_packet_unref"),packet); }
+            if (sent<0) { return out.fail("invalid VP9 packet"); }
+            while (true) {
+                const result=Ptr.CallI32(recv,self.ctx,self.frame);
+                if (eof && result== -541478725) { return out.finish(); }
+                if (!eof && (result== -11 || result== -35)) { break; }
+                if (result<0) { return out.fail("VP9 decode failed"); }
+                const pts=Ptr.LoadI64(Ptr.Add(self.frame,136)) as float64*scale;
+                if (pts<0 || pts>86400000000.0) { return out.fail("missing VP9 frame time"); }
+                if (!out.begin(field(self.frame,104),field(self.frame,108),Math.Round(pts) as int64,delay) ||
+                    !picture(out,self.frame)) { return false; }
+            }
+        }
+        return out.fail("WebM packet limit exceeded");
+    }
+}
+pub fn decode(b:bytes,num:int32,den:int32,frame:int32,pixels:int32) -> Samples.Frames {
+    const out=Samples.create(num,den,frame,pixels);
+    if (!candidate(b) || pixels<1 || pixels>67108864) { out.fail("expected a bounded VP9 WebM"); return out; }
+    const r=new Reader {api:Codec.create(),io:Ptr.Null(),fmt:Ptr.Null(),ctx:Ptr.Null(),frame:Ptr.Null(),packet:Ptr.Null()};
+    const issue=r.input(b);
+    if (issue!="") { out.fail(issue); } else { r.read(out); }
+    r.close(); return out;
+}
