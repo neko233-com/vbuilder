@@ -30,6 +30,23 @@ if ($LASTEXITCODE) { throw 'Bake failed' }
 if ($LASTEXITCODE -or (Get-FileHash build/noon.glb).Hash -ne (Get-FileHash build/keeper.glb).Hash) { throw 'Check animation' }
 ```
 
+## Patrol handoff
+
+Use the CLI from the previous example. Check the stair landing with the shot camera, then export the reviewed revision. If the assets change, inspect them again. The three files contain the keeper, the courtyard and the moving camera.
+
+```powershell
+$shot = 'examples/noon.patrol.timeline.json'
+$stem = "build/patrol-$([DateTime]::UtcNow.Ticks)"
+$preview = & $cli agent viewport $shot --actor keeper --frame 120 --shot-camera --device gpu --width 320 --height 240 --dry-run --json | ConvertFrom-Json
+if (!$preview.ok -or $preview.result.visible_pixels -le 0) { throw 'Check the stair landing and GPU backend' }
+$receipt = & $cli agent export-cast $shot --expect-source $preview.revision_sha256 -o "$stem.cast.json" --json | ConvertFrom-Json
+if (!$receipt.ok) { throw $receipt.message }
+$copy = & $cli agent verify-cast "$stem.cast.json" --manifest-sha256 $receipt.output_sha256 --json | ConvertFrom-Json
+if (!$copy.ok -or $copy.result.streams_checked -ne 3 -or $copy.result.samples_checked -ne 289) { throw 'Incomplete patrol' }
+```
+
+To [check a delivered copy](../docs/scene-timeline.md#receiving-a-cast), repeat the last two lines with the receiver's path and the sender's digest. The shot runs from frame 0 through 288, inclusive. A successful receipt still needs a playback test in the target engine.
+
 # Star Atlas
 
 [Animated compass](models/astrolabe.glb) · [Open in Motion](../examples/characters/astrolabe.vproject) · [Source](../examples/characters/astrolabe.vbuilder) · [Skill](../skills/skill-character-3d/SKILL.md)

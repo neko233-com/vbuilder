@@ -26,7 +26,7 @@
 
 [Agent 导出](docs/agent.md#inspect-a-shot)可复用预览返回的 `revision_sha256`。角色、庭院或镜头有变更时，先重新检查场景。
 
-拷贝到引擎项目后，可独立[验收交付目录](docs/scene-timeline.md#receiving-a-cast)，核对文件、装备分段和相机切点。
+跟着[巡逻镜头示例](demo/README.md#patrol-handoff)从 GPU 预览走到导出。拷贝到引擎项目后，可独立[验收交付目录](docs/scene-timeline.md#receiving-a-cast)，核对文件、装备分段和相机切点。
 
 ## 星图 · 领航员的随身星盘
 

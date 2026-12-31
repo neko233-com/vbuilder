@@ -45,6 +45,20 @@ a particular build. A test path alone provides no run status. For GPU work, chec
 backend separately from Metal or D3D12 window presentation. Record engine imports separately
 from file readback. A release still requires both supported hosts.
 
+## Production priorities
+
+Use the [patrol handoff](../demo/README.md#patrol-handoff) as a repeatable integration test. Advance each area against the evidence below. Keep the existing comparison rows open where a workflow still lacks coverage.
+
+| Order | Work | Evidence to collect |
+|---|---|---|
+| 1 | Deforming characters, clothing and gear | Pair the rigid keeper with a deforming figure. Replay shoulder twist, elbow flexion, planted feet, outfit changes and cloth contacts. Compare skin weights, shape deltas and per-frame vertex errors after import. Check quad flow and pole placement at joints and verify multi-tile paint across socket switches. |
+| 2 | Modular levels and traversal | Exercise adjoining coplanar pieces, rotated stairs, obstructed portals and moving doors in [Meridian Court](../examples/levels/meridian.json). Check manifold edges, reachable cells, foot clearance and mesh contact against the same authored geometry. Include shaped lettering and CFF signs. |
+| 3 | GPU rendering and scale | Replay the full shot on Metal and Windows hardware. Track compute dispatch, presentation, CPU fallback, peak memory and frame time separately. Use thin walls, translucent layers and offscreen lights to test visibility and probe leaks. Measure transmission, volume, indirect light and color transforms against reference samples. |
+| 4 | Engine playback | Run the same checked delivery through Unity, Unreal and BlackEngine. Record import, runtime motion, camera cuts, collisions, texture channels and first frame per engine. Reimport changed assets and check scale, root motion, FBX interchange and the Unreal transfer workflow. |
+| 5 | Authoring and review | Record actual pen pressure, compare sequencer overlaps and transitions at frame boundaries, and check decoded audio sync after muxing. Exercise the outstanding add-on tasks through desktop editing and Agent replay. |
+
+For release, recheck every remaining row and run the full candidate gates on one commit with native macOS arm64 and Windows x64 results. Keep the runtime receipts separate from GLB verification and art review.
+
 ## Reference workflows and local checks
 
 | Work | Reference | Local check |

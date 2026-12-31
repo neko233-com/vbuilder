@@ -22,7 +22,7 @@ In [Meridian Court](examples/noon.patrol.timeline.json), try **Probe light** and
 
 Reuse the preview's `revision_sha256` with [Agent cast export](docs/agent.md#inspect-a-shot) to deliver the actor, courtyard and moving camera together.
 
-After copying the shot, check the [manifest and every GLB](docs/scene-timeline.md#receiving-a-cast) before importing them.
+Follow the [patrol walkthrough](demo/README.md#patrol-handoff) from GPU preview through export. After copying the shot, check the [manifest and every GLB](docs/scene-timeline.md#receiving-a-cast) before importing them.
 
 Replace `--yaw 90` with [`--shot-camera`](docs/scene-timeline.md#shot-viewport) to inspect the follow camera used by the desktop timeline.
 
