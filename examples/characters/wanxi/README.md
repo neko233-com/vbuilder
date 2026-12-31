@@ -39,6 +39,19 @@ try {
 
 打开输出目录的 patrol、storm 或 workshop 对应的 .vproject。工程时间线默认是呼吸待机。多动作 GLB 由本配方从同一几何和绑定烘焙。换装按整套模型切换。每个 GLB 含 idle、walk、run、sprint、reverse、crouch、jump、land、turn_left、turn_right 和十二个 face_ 动作。移动循环以原地步态为主，实际位移由宿主控制。表情动作直接切换，避免在收纳位置间做缓慢交叉淡化。当前样件未合并材质批次，尚需在目标场景评估性能。
 
+## 对照 PDF 的局部视图
+
+[取景表](detail-views.txt)每行指定一次正交投影。保留和排除列接受逗号分隔的部件名，末尾的星号匹配前缀。角度用度，中心和视场高度用 cm。[插页表](plates.txt)按原页编号关联四个机位。例如 `X51a` 至 `X51d` 对应 `X51` 的四幅睫毛图。用以下命令在上方构建脚本的 try 块内复拍。
+
+```powershell
+& $w build-bin scripts/DetailViews.wang --backend native --no-plugins -o "$out-views"
+if ($LASTEXITCODE) { throw 'View tool build failed' }
+& "$out-views/$exe" "$src/wanxi.vbuilder" "$src/detail-views.txt" "$out/plates"
+if ($LASTEXITCODE) { throw 'View capture failed' }
+```
+
+`plates/views.json` 记录源文件摘要、相机、GPU 后端、入选部件和可见像素。遮挡可能导致部件计数为零。分色图只用于确认可见区域，颜色会循环使用。
+
 ## 运动、换装与布料
 
 三套装束保持相同的 37 关节顺序。日巡和夜潮把 `# @bind hips left_hem right_hem front` 用于前裙褶、衬里、斜带和腰包。权重由顶点高度与前后位置决定，中心线混合两侧。屈髋时左右裙摆独立抬升。修造装的裤腿直接跟随腿骨。新增衣装时，从最接近的替换段开始，保留头部边界与骨名，更新 character.json 和 bake.wang 的衣装列表，给下方测试添加对应样本。
