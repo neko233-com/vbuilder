@@ -1,5 +1,15 @@
 # Agent-first asset repair
 
+## Face light
+
+`vbuilder-cli agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --ortho --yaw 0 --pitch 0 --dry-run --json` uses the [face light grid](../examples/characters/lune.face-light.json). MCP accepts the same object in `face_light` and the result echoes it. Select cel shading or omit shading. Incompatible with `viewport_pbr`.
+
+A `vbuilder.face-light/1` object requires a unique visible-scene mesh name in `part`, `angle` (−180..180 degrees relative to the head), `softness` (0..45 degrees), `mapping` and `rows`. Each row runs from the viewer's left to right, starting at the forehead and ending at the chin. Set 2..64 rows and 2..64 equal-length columns of thresholds in degrees from 0 to 180. Higher numbers stay lit longer. The file limit is 64 KiB.
+
+- Positive light angles illuminate the +U cheek. Negative angles mirror the lookup. Zero lights the whole face and ±180 puts it in full shade. Around the threshold, smoothstep spans twice the softness. At zero softness equality is dark.
+- `front` fits X and Z to current mesh bounds. Use `uv` with per-corner UVs for turning heads. Clamp each corner to the unit square, then interpolate through the viewport's RGB channels and sample the grid bilinearly. V=1 is the first row. Use a dedicated face mesh without stacked UV islands.
+- CPU resolves the ramp and outlines after CPU or GPU visibility. The supplied angle stays relative to the head across frames. The viewport preserves the source material, pick IDs and game exports.
+
 ## Material viewport
 
 Use `--shading material|studio|solid|wire|cel` on `agent viewport` or pass `shading` to MCP. Material is the default and the only mode that accepts `viewport_pbr`. Wire shades visible triangle edges while retaining solid view depth and pick IDs. Read `result.shading` and `result.viewport_gpu.backend` separately.

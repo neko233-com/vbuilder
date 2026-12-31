@@ -2,6 +2,8 @@
 
 The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material view settings object](studio.md#gpu-视口). Optional `reflections` (0..1), `bounce` (0..2), `probes` (0..3) and `fog` (0..5) default to zero. Capture `viewport_gpu` reports `screen_lighting` (off, unavailable, paint overlay or the compute backend), `reflected_pixels`, `bounce_pixels`, `probe_rays`, `indirect_pixels` and `fog_pixels`. Counts can overlap. Set integer `paint_size` to 32..1024 to sample project slots in the GPU Material pass, or zero to disable. `paint_parts` counts uploaded sheets and `paint_triangles` counts submitted textured triangles after clipping.
 
+Optional `face_light` on agent viewport selects cel shading and echoes the validated [vbuilder.face-light/1 profile](agent.md#face-light). Desktop captures instead report `face_light_part` and `face_light_angle` when active.
+
 Agent viewport requests accept `shading` (`material` by default, `studio`, `solid`, `wire` or `cel`). The report echoes `shading`. `viewport_pbr` requires `material`.
 
 `viewport_gpu.residency` reports current `input_capacity_bytes` and cumulative `logical_bytes`, `uploaded_bytes`, `input_allocations`, `unchanged_inputs` and `submissions` for the device session. Transfers count writes into Metal shared memory or D3D11 buffer updates. This excludes display memory and output buffers.

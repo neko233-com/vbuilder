@@ -1,5 +1,7 @@
 # vbuilder CLI Reference
 
+`vbuilder-cli gui examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` opens cel mode. The editor and `agent viewport` accept the same [face light file](agent.md#face-light).
+
 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` opens Material mode with the [desktop lighting controls](studio.md#gpu-视口). The native editor accepts the same option. Supply one JSON object up to 16 KiB. An explicit shading mode must be `material`.
 
 Use `agent viewport MODEL --shading material|studio|solid|wire|cel --dry-run --json` to select the desktop shading mode. Only Material accepts `--viewport-pbr`.

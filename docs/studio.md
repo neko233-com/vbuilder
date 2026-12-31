@@ -1,5 +1,9 @@
 # 工作区、动作与扩展
 
+## 脸部转光
+
+用 `vbuilder examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` 打开卡通视图。在单视口内按住 Shift 滚轮，每格转光 5°。改[角度表](../examples/characters/lune.face-light.json)中的数值可以逐行控制额头、鼻梁和脸颊的阴影。数值越大，进入阴影越晚。当前配置随启动载入，仅用于预览。角色转头时推荐使用独立脸部 UV，按[坐标和范围约定](agent.md#face-light)绘制。
+
 ## 长发、布料与飘絮
 
 自有网格可粘贴含 `guides` 的[飘带配方](../examples/characters/ribbon.json)。先打开[对应场景](../examples/characters/ribbon.vbuilder)，按 Ctrl+V 粘贴配方。用左右按钮选择部件。视口中的蓝色折线显示静止姿态的引导线，橙色点是当前选区。单击控制点会暂停播放，拖动时保持相机深度，按住 Shift 可微调。拖动中按 Esc 只取消本次移动。松开鼠标后从原场景重算，保留锁定权重。拖动空白处仍可旋转视角。也可以在「引导点」选择序号，再调整 X、Y、Z 滑杆。单击坐标值可恢复粘贴时的位置。Ctrl+Z 和 Ctrl+Y 可撤销和重做引导点编辑，Ctrl+C 复制更新后的配方。使用了 [Agent 蒙皮层](agent.md#weight-layers)的部件应先在副本上合并图层再重绑。

@@ -120,6 +120,8 @@
 
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 
+在[脸部转光示例](docs/studio.md#脸部转光)中用 Shift 加滚轮控制 Lune 的脸部阴影，编辑角度表可单独调整鼻梁和脸颊。
+
 在渲染面板调整「焦散光子数」或在[渲染配置](docs/agent.md#look-and-brush)中设置 `photons`，可模拟玻璃聚光。
 
 在渲染面板用「加载合成」导入[自定义节点](examples/twilight.look.json)或[指定 OCIO 色彩空间转换](docs/agent.md#ocio-profiles)，也可加载 [3D 调色表](docs/agent.md#look-and-brush)，或为 `agent look` 添加 `--lut examples/visor-grade.cube`，让角色和关卡共用同一套调色设置。

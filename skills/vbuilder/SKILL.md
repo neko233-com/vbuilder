@@ -380,6 +380,8 @@ For [shot QA](../../docs/agent.md#inspect-a-shot), run `agent scene SHOT.timelin
 
 Compare `viewport_gpu.residency.uploaded_bytes` to `logical_bytes` within one session. Measure timings separately.
 
+For cel face lighting use `agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --dry-run --json`. Check both signs of the angle. The CPU resolves the painted shadow after visibility.
+
 Use `agent viewport MODEL --shading wire --dry-run --device gpu --json` to check visible triangle edges. Other modes are `studio`, `solid`, `cel` and the default `material`. Pass `viewport_pbr` only in Material mode.
 
 For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scene SHOT.timeline.json --plan FILE.rigid.json --frame N --json`. Check `rigid.stats.continuous_impacts`, release, final pose, `revision_sha256` and `plan_sha256`. Pin both when running `timeline scene rigid` and compare `baked_sha256` before cast export.
