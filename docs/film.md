@@ -16,6 +16,29 @@ if ($proof.ok) { & $cli film decode walk.mp4 --frame 50 --expect-source $proof.r
 
 The CLI and read-only MCP `film` tool can inspect a zero-based frame. Inputs up to 64 MiB include GIF, uncompressed RGB AVI and single-track MP4 produced by the portable VBuilder AVC encoder. For MP4 the decoder verifies the exact codec description, seeks from the preceding IDR and reads limited-range 4:2:0 PCM macroblocks and P skips. It rejects other encoders, filters and motion-compensated frames. PNG output is CLI-only and requires a new path, a matching input digest and at most 8 MiB encoded. `film verify` independently checks the index and access units.
 
+## Composite overlays
+
+Use this `edit.sequence.json` beside two silent portable AVC movies at 24 fps. The first active base clip sets the canvas. Here it must be at least 80 × 48 pixels.
+
+```json
+{"schema":"vbuilder.sequence/1","fps":24,
+ "sources":[{"id":"a","path":"walk.mp4"},{"id":"b","path":"detail.mp4"}],
+ "strips":[{"id":"shot","source":"a","out":24},
+           {"id":"inset","source":"b","in":1,"out":13,
+            "overlay":{"start":4,"rect":[16,12,64,36],"opacity":80,"fade_in":4,"fade_out":4,"wipe":6}}]}
+```
+
+```powershell
+$proof = & $cli film composite edit.sequence.json --frame 7 --device gpu --json | ConvertFrom-Json
+if ($proof.ok) { & $cli film composite edit.sequence.json --frame 7 --device gpu --expect-source $proof.revision_sha256 -o build/layered.mp4 --json }
+```
+
+- Base strips concatenate using explicit exclusive `out`. Each overlay starts at its zero-based output frame, must fit the base duration and draws in strip order. A trim can begin between IDRs. A repeated strip gets one envelope across all repeats. Muted strips contribute no frames.
+- `rect` is an optional top-left pixel rectangle [x,y,width,height] within the canvas, default full size. Opacity defaults to 100 percent. Fade-in and wipe reach full strength on their Nth frame. Fade-out applies the same ramp in reverse. Lengths default to zero. Sampling uses nearest pixel centres and source-over in display RGB.
+- In Studio use Overlay, At head, the opacity percentage, Fade, Wipe and Base. Next cycles through obscured strips. Red indicates an overrun. The edit `{"op":"overlay","id":"inset","layer":{"start":4,"opacity":60}}` replaces the whole overlay. Use `{"op":"base","id":"inset"}` before splitting. Copy JSON preserves resolved layers. Stream-copy commands reject overlays.
+- CLI and read-only MCP return a decoded frame digest (default frame 0). CLI output renders the whole edit. The revision pins the sheet, every source and the active backend. Default `auto` prefers Metal or D3D12 and reports CPU fallback. Explicit `gpu` requires hardware. AVC decoding and encoding run on CPU.
+- Up to eight MP4 sources totalling 64 MiB, 4096 per side, 2,097,152 pixels per source frame, 15 simultaneous layers under 8,388,608 input pixels. Up to 8192 base frames, 64 Mi output pixels, 512 Mi pixels of seek/decode work and 8 MiB per new MP4. Use matching frame rates.
+
 ## Non-destructive strip editing
 
 `film sequence` reads a **.sequence.json** sheet and existing silent VBuilder MP4 files, not a film render recipe. No preview or re-encoding is required for byte-range copies. Use a new output. For example, place the following beside an existing 24 fps movie of at least 72 frames with an IDR at frame 48.
@@ -43,7 +66,7 @@ if ($plan.ok) { & $cli film splice cut.sequence.json --expect-source $plan.revis
 - Strips concatenate in order. Ranges are zero-based source frames **[in,out)**, defaulting to the whole source. In points must be IDR sync frames; invalid starts report the preceding sync without silently rounding. Optional `repeat` 1..128 and `muted` boolean. A muted strip contributes no frames.
 - Optional `edits` run in order. Use `trim` with in and/or out, `split` with an interior source frame at and new_id on a non-repeated strip, `duplicate` with new_id, `move` to a zero-based final index, `mute` with muted, `repeat` with count, or `delete`. Each targets id. `{"op":"undo"}` and `{"op":"redo"}` have no id. New edits after undo clear redo. Sources and the input sheet never change.
 - The read-only CLI/MCP action `sequence` reports resolved strips with inclusive first/last output frames and optional sample (strip, source, source_frame, iteration). Its revision covers the sheet and all source digests. CLI-only `splice` rechecks pinned input bytes, remaps sync and sample tables, verifies the staged movie and never overwrites a file. No frame decoding, transitions, or sound.
-- Studio's Render workspace **VSE** button opens the desktop Sequence Editor after `sequence_load(json)`: it draws the frame ruler, sequential lane, muted lane and a seekable playhead; click strips to select, drag either edge handle to trim, and use Split/Mute/Repeat/Copy/Delete/Move buttons with 64-step undo/redo and Copy JSON (`vbuilder.sequence/1` with resolved strips and empty edits). The editor does not decode frames or audio; `film splice` remains the publication path.
+- Studio's Render workspace **VSE** button opens the desktop Sequence Editor after `sequence_load(json)`: it draws the frame ruler, sequential lane, muted lane and a seekable playhead; click strips to select, drag either edge handle to trim, and use Split/Mute/Repeat/Copy/Delete/Move buttons with 64-step undo/redo and Copy JSON (`vbuilder.sequence/1` with resolved strips and empty edits). The editor does not decode frames or audio; `film splice` publishes cuts and `film composite` renders overlay edits.
 - Up to 1 MiB per sheet, 64 sources, 512 strips, 128 edits, 5M total input frames and 5M output frames, 20M cumulative index scans and 64 GiB cumulative input rechecks.
 
 ## Audio and frame decode modules
