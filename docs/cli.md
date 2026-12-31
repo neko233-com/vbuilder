@@ -63,7 +63,7 @@ Studio **Curves → Fields → Copy field** gives the operation for the plan’s
 
 **[Bend a mesh](spec.md#curve-deformation)**: `vbuilder-cli eval examples/curve_deform.vbuilder --json`. For selected vertices use an Agent plan with `mesh.curve_deform`.
 
-For a limb, use `agent apply` with `"method":"limb"` on a single `model.remesh` source and inspect `joint_ring`. Use `agent apply` with [model.remesh](agent.md#solid-remesh), `"flow":4` and optional `bend_zones` to compare joint pole counts before binding.
+For a limb or hollow cuff, use `agent apply` with `"method":"limb"` on a single `model.remesh` source and inspect `joint_ring`. Use `agent apply` with [model.remesh](agent.md#solid-remesh), `"flow":4` and optional `bend_zones` to compare joint pole counts before binding.
 
 **[Adaptive sculpt](agent.md#adaptive-sculpt)**: use `mesh.dyntopo` (optional `"collapse_ratio":0.35` to contract short edges; add `paired_collapse:true` for symmetry) or `model.remesh` for a voxel / quad / field (QEF signed-distance dual contouring) copy with `agent apply FILE --plan PLAN --dry-run --json`, or run `eval` on a script containing `box(8,8,8) |> refine(2,passes=2)`.
 
