@@ -215,7 +215,8 @@ Inspect `result.rigid.stats.joints` for [hinge travel and anchor error](scene-ti
   external editors. Check `result.output.revision_sha256` on subsequent calls.
 - `bake FILE -o NEW.glb [--step 1 --tolerance-m 0.00001]` needs an explicit
   binding. It compares packed joint IDs, inverse binds, all joint axes/heads, shape weights,
-  position and normal offsets, skin weights, indices, UVs and posed
+  [authored corner normals](face-attributes.md), position and normal offsets,
+  skin weights, indices, UVs and posed
   positions with the authoring data. All integer frames by default; larger
   steps always include the last. Position, joint and shape delta tolerances in **metres**; axis and shape-weight errors ≤ 0.002. The final
   file is byte-checked. For separate event metadata or BVH use
