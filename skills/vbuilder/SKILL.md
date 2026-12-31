@@ -24,6 +24,7 @@ Use `agent export-static FILE --parts '["rivets","left_plate"]' -o NEW.glb` to o
 Use `--paint-size 256` on Agent static, UV or bound exports to bake per-face base and ORM, plus authored emission and normals. Verify `painted_parts` and compare the channel hashes on both exports. Fix overlapping UVs and increase resolution for undersampled faces. See [Noon's dial](../../docs/agent.md#painted-delivery).
 
 For preview, set `viewport_pbr.paint_size` to the same integer. Verify `paint_parts`, `paint_triangles`, and the mask on a moving close-up. Report any CPU fallback explicitly.
+Use Sculpt → Texture paint on a saved rest mesh. Save the plan for Agent replay against that exact project revision, then export the new project.
 
 For pressure-drawn emblems use [model.ink relief](../../docs/agent.md#ink-relief). Fit the scale and origin to the host surface, inspect closure and openings, then export the intended parts.
 

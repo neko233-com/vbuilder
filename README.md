@@ -52,6 +52,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Build paired equipment | Feed the [plate and stud](examples/characters/pauldrons.vbuilder) into an [editable graph](examples/characters/pauldrons.field.json) to [raise, place and mirror 24 rivets](docs/agent.md#geometry-graphs). |
 | Deliver the trim | [Export only the rivets](docs/agent.md#static-part-selection) with `agent export-static build/rivets.vproject --part rivets -o build/rivets.glb`. |
 | Paint the dial | Apply [the crescent and stars](examples/characters/noon.dial.plan.json) and [bake matching textures](docs/agent.md#painted-delivery) for the loose dial and animated keeper. |
+| Paint on a model | In **Sculpt → Texture paint**, brush the rest mesh, undo a stroke and save the project or a [replayable Agent plan](docs/agent.md#painted-delivery). |
 | Preview a costume | Load the [dial settings](examples/characters/noon.dial.viewport.json) or toggle **Paint slots** in View to check the animated result on the GPU. |
 | Draw a badge | Turn [four pressure strokes](examples/characters/star-badge.grease.json) into a [closed emblem](docs/agent.md#ink-relief) with separate front and back UVs. |
 | Add lettering | In Curves → Lettering, [extrude a local font](docs/agent.md#outline-lettering) for a nameplate or sign. Preserve holes, accents and UVs in the exported mesh. |
