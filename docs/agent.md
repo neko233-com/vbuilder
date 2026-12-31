@@ -1,5 +1,19 @@
 # Agent-first asset repair
 
+## Multiresolution sculpting
+
+Use an unbound explicit part and a dedicated `vbuilder.agent-edit/1` plan containing only `mesh.multires` operations. The following `ops` adds a fine stroke and returns to the original cage.
+
+```json
+[
+  {"op":"mesh.multires","part":"boot","level":1},
+  {"op":"mesh.multires","part":"boot","level":1,"stroke":{"mode":"grab","vertices":[10],"strength":1,"delta":[0,0,0.05]}},
+  {"op":"mesh.multires","part":"boot","level":0}
+]
+```
+
+Set `level` alone to change display resolution. Optional `detail` replaces all [offset rows](spec.md#multiresolution-sculpting). Alternatively `stroke` uses local `mesh.brush` settings at the current level without an op or part. A final generated stage on its own line holds all offsets in the script. Other geometry stages after that line start a new cage. Each step reports `level` and `detail_rows`. A changed recipe reports `sculpt_source_changed` even if the visible geometry is unchanged. Protecting the part or its vertices prevents stack edits. Geometry checks and budgets measure the displayed level.
+
 ## Face light
 
 `vbuilder-cli agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --ortho --yaw 0 --pitch 0 --dry-run --json` uses the [face light grid](../examples/characters/lune.face-light.json). MCP accepts the same object in `face_light` and the result echoes it. Select cel shading or omit shading. Incompatible with `viewport_pbr`.

@@ -1,5 +1,9 @@
 # 工作区、动作与扩展
 
+## 多级雕刻
+
+选中未绑定模型的显式部件，在雕刻面板底部按「提高细分」。笔刷位移按当前级别保存。用「降低细分」回到基础网格改轮廓，再升回原级别即可恢复细节。当前显示级别用于导出。层间使用模型坐标位移，旋转大角度时应复核细节。细分层保存在源文件末级独立的 `multires` 行。不要在该行之后改变顶点顺序再继续原层雕刻。使用多级雕刻时关闭动态拓扑。支持撤销、重做与[Agent 重放](agent.md#multiresolution-sculpting)。
+
 ## 脸部转光
 
 用 `vbuilder examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json` 打开卡通视图。在单视口内按住 Shift 滚轮，每格转光 5°。改[角度表](../examples/characters/lune.face-light.json)中的数值可以逐行控制额头、鼻梁和脸颊的阴影。数值越大，进入阴影越晚。当前配置随启动载入，仅用于预览。角色转头时推荐使用独立脸部 UV，按[坐标和范围约定](agent.md#face-light)绘制。
