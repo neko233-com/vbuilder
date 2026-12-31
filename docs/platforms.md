@@ -81,7 +81,7 @@ pwsh -NoProfile -File ./scripts/engine-fixture-report.ps1 -ReviewedFixture -Unit
 pwsh -NoProfile -File ./scripts/release-candidate.ps1 -Mode Full -ReviewedFixture -UnityPipeline
 ```
 
-可在下方导入诊断命令中追加 `-BlackEngineMasks`。VBuilder 将 BlackEngine 的 CPU 蒙皮结果从正面、侧面和斜向投影，使用 Wang 的 [WGDL v2](https://github.com/neko233-com/wang-gui/blob/5b7ef5e224f224d157bd3d6e689634d22bb07b38/drawlist/TextureProviderV2.md) 离屏接口在 GPU 绘制三角形轮廓。按平台请求 Metal 或 D3D12，后端不可用时失败。每个角度对行走角色回读 17 次、对护腕回读 7 次 512×512 RGBA，逐帧与编辑器独立投影计算交并比，最低要求 0.995。每个角度还须有至少四种不同的轮廓。结果位于 `offscreen_masks`。该诊断仅验证离屏三角形覆盖，不验证深度、材质、计算着色器、桌面窗口或引擎运行帧。
+可在下方导入诊断命令中追加 `-BlackEngineMasks`。VBuilder 将 BlackEngine 的 CPU 蒙皮结果从正面、侧面和斜向投影，使用 Wang 的 [WGDL v2](https://github.com/neko233-com/wang-gui/blob/5b7ef5e224f224d157bd3d6e689634d22bb07b38/drawlist/TextureProviderV2.md) 离屏接口在 GPU 绘制三角形轮廓。按平台请求 Metal 或 D3D12，后端不可用时失败。每个角度对行走角色回读 17 次、对护腕回读 7 次 512×512 RGBA，逐帧与编辑器独立投影计算交并比，最低要求 0.995。每个角度还须有至少四种不同的轮廓。静态关卡 Meridian Court 另有三个角度，分批绘制并保留前一批的覆盖。BlackEngine 导入 1,277 个场景实体和 23,748 个三角形，逐面角核对世界坐标，并检查 GLB 携带的碰撞盒、门洞、楼梯与步行图。步行图仅验证交付数据，未在引擎中寻路。结果位于 `offscreen_masks`。该诊断仅验证离屏三角形覆盖，不验证深度、材质、计算着色器、桌面窗口或引擎运行帧。
 
 护腕用例由 `integration/GearReference.wang` 从绑定数据和原始动作独立计算参考位置，同时导出带两个关节、双四元数修正和单帧扣件形变的 GLB。适配器用 BlackEngine 的 glTF 访问器解码 6 个形变目标和两块 UV 之间的 8 个共享顶点，按权重在绑定空间应用位置增量，再交给 BlackEngine 蒙皮。7 个非等间隔采样共检查 2,016 个三角形角点，误差须小于 0.000001 米。报告中的 `guard` 和 `offscreen_masks.guard` 不代表引擎自行播放形变轨或读取贴图。
 

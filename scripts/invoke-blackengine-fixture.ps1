@@ -75,9 +75,11 @@ try {
     # the GLB writer and the BlackEngine runtime. Run it in the isolated work dir.
     Push-Location -LiteralPath $repo
     try {
-        foreach ($file in 'guard.glb','guard-reference.bin','guard-engine.bin') {
-            if (Test-Path -LiteralPath (Join-Path $work $file)) { throw "Stale guard fixture $file" }
+        foreach ($file in 'guard.glb','guard-reference.bin','guard-engine.bin','meridian.json','court.glb','court-reference.bin','court-reference.json','court-engine.bin') {
+            if (Test-Path -LiteralPath (Join-Path $work $file)) { throw "Stale fixture $file" }
         }
+        $hashes['integration/CourtReference.wang'] = (Get-FileHash 'integration/CourtReference.wang').Hash.ToLowerInvariant()
+        if ($ImportOnly) { Copy-Item -LiteralPath 'examples/levels/meridian.json' -Destination $work }
         $hashes['integration/GearReference.wang'] = (Get-FileHash 'integration/GearReference.wang').Hash.ToLowerInvariant()
         $source = 'integration/WalkReference.wang'
         $hashes[$source] = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
@@ -103,6 +105,11 @@ try {
     if ($LASTEXITCODE -or (Get-Item -LiteralPath 'walk-reference.bin').Length -ne 1015988) { throw 'Missing editor walk reference.' }
     foreach ($file in 'human_180.vbuilder','walk-reference.bin','guard.glb','guard-reference.bin',"reference/vbuilder$ext") {
         $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+    }
+    if ($ImportOnly) {
+        foreach ($file in 'meridian.json','court.glb','court-reference.bin','court-reference.json') {
+            $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+        }
     }
     foreach ($rel in $modules) {
         $src = Join-Path $engine $rel
@@ -160,6 +167,11 @@ try {
     $metrics.upstream_ownership_diagnostics = $diagnostics
     $metrics.check_log_sha256 = (Get-FileHash -LiteralPath 'check.log').Hash.ToLowerInvariant()
     if ($ImportOnly) {
+        $court=$metrics.court
+        if ($court.source_sha256 -ne $hashes['court.glb'] -or $court.engine_sha256 -ne (Get-FileHash 'court-engine.bin').Hash -or
+            $court.entities -ne 1277 -or $court.triangles -ne 23748 -or $court.collision_boxes -ne 1007 -or
+            $court.stairs -ne 2 -or $court.doorways -ne 14 -or $court.walk_nodes -ne 27 -or $court.walk_links -ne 37 -or
+            $null -eq $court.max_error_m -or $court.max_error_m -ge 0.00001) { throw 'Meridian Court geometry or metadata mismatch.' }
         if ($rc -or (Test-Path 'cpu.png') -or (Test-Path 'frame.png') -or (Test-Path 'metrics.json')) {
             throw 'Import-only execution failed or produced unexpected frame data.'
         }
@@ -174,12 +186,15 @@ try {
                 $mask.engine_sha256 -ne $metrics.engine_poses_sha256 -or $mask.engine_sha256 -ne (Get-FileHash 'engine-poses.bin').Hash -or
                 $mask.guard.engine_sha256 -ne $metrics.guard.engine_sha256 -or $mask.guard.editor_sha256 -ne $hashes['guard-reference.bin'] -or
                 $mask.guard.samples.Count -ne 21 -or $mask.guard.minimum_iou -lt 0.995 -or
+                $mask.court.engine_sha256 -ne $court.engine_sha256 -or $mask.court.editor_sha256 -ne $hashes['court-reference.bin'] -or
+                $mask.court.samples.Count -ne 3 -or $mask.court.minimum_iou -lt 0.995 -or
+                @($mask.court.samples | Where-Object { $_.gpu_passes -lt 2 }).Count -gt 0 -or
                 $mask.editor_sha256 -ne $hashes['walk-reference.bin'] -or $mask.samples.Count -ne 51 -or $mask.minimum_iou -lt 0.995) {
                 throw 'GPU silhouette results do not match this import.'
             }
             $mask.executable_sha256=(Get-FileHash $maskProgram).Hash.ToLowerInvariant()
             $metrics.offscreen_masks=$mask
-            $reason+=" VBuilder compared 51 walk and 21 bracer $wantedBackend silhouette masks with the authoring reference."
+            $reason+=" VBuilder compared 51 walk, 21 bracer and 3 modular court $wantedBackend silhouette masks with the authoring reference."
         }
         Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason $reason
         return
