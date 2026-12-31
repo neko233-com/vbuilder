@@ -1,6 +1,7 @@
 // Headless Apple Silicon compute. Fixed framework paths and kernel source;
 // no AppKit, layer, window, user shader, renderer plugin or external tool.
 import OperatingSystem;
+import "GpuRows.wang" as Rows;
 import "LookMetal.wang" as Shader;
 import "RasterKernel.wang" as Raster;
 import "GasKernel.wang" as Gas;
@@ -41,6 +42,7 @@ fn sys_flag(name:string) -> bool {
 class Storage { handle:ptr; }
 
 pub class Compute {
+    cache:Rows.Cache;
     device:ptr; queue:ptr; trace:ptr; post:ptr; scratch:ptr; buffers:List<Storage>;
     name:string; error:string; pixels:int32; dispatches:int32; post_dispatches:int32; mapped:bool;
 
@@ -156,13 +158,16 @@ pub class Compute {
     pub fn raster(data:ptr,entries:int32,pixels:int32,lighting:bool) -> ptr {
         if (self.mapped || Ptr.IsNull(self.trace)) { self.error="invalid viewport state"; return Ptr.Null(); }
         const pool=push_pool();
-        for i in 0..self.buffers.Len() { release(self.buffers.Get(i).handle); }
-        self.buffers.Clear(); self.pixels=pixels;
+        if (entries<1 || entries>16777216 || Ptr.IsNull(data) || pixels<1 || pixels>67108864) {
+            pop_pool(pool); self.error="invalid compute extent"; return Ptr.Null();
+        }
+        self.pixels=pixels;
         var result=Ptr.Null();
         var passes=1; if (lighting) { passes=2; }
         var extra=0;
         if (lighting && entries>=7 && Ptr.LoadI32(Ptr.Add(data,entries*16-8))!=0) { extra=10368; }
-        if (self.allocate(entries*16,data) && self.allocate((pixels*passes+extra)*16,Ptr.Null())) {
+        const channel=Ptr.LoadI32(Ptr.Add(data,8)) as int32;
+        if (self.prepare(channel,data,entries*16,(pixels*passes+extra)*16)) {
             const cmd=get(self.queue,"commandBuffer"); var complete=true;
             if (extra>0) {
                 complete=self.encode(cmd,self.trace,0,extra,entries-2,0);
@@ -181,7 +186,32 @@ pub class Compute {
             if (complete) { result=self.complete(cmd,1); }
             if (lighting && !Ptr.IsNull(result)) { result=Ptr.Add(result,pixels*16); }
         }
+        self.buffers.Clear();
         pop_pool(pool); return result;
+    }
+    fn prepare(channel:int32,data:ptr,size:int32,output:int32) -> bool {
+        if (channel<0 || channel>3 || output<=0) { return self.fail("invalid compute channel",Ptr.Null()); }
+        const slot=self.cache.slots.Get(channel);
+        const make=sel("newBufferWithLength:options:");
+        if (!slot.fits(size)) {
+            release(slot.input); slot.capacity=0; slot.valid=0; slot.mirror=Ptr.Null();
+            const cap=Rows.capacity(size);
+            slot.input=Ptr.CallPtr(send(),self.device,make,cap,0);
+            if (Ptr.IsNull(slot.input)) { return self.fail("input buffer",Ptr.Null()); }
+            slot.mirror=get(slot.input,"contents"); slot.capacity=cap;
+        }
+        if (!self.cache.update(channel,data,size)) { return self.fail("upload",Ptr.Null()); }
+        if (slot.target_bytes!=output) {
+            release(slot.target); slot.target_bytes=0;
+            slot.target=Ptr.CallPtr(send(),self.device,make,output,0);
+            if (Ptr.IsNull(slot.target)) { return self.fail("output buffer",Ptr.Null()); }
+            slot.target_bytes=output;
+        }
+        // Only the cache owns these two handles. The binding table borrows
+        // them until the synchronous command buffer has completed.
+        self.buffers.Push(new Storage {handle:slot.input});
+        self.buffers.Push(new Storage {handle:slot.target});
+        return true;
     }
     fn allocate(size:int32,initial:ptr) -> bool {
         var buffer=Ptr.Null();
@@ -279,12 +309,17 @@ pub class Compute {
         self.unmap();
         for i in 0..self.buffers.Len() { release(self.buffers.Get(i).handle); }
         self.buffers.Clear();
+        for slot in self.cache.slots {
+            release(slot.input); release(slot.target);
+            slot.input=Ptr.Null(); slot.target=Ptr.Null(); slot.mirror=Ptr.Null();
+            slot.capacity=0; slot.target_bytes=0; slot.valid=0;
+        }
         release(self.trace); self.trace=Ptr.Null(); release(self.post); self.post=Ptr.Null();
         release(self.queue); self.queue=Ptr.Null(); release(self.device); self.device=Ptr.Null();
         if (!Ptr.IsNull(self.scratch)) { Ptr.Free(self.scratch); self.scratch=Ptr.Null(); }
     }
 }
 pub fn idle() -> Compute {
-    return new Compute {device:Ptr.Null(),queue:Ptr.Null(),trace:Ptr.Null(),post:Ptr.Null(),scratch:Ptr.Null(),
+    return new Compute {cache:Rows.create(),device:Ptr.Null(),queue:Ptr.Null(),trace:Ptr.Null(),post:Ptr.Null(),scratch:Ptr.Null(),
         buffers:List.New(),name:"",error:"",pixels:0,dispatches:0,post_dispatches:0,mapped:false};
 }

@@ -6,6 +6,7 @@ import "RasterKernel.wang" as Raster;
 import "GasKernel.wang" as Gas;
 import "FieldKernel.wang" as Field;
 import OperatingSystem;
+import "GpuRows.wang" as Rows;
 import Binary;
 import "MovieFile.wang" as Win;
 import "LookKernel.wang" as Kernel;
@@ -34,6 +35,7 @@ class Output {
 }
 
 pub class Compute {
+    cache:Rows.Cache;
     dxgi:ptr; d3d:ptr; compiler:ptr; device:ptr; ctx:ptr; shader:ptr;
     constants:ptr; input_view:ptr; targets:List<Target>; staging:ptr;
     outputs:List<Output>; map_source:ptr;
@@ -221,6 +223,9 @@ pub class Compute {
     }
     pub fn raster(data:ptr,entries:int32,pixels:int32,lighting:bool) -> ptr {
         if (self.mapped || Ptr.IsNull(self.constants)) { self.error="invalid viewport state"; return Ptr.Null(); }
+        if (entries<1 || entries>16777216 || Ptr.IsNull(data) || pixels<1 || pixels>67108864) {
+            self.error="invalid compute extent"; return Ptr.Null();
+        }
         const channel=Ptr.LoadI32(Ptr.Add(data,8)) as int32;
         if (channel<0 || channel>3) { self.error="invalid compute output"; return Ptr.Null(); }
         while (self.outputs.Len()<=channel) {
@@ -240,19 +245,45 @@ pub class Compute {
         self.pixels=pixels;
         Ptr.StorePtr(self.scratch,dst.view);
         Ptr.CallI32(slot(self.ctx,68),self.ctx,0,1,self.scratch,0);
-        const src=self.buffer(entries*16,8,16,data);
-        if (Ptr.IsNull(src)) { return Ptr.Null(); }
-        release(self.input_view);
-        self.input_view=self.view(src,entries,7); release(src);
-        if (Ptr.IsNull(self.input_view)) { return Ptr.Null(); }
-        Ptr.StorePtr(self.scratch,self.input_view);
-        Ptr.CallI32(slot(self.ctx,67),self.ctx,0,1,self.scratch);
+        if (!self.prepare(channel,data,entries*16)) { return Ptr.Null(); }
         if (volume) { self.run(0,10368,entries-2,0); self.post_dispatches+=1; }
         self.frame_pass(0,0);
         if (lighting) { self.frame_pass(entries-2,pixels); }
         const result=self.copy_out(dst.staging,dst.data);
         if (lighting && !Ptr.IsNull(result)) { return Ptr.Add(result,pixels*16); }
         return result;
+    }
+    fn prepare(channel:int32,data:ptr,size:int32) -> bool {
+        const input=self.cache.slots.Get(channel);
+        const box=self.scratch;
+        // Unbind the previous SRV before touching the default-usage buffer.
+        Ptr.StorePtr(box,Ptr.Null());
+        Ptr.CallVoid(slot(self.ctx,67),self.ctx,0,1,box);
+        if (!input.fits(size)) {
+            release(input.view); release(input.input);
+            if (!Ptr.IsNull(input.mirror)) { Ptr.Free(input.mirror); }
+            input.view=Ptr.Null(); input.mirror=Ptr.Null(); input.valid=0; input.capacity=0;
+            const cap=Rows.capacity(size);
+            input.input=self.buffer(cap,8,16,Ptr.Null());
+            if (Ptr.IsNull(input.input)) { return false; }
+            input.view=self.view(input.input,cap/16,7);
+            if (Ptr.IsNull(input.view)) { return false; }
+            input.mirror=Ptr.Alloc(cap);
+            if (Ptr.IsNull(input.mirror)) { self.error="cannot allocate compute mirror"; return false; }
+            input.capacity=cap;
+        }
+        if (!self.cache.update(channel,data,size)) { self.error="invalid compute upload"; return false; }
+        // D3D11_BOX X coordinates are bytes for buffers. All dirty spans
+        // are multiples of the 16-byte structured element size.
+        for i in 0..self.cache.starts.Len() {
+            const lo=self.cache.starts.Get(i); const hi=self.cache.ends.Get(i);
+            Ptr.StoreI32(box,lo); Ptr.StoreI32(Ptr.Add(box,4),0); Ptr.StoreI32(Ptr.Add(box,8),0);
+            Ptr.StoreI32(Ptr.Add(box,12),hi); Ptr.StoreI32(Ptr.Add(box,16),1); Ptr.StoreI32(Ptr.Add(box,20),1);
+            Ptr.CallVoid(slot(self.ctx,48),self.ctx,input.input,0,box,Ptr.Add(data,lo),0,0);
+        }
+        Ptr.StorePtr(box,input.view);
+        Ptr.CallVoid(slot(self.ctx,67),self.ctx,0,1,box);
+        return true;
     }
     fn target(count:int32,stride:int32) -> bool {
         const data=self.buffer(count*stride,128,stride,Ptr.Null());
@@ -345,6 +376,11 @@ pub class Compute {
         self.unmap();
         for i in 0..self.outputs.Len() { self.outputs.Get(i).clear(); }
         self.outputs.Clear();
+        for input in self.cache.slots {
+            release(input.view); release(input.input);
+            if (!Ptr.IsNull(input.mirror)) { Ptr.Free(input.mirror); }
+            input.input=Ptr.Null(); input.view=Ptr.Null(); input.mirror=Ptr.Null(); input.capacity=0; input.valid=0;
+        }
         release(self.staging); release(self.post_shader);
         for i in 0..self.targets.Len() {
             const t=self.targets.Get(i); release(t.read); release(t.view); release(t.data);
@@ -357,7 +393,7 @@ pub class Compute {
     }
 }
 pub fn idle() -> Compute {
-    return new Compute {dxgi:Ptr.Null(),d3d:Ptr.Null(),compiler:Ptr.Null(),device:Ptr.Null(),ctx:Ptr.Null(),
+    return new Compute {cache:Rows.create(),dxgi:Ptr.Null(),d3d:Ptr.Null(),compiler:Ptr.Null(),device:Ptr.Null(),ctx:Ptr.Null(),
         shader:Ptr.Null(),constants:Ptr.Null(),input_view:Ptr.Null(),targets:List.New(),post_shader:Ptr.Null(),pixels:0,post_dispatches:0,
         outputs:List.New(),map_source:Ptr.Null(),staging:Ptr.Null(),scratch:Ptr.Null(),mapped:false,adapter:-1,name:"",vram:0,dispatches:0,error:"",adapters:Json.Array()};
 }

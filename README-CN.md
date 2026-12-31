@@ -16,6 +16,8 @@
 
 在[庭院巡逻](examples/noon.patrol.timeline.json)里打开「探针间接光」和「体积雾」，或直接载入[庭院光照配置](examples/levels/meridian.viewport.json)，观察拱廊里的反光和雾气。
 
+桌面与 Agent 视口的 `viewport_gpu.residency` 可查看 GPU 输入缓冲复用次数和实际上传字节数。
+
 用 `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json` [测量楼梯对 Noon 的遮挡](docs/agent.md#material-viewport)，无需打开窗口。
 
 把 `--yaw 90` 换成 [`--shot-camera`](docs/scene-timeline.md#shot-viewport)，可检查桌面时间轴实际使用的跟随相机。

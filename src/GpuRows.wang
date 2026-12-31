@@ -1,0 +1,80 @@
+// Input residency for synchronous compute. Each of four pipeline channels
+// owns a buffer. Compare exact bytes against the last submitted prefix.
+// Metal reads its shared allocation directly. D3D11 uses a host mirror.
+import OperatingSystem;
+
+fn runtime(name:string) -> ptr {
+    if (OperatingSystem.platform()=="windows") { return Ptr.Resolve("msvcrt.dll",name); }
+    return Ptr.Resolve("/usr/lib/libSystem.B.dylib",name);
+}
+pub class Slot {
+    input:ptr; view:ptr; mirror:ptr; capacity:int32; valid:int32;
+    target:ptr; target_bytes:int32;
+    pub fn fits(size:int32) -> bool {
+        return size<=self.capacity && (size>=self.capacity/4 || self.capacity<=1048576);
+    }
+}
+pub fn capacity(size:int32) -> int32 {
+    if (size<=4096) { return 4096; }
+    return ((size+65535)/65536)*65536;
+}
+pub class Cache {
+    slots:List<Slot>; starts:List<int32>; ends:List<int32>;
+    logical:int64; uploaded:int64; allocations:int64; submissions:int64; reused:int64;
+    private compare:ptr; private copy:ptr;
+    fn span(lo:int32,hi:int32) {
+        if (lo>=hi) { return; }
+        const n=self.ends.Len();
+        if (n>0 && (self.ends.Get(n-1)==lo || n>=128)) { self.ends.Set(n-1,hi); return; }
+        self.starts.Push(lo); self.ends.Push(hi);
+    }
+    pub fn update(index:int32,data:ptr,size:int32) -> bool {
+        self.starts.Clear(); self.ends.Clear();
+        if (index<0 || index>=4 || size<16 || size%16!=0 || Ptr.IsNull(data)) { return false; }
+        const slot=self.slots.Get(index);
+        if (size>slot.capacity || Ptr.IsNull(slot.mirror)) { return false; }
+        if (Ptr.IsNull(self.compare)) { self.compare=runtime("memcmp"); self.copy=runtime("memcpy"); }
+        self.submissions+=1; self.logical+=size;
+        if (slot.valid==0) { self.allocations+=1; self.span(0,size); }
+        else {
+            var common=size; if (common>slot.valid) { common=slot.valid; }
+            if (Ptr.CallI32(self.compare,slot.mirror,data,common)!=0) {
+                var i=0;
+                while (i<common) {
+                    var end=i+16384; if (end>common) { end=common; }
+                    if (Ptr.CallI32(self.compare,Ptr.Add(slot.mirror,i),Ptr.Add(data,i),end-i)!=0) { self.span(i,end); }
+                    i=end;
+                }
+            }
+            self.span(common,size);
+        }
+        for k in 0..self.starts.Len() {
+            const lo=self.starts.Get(k); const n=self.ends.Get(k)-lo;
+            Ptr.CallPtr(self.copy,Ptr.Add(slot.mirror,lo),Ptr.Add(data,lo),n);
+            self.uploaded+=n;
+        }
+        if (self.starts.Len()==0) { self.reused+=1; }
+        slot.valid=size;
+        return true;
+    }
+    pub fn report() -> json {
+        const j=Json.Object();
+        var resident:int64=0;
+        for s in self.slots { resident+=s.capacity; }
+        Json.Set(j,"input_capacity_bytes",Json.FromI64(resident));
+        Json.Set(j,"logical_bytes",Json.FromI64(self.logical));
+        Json.Set(j,"uploaded_bytes",Json.FromI64(self.uploaded));
+        Json.Set(j,"input_allocations",Json.FromI64(self.allocations));
+        Json.Set(j,"unchanged_inputs",Json.FromI64(self.reused));
+        Json.Set(j,"submissions",Json.FromI64(self.submissions));
+        return j;
+    }
+}
+pub fn create() -> Cache {
+    const slots:List<Slot> = List.New();
+    for i in 0..4 {
+        slots.Push(new Slot {input:Ptr.Null(),view:Ptr.Null(),mirror:Ptr.Null(),capacity:0,valid:0,target:Ptr.Null(),target_bytes:0});
+    }
+    return new Cache {slots:slots,starts:List.New(),ends:List.New(),logical:0,uploaded:0,allocations:0,submissions:0,reused:0,
+        compare:Ptr.Null(),copy:Ptr.Null()};
+}

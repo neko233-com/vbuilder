@@ -16,6 +16,8 @@ The host builds or refits a world-space BVH on the CPU from the posed, filtered 
 
 Wire mode compares barycentric distances with the projected length of the opposite edge in the tile shader. Depth and selection use the winning solid triangle. The Agent `shading` field selects the desktop mode.
 
+The compute session keeps four independent input slots. After readback, an exact comparison against Metal shared storage or the D3D11 host mirror identifies dirty 16 KiB regions. Adjacent writes coalesce, with at most 128 ranges per dispatch. Shrinking the input invalidates its tail. The host retains no borrowed mesh pointers.
+
 [Agent viewport measurements](agent.md#material-viewport) use the shared desktop pose transport, cast, camera projection and part ID buffer. A selector changes only the measured mask. It never isolates the subject in the output image.
 
 Shot camera cuts resolve before projection. Both rasterizers share camera-space clipping and carry the original part index through triangle subdivision. The model and exported scene remain in the authored coordinate system.

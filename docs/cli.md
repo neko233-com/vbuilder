@@ -467,6 +467,8 @@ vbuilder-cli run TRUSTED.wang [eval options]
 
 `--agent-panel` opens the local Agent panel instead of onboarding (not with `--preferences`); it never copies automatically. `--ui-map` requires both `--capture OUT.bmp` and `--json`. The `vbuilder.gui.capture/1` receipt adds `glass_tint` (0–100) and `glass_layers` (blurred surfaces this frame); only on request it adds [`ui_map`](agent.md#desktop-context). The headless launcher forwards both switches. For component editing, `agent spec --json` includes [`loop_tools`](agent.md#loop-tools).
 
+`viewport_gpu.residency` in desktop and Agent reports measures cumulative compute input transfers for this session. Check `uploaded_bytes` against `logical_bytes`. A repeated dispatch can reuse input without uploading any bytes. This excludes CPU preparation, GPU output, readback and display.
+
 Desktop single-view rasterization prefers GPU unless `--no-viewport-gpu` is set. Capture JSON `viewport_gpu` reports the actual last backend, fallback reason, GPU frame count and submitted faces/tile references. Read `viewport_gpu.skinning` separately for animation and rig previews. Top-level `backend` describes window presentation only. [Limits](studio.md#gpu-viewport).
 
 Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part with `--select NAME`), or `--workspace rig` for bone inspection, pose and four-limb IK previews. See the [desktop workflows](studio.md).

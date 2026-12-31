@@ -18,6 +18,8 @@ Open the [Material preview](docs/studio.md#gpu-视口) with `vbuilder-cli gui ex
 
 In [Meridian Court](examples/noon.patrol.timeline.json), try **Probe light** and **Volume fog** in View or load the [courtyard settings](examples/levels/meridian.viewport.json) to include light from outside the camera frame.
 
+Desktop and Agent reports include `viewport_gpu.residency` for GPU input reuse and upload bytes.
+
 [Measure how much of Noon is visible](docs/agent.md#material-viewport) at a stair landing with `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json`.
 
 Reuse the preview's `revision_sha256` with [Agent cast export](docs/agent.md#inspect-a-shot) to deliver the actor, courtyard and moving camera together.
