@@ -1,0 +1,138 @@
+// Shared Metal / HLSL. Each lane owns one signed ambient cube lobe.
+// The six-lobe volume stays on device until the final screen readback.
+pub fn trace() -> string {
+    return r#"
+    if(lightOffset!=0u && lightPixels==0u) {
+        uint root=rows[lightOffset-5u].w;
+        uint endNodes=rows[lightOffset-4u].w;
+        uint address=2u*rows[0].x*rows[lightOffset].w+pixel;
+        uint cell=pixel/6u, side=pixel%6u;
+        float3 origin=float3(float(cell%12u),float((cell/12u)%12u),float(cell/144u));
+        float3 power=float3(0.0f,0.0f,0.0f);
+        float openSky=0.0f;
+        bool complete=true;
+        float2 phi=float2(0.927184f,0.374607f);
+        [loop] for(uint r=0u;r<8u;r++){
+            float v=(float(r)+0.5f)/8.0f;
+            float2 lateral=phi*sqrt(v);
+            float forward=sqrt(1.0f-v)*((side&1u)==0u?1.0f:-1.0f);
+            float3 D=float3(forward,lateral);
+            if(side>=2u) D=side<4u?D.zxy:D.yzx;
+            phi=float2(-0.737369f*phi.x-0.67549f*phi.y,0.67549f*phi.x-0.737369f*phi.y);
+            float3 inv=1.0f/D;
+            float dist=22.0f;
+            uint best=0u;
+            float cosine=0.0f;
+            uint node=root, cost=0u;
+            [loop] while(node<endNodes && cost<4096u){
+                uint4 lo=rows[node], hi=rows[node+1u];
+                float3 x=(vec3bits(lo.xyz)-origin)*inv;
+                float3 y=(vec3bits(hi.xyz)-origin)*inv;
+                float3 enter=min(x,y), leave=max(x,y);
+                float start=max(0.0001f,max(enter.x,max(enter.y,enter.z)));
+                float stop=min(dist,min(leave.x,min(leave.y,leave.z)));
+                node+=2u; cost++;
+                if(start>stop) {
+                    if(hi.w==0u) node=lo.w;
+                    continue;
+                }
+                [loop] for(uint k=0u;k<hi.w && cost<4096u;k++){
+                    cost++;
+                    uint base=lo.w+k*4u;
+                    float3 a=vec3bits(rows[base].xyz);
+                    float3 e1=vec3bits(rows[base+1u].xyz);
+                    float3 e2=vec3bits(rows[base+2u].xyz);
+                    float3 h=cross(D,e2);
+                    float det=dot(e1,h);
+                    if(abs(det)<1e-11f) continue;
+                    float3 s=origin-a;
+                    float u=dot(s,h)/det;
+                    if(u<0.0f || u>1.0f) continue;
+                    float3 q=cross(s,e1);
+                    float w=dot(D,q)/det;
+                    if(w<0.0f || w+u>1.0f) continue;
+                    float t=dot(e2,q)/det;
+                    if(t<=0.0001f || t>=dist) continue;
+                    best=base; dist=t;
+                    cosine=saturate(abs(det)/max(1e-11f,length(cross(e1,e2))));
+                }
+            }
+            if(cost>=4096u) complete=false;
+            if(best!=0u) {
+                power+=min(vec3bits(rows[best+3u].xyz),float3(16.0f,16.0f,16.0f))
+                    *((0.25f+0.75f*cosine)/(1.0f+0.018f*dist*dist));
+            } else { openSky+=1.0f; }
+        }
+        power*=0.125f;
+        result[address]=uint4(depthBits(power.x),depthBits(power.y),depthBits(power.z),depthBits(complete?openSky*0.125f:-1.0f));
+        return;
+    }
+"#;
+}
+
+// Reconstruct world position in grid cells, sample three signed lobes
+// at each neighbour, then integrate in-scattering up to the camera or
+// volume boundary. No camera-space sample can change coverage or depth.
+pub fn shade() -> string {
+    return r#"
+        if(effect.z>0.0f){
+            float3 rightAxis=vec3bits(rows[lightOffset-4u].xyz);
+            float3 downAxis=vec3bits(rows[lightOffset-3u].xyz);
+            float3 backAxis=vec3bits(rows[lightOffset-2u].xyz);
+            float gridScale=vec4bits(rows[lightOffset-3u]).w;
+            float intensity=vec4bits(rows[lightOffset-2u]).w;
+            float3 atmosphere=vec3bits(rows[lightOffset-1u].xyz);
+            float invW=1.0f/max(0.00001f,1.0f+p.z*lens.z);
+            float3 pos=vec3bits(rows[lightOffset-5u].xyz)
+                +(rightAxis*p.x+downAxis*p.y+backAxis*p.z)*(invW*gridScale);
+            float3 normal=rightAxis*N.x+downAxis*N.y+backAxis*N.z;
+            uint startGrid=lightPixels*2u;
+            if(intensity>0.0f && metal<0.999f) {
+                float3 cellPos=clamp(pos+normal*0.43f,0.0f,10.9999f);
+                uint3 baseCell=uint3(cellPos);
+                float3 alpha=cellPos-float3(baseCell);
+                float3 radiance=float3(0.0f,0.0f,0.0f);
+                float3 lobes=normal*normal;
+                [loop] for(uint k=0u;k<8u;k++){
+                    uint3 offset=uint3(k&1u,(k>>1u)&1u,k>>2u);
+                    uint3 q=baseCell+offset;
+                    float3 weight=(1.0f-alpha)+float3(offset)*(2.0f*alpha-1.0f);
+                    uint index=startGrid+6u*(q.x+q.y*12u+q.z*144u);
+                    float3 incoming=vec3bits(result[index+(normal.x<0.0f?1u:0u)].xyz)*lobes.x
+                        +vec3bits(result[index+(normal.y<0.0f?3u:2u)].xyz)*lobes.y
+                        +vec3bits(result[index+(normal.z<0.0f?5u:4u)].xyz)*lobes.z;
+                    radiance+=incoming*(weight.x*weight.y*weight.z);
+                }
+                float3 indirect=radiance*pigment*(intensity*(1.0f-metal)*0.45f);
+                if(dot(indirect,indirect)>1e-9f) { rgb+=indirect; flags|=4u; }
+            }
+            if(atmosphere.x>0.0f) {
+                float3 dir=rightAxis*viewDir.x+downAxis*viewDir.y+backAxis*viewDir.z;
+                float3 reach=(5.5f+sign(dir)*(5.5f-pos))/max(abs(dir),float3(1e-6f,1e-6f,1e-6f));
+                float pathLen=min(reach.x,min(reach.y,reach.z));
+                if(lens.z>0.0f) pathLen=min(pathLen,gridScale*invW/(lens.z*viewDir.z));
+                if(pathLen>0.0001f) {
+                    float stepLen=pathLen/12.0f;
+                    float absorb=1.0f-exp(-stepLen*atmosphere.x*0.1f);
+                    [loop] for(uint k=0u;k<12u;k++){
+                        float3 cellPos=clamp(pos+dir*((float(k)+0.5f)*stepLen),0.0f,10.9999f);
+                        uint3 baseCell=uint3(cellPos);
+                        float3 alpha=cellPos-float3(baseCell);
+                        float4 sky=float4(0.0f,0.0f,0.0f,0.0f);
+                        [loop] for(uint j=0u;j<8u;j++){
+                            uint3 offset=uint3(j&1u,(j>>1u)&1u,j>>2u);
+                            uint3 q=baseCell+offset;
+                            float3 weight=(1.0f-alpha)+float3(offset)*(2.0f*alpha-1.0f);
+                            uint index=startGrid+6u*(q.x+q.y*12u+q.z*144u)+4u;
+                            sky+=vec4bits(result[index])*(weight.x*weight.y*weight.z);
+                        }
+                        float3 scatter=sky.xyz*0.26f+float3(0.51f,0.68f,0.92f)
+                            *(atmosphere.y*0.16f+atmosphere.z*0.51f*saturate(sky.w));
+                        rgb+=(scatter-rgb)*absorb;
+                    }
+                    flags|=8u;
+                }
+            }
+        }
+"#;
+}

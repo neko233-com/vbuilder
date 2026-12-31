@@ -16,6 +16,8 @@ Open [Noon](examples/characters/noon.vproject) in Motion and play `noon_chime`. 
 
 Open the [Material preview](docs/studio.md#gpu-视口) with `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json`. Toggle reflections and bounce light in View to inspect the enamel and brass.
 
+In [Meridian Court](examples/noon.patrol.timeline.json), try **Probe light** and **Volume fog** in View or load the [courtyard settings](examples/levels/meridian.viewport.json) to include light from outside the camera frame.
+
 [Measure how much of Noon is visible](docs/agent.md#material-viewport) at a stair landing with `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json`.
 
 Replace `--yaw 90` with [`--shot-camera`](docs/scene-timeline.md#shot-viewport) to inspect the follow camera used by the desktop timeline.

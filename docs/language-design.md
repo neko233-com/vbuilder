@@ -1,6 +1,8 @@
 # vbuilder-pipe Language Design
 
-Material view settings, including screen-space reflection and bounce, belong to the host. They do not affect mesh hashes, engine materials or offline path tracing.
+Material view settings, including screen-space reflection, bounce, probe lighting and fog, belong to the host. They do not affect mesh hashes, engine materials or offline path tracing.
+
+The host builds or refits a world-space BVH on the CPU from the posed, filtered meshes before camera culling. A GPU pass estimates six directional irradiance lobes at each probe from first-hit diffuse and emissive energy and sky visibility. The screen pass interpolates signed lobes against surface normals and integrates twelve fog samples from the visible surface toward the eye. The probe, raster and lit outputs occupy disjoint ranges. Exceeding a ray traversal budget rejects the GPU frame.
 
 [Agent viewport measurements](agent.md#material-viewport) use the shared desktop pose transport, cast, camera projection and part ID buffer. A selector changes only the measured mask. It never isolates the subject in the output image.
 

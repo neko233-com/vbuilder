@@ -2,6 +2,8 @@
 
 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` opens Material mode with the [desktop lighting controls](studio.md#gpu-视口). The native editor accepts the same option. Supply one JSON object up to 16 KiB. An explicit shading mode must be `material`.
 
+For scene lighting try `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --frame 120 --shot-camera --viewport-pbr examples/levels/meridian.viewport.json --device gpu --dry-run --json`. Compare `viewport_gpu.probe_rays`, `indirect_pixels` and `fog_pixels` with the same view at zero probe and fog strength.
+
 Run `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --frame 120 --actor keeper --yaw 90 --viewport-pbr examples/characters/noon.viewport.json --device gpu --dry-run --json` to [measure visibility without a window](agent.md#material-viewport). Use `-o NEW.png` in place of `--dry-run` for local output.
 
 Replace the free camera options with `--shot-camera` to use the [cut and follow track](scene-timeline.md#shot-viewport) on a linked shot. This excludes `--yaw`, `--pitch`, `--zoom` and `--ortho`.
