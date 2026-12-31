@@ -189,6 +189,8 @@ For WAV/FLAC mux and audio composites, optional `audio_codec: "aac"` selects AAC
 
 [Send to Unreal](delivery.md#send-to-unreal) is a separate PowerShell entry point. Its `vbuilder.unreal-transfer/1` receipt includes `operation`, `class`, `meshes`, `triangles`, `sha256` and `live_verified`. Live successes include `packages` and `source`. A reimport also reports `previous_sha256`. Offline validation cannot claim live import.
 
+In `vbuilder.look/1`, `photons` selects 0..65536 area light paths for glass caustics. The default is zero. See [limits and result fields](agent.md#look-and-brush).
+
 An optional `vbuilder.look/1` field `lut` accepts `cube` (IRIDAS 3D table text), optional `sha256` of that exact text and `strength` from 0 to 1 (default 1). The file importer accepts ASCII up to 4 MiB, 40,000 line breaks and 1,024 bytes per line. Set `LUT_3D_SIZE` to 2..33. Optional `DOMAIN_MIN` and `DOMAIN_MAX` default to black and white. Each channel span must be at least 0.000001. Entries and bounds have maximum absolute value 65,504. Beauty output uses tetrahedral interpolation on the clamped display color and reports `lut_sha256`. Auxiliary passes skip the grade.
 
 `mesh.brush` is a replayable mesh edit; `vbuilder.look/1` is a separate [render request](agent.md#look-and-brush), not a pipe token. The [Agent operation `material.bake_pbr`](agent.md#bake-graph-factors) takes one sample, a sample array or a UV grid and records every connected PBR output socket. The comparison API reports `native`, `partial` or `missing`; `counts.not_goal` remains zero for older readers.

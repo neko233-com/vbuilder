@@ -3,6 +3,7 @@
 import "Core.wang" as C;
 import "LookDevice.wang" as Compute;
 import "LookBuffer.wang" as Packed;
+import "PhotonMap.wang" as Photons;
 import "LookLimits.wang" as Limits;
 import "LookCamera.wang" as Camera;
 import "TextureBake.wang" as Bake;
@@ -45,7 +46,7 @@ fn invalid(q:json,key:string,lo:float64,hi:float64) -> bool {
     return !J.number(n) || Json.AsF64(n)<lo || Json.AsF64(n)>hi;
 }
 fn check(q:json) -> string {
-    const bad=J.fields(q,"schema device adapter projection fov aperture focus_part focus_offset frame_fill width height samples bounces seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise time color_management compositor lut");
+    const bad=J.fields(q,"schema device adapter projection fov aperture focus_part focus_offset frame_fill width height samples bounces photons seed yaw pitch ground pass overrides exposure contrast saturation vignette bloom light denoise time color_management compositor lut");
     if (bad!="") { return bad; }
     if (!Flip.valid_time(q)) { return "expected time in seconds 0..86400"; }
     if (J.text(q,"schema")!="vbuilder.look/1") { return "expected vbuilder.look/1"; }
@@ -66,6 +67,10 @@ fn check(q:json) -> string {
     if (!passes.Contains(option(q,"pass","beauty"))) { return "unknown pass"; }
     if (invalid(q,"yaw",-360,360) || invalid(q,"pitch",-90,90) || invalid(q,"light",0,20) || invalid(q,"exposure",-10,10) ||
         invalid(q,"contrast",0,4) || invalid(q,"saturation",0,4) || invalid(q,"vignette",0,1) || invalid(q,"bloom",0,4)) { return "invalid camera, light or compositing value"; }
+    if (Json.Has(q,"photons") && !J.integer(Json.Get(q,"photons"),0,65536)) { return "invalid photons"; }
+    if (J.get_int(q,"photons",0)>0 && (option(q,"pass","beauty")!="beauty" || J.get_int(q,"bounces",2)<2 || num(q,"light",9)<=0)) {
+        return "photons require beauty, positive light and at least two bounces";
+    }
     const plan=Color.parse(q);
     if (!plan.ok) { return plan.error; }
     return "";
@@ -353,6 +358,7 @@ const CAUSTIC_MAXY:float64 = -0.275;
 const CAUSTIC_Z:float64 = 1.85;
 
 class Scene {
+    photons:Photons.Grid;
     m:C.Mesh; rays:Bake.Rays; ids:List<int32>; mats:List<Surface>;
     lens:Camera.Camera; seed:int64; bounces:int32; ground:bool; floor:float64; pass:string; intensity:float64;
     continuations:int32; hits:int32; shadows:int32; guide:Guide;
@@ -376,7 +382,7 @@ class Scene {
                 const leg=medium_top.segment(self.mats.Get(medium_top.idx),p,l,hd,0);
                 weight=mul(weight,leg.tr);
             }
-            if (s.transmission<=0 || segment==16) { return gray(0); }
+            if (self.photons.rays>0 || s.transmission<=0 || segment==16) { return gray(0); }
             const raw=self.m.fnormal(f); const entering=C.vDot(raw,l)<0;
             var cur_ior=1.0;
             if (stack.Len()>0) { cur_ior=stack.Get(stack.Len()-1).ior; }
@@ -400,10 +406,22 @@ class Scene {
         }
         return gray(0);
     }
-    fn trace(o:C.V3,d:C.V3,record:bool) -> C.V3 {
+    fn emit() {
+        const saved=self.seed; const hits=self.hits; const paths=self.continuations;
+        for i in 0..self.photons.rays {
+            const x=self.rng(); const y=self.rng();
+            const u=self.rng(); const v=self.rng();
+            const o=C.v3(-1.75+1.8*x,-1.625+1.35*y,1.85);
+            const delta=C.vSub(C.v3(2*u-1,2*v-1,0),o);
+            const d=C.vNorm(delta);
+            self.trace(o,d,false,self.intensity*2.43*4*d.z*d.z/(C.vDot(delta,delta)*self.photons.rays as float64));
+        }
+        self.seed=saved; self.hits=hits; self.continuations=paths;
+    }
+    fn trace(o:C.V3,d:C.V3,record:bool,power:float64) -> C.V3 {
         var throughput=gray(1); var radiance=gray(0); var origin=o; var dir=d;
         const media:List<Medium> = List.New();
-        var caustic=false;
+        var caustic=false; var scattered=false;
         for bounce in 0..self.bounces+1 {
             if (bounce>0) { self.continuations+=1; }
             var distance=10000.0; var floor_hit=false;
@@ -413,7 +431,7 @@ class Scene {
             var idx=self.mats.Len()-1; var inside=false; var n=C.v3(0,0,1); var gn=C.v3(0,0,1);
             const hit_mesh=self.rays.cast(self.m,origin,dir,distance);
             if (hit_mesh) { distance=self.rays.distance; }
-            if (self.pass=="beauty" && bounce>0 && caustic && self.intensity>0 && dir.z>1e-9) {
+            if (power<0 && (!scattered || self.photons.rays==0) && self.pass=="beauty" && bounce>0 && caustic && self.intensity>0 && dir.z>1e-9) {
                 const lt=(CAUSTIC_Z-origin.z)/dir.z;
                 if (lt>0.000002 && lt<distance) {
                     const lx=origin.x+dir.x*lt; const ly=origin.y+dir.y*lt;
@@ -501,10 +519,17 @@ class Scene {
                 if (lum(throughput)<1e-5) { break; }
                 continue;
             }
-            caustic=false;
+            if (power>=0) {
+                if (caustic) { self.photons.add(p,gn,mul(throughput,C.vMul(C.v3(1,0.93,0.84),power))); }
+                return gray(0);
+            }
+            caustic=false; scattered=true;
             origin=add(p,gn,0.000002);
             const v=C.vMul(dir,-1); const nv=Math.Max(0.00001,C.vDot(n,v));
             const f0=C.vLerp(gray(0.04),color,mat.metal); const diffuse=C.vMul(color,1-mat.metal);
+            if (self.photons.rays>0 && mat.metal<1) {
+                radiance=C.vAdd(radiance,mul(throughput,mul(diffuse,self.photons.gather(p,gn))));
+            }
             const a=Math.Max(0.006,mat.rough*mat.rough); const a2=a*a;
             // Next-event estimation: uniform samples on a downward facing rectangle.
             const lamp=C.v3(-0.85+(self.rng()-0.5)*1.8,-0.95+(self.rng()-0.5)*1.35,1.85);
@@ -642,7 +667,7 @@ pub class Job {
             if (scene.mats.Get(i).tiled()) { texels+=101; }
             for k in 0..maps.Len() { texels+=maps.Get(k).width*maps.Get(k).height; }
         }
-        const data=Packed.sized(scene.rays.tree.node_count,scene.m.tcount(),size,texels);
+        const data=Packed.extended(scene.rays.tree.node_count,scene.m.tcount(),size,texels,scene.photons.rows());
         if (Ptr.IsNull(data.data)) { gpu.error="GPU scene exceeds 128 MiB or allocation failed"; return false; }
         const lens=scene.lens;
         data.row(0,lens.eye,lens.scale);
@@ -721,8 +746,27 @@ pub class Job {
             cursor+=2;
             for i in 0..lut.samples.Len() { data.row(cursor,lut.samples.Get(i),0); cursor+=1; }
         }
-        if (cursor!=data.entries) { data.close(); gpu.error="GPU scene packing mismatch"; return false; }
-        const ok=gpu.upload(data.data,data.entries,self.frame.w*self.frame.h,self.smooth,self.bloom); data.close(); return ok;
+        if (cursor+scene.photons.rows()!=data.entries) { data.close(); gpu.error="GPU scene packing mismatch"; return false; }
+        data.row(74,C.v3(cursor as float64,scene.photons.rays as float64,0),0);
+        const zero=gray(0);
+        for k in cursor..data.entries { data.row(k,zero,0); }
+        var ok=gpu.upload(data.data,data.entries,self.frame.w*self.frame.h,self.smooth,self.bloom);
+        if (ok && scene.photons.rays>0) {
+            var first=0;
+            while (first<scene.photons.rays) {
+                var count=scene.photons.rays-first;
+                if (count>384) { count=384; }
+                const p=gpu.photons(first,count);
+                if (Ptr.IsNull(p)) { data.close(); return false; }
+                const valid=scene.photons.read(p,count);
+                gpu.unmap();
+                if (!valid) { gpu.error="GPU photon path exceeded transport limits"; data.close(); return false; }
+                first+=count;
+            }
+            scene.photons.pack(data,cursor);
+            ok=gpu.replace_input(data.data,data.entries);
+        }
+        data.close(); return ok;
     }
     pub fn cancel() {
         self.gpu.close(); self.active=false; self.hardware=false;
@@ -811,7 +855,7 @@ pub class Job {
                         dx=r*Math.Cos(angle); dy=r*Math.Sin(angle);
                     }
                     lens.ray(u,v,dx,dy,eye,direction);
-                    sum=C.vAdd(sum,scene.trace(eye,direction,smooth && sample==0));
+                    sum=C.vAdd(sum,scene.trace(eye,direction,smooth && sample==0,-1));
                     if (scene.rays.exhausted) {
                         self.abort("ray or intersection budget exceeded; reduce samples, geometry or resolution"); return;
                     }
@@ -863,6 +907,9 @@ pub fn start_with_project(parts:List<C.Mesh>,q:json,project:Doc.Document) -> Job
     const w=J.get_int(q,"width",192); const h=J.get_int(q,"height",160); const spp=J.get_int(q,"samples",4); const b=J.get_int(q,"bounces",2);
     const device=option(q,"device","cpu");
     const pass=option(q,"pass","beauty"); const seed=J.get_int(q,"seed",7331);
+    if (J.get_int(q,"photons",0)>0 && (w as int64)*h*spp*(b+1)>8388608) {
+        out.error="photon gathering exceeds 8388608 camera path steps"; return job;
+    }
     const smooth=J.flag(q,"denoise") && pass=="beauty";
     const cpu=Limits.cpu(); const gpu=Limits.gpu();
     const cpu_error=cpu.check(w,h,spp,smooth);
@@ -894,7 +941,7 @@ pub fn start_with_project(parts:List<C.Mesh>,q:json,project:Doc.Document) -> Job
     if (palette.texels>0) {
         Json.Set(out.report,"image_frames",palette.sampled); Json.Set(out.report,"time",Json.FromF64(num(q,"time",0)));
     }
-    const scene=new Scene {lens:lens,guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:Bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
+    const scene=new Scene {photons:Photons.grid(J.get_int(q,"photons",0)),lens:lens,guide:new Guide {ids:List.New(),normals:List.New(),albedo:List.New(),depth:List.New()},m:mesh,rays:Bake.rays(mesh),ids:ids,mats:palette.items,seed:seed as int64,bounces:b,
         ground:(!Json.Has(q,"ground") || J.flag(q,"ground")) && pitch>0,floor:lens.floor,
         pass:pass,intensity:num(q,"light",9),continuations:0,hits:0,shadows:0};
     job.spp=spp; job.smooth=smooth; job.settings=Json.Parse(Json.Stringify(q));
@@ -913,6 +960,15 @@ pub fn start_with_project(parts:List<C.Mesh>,q:json,project:Doc.Document) -> Job
         job.gpu.identify(r);
     } else {
         Json.Set(r,"device",Json.FromString("cpu")); Json.Set(r,"backend",Json.FromString("wang-cpu"));
+    }
+    if (scene.photons.rays>0) {
+        if (!job.hardware) {
+            if (device!="cpu") { scene.photons=Photons.grid(J.get_int(q,"photons",0)); }
+            scene.emit();
+        }
+        Json.Set(r,"photons",J.idx(scene.photons.rays));
+        Json.Set(r,"photons_stored",J.idx(scene.photons.stored()));
+        Json.Set(r,"photon_index",Json.FromString("cpu"));
     }
     job.scene.Push(scene); job.active=true; return job;
 }
