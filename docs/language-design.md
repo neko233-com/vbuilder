@@ -6,6 +6,8 @@
 
 [Geometry fields](agent.md#geometry-fields) read immutable positions and area-weighted normals. A small register graph updates at most four vector states per point simultaneously. Replaying a baked snapshot requires no compute device or cached animation state.
 
+A graph with `extrude` uses triangle centroids and face normals instead. The same dispatch computes the mask and offset. Stitching runs once on the CPU after all feedback steps, so newly created faces cannot change a simulation in progress.
+
 Look fits optional `frame_fill` to projected vertices. The CPU and GPU consume the same shifted sensor. The scene, focus target and eye stay fixed.
 The desktop derives a preview from this same operation. Its graph history stays local until the selected frame is committed as an undoable mesh copy.
 

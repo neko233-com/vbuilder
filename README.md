@@ -26,6 +26,7 @@ Follow either staircase to the [armillary sphere](examples/levels/armillary.vbui
 | Preview cloth | Edit [velvet](examples/velvet.material.json) in Nodes → Surface closure and [test reflection at three angles](docs/material-graph.md#closure). |
 | Model and texture | [Loft profiles](docs/agent.md#profile-loft) for cuffs or trim, [group UV charts](docs/uv-tools.md#uv-锁定组) and [bake UDIM tiles](docs/texture-tools.md#udim). |
 | Shape a mesh | Use **Curves → Fields** to drive [pleats](examples/pleats.field.json) with a [point graph](docs/agent.md#geometry-fields) and bake the chosen simulation step on GPU or CPU. |
+| Raise trim | [Select upward faces](examples/cornice.field.json) and [extrude the region](docs/agent.md#face-extrusion) with a height driver. |
 | Rig a character | [Map joint axes](docs/cli.md#joint-mapping), build [modular controls](docs/agent.md#modular-control-rigs) and pin hands and feet with [Body IK](docs/agent.md#whole-body-ik). |
 | Deform the mesh | Paint [weight layers and masks](docs/agent.md#weight-layers), mix [dual quaternion skinning](docs/agent.md#dual-quaternion-skinning), apply [Delta Mush](docs/agent.md#delta-mush) and key [in-between shapes](docs/morph.md#in-between-shapes). See [GPU parity checks](docs/gpu-audit.md). |
 | Style hair | [Paint scalp density and order modifiers](docs/agent.md#scalp-grooming). Generated strands inherit the scalp skin and export as tapered meshes. |

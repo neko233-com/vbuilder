@@ -1,6 +1,7 @@
 // Explicit authoring bake. The returned snapshot is independent of the
 // machine that produced it. Retain the recipe for a new evaluation.
 import "GeometryField.wang" as field;
+import "FieldRegion.wang" as region;
 import "LookDevice.wang" as device;
 import "SurfaceMap.wang" as surface;
 import "Core.wang" as c;
@@ -13,7 +14,7 @@ fn upload(gpu:device.Compute,graph:field.Program,m:c.Mesh,n:List<c.V3>,time:floa
     const size=3+2*graph.nodes.Len(); const rows=size+2*m.vcount();
     const data=Ptr.Alloc(rows*16); if (Ptr.IsNull(data)) { return Ptr.Null(); }
     Ptr.StoreI32(data,graph.nodes.Len()); Ptr.StoreI32(Ptr.Add(data,4),graph.target);
-    Ptr.StoreI32(Ptr.Add(data,8),0); Ptr.StoreI32(Ptr.Add(data,12),graph.steps(time));
+    Ptr.StoreI32(Ptr.Add(data,8),graph.extrude+1); Ptr.StoreI32(Ptr.Add(data,12),graph.steps(time));
     store(data,4,time); store(data,5,1.0/graph.rate as float64);
     Ptr.StoreI32(Ptr.Add(data,24),graph.memory.Len()); Ptr.StoreI32(Ptr.Add(data,28),0);
     for i in 0..4 {
@@ -35,19 +36,27 @@ fn upload(gpu:device.Compute,graph:field.Program,m:c.Mesh,n:List<c.V3>,time:floa
 
 pub class Bake {
     mesh:c.Mesh; detail:json; error:string; peak:float64;
-    fn move(i:int32,x:float64,y:float64,z:float64) -> bool {
+    faces:bool; selected:List<bool>;
+    fn move(i:int32,x:float64,y:float64,z:float64,active:bool) -> bool {
         const len=Math.Sqrt(x*x+y*y+z*z);
         if (!(len<=1732051)) { return false; }
-        self.mesh.offset_pt(i,x,y,z); self.peak=Math.Max(self.peak,len); return true;
+        if (self.faces) {
+            self.selected.Push(active);
+            if (!active) { return true; }
+            self.mesh.set_pt(i,c.v3(x,y,z));
+        } else { self.mesh.offset_pt(i,x,y,z); }
+        self.peak=Math.Max(self.peak,len); return true;
     }
     fn read(data:ptr) -> bool {
         for i in 0..self.mesh.vcount() {
             const p=Ptr.Add(data,i*16);
-            if (Ptr.LoadI32(Ptr.Add(p,12))!=7919+i || !self.move(i,fetch(p,0),fetch(p,1),fetch(p,2))) { return false; }
+            const stamp=Ptr.LoadI32(Ptr.Add(p,12)); const active=self.faces && stamp==1073741824+7919+i;
+            if ((!active && stamp!=7919+i) || !self.move(i,fetch(p,0),fetch(p,1),fetch(p,2),active)) { return false; }
         }
         return true;
     }
-    fn run(m:c.Mesh,op:json) -> string {
+    fn run(source:c.Mesh,op:json) -> string {
+        var m=source;
         const bad=j.fields(op,"op name source graph time drivers device");
         if (bad!="" || j.text(op,"op")!="model.field" || j.text(op,"source")!=m.name) { return "invalid model.field request "+bad; }
         var requested="auto"; if (Json.Has(op,"device")) { requested=j.text(op,"device"); }
@@ -59,10 +68,18 @@ pub class Bake {
         }
         if (Json.Has(op,"drivers")) { drivers=Json.Get(op,"drivers"); }
         const g=field.empty(); const why=g.parse(Json.Get(op,"graph"),drivers); if (why!="") { return why; }
-        if (m.vcount()<1 || m.vcount()>1000000 || m.tcount()>2000000 || g.cost(m.vcount(),time)>32000000) {
+        self.faces=g.extrude>=0;
+        var samples=m.vcount(); if (self.faces) { samples=m.tcount(); }
+        if (m.vcount()<1 || m.vcount()>1000000 || samples<1 || samples>1000000 || m.tcount()>2000000 || g.cost(samples,time)>32000000) {
             return "field exceeds 1M points, 2M triangles or 32M node evaluations";
         }
-        const normals=surface.normals(m); self.mesh=m.clone();
+        var normals:List<c.V3> = List.New();
+        if (self.faces) {
+            m=region.centres(source);
+            for f in 0..samples { normals.Push(source.fnormal(f)); }
+        }
+        else { normals=surface.normals(m); }
+        self.mesh=m.clone();
         Json.Set(self.detail,"requested_device",Json.FromString(requested));
         Json.Set(self.detail,"node_evaluations",Json.FromI64(g.cost(m.vcount(),time)));
         Json.Set(self.detail,"steps",j.idx(g.steps(time))); Json.Set(self.detail,"states",j.idx(g.memory.Len()));
@@ -74,7 +91,7 @@ pub class Bake {
                 const data=upload(gpu,g,m,normals,time);
                 if (!Ptr.IsNull(data)) {
                     done=self.read(data); gpu.unmap();
-                    if (!done) { gpu.error="invalid field readback"; self.mesh=m.clone(); self.peak=0; }
+                    if (!done) { gpu.error="invalid field readback"; self.mesh=m.clone(); self.peak=0; self.selected.Clear(); }
                     else {
                         gpu.identify(self.detail); const counts=Json.Object(); gpu.counters(counts);
                         Json.Set(self.detail,"dispatches",j.idx(j.get_int(counts,"dispatches",0)+j.get_int(counts,"post_dispatches",0)));
@@ -91,13 +108,20 @@ pub class Bake {
         if (!done) {
             for i in 0..m.vcount() {
                 const offset=g.sample(m.pt(i),normals.Get(i),i,time);
-                if (!self.move(i,offset.x,offset.y,offset.z)) { return "invalid field offset"; }
+                const active=self.faces && g.slots.Get(g.extrude).x>=0.5;
+                if (!self.move(i,offset.x,offset.y,offset.z,active)) { return "invalid field offset"; }
             }
             Json.Set(self.detail,"device",Json.FromString("cpu")); Json.Set(self.detail,"backend",Json.FromString("cpu-f64"));
             Json.Set(self.detail,"dispatches",j.idx(0));
         }
+        if (self.faces) {
+            const result=new region.Region {mesh:source.clone()};
+            const error=result.stitch(source,self.mesh,self.selected,self.detail);
+            if (error!="") { return error; }
+            self.mesh=result.mesh;
+        }
         const n=c.v3(0,0,0);
-        for i in 0..m.tcount() {
+        for i in 0..self.mesh.tcount() {
             self.mesh.fnormal_into(i,n); if (c.vLen(n)<0.5) { return "field collapses triangle "+ToString(i); }
         }
         Json.Set(self.detail,"max_offset",Json.FromF64(self.peak));
@@ -105,5 +129,5 @@ pub class Bake {
     }
 }
 pub fn evaluate(m:c.Mesh,op:json) -> Bake {
-    const b=new Bake {mesh:c.new_mesh(""),detail:Json.Object(),error:"",peak:0}; b.error=b.run(m,op); return b;
+    const b=new Bake {mesh:c.new_mesh(""),detail:Json.Object(),error:"",peak:0,faces:false,selected:List.New()}; b.error=b.run(m,op); return b;
 }

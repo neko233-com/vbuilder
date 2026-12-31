@@ -709,7 +709,7 @@ The solver stores positive face velocities and uses trilinear semi-Lagrangian tr
 
 ## Geometry fields
 
-Deform an unbound part into a new editable mesh. The operation preserves indices, material and UVs. Keep the input and the plan for another simulation. The selected result is a snapshot and requires no shader at runtime.
+Deform an unbound part into a new editable mesh. By default the operation preserves indices, material and UVs. Keep the input and the plan for another simulation. The selected result is a snapshot and requires no shader at runtime.
 
 ```powershell
 $source = & $cli agent inspect examples/scatter.vbuilder --json | ConvertFrom-Json
@@ -735,6 +735,14 @@ A `vbuilder.field/1` object contains 1–32 ordered `nodes`, an `offset` node ID
 | memory | Initial `value` and `next` node ID, including later nodes. Up to four vector registers per point. |
 
 Memory requires a `zone` with integer `rate` and `steps` in 1–240. Start from rest and advance floor(time × rate) whole steps up to the cap. Each update reads the previous states, evaluates the graph at the step start, then commits all writes simultaneously. Evaluate once more at the requested time for the displacement. The default time is zero. Each operation allows up to 1M vertices, 2M triangles and 32M node evaluations including the final sample.
+
+### Face extrusion
+
+Use [cornice.field.json](../examples/cornice.field.json) in the example above with `drivers=@{height=0.6}`. In **Curves → Fields**, select a node and choose **Extrude mask**. **Point mode** removes the mask. Save the graph or copy the operation to keep the editable recipe.
+
+Setting `extrude` to a node ID samples the graph once per triangle, using its centroid, oriented unit normal and index. The final mask X ≥ 0.5 selects faces. The GPU or CPU computes both mask and offset. CPU assembly averages selected incident offsets per vertex, splits each boundary once and retains cap indices in the face list. The receipt adds `selected_faces`, `boundary_loops`, `side_triangles` and `topology_backend:"cpu-indexed"`. Existing corner UVs stay intact. Each new strip shares the unit square with U along perimeter distance. Repack for unique baked textures.
+
+Use a closed consistently indexed mesh with up to 1M input faces and non-touching mask loops. Empty masks, absent boundaries, folded walls, reversed caps and failed watertight diagnostics abort the edit. Run a separate self-intersection check before delivery. Prop transform graphs reject extrusion.
 
 ## Material graph editing
 
