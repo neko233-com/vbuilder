@@ -7,9 +7,50 @@ import "EditJson.wang" as J;
 import "GltfFile.wang" as Gltf;
 import "Core.wang" as C;
 import Binary;
+import BinaryFloat;
+import "GlbPose.wang" as Glb;
 import Png;
 
+// Generate from encoded vertices so indexed seams and split normals agree
+// with the skin exporter. UV0 and any lightmap remain independently readable.
+class Mapping {
+    path:string; accessor:int32; view:int32; offset:int32; count:int32; hash:string;
+}
 pub class Pack {
+    maps:List<Mapping>; coord:int32; coords:List<int32>; uv_data:List<bytes>;
+    fn map_uv(a:Atlas.Sheet,data:json,source:bytes,path:string,start:int32) -> string {
+        self.coord=0;
+        if (!a.tiled()) { return ""; }
+        const attrs=path+"attributes.";
+        const ui=J.get_int(data,attrs+"TEXCOORD_0",-1);
+        const pos=J.get_int(data,attrs+"POSITION",-1);
+        if (ui<0 || pos<0) { return "missing paint attributes"; }
+        const acc=Json.Get(data,"accessors"+J.at(ui)); const count=J.get_int(acc,"count",0);
+        if (J.text(acc,"type")!="VEC2" || count<1 || count>16000000 || start>536870912-count*8 ||
+            J.get_int(data,"accessors"+J.at(pos)+".count",0)!=count) { return "invalid paint UV count"; }
+        const uv=Glb.read_f(data,source,ui);
+        if (uv.Len()!=2*count) { return "invalid paint UV stream"; }
+        const bytes_out=Bytes.New(count*8);
+        for k in 0..count {
+            const u=a.map_u(uv.Get(k*2)); const v=a.map_v(uv.Get(k*2+1));
+            if (!(u>=0 && u<=1 && v>=0 && v<=1)) { return "paint UV outside atlas"; }
+            BinaryFloat.write_float32_le(bytes_out,k*8,u as float32);
+            BinaryFloat.write_float32_le(bytes_out,k*8+4,v as float32);
+        }
+        self.coord=1;
+        if (Json.Has(data,attrs+"TEXCOORD_1")) { self.coord=2; }
+        const key=attrs+"TEXCOORD_"+ToString(self.coord);
+        if (Json.Has(data,key)) { return "paint UV channel already in use"; }
+        const views=Json.Get(data,"bufferViews"); const accessors=Json.Get(data,"accessors");
+        const record=new Mapping {path:key,accessor:Json.Len(accessors),view:Json.Len(views),offset:start,count:count,hash:Frames.signature(bytes_out)};
+        const view=Json.Parse(r#"{"buffer":0,"target":34962}"#);
+        Json.Set(view,"byteOffset",J.idx(start)); Json.Set(view,"byteLength",J.idx(count*8));
+        const row=Json.Parse(r#"{"componentType":5126,"type":"VEC2"}"#);
+        Json.Set(row,"count",J.idx(count)); Json.Set(row,"bufferView",J.idx(record.view));
+        Json.Push(views,view); Json.Push(accessors,row);
+        Json.Set(data,"bufferViews",views); Json.Set(data,"accessors",accessors); Json.Set(data,key,J.idx(record.accessor));
+        self.maps.Push(record); self.uv_data.Push(bytes_out); return "";
+    }
     text:string; bin:bytes; output:bytes;
     images:List<bytes>; pixel_hashes:List<string>; paths:List<string>;
     materials:json; records:json; decoded:int32; encoded:int32; parts:int32;
@@ -17,6 +58,8 @@ pub class Pack {
         const image=Png.encode_rgba8(pixels,0,n,n,n*4,8388608);
         if (!image.ok || image.data.Len()==0) { return false; }
         const tex=Json.Object(); Json.Set(tex,"index",J.idx(self.images.Len()));
+        if (self.coord!=0) { Json.Set(tex,"texCoord",J.idx(self.coord)); }
+        self.coords.Push(self.coord);
         const path=J.at(material)+"."+key;
         Json.Set(self.materials,path,tex);
         self.paths.Push("materials"+path+".index");
@@ -52,6 +95,8 @@ pub class Pack {
         if (n<32 || n>1024 || self.images.Len()!=0 || Json.Has(data,"textures") || Json.Has(data,"images")) { return "expected an untextured asset and paint size 32..1024"; }
         self.materials=Json.Get(data,"materials");
         if (Json.Len(self.materials)!=parts.Len()) { return "paint material count mismatch"; }
+        if (source.Len()>536870912) { return "paint buffer too large"; }
+        var cursor=(source.Len()+3)/4*4;
         for i in 0..parts.Len() {
             const m=parts.Get(i);
             if (!Atlas.assigned(d,m.name)) { continue; }
@@ -59,14 +104,20 @@ pub class Pack {
             const path="meshes"+J.at(i)+".primitives[0].";
             if (J.get_int(data,path+"material",-1)!=i || !Json.Has(data,path+"attributes.TEXCOORD_0")) { return "paint requires UV0 with matching material"; }
             const sheet=Atlas.sheet(); const err=sheet.bake(d,m,n); if (err!="") { return m.name+": "+err; }
+            const mapped=self.map_uv(sheet,data,source,path,cursor); if (mapped!="") { return mapped; }
+            if (self.coord!=0) { cursor+=self.uv_data.Last().Len(); }
             const reason=self.bind(sheet,i); if (reason!="") { return reason; }
         }
         if (self.parts==0) { return "no selected parts have material slots"; }
         const views=Json.Get(data,"bufferViews"); const images=Json.Array(); const textures=Json.Array();
-        var total=source.Len();
+        var total=cursor;
         for i in 0..self.images.Len() { total=(total+3)/4*4+self.images.Get(i).Len(); }
         if (total>536870912) { return "painted buffer exceeds 512 MiB"; }
-        self.bin=Bytes.New(total); Binary.copy(self.bin,0,source,0,source.Len()); var cursor=source.Len();
+        self.bin=Bytes.New(total); Binary.copy(self.bin,0,source,0,source.Len());
+        for i in 0..self.maps.Len() {
+            Binary.copy(self.bin,self.maps.Get(i).offset,self.uv_data.Get(i),0,self.maps.Get(i).count*8);
+        }
+        self.uv_data.Clear();
         for i in 0..self.images.Len() {
             const bytes_in=self.images.Get(i); cursor=(cursor+3)/4*4;
             Binary.copy(self.bin,cursor,bytes_in,0,bytes_in.Len());
@@ -91,12 +142,23 @@ pub class Pack {
         const length=Binary.read_le(payload,12,4) as int32;
         if (length<2 || length>payload.Len()-28) { return "invalid paint GLB"; }
         const data=Json.Parse(payload.Slice(20,20+length).AsString());
+        for m in self.maps {
+            const row=Json.Get(data,"accessors"+J.at(m.accessor));
+            const view=Json.Get(data,"bufferViews"+J.at(m.view));
+            const start=length+28+m.offset;
+            if (J.get_int(data,m.path,-1)!=m.accessor || J.get_int(row,"count",0)!=m.count ||
+                J.get_int(row,"bufferView",-1)!=m.view || J.text(row,"type")!="VEC2" || J.get_int(row,"componentType",0)!=5126 ||
+                J.get_int(view,"buffer",-1)!=0 || J.get_int(view,"byteOffset",-1)!=m.offset || J.get_int(view,"byteLength",0)!=8*m.count ||
+                Json.Has(view,"byteStride") || Json.Has(row,"byteOffset") || Json.Has(row,"sparse") ||
+                start>payload.Len()-m.count*8 || Frames.signature(payload.Slice(start,start+m.count*8))!=m.hash) { return "paint UV readback mismatch"; }
+        }
         for i in 0..self.images.Len() {
             const ref=J.get_int(data,self.paths.Get(i),-1);
+            if (J.get_int(data,self.paths.Get(i).Replace(".index",".texCoord"),0)!=self.coords.Get(i)) { return "paint UV reference mismatch"; }
             if (ref!=i || J.get_int(data,"textures"+J.at(i)+".source",-1)!=i) { return "paint texture reference mismatch"; }
             if (self.paths.Get(i).EndsWith("metallicRoughnessTexture.index")) {
                 const path=self.paths.Get(i).Replace("pbrMetallicRoughness.metallicRoughnessTexture.index","occlusionTexture.index");
-                if (J.get_int(data,path,-1)!=i) { return "paint occlusion reference mismatch"; }
+                if (J.get_int(data,path,-1)!=i || J.get_int(data,path.Replace(".index",".texCoord"),0)!=self.coords.Get(i)) { return "paint occlusion reference mismatch"; }
             }
             const index=J.get_int(data,"images"+J.at(i)+".bufferView",-1); if (index<0) { return "missing paint image"; }
             const v=Json.Get(data,"bufferViews"+J.at(index));
@@ -112,5 +174,6 @@ pub class Pack {
 }
 pub fn pack() -> Pack {
     return new Pack {text:"",bin:Bytes.New(0),output:Bytes.New(0),images:List.New(),pixel_hashes:List.New(),paths:List.New(),
+        maps:List.New(),coord:0,coords:List.New(),uv_data:List.New(),
         materials:Json.Array(),records:Json.Array(),decoded:0,encoded:0,parts:0};
 }
