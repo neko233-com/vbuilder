@@ -75,6 +75,10 @@ try {
     # the GLB writer and the BlackEngine runtime. Run it in the isolated work dir.
     Push-Location -LiteralPath $repo
     try {
+        foreach ($file in 'guard.glb','guard-reference.bin','guard-engine.bin') {
+            if (Test-Path -LiteralPath (Join-Path $work $file)) { throw "Stale guard fixture $file" }
+        }
+        $hashes['integration/GearReference.wang'] = (Get-FileHash 'integration/GearReference.wang').Hash.ToLowerInvariant()
         $source = 'integration/WalkReference.wang'
         $hashes[$source] = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
         Copy-Item -LiteralPath 'examples/characters/human_180.vbuilder' -Destination $work
@@ -97,7 +101,7 @@ try {
     } finally { Pop-Location }
     & (Join-Path $work "reference/vbuilder$ext")
     if ($LASTEXITCODE -or (Get-Item -LiteralPath 'walk-reference.bin').Length -ne 1015988) { throw 'Missing editor walk reference.' }
-    foreach ($file in 'human_180.vbuilder','walk-reference.bin',"reference/vbuilder$ext") {
+    foreach ($file in 'human_180.vbuilder','walk-reference.bin','guard.glb','guard-reference.bin',"reference/vbuilder$ext") {
         $hashes[$file] = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
     }
     foreach ($rel in $modules) {
@@ -144,6 +148,12 @@ try {
         throw 'BlackEngine read a different asset or the imported walk fixture changed geometry, rig or scale.'
     }
     if ($metrics.engine_poses_sha256 -ne (Get-FileHash 'engine-poses.bin').Hash) { throw 'Pose buffer checksum mismatch.' }
+    if ($metrics.guard.source_sha256 -ne $hashes['guard.glb'] -or $metrics.guard.reference_sha256 -ne $hashes['guard-reference.bin'] -or
+        $metrics.guard.engine_sha256 -ne (Get-FileHash 'guard-engine.bin').Hash -or $metrics.guard.pose_corners -ne 2016 -or
+        $metrics.guard.morph_targets -ne 6 -or $metrics.guard.udim_seam_vertices -ne 8 -or
+        $null -eq $metrics.guard.max_error_m -or $metrics.guard.max_error_m -ge 0.000001) {
+        throw 'Mixed-weight bracer or shape animation mismatch.'
+    }
     $metrics.sources_sha256 = (Get-FileHash -LiteralPath 'sources.json').Hash.ToLowerInvariant()
     $metrics.executable_sha256 = (Get-FileHash -LiteralPath $program).Hash.ToLowerInvariant()
     $metrics.ownership_ok = ($checkCode -eq 0)
@@ -162,12 +172,14 @@ try {
             $wantedBackend=if ($IsMacOS) { 'Metal' } else { 'D3D12' }
             if ($mask.backend -cne $wantedBackend -or $mask.mode -cne 'offscreen_wgdl_v2' -or
                 $mask.engine_sha256 -ne $metrics.engine_poses_sha256 -or $mask.engine_sha256 -ne (Get-FileHash 'engine-poses.bin').Hash -or
+                $mask.guard.engine_sha256 -ne $metrics.guard.engine_sha256 -or $mask.guard.editor_sha256 -ne $hashes['guard-reference.bin'] -or
+                $mask.guard.samples.Count -ne 21 -or $mask.guard.minimum_iou -lt 0.995 -or
                 $mask.editor_sha256 -ne $hashes['walk-reference.bin'] -or $mask.samples.Count -ne 51 -or $mask.minimum_iou -lt 0.995) {
                 throw 'GPU silhouette results do not match this import.'
             }
             $mask.executable_sha256=(Get-FileHash $maskProgram).Hash.ToLowerInvariant()
             $metrics.offscreen_masks=$mask
-            $reason+=" VBuilder compared 51 $wantedBackend silhouette masks with the authoring reference."
+            $reason+=" VBuilder compared 51 walk and 21 bracer $wantedBackend silhouette masks with the authoring reference."
         }
         Write-EngineEvidence -Imported -Metrics $metrics -EngineLog 'runtime.log' -Reason $reason
         return
