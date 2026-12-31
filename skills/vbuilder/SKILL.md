@@ -245,7 +245,7 @@ check max_tris=3000
 | `polygon(sides, radius, height)` | sides ≥ 3 |
 | `extrude(points, height)` | 2D polygon list, concave via ear-clipping |
 | `gear(teeth, module, height, bore=0)` | basic trapezoidal profile gear; verify before use |
-| `rounded_box(width, depth, height, radius, segments=2)` | alias `bevel_box`; beveled/rounded box |
+| `rounded_box(width, depth, height, radius, segments=2, profile="bevel")` | Alias `bevel_box`. For hard-surface shells and inset visors, `profile="round"` uses circular edges and spherical corners. Select 1–64 segments per quarter arc. |
 | `revolve(profile, segments=32)` | alias `lathe`; `profile=[(r,z), ...]` bottom→top around +Z |
 | `profile_loft(sections, segments=48, pins=[])` | increasing (Z, Xmin, Xmax, Ymin, Ymax); optional (X, Z, target Y, radius) front pins |
 | `sweep(profile, path)` | alias `tube`; closed 2D profile swept along 3D polyline |

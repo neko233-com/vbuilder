@@ -900,6 +900,8 @@ Capabilities (`script:eval`, `log`) are never auto-granted; run
 
 ### Blender-grade modeling operators (v0.6.0)
 
+For a rounded visor shell, use `rounded_box(473,231,244,73,6,profile="round")` in a script. Check the shell with `verify visor.vbuilder --json`. Run `spec core` for the other modeling operators.
+
 `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`, `smooth`,
 `decimate`, `weld`, `flip`, `recalc`/`recalc_normals`, `hollow`/`solidify`, `uv`.
 Every operator is strict-gate verified; see `docs/spec.md` §5–6 and `docs/addons.md`.

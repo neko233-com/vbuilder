@@ -479,7 +479,7 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 ## v0.6.0 — Blender-grade modeling kit + add-ons (production)
 
 - **Blender-style operators** (`src/BlenderOps.wang`, strict watertight gate):
-  `curve_tube`, `nurbs_patch`, `curve_array`, `profile_loft`, `rounded_box`, `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
+  `curve_tube`, `nurbs_patch`, `curve_array`, `profile_loft`, `rounded_box` (use `profile="round"` for spherical corners), `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
   `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
 - **[Built-in kits](docs/agent.md#built-in-kits-and-auto-lod)**: bevel cases, automatic LOD, socket characters and modifier presets. Use `addon builtin`, MCP `addon_builtin` or Studio’s .wang tab without a plugin host.
 - **Blender-style add-ons** (`vbuilder-cli addon list|info|run|enable|disable|catalog`, MCP `addon_*`):

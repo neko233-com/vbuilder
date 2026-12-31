@@ -387,7 +387,7 @@ given Z.
 | `polygon(sides, radius, height)` | Regular `sides`-gon prism; `sides` integer ≥ 3, `radius > 0`, `height > 0`. |
 | `extrude(points, height)` | Extrudes 2D polygon `points=[(x,y), ...]` (CCW or CW accepted; concave supported via ear-clipping; first point auto-deduped if repeated) along local Z from `0` to `height`. Self-intersecting outlines error in strict mode (`E_VALUE`) or warn in `--no-strict`. |
 | `gear(teeth, module, height, bore=0)` | **Basic trapezoidal-tooth gear** from `Primitives.gear` (`teeth ≥ 3`). This is a profile gear, not an involute-precision engineering gear; verify watertightness before use. |
-| `rounded_box(width, depth, height, radius, segments=2)` | Alias `bevel_box`. Beveled/rounded box built on the polygon bevel kernel; `radius` is clamped to 45% of the smallest dimension. |
+| `rounded_box(width, depth, height, radius, segments=2, profile="bevel")` | Alias `bevel_box`. The default polygon bevel preserves existing meshes. Use the keyword `profile="round"` for tangent planes, quarter cylinders and spherical corners with 1–64 equal angular segments per quarter arc. Both modes cap the radius at 45% of the shortest side. |
 | `revolve(profile, segments=32)` | Alias `lathe`. Axisymmetric solid around +Z from `profile=[(r,z), ...]` (2D pairs, bottom→top; `r=0` creates a pole instead of a flat cap). |
 | `sweep(profile, path)` | Alias `tube`. Closed 2D `profile=[(x,y), ...]` swept along a 3D polyline `path=[(x,y,z), ...]` with parallel-transport frames; caps triangulated by ear clipping. |
 
