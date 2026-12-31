@@ -57,6 +57,12 @@ Wang 1.1.0 的 `Ptr.Call*` 需要 1，`Sys.Gui*` 离屏表面需要 0。离屏�
 [测试流程](testing.md)，跨编译成功不等于在目标平台做过 GUI 或游戏运行验收。
 
 
+### Windows 开发验证
+
+手动运行 [Windows x64 工作流](../.github/workflows/windows-native.yml) 会从同一提交交叉编译纯 AOT CLI 和桌面程序，校验散列后在 Windows x64 上执行。验证项包括桌面版本入口、LSP 子进程、6 个 Shader Model 5 内核编译、露弥动画导出和角色转头时的着色变化。中间文件保存一天，不产生安装包。
+
+托管实例只有 Microsoft Basic Render Driver 时，严格 GPU 请求必须失败。此时角色测试显式选 CPU，内核编译通过也不能证明硬件执行。带硬件的 Windows 主机应执行 `pwsh -NoProfile -File scripts/test-character-shading.ps1 -Binary ./build/bin/vbuilder-cli.exe -Device gpu`，另行核对 D3D12 窗口、D3D11 计算和引擎回读。
+
 ## 发布候选与跨平台夹具（VB-045/046/189/190/200）
 
 新增纯 PowerShell 7 脚本（无 Python，临时产物全部位于 `build/`）：
