@@ -73,7 +73,7 @@ For a limb or hollow cuff, use `agent apply` with `"method":"limb"` on a single 
 
 **[Graph factors](agent.md#bake-graph-factors)**: use `agent apply FILE --plan PLAN.json --dry-run` with `material.bake_pbr`; check `detail.set`, `detail.excluded` and `detail.samples` before writing a new project.
 
-Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade to the beauty pass. The result reports `lut_sha256`.
+Use `--look examples/twilight.look.json` for an ordered shader grade with warm highlights and cool shadows. Use `--lut examples/visor-grade.cube` on `agent look` to apply a display grade to the beauty pass. The result reports `lut_sha256`.
 
 Use [Send to Unreal](delivery.md#send-to-unreal) for a local editor transfer. `-ValidateOnly` checks a staged FBX without contacting Unreal.
 

@@ -118,7 +118,7 @@
 
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 
-在渲染面板加载 [3D 调色表](docs/agent.md#look-and-brush)，或为 `agent look` 添加 `--lut examples/visor-grade.cube`，让角色和关卡共用同一套调色设置。
+在渲染面板用「加载合成」导入[自定义节点](examples/twilight.look.json)，也可加载 [3D 调色表](docs/agent.md#look-and-brush)，或为 `agent look` 添加 `--lut examples/visor-grade.cube`，让角色和关卡共用同一套调色设置。
 
 躯干和四肢可用[分叉环线](docs/agent.md#solid-remesh)整圈加密。直肢和中空护具可用[肢体环线](docs/agent.md#solid-remesh)沿关节加密，并自动展开 UV。绑定前可在雕刻面板调整[四边面布线](docs/agent.md#solid-remesh)，也可以在 Agent 计划中标出肘部和膝盖，比较关节区域调整前后的异常顶点数。
 
