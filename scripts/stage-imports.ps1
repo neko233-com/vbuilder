@@ -9,7 +9,10 @@ $repo=Split-Path -Parent $PSScriptRoot
 $wang=& "$PSScriptRoot/resolve-wang.ps1" -WangExe $WangExe
 if (!$env:WANG_HOME) { $env:WANG_HOME=Join-Path $repo 'build/wang-home' }
 Push-Location $repo
+$scratch = 'build/import-stage-' + [guid]::NewGuid().ToString('N')
+$created=$null
 try {
+    $created = New-Item -ItemType Directory -Path $scratch
     if ($EngineFiles) {
         $files=@($EngineFiles | ForEach-Object { [IO.Path]::GetRelativePath($repo,$_).Replace('\','/') })
     } else {
@@ -28,18 +31,33 @@ try {
         $files=@()
         foreach ($name in $paths) {
             if ($name -cnotmatch '^[A-Za-z0-9_]+\.wang$') { continue }
-            $path="build/gui-source/$name"
-            if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).LinkType) { throw "Refusing linked file $path" }
+            $path="$scratch/$name"
             $source=git -C $pkg show "$($commit):src/$name"
             if ($LASTEXITCODE) { throw "Cannot read $name from Gui" }
             [IO.File]::WriteAllText((Join-Path $repo $path),($source -join "`n")+"`n")
             $files+=$path
         }
     }
-    $out='build/import-stage'
+    $out="$scratch/bin"
     & $wang build-bin scripts/StageImports.wang --backend native --no-plugins -o $out
     if ($LASTEXITCODE) { throw 'Failed to build dependency import adapter' }
     $exe=if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
     & (Join-Path $out $exe) @files
     if ($LASTEXITCODE) { throw 'Failed to stage dependency imports' }
-} finally { Pop-Location }
+    if (!$EngineFiles) {
+        # Keep raw upstream imports out of the active module tree. Publish
+        # the entry last so a cold reader cannot observe missing siblings.
+        foreach ($file in ($files | Sort-Object { [int]($_ -ceq "$scratch/gui.wang") })) {
+            $target=Join-Path $folder.FullName ([IO.Path]::GetFileName($file))
+            $sourcePath=Join-Path $repo $file
+            if (Test-Path -LiteralPath $target) {
+                if ((Get-Item -LiteralPath $target -Force).LinkType) { throw "Refusing linked file $target" }
+                if ((Get-FileHash -LiteralPath $sourcePath).Hash -eq (Get-FileHash -LiteralPath $target).Hash) { continue }
+            }
+            [IO.File]::Move($sourcePath,$target,$true)
+        }
+    }
+} finally {
+    try { if ($created) { Remove-Item -LiteralPath $created.FullName -Recurse -Force } }
+    finally { Pop-Location }
+}
