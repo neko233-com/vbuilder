@@ -4,7 +4,7 @@
 
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
-参考[风格化游戏角色的制作顺序](docs/production.md#风格化游戏角色的制作顺序)安排建模、绑定和引擎验收。[露弥口型示例](docs/lipsync.md)演示如何把音素时间表合到行走动作中，并将下唇形态键导入 Blender。
+参考[风格化游戏角色的制作顺序](docs/production.md#风格化游戏角色的制作顺序)安排建模、绑定和引擎验收。[口型示例](docs/lipsync.md)演示如何把音素时间表合到行走动作中，并将下唇形态键导入 Blender。
 
 ## Noon · 子午庭院的报时员
 
@@ -124,7 +124,7 @@
 
 用 [Send to Unreal](docs/delivery.md#send-to-unreal) 发送静态或骨骼 FBX。加 `-ValidateOnly` 可先离线检查。真实编辑器导入和再导入仍待验收。
 
-用[椭球法线引导](docs/face-attributes.md#椭球引导)柔化脸颊过渡。静止姿态预览和静态 GLB 共用角点法线。在[脸部转光示例](docs/studio.md#脸部转光)中用 Shift 加滚轮控制 Lune 的脸部阴影，编辑角度表可单独调整鼻梁和脸颊。[把左右来光阈值烘成一张贴图](docs/texture-tools.md#脸部转光贴图)供游戏材质采样。
+用[椭球法线引导](docs/face-attributes.md#椭球引导)柔化脸颊过渡。静止姿态预览和静态 GLB 共用角点法线。在[脸部转光示例](docs/studio.md#脸部转光)中用 Shift 加滚轮控制角色的脸部阴影，编辑角度表可单独调整鼻梁和脸颊。[把左右来光阈值烘成一张贴图](docs/texture-tools.md#脸部转光贴图)供游戏材质采样。
 
 在渲染面板调整「焦散光子数」或在[渲染配置](docs/agent.md#look-and-brush)中设置 `photons`，可模拟玻璃聚光。
 
@@ -163,12 +163,7 @@
 - [时间轴](docs/timeline.md)：非线性混合、骨骼遮罩、事件、可撤销的局部关键帧、[双骨 IK](docs/ik.md)、GLB/glTF/BVH 烘焙；[交付检查](docs/delivery.md) 支持 GLB 预算及像素差。
 - 纯工具验证：`pwsh -NoProfile -File scripts/test-editor-core.ps1`，不求值模型、不出图。
 
-![露弥：从 GLB 回读的待机近景、全身与行走背面](demo/screenshots/lune.jpg)
-
-下方的露弥、勇者与地编截图记录了早期版本，来源见[演示目录](demo/README.md)。
-
-官方演示固定为成年长身角色 **露弥 · 星图**。[动画 GLB](demo/models/lune.glb) · [分层源场景](examples/characters/lune.vbuilder) · [角色档案与复现](docs/lune.md) · [建模 Skill](skills/anime-character/SKILL.md)。
-74 个带 UV 的编辑层、56,420 个三角形、25 个关节、128 段烘焙动作。Q 版仅通过 `--preset chibi` 或手动选择打开。
+新角色按[夜希建模手册与三视图](skills/skill-character-3d/references/three-views.md)校准体型、头发和分层衣装。模型经独立首帧评审后再进入展示区。
 
 新角色可将 [skill-character-3d](skills/skill-character-3d/SKILL.md) 整目录复制到项目的 `.agents/skills/`。[无头迭代](skills/skill-character-3d/references/loop.md)默认只输出数据摘要；需要时人用编辑器看同一工程，Agent 用 CLI 验证并提交修改。
 
@@ -183,7 +178,7 @@
 [时间轴曲线轨](docs/timeline.md)把各轴独立的关键帧、阶梯保持和贝塞尔手柄保存在同一个动作文件中。预览、导出共用同一套采样。
 切分循环片段时保留原播放相位和淡入淡出曲线，倒放也能连续衔接。
 
-![深色工作区与角色视图](demo/screenshots/studio.jpg)
+无参数启动默认打开可编辑的相机场景。
 
 | 曲线控制点 | 网格雕刻 | 材质节点 |
 |---|---|---|
@@ -198,19 +193,19 @@
 $env:CWANG = 1
 pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder
-./build/bin/vbuilder --anim run --time 0.33 --bones
+./build/bin/vbuilder --preset wolf --anim howl --time 0.33 --bones
 ./build/bin/vbuilder-cli init build/props/props.vproject
 ./build/bin/vbuilder build/props/props.vproject
 ./build/bin/vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json
 ```
 
-[骨骼动画工作区截图](demo/screenshots/motion.jpg) · [游戏资产示例工程](examples/game.vproject)
+[动画工程示例](examples/characters/noon.vproject)
 
 - **首次启动**：默认简体中文，Tab 可切换 English，按 1–7 选键位后回车。内置 vbuilder、Blender、Maya、3ds Max、Cinema 4D、Unity、Unreal 常用操作子集，随时可在设置（Ctrl+,）切换。
 - **布局**：可搜索、复制、添加物体。拖动 X/Y/Z 手柄预览变换，Ctrl 吸附、Shift 微调，Esc 取消，松开仅生成一次可撤销的编辑。
 - **动画**：载入角色后可筛选 **128 段程序化动作**，点击播放、时间轴拖动、逐帧查看。可烘焙当前 GLB、glTF + BIN、纯动作 BVH，或烘焙完整 GLB 后回读验证。
 - **游戏导出**：支持 BlackEngine、Unity、UE5、Godot、glTF 预设和资产清单。静态网格另支持 ASCII FBX、DAE、USDA、OBJ、STL、PLY。
-- **数据扩展**：用 JSON 扩展界面语言、键位与人形动作，支持安装、热加载、删除。[中文操作手册](docs/studio.md) · [示例包](examples/studio/) · [首次使用](demo/screenshots/preferences.jpg) · [视口手柄](demo/screenshots/handles.jpg)
+- **数据扩展**：用 JSON 扩展界面语言、键位与人形动作，支持安装、热加载、删除。[中文操作手册](docs/studio.md) · [示例包](examples/studio/) · [视口手柄](demo/screenshots/handles.jpg)
 - **Script**：编辑 `.vbuilder` 场景数据。**自动保存默认开启**，停止编辑 1.2 秒后保存。
   语法错误或磁盘冲突时写入 `build/recovery/` 草稿。工程为 `.vproject` JSON，打开工程不会执行代码。
   生成器和扩展使用 `.wang`，仅运行可信来源。
@@ -220,9 +215,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 模型脚本在 `examples/`，预生成 GLB 与更多截图在 [`demo/`](demo/README.md)：
 
-| 露弥的动作工作区 | 地编沙盘 |
-|---|---|
-| ![露弥待机](demo/screenshots/motion.jpg) | ![地编沙盘斜视图](demo/screenshots/level-iso.jpg) |
+![地编沙盘斜视图](demo/screenshots/level-iso.jpg)
 
 旧造型仅用作[兼容测试样本](demo/README.md)，不替代正式演示。
 
@@ -250,7 +243,6 @@ pwsh -NoProfile -File ./scripts/build.ps1
 & .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
 & .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
 & .\build\bin\vbuilder-cli anim library search "转身 head" --json        # 动作条用 atlas/look_back
-& .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture/wave.bvh --group mocap # mocap/wave，保留原骨名
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture --group studio # 整目录（含子目录）作为一个可搜索的组
@@ -491,7 +483,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 
 - **插件（借鉴 OpenIDEA）**：默认原生 `.wang` 源码热加载/热卸载，可选纯 Wang WASM v1 沙箱；能力风险 + 授权账本（`.vbuilder/grants.json`），支持 git/HTTP 安装与溯源（`vbuilder-cli plugin install <url>` / `update` / `uninstall` / `sources`）。见 [docs/plugins.md](docs/plugins.md)。
 - **代理精确修改 + 人机共存**：`vbuilder-cli scene_state` / `patch` / `session` CLI 与 MCP 工具按 `let` / `part` / `stage` / `check` 精确定位，用 `base_rev` CAS 与 NDJSON 日志防覆盖；GUI 自动保存会比对磁盘内容。
-- **游戏坐标系与动画样例**：`vbuilder-cli spec coords`、`vbuilder-cli export --target blackengine|unity|ue5`、`vbuilder-cli asset human|tilekit|weapon`、`vbuilder-cli compare blender`。正式样例：[露弥](docs/lune.md) 和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
+- **游戏坐标系与动画样例**：`vbuilder-cli spec coords`、`vbuilder-cli export --target blackengine|unity|ue5`、`vbuilder-cli asset human|tilekit|weapon`、`vbuilder-cli compare blender`。示例包括[报时员](examples/characters/noon.vproject) 和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
 
 ## v0.6.0 — Blender 级建模算子 + 插件包（生产可用）
 

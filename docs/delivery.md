@@ -16,11 +16,11 @@
 
 ```powershell
 $cli = './build/bin/vbuilder-cli'
-& $cli delivery audit demo/models/lune.glb --max-triangles 60000 --max-vertices 55000 --max-primitives 32 --max-materials 32 --max-joints 32 --max-influences 4 --max-degenerate-uv 0 --min-clips 128 --max-bytes 5242880 --json
+& $cli delivery audit demo/models/noon.glb --max-triangles 60000 --max-vertices 55000 --max-primitives 118 --max-materials 118 --max-joints 32 --max-influences 4 --max-degenerate-uv 0 --min-clips 1 --max-bytes 5242880 --json
 if ($LASTEXITCODE) { throw 'Character delivery gate failed' }
 ```
 
-以上仅是露弥这个演示资产的回归预算，不是通用的商业游戏配额。单动作或合成时间轴导出用默认 `--min-clips 1`；只交绑定姿态时显式指定 `--min-clips 0`。其他预算默认关闭，均为非负整数，等于边界通过。
+以上仅是报时员这个演示资产的回归预算，不是通用的商业游戏配额。单动作或合成时间轴导出用默认 `--min-clips 1`；只交绑定姿态时显式指定 `--min-clips 0`。其他预算默认关闭，均为非负整数，等于边界通过。
 
 | 选项 | JSON 字段 | 口径 |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ if ($LASTEXITCODE) { throw 'Character delivery gate failed' }
 
 ```powershell
 $cli = './build/bin/vbuilder-cli'
-& $cli anim preview demo/models/lune.glb --anim walk --time 0.12 --view front --size 768x1536 --render build/game/reference.png --json
+& $cli anim preview demo/models/noon.glb --anim noon_chime --time 0.12 --view front --size 768x1536 --render build/game/reference.png --json
 # 在目标引擎加载同一 GLB，独立捕获同一帧到 build/game/engine.png 后再执行：
 & $cli delivery compare build/game/reference.png build/game/engine.png --max-mae 2 --max-delta 48 --tolerance 8 --max-fraction 0.01 --heatmap build/game/diff.png --json
 if ($LASTEXITCODE) { throw 'Inspect the frame diff and its bounds' }

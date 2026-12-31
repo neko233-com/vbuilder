@@ -5,7 +5,7 @@ Combine PBR with [per-part stylization](docs/cli.md#cel-preview-without-changing
 A native **game-asset editor** and independent **headless tool** written in Wang.
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
-Try [Lune's lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
+Try [the lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
 
 ## Noon · Keeper of Meridian Court
 
@@ -124,7 +124,7 @@ Use [mesh collision on fixtures](docs/game-assets.md#fixtures) to plan routes th
 
 [Send an FBX to Unreal](docs/delivery.md#send-to-unreal) with `scripts/send-unreal.ps1`. Use `-ValidateOnly` to inspect a static or skinned asset offline. Live editor acceptance is pending.
 
-Use [ellipsoid normals](docs/face-attributes.md#椭球引导) to soften the cheek lighting in a saved rest pose and static GLB. To light Lune's face, open the [cel lighting example](docs/agent.md#face-light) and use Shift + scroll in the single desktop viewport. [Bake both light directions](docs/texture-tools.md#脸部转光贴图) for a game shader.
+Use [ellipsoid normals](docs/face-attributes.md#椭球引导) to soften the cheek lighting in a saved rest pose and static GLB. To light a face, open the [cel lighting example](docs/agent.md#face-light) and use Shift + scroll in the single desktop viewport. [Bake both light directions](docs/texture-tools.md#脸部转光贴图) for a game shader.
 
 For glass caustics choose **Caustic photons** in Render or set `photons` in a [beauty look](docs/agent.md#look-and-brush).
 
@@ -168,12 +168,7 @@ Both are pure AOT by default. Platforms: Windows x64 (DX12) and macOS arm64 (Met
 - **Animation**: [timeline check/sample/key/bake/render](docs/timeline.md), masked strips, transitions, markers, [two-bone IK](docs/ik.md), undoable local key layers, GLB/glTF/BVH and single-frame-first preview. **Delivery**: [audit budgets and compare frames](docs/delivery.md).
 - Headless editor checks without model generation: `pwsh -NoProfile -File scripts/test-editor-core.ps1`.
 
-![Lune: GLB readback, idle portrait and walk](demo/screenshots/lune.jpg)
-
-**Lune / Star Atlas** is the permanent full-size demo. [Animated GLB](demo/models/lune.glb) · [Editable scene](examples/characters/lune.vbuilder) · [Character guide](docs/lune.md) · [Modeling skill](skills/anime-character/SKILL.md).
-74 UV-mapped layers, 56,420 triangles, 25 joints, 128 baked clips. Use `--preset chibi` only to open the optional miniature.
-
-The older Lune, Hero and level images document earlier builds. See the [demo catalog](demo/README.md) for their sources.
+Use the [character guide and three-view calibration](skills/skill-character-3d/references/three-views.md) to check proportions, hair and clothing layers. Review a first frame against independent reference art before featuring a character.
 
 Copy [skill-character-3d](skills/skill-character-3d/SKILL.md) into your project's `.agents/skills/` for [headless iteration](skills/skill-character-3d/references/loop.md). The default output is a compact report. A human can watch the same project in the optional editor while the agent checks and commits CLI patches.
 
@@ -188,7 +183,7 @@ Motion → Graph: choose a joint and axis, drag keys or gold tangent handles, th
 [Timeline graph tracks](docs/timeline.md) keep sparse per-axis keys, stepped holds and Bézier tangents in the same action file. Preview and export sample the same curves.
 Splitting a repeated strip preserves the source phase and the original fade, including on reversed playback.
 
-![Native layout](demo/screenshots/studio.jpg)
+The editor opens an editable camera scene by default.
 
 | Edit the path | Sculpt the mesh | Mix a material |
 |---|---|---|
@@ -203,13 +198,13 @@ Building from source requires [global Wang v1.1.0 or newer](docs/platforms.md) w
 $env:CWANG = 1
 pwsh -NoProfile -File ./scripts/build.ps1
 ./build/bin/vbuilder
-./build/bin/vbuilder --anim run --time 0.33 --bones
+./build/bin/vbuilder --preset wolf --anim howl --time 0.33 --bones
 ./build/bin/vbuilder-cli init build/props/props.vproject
 ./build/bin/vbuilder build/props/props.vproject
 ./build/bin/vbuilder-cli run examples/studio_camera.wang -o build/camera.glb --json
 ```
 
-[Motion workspace screenshot](demo/screenshots/motion.jpg) · [Example project](examples/game.vproject)
+[Motion example](examples/characters/noon.vproject)
 
 - **First launch**: Simplified Chinese by default. Press Tab for English, then 1–7 and Enter
   to choose vbuilder, Blender, Maya, 3ds Max, Cinema 4D, Unity or Unreal shortcuts.
@@ -217,7 +212,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
   These are common-action profiles, not full DCC keymaps. [Controls & live reload](docs/cli.md#settings-and-data-packs)
 - **Layout**: select, search, duplicate and modify named objects. Drag an axis to preview a
   transform; Ctrl snaps, Shift fine-tunes, Esc cancels. Release commits a single undoable edit.
-- **Motion**: load Lune, filter **128 procedural clips**, click to play, scrub the timeline
+- **Motion**: load a humanoid, filter **128 procedural clips**, click to play, scrub the timeline
   or step individual frames. Bake the selection (GLB, glTF + BIN, motion-only BVH) or all to GLB.
 - **Game**: BlackEngine, Unity, UE5, Godot and glTF presets with manifests. Static export also
   supports ASCII FBX, DAE, USDA, OBJ, STL and PLY. [Format limits](docs/cli.md#game-interchange)
@@ -227,16 +222,14 @@ pwsh -NoProfile -File ./scripts/build.ps1
 - Use `-CliOnly` for a headless build. No external DCC or scripting runtime is needed for ordinary
   editing and export. See the [desktop and CLI manual](docs/cli.md#7-desktop-editor).
 
-[Axis drag](demo/screenshots/handles.jpg) · [First run](demo/screenshots/preferences.jpg) · [JSON examples](examples/studio/)
+[Axis drag](demo/screenshots/handles.jpg) · [JSON examples](examples/studio/)
 
 ## Showcase
 
 Rendered directly by the built-in zero-GPU software rasterizer. Source scripts are in
 `examples/`, prebuilt GLB files and more renders are in [`demo/`](demo/README.md).
 
-| [Lune](examples/characters/lune.vbuilder) · Motion | Terrain blockout |
-|---|---|
-| ![Lune in Motion](demo/screenshots/motion.jpg) | ![Level blockout iso](demo/screenshots/level-iso.jpg) |
+![Level blockout iso](demo/screenshots/level-iso.jpg)
 
 The earlier blockouts remain [regression fixtures](demo/README.md), not alternate lead characters.
 
@@ -262,7 +255,6 @@ plus one animation sampler set per clip. Full spec: **[docs/ANIMATION.md](docs/A
 & .\build\bin\vbuilder-cli anim library import --git https://github.com/neko233-com/vbuilder.git --path examples/motions/motions.json --group demo --dry-run
 & .\build\bin\vbuilder-cli anim library import --http https://raw.githubusercontent.com/neko233-com/vbuilder/main/examples/motions/motions.json --group demo
 & .\build\bin\vbuilder-cli anim library search "acting head" --json       # use atlas/look_back in strips
-& .\build\bin\vbuilder-cli anim library add examples/characters/lune.timeline.json --group mine --id dance
 & .\build\bin\vbuilder-cli anim library import examples/motions/stage.json
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture/wave.bvh --group mocap # mocap/wave, original joint names retained
 & .\build\bin\vbuilder-cli anim library import examples/motions/capture --group studio # one searchable group, including nested BVHs
@@ -538,7 +530,7 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
 
 - **Plugins (OpenIDEA-inspired)**: native `.wang` hot-reload plugins by default + optional pure-Wang WASM v1 sandbox; capability risk + consent ledger (`.vbuilder/grants.json`), git/HTTP install with provenance (`vbuilder-cli plugin install <url>`, `update`, `uninstall`, `sources`). See [docs/plugins.md](docs/plugins.md).
 - **Precise agent edits + human coexistence**: `vbuilder-cli scene_state` / `patch` / `session` CLI and MCP tools edit exact `let` / `part` / `stage` / `check` lines with `base_rev` CAS and NDJSON journal; automatic saving checks the on-disk source before replacement.
-- **Game coordinates & animated showcases**: `vbuilder-cli spec coords`, `vbuilder-cli export --target blackengine|unity|ue5`, `vbuilder-cli asset human|tilekit|weapon`, `vbuilder-cli compare blender`. Current character: [Lune](docs/lune.md) and `examples/levels/european_house.vbuilder` (76 watertight parts, 200 cm grid). See [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
+- **Game coordinates & animated showcases**: `vbuilder-cli spec coords`, `vbuilder-cli export --target blackengine|unity|ue5`, `vbuilder-cli asset human|tilekit|weapon`, `vbuilder-cli compare blender`. Examples include [Noon](examples/characters/noon.vproject) and `examples/levels/european_house.vbuilder` (76 watertight parts, 200 cm grid). See [docs/game-assets.md](docs/game-assets.md) and [docs/blender-comparison.md](docs/blender-comparison.md).
 
 ## v0.6.0 — Blender-grade modeling kit + add-ons (production)
 

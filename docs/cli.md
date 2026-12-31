@@ -560,12 +560,7 @@ Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
 
 ### Controls
 
-- No arguments: open the full-size [Lune](lune.md) starter (`--preset character`).
-  The optional miniature uses `--preset chibi`; the camera is available with `--preset camera`.
-  Use `vbuilder-cli verify examples/characters/lune.vbuilder --scene --json` for every layer and
-  `vbuilder-cli anim bake examples/characters/lune.vbuilder --anim all -o build/lune.glb` for a skinned asset.
-  The built-in `atelier(layer)` patterns use mm and the original names identify the fitted rig.
-  This rig takes precedence over generic `--height` for Lune. Static export does not bake the motions.
+- With no arguments the editor opens the camera scene (`--preset camera`). Existing projects can still load legacy `atelier` layers with their fitted rigs.
 - **New** creates a project in a fresh directory;
   **Open** accepts a manifest, scene or mesh. Tab indices: Object, Modify, Log, .wang, View, Game.
 - **Layout**: click to pick visible surfaces, left-drag orbit, right/middle-drag pan, wheel zoom.

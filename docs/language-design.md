@@ -222,7 +222,7 @@ Time is not a mutable global in the mesh evaluator. A [timeline](timeline.md) co
 ## Character patterns
 
 `atelier(layer)` is a mesh expression, not a file loader. It accepts one whitelisted
-Lune layer ID (see [the canonical scene](../examples/characters/lune.vbuilder)).
+Lune layer ID (see [the legacy fixture](../examples/characters/lune.vbuilder)).
 Full-size and miniature collections are cached separately per evaluation; results are
 cloned before pipeline edits. The Wang pattern definitions do not execute user code.
 Keep the part IDs and mm scene unit to opt into the same fitted rig in GUI and CLI.

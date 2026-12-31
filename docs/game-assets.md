@@ -314,10 +314,9 @@ No server, running game, GPU skinning or frame-budget validation is implied.
 
 ## 7. Verified showcase examples (游戏资产落地样例)
 
-### 固定演示：露弥 · 星图
+### 角色交付
 
-[角色基线、烘焙与验收](lune.md) · [动画模型](../demo/models/lune.glb) · [工程](../examples/game.vproject)。
-角色版用 `anim bake`；下述旧版 rig JSON 是节点动画回归样例，不是露弥的骨架。
+[报时员工程](../examples/characters/noon.vproject)包含可编辑角色、绑定和动作。见[烘焙与验收](../demo/README.md#noon)。
 
 ### 旧版兼容测试 — `examples/characters/anime_heroine.vbuilder`
 - 165 cm、~6.5 头身二次元比例；**46 个全水密命名部件**：大眼面部、发帽/刘海/双马尾、夹克、百褶裙、手套、长靴、肩章、徽章等；8 个命名挂点（`socket_root/head/hand_r/hand_l/foot_l/foot_r/weapon_r/pelvis`）。

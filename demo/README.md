@@ -86,17 +86,7 @@ Follow the [assembly and GLB export commands](../docs/game-assets.md#fixtures), 
 & $cli agent look build/court.vbuilder --look examples/levels/meridian.look.json -o build/court.png --json
 ```
 
-# Lune · Star Atlas
-
-**Art direction on hold.** These are historical regression fixtures, not an approved likeness or release candidate. [First-frame review policy](../docs/art-review.md).
-
-[Animated glTF 2.0 GLB](models/lune.glb) · [Source layers](../examples/characters/lune.vbuilder) · [Project](../examples/game.vproject) · [Rebuild and inspect](../docs/lune.md)
-
-![Lune — generated from the exported GLB](screenshots/lune.jpg)
-
-The permanent official character is full-size Lune. The GLB contains 56,420 triangles,
-32 material batches, a 25-joint skin and 128 animations. Source and output are original
-Wang geometry. The studio cel preview shader is not embedded in the PBR file.
+# Editor workspaces
 
 The built-in [curve tools](screenshots/curves.jpg), [sculpt brushes](screenshots/sculpt.jpg) and [shader graph](screenshots/nodes.jpg) are captured in Simplified Chinese. These are live editor views; the cable/chain source and a separate headless render recipe are in [examples](../examples/curve_studio.vbuilder).
 
@@ -106,18 +96,12 @@ The built-in [curve tools](screenshots/curves.jpg), [sculpt brushes](screenshots
 & ./build/bin/vbuilder --preset camera --select 'Focus ring' --lang zh-CN --workspace sculpt --capture build/sculpt.bmp
 ```
 
-Native Windows desktop captures (PNG, no external renderer). The floating rail, glass sheets and axis compass are part of the editor, not overlaid after capture:
-[Layout](screenshots/studio.jpg), [Axis handles](screenshots/handles.jpg),
-[First run](screenshots/preferences.jpg), [Game export](screenshots/game.jpg)
-and [Motion](screenshots/motion.jpg). Reproduce in English:
+Windows desktop captures show [axis handles](screenshots/handles.jpg) and [game export](screenshots/game.jpg).
 
 ```powershell
 $vb = './build/bin/vbuilder'
-& $vb --lang en --keymap blender --capture build/studio.bmp
 & $vb --lang en --keymap blender --preset camera --tool rotate --select 'Focus ring' --capture build/handles.bmp
-& $vb --lang en --keymap blender --preferences --capture build/preferences.bmp
 & $vb --lang en --keymap blender --preset weapon --tab 5 --capture build/game.bmp
-& $vb --lang en --keymap blender examples/game.vproject --anim idle --time 0.60 --yaw 14 --pitch 4 --no-grid --capture build/motion.bmp
 ```
 
 ## Historical geometry and regression fixtures

@@ -183,9 +183,7 @@ For game work prioritize character, building and level workflows. For a greybox,
 - For anime previews: `vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading cel --render build/hero.png -o build/hero.glb`. Only the PNG uses this look. Use `studio` for a control; never alter the source to toggle a preview. Only launch the desktop on request (`--shading cel`, or **Cel** on the viewport).
 
 - Use [skill-character-3d](../skill-character-3d/SKILL.md) for [headless character iteration](../skill-character-3d/references/loop.md). Open a desktop only on explicit request. A human can watch the project while the agent previews and commits guarded edits to its active source via CLI.
-- Keep **Lune** as the full-size official hero. Read [anime-character](../anime-character/SKILL.md) and [the handoff contract](../../docs/lune.md) before changing its style or rig.
-- `atelier("lune_head_porcelain")` is a closed mm layer. Preserve pattern IDs in [the source](../../examples/characters/lune.vbuilder); no external file lookup is permitted. Never replace Lune with the optional `--preset chibi`.
-- Verify with `vbuilder-cli verify examples/characters/lune.vbuilder --scene --json`. Use `anim bake` rather than static `eval` to export the skin and motions.
+- Start new characters from the [modeling manual](../skill-character-3d/references/edition.md) and [matched views](../skill-character-3d/references/three-views.md). Legacy `atelier` layers are for compatibility only. Never promote unreviewed models or renders.
 
 ## Binary lookup
 
@@ -199,7 +197,7 @@ For game work prioritize character, building and level workflows. For a greybox,
   - `vbuilder-cli project check <dir|file.vproject> [--include-external] [--external-dir DIR] --json` -> batch `verify` + external model audit (`min_faces`, `require_watertight`).
   - `vbuilder-cli project build <dir|file.vproject> [--out DIR] [--no-render] [--size WxH] --json` -> batch GLB export + round-trip `inspect` + PNG previews.
   - Fetch external test models (anime character GLB, level blockout GLB, highpoly stress GLB, level blockout OBJ, intentional open-sheet negative OBJ) with `pwsh scripts/fetch-assets.ps1 -Json` into `.cache/assets/` (cached by SHA-256, supports `-Only`, `-VerifyOnly`, `-Offline`, `-IncludeBundle`, `-Retries`; never commit binary models outside `demo/`).
-  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `lune.glb` / `level-blockout.glb` immediately without downloading external packs.
+  - Prebuilt curated models & renders are in `demo/` (`demo/README.md`) so you can inspect `noon.glb` / `level-blockout.glb` immediately without downloading external packs.
 - Always run `vbuilder-cli spec` first for the machine spec; read `docs/spec.md` for the full
   reference.
 
