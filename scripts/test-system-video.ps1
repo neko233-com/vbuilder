@@ -24,6 +24,8 @@ try {
         if ($LASTEXITCODE) { throw 'Build fixture generator failed' }
         & "./$dir/bin/vbuilder"
         if ($LASTEXITCODE) { throw 'Generate moving edge failed' }
+        & /usr/bin/afconvert -f m4af -d aac -b 128000 "$dir/clicks.wav" "$dir/clicks.m4a"
+        if ($LASTEXITCODE) { throw 'AAC fixture creation failed' }
         foreach ($name in 'HighestQuality','HEVCHighestQuality') {
             & /usr/bin/avconvert --source "$dir/pattern.mp4" --preset "Preset$name" --output "$dir/$name.mp4"
             if ($LASTEXITCODE) { throw "avconvert failed for $name" }
