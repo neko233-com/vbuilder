@@ -118,6 +118,8 @@ Each box is editable and has its own collider. The `fittings` records give the p
 
 #### Arcade construction
 
+Enable **Compass inlay** on floors, rooms or houses, or **Runner and rails** on stairs. Both controls set the optional boolean `inlay` on that piece. A floor has a brass and ceramic compass rose. A stair flight has a red runner and two handrails. Relief no higher than 1.2 mm shares the underlying slab or tread collider, keeping navigation unchanged. Uprights and sloping rails have their own conservative boxes. Without this option the original parts and surface finishes remain unchanged.
+
 In Level design choose **Stone arch** or **Railing**. Set the floor and turn, then click **Place at cell** or stamp in the viewport. In a nested module, **Cycle panel** swaps these two kinds. Existing wall, window and door cycles stay unchanged. An edge cannot hold both a cabinet and an arch or railing. The opening persists across saves.
 
 [Meridian Court](../examples/levels/meridian.json) repeats a three-tile gallery with a roof walk and two open stairwells. Each arch has two piers, a lintel and fifteen closed voussoirs. The wider keystone sits on the centre line. Collision uses a conservative box per stone, so use the reported rectangular doorway for clearance. The rail's foot, bars and cap are separate solids.
