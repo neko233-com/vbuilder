@@ -177,7 +177,7 @@ For a large set, add a non-empty `parts` array of unique exact part names from t
 
 ## Shared prop assets
 
-Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.
+Add `props` alongside `projects`. Each of the 1–64 paths points to a distinct static, closed `.vbuilder` script or [`.level.json` link](game-assets.md#levels-in-a-shot) relative to the timeline. The same zero-based `asset` can appear on several prop objects. Leave out `asset` for a transform-only prop. The source mesh may use a different author unit. Placement, offsets and camera tracks always use the actors' common unit.
 
 ```json
 {

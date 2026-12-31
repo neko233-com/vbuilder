@@ -6,6 +6,8 @@
 
 **Study 1** follows an original brief for a rabbit automaton that keeps time at Meridian Court. The visor, chest dial and independently hinged ears should read at a distance. The boots must rest at Z = 0 with ankle pivots 100 mm above the ground. Each sole measures 195 × 242 mm. The first visor rim broke through the face at the corners. Switching both shells to circular fillets kept the 8 mm central projection, gave the rim 12 mm of border per side and preserved the boot pivots. This is a design study awaiting an independent art reference.
 
+In Motion load [the patrol](../examples/noon.patrol.timeline.json) from the keeper project. The level uses centimetres and the actor uses millimetres. Both export in metres. The [link](../examples/levels/meridian.level.json) assembles the same 1,301 courtyard parts as the [manual kit recipe](../docs/game-assets.md#fixtures). The keeper climbs 18 steps and turns on the upper floor. The 289-frame export checked 5,822,194 actor positions and 142,416 prop corners. Peak errors were below 0.0000016 m and 0.00000032 m respectively. [Inspect and export the shot](../docs/cli.md#patrol).
+
 The [character skill](../skills/skill-character-3d/SKILL.md) checked all 118 parts. The source has 19,744 triangles, UVs and 18 rigid joints. The [studio recipe](../examples/characters/noon.look.json) produced the single image above at 800 × 1,000 and 72 samples per pixel on Apple M4 Metal. The GLB contains the three-second `noon_chime` greeting. Its 20,146 exported vertices were checked at all 73 frames with peak position error below 0.00000016 m and zero weight error.
 
 Run from the repository root with fresh output paths under `build/`.

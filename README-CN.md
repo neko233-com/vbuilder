@@ -10,6 +10,8 @@
 
 [动画 GLB](demo/models/noon.glb) · [模型源文件](examples/characters/noon.vbuilder) · [Metal 渲染参数](examples/characters/noon.look.json) · [复现和验证](demo/README.md#noon)
 
+[让报时员走上东侧楼梯](examples/noon.patrol.timeline.json)。这段 12 秒的镜头直接[引用庭院布局、角色工程与浑天仪](docs/game-assets.md#levels-in-a-shot)。在「动画 → 引用」逐步查看它上楼、挥手和转弯时的落脚位置。
+
 ## 星图 · 领航员的随身星盘
 
 <a href="demo/README.md#star-atlas"><img src="demo/screenshots/astrolabe.jpg" alt="黄铜镂空表盖、海绿色表盘和红色指针，使用 vbuilder 在 Metal 上渲染" width="560"></a>

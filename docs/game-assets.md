@@ -232,6 +232,17 @@ the batches, including legacy loose stamps. Scenes without any batch markers omi
 
 #### Levels in a shot
 
+Open [Noon's patrol](../examples/noon.patrol.timeline.json) with the [keeper project](../examples/characters/noon.vproject). The shot links directly to [Meridian Court](../examples/levels/meridian.level.json) in its `props` array.
+
+```json
+{"schema":"vbuilder.level-link/1","layout":"meridian.json",
+ "fixtures":[{"file":"armillary.vbuilder","x":0,"y":0,"floor":1}]}
+```
+
+The link and the [level kit layout](../examples/levels/meridian.json) each accept up to 32 KiB of text. Include a `pieces` array. The optional `fixtures` list adds up to 32 [fixtures](#fixtures). Use `file` and cell coordinates, optionally `turn` and `floor`. Files are relative to the link's directory. Absolute paths and parent traversal are rejected. A fixture occupies its cell, so leave the route endpoints clear.
+
+The reader assembles a stamped script in memory. Scene revision checks include the link, the layout and every source fixture. After changing any input, reopen the shot and recheck the route before exporting. The exported prop's `source_sha256` identifies the generated script.
+
 Put a stamped `.vbuilder` script in the [shared prop list](scene-timeline.md#shared-prop-assets). Motion, Agent and cast export replay the recipes and check the evaluated geometry before sampling. A damaged batch stops scene loading. Plain props still use the ordinary static mesh path.
 
 Inspect `agent scene SHOT.timeline.json --json` and look up `result.levels[].asset` in the scene's prop list. The corresponding `level` matches `props[asset].level` in the cast manifest and `asset.extras.level` in its GLB. The exporter compares the encoded JSON on readback. Shared props have one copy per asset even when they appear several times.

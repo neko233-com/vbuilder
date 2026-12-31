@@ -684,6 +684,8 @@ Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene
 
 [Stamped props](game-assets.md#levels-in-a-shot) add `vbuilder.level-delivery/1` in `vbuilder.agent-scene/1.levels[]` entries `{asset,level}`, cast `props[].level` and prop GLB `asset.extras.level`. The data is local to the shared mesh.
 
+A [`vbuilder.level-link/1`](game-assets.md#levels-in-a-shot) file in `props` ends in `.level.json`. Its fields are `layout` (relative kit JSON) and optional `fixtures` (relative `file` plus placement). Hashes of all inputs participate in the scene revision.
+
 A [level collider](scene-timeline.md#level-colliders) in `vbuilder.rigid/1` has `shape:"level"`, `mode:"static"` and optional `parts`. The rigid report adds `levels[]` records with `object`, `asset`, `boxes` and `batch_sha256`.
 
 An actor's [`level_route`](scene-timeline.md#actor-routes) selects a `level` prop and ordered `cells`. Optional fields are `start`, `end`, `turn_frames` and `yaw`. A route record in `references` reports `actor`, `asset`, `batch_sha256`, `level_route`, `links`, `flights`, `distance_m` and `waypoints`.
