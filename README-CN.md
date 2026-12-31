@@ -50,6 +50,7 @@
 | 绘制月相表盘 | 用[新月和星点笔触](examples/characters/noon.dial.plan.json)装饰报时员的胸表，给静态配件和绑定角色[烘焙相同贴图](docs/agent.md#painted-delivery)。 |
 | 直接绘制 | 在[雕刻 → 纹理绘制](docs/studio.md#曲线雕刻权重节点与渲染)选材质槽并拖绘。按笔撤销，另存工程或交给 Agent 重放。 |
 | 检查动态贴图 | 打开上一步保存的工程，切换「视图 → 槽贴图」或使用[表盘预设](examples/characters/noon.dial.viewport.json)，在 GPU 上检查运动时的笔触。 |
+| 导出换装镜头 | 开启「槽贴图」后[导出整段镜头](docs/scene-timeline.md#cast-export)，核对换手前后的装备贴图校验值。 |
 | 绘制徽章 | 用[四条带压力的笔画](examples/characters/star-badge.grease.json)制作[闭合浮雕](docs/agent.md#ink-relief)，正反面 UV 分开。 |
 | 制作铭牌 | 在「曲线 → 铭牌」用[本地字体生成立体文字](docs/agent.md#outline-lettering)，将内孔、重音部件和 UV 一起导出。 |
 | 手绘动画 | 在「渲染 → 手绘」打开画稿，用[运动残影](docs/film.md#animated-ink)描摹上一帧，再将选中的帧添加为浮雕。 |

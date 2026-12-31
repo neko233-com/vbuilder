@@ -968,6 +968,8 @@ Use `vbuilder-cli timeline stack FILE.vproject --json` to list supported importe
 
 Use `vbuilder-cli timeline scene export SHOT.timeline.json -o NEW.cast.json --json` for [verified actor GLBs and a playback manifest](scene-timeline.md#cast-export). Camera-free shots are valid.
 
+Add `--paint-size 256` to bake actor material slots per equipment segment. Accepts one integer from 32 to 1024. Check `actors[].segments[].painted_parts` against the matching [Agent bake](agent.md#painted-delivery).
+
 Shots with active cameras also export a [camera GLB](scene-timeline.md#camera-glb). For the patrol, run `vbuilder-cli timeline scene export examples/noon.patrol.timeline.json -o build/patrol.cast.json --json` and load `camera_stream.glb` beside the manifest.
 
 With [linked projects](scene-timeline.md#linked-projects), omit `--rig` for scene sampling, replacement and constraint baking. Keep new timelines beside their source.

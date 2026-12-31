@@ -4,6 +4,8 @@ Material view settings, including screen-space reflection, bounce, probe lightin
 
 [Painted delivery](agent.md#painted-delivery) samples face slots and 3D strokes on the rest surface before deformation. It appends PNG buffer views and rewrites material factors while preserving UV0, lightmap corners, morphs, joints and geometry accessors. The JSON and binary pair comes from the same payload as GLB verification.
 
+For linked actors the exporter samples the original project before socket alignment. Each segment preserves face order and UV0 as it moves the mesh and replaces the skin binding. This lets one brush stroke follow equipment across switches.
+
 The viewport caches the same atlas in bind space by project revision and part offset. Clipping carries original triangle barycentric coordinates. The GPU applies reciprocal-depth interpolation to the reconstructed UVs, filters sRGB maps in linear space and tests alpha before committing a depth or object ID. The cutout test also runs on isolated selection masks.
 
 The host builds or refits a world-space BVH on the CPU from the posed, filtered meshes before camera culling. A GPU pass estimates six directional irradiance lobes at each probe from first-hit diffuse and emissive energy and sky visibility. The screen pass interpolates signed lobes against surface normals and integrates twelve fog samples from the visible surface toward the eye. The probe, raster and lit outputs occupy disjoint ranges. Exceeding a ray traversal budget rejects the GPU frame.

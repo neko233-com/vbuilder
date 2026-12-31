@@ -269,6 +269,8 @@ Read `vbuilder.cast-delivery/1` as follows.
 
 One shot can contain up to 65,536 object-frame combinations and 512 GLB streams. Equipment keys use the scene frame numbers and must fit the shot.
 
+Enable **Paint slots** before **Export cast** or add `--paint-size 256` on the CLI. Each segment with assigned actor slots receives a [verified atlas](agent.md#painted-delivery) per painted part at the selected size (32–1024, up to 4 Mi texels per segment). Inspect `painted_parts` on each segment. A socket switch can change the GLB digest while preserving the image digests. Static props and actors without slots keep their normal export path. Disable **Paint slots** or omit the option to skip this bake.
+
 ### Camera GLB
 
 When any sample has an active camera, **Export cast** writes `STEM-cameras.glb` and adds `camera_stream` to the manifest. It counts towards `streams`. `actor_streams` counts only the actor segments. Shots with no active camera emit no camera file.
