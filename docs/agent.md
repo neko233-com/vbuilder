@@ -821,3 +821,29 @@ under `definition` and replaces any existing definition of the same name.
 Every step must compile. Add `--expect-source SHA -o NEW.material.json`
 to publish a new file locally. Use the returned graph in `material.bake_pbr`,
 `agent texture` or a look override.
+
+## Outline lettering
+
+Use a local font for a house number, equipment nameplate or other single-line inscription. The plan pins the file's SHA-256. The generated mesh is saved with the model, so recipients can open the result without installing that font.
+
+```powershell
+$env:CWANG = 0
+$cli = './build/bin/vbuilder-cli'
+$src = 'examples/characters/pauldrons.vbuilder'
+$file = if ($IsMacOS) { '/System/Library/Fonts/Supplemental/Arial.ttf' } else { "$env:WINDIR/Fonts/arial.ttf" }
+$base = & $cli agent inspect $src --json | ConvertFrom-Json
+$font = @{file=$file; sha256=(Get-FileHash $file).Hash; face=0; segments=4}
+$op = @{op='model.text'; name='plate_id'; text='Noon 08'; font=$font
+        size=22; depth=2; align='center'; origin=@(0,0,0)}
+@{schema='vbuilder.agent-edit/1'; base_sha256=$base.revision_sha256; ops=@($op)} |
+    ConvertTo-Json -Depth 8 | Set-Content build/label.json
+$trial = & $cli agent apply $src --plan build/label.json --dry-run --json | ConvertFrom-Json
+if (!$trial.ok) { throw $trial.message }
+& $cli agent apply $src --plan build/label.json --expect-plan $trial.result.plan_sha256 -o build/label.vproject --json
+if ($LASTEXITCODE) { throw 'Label creation failed' }
+& $cli agent export-static build/label.vproject --part plate_id -o build/label.glb --json
+```
+
+Choose a local `.ttf`, `.ttc` or `.otf` with TrueType [glyph outlines](https://learn.microsoft.com/en-us/typography/opentype/spec/glyf) and a Unicode [format 4 or 12 character map](https://learn.microsoft.com/en-us/typography/opentype/spec/cmap). The reader accepts files up to 64 MiB. `face` is the zero-based collection index (0–255). `segments` (1–24, default 4) controls subdivisions per quadratic segment. The mesh preserves islands and counter holes. `size` is one em in scene units and `spacing` adds tracking in sixths of an em (default zero). Alignment uses the total advance. The baseline is +X, the face points along +Z, and depth grows from the origin towards +Z.
+
+Use up to 256 Unicode scalars. Glyphs advance individually in input order at the default instance. CFF outlines, kerning, contextual shaping and font hint execution are outside this reader. Missing glyphs, touching or overlapping contours within a glyph, and excessive tessellation stop the edit. A glyph may have up to 128 contours and 2,048 flattened points. Check spacing between neighbouring letters before manufacturing. Use the built-in stroke mode if you need a stroke width.

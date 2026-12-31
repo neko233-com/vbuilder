@@ -36,6 +36,7 @@
 | 制作成对装备 | 将[肩甲和铆钉](examples/characters/pauldrons.vbuilder)接入[几何图](examples/characters/pauldrons.field.json)，[挤出、散布并镜像 24 颗铆钉](docs/agent.md#geometry-graphs)。 |
 | 单独交付配件 | 使用 [`--part rivets`](docs/agent.md#static-part-selection) 导出铆钉，母件保留在工程内。 |
 | 绘制徽章 | 用[四条带压力的笔画](examples/characters/star-badge.grease.json)制作[闭合浮雕](docs/agent.md#ink-relief)，正反面 UV 分开。 |
+| 制作铭牌 | 用[本地字体生成立体文字](docs/agent.md#outline-lettering)，将内孔、重音部件和 UV 一起导出。 |
 | 手绘动画 | 在「渲染 → 手绘」打开画稿，用[运动残影](docs/film.md#animated-ink)描摹上一帧，再将选中的帧添加为浮雕。 |
 | 布料预览 | 用「节点 → 反射公式」编辑[丝绒](examples/velvet.material.json)，在三个角度[检查反射颜色](docs/material-graph.md#closure)。 |
 | 建模与贴图 | 用[多环放样](docs/agent.md#profile-loft)制作袖口和收边，按 [UV 锁定组](docs/uv-tools.md#uv-锁定组)排版并[按 UDIM 分格烘焙](docs/texture-tools.md#udim)。 |

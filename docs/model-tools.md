@@ -45,7 +45,7 @@
 - `model.curve` 生成圆管；`width` 为直径，`up` 投影到第一截面作为宽向，不能平行于初始切线。可选 `sides`（3–128）、总扭转 `twist`（度）、`closed:true`。闭合时首尾未重合则直连，闭环扭转接缝需要人工检查。
 - `model.hair` 发束、`model.card` 双列发片同样接受引导线、宽度、宽向和扭转。可选 `tip` 正末端宽度，`count:1..128`，多束时用 `spread` 指定最外两束中心间距。发束可设 sides。横向 U、根至梢 V 按弧长递增；多束复用相同 UV，不自动附透明纹理。
 - `model.sweep` 使用引导线与闭合截面 `profile:[[x,y],...]`；`model.revolve` 使用 `profile:[[半径,z],...]` 和 `segments:3..128` 围绕 Z 轴旋转。沿用现有扫掠和旋转体内核。
-- `model.text` 使用内置矢量笔画字体生成挤出三维文字网格：`text` 为 1–256 个 ASCII 字符（大小写字母、数字与常用标点，空格仅推进光标），`size>0`（默认 1）、`depth>0`（默认 `size*0.15`）、笔画粗细 `stroke>0`（默认 `size*0.08`）、字距 `spacing:0..8`（默认 0.5）、对齐 `align` 为 `left`/`center`/`right`、原点 `origin:[x,y,z]`，`font` 默认为 `builtin`（`stroke` 为同义名）。每个笔画挤出为封闭梁体并写入按整段文字包围盒归一化的角点 UV；回执 `detail` 含 `glyphs`、`font`、`width`、`height` 与 `depth`。不支持的字符、空文本或非法参数会被拒绝，不追加部件。不加载外部 TTF/OTF 文件。
+- `model.text` 使用内置矢量笔画字体生成挤出三维文字网格：`text` 为 1–256 个 ASCII 字符（大小写字母、数字与常用标点，空格仅推进光标），`size>0`（默认 1）、`depth>0`（默认 `size*0.15`）、笔画粗细 `stroke>0`（默认 `size*0.08`）、字距 `spacing:0..8`（默认 0.5）、对齐 `align` 为 `left`/`center`/`right`、原点 `origin:[x,y,z]`，`font` 默认为 `builtin`（`stroke` 为同义名）。每个笔画挤出为封闭梁体并写入按整段文字包围盒归一化的角点 UV；回执 `detail` 含 `glyphs`、`font`、`width`、`height` 与 `depth`。不支持的字符、空文本或非法参数会被拒绝，不追加部件。也可用[外部字形](agent.md#outline-lettering)，将 `font` 改为含 `file`、`sha256` 的对象。此时 `size` 为一 em，字距默认为零，支持 TrueType 轮廓和 TTC 字体集索引，不接受 `stroke`。
 - `model.loft` 复用 `profile_loft`：`sections:[[z,x左,x右,y前,y后],...]` 从低到高，`segments` 为 8–256 中的 4 的倍数，可选 `pins:[[x,z,目标y,半径],...]`。
 
 ## 服装层次与穿插标记（VB-158）

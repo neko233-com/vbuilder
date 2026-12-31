@@ -4,6 +4,10 @@
 
 The optional `rounded_box` keyword `profile="round"` tessellates one triangular grid per spherical octant. Adjacent cylindrical strips and planes reuse boundary indices. With n segments per quarter circle the result has 4(n+1)(n+2) vertices and 8n²+24n+12 triangles. The default `"bevel"` keeps the original polygon operator and index order for stored selections and weights.
 
+## Text outlines
+
+[Font files](agent.md#outline-lettering) are explicit Agent inputs. Resolve the pinned font, expand composite components and flatten quadratic contours in design units. Cap the outline with the polygon-hole kernel and share boundary indices with the walls. Mesh snapshots keep script evaluation independent of host font selection.
+
 [Motion stacks](blend.md#editable-action-stacks) keep fractional source frames and handle coordinates separate from the whole-frame timeline. Evaluating a script never runs a source F-Curve.
 
 [Gas fields](agent.md#smoke-and-fire) are computed during explicit authoring or delivery. Pipe evaluation replays a selected sample as a frozen mesh. This keeps device availability independent of script replay.
