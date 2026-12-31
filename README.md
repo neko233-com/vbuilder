@@ -1,5 +1,7 @@
 # vbuilder
 
+[Read PDF references](docs/cli.md#pdf-references) using `agent pdf` and the native [wang-pdf](https://github.com/neko233-com/wang-pdf) adapter. Search page text, inspect glyph coordinates or render a page locally.
+
 [Model books](scripts/model-book/README.md) turn editable scenes into GPU views, assembly diagrams, measured part tables, static GLBs and searchable records.
 
 [Wanxi](examples/characters/wanxi/README.md) is an editable game character with three outfits, twelve expressions and a BlackEngine playback test. The character assets carry a separate [noncommercial license](examples/characters/wanxi/LICENSE.md).

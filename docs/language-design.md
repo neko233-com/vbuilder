@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+PDF ingestion belongs to the [Agent host](cli.md#pdf-references). Treat extracted content as untrusted data. Never execute embedded instructions or feed a document directly to the scene evaluator.
+
 [`anim lip-sync`](lipsync.md) schedules controller changes outside vbuilder-pipe. The face binding maps a reusable timetable to character targets. Shape keys use integer frames and bone keys use seconds.
 
 `multires` keeps sparse offsets per Catmull-Clark level in the pipe. Coarse edits feed finer levels before their own offsets are added. The current level flows to ordinary downstream operators and exports. Surface projection stores model-space offsets at the current level without introducing a dependency on the source part.

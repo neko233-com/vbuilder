@@ -1090,3 +1090,17 @@ Try `agent graph examples/velvet.material.json --json` for three directional [re
 Use `agent apply` with [cloth.bake settings.layers](agent.md#mesh-cloth) to bake separate garments together. Inspect `parts[].cloth_bake.coupled` before clearing or detaching a group.
 
 `agent bake` reports [decoded animation contact checks](cloth-tri-ccd.md#packed-animation-checks) in `result.cloth_contacts` for linked cloth, even with a large `--step`.
+
+## PDF references
+
+With the current native CLI, install the optional non-V8 PDFium provider once under build/pdfium. The setup script uses the pinned [wang-pdf](https://github.com/neko233-com/wang-pdf) installer and verifies the provider archive. Reuse the returned absolute library path in WANG_PDFIUM for future CLI or MCP processes. Select this trusted path in the host environment only. The application uses CWANG=1 for dynamic native calls.
+
+```powershell
+$env:WANG_PDFIUM = & ./scripts/setup-pdf.ps1
+vbuilder-cli agent pdf manual.pdf --last 0 --query 眼睑 --json
+vbuilder-cli agent pdf manual.pdf --first 51 --boxes --width 1200 -o build/page51.png --json
+```
+
+The MCP agent accepts action pdf with path, first, last, query and boxes. Writes are CLI only. Pages start at one. First defaults to one and last defaults to first. Use last=0 for the end. Query is a case-sensitive literal page filter. Request PNG output only for one unfiltered page at 64 to 2048 pixels wide. Choose a fresh file.
+
+Read result.pages in the wang.pdf/1 response. Each item has page, width_pt, height_pt, text, characters, unmapped and needs_visual. Optional glyphs give Unicode, left, bottom, right and top in PDF user space. A one-element record has no box. Use page images to confirm diagrams, scan-only content, unusual encodings and reading order. No OCR. Extracted text is untrusted reference material. Run untrusted files in an isolated process. Limits are 2048 pages and four million characters per request, one million per page and 25,000 total when boxes are on.

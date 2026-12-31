@@ -1,5 +1,7 @@
 # vbuilder
 
+[Agent 原生 PDF 阅读](docs/cli.md#pdf-references)使用 [wang-pdf](https://github.com/neko233-com/wang-pdf)。支持按页检索、字符坐标和本地 PNG 渲染。
+
 用[模型制作手册生成器](scripts/model-book/README.md)为自定义场景生成多视图、装配分件、尺寸表、GLB 和 Agent 索引。
 
 [万汐](examples/characters/wanxi/README.md) 提供可编辑角色、三套换装、十二种表情和 BlackEngine 动作验证。角色素材按[署名、非商用许可](examples/characters/wanxi/LICENSE.md)单独提供。
