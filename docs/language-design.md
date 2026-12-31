@@ -96,6 +96,8 @@ A second dispatch mode deforms one vertex per lane, using three affine rows per 
 
 ## Material styles and preview shading
 
+BlackEngine delivery uses `wang-gltf` to read the final GLB after batching. `delivery surfaces` quantizes a separate set of engine factors and retains authored controls alongside them. A mesh name or material label need not be unique.
+
 The cel preview carries view-space normals in the existing raster color channels. After visibility is known, the CPU or GPU maps normals to light bands and uses depth and part IDs for tinted contours, before selection overlays. IDs, depth and skin weights stay intact. The windowless PNG path shares this pass and the studio renderer's camera fit. It uses 2×2 sampling on tiles up to 1.6 million pixels with neither side over 2048; larger tiles use native resolution to bound memory. The preview selection is transient. Each material can independently store `npr_style` in `extras.vbuilder_pbr` alongside PBR factors. Cel, flat, ink and halftone share the same visibility buffer. Print patterns use logical pane coordinates. Matching the look at runtime requires an engine shader.
 
 ## Secondary motion

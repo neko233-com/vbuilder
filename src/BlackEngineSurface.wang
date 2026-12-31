@@ -1,0 +1,125 @@
+// Read the delivered GLB. Surface bindings follow primitive indices even when
+// material names repeat, paint replaces factors, or skin batches are merged.
+import Gltf;
+import Binary;
+import Utf8;
+import "EditJson.wang" as J;
+import "MaterialGraph.wang" as Graph;
+import "PbrMaterial.wang" as Pm;
+import "JsonGuard.wang" as Guard;
+
+fn id(index:int32) -> string { return "mat_"+ToString(index); }
+
+fn swatch(rgb:List<float64>) -> json {
+    const out=Json.Array();
+    for i in 0..3 { Json.Push(out,J.idx((Graph.linear_to_srgb(rgb.Get(i))*255+0.5) as int32)); }
+    return out;
+}
+
+fn permille(row:json,key:string,value:float64,lo:float64,hi:float64,limited:json) {
+    const clipped=Math.Max(lo,Math.Min(hi,value));
+    if (value!=clipped) { Json.Set(limited,key,Json.FromF64(value)); }
+    Json.Set(row,key+"Permille",J.idx((clipped*1000+0.5) as int32));
+}
+
+fn in_range(raw:json,path:string) -> bool {
+    if (!Json.Has(raw,path)) { return true; }
+    const n=Json.Get(raw,path);
+    return J.number(n) && Json.AsF64(n)>=0 && Json.AsF64(n)<=1;
+}
+
+fn color(raw:json,path:string,n:int32) -> bool {
+    if (!Json.Has(raw,path)) { return true; }
+    const v=Json.Get(raw,path);
+    if (!J.vector(v,n)) { return false; }
+    for i in 0..n { if (!in_range(v,J.at(i))) { return false; } }
+    return true;
+}
+
+fn material(m:Gltf.Material,index:int32,raw:json,rows:json) -> string {
+    const p=m.Pbr; const rgba=p.BaseColorFactor;
+    const a=Json.Get(raw,"pbrMetallicRoughness");
+    if (Json.Type(raw)!="object" || (Json.Has(raw,"pbrMetallicRoughness") && Json.Type(a)!="object") ||
+        rgba.Len()!=4 || m.EmissiveFactor.Len()!=3 || !color(a,"baseColorFactor",4) || !color(raw,"emissiveFactor",3) ||
+        !in_range(a,"metallicFactor") || !in_range(a,"roughnessFactor")) { return "invalid PBR factors"; }
+    if ((Json.Has(raw,"alphaMode") && Json.Type(Json.Get(raw,"alphaMode"))!="string") ||
+        (m.AlphaMode!="OPAQUE" && m.AlphaMode!="BLEND" && m.AlphaMode!="MASK")) { return "unknown alpha mode"; }
+    if (Json.Has(raw,"alphaCutoff") && (!J.number(Json.Get(raw,"alphaCutoff")) || m.AlphaCutoff<0)) { return "invalid alpha cutoff"; }
+    if (Json.Has(raw,"normalTexture.scale") && !J.number(Json.Get(raw,"normalTexture.scale"))) { return "invalid normal scale"; }
+    if (Json.Has(raw,"doubleSided") && Json.Type(Json.Get(raw,"doubleSided"))!="bool") { return "invalid doubleSided flag"; }
+    const strength="extensions.KHR_materials_emissive_strength.emissiveStrength";
+    if (Json.Has(raw,strength) && (!J.number(Json.Get(raw,strength)) || Json.AsF64(Json.Get(raw,strength))<0)) {
+        return "invalid emissive strength";
+    }
+    var name=m.Name; if (name=="") { name=id(index); }
+    const row=Json.Object(); const limited=Json.Object();
+    Json.Set(row,"id",Json.FromString(id(index))); Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"baseColor",swatch(rgba)); Json.Set(row,"emissive",swatch(m.EmissiveFactor));
+    permille(row,"metallic",p.MetallicFactor,0,1,limited);
+    permille(row,"roughness",p.RoughnessFactor,0.04,1,limited);
+    permille(row,"alpha",rgba.Get(3),0,1,limited);
+    permille(row,"emissiveStrength",m.EmissiveStrength,0,16,limited);
+    const cfg=Json.Get(raw,"extras.vbuilder_pbr");
+    if (Json.Has(raw,"extras.vbuilder_pbr") && Pm.merge_all("",cfg).error!="") { return "invalid authored surface"; }
+    var scale=m.NormalScale;
+    if (m.NormalTexture<0 && Json.Has(cfg,"normal_scale")) { scale=Json.AsF64(Json.Get(cfg,"normal_scale")); }
+    permille(row,"normalStrength",scale,0,2,limited);
+    if (Json.Len(limited)>0) { Json.Set(row,"clamped_from",limited); }
+    Json.Set(row,"alphaMode",Json.FromString(m.AlphaMode));
+    Json.Set(row,"doubleSided",Json.FromBool(m.DoubleSided));
+    if (m.AlphaMode=="MASK") { Json.Set(row,"alphaCutoff",Json.FromF64(m.AlphaCutoff)); }
+    if (m.ExtensionsJson!="") { Json.Set(row,"extensions",Json.Parse(m.ExtensionsJson)); }
+    if (Json.Type(cfg)=="object") { Json.Set(row,"vbuilder_pbr",cfg); }
+    const textures=Json.Object();
+    for key in ["normalTexture","occlusionTexture","emissiveTexture"] {
+        if (Json.Has(raw,key)) { Json.Set(textures,key,Json.Get(raw,key)); }
+    }
+    for key in ["baseColorTexture","metallicRoughnessTexture"] {
+        if (Json.Has(a,key)) { Json.Set(textures,key,Json.Get(a,key)); }
+    }
+    if (Json.Len(textures)>0) { Json.Set(row,"textures",textures); }
+    Json.Push(rows,row);
+    return "";
+}
+
+pub fn extract(data:bytes,report:json) -> string {
+    // The shared loader calls Json.Parse. Check untrusted JSON before entry.
+    if (data.Len()<20 || Binary.read_le(data,16,4)!=0x4e4f534a) { return "expected GLB JSON chunk"; }
+    const size=Binary.read_le(data,12,4);
+    if (size<4 || size%4!=0 || size>33554432 || size>(data.Len()-20) as int64) { return "invalid GLB JSON size"; }
+    const text=data.Slice(20,20+size as int32);
+    if (!Utf8.valid(text) || !Guard.valid(text.AsString())) { return "invalid GLB JSON"; }
+    const file=Gltf.ParseGlb(data);
+    if (!file.Ok) { return file.Error; }
+    const raw=Json.Parse(file.Json);
+    const doc=file.Document; const count=doc.Materials.Len();
+    if (doc.Version!="2.0" || Json.Type(Json.Get(raw,"materials"))!="array") { return "expected glTF 2.0 material list"; }
+    if (count==0 || count>4096) { return "expected 1..4096 GLB materials"; }
+    const rows=Json.Array(); const uses=Json.Array();
+    const materials=Json.Get(raw,"materials");
+    for i in 0..count {
+        const item=J.row(materials,i);
+        const err=material(doc.Materials.Get(i),i,item,rows);
+        if (err!="") { return id(i)+": "+err; }
+        for key in ["normalTexture","emissiveTexture","occlusionTexture","pbrMetallicRoughness.baseColorTexture","pbrMetallicRoughness.metallicRoughnessTexture"] {
+            if (Json.Has(item,key) && !J.integer(Json.Get(item,key+".index"),0,doc.Textures.Len()-1)) { return id(i)+": invalid texture index"; }
+        }
+    }
+    const meshes=Json.Get(raw,"meshes");
+    for i in 0..doc.Meshes.Len() {
+        const source=Json.Get(J.row(meshes,i),"primitives");
+        const prims=doc.Meshes.Get(i).Primitives;
+        for j in 0..prims.Len() {
+            const prim=J.row(source,j);
+            if (!Json.Has(prim,"material")) { continue; }
+            const slot=Json.Get(prim,"material");
+            if (!J.integer(slot,0,count-1)) { return "invalid material index at meshes"+J.at(i)+".primitives"+J.at(j); }
+            const link=Json.Object();
+            Json.Set(link,"mesh",J.idx(i)); Json.Set(link,"primitive",J.idx(j));
+            Json.Set(link,"id",Json.FromString(id(Json.AsI64(slot) as int32)));
+            Json.Push(uses,link);
+        }
+    }
+    Json.Set(report,"materials",rows); Json.Set(report,"bindings",uses);
+    return "";
+}

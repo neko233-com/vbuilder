@@ -1,5 +1,7 @@
 # vbuilder CLI Reference
 
+Run `vbuilder-cli delivery surfaces MODEL.glb --json` for [BlackEngine-PBR delivery](delivery.md#blackengine-材质交接). It reads the material table and primitive bindings from a static or skinned GLB. Check `ok` before passing the result to `LoadConfig`. Invalid factors or indices return `E_SURFACE`.
+
 Use `verify` to check a [multires](spec.md#multiresolution-sculpting) sculpt script. Use `agent apply` with a [mesh.multires plan](agent.md#multiresolution-sculpting) to keep the finer levels editable or project selected vertices onto a reference mesh.
 
 Apply [ellipsoid corner normals](face-attributes.md#椭球引导) using `agent apply`, inspect the saved rest pose with `agent viewport` and export it with `agent export-static`.

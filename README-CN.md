@@ -1,5 +1,7 @@
 # vbuilder
 
+运行 `vbuilder-cli delivery surfaces MODEL.glb --json`，从交付文件提取 [BlackEngine-PBR 材质与图元绑定](docs/delivery.md#blackengine-材质交接)。
+
 同一套绑定可同时保留 PBR 和[逐部件风格化材质](docs/material-graph.md)。例如 `material("steel", npr_style="ink")` 保留金属参数，在 Cel 视口显示排线。还可选赛璐璐 `cel`、平涂 `flat` 和网点 `halftone`。
 
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。

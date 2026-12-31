@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+Use `delivery surfaces MODEL.glb --json` for BlackEngine-PBR. Check `ok` and `clamped_from`, retain the GLB for texture lookup and resolve `bindings` by mesh and primitive. Verify target shader support separately.
+
 Author PBR and NPR together with `material("steel", npr_style="ink")` or `material.set`. Compare `agent viewport --shading cel` with `--shading material` on the same frame. Styles are `cel` (default), `flat`, `ink`, `halftone`. Engine shaders must interpret GLB `extras.vbuilder_pbr`.
 
 Use [`anim lip-sync TIMING.json FACE.json BODY.json --offset-frames 0 -o NEW.timeline.json`](../../docs/lipsync.md) for timestamped mouth cues. Validate the merged take against the character binding. Never infer phoneme alignment from the presence of audio.

@@ -12,6 +12,21 @@
 
 真实导入与独立首帧使用 [引擎夹具报告](platforms.md#引擎导入和首帧)：确认评审后执行 `pwsh -NoProfile -File scripts/engine-fixture-report.ps1 -ReviewedFixture`，可附加 `-UnityPipeline` 启动独立 Unity 测试工程的 Play Mode 路径。逐引擎区分已导入、已取得 GPU 帧及完成对照，`-RequireComplete` 会拒绝缺项。轮廓通过与材质色差分开记录。
 
+## BlackEngine 材质交接
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+$cfg = & $cli delivery surfaces demo/models/noon.glb --json
+if ($LASTEXITCODE) { throw 'Surface extraction failed' }
+$cfg | Set-Content -Encoding utf8 build/noon.materials.json
+```
+
+把整个 JSON 字符串交给 BlackEngine-PBR 的 `LoadConfig`。每个文件使用独立的材质库。按 `bindings` 中的网格和图元序号定位 `mat_0` 等 ID，重名不会合并。未指定材质的图元沿用引擎默认值。重新导出后批次可能变化，需要重新提取。
+
+`materials` 里的底色和自发光从线性 RGB 转成 sRGB 8 位。粗糙度最低为 0.04，法线强度范围为 0 到 2，自发光强度范围为 0 到 16。引擎字段以千分数表示，发生限幅时 `clamped_from` 保留对应的原始浮点数。原 GLB 不变。
+
+`textures` 指回 GLB 纹理索引，`extensions` 与 `vbuilder_pbr` 保留扩展和 NPR 控制项。默认加载器只读取支持的因子，贴图采样、透明度模式和风格化着色由目标渲染器处理。该命令只提取材质，几何、蒙皮和动作检查仍用 `delivery audit`。文件上限 512 MiB，JSON 块上限 32 MiB，材质数限 1 到 4096。
+
 ## 1. 审计角色 GLB
 
 ```powershell
