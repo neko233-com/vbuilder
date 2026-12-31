@@ -689,3 +689,5 @@ An optional [surface closure](material-graph.md#closure) compiles to two float4 
 [Cloth delivery](cloth-tri-ccd.md#packed-animation-checks) reconstructs surfaces from packed GLB streams and verifies subframe sweeps independently of solver state.
 
 [Level spawn routes](game-assets.md#walk-paths) use a shared shortest-path tree over verified walk links. Distance fields ending in `_m` use metres in both the layout and delivery graph.
+
+The [equipment kits](game-assets.md#equipment) compile each accessory to independent named declarations in centimetres. Detail tier selection happens before evaluation so the grip origin and overall length survive rebasing into another scene. Each recipe remains editable with ordinary pipe operations.

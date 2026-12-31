@@ -337,3 +337,20 @@ vbuilder-cli export examples/characters/anime_heroine.vbuilder --target blackeng
 ```powershell
 vbuilder-cli export examples/levels/european_house.vbuilder --target ue5 --profile level_tile --pivot origin --out assets/european_house.glb
 ```
+
+## Equipment
+
+```powershell
+vbuilder-cli asset weapon --style arc --length 110 --lod 0 --out build/arc.vbuilder
+vbuilder-cli asset prop --length 18 --lod 0 --out build/relay.vbuilder
+vbuilder-cli export build/arc.vbuilder --profile weapon --target blackengine --pivot origin --out build/arc.glb
+```
+
+Use Studio Kits **ARC 07** or **Relay 07**, select length and LOD, then insert or create. Plain CLI `asset weapon` and kit `weapon` still produce the original blockout. The grip sits at the origin with the blade along +Z. The recorder case is centred with its display facing −Y. Both use centimetres. Scale uniformly before fitting. The recorder's length includes both rails.
+
+| Kit | LOD 0 parts / triangles | LOD 1 | LOD 2 |
+| --- | --- | --- | --- |
+| weapon / arc | 80 / 17,500 | 61 / 10,896 | 20 / 1,416 |
+| prop / relay | 63 / 9,096 | 50 / 5,720 | 18 / 1,396 |
+
+Each level is an independent static assembly. Fine ticks, leads and fasteners drop out progressively. The parts have individual UVs and may intersect at joints. No shared texture atlas, draw-call batching, automatic switching or mechanical animation is baked in. Preserve source for editing, then profile and combine render batches on the target device.

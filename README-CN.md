@@ -487,7 +487,7 @@ BlackEngine（`https://github.com/neko233-com/BlackEngine`）通过 `ensure-vbui
 
 - **插件（借鉴 OpenIDEA）**：默认原生 `.wang` 源码热加载/热卸载，可选纯 Wang WASM v1 沙箱；能力风险 + 授权账本（`.vbuilder/grants.json`），支持 git/HTTP 安装与溯源（`vbuilder-cli plugin install <url>` / `update` / `uninstall` / `sources`）。见 [docs/plugins.md](docs/plugins.md)。
 - **代理精确修改 + 人机共存**：`vbuilder-cli scene_state` / `patch` / `session` CLI 与 MCP 工具按 `let` / `part` / `stage` / `check` 精确定位，用 `base_rev` CAS 与 NDJSON 日志防覆盖；GUI 自动保存会比对磁盘内容。
-- **游戏坐标系与动画样例**：`vbuilder-cli spec coords`、`vbuilder-cli export --target blackengine|unity|ue5`、`vbuilder-cli asset human|tilekit|weapon`、`vbuilder-cli compare blender`。示例包括[报时员](examples/characters/noon.vproject) 和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
+- **游戏坐标系与动画样例**：`vbuilder-cli spec coords`、`vbuilder-cli export --target blackengine|unity|ue5`、`vbuilder-cli asset human|tilekit|weapon|prop`、[信号刀与录音终端的三档可编辑模型](docs/game-assets.md#equipment)、`vbuilder-cli compare blender`。示例包括[报时员](examples/characters/noon.vproject) 和 `examples/levels/european_house.vbuilder`（76 水密部件、200 cm 网格）。见 [docs/game-assets.md](docs/game-assets.md) 与 [docs/blender-comparison.md](docs/blender-comparison.md)。
 
 ## v0.6.0 — Blender 级建模算子 + 插件包（生产可用）
 

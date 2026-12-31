@@ -464,6 +464,8 @@ For game levels use MCP `addon_builtin` with `{"id":"level","args":{"pieces":[{"
 
 To insert kits into an existing unbound scene, choose **Insert kit** in Studio. Select a `socket_` part first to use its bounds center. Other selections place the kit at the origin. **New from kit** replaces the scene. Inserted parts share one undo step. Switch between the individual LOD parts in solo mode.
 
+For a detailed weapon add `"args":{"style":"arc","lod":0}` to the weapon operation. For a recorder use `{"op":"model.kit","id":"prop","name":"recorder","anchor":"socket_hero_pelvis","args":{"length_cm":18,"lod":1}}`. Check the offset in the scene unit before binding.
+
 The same Agent plan can add a character, place a weapon and attach a radio blockout to a belt location. Use these entries in `ops`.
 
 ```json

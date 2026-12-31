@@ -468,7 +468,7 @@ Exits 2 if no `-o` given.
 ## 7. Desktop editor
 
 ```text
-vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|weapon|level|bracket|flange|parts]
+vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|weapon|prop|level|bracket|flange|parts]
          [--lang ID] [--keymap ID] [--preferences] [--tool select|move|rotate|scale]
          [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
          [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
@@ -946,6 +946,7 @@ Add an [armillary sphere](game-assets.md#fixtures) by embedding its source in th
 **No-plugin path**: `vbuilder-cli addon builtin lod --args '{"radius":8,"segments":32,"lod1":50,"lod2":20}' --json`. Omit `--json` for source only. `addon catalog` lists `builtins` with defaults. MCP `addon_builtin` takes `id` and optional `args`. No grants, plugin directories or writes are needed. For [selected mesh LOD](agent.md#built-in-kits-and-auto-lod), use `agent apply`.
 
 - `bevel` takes width, depth, height, bevel (mm), segments 1..16, material and up to five decreasing `lod_segments` below the base count.
+- `asset weapon --style arc --length 110 --lod 0` and `asset prop --style relay --length 18 --lod 0` generate [equipment](game-assets.md#equipment). Choose one detail tier 0, 1 or 2. Use `--out PATH` for the editable script. Desktop presets `weapon` and `prop` use ARC and Relay.
 - `weapon` takes `length_cm` from 30 through 300 (default 110). Use [model.kit](agent.md#built-in-kits-and-auto-lod) in an Agent plan to insert it at a named hand socket.
 - `lod`: sphere radius (cm), segments 12..192, decreasing lod1 / lod2 percentages 5..99, material. Segment counts approximate the triangle ratios; the report includes the actual sizes.
 - `character`: style human / 8head (80..300 cm) or heroine (120..200 cm), height_cm.
