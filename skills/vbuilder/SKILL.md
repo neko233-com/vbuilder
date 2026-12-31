@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+Author PBR and NPR together with `material("steel", npr_style="ink")` or `material.set`. Compare `agent viewport --shading cel` with `--shading material` on the same frame. Styles are `cel` (default), `flat`, `ink`, `halftone`. Engine shaders must interpret GLB `extras.vbuilder_pbr`.
+
 Use [`anim lip-sync TIMING.json FACE.json BODY.json --offset-frames 0 -o NEW.timeline.json`](../../docs/lipsync.md) for timestamped mouth cues. Validate the merged take against the character binding. Never infer phoneme alignment from the presence of audio.
 
 Use `compare blender|maya|plugins --json` for separate [workflow inventories](../../docs/blender-replacement.md). Report total, native, partial, missing and `area_percent.not_native` for each. A `related_test` path points to source. Verify the case separately before claiming a pass.

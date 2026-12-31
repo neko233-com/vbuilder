@@ -1,5 +1,11 @@
 # 材质节点图与卡通材质（MaterialGraph）
 
+## 同一模型的 PBR 和 NPR
+
+在脚本里写 `material("steel", roughness=0.36, npr_style="ink")`，或通过 `material.set` 逐部件设置。Agent 的 `--shading material` 读取 PBR，`--shading cel` 按部件使用明暗分带 `cel`（默认）、平涂 `flat`、钢笔排线 `ink` 或彩色网点 `halftone`。平涂保留显式脸部光影。排线与网点固定在视口逻辑像素上，移动镜头时不会贴着 UV 移动。
+
+静态与蒙皮 GLB 的 `extras.vbuilder_pbr.npr_style` 保存显式选择。外部引擎要实现匹配的着色器才能显示这些效果。切换预览不会更改模型或烘焙贴图。
+
 静态和蒙皮 GLB 共用材质写入逻辑。金属度、粗糙度、透明模式、双面及发光使用 glTF 标准字段。发光强度、折射率、透射、体积、清漆、绒面、镜面反射、各向异性及虹彩使用对应的 KHR 扩展。未指定有限吸收距离时省略 `attenuationDistance`。着色分阶、脸部遮罩、头发高光和描边保留在 `materials[].extras.vbuilder_pbr` 中。
 
 `agent bake` 发布前用锁定的 [wang-gltf](https://github.com/neko233-com/wang-gltf) 回读材质分配、附加数据及扩展。烘焙的绘制贴图可能已经包含底色和发光倍率。引擎接入时以标准字段和贴图为准，避免重复相乘。自定义风格参数需要消费端着色器解释。普通 glTF 查看器仍可使用 PBR 基础材质。

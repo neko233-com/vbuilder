@@ -1,5 +1,7 @@
 # vbuilder
 
+Combine PBR with [per-part stylization](docs/cli.md#cel-preview-without-changing-an-export) in one rig. `material("steel", npr_style="ink")` keeps the metal surface and selects hatching for Cel. Other styles include `cel`, `flat` and `halftone`.
+
 A native **game-asset editor** and independent **headless tool** written in Wang.
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.

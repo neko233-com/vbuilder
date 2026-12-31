@@ -15,6 +15,10 @@ if ($LASTEXITCODE -or !$old.ok) { throw 'Could not inspect Lune' }
 $part='lune_head_porcelain'
 $ops=@(
   @{op='rig.create';kind='humanoid';method='capture'}
+  @{op='material.set';part='lune_body_gold';npr_style='cel';metallic=0.85;clearcoat=0.42}
+  @{op='material.set';part='lune_body_velvet';npr_style='halftone';sheen=0.35}
+  @{op='material.set';part='lune_skirt_midnight';npr_style='ink';roughness=0.73}
+  @{op='material.set';part='lune_body_jade';npr_style='flat';emission=@(0.08,0.22,0.16);emission_strength=1.4}
   @{op='anim.create';name='turn';fps=24;frames=24}
   @{op='anim.key';id='look';bone='head';frame=0;rotation=@(0,0,0)}
   @{op='anim.key';id='look';bone='head';frame=24;rotation=@(0,0,30)}
@@ -45,6 +49,17 @@ foreach ($kind in 'base','guided') {
 }
 $r=& $cli agent bake $project -o "$prefix.glb" --step 12 --json | ConvertFrom-Json
 if($LASTEXITCODE -or !$r.ok) { throw "Bake failed $($r.error | ConvertTo-Json -Compress)" }
+foreach ($mode in 'material','cel') {
+    $frame=& $cli agent viewport $project --frame 12 --shading $mode --device $Device --ortho --width 320 --height 640 --yaw 0 --pitch 0 --dry-run --json | ConvertFrom-Json
+    if ($LASTEXITCODE -or !$frame.ok -or $frame.result.shading -ne $mode) { throw "Failed $mode preview" }
+    if ($mode -eq 'material') {
+        $basePixels=$frame.result.visible_pixels
+        $baseHash=$frame.result.rgba_sha256
+    } elseif ($basePixels -le 0 -or $basePixels -ne $frame.result.visible_pixels -or $baseHash -eq $frame.result.rgba_sha256) {
+        throw 'Shading must change only the appearance of the opaque character'
+    }
+    "$mode $($frame.result.visible_pixels) $($frame.result.rgba_sha256)"
+}
 $check=& $cli anim check "$prefix.glb" --json | ConvertFrom-Json
 if ($LASTEXITCODE -or !$check.ok -or $check.clips -ne 1 -or $check.joints -ne 25 -or
     $check.badWeightVertices -ne 0 -or $check.badQuaternions -ne 0) { throw 'Invalid guided GLB' }

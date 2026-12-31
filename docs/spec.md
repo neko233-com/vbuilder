@@ -492,6 +492,8 @@ Operators work both as pipe stage `a |> op(...)` and as function `op(a, ...)`.
 
 ## 7. Material presets
 
+`material("steel", roughness=0.36, npr_style="ink")` selects a per-part style for cel previews. Valid strings are `cel` (default), `flat`, `ink` and `halftone`. GLB stores explicit choices in `material.extras.vbuilder_pbr.npr_style` alongside standard PBR properties.
+
 Exact RGB (0..1), metallic and roughness values from the implementation:
 
 | Preset | R | G | B | Metallic | Roughness |

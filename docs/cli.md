@@ -483,6 +483,8 @@ Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part
 
 ### Cel preview without changing an export
 
+Use `|> material("steel", npr_style="ink")` on individual parts. Choose `cel` (default), `flat`, `ink` or `halftone`. For an animated project, compare `agent viewport` at the same `--frame` with `--shading material` and `--shading cel`.
+
 ```powershell
 vbuilder-cli eval hero.vbuilder --scene --view front --size 832x1620 --shading cel --render build/cel.png -o build/hero.glb
 vbuilder-cli convert build/hero.glb --view iso --shading cel -o build/turn.png
