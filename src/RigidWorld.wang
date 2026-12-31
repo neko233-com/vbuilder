@@ -2,6 +2,7 @@
 // triangle slot per body carries its axis-aligned limits. SAT, curved contacts
 // and sequential impulses always use CPU doubles in deterministic tree order.
 import "RigidBody.wang" as Rb;
+import "RigidSweep.wang" as Sweep;
 import "RigidJoint.wang" as Joint;
 import "ClothPairs.wang" as Pairs;
 import "LookDevice.wang" as Device;
@@ -15,7 +16,7 @@ pub class World {
     bodies:List<Rb.Body>; proxy:C.Mesh; tree:Pairs.Index; gpu:Device.Compute;
     gravity:C.V3; iterations:int32; mode:string; backend:string; reason:string;
     steps:int32; dispatches:int32; retries:int32; candidates:int32; contacts:int32;
-    face_tests:int32;
+    face_tests:int32; impacts:int32;
     peak:float64; error:string;
 
     pub fn close() { self.gpu.close(); }
@@ -27,16 +28,19 @@ pub class World {
         Json.Set(out,"steps",J.idx(self.steps)); Json.Set(out,"gpu_dispatches",J.idx(self.dispatches));
         Json.Set(out,"cpu_rows",J.idx(self.retries)); Json.Set(out,"candidate_pairs",J.idx(self.candidates));
         Json.Set(out,"contacts",J.idx(self.contacts)); Json.Set(out,"max_overlap_m",Json.FromF64(self.peak));
+        Json.Set(out,"continuous_impacts",J.idx(self.impacts));
         if (self.joints.Len()>0) {
             const rows=Json.Array(); for link in self.joints { Json.Push(rows,link.report()); }
             Json.Set(out,"joints",rows);
         }
         return out;
     }
-    fn bounds() {
+    fn bounds(dt:float64) {
         const m=self.proxy;
         for i in 0..self.bodies.Len() {
-            const body=self.bodies.Get(i); const h=body.bounds(); const p=body.bounds_center();
+            const body=self.bodies.Get(i); const h=body.bounds(); const shift=C.vMul(body.velocity,dt*0.5);
+            const p=C.vSub(body.bounds_center(),shift);
+            h.set(h.x+Math.Abs(shift.x),h.y+Math.Abs(shift.y),h.z+Math.Abs(shift.z));
             if (i>=m.tcount()) {
                 m.add_vert(0,0,0); m.add_vert(0,0,0); m.add_vert(0,0,0);
                 m.add_tri(3*i,3*i+1,3*i+2);
@@ -44,6 +48,33 @@ pub class World {
             m.set_pt(3*i,C.vSub(p,h)); m.set_pt(3*i+1,C.vAdd(p,h)); m.set_pt(3*i+2,p);
         }
         self.tree.refit(m,m);
+    }
+    fn scan(dt:float64) -> Pairs.Rows {
+        self.bounds(dt);
+        const prefer=self.mode!="cpu" && self.reason=="";
+        const rows=self.tree.walk(self.gpu,prefer,self.proxy,self.proxy,self.proxy,true,32768);
+        self.backend=rows.backend; self.retries+=rows.repeats;
+        if (prefer && rows.backend!="cpu-bvh") { self.dispatches+=1; }
+        if (rows.reason!="") { self.reason=rows.reason; }
+        if (self.mode=="gpu" && rows.backend=="cpu-bvh") { self.error="Rigid GPU broad phase unavailable: "+self.reason; }
+        self.candidates+=rows.ids.Len();
+        if (self.candidates>4000000) { self.error="Rigid pair budget exceeded"; }
+        return rows;
+    }
+    fn earliest(rows:Pairs.Rows,span:float64) -> Sweep.Hit {
+        const hit=Sweep.start();
+        for i in 0..self.bodies.Len() {
+            const a=self.bodies.Get(i);
+            for k in rows.starts.Get(i)..rows.starts.Get(i+1) {
+                const h=rows.ids.Get(k); const b=self.bodies.Get(h);
+                if (a.inv+b.inv==0 || (self.linked.Len()>0 && self.linked[i*256+h]!=0)) { continue; }
+                hit.test(a,b,i,h,span);
+                if (hit.overflow) { self.error="Rigid sweep budget exceeded, increase hz"; return hit; }
+            }
+        }
+        self.face_tests+=hit.tests;
+        if (self.face_tests>8000000) { self.error="Rigid mesh sweep budget exceeded"; }
+        return hit;
     }
     pub fn step(dt:float64) -> bool {
         if (self.error!="") { return false; }
@@ -65,15 +96,26 @@ pub class World {
                 self.error="Rigid body exceeded simulation bounds"; return false;
             }
         }
-        self.bounds();
-        const prefer=self.mode!="cpu" && self.reason=="";
-        const rows=self.tree.walk(self.gpu,prefer,self.proxy,self.proxy,self.proxy,true,32768);
-        self.backend=rows.backend; self.retries+=rows.repeats;
-        if (prefer && rows.backend!="cpu-bvh") { self.dispatches+=1; }
-        if (rows.reason!="") { self.reason=rows.reason; }
-        if (self.mode=="gpu" && self.dispatches<=self.steps) { self.error="Rigid GPU broad phase unavailable: "+self.reason; return false; }
-        self.candidates+=rows.ids.Len();
-        if (self.candidates>4000000) { self.error="Rigid pair budget exceeded"; return false; }
+        var span=dt; var rows=self.scan(span); var events=0;
+        while (self.error=="") {
+            const hit=self.earliest(rows,span);
+            if (self.error!="" || hit.a<0) { break; }
+            if (events>=16) { self.error="Too many impacts per step, increase hz"; return false; }
+            const a=self.bodies.Get(hit.a); const b=self.bodies.Get(hit.b);
+            span*=1.0-hit.time;
+            // Bodies are stored at the predicted endpoint. Rewind only this
+            // pair, resolve the impulse and predict their remaining travel.
+            a.center=C.vSub(a.center,C.vMul(a.velocity,span)); b.center=C.vSub(b.center,C.vMul(b.velocity,span));
+            const m=Rb.collide(a,b); self.face_tests+=m.triangles;
+            if (m.overflow || m.points.Len()==0) { self.error="Unresolved swept contact, increase hz"; return false; }
+            for pass in 0..self.iterations {
+                for point in m.points { point.solve(a,b,dt); }
+            }
+            a.center=C.vAdd(a.center,C.vMul(a.velocity,span)); b.center=C.vAdd(b.center,C.vMul(b.velocity,span));
+            self.contacts+=m.points.Len(); self.impacts+=1; events+=1;
+            rows=self.scan(span);
+        }
+        if (self.error!="") { return false; }
         const active:List<Pair> = List.New();
         for i in 0..self.bodies.Len() {
             const a=self.bodies.Get(i);
@@ -119,5 +161,5 @@ pub class World {
 pub fn create(mode:string) -> World {
     return new World {joints:List.New(),linked:Bytes.New(0),bodies:List.New(),proxy:C.new_mesh("broadphase"),tree:Pairs.index(),gpu:Device.idle(),
         gravity:C.v3(0,0,-9.80665),iterations:16,mode:mode,backend:"",reason:"",steps:0,dispatches:0,retries:0,
-        candidates:0,contacts:0,face_tests:0,peak:0.0,error:""};
+        candidates:0,contacts:0,face_tests:0,impacts:0,peak:0.0,error:""};
 }

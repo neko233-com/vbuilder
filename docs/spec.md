@@ -727,7 +727,7 @@ Read-only [`agent scene`](agent.md#inspect-a-shot) returns `vbuilder.agent-scene
 
 A [mesh body](scene-timeline.md#level-colliders) accepts `object`, `shape:"mesh"`, `mode` (either `static` or `kinematic`) and optional `friction` and `bounce`. Use a full-length linked prop with constant scale. Only kinematic meshes can translate and rotate. Joint endpoints still require a box or sphere.
 
-[Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
+[Physical prop plans](scene-timeline.md#rigid-props) use `vbuilder.rigid/1`. `timeline scene rigid` returns `vbuilder.rigid-report/1` with source revision, plan and baked timeline SHA-256 values, dynamics summaries and solver counters. `stats.continuous_impacts` counts swept contacts resolved before the substep endpoint. Agent `scene` returns this under `result.rigid` with playback sampled from the bake.
 
 Optional `joints` connect two full-shot body IDs at a world pivot. A [hinge](scene-timeline.md#joint-motors) accepts an axis, optional limits and a speed curve with a torque cap. A ball joint leaves rotation free. `stats.joints` reports per-pair errors and motion when present.
 

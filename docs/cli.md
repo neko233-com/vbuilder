@@ -91,7 +91,7 @@ Inspect a portable AVC, system MP4, wang-av VP8 WebM, GIF or RGB AVI frame with 
 
 Use [`agent scene`](agent.md#inspect-a-shot) with a linked timeline, `--frame N` or inclusive `--range A,B [--step N]`, optional `--actor ID --bone NAME`, `--tolerance-m N`, `--plan GRAPH.json` and `--expect-source SHA`. The MCP action accepts the graph inline.
 
-`timeline scene rigid SHOT.timeline.json --plan MOTION.rigid.json [--expect-source SHA] [--expect-plan SHA] [-o NEW.timeline.json] --json` simulates [rigid props](scene-timeline.md#rigid-props). Omit the destination for a report. Preview a frame range with `agent scene` and the same plan.
+`timeline scene rigid SHOT.timeline.json --plan MOTION.rigid.json [--expect-source SHA] [--expect-plan SHA] [-o NEW.timeline.json] --json` simulates [rigid props](scene-timeline.md#rigid-props). Omit the destination for a report with `stats.continuous_impacts` for fast linear motion. Preview a frame range with `agent scene` and the same plan.
 
 With a [joint plan](scene-timeline.md#joint-motors), compare `stats.joints` against travel, drift and torque tolerances before saving the bake.
 
