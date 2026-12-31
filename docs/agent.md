@@ -454,6 +454,14 @@ Use one standard vertex selector. The full part defines the source axial extent,
 
 Generate one static part from the union of 1..64 outward, watertight single solids on an unbound scene. Source parts stay unchanged. The copy inherits the first material factors, not UVs, indexed layers, skins or animation. Re-unwrap before texturing. `grid` is 16..96 samples across the longest dimension (default 32). `quad` builds dual surface nets with 0..8 perimeter relaxation steps (default 2); `field` keeps the same manifold all-quad topology but solves a regularized per-cell QEF from the union signed-distance field's crossing-edge normals, snaps sharp features and reports `detail.solver:"qef_distance_field"`; both `quad` and `field` allow 0..8 relaxation steps and write editable face pairings to `faceAttributes`. `voxel` uses marching tetrahedra instead and disallows `relax`. All methods are deterministic built-in solvers (not third-party QuadriFlow code).
 
+For a tapered forearm, shin or solid armour blank choose **Limb loops** in Sculpt, or supply the axis and joint location in the plan.
+
+```json
+{"op":"model.remesh","name":"skin","sources":["arm"],"method":"limb","grid":24,"sides":24,"joint":0.5,"axis":[0,0,1]}
+```
+
+This creates 25 loops with extra density at ring 12. The first 600 vertices are consecutive 24-vertex loops. The two end grids contain the eight three-valent corners. Default orientation follows the dominant vertex variance. Supply a signed axis to control the start end. Use one unbranched, outward solid with a straight interior axis and a single surface crossing per radial sample. A failed projection, folded quad or volume change above 20% rejects the copy. Check `detail.volume_ratio` for silhouette loss before binding. Agent edits persist the diagonal pairs. The standalone script editor replays the triangulated mesh.
+
 Use **Quad flow** in Sculpt or set `"flow":4` to rotate edges after relaxation. The default is zero. A sweep changes disjoint pairs, preserves the vertex count and may slide a former edge endpoint along its tangent plane. For an elbow, try `"bend_zones":[{"center":[0,2,0],"radius":1.5}]` in source units. The solver increases the cost of irregular valence near each center. Inspect `detail.flow_rotations`, `poles_before`, `poles_after`, `bend_poles_before` and `bend_poles_after`. These last two counts use the union of all open spheres. Local optimization can leave poles in a bend. Inspect the loops before binding.
 
 Limits: one million source triangles, eight million sample queries, 200k output triangles. Sub-grid parts, disconnected output, invalid winding or ambiguous quad fans fail instead of producing a broken shell. Inspect `detail.spacing`, `occupied`, `vertices`, `triangles`, `volume`, `genus`, and in quad mode `quads`.
