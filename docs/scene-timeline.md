@@ -102,6 +102,10 @@ In Motion select an animated project actor and open **References → Project tak
 
 ## Rigid props
 
+Open a linked scene in Motion and choose **Constraints → Rigid bodies**. **Next prop** cycles through eligible objects. Hold Shift to cycle backwards. Choose **Static**, **Kinematic** or **Dynamic** to add a collider. The initial box uses the asset's local bounds converted to scene units. A transform-only prop starts with a 10 cm cube. Click the shape to switch to a sphere. Use **Edit collider** for exact dimensions, friction or velocity. **Release here** uses the current frame.
+
+Change the simulation rate or device in **Rigid settings**. **Undo** and **Redo** affect the plan. **Save rigid** writes a new `.rigid.json`. In **Preview**, scrub the solved shot and check the compute backend and contact counts. **Bake rigid** saves that preview as an editable timeline beside the source. **Back** returns to editing. Save or discard outstanding plan changes before leaving the panel. To combine constraints with rigid motion, first bake and open the constrained shot.
+
 The [star drop](../examples/characters/star-drop.timeline.json) carries a pearl on the lid, releases it at frame 12 and lets it bounce and roll across the table. Copy the linked files together when working in a separate directory. Use new filenames beside the shot for all outputs.
 
 ```powershell
