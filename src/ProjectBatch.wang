@@ -13,6 +13,8 @@ import "ArtReview.wang" as Art;
 import "GltfFile.wang" as Gltf;
 import "GltfContainer.wang" as Container;
 import "ProjectLease.wang" as Lease;
+import OperatingSystem;
+import Utf8;
 
 fn is_output_of(row:json,src:Project.Input) -> bool {
     return J.text(row,"source")==src.rel && J.text(row,"alias")==src.alias && J.text(row,"role")==src.role;
@@ -110,111 +112,179 @@ fn row_i64(doc:json,key:string,fallback:int64) -> int64 {
     return Json.AsI64(n);
 }
 
-// Read-only delivery audit: every manifest entry must resolve to one unique,
-// readable published artifact and its compatibility mirror with matching
-// byte length and sha256. success_count must equal unique readable artifacts.
-pub fn audit(path:string) -> json {
-    const out=Json.Parse(r#"{"schema":"vbuilder.project.delivery-audit/1","ok":false,"declared":0,"unique_declared":0,"readable":0,"unique_readable":0,"success_count":-1,"mismatches":[]}"#);
+// Audit authoritative paths are derived from the caller-selected receipt's
+// parent and the builder's own version/leaf identity. Legacy paths are checked
+// lexically but never opened. The parent is caller-controlled; this is not a
+// snapshot or an all-ancestor symlink guarantee.
+fn path_identity(path:string) -> string {
+    if (path=="" || !Disk.clean(path)) { return ""; }
+    const parts:List<string> = List.New();
+    for piece in Files.abs_path(path).Split("/") {
+        if (piece=="" || piece==".") { continue; }
+        if (piece=="..") { if (parts.Len()==0) { return ""; } parts.Pop(); }
+        else { parts.Push(piece); }
+    }
+    var key=""; for i in 0..parts.Len() { key+="/"+parts.Get(i); }
+    if (OperatingSystem.platform()=="windows") { return key.ToLower(); }
+    return key;
+}
+fn hash_pin(s:string) -> bool {
+    return s.Len()==64 && Plan.valid_version(s.Substr(0,32)) && Plan.valid_version(s.Substr(32,32));
+}
+fn regular_dir(path:string) -> bool {
+    const st=Plan.stat(path); return J.flag(st,"is_dir") && !J.flag(st,"is_symlink");
+}
+fn regular_size(path:string) -> int64 {
+    const st=Plan.stat(path);
+    if (!J.flag(st,"is_file") || J.flag(st,"is_symlink")) { return -1; }
+    return Json.AsI64(Json.Get(st,"size"));
+}
+class DeliveryReceiptBytes {
+    text:string; sha256:string; bytes:int64; error:string;
+}
+fn held_receipt(path:string) -> DeliveryReceiptBytes {
+    const out=new DeliveryReceiptBytes {text:"",sha256:"",bytes:0,error:""};
+    const n=regular_size(path);
+    if (n<2 || n>33554432) { out.error="expected regular receipt of 2..33554432 bytes"; return out; }
+    const reader=Disk.reader();
+    if (!reader.open(path)) { out.error="cannot open delivery receipt"; return out; }
+    if (reader.size!=n) { reader.close(); out.error="receipt extent changed"; return out; }
+    const raw=reader.read_at(0,n as int32); reader.close();
+    if (reader.error!="" || raw.Len()!=n as int32 || regular_size(path)!=n || !Utf8.valid(raw)) {
+        out.error="receipt changed or is not UTF-8"; return out;
+    }
+    // Digest the exact held raw bytes, not a decoded or reformatted string.
+    const memory=Disk.reader(); memory.memory=raw; memory.size=n;
+    const sha=memory.digest(); memory.close();
+    if (!hash_pin(sha)) { out.error="receipt checksum failed"; return out; }
+    out.text=raw.AsString(); out.sha256=sha; out.bytes=n; return out;
+}
+fn held_artifact(path:string,n:int64,want:string) -> string {
+    const actual=regular_size(path);
+    if (actual<0) { return "missing"; }
+    if (actual!=n) { return "size"; }
+    const reader=Disk.reader();
+    if (!reader.open(path)) { return "missing"; }
+    if (reader.size!=n) { reader.close(); return "size"; }
+    const sha=reader.digest(); reader.close();
+    if (reader.error!="" || regular_size(path)!=n || sha!=want) { return "hash"; }
+    return "";
+}
+fn read_mismatch(rows:json,path:string,mirror:bool,problem:string) {
+    if (problem=="") { return; }
+    if (mirror) {
+        if (problem=="missing") { audit_mismatch(rows,"missing_mirror",path,"compatibility copy missing or not regular"); }
+        else if (problem=="size") { audit_mismatch(rows,"mirror_size_mismatch",path,"compatibility byte length differs from receipt"); }
+        else { audit_mismatch(rows,"mirror_hash_mismatch",path,"compatibility held SHA-256 differs from receipt"); }
+    } else {
+        if (problem=="missing") { audit_mismatch(rows,"missing_published",path,"published artifact missing or not regular"); }
+        else if (problem=="size") { audit_mismatch(rows,"size_mismatch",path,"published byte length differs from receipt"); }
+        else { audit_mismatch(rows,"hash_mismatch",path,"published held SHA-256 differs from receipt"); }
+    }
+}
+fn audit_fail(out:json,code:string,message:string) {
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"message",Json.FromString(message));
+}
+// Optional positive byte budget counts both artifact copies. Zero preserves
+// the old unqualified large-project audit; integer overflow always refuses.
+pub fn audit_pinned(path:string,pin:string,limit:int64) -> json {
+    const out=Json.Parse(r#"{"schema":"vbuilder.project.delivery-audit/1","ok":false,"declared":0,"unique_declared":0,"readable":0,"unique_readable":0,"success_count":-1,"mismatches":[],"artifact_checks_started":0,"manifest_preflight":false,"match":false}"#);
+    if (limit<0 || (pin!="" && !hash_pin(pin))) { audit_fail(out,"E_USAGE","invalid receipt pin or byte limit"); return out; }
     const receipt=resolve_receipt(path);
     Json.Set(out,"receipt",Json.FromString(receipt));
-    const rec=Files.read_text_record(receipt);
-    if (!rec.ok || !J.object(rec.data)) {
-        Json.Set(out,"code",Json.FromString("E_READ"));
-        Json.Set(out,"message",Json.FromString("Cannot read delivery manifest: "+receipt));
-        return out;
-    }
-    const doc=Json.Parse(rec.data);
+    const root=Files.parent_of(Files.abs_path(receipt)); const store=Project.full(root,".vbuilder");
+    if (!regular_dir(root)) { audit_fail(out,"E_READ","receipt parent must be a regular directory"); return out; }
+    const rec=held_receipt(receipt);
+    if (rec.error!="") { audit_fail(out,"E_READ",rec.error); return out; }
+    Json.Set(out,"manifest_bytes",Json.FromI64(rec.bytes));
+    Json.Set(out,"manifest_sha256",Json.FromString(rec.sha256));
+    Json.Set(out,"expected_sha256_bound",Json.FromBool(pin!=""));
+    Json.Set(out,"byte_limit",Json.FromI64(limit));
+    if (pin!="" && pin!=rec.sha256) { audit_fail(out,"E_PIN","delivery receipt SHA-256 differs from expected pin"); return out; }
+    if (!J.object(rec.text)) { audit_fail(out,"E_SCHEMA","malformed delivery receipt"); return out; }
+    const doc=Json.Parse(rec.text);
     if (J.text(doc,"schema")!="vbuilder.project.delivery/1" || Json.Type(Json.Get(doc,"artifacts"))!="array") {
-        Json.Set(out,"code",Json.FromString("E_SCHEMA"));
-        Json.Set(out,"message",Json.FromString("Not a valid vbuilder.project.delivery/1 manifest: "+receipt));
-        return out;
+        audit_fail(out,"E_SCHEMA","Not a valid vbuilder.project.delivery/1 manifest"); return out;
     }
-    const rows=Json.Array();
-    const arts=Json.Get(doc,"artifacts");
-    const declared=Json.Len(arts);
-    const seen:Map<string,bool> = Map.New();
-    const readable:Map<string,bool> = Map.New();
-    var unique_declared:int32=0; var readable_entries:int32=0; var unique_readable:int32=0;
-    for i in 0..declared {
-        const a=J.row(arts,i);
-        const pub_path=J.text(a,"published"); const mir=J.text(a,"path");
-        const want=J.text(a,"sha256"); const bytes=row_i64(a,"bytes",-1);
-        var valid=true;
-        if (pub_path=="" || mir=="" || want=="" || bytes<0) {
-            audit_mismatch(rows,"invalid_artifact","","artifact "+ToString(i)+" is missing path, sha256 or bytes");
-            valid=false;
-        } else {
-            const key=canonical_path(pub_path);
-            if (seen.Has(key)) {
-                audit_mismatch(rows,"duplicate_artifact",pub_path,"manifest lists the same published path more than once");
-                valid=false;
-            } else { seen.Set(key,true); unique_declared+=1; }
-            const meta=Plan.stat(pub_path);
-            if (!J.flag(meta,"is_file") || J.flag(meta,"is_symlink")) {
-                audit_mismatch(rows,"missing_published",pub_path,"published artifact is missing or not a regular file");
-                valid=false;
-            } else {
-                const size=Json.AsI64(Json.Get(meta,"size"));
-                if (size<=0 || size!=bytes) {
-                    audit_mismatch(rows,"size_mismatch",pub_path,"published byte length differs from manifest");
-                    valid=false;
-                } else if (Disk.sha256(pub_path)!=want) {
-                    audit_mismatch(rows,"hash_mismatch",pub_path,"published sha256 differs from manifest");
-                    valid=false;
-                }
-            }
-            const mmeta=Plan.stat(mir);
-            if (!J.flag(mmeta,"is_file") || J.flag(mmeta,"is_symlink")) {
-                audit_mismatch(rows,"missing_mirror",mir,"compatibility copy is missing or not a regular file");
-                valid=false;
-            } else {
-                const msize=Json.AsI64(Json.Get(mmeta,"size"));
-                if (msize<=0 || msize!=bytes) {
-                    audit_mismatch(rows,"mirror_size_mismatch",mir,"compatibility copy byte length differs from manifest");
-                    valid=false;
-                } else if (Disk.sha256(mir)!=want) {
-                    audit_mismatch(rows,"mirror_hash_mismatch",mir,"compatibility copy sha256 differs from manifest");
-                    valid=false;
-                }
-            }
-            if (valid) {
-                readable_entries+=1;
-                if (!readable.Has(key)) { readable.Set(key,true); unique_readable+=1; }
-            }
-        }
-    }
-    var success:int64=-1;
-    if (Json.Has(doc,"success_count") && Json.Type(Json.Get(doc,"success_count"))=="int") {
-        success=Json.AsI64(Json.Get(doc,"success_count"));
-    } else {
-        audit_mismatch(rows,"success_count_missing","","manifest has no integer success_count");
-    }
-    if (success>=0 && success!=unique_readable as int64) {
-        audit_mismatch(rows,"success_count_mismatch","","manifest success_count "+ToString(success)+" != unique readable artifacts "+ToString(unique_readable as int64));
-    }
-    if (declared!=unique_declared) {
-        audit_mismatch(rows,"duplicate_declared_count","","manifest contains duplicate artifact entries");
-    }
-    if (readable_entries!=declared) {
-        audit_mismatch(rows,"readable_count_mismatch","","manifest declares "+ToString(declared as int64)+" artifacts but "+ToString(readable_entries as int64)+" entries verified");
-    }
-    Json.Set(out,"declared",J.idx(declared));
-    Json.Set(out,"unique_declared",J.idx(unique_declared));
-    Json.Set(out,"readable",J.idx(readable_entries));
-    Json.Set(out,"unique_readable",J.idx(unique_readable));
+    const rows=Json.Array(); const arts=Json.Get(doc,"artifacts"); const declared=Json.Len(arts);
+    Json.Set(out,"declared",J.idx(declared)); const success=row_i64(doc,"success_count",-1);
     Json.Set(out,"success_count",Json.FromI64(success));
-    Json.Set(out,"mismatches",rows);
-    const ok=(Json.Len(rows)==0 && success==unique_readable as int64 && declared==unique_readable &&
-        unique_declared==declared && readable_entries==declared);
-    Json.Set(out,"match",Json.FromBool(ok));
-    if (!ok) {
-        Json.Set(out,"code",Json.FromString("E_DELIVERY_AUDIT"));
-        Json.Set(out,"message",Json.FromString("Delivery manifest reports "+ToString(success)+" success(es) but "+ToString(unique_readable as int64)+" unique readable artifact(s) exist on disk"));
-        return out;
+    if (declared>262144) { audit_fail(out,"E_LIMIT","delivery receipt artifact row limit exceeded"); return out; }
+    const seen:Map<string,bool> = Map.New(); const mirrors:Map<string,bool> = Map.New();
+    const versions:Map<string,bool> = Map.New();
+    var unique_declared=0; var read_bytes:int64=0; var too_large=false;
+    const max:int64=9223372036854775807;
+    // Entire manifest shape, duplicates, path authority and total budget are
+    // validated before any published/mirror file is opened.
+    for i in 0..declared {
+        const a=J.row(arts,i); const leaf=J.text(a,"leaf"); const version=J.text(a,"version");
+        const want=J.text(a,"sha256"); const bytes=row_i64(a,"bytes",-1);
+        if (!Plan.portable_output_leaf(leaf) || !Plan.valid_version(version) || !hash_pin(want) || bytes<1) {
+            audit_mismatch(rows,"invalid_artifact","","artifact "+ToString(i)+" has invalid version, leaf, sha256 or byte extent"); continue;
+        }
+        const identity=version+"/"+leaf.ToLower();
+        if (seen.Has(identity) || mirrors.Has(leaf.ToLower())) {
+            audit_mismatch(rows,"duplicate_artifact",leaf,"duplicate published identity or compatibility leaf"); continue;
+        }
+        seen.Set(identity,true); mirrors.Set(leaf.ToLower(),true); unique_declared+=1;
+        const pub_path=Plan.published(root,version,leaf); const mir=Project.full(root,leaf);
+        if (path_identity(J.text(a,"published"))!=path_identity(pub_path) ||
+            path_identity(J.text(a,"path"))!=path_identity(mir)) {
+            audit_mismatch(rows,"invalid_artifact_path",leaf,"stored paths do not identify this receipt's derived output layout"); continue;
+        }
+        if (bytes>(max-read_bytes)/2) { too_large=true; }
+        else { read_bytes+=bytes*2; if (limit>0 && read_bytes>limit) { too_large=true; } }
+        versions.Set(version,true);
     }
-    Json.Set(out,"ok",Json.FromBool(true));
-    return out;
+    Json.Set(out,"unique_declared",J.idx(unique_declared));
+    Json.Set(out,"declared_read_bytes",Json.FromI64(read_bytes));
+    if (success<0) { audit_mismatch(rows,"success_count_missing","","manifest has no nonnegative integer success_count"); }
+    else if (success!=unique_declared as int64 || unique_declared!=declared) {
+        audit_mismatch(rows,"success_count_mismatch","","manifest success_count differs from declared unique artifacts");
+    }
+    if (too_large) { audit_mismatch(rows,"read_budget","","declared artifact copy bytes exceed the audit budget"); }
+    if (Json.Len(rows)>0) {
+        Json.Set(out,"mismatches",rows);
+        var code="E_DELIVERY_AUDIT"; if (too_large) { code="E_LIMIT"; }
+        audit_fail(out,code,"Delivery receipt failed preflight; no artifact content checked"); return out;
+    }
+    if (declared>0 && !regular_dir(store)) {
+        audit_mismatch(rows,"invalid_output_directory",".vbuilder","publication workspace must be a regular directory");
+        Json.Set(out,"mismatches",rows); audit_fail(out,"E_DELIVERY_AUDIT","Publication workspace failed preflight"); return out;
+    }
+    const keys=versions.Keys();
+    for i in 0..keys.Len() {
+        const id=keys.Get(i);
+        if (!regular_dir(Project.full(store,id))) { audit_mismatch(rows,"invalid_output_directory",id,"publication version must be a regular directory"); }
+    }
+    if (Json.Len(rows)>0) {
+        Json.Set(out,"mismatches",rows); audit_fail(out,"E_DELIVERY_AUDIT","Publication directories failed preflight"); return out;
+    }
+    Json.Set(out,"manifest_preflight",Json.FromBool(true));
+    var readable=0; var started=0;
+    for i in 0..declared {
+        const a=J.row(arts,i); const leaf=J.text(a,"leaf"); const n=row_i64(a,"bytes",-1); const want=J.text(a,"sha256");
+        const pub_path=Plan.published(root,J.text(a,"version"),leaf); const mir=Project.full(root,leaf);
+        const first=held_artifact(pub_path,n,want); started+=1;
+        const second=held_artifact(mir,n,want); started+=1;
+        read_mismatch(rows,pub_path,false,first); read_mismatch(rows,mir,true,second);
+        if (first=="" && second=="") { readable+=1; }
+    }
+    const again=held_receipt(receipt);
+    if (again.error!="" || again.bytes!=rec.bytes || again.sha256!=rec.sha256) {
+        audit_mismatch(rows,"receipt_changed","","receipt changed during audit");
+    }
+    if (success!=readable as int64) { audit_mismatch(rows,"success_count_mismatch","","manifest success_count differs from unique readable artifacts"); }
+    if (readable!=declared) { audit_mismatch(rows,"readable_count_mismatch","","manifest entries differ from verified entries"); }
+    Json.Set(out,"artifact_checks_started",J.idx(started));
+    Json.Set(out,"readable",J.idx(readable)); Json.Set(out,"unique_readable",J.idx(readable));
+    Json.Set(out,"mismatches",rows);
+    const ok=Json.Len(rows)==0 && success==readable as int64 && declared==readable;
+    Json.Set(out,"match",Json.FromBool(ok));
+    if (!ok) { audit_fail(out,"E_DELIVERY_AUDIT","Delivery receipt does not match readable artifacts"); return out; }
+    Json.Set(out,"ok",Json.FromBool(true)); return out;
 }
+pub fn audit(path:string) -> json { return audit_pinned(path,"",0); }
 
 pub fn audit_dir(dir:string) -> json {
     return audit(Project.full(dir,"vbuilder.build.json"));
@@ -419,7 +489,7 @@ pub class Batch {
         Json.Set(receipt,"success_count",J.idx(unique_artifacts(self.artifacts)));
         Json.Set(receipt,"artifacts",self.artifacts);
         const body=Json.Pretty(receipt)+"\n";
-        if (body.Len()>33554432) { return "Delivery manifest exceeds 32 MiB"; }
+        if (body.Len()>33554432 || body.AsBytes().Len()>33554432) { return "Delivery manifest exceeds 32 MiB raw bytes"; }
         self.code="E_CONFLICT";
         if (!unchanged(m,o,p)) { return "Project changed during publication"; }
         self.code="E_BUSY";

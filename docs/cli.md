@@ -172,6 +172,7 @@ a window. The explicit `gui` launcher is the exception. Both binaries are pure A
 ```text
 project import MODEL.obj|MODEL.glb|MODEL.gltf --static [--buffers JSON] [--images JSON] [--object NAME] [--expect-source SHA] (--dry-run | -o NEW.vproject)
 project status|check|build P [--only REL] [--out DIR] [--no-render] [--size WxH] [--view VIEW] [--gltf] [--textures] [--events]
+project delivery-audit PATH [--expect-sha256 HASH] [--byte-limit N] [--json]
 project build P --job ID [--continue-from CANCELED_ID]
 project progress|cancel OUT_DIR ID
 project locate P

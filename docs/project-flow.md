@@ -100,7 +100,7 @@ $preview.plan.outputs | Select-Object source,type,path,action
 - 默认 GLB + PNG；`--size WxH` 每边 16–4096、最多 12 MiPixels，`--view` 支持 iso、quad、front、back、left、right、top、bottom。`--gltf` 追加外置 glTF 和对应 URI 的 BIN；`--events` 追加已绑定时间轴的 .events.json，不会把静态 GLB 变成动画。`--textures` 原样复制各资产显式声明的工程相对 `textureFiles` PNG 数组，不推断或改写材质。所有文件共用同一重名检查。`--only REL` 仅处理该声明，推荐另选独立输出目录，避免将原交付清单切换为单件。
 - build --dry-run 执行源、绑定、动作与评审预检，列出 create、replace、skip；不渲染、不创建目录或锁。正式构建的 built 是成功交付的源数，exported 是实际重新生成产物的源数，artifacts 是唯一文件清单（source、type、bytes、sha256）。命中缓存要求输入键与版本文件、兼容副本的内容哈希一致；未命中按产物重建，glTF 与 BIN 成对更新。仍执行输入检查，缓存不是安全信任边界。
 - **消费正式版本**：读 outDir/vbuilder.build.json（`vbuilder.project.delivery/1`）一次，按 artifacts[].published 读取已回读的版本文件，或相对清单目录拼 `.vbuilder/<version>/<leaf>`。当前清单在所有文件完成后一次发布。路径 `path` 是旧工具用的平铺兼容副本，只保证单文件写入原子性；中途失败可能暂时新旧混合，不能用平铺目录枚举来判断批次成功。保留旧版本和未提交的暂存文件，不自动删除用户数据。发布锁只协调遵守同一协议的写入端，不承诺硬件断电耐久性。
-- **交付清单核对**：清单写入 `success_count`（唯一可读产物数），多输出（如 GLB + glTF + BIN、多部件）也按唯一文件计数。`project delivery-audit PATH [--json]`（别名 `project verify-delivery`，`PATH` 可为 .vproject、输出目录或 vbuilder.build.json）逐条校验 published 与兼容副本存在、为普通文件、字节数与 sha256 一致且路径不重复，报告 `ok`、`declared`、`unique_declared`、`readable`、`unique_readable`、`success_count`、`match` 与 `mismatches`；不一致返回 `E_DELIVERY_AUDIT`。`project build` 成功报告同样带 `success_count`、`artifact_count` 与 `delivery_audit`，清单与磁盘不一致不会冒充成功。
+- **交付清单核对**：清单写入 `success_count`（唯一可读产物数），多输出（如 GLB + glTF + BIN、多部件）也按唯一文件计数。`project delivery-audit PATH [--json]`（别名 `project verify-delivery`，`PATH` 可为 .vproject、输出目录或 vbuilder.build.json）逐条校验 published 与兼容副本存在、为普通文件、字节数与 sha256 一致且路径不重复，报告 `ok`、`declared`、`unique_declared`、`readable`、`unique_readable`、`success_count`、`match` 与 `mismatches`；不一致返回 `E_DELIVERY_AUDIT`。审计按清单父目录与严格的 `version` / `leaf` 推导发布路径（`.vbuilder/<version>/<leaf>`）和兼容路径（`<leaf>`），旧路径仅用于校对归属，绝不作为读取指令。清单原始 UTF-8 字节上限 32 MiB；完整形状、重复与路径归属、总预算在产物内容读取前预检。拒绝已知符号链接的发布目录或非普通文件；使用 held reader 核对精确长度和 SHA-256。可选 `--expect-sha256 HASH` 固定原始清单，`--byte-limit N` 为两份产物的总读取字节预算（省略时维持原大型工程行为，整数溢出仍拒绝）；报告 `manifest_sha256`、`manifest_preflight`、`artifact_checks_started`。移动旧交付清单不会自动重新解释绝对/相对路径，请重新构建。父目录应由调用方控制；不是并发快照或全祖先无链接保证。`project build` 成功报告同样带 `success_count`、`artifact_count` 与 `delivery_audit`，清单与磁盘不一致不会冒充成功。
 
 ## 工作区快照、恢复与三方合并
 
@@ -188,3 +188,11 @@ vbuilder-cli project build P.vproject --job stage2 --continue-from stage1 --out 
 - 产出文件名以显式别名作为基名：上例得到 `prop_plate.glb`/`prop_plate.png`、`prop_alt.glb`/`prop_alt.png`、`prop_scene.glb`/`prop_scene.png`；`--gltf` 追加同名 `.gltf` 与 `.bin`，`--events` 追加同名 `.events.json`。未声明别名的源保持原词干命名（如 `prop.glb`）。
 - 校验错误：`sourceAliases` 非数组、行非对象、缺字段/未知字段/非字符串、未知角色、`source` 含 `..`/绝对路径/盘符或不是 `.vbuilder`/`.vb`、引用未声明源、别名格式非法，都返回 `E_MANIFEST`；别名大小写碰撞、同源别名数量不符、同源重复声明缺少别名（默认拒绝）返回 `E_SOURCE_CONFLICT`。别名与其他源输出或纹理目标重名仍由统一计划返回 `E_OUTPUT_CONFLICT`；任何冲突都在 status/check/build/dry-run 写入前发现，不会静默覆盖。
 - 同一文件声明多次时，`assetLinks`、`activeScene`、`defaultAsset` 仍按源路径引用；`status.activeAlias` 报告活动入口绑定的别名（若声明了别名），`sources[]` 与 `plan.inputs[]` 同时带 `source`/`path`、`role`、`alias`，`plan.outputs[]` 与交付 `artifacts[]` 带 `source`、`role`、`alias`、`leaf`。`status`、`check`、`build --dry-run` 与正式 `build` 共用同一 `vbuilder.project.plan/1`，`plan.sha256` 稳定包含别名身份；`--only REL` 可按源路径或显式别名选择单个声明。只读查询与检查不会改写清单或源脚本，构建只写输出目录。
+
+### 2027-01-01 · 项目交付路径与字节定向验收（macOS arm64）
+
+```powershell
+pwsh -NoProfile -File scripts/test-project-delivery-custody.ps1 -Binary build/bin/vbuilder-cli
+```
+
+官方 Wang 1.1.0，锁定依赖不变；最终所有权检查 11,170 函数 / 557 模块、0 诊断；一次 hosted CWANG=1 native CLI 构建，plugins off（26,754,024 bytes，SHA-256 `f26eb6f998c0b51e3c3f6e45a5b1cd892c929b3d9ebc599ebf562c0062c0d493`）。真实 `project build --no-render --gltf` 产生 ` lead.glb`、` lead.gltf`、`~20lead.gltf.bin` 三种产物（保留旧的前导空格与 BIN 编码命名）；内部交付审计及独立两份字节/散列核对成功。纠正夹具对 BIN 命名的错误预期后，用原二进制完成 17/17 项断言：固定原始清单散列与精确 6,764 字节预算、预算/散列/伪造同散列外部路径/非法版本/重复项预检拒绝（未启动产物检查），外部自有哨兵不变，同长度篡改、缺失版本产物、符号链接版本目录以及只读快照。八条 stderr 是预期拒绝诊断。成功 JSON 发出后，PowerShell 包装器仍保留最后一个预期失败命令的退出码；测试末尾显式成功退出修正这一包装问题；独立无产品执行的 PowerShell 小夹具证实正常收尾 exit 0、异常收尾 exit 1，未重跑已通过的产品检查。初次 strict 仅因错误回执助手返回借用对象被拒，改为调用者返回自有对象后通过；没有另一次 native 构建。未验 Windows、CWANG=0 整套原生应用、GPU、全量套件或发布，不承诺并发文件系统快照。
