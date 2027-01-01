@@ -124,7 +124,11 @@ From a clean `VBUILDER_HOME` (or empty preferences directory):
 5. Press `Ctrl+Z` / `Ctrl+Shift+Z` (Blender preset; `Ctrl+Y` on the vbuilder preset)
    to undo/redo.
 6. Click **Save**; click **Open** and choose the same `.vproject` to reopen.
-7. Click header **Export GLB** for `<scene>.glb`; for an engine manifest use **Game** ->
+7. Click **Export GLB** in the header to save a static mesh as `<scene>.glb`.
+   If that file already exists and the project specifies a binding or the scene has a
+   `<scene>.binding.json` or `<scene>.parts.json` companion, the editor preserves the
+   existing GLB and writes `<scene>.static.glb`. Repeat exports update the static copy.
+   The footer shows the destination. For an engine manifest, use **Game** ->
    **Export + manifest** (`<scene>.blackengine.glb` + `<scene>.blackengine.glb.asset.json`).
 
 ## Observed UX gaps and limits
@@ -136,7 +140,7 @@ Recorded by the script in the JSON report and verified against the current build
 | `undiscoverable` | first-run onboarding | An empty profile starts in `zh-CN`; English is only reachable through the unlabeled `<`/`>` arrow next to Language (or cycling with Tab), and the English labels appear only after switching. |
 | `blocker` | automated native onboarding capture | `GuiApp` opens the first-run Preferences dialog only when `capture == ""`. A capture run in an empty profile skips onboarding unless `--preferences` is passed, so the capture without the flag reports `preferences=false`. |
 | `misclick` | header action bar | At 1280x840, New/Open/Save/Export GLB are 6-9 px apart (`New 970..1022`, `Open 1028..1088`, `Save 1094..1154`, `Export GLB 1163..1266`); rapid clicks near Save or Export GLB can hit the neighbor, and success is reported only in the footer status. |
-| `undiscoverable` | export destinations | Header **Export GLB** writes only `<scene>.glb`; the Game tab **Export + manifest** writes `<scene>.blackengine.glb` plus `<scene>.blackengine.glb.asset.json`. The two destinations are not explained side by side. |
+| `undiscoverable` | export destinations | Header **Export GLB** writes `<scene>.glb` or `<scene>.static.glb`. The Game tab **Export + manifest** writes `<scene>.blackengine.glb` plus `<scene>.blackengine.glb.asset.json`. The two destinations are not explained side by side. |
 
 Honest limits:
 
