@@ -164,6 +164,23 @@ macOS arm64 上，在仓库根运行以下命令。需要可用的 `vbuilder-cli
 
 `-WindowFrames N` 另起一次原生窗口验证，沿渲染得到的可见三角形反算抓点。至少两帧可确认抓取后产生形变，第三帧起释放。`-Play` 单独打开循环演示，拖动运动中的织物，空格暂停或恢复角色运动，Esc 退出。暂停期间仍可测试拉扯与回弹。交互运行不计入自动验收。
 
+## 对照原图复拍脸型
+
+[头像机位](portrait-views.txt) 先拍侧头倾听、同角度全身、回正和转面，再去发查看下颌曲线，最后按动作名拍十二种表情。核对眼距前要先回正。正侧面要看鼻尖到下巴的连续弧线、耳朵与颞部的接点、下颌和领口之间的空隙。
+
+在导出目录用同名的 `.vbuilder`、`.binding.json`、`.actions.json` 复拍。相机行在原来的 12 列后可以追加采样格数，也可以追加 `|格数|动作名|秒`。静态行使用绑定前的原始模型。动作行的 `views.json` 会记录剪辑名与时刻，文件头记录源、绑定与动作库的 SHA-256。采样格数取 1 至 4，遮罩模式只用 1。
+
+```powershell
+$old = $env:CWANG
+try {
+    $env:CWANG = & ./scripts/wang-mode.ps1 -Profile Application
+    & $w check scripts/DetailViews.wang && & $w build-bin scripts/DetailViews.wang --backend native --no-plugins -o "$out-camera"
+    if ($LASTEXITCODE) { throw 'Camera build failed' }
+    & "$out-camera/$exe" "$out/patrol.vbuilder" "$src/portrait-views.txt" "$out/portraits"
+    if ($LASTEXITCODE) { throw 'Portrait capture failed' }
+} finally { $env:CWANG = $old }
+```
+
 ## 头颈和袜筒的调整
 
 脸部截面在鼻根和眼窝附近加密。微笑和眨眼共用 `eye_*` 开眼轮廓，左右眼分别布置高光。改眼形后复拍 45°、60°、65° 和正侧面，检查上睑是否贴合眼白、远眼是否越过脸颊轮廓。口形用 `mouth_*` 在头部原位编辑，收纳偏移保留在各表情的 `part` 上。颈部用 28 圈截面从肩部延伸到下颌，140.8 至 146.65 cm 在颈骨与头骨间过渡。三套衣装共用立领截面，领口向前倾 6.5°，滚边和立领从胸骨过渡到颈骨。两侧耳垫沿耳杯轴线放样，单侧向外打开 58°，耳机跟随胸骨。检查 `listen` 时要同时看下巴、领口后沿和耳机。
