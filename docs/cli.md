@@ -631,6 +631,8 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ### Code Mode
 
+For large scenes, use `vb.scene_state({path:input.path,compact:true,limit:32})` inside the program. Request another page with `offset` and `expect_sha256`.
+
 ```text
 vbuilder-cli code search [QUERY] [--limit N] [--offset N] --json
 vbuilder-cli code search --name TOOL --json

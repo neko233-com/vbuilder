@@ -28,6 +28,8 @@ Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `notificati
 
 ### `code_search` and `code_execute`
 
+Use `vb.scene_state({path:input.path,compact:true,limit:32})` inside a program to page through a large script. The direct `scene_state` tool retains the full outline.
+
 Start `vbuilder-cli mcp --code-mode` to expose just these two tools. Direct tool calls and plugin contributions are unavailable on that connection. The regular server supports both tools alongside the standard catalog.
 
 ```json

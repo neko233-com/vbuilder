@@ -27,6 +27,17 @@ The bracket has one part. To repeat this check over several files in one request
 }
 ```
 
+For large scripts, page the declarations in source order. Filters run before the page is built. Use `part` for an exact match or `query` for a case-insensitive substring. A compact result omits expressions, variable values and checks. Each row reports the declared name, one-based physical line and pipeline stage count. This indexes explicit part declarations without evaluating geometry. Use `vb.verify` to check the evaluated scene.
+
+```json
+{
+  "code": "return vb.scene_state({path:input.path,compact:true,query:input.query,limit:32});",
+  "input": {"path":"examples/bracket.vbuilder","query":"base"}
+}
+```
+
+`total` counts all declared parts and `matches` counts filtered parts. When `next` is present pass its value as `offset` and the returned `sha256` as `expect_sha256` to read the next page. A changed source returns `E_CONFLICT`. Restart from the first page after inspecting the change. The default page size is 256 and the maximum is 4,096 entries. The per-value budget applies to the resulting page.
+
 For animation, `vb.motion_compose({project:input.project,list:true})` returns the resolved `clips`. Preview an inline [performance](spec.md#project-actions-and-layered-performances) with `vb.motion_compose({project:input.project,recipe:input.recipe})`. Omit `out`. Return the track and key counts if the client only needs to decide whether to bake.
 
 The [Wanxi program](../examples/code/wanxi.vbcode) filters expressions and checks that each layer uses a project clip. It returns counts and a digest of the baked curves. Build [Wanxi](../examples/characters/wanxi/README.md) and set `$out` to its output directory. The program shares one loaded rig and action library across both calls. A change to the source project or library between calls invalidates that snapshot.

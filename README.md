@@ -15,6 +15,7 @@ Extract [BlackEngine-PBR materials](docs/delivery.md#blackengine-材质交接) f
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
 Start [Code Mode](docs/agent.md#code-mode) with `vbuilder-cli mcp --code-mode` to inspect several models or preview an animation in one request and return only the fields you need.
+Use `compact:true` in `vb.scene_state` to page through large part inventories.
 Try [the lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
 
 ## Noon · Keeper of Meridian Court

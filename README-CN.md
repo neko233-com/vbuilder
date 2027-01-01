@@ -15,6 +15,7 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
 运行 `vbuilder-cli mcp --code-mode` 启用 [Code Mode](docs/agent.md#code-mode)。Agent 可在一次请求中批量检查模型或预演动作合成，只取回需要的字段。修改 `.vbuilder` 源文件时先预演，再用返回的令牌提交。
+大型场景可给 `vb.scene_state` 传入 `compact:true`，按部件名筛选并分页读取。
 
 参考[风格化游戏角色的制作顺序](docs/production.md#风格化游戏角色的制作顺序)安排建模、绑定和引擎验收。[口型示例](docs/lipsync.md)演示如何把音素时间表合到行走动作中，并将下唇形态键导入 Blender。
 
