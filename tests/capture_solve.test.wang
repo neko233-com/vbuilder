@@ -1,0 +1,223 @@
+import "../src/Anim.wang" as Anim;
+import "../src/CaptureSolve.wang" as Capture;
+import "../src/Core.wang" as V;
+import "../src/EditJson.wang" as J;
+import "../src/Rig.wang" as Rig;
+import "../src/Timeline.wang" as Tl;
+
+fn main() {}
+
+// Independently sample bone heads from the actual FK player. The last head
+// landmark is the transformed end of the head bone. All inputs are metres.
+fn roles() -> List<string> {
+    return ["hips","spine","neck","head","head",
+        "left_upper_leg","left_lower_leg","left_foot","right_upper_leg","right_lower_leg","right_foot",
+        "left_upper_arm","left_lower_arm","left_hand","right_upper_arm","right_lower_arm","right_hand"];
+}
+fn position(sample:Anim.Sampler,id:int32) -> V.V3 {
+    const m=sample.worlds.Get(id).m;
+    return V.v3(m.Get(12),m.Get(13),m.Get(14));
+}
+fn landmark(sample:Anim.Sampler,r:Rig.Rig,name:string,index:int32) -> V.V3 {
+    const id=r.index_of(name);
+    if (index!=4) { return position(sample,id); }
+    return Rig.mat_apply(sample.skin.Get(id).m,r.bones.Get(id).tail);
+}
+fn observation(r:Rig.Rig,c:Anim.Clip,frames:int32) -> json {
+    const names=["root","spine","centerShoulder","centerHead","topHead",
+        "leftHip","leftKnee","leftAnkle","rightHip","rightKnee","rightAnkle",
+        "leftShoulder","leftElbow","leftWrist","rightShoulder","rightElbow","rightWrist"];
+    const targets=roles(); const sample=Anim.sampler(r,c);
+    const rows=Json.Array();
+    for f in 0..frames+1 {
+        var phase=0.0; if (frames>0) { phase=f as float64/frames as float64; }
+        sample.tick_phase(r,c,phase);
+        const joints=Json.Object();
+        for i in 0..targets.Len() {
+            const p=landmark(sample,r,targets.Get(i),i);
+            Json.Set(joints,names.Get(i),J.xyz(V.vMul(p,0.01)));
+        }
+        const row=Json.Object();
+        Json.Set(row,"frame",J.idx(f)); Json.Set(row,"joints",joints); Json.Push(rows,row);
+    }
+    const out=Json.Parse(r#"{"capture":{"schema":"vbuilder.body-capture/1","space":"world-z-up-m","dimension":3,"fps":30}}"#);
+    Json.Set(out,"capture.frames",rows);
+    return out;
+}
+fn compiled(r:Rig.Rig,doc:json) -> Tl.Sequence {
+    if (!J.flag(doc,"ok")) { Io.Println(Json.Stringify(doc)); Assert(false); }
+    const seq=Tl.compile(Json.Stringify(Json.Get(doc,"timeline")),r);
+    if (!seq.ok) { Io.Println(seq.error); Assert(false); }
+    return seq;
+}
+fn round_trip(r:Rig.Rig,clip:Anim.Clip,count:int32) {
+    const c=Anim.retarget(clip,r);
+    const args=observation(r,c,count);
+    const result=Capture.solve(r,args); const take=compiled(r,result);
+    Assert(take.frames==count && take.tracks.Len()==13 && J.get_int(result,"samples",0)==count+1);
+    Assert(Math.Abs(Json.AsF64(Json.Get(result,"scale"))-100)<1e-6);
+    const reference=Anim.sampler(r,c); const replay=Anim.sampler(r,take.clip);
+    const labels=roles(); var peak=0.0; var length=0.0;
+    reference.tick_phase(r,c,0);
+    const first=V.vSub(position(reference,0),r.bones.Get(0).head);
+    for f in 0..count+1 {
+        const phase=f as float64/count as float64;
+        reference.tick_phase(r,c,phase); replay.tick(r,take.clip,Tl.seconds_at(f,Tl.rate_of(take)));
+        for i in 0..labels.Len() {
+            const expected=V.vSub(landmark(reference,r,labels.Get(i),i),first);
+            const actual=landmark(replay,r,labels.Get(i),i);
+            peak=Math.Max(peak,V.vLen(V.vSub(actual,expected)));
+        }
+        for i in 1..r.count() {
+            const p=r.bones.Get(i).parent;
+            const span=V.vLen(V.vSub(position(replay,i),position(replay,p)));
+            length=Math.Max(length,Math.Abs(span-V.vLen(replay.offsets.Get(i))));
+        }
+    }
+    Io.Println(clip.name+" "+ToString(count+1)+" poses, max joint error (cm) "+ToString(peak)+", bone drift (cm) "+ToString(length));
+    Assert(peak<1e-5 && length<1e-8);
+}
+
+@Test fn run_jump_crouch_and_turn_reconstruct_from_3d_positions() {
+    const r=Rig.humanoid(170);
+    round_trip(r,Anim.clip_run(),20);
+    round_trip(r,Anim.clip_jump(),27);
+    round_trip(r,Anim.clip_crouch(),36);
+    round_trip(r,Anim.clip_turn_left(),21);
+}
+
+fn move() -> json {
+    const r=Rig.humanoid(170);
+    const c=Anim.blank_clip("travel",1,false);
+    const hips=c.new_track("hips");
+    hips.append(Anim.key(0,0,0,0,0,0,0));
+    hips.append(Anim.key(1,0,0,0,20,-10,30));
+    return observation(r,c,4);
+}
+
+@Test fn missing_and_uncertain_samples_are_interpolated_before_fk() {
+    const r=Rig.humanoid(170); const args=move();
+    Json.Set(args,"capture.frames[1].confidence",Json.FromF64(0.1));
+    Json.Set(args,"capture.frames[2].joints.leftKnee",Json.Parse("[20,22,33,0.1]"));
+    Json.Set(args,"capture.frames[3].joints",Json.Object());
+    Json.Set(args,"capture.frames[3].dimension",J.idx(2));
+    Json.Set(args,"max_gap",J.idx(3));
+    const original=Json.Stringify(args); const result=Capture.solve(r,args);
+    const take=compiled(r,result); Assert(Json.Stringify(args)==original);
+    Assert(J.get_int(result,"filled",0)==35 && J.get_int(result,"rejected",0)==18);
+    const knee=Anim.sample(take.clip,"left_upper_leg",take.clip.duration/2);
+    Assert(Math.Abs(knee.rx)+Math.Abs(knee.ry)<1e-6);
+    const mid=Anim.sample(take.clip,"hips",take.clip.duration*0.75);
+    Assert(Math.Abs(mid.tx-15)<1e-5 && Math.Abs(mid.tz-22.5)<1e-5);
+    Json.Set(args,"max_gap",J.idx(2));
+    const failed=Capture.solve(r,args);
+    Assert(!J.flag(failed,"ok") && J.text(failed,"error").Contains("leftKnee") && !Json.Has(failed,"timeline"));
+}
+
+@Test fn root_policy_scale_and_centered_filter() {
+    const r=Rig.humanoid(170); const args=move();
+    Json.Set(args,"capture.frames[2].joints.root[0]",Json.FromF64(0.2));
+    Json.Set(args,"smooth",J.idx(1)); Json.Set(args,"scale",J.idx(200));
+    Json.Set(args,"capture.fps",Json.Parse("[30000,1001]"));
+    const a=compiled(r,Capture.solve(r,args));
+    Assert(a.clip.fps_num==30000 && a.clip.fps_den==1001);
+    const mid=Anim.sample(a.clip,"hips",a.clip.duration/2);
+    Assert(Math.Abs(mid.tx-30)<1e-6);
+    Json.Set(args,"root",Json.FromString("vertical"));
+    const b=compiled(r,Capture.solve(r,args)); const end=Anim.sample(b.clip,"hips",b.clip.duration);
+    Assert(end.tx==0 && end.ty==0 && Math.Abs(end.tz-60)<1e-6);
+    Json.Set(args,"root",Json.FromString("lock"));
+    const c=compiled(r,Capture.solve(r,args)); Assert(Anim.sample(c.clip,"hips",c.clip.duration).tz==0);
+    Json.Set(args,"root",Json.FromString("source"));
+    Json.Set(args,"capture.space",Json.FromString("root-z-up-m"));
+    const relative=Capture.solve(r,args); Assert(J.text(relative,"root")=="lock");
+    const d=compiled(r,relative); Assert(Anim.sample(d.clip,"hips",d.clip.duration).tx==0);
+}
+
+@Test fn still_sparse_frames_and_alternate_rig_names() {
+    const r=Rig.humanoid(170); const args=observation(r,Anim.rest_clip(r),0);
+    Json.Set(args,"name",Json.FromString("hold"));
+    r.bones.Get(0).name="mixamorig:Hips"; r.bones.Get(13).name="thigh.L";
+    const hold=compiled(r,Capture.solve(r,args));
+    Assert(hold.frames==1 && hold.clip.name=="custom_hold");
+    const sparse=move(); const data=Json.Get(sparse,"capture.frames");
+    const rows=Json.Array(); Json.Push(rows,J.row(data,0)); Json.Push(rows,J.row(data,4));
+    Json.Set(sparse,"capture.frames",rows);
+    const out=Capture.solve(r,sparse); const sequence=compiled(r,out);
+    Assert(J.get_int(out,"filled",0)==51 && sequence.frames==4);
+}
+
+@Test fn camera_handedness_is_calibrated_from_the_target_bind() {
+    const source=Rig.humanoid(170); const target=Rig.humanoid(170);
+    for i in 0..source.count() {
+        const b=source.bones.Get(i);
+        b.head.set(-b.head.x,b.head.y,b.head.z); b.tail.set(-b.tail.x,b.tail.y,b.tail.z);
+    }
+    const args=observation(source,Anim.rest_clip(source),0);
+    Json.Set(args,"capture.space",Json.FromString("root-z-up-m"));
+    Json.Set(args,"capture.provider",Json.FromString("apple-vision"));
+    const doc=Capture.solve(target,args); Assert(J.flag(doc,"camera_reflected_x"));
+    const hold=compiled(target,doc);
+    Assert(Math.Abs(Anim.sample(hold.clip,"hips",0).rz)<1e-6);
+    const direct=Capture.solve(source,args); Assert(!J.flag(direct,"camera_reflected_x"));
+    const natural=compiled(source,direct);
+    Assert(Math.Abs(Anim.sample(natural.clip,"hips",0).rz)<1e-6);
+}
+
+@Test fn missing_stride_and_smoothed_knees_do_not_bias_root_scale() {
+    const r=Rig.humanoid(170);
+    const args=observation(r,Anim.retarget(Anim.clip_run(),r),4);
+    const data=Json.Get(args,"capture.frames");
+    const rows=Json.Array(); Json.Push(rows,J.row(data,0)); Json.Push(rows,J.row(data,2));
+    Json.Set(args,"capture.frames",rows); Json.Set(args,"smooth",J.idx(1));
+    const solved=Capture.solve(r,args); Assert(J.flag(solved,"ok"));
+    Assert(Math.Abs(Json.AsF64(Json.Get(solved,"scale"))-100)<1e-6);
+}
+
+@Test fn helper_above_pelvis_carries_trajectory_and_never_stretches() {
+    const source=Rig.humanoid(170); const bones:List<Rig.Bone> = List.New();
+    bones.Push(Rig.make_bone("root",-1,0,0,0,0,0,1));
+    for i in 0..source.count() {
+        const b=source.bones.Get(i);
+        bones.Push(Rig.make_bone(b.name,b.parent+1,b.head.x,b.head.y,b.head.z,b.tail.x,b.tail.y,b.tail.z));
+    }
+    const r=Rig.from_bones("custom",170,bones);
+    const args=move(); const take=compiled(r,Capture.solve(r,args));
+    const a=Anim.sample(take.clip,"root",take.clip.duration);
+    const b=Anim.sample(take.clip,"hips",take.clip.duration);
+    Assert(Math.Abs(a.tx-20)<1e-6 && Math.Abs(a.ty+10)<1e-6 && Math.Abs(a.tz-30)<1e-6);
+    Assert(b.tx==0 && b.ty==0 && b.tz==0);
+}
+
+@Test fn only_an_explicitly_skipped_ambiguous_frame_can_be_repaired() {
+    const r=Rig.humanoid(170);
+    const q=move();
+    Json.Set(q,"capture.frames[1].ambiguous",Json.FromBool(true));
+    Json.Set(q,"capture.frames[1].dimension",J.idx(0));
+    Json.Set(q,"capture.frames[1].bodies2D",J.idx(2));
+    Json.Set(q,"capture.frames[1].bodies3D",J.idx(1));
+    Assert(!J.flag(Capture.solve(r,q),"ok"));
+    Json.Set(q,"capture.frames[1].joints",Json.Object());
+    const repaired=Capture.solve(r,q);
+    Assert(J.flag(repaired,"ok") && J.get_int(repaired,"filled",0)==17);
+    Json.Set(q,"max_gap",J.idx(0));
+    Assert(!J.flag(Capture.solve(r,q),"ok"));
+    Json.Set(q,"max_gap",J.idx(1));
+    Json.Set(q,"capture.frames[1].bodies2D",J.idx(1));
+    Assert(!J.flag(Capture.solve(r,q),"ok"));
+}
+
+@Test fn malformed_ambiguous_or_incomplete_input_fails_closed() {
+    const r=Rig.humanoid(170);
+    for item in ["path","code","scale","smooth","confidence","max_gap","root","name","capture.schema",
+        "capture.dimension","capture.space","capture.fps","capture.frames[1].frame","capture.frames[0].joints.root"] {
+        const args=move(); Json.Set(args,item,Json.FromString("INVALID!"));
+        const out=Capture.solve(r,args); Assert(!J.flag(out,"ok") && !Json.Has(out,"timeline"));
+    }
+    const a=move(); Json.Set(a,"capture.frames[0].bodies3D",J.idx(2));
+    Assert(!J.flag(Capture.solve(r,a),"ok"));
+    const b=move(); Json.Set(b,"capture.frames[2].joints.rightWrist",Json.Get(b,"capture.frames[2].joints.rightElbow"));
+    Assert(!J.flag(Capture.solve(r,b),"ok"));
+    const c=move(); Json.Set(c,"capture.ok",Json.FromBool(false)); Assert(!J.flag(Capture.solve(r,c),"ok"));
+    r.bones.Get(2).name="unmapped"; Assert(!J.flag(Capture.solve(r,move()),"ok"));
+}

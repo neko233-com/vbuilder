@@ -1,0 +1,206 @@
+// Fit observed directions to the target rest skeleton. Translation is confined
+// to the root track, so all target limb lengths are invariant even if the
+// source is a different size or has jitter in depth.
+import "Rig.wang" as Rig;
+import "Core.wang" as V;
+import "Anim.wang" as Anim;
+import "MotionMap.wang" as Maps;
+import "PoseMath.wang" as Pose;
+import "BlendRig.wang" as Basis;
+import "CaptureJointStream.wang" as Input;
+
+// Slots 0..16 follow Input.names(). The unobserved chest has its own slot.
+const HIPS:int32=0;
+const SPINE:int32=1;
+const NECK:int32=2;
+const HEAD:int32=3;
+const TOP:int32=4;
+const CHEST:int32=17;
+
+fn zero() -> V.V3 { return V.v3(0,0,0); }
+
+fn ancestor(r:Rig.Rig,id:int32,other:int32) -> bool {
+    var p=r.bones.Get(id).parent;
+    while (p>=0) {
+        if (p==other) { return true; }
+        p=r.bones.Get(p).parent;
+    }
+    return false;
+}
+
+// The side axis is directly measured from pairs of hip or shoulder joints.
+// Orthogonalize the upward hint so tilted and non-T-pose binds are valid.
+fn basis(across:V.V3,up:V.V3,out:Rig.Matrix) -> bool {
+    const x=V.vNorm(across);
+    const normal=V.vCross(V.vNorm(up),x);
+    if (V.vLen(normal)<1e-5) { return false; }
+    const y=V.vNorm(normal); const z=V.vCross(x,y);
+    out.set_rigid(x.x,x.y,x.z,y.x,y.y,y.z,z.x,z.y,z.z,0,0,0);
+    return true;
+}
+
+fn to_parent(m:List<float64>,v:V.V3) -> V.V3 {
+    return V.v3(m.Get(0)*v.x+m.Get(1)*v.y+m.Get(2)*v.z,
+        m.Get(4)*v.x+m.Get(5)*v.y+m.Get(6)*v.z,
+        m.Get(8)*v.x+m.Get(9)*v.y+m.Get(10)*v.z);
+}
+
+// An observation constrains swing but cannot measure axial twist. Transport
+// the previous local frame by the shortest swing, including straight limbs.
+// This avoids guessing a new roll from noisy elbow/knee planes each frame.
+fn swing(src:V.V3,dst:V.V3,out:Rig.Matrix) {
+    const a=V.vNorm(src); const b=V.vNorm(dst);
+    var axis=V.vCross(a,b); var w=1.0+V.vDot(a,b);
+    if (w<1e-12) {
+        w=0;
+        axis=V.vCross(a,V.v3(1,0,0));
+        if (V.vLen(axis)<0.1) { axis=V.vCross(a,V.v3(0,1,0)); }
+    }
+    const rotation=Basis.xf_from_quat(w,axis.x,axis.y,axis.z);
+    const m=rotation.xf;
+    out.set_rigid(m.x.x,m.x.y,m.x.z,m.y.x,m.y.y,m.y.z,m.z.x,m.z.y,m.z.z,0,0,0);
+}
+
+pub class Fit {
+    tracks:List<Anim.Track>; angles:List<V.V3>; rest:List<V.V3>;
+    world:List<Rig.Matrix>; local:List<Rig.Matrix>;
+    pelvis:Rig.Matrix; ribcage:Rig.Matrix; torso:Rig.Matrix;
+    axes:Rig.Matrix; delta:Rig.Matrix; temp:Rig.Matrix;
+    leg_length:float64; shoulder_hint:V.V3; motion_root:int32; reflect_camera:bool;
+
+    fn offset(a:int32,b:int32) -> V.V3 { return V.vSub(self.rest.Get(b),self.rest.Get(a)); }
+
+    pub fn bind(r:Rig.Rig) -> string {
+        const roles=["hips","spine","neck","head","head",
+            "left_upper_leg","left_lower_leg","left_foot","right_upper_leg","right_lower_leg","right_foot",
+            "left_upper_arm","left_lower_arm","left_hand","right_upper_arm","right_lower_arm","right_hand","chest"];
+        const parents=[-1,HIPS,CHEST,NECK,HEAD,HIPS,5,6,HIPS,8,9,CHEST,11,12,CHEST,14,15,SPINE];
+        const aliases:List<string> = List.New(); const ids:List<int32> = List.New();
+        for i in 0..r.count() {
+            const b=r.bones.Get(i);
+            if (b.parent>=i || b.parent < -1 || b.name=="") { return "invalid skeleton hierarchy"; }
+            aliases.Push(Maps.anatomy(b.name));
+        }
+        for j in 0..roles.Len() {
+            const role=roles.Get(j);
+            var id=r.index_of(role);
+            if (id<0) {
+                for i in 0..aliases.Len() {
+                    if (aliases.Get(i)!=role) { continue; }
+                    // Prefer the deepest matched link in numbered spine chains
+                    // and imports that have a root above the actual pelvis.
+                    if (id>=0 && !ancestor(r,i,id)) { return "ambiguous bone for "+role; }
+                    id=i;
+                }
+            }
+            if (id<0) { return "missing humanoid bone "+role; }
+            const bone=r.bones.Get(id); ids.Push(id);
+            if (j==TOP) { self.rest.Push(V.vMul(bone.tail,1)); }
+            else { self.rest.Push(V.vMul(bone.head,1)); }
+            self.tracks.Push(Anim.track(bone.name)); self.angles.Push(zero());
+            self.world.Push(Rig.matrix()); self.local.Push(Rig.matrix());
+        }
+        for j in 1..roles.Len() {
+            const p=parents.Get(j);
+            if (j!=TOP && !ancestor(r,ids.Get(j),ids.Get(p))) { return "invalid parent chain for "+roles.Get(j); }
+            if (V.vLen(self.offset(p,j))<1e-8) { return "collapsed target joint "+roles.Get(j); }
+        }
+        var origin=ids.Get(HIPS);
+        while (r.bones.Get(origin).parent>=0) { origin=r.bones.Get(origin).parent; }
+        if (origin!=ids.Get(HIPS)) {
+            self.motion_root=self.tracks.Len();
+            self.tracks.Push(Anim.track(r.bones.Get(origin).name));
+        }
+        const identity=Rig.mat_identity();
+        if (!basis(self.offset(8,5),self.offset(HIPS,SPINE),self.axes)) { return "degenerate hip span"; }
+        self.pelvis.relative(self.axes.m,identity);
+        // Vision uses anatomical left +X and camera-facing -Y. Some legacy
+        // humanoids bind left on -X while the feet still face -Y. Detect that
+        // handedness from the bind, never from an actor's current facing.
+        const l=r.bones.Get(ids.Get(7)); const h=r.bones.Get(ids.Get(10));
+        const forward=V.vAdd(V.vSub(l.tail,l.head),V.vSub(h.tail,h.head));
+        const front=V.vCross(self.offset(8,5),self.offset(HIPS,SPINE));
+        self.reflect_camera=V.vDot(V.vNorm(front),V.vNorm(forward)) < -0.1;
+        const shoulder=self.offset(14,11); const up=self.offset(SPINE,NECK);
+        if (!basis(shoulder,up,self.axes)) { return "degenerate shoulder span"; }
+        self.torso.relative(self.axes.m,identity);
+        const hint=V.vLerp(self.offset(11,NECK),self.offset(14,NECK),0.5);
+        self.shoulder_hint.set(hint.x,hint.y,hint.z);
+        if (basis(shoulder,hint,self.axes)) { self.ribcage.relative(self.axes.m,identity); }
+        self.leg_length=V.vLen(self.offset(5,6))+V.vLen(self.offset(6,7))
+            +V.vLen(self.offset(8,9))+V.vLen(self.offset(9,10));
+        return "";
+    }
+
+    fn key(j:int32,translation:V.V3) {
+        const a=self.angles.Get(j);
+        Pose.euler(self.local.Get(j).m,a);
+        self.tracks.Get(j).append(Anim.key(0,a.x,a.y,a.z,translation.x,translation.y,translation.z));
+    }
+    fn aim(j:int32,parent:int32,child:int32,direction:V.V3) -> bool {
+        if (V.vLen(direction)<1e-8) { return false; }
+        const base=self.world.Get(parent); const current=self.local.Get(j);
+        const previous=Rig.mat_apply_dir(current.m,self.offset(j,child));
+        swing(previous,to_parent(base.m,direction),self.delta);
+        self.temp.product(self.delta.m,current.m);
+        current.copy(self.temp.m);
+        self.world.Get(j).product(base.m,current.m);
+        self.key(j,zero());
+        return true;
+    }
+    // When neck and shoulder midpoint are distinct, their offset measures
+    // chest pitch independently. A coincident midpoint (common in detectors)
+    // leaves only the longer spine-to-neck vector as a stable vertical hint.
+    fn trunk(s:Input.Stream,f:int32) -> string {
+        const across=s.direction(f,14,11); const axis=s.direction(f,SPINE,NECK);
+        const hint=V.vLerp(s.direction(f,11,NECK),s.direction(f,14,NECK),0.5);
+        const reliable=V.vLen(hint)>V.vLen(axis)*0.06 && V.vLen(self.shoulder_hint)>V.vLen(self.offset(SPINE,NECK))*0.06
+            && V.vDot(V.vNorm(hint),V.vNorm(axis))>0.7
+            && V.vDot(V.vNorm(self.shoulder_hint),V.vNorm(self.offset(SPINE,NECK)))>0.7;
+        const chest=self.world.Get(CHEST);
+        if (reliable && basis(across,hint,self.axes)) {
+            chest.product(self.axes.m,self.ribcage.m);
+        } else {
+            if (!basis(across,axis,self.axes)) { return "degenerate shoulder span"; }
+            chest.product(self.axes.m,self.torso.m);
+        }
+        // On the observed torso ray find the point where the rigid upper
+        // offset leaves exactly the target's lower spine length.
+        const dir=V.vNorm(axis); const upper=Rig.mat_apply_dir(chest.m,self.offset(CHEST,NECK));
+        const lower=V.vLen(self.offset(SPINE,CHEST)); const d=V.vDot(upper,dir);
+        const span=d+Math.Sqrt(Math.Max(0,lower*lower-V.vDot(upper,upper)+d*d));
+        if (!self.aim(SPINE,HIPS,CHEST,V.vSub(V.vMul(dir,span),upper))) { return "collapsed spine"; }
+        self.local.Get(CHEST).relative(self.world.Get(SPINE).m,chest.m);
+        self.key(CHEST,zero());
+        if (!self.aim(NECK,CHEST,HEAD,s.direction(f,NECK,HEAD)) ||
+            !self.aim(HEAD,NECK,TOP,s.direction(f,HEAD,TOP))) { return "collapsed neck or head"; }
+        return "";
+    }
+
+    pub fn frame(s:Input.Stream,f:int32,translation:V.V3) -> string {
+        if (!basis(s.direction(f,8,5),s.direction(f,HIPS,SPINE),self.axes)) { return "degenerate hip span"; }
+        self.world.Get(HIPS).product(self.axes.m,self.pelvis.m);
+        self.local.Get(HIPS).copy(self.world.Get(HIPS).m);
+        if (self.motion_root==HIPS) { self.key(HIPS,translation); }
+        else {
+            self.key(HIPS,zero());
+            self.tracks.Get(self.motion_root).append(Anim.key(0,0,0,0,translation.x,translation.y,translation.z));
+        }
+        const issue=self.trunk(s,f); if (issue!="") { return issue; }
+        for i in 0..4 {
+            const start=5+3*i; var parent=HIPS; if (i>=2) { parent=CHEST; }
+            for k in 0..2 {
+                const j=start+k;
+                if (!self.aim(j,parent,j+1,s.direction(f,j,j+1))) { return "collapsed segment "+self.tracks.Get(j).bone; }
+                parent=j;
+            }
+        }
+        return "";
+    }
+}
+
+pub fn create() -> Fit {
+    return new Fit {tracks:List.New(),angles:List.New(),rest:List.New(),world:List.New(),local:List.New(),
+        pelvis:Rig.matrix(),ribcage:Rig.matrix(),torso:Rig.matrix(),axes:Rig.matrix(),delta:Rig.matrix(),temp:Rig.matrix(),
+        leg_length:0,shoulder_hint:zero(),motion_root:HIPS,reflect_camera:false};
+}

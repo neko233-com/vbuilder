@@ -1,0 +1,155 @@
+// Synchronous, local Apple Vision bridge. Wang 1.1.0 uses the full application's
+// CWANG=1 Ptr.Call* ABI. No delegate, camera, URL or Wang object crosses that ABI.
+import OperatingSystem;
+import "MediaHost.wang" as H;
+import "CaptureJointStream.wang" as Stream;
+import "EditJson.wang" as J;
+
+fn vision(name:string) -> ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/Vision.framework/Vision",name);
+}
+fn cg(name:string) -> ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",name);
+}
+pub fn available() -> bool {
+    if (OperatingSystem.platform()!="macos" && OperatingSystem.platform()!="darwin") { return false; }
+    if (Ptr.IsNull(vision("VNHumanBodyPose3DObservationJointNameRoot"))) { return false; }
+    return !Ptr.IsNull(H.klass("VNDetectHumanBodyPose3DRequest")) &&
+        !Ptr.IsNull(H.klass("VNDetectHumanBodyPoseRequest")) && !Ptr.IsNull(H.klass("VNImageRequestHandler")) &&
+        !Ptr.IsNull(cg("CGDataProviderCreateWithData")) && !Ptr.IsNull(cg("CGDataProviderRelease")) &&
+        !Ptr.IsNull(cg("CGColorSpaceCreateDeviceRGB")) && !Ptr.IsNull(cg("CGColorSpaceRelease")) &&
+        !Ptr.IsNull(cg("CGImageCreate")) && !Ptr.IsNull(cg("CGImageRelease"));
+}
+fn component(matrix:ptr,at:int32) -> float64 {
+    return Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(matrix,at)) as uint32) as float64;
+}
+
+// VNObservation.confidence is a float return. Read its real scalar ABI
+// via Foundation rather than interpreting a floating register as a pointer.
+fn confidence(subject:ptr,scratch:ptr) -> float64 {
+    const send=H.send(); const selector=H.sel("confidence");
+    const sig=Ptr.CallPtr(send,subject,H.sel("methodSignatureForSelector:"),selector);
+    if (Ptr.IsNull(sig) || Ptr.CallI64(send,sig,H.sel("methodReturnLength"))!=4) { return -1.0; }
+    const call=Ptr.CallPtr(send,H.klass("NSInvocation"),H.sel("invocationWithMethodSignature:"),sig);
+    if (Ptr.IsNull(call)) { return -1.0; }
+    Ptr.CallVoid(send,call,H.sel("setSelector:"),selector);
+    Ptr.CallVoid(send,call,H.sel("invokeWithTarget:"),subject);
+    Ptr.CallVoid(send,call,H.sel("getReturnValue:"),scratch);
+    return component(scratch,0);
+}
+
+// Vision writes a column-major simd_float4x4 through an out-parameter. Avoid
+// calling a SIMD struct-return selector through Wang's scalar calling ABI.
+// Subtract the pelvis in the same camera frame; no absolute trajectory or
+// calibrated body scale is inferred from a single RGB view.
+fn skeleton(subject:ptr,matrix:ptr,err:ptr,row:json) -> string {
+    const names=Stream.names();
+    const send=H.send(); const selector=H.sel("getCameraRelativePosition:forJointName:error:");
+    const joints=Json.Object();
+    var x0=0.0; var y0=0.0; var z0=0.0;
+    for i in 0..names.Len() {
+        const key=names.Get(i);
+        const joint=key.Substr(0,1).ToUpper()+key.Substr(1,key.Len()-1);
+        const symbol=vision("VNHumanBodyPose3DObservationJointName"+joint);
+        if (Ptr.IsNull(symbol) || Ptr.IsNull(Ptr.LoadPtr(symbol))) { return "missing Vision joint "+joint; }
+        // The OS implementation dereferences NSError** even on success.
+        Ptr.StoreI64(err,0);
+        if (Ptr.CallI32(send,subject,selector,matrix,Ptr.LoadPtr(symbol),err)%256==0 ||
+            !Ptr.IsNull(Ptr.LoadPtr(err))) { return "cannot read 3D joint "+joint; }
+        const x=component(matrix,48); const y=component(matrix,52); const z=component(matrix,56);
+        if (!(Math.Abs(x)<10000.0 && Math.Abs(y)<10000.0 && Math.Abs(z)<10000.0 &&
+            Math.Abs(component(matrix,60)-1.0)<0.0001)) { return "invalid Vision transform "+joint; }
+        if (i==0) { x0=x; y0=y; z0=z; }
+        const point=Json.Array();
+        Json.Push(point,Json.FromF64(x-x0)); Json.Push(point,Json.FromF64(z0-z)); Json.Push(point,Json.FromF64(y-y0));
+        Json.Set(joints,key,point);
+    }
+    var height="reference";
+    if (Ptr.CallI64(send,subject,H.sel("heightEstimation"))==1) { height="measured"; }
+    Json.Set(row,"heightEstimation",Json.FromString(height));
+    Json.Set(row,"joints",joints);
+    return "";
+}
+
+fn perform(handler:ptr,pose:ptr,pose2:ptr,buf:ptr,row:json) -> string {
+    if (Ptr.IsNull(handler) || Ptr.IsNull(pose) || Ptr.IsNull(pose2) || Ptr.IsNull(buf)) {
+        return "cannot create Vision body requests";
+    }
+    const send=H.send();
+    const requests=H.get(H.klass("NSMutableArray"),"array");
+    if (Ptr.IsNull(requests)) { return "cannot create Vision request array"; }
+    Ptr.CallVoid(send,requests,H.sel("addObject:"),pose);
+    Ptr.CallVoid(send,requests,H.sel("addObject:"),pose2);
+    const err=Ptr.Add(buf,64); Ptr.StoreI64(err,0);
+    if (Ptr.CallI32(send,handler,H.sel("performRequests:error:"),requests,err)%256==0 ||
+        !Ptr.IsNull(Ptr.LoadPtr(err))) {
+        if (!Ptr.IsNull(Ptr.LoadPtr(err))) {
+            const c=H.get(H.get(Ptr.LoadPtr(err),"localizedDescription"),"UTF8String");
+            if (!Ptr.IsNull(c)) { return "Vision body detection failed: "+Ptr.ReadCstr(c); }
+        }
+        return "Vision body detection failed";
+    }
+    const results=H.get(pose,"results");
+    const n=Ptr.CallI64(send,results,H.sel("count"));
+    const n2=Ptr.CallI64(send,H.get(pose2,"results"),H.sel("count"));
+    Json.Set(row,"bodies2D",Json.FromI64(n2)); Json.Set(row,"bodies3D",Json.FromI64(n));
+    // A single 3D result can still come from a multi-person image. Do not
+    // select firstObject or switch the tracked actor on an ambiguous frame.
+    if (n>1 || n2>1) {
+        Json.Set(row,"ambiguous",Json.FromBool(true));
+        Json.Set(row,"dimension",J.idx(0)); Json.Set(row,"joints",Json.Object());
+        return "";
+    }
+    const subject=H.get(results,"firstObject");
+    var score=0.0;
+    if (n==1) {
+        score=confidence(subject,buf);
+        if (!(score>=0.0 && score<=1.0)) { return "invalid Vision observation confidence"; }
+        Json.Set(row,"confidence",Json.FromF64(score));
+    }
+    if (score==0.0) {
+        var dim=0;
+        if (n2==1) { dim=2; }
+        Json.Set(row,"dimension",J.idx(dim)); Json.Set(row,"joints",Json.Object());
+        return "";
+    }
+    Json.Set(row,"dimension",J.idx(3));
+    return skeleton(subject,buf,err,row);
+}
+
+// Keep RGBA backing memory alive until the image, its handler and the
+// per-frame autorelease pool have all been released. Alpha is straight.
+fn inspect(image:ptr,row:json) -> string {
+    if (Ptr.IsNull(image)) { return "failed to create RGBA image"; }
+    const options=H.get(H.klass("NSDictionary"),"dictionary");
+    const handler=Ptr.CallPtr(H.send(),H.alloc("VNImageRequestHandler"),H.sel("initWithCGImage:options:"),image,options);
+    const pose=H.get(H.alloc("VNDetectHumanBodyPose3DRequest"),"init");
+    const pose2=H.get(H.alloc("VNDetectHumanBodyPoseRequest"),"init");
+    const buf=Ptr.Alloc(72);
+    const issue=perform(handler,pose,pose2,buf,row);
+    if (!Ptr.IsNull(buf)) { Ptr.Free(buf); }
+    H.release(pose2); H.release(pose); H.release(handler);
+    return issue;
+}
+
+pub fn frame(rgba:bytes,width:int32,height:int32,row:json) -> string {
+    if (width<1 || height<1 || width>16777216/height || rgba.Len()!=width*height*4) {
+        return "invalid RGBA body frame";
+    }
+    if (!available()) { return "body detection requires macOS 14 or later with Vision"; }
+    const p=H.copy_data(rgba);
+    if (Ptr.IsNull(p)) { return "cannot allocate Vision frame"; }
+    const pool=H.pool();
+    const rgb=Ptr.CallPtr(cg("CGColorSpaceCreateDeviceRGB"));
+    const provider=Ptr.CallPtr(cg("CGDataProviderCreateWithData"),Ptr.Null(),p,rgba.Len(),Ptr.Null());
+    var issue="failed to create RGB data provider";
+    if (!Ptr.IsNull(rgb) && !Ptr.IsNull(provider)) {
+        const image=Ptr.CallPtr(cg("CGImageCreate"),width,height,8,32,width*4,rgb,3,provider,Ptr.Null(),0,0);
+        issue=inspect(image,row);
+        if (!Ptr.IsNull(image)) { Ptr.CallVoid(cg("CGImageRelease"),image); }
+    }
+    if (!Ptr.IsNull(provider)) { Ptr.CallVoid(cg("CGDataProviderRelease"),provider); }
+    if (!Ptr.IsNull(rgb)) { Ptr.CallVoid(cg("CGColorSpaceRelease"),rgb); }
+    H.drain(pool); Ptr.Free(p);
+    return issue;
+}

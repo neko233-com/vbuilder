@@ -32,6 +32,8 @@ Use `vb.scene_state({path:input.path,compact:true,limit:32})` inside a program t
 
 Inside `code_execute`, use `vb.motion_compose` for project actions and retargeting, `vb.motion_sample` for pose checks and `vb.motion_edit` for ordered animation edits. The [bake workflow](agent.md#retarget-edit-and-bake-a-take) stages a new GLB or editable timeline with `vb.motion_bake`. A program can stage one bake or one source patch. Check the preview and repeat with the returned `commit_token` in `arguments.commit` to save. The three additional motion methods are discoverable through `code_search` and run only inside a program.
 
+`vb.body_capture` and `vb.motion_solve` are [Code Mode methods](agent.md#solve-body-motion-from-a-local-recording). They return data in memory and do not add top-level MCP tools.
+
 Start `vbuilder-cli mcp --code-mode` to expose just these two tools. Direct tool calls and plugin contributions are unavailable on that connection. The regular server supports both tools alongside the standard catalog.
 
 ```json

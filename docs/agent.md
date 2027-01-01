@@ -86,6 +86,37 @@ Inspect the `vbuilder.motion-bake/1` preview. Repeat the program with the same i
 
 One program stages at most one write, either `motion_bake` or `patch`. A failed assertion, changed input, stale dependency, linked destination or existing bake target prevents publication. Check `committed` and `receipt.sha256`. Keep a new destination for each take.
 
+### Solve body motion from a local recording
+
+[solve-body.vbcode](../examples/code/solve-body.vbcode) accepts a rigged project, bone names to inspect and either `media` or previously reviewed `capture` data. Supply one visible, upright person. The program solves an editable take and checks both endpoints against the same rig revision. It stages a file only when given a destination.
+
+```powershell
+$vb = './build/bin/vbuilder-cli'
+$media = @{paths=@('build/clip.webm'); fps=20; count=90; allowMissing=$true}
+$raw = & $vb code execute --code 'return vb.body_capture(input);' --input ($media | ConvertTo-Json -Compress) --json | ConvertFrom-Json
+if (!$raw.ok) { throw $raw.error }
+$raw.result.missing
+$request = @{
+    project='build/wanxi/patrol.vproject'
+    bones=@('hips','head','left_hand','right_foot')
+    capture=$raw.result
+    path='build/body_take.timeline.json'
+}
+$request | ConvertTo-Json -Depth 40 -Compress | Set-Content build/body-input.json -Encoding utf8NoBOM
+$plan = & $vb code execute examples/code/solve-body.vbcode --input-file build/body-input.json --json | ConvertFrom-Json
+$plan.result
+```
+
+Inspect missing frames, recovered poses, destination and digest. To create the file, repeat the program with the same saved input and `--commit $plan.commit_token`. Use a new `.glb` path to bake the skinned actor. Reusing numeric observations avoids decoding twice. Supply your own [3D joint observations](spec.md#body-capture) to skip the detector.
+
+`vb.body_capture` uses local Apple Vision on macOS arm64 14 or later. It reads ordered PNG files, one MP4 or one VP8 WebM supported by wang-av. Video `start` is a zero-based source index. `step` is the stride and `count` the sample count. Supply the output `fps` explicitly, for example 15 with a stride of 2 on a 30 fps source. Use up to 240 samples per call. The media path must name a regular local file without links. Split long media into shots. No upload, active camera or audio track is required.
+
+By default a missing or ambiguous 3D observation stops detection. With `allowMissing:true` those frames keep their index and empty joints. Check `missing` and each frame's `ambiguous` flag. A sequence with no reliable subject still fails. Keep cuts and changes of actor in separate takes.
+
+`vb.motion_solve` accepts `project`, `capture` and optional `name`, `project_revision` and `bank_sha256`. It rejects observations below `confidence` (default 0.3), fills gaps up to `max_gap` (default 3, maximum 30) and applies symmetric smoothing with `smooth` from 0 to 1. Interior gaps interpolate measured positions. Ends hold the nearest observation. Set `max_gap:0` for strict coverage. `filled` counts recovered joint samples. A missing body in one frame means 17 recovered joints.
+
+The default scale fits the target leg length. To override, give project units per metre as `scale`. World captures support `root:"source"` relative to the first sample, `"vertical"` for height only or `"lock"` to stay in place. Vision supplies root-relative coordinates and always uses `"lock"`. Check `camera_reflected_x` for a correction to the target's left/right convention. Inspect wrists, feet and axial twists manually because a single landmark does not measure their full orientation.
+
 ### Preview and commit one source edit
 
 Use a new copy for this exercise. The example reads the file digest and stages a change to the bracket width. The assertion checks the saved parameter before any edit.

@@ -18,6 +18,7 @@
 运行 `vbuilder-cli mcp --code-mode` 启用 [Code Mode](docs/agent.md#code-mode)。Agent 可在一次请求中批量检查模型或预演动作合成，只取回需要的字段。修改 `.vbuilder` 源文件时先预演，再用返回的令牌提交。
 大型场景可给 `vb.scene_state` 传入 `compact:true`，按部件名筛选并分页读取。
 [Code Mode](docs/agent.md#code-mode) 可按引导线生成可编辑发束，跨工程转移动作，逐帧检查骨骼姿态并预演导出。
+用 [Code Mode 解算人体动作](docs/agent.md#solve-body-motion-from-a-local-recording)，把三维关节数据转成可编辑时间轴。macOS 14 及以上还可从本地视频识别单人姿态。
 
 参考[风格化游戏角色的制作顺序](docs/production.md#风格化游戏角色的制作顺序)安排建模、绑定和引擎验收。[口型示例](docs/lipsync.md)演示如何把音素时间表合到行走动作中，并将下唇形态键导入 Blender。
 

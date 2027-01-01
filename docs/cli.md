@@ -658,6 +658,8 @@ For large scenes, use `vb.scene_state({path:input.path,compact:true,limit:32})` 
 
 Use `code search --name hair_generate` for editable guide groups. Add `stages:true` to the compact query to inspect the selected pipelines. [Motion programs](agent.md#retarget-edit-and-bake-a-take) can combine `vb.motion_sample`, `vb.motion_edit` and `vb.motion_bake`. Review the bake preview and repeat the request with `--commit TOKEN` to create a new GLB or timeline.
 
+For [body motion](agent.md#solve-body-motion-from-a-local-recording) use `code search --name body_capture` and `code search --name motion_solve`. Pass a local media request on macOS 14+ or provide a 3D capture as data via `--input-file`.
+
 ```text
 vbuilder-cli code search [QUERY] [--limit N] [--offset N] --json
 vbuilder-cli code search --name TOOL --json

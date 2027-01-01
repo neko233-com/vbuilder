@@ -1,0 +1,164 @@
+// A single 3-D observation per frame. Camera extraction is a separate provider.
+// Empty observations and confidence rejection go through the same bounded repair.
+import "Core.wang" as V;
+import "EditJson.wang" as J;
+
+pub fn names() -> List<string> {
+    return ["root","spine","centerShoulder","centerHead","topHead",
+        "leftHip","leftKnee","leftAnkle","rightHip","rightKnee","rightAnkle",
+        "leftShoulder","leftElbow","leftWrist","rightShoulder","rightElbow","rightWrist"];
+}
+
+pub fn unit(n:json) -> bool { return J.number(n) && Json.AsF64(n)>=0 && Json.AsF64(n)<=1; }
+
+pub class Stream {
+    points:List<V.V3>; known:List<bool>; frames:int32; filled:int32; rejected:int32;
+    scale_length:float64;
+
+    pub fn direction(frame:int32,a:int32,b:int32) -> V.V3 {
+        const start=frame*17;
+        return V.vSub(self.points.Get(start+b),self.points.Get(start+a));
+    }
+    fn append_empty() {
+        for j in 0..17 { self.points.Push(V.v3(0,0,0)); self.known.Push(false); }
+        self.frames+=1;
+    }
+    fn sample(row:json,labels:List<string>,threshold:float64) -> string {
+        const joints=Json.Get(row,"joints");
+        if (Json.Type(joints)!="object") { return "expected one joints object"; }
+        const keys=Json.Keys(joints);
+        var multiple=false;
+        for field in ["bodies2D","bodies3D"] {
+            if (!Json.Has(row,field)) { continue; }
+            if (!J.integer(Json.Get(row,field),0,2147483647)) { return "invalid body count"; }
+            if (J.get_int(row,field,0)>1) { multiple=true; }
+        }
+        if (Json.Has(row,"ambiguous") && Json.Type(Json.Get(row,"ambiguous"))!="bool") { return "invalid ambiguity flag"; }
+        // Only the explicit empty observation emitted for a skipped, ambiguous
+        // frame is repairable. Never select joints from one of several people.
+        if (multiple || J.flag(row,"ambiguous")) {
+            if (!multiple || !J.flag(row,"ambiguous") || J.get_int(row,"dimension",-1)!=0 || keys.Len()!=0) {
+                return "expected a single body";
+            }
+        }
+        if (keys.Len()>0 && ((Json.Has(row,"dimension") && J.get_int(row,"dimension",-1)!=3) ||
+            (Json.Has(row,"bodies3D") && J.get_int(row,"bodies3D",0)!=1))) {
+            return "expected one 3-D skeleton";
+        }
+        for i in 0..keys.Len() {
+            if (!labels.Contains(keys.Get(i))) { return "unknown body joint "+keys.Get(i); }
+        }
+        var confidence=1.0;
+        if (Json.Has(row,"confidence")) {
+            const n=Json.Get(row,"confidence");
+            if (!unit(n)) { return "confidence must be in [0,1]"; }
+            confidence=Json.AsF64(n);
+        }
+        for j in 0..labels.Len() {
+            const name=labels.Get(j); const p=Json.Get(joints,name);
+            if (!Json.Has(joints,name) || Json.Type(p)=="null") {
+                self.known.Push(false); self.points.Push(V.v3(0,0,0)); continue;
+            }
+            if (!J.vector(p,3) && !J.vector(p,4)) { return name+" must be [x,y,z] or [x,y,z,confidence]"; }
+            var score=confidence;
+            if (Json.Len(p)==4) {
+                const c=J.row(p,3);
+                if (!unit(c)) { return name+" confidence must be in [0,1]"; }
+                score=Math.Min(confidence,Json.AsF64(c));
+            }
+            const use=score>0 && score>=threshold;
+            if (!use) { self.rejected+=1; }
+            self.known.Push(use); self.points.Push(J.point(p));
+        }
+        self.frames+=1;
+        return "";
+    }
+    // Interior occlusions interpolate in observation space. At a cut boundary,
+    // hold the nearest measured position, never extrapolate limb velocity.
+    fn repair(j:int32,limit:int32) -> string {
+        var f=0;
+        while (f<self.frames) {
+            if (self.known.Get(f*17+j)) { f+=1; continue; }
+            const first=f;
+            while (f<self.frames && !self.known.Get(f*17+j)) { f+=1; }
+            if (first==0 && f==self.frames) { return "no reliable samples"; }
+            if (f-first>limit) { return "gap at frame "+ToString(first)+" exceeds max_gap"; }
+            var a=first-1; var b=f;
+            if (a<0) { a=b; }
+            if (b==self.frames) { b=a; }
+            const start=self.points.Get(a*17+j); const end=self.points.Get(b*17+j);
+            for k in first..f {
+                const weight=(k-first+1) as float64 / (f-first+1) as float64;
+                self.points.Set(k*17+j,V.vLerp(start,end,weight)); self.filled+=1;
+            }
+        }
+        return "";
+    }
+    // Median per segment so each leg can be occluded at a different time.
+    // Never bias the scale with shortened interpolation chords when measured
+    // pairs exist. Sample one pair per temporal bucket for bounded sort work.
+    fn segment(a:int32,measured:bool) -> float64 {
+        const spans:List<float64> = List.New();
+        var count=self.frames; if (count>65) { count=65; }
+        for k in 0..count {
+            var f=k*self.frames/count; const end=(k+1)*self.frames/count;
+            if (measured) {
+                while (f<end && (!self.known.Get(f*17+a) || !self.known.Get(f*17+a+1))) { f+=1; }
+                if (f==end) { continue; }
+            }
+            const span=V.vLen(self.direction(f,a,a+1));
+            var index=spans.Len(); spans.Push(span);
+            while (index>0 && spans.Get(index-1)>span) {
+                spans.Set(index,spans.Get(index-1)); index-=1;
+            }
+            spans.Set(index,span);
+        }
+        const n=spans.Len(); if (n==0) { return 0; }
+        return (spans.Get((n-1)/2)+spans.Get(n/2))*0.5;
+    }
+    // Symmetric [1,2,1] low-pass blended by amount. The old left sample is
+    // carried forward so an in-place pass has no phase lag. Endpoints are fixed.
+    fn filter(j:int32,amount:float64) {
+        var left=self.points.Get(j);
+        for f in 1..self.frames-1 {
+            const n=f*17+j; const center=self.points.Get(n);
+            const mid=V.vLerp(left,self.points.Get(n+17),0.5);
+            self.points.Set(n,V.vLerp(center,mid,0.5*amount));
+            left=center;
+        }
+    }
+    pub fn read(rows:json,threshold:float64,limit:int32,smooth:float64) -> string {
+        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>3601) {
+            return "expected 1..3601 observations per timeline";
+        }
+        const labels=names();
+        for i in 0..Json.Len(rows) {
+            const row=J.row(rows,i); const f=J.get_int(row,"frame",-1);
+            if (f<self.frames || f>3600 || (i==0 && f!=0)) {
+                return "expected increasing frames starting at 0 and ending by 3600";
+            }
+            if (f-self.frames>limit) { return "missing frames before "+ToString(f)+" exceed max_gap"; }
+            while (self.frames<f) { self.append_empty(); }
+            const issue=self.sample(row,labels,threshold);
+            if (issue!="") { return "frame "+ToString(f)+": "+issue; }
+        }
+        for j in 0..labels.Len() {
+            const issue=self.repair(j,limit);
+            if (issue!="") { return labels.Get(j)+": "+issue; }
+        }
+        // Estimate before smoothing so fast swings cannot inflate root travel.
+        for a in [5,6,8,9] {
+            var length=self.segment(a,true);
+            if (length==0) { length=self.segment(a,false); }
+            self.scale_length+=length;
+        }
+        if (smooth>0 && self.frames>2) {
+            for j in 0..17 { self.filter(j,smooth); }
+        }
+        return "";
+    }
+}
+
+pub fn empty() -> Stream {
+    return new Stream {points:List.New(),known:List.New(),frames:0,filled:0,rejected:0,scale_length:0};
+}

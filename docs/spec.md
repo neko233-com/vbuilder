@@ -68,6 +68,21 @@ Preview contract (host only): `eval`/`run` with `--render` and `convert` with a 
 
 Desktop capture metadata (not pipe syntax): `viewport_gpu` contains `device`, `backend`, `reason`, `gpu_frames`, `triangles` and `tile_references`. Skinning is reported separately: `skinning` (none, cpu, mixed, d3d11-compute or metal-compute), `skin_reason`, `gpu_skin_frames` and `skinned_vertices`. The vertex counter covers GPU skinning on the current frame. The two frame counters are cumulative for the window. `scene_actors` lists IDs in draw order for simultaneous playback. `mixed` indicates both CPU and GPU skinning in the frame.
 
+## Body capture
+
+[Code Mode](agent.md#solve-body-motion-from-a-local-recording) exposes two read-only methods. `vb.body_capture({paths,fps,start?,step?,count?,allowMissing?})` uses Apple Vision locally on macOS 14+. Supply 1–240 upright PNGs or one supported movie (MP4 or VP8 WebM). Keep each source within 64 MiB. Video sampling defaults to frame 0, stride 1 and one sample. Provide the output rate as an integer 1–120 or a timeline ratio such as `[30000,1001]`. The response includes the decoder, dimensions, detected body frame count and zero-based `missing` indices. With `allowMissing:true`, frames without an unambiguous 3D pose contain empty joints. Multiple detections set `ambiguous:true`. At least one frame must contain a body.
+
+`vb.motion_solve` accepts a rigged project and an inline `capture` with the following fields.
+
+| Field | Contract |
+|---|---|
+| `schema`, `dimension`, `fps` | `vbuilder.body-capture/1`, 3, timeline rate |
+| `space` | `root-z-up-m` or `world-z-up-m`, in metres. Vision uses camera right as +X, up as +Z and toward the camera as −Y. |
+| `frames` | Ordered observations with increasing integer `frame` indices from 0 through at most 3600, `joints` and optional `confidence` from 0 to 1 |
+| `joints` | Each value is `[x,y,z]` or `[x,y,z,confidence]`. Use `root`, `spine`, `centerShoulder`, `centerHead`, `topHead` and both `left` and `right` prefixes on `Hip`, `Knee`, `Ankle`, `Shoulder`, `Elbow`, `Wrist`. |
+
+`vbuilder.capture-solve/1` includes `timeline`, `timeline_sha256`, project and bank revisions, sample, frame, track and key counts, `scale`, `root`, `camera_reflected_x`, `filled` and `rejected` joint counts. A single observation holds for one frame interval. Longer takes end at the last sample. A low-confidence or missing joint must have a reliable observation in the same take. Repair obeys `max_gap`. Unmarked or populated multi-person frames fail. Use `vb.motion_sample` to inspect the timeline before publication.
+
 ## Binding and morph host contract
 
 `timeline scene replace-take` produces a fresh `vbuilder.timeline/1` with the selected motion channels replaced. The `vbuilder.scene-timeline/1` result includes `ok`, `op`, `actor` and `output` on success or `ok` and `error` on failure.

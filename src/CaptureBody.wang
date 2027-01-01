@@ -1,0 +1,203 @@
+// Read-only local capture: one upright PNG sequence or one movie window.
+// fps describes the authored OUTPUT clock. start/count/step address source
+// frames in display order. No resampling, identity tracking or gap filling.
+import "CaptureVision.wang" as Vision;
+import "DeliveryFrames.wang" as Frames;
+import "FilmAv.wang" as Film;
+import "AvcPicture.wang" as Avc;
+import "PcmMovie.wang" as Pcm;
+import "SystemVideo.wang" as Movies;
+import "FsUtil.wang" as Files;
+import "EditJson.wang" as J;
+import "Timeline.wang" as Timeline;
+
+fn failure(code:string,error:string) -> string {
+    const out=Json.Parse(r#"{"schema":"vbuilder.body-capture/1","ok":false}"#);
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"error",Json.FromString(error));
+    return Json.Stringify(out);
+}
+
+fn validate(doc:json) -> string {
+    const fields=J.fields(doc,"paths fps start count step allowMissing");
+    if (fields!="") { return fields; }
+    const paths=Json.Get(doc,"paths");
+    if (Json.Type(paths)!="array" || Json.Len(paths)<1 || Json.Len(paths)>240) {
+        return "expected 1..240 PNG paths or one video path";
+    }
+    const fps=Json.Get(doc,"fps");
+    if (!J.integer(fps,1,120) && !(Json.Type(fps)=="array" && Json.Len(fps)==2 &&
+        J.integer(J.row(fps,0),1,120000) && J.integer(J.row(fps,1),1,1001) && Timeline.parse_rate_value(fps).ok)) {
+        return "expected output fps in 1..120 or [numerator,denominator]";
+    }
+    if (Json.Has(doc,"allowMissing") && Json.Type(Json.Get(doc,"allowMissing"))!="bool") {
+        return "expected boolean allowMissing";
+    }
+    for i in 0..Json.Len(paths) {
+        const path=J.text(paths,J.at(i));
+        if (path=="" || path.Len()>4096 || path!=path.Trim() || path.StartsWith("//") ||
+            path.Contains(":") || path.Contains(r#"\"#) || path.Split("/").Contains("..")) {
+            return "expected explicit local paths without links, URLs or traversal";
+        }
+        const b=path.AsBytes();
+        for k in 0..b.Len() { if (b[k]<32 || b[k]==127) { return "invalid source path"; } }
+        const ext=Files.ext_lower(path);
+        if (ext==".png") {
+            if (Json.Has(doc,"start") || Json.Has(doc,"step") || Json.Has(doc,"count")) {
+                return "supply PNG paths in order without video sampling options";
+            }
+        } else if ((ext!=".mp4" && ext!=".webm") || Json.Len(paths)!=1) {
+            return "expected PNG sequence, one MP4 or one wang-av VP8 WebM";
+        }
+    }
+    if ((Json.Has(doc,"start") && !J.integer(Json.Get(doc,"start"),0,2147483647)) ||
+        (Json.Has(doc,"step") && !J.integer(Json.Get(doc,"step"),1,2147483647)) ||
+        (Json.Has(doc,"count") && !J.integer(Json.Get(doc,"count"),1,240))) {
+        return "expected non-negative start, positive step and count in 1..240";
+    }
+    return "";
+}
+
+fn regular(path:string) -> bool {
+    const parts=Files.abs_path(path).Split("/");
+    var dir="";
+    for i in 1..parts.Len() {
+        const name=parts.Get(i);
+        if (name==".") { continue; }
+        dir+="/"+name;
+        const reply=Sys.FsStat(Files.to_fs_path(dir),false); Files.restore_cwd_root();
+        const info=Json.Get(reply,"value");
+        if (J.flag(info,"is_symlink")) { return false; }
+        if (i==parts.Len()-1) { return J.flag(info,"is_file"); }
+        if (!J.flag(info,"is_dir")) { return false; }
+    }
+    return false;
+}
+
+class Capture {
+    frames:json; missing:json; width:int32; height:int32; dimension:int32;
+    start:int32; count:int32; step:int32; decoder:string; firstAmbiguous:int32;
+    fn range(size:int32) -> bool {
+        const last=self.start as int64+(self.count-1) as int64*self.step as int64;
+        return last<size as int64;
+    }
+    fn sample(rgba:bytes,w:int32,h:int32,index:int32) -> string {
+        if (self.width==0) { self.width=w; self.height=h; }
+        if (self.width!=w || self.height!=h) { return "capture frames must share one resolution"; }
+        const n=Json.Len(self.frames);
+        const row=Json.Object();
+        Json.Set(row,"frame",J.idx(n)); Json.Set(row,"sourceFrame",J.idx(index));
+        const issue=Vision.frame(rgba,w,h,row);
+        if (issue!="") { return "source frame "+ToString(index)+": "+issue; }
+        if (J.flag(row,"ambiguous") && self.firstAmbiguous<0) { self.firstAmbiguous=index; }
+        const dim=J.get_int(row,"dimension",0);
+        if (dim==0 || dim==2) { Json.Push(self.missing,J.idx(n)); }
+        if (dim>self.dimension) { self.dimension=dim; }
+        Json.Push(self.frames,row);
+        return "";
+    }
+    fn png(path:string,index:int32) -> string {
+        const src=Files.bounded_bytes(path,1,67108864);
+        const image=Frames.decode(src);
+        if (!image.ok) { return "PNG "+ToString(index)+": "+image.code; }
+        return self.sample(image.data,image.width,image.height,index);
+    }
+    fn webm(src:bytes) -> string {
+        self.decoder="wang-av-vp8";
+        const web=Film.webm();
+        const error=web.load(src,0,0);
+        if (error!="") { return error; }
+        if (!self.range(web.packets.Len())) { return "requested frames outside WebM"; }
+        for i in 0..self.count {
+            const index=self.start+i*self.step;
+            const rgba=web.rgba(index);
+            if (web.error!="") { return web.error; }
+            const issue=self.sample(rgba,web.width,web.height,index);
+            if (issue!="") { return issue; }
+        }
+        return "";
+    }
+    fn mp4(path:string,src:bytes) -> string {
+        // Reuse Film's portable readers first. Index or decode once per
+        // request rather than replaying a movie separately for each frame.
+        var data=src;
+        var clip=Avc.open(data);
+        if (clip.info.error!="" && src.Len()<=8388608) {
+            const split=Pcm.read(src);
+            if (split.error=="") { data=split.video; clip=Avc.open(data); }
+        }
+        if (clip.pic.error=="") {
+            self.decoder="portable-avc";
+            if (!self.range(clip.info.frames())) { return "requested frames outside portable MP4"; }
+            for i in 0..self.count {
+                const index=self.start+i*self.step;
+                const err=clip.seek(data,index);
+                if (err!="") { return err; }
+                const issue=self.sample(clip.pic.rgba(),clip.info.width,clip.info.height,index);
+                if (issue!="") { return issue; }
+            }
+            return "";
+        }
+        self.decoder="avfoundation";
+        var selected=-1;
+        if (self.count==1) { selected=self.start; }
+        const movie=Movies.decode(path,src,0,0,selected,67108864);
+        if (movie.error!="") { return movie.error; }
+        if (!self.range(movie.micros.Len())) { return "requested frames outside MP4"; }
+        for i in 0..self.count {
+            const index=self.start+i*self.step;
+            var slot=index; if (selected>=0) { slot=0; }
+            const issue=self.sample(movie.data.Get(slot),movie.width,movie.height,index);
+            if (issue!="") { return issue; }
+        }
+        return "";
+    }
+    fn load(paths:json) -> string {
+        for i in 0..Json.Len(paths) {
+            const path=J.text(paths,J.at(i));
+            if (!regular(path)) { return "expected existing regular local file without links at paths["+ToString(i)+"]"; }
+            const ext=Files.ext_lower(path);
+            if (ext==".png") {
+                const issue=self.png(path,i);
+                if (issue!="") { return issue; }
+            } else {
+                const src=Files.bounded_bytes(path,1,67108864);
+                if (src.Len()==0) { return "expected a readable movie up to 64 MiB"; }
+                if (ext==".webm") { return self.webm(src); }
+                return self.mp4(path,src);
+            }
+        }
+        return "";
+    }
+    fn report(doc:json) -> string {
+        const out=Json.Parse(r#"{"schema":"vbuilder.body-capture/1","provider":"apple-vision","space":"root-z-up-m"}"#);
+        Json.Set(out,"fps",Json.Get(doc,"fps")); Json.Set(out,"decoder",Json.FromString(self.decoder));
+        Json.Set(out,"width",J.idx(self.width)); Json.Set(out,"height",J.idx(self.height));
+        Json.Set(out,"dimension",J.idx(self.dimension));
+        Json.Set(out,"frames",self.frames); Json.Set(out,"missing",self.missing);
+        const detected=Json.Len(self.frames)-Json.Len(self.missing);
+        Json.Set(out,"detected",J.idx(detected));
+        const ok=detected>0 && (Json.Len(self.missing)==0 || J.flag(doc,"allowMissing"));
+        Json.Set(out,"ok",Json.FromBool(ok));
+        if (!ok && self.firstAmbiguous>=0) {
+            Json.Set(out,"code",Json.FromString("E_AMBIGUOUS"));
+            Json.Set(out,"error",Json.FromString("ambiguous capture at source frame "+ToString(self.firstAmbiguous)+": expected a single person"));
+        } else if (!ok) {
+            Json.Set(out,"code",Json.FromString("E_MISSING_3D"));
+            Json.Set(out,"error",Json.FromString("no complete 3D body at output frames "+Json.Stringify(self.missing)));
+        }
+        return Json.Stringify(out);
+    }
+}
+
+pub fn detect(request:string) -> string {
+    if (!J.object(request)) { return failure("E_INPUT","expected body capture request object"); }
+    const doc=Json.Parse(request);
+    const invalid=validate(doc);
+    if (invalid!="") { return failure("E_INPUT",invalid); }
+    if (!Vision.available()) { return failure("E_PLATFORM","body detection requires macOS 14 or later with Vision"); }
+    const capture=new Capture {frames:Json.Array(),missing:Json.Array(),width:0,height:0,dimension:0,
+        start:J.get_int(doc,"start",0),count:J.get_int(doc,"count",1),step:J.get_int(doc,"step",1),decoder:"png",firstAmbiguous:-1};
+    const error=capture.load(Json.Get(doc,"paths"));
+    if (error!="") { return failure("E_CAPTURE",error); }
+    return capture.report(doc);
+}
