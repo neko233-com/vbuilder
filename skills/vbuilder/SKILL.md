@@ -391,7 +391,7 @@ Compare `viewport_gpu.residency.uploaded_bytes` to `logical_bytes` within one se
 
 For rest-pose and static GLB shading use `face.normals` with optional `ellipsoid:{center,radii,strength}` in model units. Check corners with `agent probe --attributes` and use explicit overrides last. For cel face lighting use `agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --dry-run --json`. Check both signs of the angle. Verify `viewport_gpu.screen_lighting` matches the compute backend for GPU cel shading. For engine materials, bake `agent texture` with `channel:"face_light"` and the parsed `profile` on the named part. Use the linear R/G thresholds for positive/negative light angles.
 
-Use `agent viewport MODEL --shading wire --dry-run --device gpu --json` to check visible triangle edges. Other modes are `studio`, `solid`, `cel` and the default `material`. Pass `viewport_pbr` only in Material mode.
+Use `agent viewport MODEL --shading wire --dry-run --device gpu --json` to check visible triangle edges. Set `--width` and `--height` to 64–4096 px each. Check `viewport_gpu.backend` to confirm the actual compute device. Other modes are `studio`, `solid`, `cel` and the default `material`. Pass `viewport_pbr` only in Material mode.
 
 For [rigid props](../../docs/scene-timeline.md#rigid-props), preview `agent scene SHOT.timeline.json --plan FILE.rigid.json --frame N --json`. Check `rigid.stats.continuous_impacts`, release, final pose, `revision_sha256` and `plan_sha256`. Pin both when running `timeline scene rigid` and compare `baked_sha256` before cast export.
 

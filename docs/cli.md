@@ -18,7 +18,7 @@ Apply [ellipsoid corner normals](face-attributes.md#椭球引导) using `agent a
 
 `vbuilder-cli gui examples/characters/noon.vproject --viewport-pbr examples/characters/noon.viewport.json` opens Material mode with the [desktop lighting controls](studio.md#gpu-视口). The native editor accepts the same option. Supply one JSON object up to 16 KiB. An explicit shading mode must be `material`.
 
-Use `agent viewport MODEL --shading material|studio|solid|wire|cel --dry-run --json` to select the desktop shading mode. Only Material accepts `--viewport-pbr`.
+Use `agent viewport MODEL --shading material|studio|solid|wire|cel --dry-run --json` to select the desktop shading mode. Only Material accepts `--viewport-pbr`. Set `--width` and `--height` independently from 64 through 4096 px. To require hardware rendering use `--device gpu` and check the reported backend.
 
 For scene lighting try `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --frame 120 --shot-camera --viewport-pbr examples/levels/meridian.viewport.json --device gpu --dry-run --json`. Compare `viewport_gpu.probe_rays`, `indirect_pixels` and `fog_pixels` with the same view at zero probe and fog strength.
 

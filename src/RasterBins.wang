@@ -5,6 +5,7 @@
 import "Core.wang" as C;
 import "ProbeGrid.wang" as Probes;
 import "PaintView.wang" as Paint;
+import "RasterLimits.wang" as Limits;
 
 fn vertex(data:ptr,v:C.V3,id:int32) {
     Ptr.StoreI32(data,Math.Float32ToBits(v.x as float32) as int64);
@@ -12,10 +13,23 @@ fn vertex(data:ptr,v:C.V3,id:int32) {
     Ptr.StoreI32(Ptr.Add(data,8),Math.Float32ToBits(v.z as float32) as int64);
     Ptr.StoreI32(Ptr.Add(data,12),id);
 }
+fn axis(p:ptr,split:float64) -> int32 {
+    const a=Math.Float32FromBits(Ptr.LoadI32(p) as uint32) as float64;
+    const b=Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,16)) as uint32) as float64;
+    const c=Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,32)) as uint32) as float64;
+    const lo=Math.Min(a,Math.Min(b,c)); const hi=Math.Max(a,Math.Max(b,c));
+    // Only assign to one child if the other child's nearest sample centre
+    // is safely beyond the float32 triangle and its edge tolerance.
+    const pad=0.01+0.000004*(hi-lo);
+    if (hi+pad<split+0.5) { return 0; }
+    if (lo-pad>split-0.5) { return 1; }
+    return -1;
+}
 pub class Batch {
     retained:bool; pending:bool; recycled:bool; submitted:int32;
-    // Only a full opaque frame without screen trailers may keep the tile
-    // heads. The viewport rechecks camera and mesh values before dispatch.
+    // Only a full opaque frame may keep its tile heads. A static cel
+    // table is eligible when the viewport has no active face profile.
+    // The viewport rechecks camera, name and mesh values before dispatch.
     pub fn start_frame(w:int32,h:int32,count:int32) -> bool {
         if (!self.retained || self.error!="" || self.width!=w || self.height!=h || self.submitted!=count || self.volume) {
             return self.begin(w,h,count);
@@ -25,7 +39,7 @@ pub class Batch {
         return true;
     }
     pub fn retain() {
-        self.retained=self.error=="" && !self.layers && !self.lighting && self.textured==0 && !self.volume;
+        self.retained=self.error=="" && !self.layers && self.textured==0 && !self.volume;
     }
     pub fn resolve_pending(match:bool) {
         if (!self.pending) { return; }
@@ -49,14 +63,14 @@ pub class Batch {
         }
         if (self.atlas.current!=0 && Ptr.LoadI32(Ptr.Add(self.data,16*self.atlas.current+4))%4==2) { self.layers=true; }
     }
-    // The raster channel alone uses bits 7..30 of the tile header for a
+    // The raster channel alone uses bits 7..31 of the tile header for a
     // backdrop offset. Keep the lighting and BVH trailers at the end.
     pub fn backdrop(pixels:ptr,display:int32) {
         if (!self.layers || self.error!="") { return; }
         const n=self.width*self.height;
         const count=(n+3)/4;
-        if (self.used+count>self.capacity || self.used>=16777216) { self.error="transparent backdrop exceeds viewport capacity"; return; }
-        Ptr.StoreI32(Ptr.Add(self.data,12),self.tile+display*64+self.used*128);
+        if (!self.reserve(count)) { return; }
+        Ptr.StoreI32(Ptr.Add(self.data,12),self.tile+display*64+(self.used as int64)*128);
         const dst=Ptr.Add(self.data,16*self.used);
         Ptr.StoreI64(Ptr.Add(dst,16*count-8),0);
         for i in 0..(n/2) { Ptr.StoreI64(Ptr.Add(dst,i*8),Ptr.LoadI64(Ptr.Add(pixels,i*8))); }
@@ -79,7 +93,7 @@ pub class Batch {
         if (end<0) { self.error="invalid or oversized irradiance probe scene"; }
         else { self.used=end; }
     }
-    coarse:int32; fine_max:int32; coarse_max:int32;
+    coarse:int32; fine_max:int32; coarse_max:int32; refined:bool;
     pub fn count_light(bits:int32) {
         if (bits%2==1) { self.reflected+=1; }
         if ((bits/2)%2==1) { self.bounced+=1; }
@@ -92,7 +106,7 @@ pub class Batch {
         self.base.set(m.r,m.g,m.b);
     }
     pub fn screen(cx:float64,cy:float64,inv:float64,reflections:float64,bounce:float64,display:int32) {
-        if (self.used+2>self.capacity) { self.error="screen data exceeds batch capacity"; return; }
+        if (!self.reserve(2)) { return; }
         vertex(Ptr.Add(self.data,16*self.used),C.v3(cx,cy,inv),self.height);
         var active=0.0; if (self.volume) { active=1; }
         vertex(Ptr.Add(self.data,16*(self.used+1)),C.v3(reflections,bounce,active),display);
@@ -102,17 +116,53 @@ pub class Batch {
         self.retained=false; self.pending=false; self.recycled=false;
         self.active=false;
         if (!Ptr.IsNull(self.data)) { Ptr.Free(self.data); self.data=Ptr.Null(); }
-        self.capacity=0;
+        self.capacity=0; self.used=0;
+    }
+    // Only row indices survive a growth. Callers must finish writing their
+    // current rows before requesting more space. Keep the old allocation
+    // and its error context if a larger one cannot be acquired.
+    pub fn reserve(rows:int32) -> bool {
+        if (self.error!="") { return false; }
+        if (rows<0 || rows>Limits.rows()-self.used) {
+            self.error="viewport input exceeds 512 MiB at "+ToString(self.faces)+" faces / "+ToString(self.refs)+" tile references";
+            return false;
+        }
+        const end=self.used+rows;
+        if (end<=self.capacity) { return true; }
+        var target=self.capacity+self.capacity/2;
+        if (target<end) { target=end; }
+        if (target>Limits.rows()) { target=Limits.rows(); }
+        const next=Ptr.Alloc(target*16);
+        if (Ptr.IsNull(next)) { self.error="cannot allocate "+ToString(target*16)+" viewport bytes"; return false; }
+        for k in 0..self.used {
+            const src=Ptr.Add(self.data,16*k); const dst=Ptr.Add(next,16*k);
+            Ptr.StoreI64(dst,Ptr.LoadI64(src));
+            Ptr.StoreI64(Ptr.Add(dst,8),Ptr.LoadI64(Ptr.Add(src,8)));
+        }
+        if (!Ptr.IsNull(self.data)) { Ptr.Free(self.data); }
+        self.data=next; self.capacity=target;
+        return true;
+    }
+    pub fn reserve_grid() -> bool {
+        const n=self.grid.rows(Limits.rows()-self.used);
+        if (n<0) { self.error="empty or oversized viewport probe scene"; return false; }
+        return self.reserve(n);
+    }
+    pub fn reserve_cel(parts:int32,samples:int32) -> bool {
+        if (samples<0 || samples>4096 || parts<0 || parts>(Limits.rows()-1028)/2) {
+            self.error="invalid cel material table"; return false;
+        }
+        return self.reserve(2*parts+(samples+3)/4+4);
     }
     pub fn begin(w:int32,h:int32,count:int32) -> bool {
+        self.active=false;
         self.retained=false; self.pending=false; self.recycled=false; self.submitted=count;
         self.error=""; self.refs=0; self.faces=0;
         self.indirect=0; self.mist=0; self.textured=0; self.atlas.select(0,false);
-        self.coarse=0; self.fine_max=0; self.coarse_max=0;
+        self.coarse=0; self.fine_max=0; self.coarse_max=0; self.refined=false;
         self.opacity=0; self.layers=false; self.lighting=false; self.rough= -1; self.wire_bits=0; self.reflected=0; self.bounced=0;
-        if (count>300000 || count<1 || w<1 || h<1 || w>2048 || h>2048) {
-            self.error="viewport exceeds GPU batch limits or has no geometry"; return false;
-        }
+        if (count<1) { self.error="viewport has no geometry"; return false; }
+        if (w<1 || h<1 || w>Limits.side() || h>Limits.side()) { self.error="viewport exceeds 4096 per side"; return false; }
         // A small projected face (eyes, embroidery, hair strands) can
         // saturate a 16px bin when the camera zooms out for airborne
         // particles. Narrow the bins, not the safety limit of a GPU loop.
@@ -123,15 +173,17 @@ pub class Batch {
         }
         const t=self.tile;
         self.width=w; self.height=h; self.across=(w+t-1)/t;
-        self.used=1+self.across*((h+t-1)/t);
-        var needed=self.used+count*6+1048576+2+(w*h+3)/4;
-        if (self.volume) { needed+=count*8+5; }
-        needed+=self.atlas.reserve(count);
-        if (self.capacity<needed) {
-            self.close(); self.data=Ptr.Alloc(needed*16);
-            if (Ptr.IsNull(self.data)) { self.error="cannot allocate viewport batch"; return false; }
-            self.capacity=needed;
-        }
+        // Do not allocate for off-camera meshes, a full transparent
+        // background, or a million links before we have projected a face.
+        // Start with a bounded hint, then charge only emitted rows.
+        const heads=1+self.across*((h+t-1)/t);
+        var hint=count; if (hint>262144) { hint=262144; }
+        if (hint>w*h) { hint=w*h; }
+        const needed=heads+self.atlas.reserve(0)+8*hint+4096;
+        if (self.capacity>1048576 && self.used<self.capacity/4 && needed<self.capacity/4) { self.close(); }
+        self.used=0;
+        if (!self.reserve(needed)) { return false; }
+        self.used=heads;
         for k in 0..self.used {
             Ptr.StoreI64(Ptr.Add(self.data,k*16),0); Ptr.StoreI64(Ptr.Add(self.data,k*16+8),0);
         }
@@ -139,17 +191,62 @@ pub class Batch {
         Ptr.StoreI32(Ptr.Add(self.data,12),t);
         self.active=true; return true;
     }
-    pub fn stop() {
-        self.active=false;
-        if (self.error!="" || self.fine_max+self.coarse_max<=4096) { return; }
+    // Rewire fine references in place. One extra uint4 gives the four
+    // disjoint child heads. Crossing faces stay on the common list. Face
+    // payloads (and therefore ties, atlas corners and opacity) never move
+    // relative to one another. A negative count marks the child row.
+    fn split(head:ptr,x:int32,y:int32) -> int32 {
+        const out=Ptr.Add(self.data,self.used*16);
+        const midx=(x*self.tile+self.tile/2) as float64;
+        const midy=(y*self.tile+self.tile/2) as float64;
+        Ptr.StoreI64(out,0); Ptr.StoreI64(Ptr.Add(out,8),0);
+        const counts=[0,0,0,0];
+        var peak=0; var shared=0;
+        var link=Ptr.LoadI32(head) as int32;
+        Ptr.StoreI32(head,0);
+        while (link!=0) {
+            const row=Ptr.Add(self.data,16*link);
+            const next=Ptr.LoadI32(row) as int32;
+            const face=Ptr.Add(self.data,16*Ptr.LoadI32(Ptr.Add(row,4)));
+            const col=axis(face,midx); const line=axis(Ptr.Add(face,4),midy);
+            var dest=head;
+            if (col>=0 && line>=0) {
+                const index=col+2*line;
+                const n=counts.Get(index)+1; counts.Set(index,n);
+                if (n>peak) { peak=n; }
+                dest=Ptr.Add(out,index*4);
+            } else { shared+=1; }
+            Ptr.StoreI32(row,Ptr.LoadI32(dest)); Ptr.StoreI32(dest,link);
+            link=next;
+        }
+        Ptr.StoreI32(Ptr.Add(head,4),-self.used);
+        self.used+=1;
+        return shared+peak;
+    }
+    pub fn finish_tiles() {
+        if (self.refined || self.error!="") { return; }
+        self.refined=true;
+        if (self.fine_max<1024 && self.fine_max+self.coarse_max<=65536) { return; }
+        // Allocate child rows before taking any pointers into the batch.
+        if (!self.reserve(self.refs/1024)) { return; }
         const down=(self.height+self.tile-1)/self.tile;
         for y in 0..down {
             for x in 0..self.across {
-                const fine=Ptr.LoadI32(Ptr.Add(self.data,16*(1+y*self.across+x)+4));
-                const wide=Ptr.LoadI32(Ptr.Add(self.data,16*(1+(y/4)*4*self.across+(x/4)*4)+12));
-                if (fine+wide>4096) { self.error="too many faces in a viewport tile"; return; }
+                const head=Ptr.Add(self.data,16*(1+y*self.across+x));
+                var fine=Ptr.LoadI32(Ptr.Add(head,4)) as int32;
+                if (fine>=1024) { fine=self.split(head,x,y); }
+                const wide=Ptr.LoadI32(Ptr.Add(self.data,16*(1+(y/4)*4*self.across+(x/4)*4)+12)) as int32;
+                // Match the per-lane visit guard in both raster kernels.
+                if (fine+wide>65536) {
+                    self.error="viewport overdraw exceeds 65536 candidates per pixel at tile "+ToString(x)+","+ToString(y);
+                    return;
+                }
             }
         }
+    }
+    pub fn stop() {
+        self.finish_tiles();
+        self.active=false;
     }
     pub fn push_face(a:C.V3,b:C.V3,d:C.V3,r:C.V3,s:C.V3,t:C.V3,id:int32) {
         if (self.error!="") { return; }
@@ -176,9 +273,8 @@ pub class Batch {
         }
         const refs=(x1-x0)*(y1-y0);
         var extra=0; if (self.atlas.current!=0) { extra=2; }
-        if (self.refs+refs>1048576 || self.used+6+extra+refs>self.capacity) {
-            self.error="viewport tile reference budget exceeded"; return;
-        }
+        const required=6+extra+refs;
+        if (required>self.capacity-self.used && !self.reserve(required)) { return; }
         const face=self.used; const p=Ptr.Add(self.data,16*face);
         vertex(p,a,id); vertex(Ptr.Add(p,16),b,0); vertex(Ptr.Add(p,32),d,0);
         vertex(Ptr.Add(p,48),r,0); vertex(Ptr.Add(p,64),s,0); vertex(Ptr.Add(p,80),t,0);
@@ -201,7 +297,6 @@ pub class Batch {
             for x in x0..x1 {
                 const head=Ptr.Add(self.data,16*(1+stride*(y*self.across+x))+lane);
                 const size=Ptr.LoadI32(Ptr.Add(head,4)) as int32;
-                if (size>=4096) { self.error="too many faces in a viewport tile"; return; }
                 if (lane==0 && size>=self.fine_max) { self.fine_max=size+1; }
                 if (lane==8 && size>=self.coarse_max) { self.coarse_max=size+1; }
                 const refrow=Ptr.Add(self.data,self.used*16);
@@ -217,5 +312,5 @@ pub class Batch {
 }
 pub fn batch() -> Batch {
     return new Batch {retained:false,pending:false,recycled:false,submitted:0,opacity:0,layers:false,atlas:Paint.cache(),textured:0,grid:Probes.grid(),volume:false,indirect:0,mist:0,active:false,data:Ptr.Null(),capacity:0,used:0,refs:0,faces:0,
-        width:0,height:0,across:0,tile:16,error:"",metal:0,rough:-1,wire_bits:0,base:C.v3(0,0,0),lighting:false,reflected:0,bounced:0,coarse:0,fine_max:0,coarse_max:0};
+        width:0,height:0,across:0,tile:16,error:"",metal:0,rough:-1,wire_bits:0,base:C.v3(0,0,0),lighting:false,reflected:0,bounced:0,coarse:0,fine_max:0,coarse_max:0,refined:false};
 }

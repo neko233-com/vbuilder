@@ -32,6 +32,8 @@
 
 桌面与 Agent 视口的 `viewport_gpu.residency` 可查看 GPU 输入缓冲复用次数和实际上传字节数。
 
+`agent viewport` 的宽和高均可设为 64 至 4096 像素。[GPU 光栅器](docs/gpu-audit.md) 按可见三角面和分块列表的实际占用分配空间。
+
 用 `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json` [测量楼梯对 Noon 的遮挡](docs/agent.md#material-viewport)，无需打开窗口。
 
 把 `--yaw 90` 换成 [`--shot-camera`](docs/scene-timeline.md#shot-viewport)，可检查桌面时间轴实际使用的跟随相机。

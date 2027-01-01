@@ -8,6 +8,8 @@ The editor's `--viewport-pbr FILE` and handoff `viewport_pbr` use a [Material vi
 
 Optional `face.normals.ellipsoid` settings in an Agent plan are documented in [face attributes](face-attributes.md#椭球引导). The `face_normal_guide` entry in Agent spec describes the vectors and strength range.
 
+Agent viewport requests accept `width` and `height` from 64 to 4096 px each. The same bounds apply to the CLI and MCP. A visibility range retains its own 67,108,864 pixel budget.
+
 Optional `face_light` on agent viewport selects cel shading and echoes the validated [vbuilder.face-light/1 profile](agent.md#face-light). `agent texture` accepts `channel:"face_light"` and the same `profile` object for a linear RGBA8 UV bake. The result echoes `profile` and `agent spec` describes the channel order in `texture_face_light`. Desktop captures instead report `face_light_part` and `face_light_angle` when active.
 
 Agent viewport requests accept `shading` (`material` by default, `studio`, `solid`, `wire` or `cel`). The report echoes `shading`. `viewport_pbr` requires `material`.

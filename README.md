@@ -32,6 +32,8 @@ In [Meridian Court](examples/noon.patrol.timeline.json), try **Probe light** and
 
 Desktop and Agent reports include `viewport_gpu.residency` for GPU input reuse and upload bytes.
 
+`agent viewport` accepts 64–4096 px on each axis. For large scenes the [GPU rasterizer](docs/gpu-audit.md) budgets visible triangles and their tile lists together.
+
 [Measure how much of Noon is visible](docs/agent.md#material-viewport) at a stair landing with `vbuilder-cli agent viewport examples/noon.patrol.timeline.json --actor keeper --frame 120 --yaw 90 --dry-run --json`.
 
 Reuse the preview's `revision_sha256` with [Agent cast export](docs/agent.md#inspect-a-shot) to deliver the actor, courtyard and moving camera together.
