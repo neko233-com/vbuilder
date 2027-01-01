@@ -181,6 +181,8 @@ For a high-resolution reference in the same scene, use `{"op":"mesh.multires","p
 
 ## Hair guides
 
+The [Wanxi hair book](../examples/characters/wanxi/README.md#对照-pdf-的局部视图) pairs each PDF page with an `index.jsonl` record. Filter `parts` by the lock ID, then look up its `views` in `plates/views.json` for the camera and visible pixel count.
+
 `vb.hair_generate({guides:input.guides,template:input.template})` takes an inline `vbuilder.hair-guides/1` object and an optional script string. The `vbuilder.hair-source/1` reply includes editable `source`, generated lock `count` and the exact source `sha256`. Without a template it returns a standalone groom. With a template, enclose each named group once between `# @hair_locks GROUP` and `# @end_hair_locks`. Keep binding comments outside the sections. The generator preserves other text and the template's line endings.
 
 For example, pass the following object as the `input` of `code_execute`.

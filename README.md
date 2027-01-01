@@ -15,6 +15,7 @@ Extract [BlackEngine-PBR materials](docs/delivery.md#blackengine-材质交接) f
 Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LSP.
 [Agent plans](docs/agent.md) apply revision-checked edits and verify exported GLB data.
 Shape layered [hair ribbons and fine strands](docs/cli.md#hair-guides) with editable guides and regenerate just the marked sections of a character.
+Build the [illustrated Wanxi hair guide](examples/characters/wanxi/README.md#对照-pdf-的局部视图) from the model. Look up each visible strand by part ID, page and camera.
 Start [Code Mode](docs/agent.md#code-mode) with `vbuilder-cli mcp --code-mode` to inspect several models or preview an animation in one request and return only the fields you need.
 Use `compact:true` in `vb.scene_state` to page through large part inventories.
 Use [hair guides and motion takes](docs/agent.md#code-mode) to generate editable locks, transfer clips, check bone poses and preview an export before writing it.

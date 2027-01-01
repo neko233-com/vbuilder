@@ -88,6 +88,16 @@ $cli = './build/bin/vbuilder-cli'
 
 ## 对照 PDF 的局部视图
 
+使用 `pwsh -NoProfile -File ./scripts/wanxi-hair-book.ps1 -Output build/Wanxi-Guide` 生成《万汐的银白马尾》。请选择尚不存在的输出目录。工具用本机 GPU 渲染分件与装配视角，核对引导线能否重建当前角色，再调用 Edge 或 Chrome 输出 13 页的 `Model-Book.pdf`。X13、X16、X20、X27、X35、X100、X127 对应《夜希》增补页编号。H02、H03 合为八向全身参考。
+
+每行 `index.jsonl` 对应一页。要找某束头发，按 `parts` 过滤，再把该页的 `views` 与 `plates/views.json` 的机位 ID 对应。只计画面里实际可见的部件。下面查找马尾主束 G 出现的页码。
+
+```powershell
+Get-Content build/Wanxi-Guide/index.jsonl | ConvertFrom-Json |
+    Where-Object { $_.parts -contains 'hair_tail_g' } |
+    Select-Object page,id,title,views
+```
+
 [取景表](detail-views.txt)每行指定一次正交投影。保留和排除列接受逗号分隔的部件名，末尾的星号匹配前缀。角度用度，中心和视场高度用 cm。[插页表](plates.txt)按原页编号关联四个机位。例如 `X51a` 至 `X51d` 对应 `X51` 的四幅睫毛图。用以下命令在上方构建脚本的 try 块内复拍。
 
 [发型取景表](hair-views.txt) 提供八向全身与十个局部机位。在下方命令中换用 `"$src/hair-views.txt"`，输出到新目录即可复拍。取景表第十三列可选，表示每像素每边的采样数。默认 1，2、3、4 分别使用 4、9、16 个样本。宽和高乘采样数后各不超过 4096。分件色块使用单采样，避免混色破坏部件识别。着色与可见性由 GPU 计算，Wang 在写出 PNG 时按线性光合并颜色。多采样的 `views.json` 记录 `sample_grid`，`visible_pixels` 按部件覆盖的子样本数折算，允许小数。

@@ -15,6 +15,7 @@
 用 Wang 编写的**游戏模型与骨骼动画编辑器**。运行 `vbuilder` 进入原生桌面，使用 `vbuilder-cli` 处理批量任务、MCP 和 LSP。两者默认纯 AOT，支持 Windows x64（DX12）和 macOS arm64（Metal）。[Agent 计划](docs/agent.md)校验编辑版本和导出的 GLB 数据。
 
 用[头发导引线](docs/cli.md#hair-guides)控制发片与细丝的走向、宽度和扭转，按分组重新生成角色脚本中的指定发束。
+从模型直接生成[万汐发型图册](examples/characters/wanxi/README.md#对照-pdf-的局部视图)，按部件 ID 查找发束可见的页码和机位。
 运行 `vbuilder-cli mcp --code-mode` 启用 [Code Mode](docs/agent.md#code-mode)。Agent 可在一次请求中批量检查模型或预演动作合成，只取回需要的字段。修改 `.vbuilder` 源文件时先预演，再用返回的令牌提交。
 大型场景可给 `vb.scene_state` 传入 `compact:true`，按部件名筛选并分页读取。
 [Code Mode](docs/agent.md#code-mode) 可按引导线生成可编辑发束，跨工程转移动作，逐帧检查骨骼姿态并预演导出。
