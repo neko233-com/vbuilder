@@ -208,3 +208,14 @@ Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict 
 The algorithm intersects adjacent offset support lines, checks miter, local edge reversal/collapse, parallel precision and signed offset distance, then uses existing PolyHoles validation and triangulation with strict endpoint nesting, unchanged vertex IDs and area direction. It refuses an invalid result without editing the source, rather than repairing crossings, changing hole count or beveling an acute corner. It reports original/result area and maximum miter ratio alongside the detached face and open mesh. These checks concern the two endpoint outlines, not every intermediate offset during a sweep; there is no physical fabric, seam sewing, collision, document attribute or automatic pattern-fit claim.
 
 Actual Apple ARM64 Wang 1.1.0 `CWANG=0`: strict ownership 168 functions/7 modules, zero diagnostics; three synthetic tests each in Source, WBC and native (9/9). A 2×3 rectangle at signed ±0.25 produced exact areas 8.75 and 3.75; a concave L expanded to 8.25, and a square annulus expanded/contracted to 18/6 while preserving outer/hole vertex IDs. Miter, collapsed hole edge, invalid nesting, winding, repeated endpoint and invalid coordinate cases refused. This is a direct geometry API only; script integration, full CLI, publication, renderer, GUI and document integration were not tested.
+
+### Modeling script allowance entry
+
+`open_polygon_allowance(points, distance, max_miter=..., holes=[])` is a separate standalone modeling constructor, using the same explicit XY loop limits and orientation as `open_polygon` and the signed typed allowance proof above. Distance and the `max_miter` keyword are both required. An invalid offset, unfit miter, changed topology, malformed loop or explicit argument error fails instead of silently producing a different pattern. The ordinary `open_polygon` remains unchanged.
+
+```text
+open_polygon_allowance([(0,0),(2,0),(2,3),(0,3)],0.25,max_miter=2) |> solidify_open(-0.2,0.3) |> check(watertight)
+open_polygon_allowance(points=[(0,0),(4,0),(4,4),(0,4)],holes=[[(1,1),(1,3),(3,3),(3,1)]],distance=0.25,max_miter=2) |> uv() |> solidify_open_uv(-0.1,0.2,charts=[(0,2,3,3,4),(4,4,5,6,6)]) |> check(watertight)
+```
+
+Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1248 functions/52 modules, zero diagnostics and three selected Source tests passed. The 2×3 rectangle generated area 8.75 or 3.75 for signed ±0.25, and solid signed volume 4.375. The authored holed allowance produced area 18 and the two-loop UV-solidified result 16 vertices/32 triangles/96 UV corners and signed volume 5.4, retaining the front/back UV rows. Missing/duplicate arguments, invalid miter and collapsed hole refused. No integration native/WBC, full CLI, publisher, document transfer, GUI, renderer, physics, or user assets were tested.
