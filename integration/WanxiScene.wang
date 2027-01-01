@@ -1,0 +1,380 @@
+// Fixed 60 Hz scene. Validation and interactive playback share one motor,
+// joint palette, cloth solver and GPU presenter.
+import FileSystem;
+import OperatingSystem;
+import Png;
+import "WanxiHost.wang" as Host;
+import "WanxiRuntime.wang" as Wanxi;
+import "Yard.wang" as Yard;
+import "KnitFit.wang" as Knit;
+import "KnitChecks.wang" as QA;
+import "PaletteSkin.wang" as Skin;
+import "src/animation/SkeletalAnimator.wang" as Player;
+import "src/animation/Locomotion.wang" as ALS;
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "packages/wang-gltf/src/lib.wang" as Format;
+import "../gui-source/native.wang" as Native;
+import "../../src/Core.wang" as C;
+import "../../src/Cel.wang" as Cel;
+import "../../src/Viewport.wang" as V;
+import "../../src/GameViewport.wang" as Raster;
+import "../../src/FilmAv.wang" as Film;
+
+fn check(ok:bool,why:string) {
+    if(!ok){OperatingSystem.stdio_write("stderr",why+"\n");OperatingSystem.exit(1);}
+}
+
+fn tug(side:Knit.Fit,t:int32,begin:int32,end:int32) {
+    if(t==begin){check(side.field.Grab(0.9,-1.22,2.5),"Patch selection");}
+    if(t>=begin && t<end){
+        const strength=Math.Min(1,(t+1-begin) as float64/7);
+        check(side.field.Drag(3.2*strength,1.6*strength),"Patch drag");
+    }
+    if(t==end){side.field.Release();}
+}
+
+class Actor {
+    host:Host.Host; loc:ALS.Controller; p:Player.Player; stance:Wanxi.Stance; f:Wanxi.Fabric;
+    offset:float64; clip:string;
+    fn publish(m:C.Mesh,base:int32) {
+        const xyz=self.host.scene.entities.Get(2).mesh.positions;
+        for v in 0..m.vcount(){
+            const j=3*(base+v);
+            xyz.Set(j,m.x.Get(v)*0.01);xyz.Set(j+1,m.z.Get(v)*0.01+self.offset);xyz.Set(j+2,-m.y.Get(v)*0.01);
+        }
+    }
+    fn step(a:GL.Asset,t:int32,autoPull:bool,swap:bool) {
+        const h=self.host;const loc=self.loc;const p=self.p;const f=self.f;
+        var speed=0.0;
+        if(t>=13 && t<109){speed=216;}
+        if(t>=171 && t<256){speed= -216;}
+        check(h.Step(h.tick+1,speed,0,t==55),"Scene motor");
+        check(loc.Step(h.tick,h.forward,h.rightward,0,h.ground,t>=118 && t<171),"ALS measured velocity");
+        self.clip=loc.DirectionalClip();
+        const id=Player.Clip(a,self.clip);check(id>=0,"No clip "+self.clip);
+        const duration=a.clips.Get(id).duration;
+        var seconds=loc.Sample(duration);
+        if(!h.ground){seconds=loc.SampleFlight(duration,h.y,h.motor.vy,9.81);}
+        check(p.Advance(a,h.tick,id,seconds,6,false,false),"Advance "+self.clip);
+        Wanxi.settle(a,p,loc,self.stance,f,0,0);
+        // Avoid adding the baked jump a second time to the ballistic height.
+        self.offset=0;
+        if(!h.ground){
+            const w=p.pose.world.data;
+            self.offset=0.11-Math.Min(w.Get(f.left*16+13),w.Get(f.right*16+13));
+        }
+        if(autoPull){
+            if(swap){
+                tug(f.second,t,22,47);tug(f.first,t,61,107);
+                tug(f.second,t,127,159);tug(f.first,t,180,202);
+            }else{
+                tug(f.first,t,22,47);tug(f.second,t,61,107);
+                tug(f.first,t,127,159);tug(f.second,t,180,202);
+            }
+        }
+        Wanxi.labStep(f);
+        f.tick(a,p);
+    }
+}
+
+fn actor(a:GL.Asset,doc:Format.Document)->Actor {
+    const p=Player.TryNew(a,Player.Clip(a,"idle"),60);check(p.ok,p.error);
+    const f=Wanxi.garment(a,doc);check(f.first.valid && f.second.valid,"Fitted cuffs required");
+    const loc=ALS.New();check(loc.SetDirectional(0.75),"Directional clips");
+    const h=Host.New();
+    const mesh=h.scene.entities.Get(2).mesh;
+    for i in 0..a.positions.Len(){mesh.positions.Push(a.positions.Get(i));mesh.normals.Push(a.normals.Get(i));}
+    for i in 0..(a.positions.Len()/3*2){mesh.uvs.Push(0);}
+    for i in a.indices {mesh.indices.Push(i as int64);}
+    return new Actor{host:h,loc:loc,p:p,stance:Wanxi.stance(),f:f,clip:"idle",offset:0};
+}
+
+class Stage {
+    parts:List<C.Mesh>; draw:List<C.Mesh>; clothIndex:int32; left:int32; right:int32;
+    device:Raster.Session; skin:Skin.Session; view:V.View; frame:V.Frame;
+    scratch:V.Raster; camera:List<C.Mesh>;
+    fn paint(a:GL.Asset,who:Actor) {
+        const h=who.host;const f=who.f;const p=who.p;
+        const hero=h.scene.entities.Get(2);const position=hero.transform.position;
+        check(hero.actor==h.actor && h.world.Alive(h.actor),"Missing scene actor");
+        const x=position.x*100;const y= -position.z*100;
+        const z=(position.y+who.offset)*100;
+        self.device.begin_frame();
+        const ok=self.skin.Apply(a,p.pose,self.device,self.parts);
+        check(ok,"Skin "+self.skin.error);
+        const draw=self.draw;
+        const s=self.scratch;s.start_heat(-1);
+        const cloth=C.new_mesh("knit");
+        var base=0;
+        for i in 0..self.parts.Len(){
+            const m=self.parts.Get(i);
+            const sleeve=i==self.left || i==self.right;
+            if(sleeve){
+                if(i==self.left){check(f.first.deform(a,p.pose,m),"Left cuff");}
+                else{check(f.second.deform(a,p.pose,m),"Right cuff");}
+                Wanxi.knit(a,p,f,m,base,true,true,self.view.yaw,s);
+            }
+            // Publish local skinned positions on the BlackEngine actor.
+            who.publish(m,base);
+            for v in 0..m.vcount(){m.offset_pt(v,x,y,z);}
+            if(sleeve){cloth.append(m);}
+            base+=m.vcount();
+        }
+        check(base*3==hero.mesh.positions.Len() && s.heat.Len()==cloth.vcount(),"Actor topology");
+        s.paint_index=self.clothIndex;draw.Set(self.clothIndex,cloth);
+        const shadow=Yard.shadow();
+        for i in 0..shadow.vcount(){shadow.offset_pt(i,x,y,0);}
+        draw.Set(draw.Len()-1,shadow);
+        const box=self.camera.Get(0);
+        box.set_pt(0,C.v3(x,y,-12));box.set_pt(1,C.v3(x,y,238));
+        self.device.paint(self.frame,draw,self.camera,self.view,1,false,s,true);
+        const backend=self.device.backend;
+        check((backend=="metal-compute" || backend=="d3d11-compute") && backend==self.skin.backend,"Native compute required");
+        f.record(backend);
+    }
+    fn pixels()->bytes {
+        const buf=self.frame;const rgba=Bytes.New(buf.w*buf.h*4);
+        for i in 0..buf.w*buf.h {
+            const px=Ptr.Add(buf.pixels,i*4);
+            rgba[4*i]=Ptr.LoadU8(Ptr.Add(px,2)) as int32;rgba[4*i+1]=Ptr.LoadU8(Ptr.Add(px,1)) as int32;
+            rgba[4*i+2]=Ptr.LoadU8(px) as int32;rgba[4*i+3]=255;
+        }
+        return rgba;
+    }
+    fn close(){self.skin.Close();self.device.close(self.scratch);self.frame.close();}
+}
+
+fn stage(a:GL.Asset,doc:Format.Document,h:Host.Host)->Stage {
+    const parts:List<C.Mesh> = List.New();const draw:List<C.Mesh> = List.New();
+    var base=0;var start=0;var left= -1;var right= -1;
+    for mesh in doc.Meshes {
+        const q=mesh.Primitives.Get(0);const mat=doc.Materials.Get(q.Material as int32);
+        const n=doc.Accessors.Get(q.Attributes.Get("POSITION") as int32).Count as int32;
+        var size=n;if(q.Indices>=0){size=doc.Accessors.Get(q.Indices as int32).Count as int32;}
+        const m=C.new_mesh(mesh.Name);
+        m.r=Cel.srgb(a.colors.Get(base*4));m.g=Cel.srgb(a.colors.Get(base*4+1));m.b=Cel.srgb(a.colors.Get(base*4+2));
+        m.roughness=mat.Pbr.RoughnessFactor;m.metallic=mat.Pbr.MetallicFactor;
+        for i in 0..n {m.add_vert(0,0,0);}
+        for t in 0..(size/3){
+            const j=start+3*t;
+            m.add_tri(a.indices.Get(j)-base,a.indices.Get(j+1)-base,a.indices.Get(j+2)-base);
+        }
+        if(mat.Name=="left_stkg"){left=parts.Len();}
+        if(mat.Name=="right_stkg"){right=parts.Len();}
+        if(mat.Name!="left_stkg" && mat.Name!="right_stkg"){draw.Push(m);}
+        parts.Push(m);start+=size;base+=n;
+    }
+    check(left>=0 && right>=0 && start==a.indices.Len() && base*3==a.positions.Len(),"Mesh mapping");
+    const camera:List<C.Mesh> = List.New();
+    const box=C.new_mesh("framing");box.add_vert(0,0,0);box.add_vert(0,0,1);camera.Push(box);
+    const view=V.new_view();view.mode="cel";view.grid=false;view.studio_backdrop=true;
+    view.perspective=false;view.yaw=37;view.pitch=8;view.zoom=1.0/0.745;
+    const slot=draw.Len();draw.Push(C.new_mesh("cloth"));
+    const props=Yard.parts(h);for item in props {draw.Push(item);}
+    draw.Push(Yard.shadow());
+    return new Stage{parts:parts,draw:draw,clothIndex:slot,left:left,right:right,
+        device:Raster.session(),skin:Skin.New(),view:view,frame:V.frame(768,704),scratch:V.raster(),camera:camera};
+}
+
+
+fn movement(f:Knit.Fit)->float64 {
+    if(f.field.held && f.shifted>0){return f.peak;}
+    return 0;
+}
+
+fn trace(who:Actor)->json {
+    const h=who.host;const f=who.f;
+    const row=Json.Object();
+    Json.Set(row,"tick",Json.FromI64(h.tick));Json.Set(row,"state",Json.FromString(who.loc.state));
+    Json.Set(row,"clip",Json.FromString(who.clip));
+    Json.Set(row,"forward_cm_s",Json.FromF64(h.forward));
+    Json.Set(row,"height_m",Json.FromF64(h.y));Json.Set(row,"z_m",Json.FromF64(h.z));
+    Json.Set(row,"ground",Json.FromBool(h.ground));Json.Set(row,"landed",Json.FromBool(h.landed));
+    Json.Set(row,"left_held",Json.FromBool(f.first.field.held));Json.Set(row,"right_held",Json.FromBool(f.second.field.held));
+    Json.Set(row,"left_cm",Json.FromF64(f.first.peak));Json.Set(row,"right_cm",Json.FromF64(f.second.peak));
+    return row;
+}
+
+fn validate(a:GL.Asset,doc:Format.Document,stem:string,style:string,preview:bool,out:json)->bool {
+    const who=actor(a,doc);const viewport=stage(a,doc,who.host);
+    const left=QA.New(a,doc,"left_");const right=QA.New(a,doc,"right_");
+    const f=who.f;const h=who.host;
+    const movie=Film.writer(".webm",768,704,20,1);
+    const rows=Json.Array();
+    const states=["run","jump","land","crouch","reverse"];
+    const counts:List<int32> = [0,0,0,0,0];
+    var height=0.0;var touch=0;var distance=0.0;var count=0;
+    for t in 1..271{
+        who.step(a,t,true,style=="storm");
+        check(left.Sample(a,who.p.pose,f.first) && right.Sample(a,who.p.pose,f.second) &&
+            QA.Pair(left,right),"Invalid sample at "+ToString(t));
+        const displacement=Math.Max(movement(f.first),movement(f.second));
+        const state=who.loc.state;
+        if(displacement>0.1){
+            for i in 0..states.Len(){
+                if(state==states.Get(i)){counts.Set(i,counts.Get(i)+1);}
+            }
+            if(h.landed && state=="land"){touch+=1;}
+        }
+        check((state=="jump")==(!h.ground),"ALS contact at "+ToString(t));
+        height=Math.Max(height,h.y);distance=Math.Max(distance,h.z);
+        Json.Push(rows,trace(who));
+        const shot=t==30 || t==75 || t==102 || t==147 || t==192 || t==270;
+        if(shot || (preview && t%3==0)){
+            viewport.paint(a,who);
+            const rgba=viewport.pixels();
+            if(shot){
+                const png=Png.encode_rgba8(rgba,0,768,704,3072,8388608);
+                check(png.ok,"Encode "+state);
+                FileSystem.write_byte_buf(stem+"."+state+".png",png.data);
+            }
+            if(preview){
+                const ok=movie.push(rgba);check(ok,movie.error);count+=1;
+            }
+        }
+    }
+    if(preview){Wanxi.finish(movie,stem+".scene.webm",count);}
+    const held=Json.Object();
+    var covered=true;
+    for i in 0..states.Len(){
+        Json.Set(held,states.Get(i),Json.FromI64(counts.Get(i) as int64));
+        if(counts.Get(i)<3){covered=false;}
+    }
+    const released= !f.first.field.active && !f.second.field.active;
+    const skin=viewport.skin;
+    const ok=covered && touch==1 && height>0.5 && h.hits>0 && Math.Abs(distance-3.06)<0.001 &&
+        left.problems==0 && right.problems==0 && left.pairs==270 && right.pairs==270 && released &&
+        left.returning>0 && right.returning>0 && skin.samples>0 && f.oriented>0 && (!preview || count==90);
+    Json.Set(out,"held_ticks",held);
+    Json.Set(out,"landing_events",Json.FromI64(touch as int64));
+    Json.Set(out,"height_m",Json.FromF64(height));Json.Set(out,"travel_m",Json.FromF64(distance));
+    Json.Set(out,"collision_hits",Json.FromI64(h.hits));Json.Set(out,"released",Json.FromBool(released));
+    Json.Set(out,"ticks",Json.FromI64(h.tick));Json.Set(out,"entity",Json.FromI64(h.actor));
+    Json.Set(out,"left",left.Report());Json.Set(out,"right",right.Report());
+    Json.Set(out,"compute",Json.FromString(f.backend));Json.Set(out,"skin",Json.FromString(skin.backend));
+    Json.Set(out,"skin_samples",Json.FromI64(skin.samples));Json.Set(out,"max_skin_error_cm",Json.FromF64(skin.maxErrorCm));
+    Json.Set(out,"gpu_frames",Json.FromI64(skin.frames));Json.Set(out,"movie_frames",Json.FromI64(count as int64));
+    Json.Set(out,"knit_samples",Json.FromI64(f.samples));Json.Set(out,"knit_oriented",Json.FromI64(f.oriented));
+    Json.Set(out,"max_stretch",Json.FromF64(f.maxStretch));Json.Set(out,"max_sheen",Json.FromF64(f.maxSheen));
+    FileSystem.write_text(stem+".ticks.json",Json.Stringify(rows));
+    viewport.close();h.Close();
+    return ok;
+}
+// Restrict picking to visible fabric. Invert the posed triangle hit into
+// rest space once, then let the selected patch travel with the character.
+class Pick {
+    depth:float64; side:int32; u:float64; theta:float64;
+    fn find(a:GL.Asset,m:C.Mesh,fit:Knit.Fit,id:int32,cam:V.Projection,x:float64,y:float64){
+        const p=C.v3(0,0,0);const q=C.v3(0,0,0);const r=C.v3(0,0,0);
+        for t in 0..m.tcount(){
+            const i=m.tris.Get(3*t);const j=m.tris.Get(3*t+1);const k=m.tris.Get(3*t+2);
+            cam.project_into(m.x.Get(i),m.y.Get(i),m.z.Get(i),p);
+            cam.project_into(m.x.Get(j),m.y.Get(j),m.z.Get(j),q);
+            cam.project_into(m.x.Get(k),m.y.Get(k),m.z.Get(k),r);
+            const den=(q.x-p.x)*(r.y-p.y)-(r.x-p.x)*(q.y-p.y);
+            if(Math.Abs(den)<1e-8){continue;}
+            const b=((x-p.x)*(r.y-p.y)-(r.x-p.x)*(y-p.y))/den;
+            const c=((q.x-p.x)*(y-p.y)-(x-p.x)*(q.y-p.y))/den;
+            const d=1-b-c;if(b<0 || c<0 || d<0){continue;}
+            const depth=d*p.z+b*q.z+c*r.z;
+            if(depth<=self.depth){continue;}
+            const xyz=a.positions;
+            const ii=(fit.start+i)*3;const jj=(fit.start+j)*3;const kk=(fit.start+k)*3;
+            const height=100*(d*xyz.Get(ii+1)+b*xyz.Get(jj+1)+c*xyz.Get(kk+1));
+            fit.at(height);
+            const dx=100*(d*xyz.Get(ii)+b*xyz.Get(jj)+c*xyz.Get(kk))-fit.cx;
+            const dy= -100*(d*xyz.Get(ii+2)+b*xyz.Get(jj+2)+c*xyz.Get(kk+2))-fit.cy;
+            self.depth=depth;self.side=id;
+            self.u=Math.Min(1,(height-fit.low)/(fit.high-fit.low));
+            self.theta=Math.Atan2(dy/fit.ry,dx/fit.rx);
+        }
+    }
+}
+
+fn pick(a:GL.Asset,f:Wanxi.Fabric,v:Stage,x:int32,y:int32)->bool {
+    if(v.frame.pick(x,y)!=v.clothIndex){return false;}
+    const cam=V.projection(v.camera,v.view,768,704,1);
+    const hit=new Pick{depth:-1e30,side:0,u:0,theta:0};
+    hit.find(a,v.parts.Get(v.left),f.first,1,cam,(x as float64)+0.5,(y as float64)+0.5);
+    hit.find(a,v.parts.Get(v.right),f.second,2,cam,(x as float64)+0.5,(y as float64)+0.5);
+    return f.grabPatch(hit.side,hit.u,hit.theta,x,y);
+}
+
+// The window is a separate pass. It never changes the validation trace.
+fn present(a:GL.Asset,doc:Format.Document,limit:int32,out:json)->bool {
+    const w=Native.open_window("Wanxi  /  ALS     Drag fabric  ·  Space to pause motion  ·  Esc",768,704);
+    check(!w.closed,"Cannot open scene window");
+    const who=actor(a,doc);const f=who.f;const v=stage(a,doc,who.host);
+    var shown=0;var t=0;var paused=false;var moved=false;
+    var last=OperatingSystem.monotonic_ms();var credit:int64=1000;
+    while(!w.closed){
+        w.poll();if(w.closed || w.code==27){break;}
+        if(w.width<=0 || w.height<=0){Wanxi.labInput(f,0,0,false);Time.SleepMs(16);continue;}
+        const width=Math.Imin(w.width,w.height*768/704);
+        const height=width*704/768;
+        if(height<=0){Time.SleepMs(10);continue;}
+        const x0=(w.width-width)/2;const y0=(w.height-height)/2;
+        if(limit==0){
+            if(w.code==32){paused= !paused;}
+            const x=((w.x-x0)*768/width) as int32;
+            const y=((w.y-y0)*704/height) as int32;
+            if(shown>0 && w.code==513 && f.grab==0){pick(a,f,v,x,y);}
+            if(f.grab>0){Wanxi.labInput(f,x,y,w.lbtn && w.code!=514);}
+        }
+        const now=OperatingSystem.monotonic_ms();
+        credit+=60*Math.Imin(250,Math.Imax(0,now-last));last=now;
+        if(limit>0){
+            var steps=3;
+            if(shown==0){steps=30;}
+            if(shown==1){steps=45;Wanxi.labInput(f,f.x0+60,f.y0-32,true);}
+            if(shown==2){steps=27;Wanxi.labInput(f,0,0,false);}
+            if(shown==3){steps=45;}
+            credit=(steps as int64)*1000;
+        }
+        if(credit<1000){Time.SleepMs(3);continue;}
+        while(credit>=1000){
+            credit-=1000;
+            if(paused && t>0){Wanxi.labStep(f);}
+            else{t=t%270+1;who.step(a,t,false,false);}
+        }
+        v.paint(a,who);
+        if(limit>0 && shown==0){
+            // Exercise real, depth-tested material picking in the run pose.
+            var found=false;
+            for y in 0..704 {
+                for x in 0..768 {
+                    if(v.frame.pick(x,y)!=v.clothIndex || v.frame.pick(x+2,y+2)!=v.clothIndex){continue;}
+                    if(pick(a,f,v,x+1,y+1)){found=true;break;}
+                }
+                if(found){break;}
+            }
+            check(found,"Visible sleeve selection");
+        }
+        if(f.first.shifted+f.second.shifted>0){moved=true;}
+        const image=w.from_bgra(v.frame.pixels,768,704);
+        check(image.w==768 && image.h==704,"Native upload");
+        w.begin(0x171c23);w.region(image,x0,y0,width,height,0,0,1,1);w.end();
+        w.dispose_img(image);
+        shown+=1;if(limit>0 && shown>=limit){break;}
+    }
+    Wanxi.labInput(f,0,0,false);
+    Json.Set(out,"window",Json.FromString(w.backend));Json.Set(out,"shown",Json.FromI64(shown as int64));
+    Json.Set(out,"window_compute",Json.FromString(f.backend));Json.Set(out,"pointer_deformed",Json.FromBool(moved));
+    v.close();who.host.Close();w.close();
+    return shown>0 && (limit==0 || (shown==limit && (shown==1 || moved)));
+}
+
+fn main(){
+    const args=OperatingSystem.args();check(args.Len()==5,"model.glb dir outfit mode window_frames");
+    const data=FileSystem.read_byte_buf(args.Get(0));const bundle=GL.ReadBundle(data);
+    const a=bundle.asset;check(a.ok,a.error);
+    const style=args.Get(2);const stem=args.Get(1)+"/"+style;const mode=args.Get(3);
+    const limit=args.Get(4).ToInt() as int32;
+    const out=Json.Object();Json.Set(out,"style",Json.FromString(style));Json.Set(out,"mode",Json.FromString(mode));
+    var ok=true;
+    if(mode!="play"){ok=validate(a,bundle.document,stem,style,mode=="preview",out);}
+    if(ok && (mode=="play" || limit>0)){ok=present(a,bundle.document,limit,out);}
+    Json.Set(out,"ok",Json.FromBool(ok));
+    const text=Json.Stringify(out);Io.Println(text);FileSystem.write_text(stem+".scene.json",text);
+    check(ok,"Scene acceptance failed");
+}

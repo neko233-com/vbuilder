@@ -6,9 +6,15 @@ param(
     [ValidateSet('patrol','storm')][string]$Knit,
     [ValidateRange(0,10000)][int]$WindowFrames=0,
     [string]$EngineRoot='../BlackEngine',
-    [string]$WangExe=$env:WANG_EXE
+    [string]$WangExe=$env:WANG_EXE,
+    [ValidateSet('patrol','storm')][string]$Scene,
+    [switch]$Play
 )
 $ErrorActionPreference='Stop'
+if ($Scene -and $Knit) { throw 'Run -Scene separately from -Knit' }
+if ($Play -and (!$Scene -or $Preview -or $WindowFrames)) {
+    throw 'Use -Play with -Scene alone. Omit -Preview and -WindowFrames for interactive play.'
+}
 function Assert-WanxiParts([string]$Base) {
     $data=[IO.File]::ReadAllBytes("$Base.glb")
     $size=[BitConverter]::ToInt32($data,12)
@@ -59,6 +65,7 @@ try {
     Copy-Item $animator,"$e/src/animation/SkeletalAnimator.wang","$e/src/animation/Locomotion.wang","$e/src/animation/LegIK.wang" "$d/src/animation"
     Copy-Item "$e/src/render/StockingMaterial.wang","$e/src/physics/KnitPull.wang" $d
     Copy-Item $water $d
+    if ($Scene) { & ./scripts/stage-wanxi-host.ps1 -EngineRoot $e -Output $d | Out-Null }
     $inputs=@((Get-ChildItem $d -Recurse -Filter '*.wang').FullName)
     $hashes=@($inputs | ForEach-Object { [ordered]@{
         source=[IO.Path]::GetRelativePath((Resolve-Path $d).Path,$_)
@@ -67,6 +74,45 @@ try {
     & ./scripts/stage-imports.ps1 -WangExe $w -EngineFiles $inputs
     if ($LASTEXITCODE) { throw 'Engine imports failed' }
     Copy-Item integration/WanxiRuntime.wang,integration/KnitFit.wang $d
+    if ($Scene) {
+        $Scene=$Scene.ToLowerInvariant()
+        $mode=if ($Play) { 'play' } elseif ($Preview) { 'preview' } else { 'qa' }
+        $base="$Character/$Scene"
+        Assert-WanxiParts $base
+        $modelHash=(Get-FileHash -LiteralPath "$base.glb").Hash
+        $partsHash=(Get-FileHash -LiteralPath "$base.parts.json").Hash
+        & ./scripts/stage-imports.ps1 -WangExe $w
+        if ($LASTEXITCODE) { throw 'GUI imports failed' }
+        Copy-Item integration/WanxiScene.wang,integration/WanxiHost.wang,integration/KnitChecks.wang,integration/Yard.wang,integration/PaletteSkin.wang $d
+        $drivers=[ordered]@{}
+        foreach ($file in 'WanxiScene','WanxiHost','WanxiRuntime','KnitFit','KnitChecks','Yard','PaletteSkin') {
+            $drivers[$file]=(Get-FileHash -LiteralPath "$d/$file.wang").Hash
+        }
+        & $w check "$d/WanxiScene.wang"
+        if ($LASTEXITCODE) { throw 'Scene ownership check failed' }
+        & $w build-bin "$d/WanxiScene.wang" --backend native --no-plugins -o "$d/scene"
+        if ($LASTEXITCODE) { throw 'Scene AOT build failed' }
+        $exe=if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
+        New-Item -Type Directory -Path "$d/frames" | Out-Null
+        & "$d/scene/$exe" "$base.glb" "$d/frames" $Scene $mode $WindowFrames
+        if ($LASTEXITCODE) { throw "Scene $mode failed for $Scene" }
+        $receipt="$d/frames/$Scene.scene.json"
+        $report=Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+        if ($report.ok -isnot [bool] -or !$report.ok) { throw "Scene did not pass. See $receipt" }
+        if ((Get-FileHash -LiteralPath "$base.glb").Hash -ne $modelHash -or
+            (Get-FileHash -LiteralPath "$base.parts.json").Hash -ne $partsHash) {
+            throw "Scene inputs changed during playback for $Scene"
+        }
+        [ordered]@{
+            engine=$rev; sources=$hashes; models=[ordered]@{ $Scene=$modelHash }; parts=$partsHash
+            wang=(& $w --version | Out-String).Trim(); cwang=$env:CWANG
+            host=[Runtime.InteropServices.RuntimeInformation]::OSDescription
+            scene=$Scene; mode=$mode; window_frames=$WindowFrames; drivers=$drivers
+            receipt=(Get-FileHash -LiteralPath $receipt).Hash
+        } | ConvertTo-Json -Depth 5 | Set-Content "$d/frames/run.json"
+        Write-Output "$d/frames"
+        return
+    }
     if ($Knit) {
         if ($Preview) { throw 'Run -Knit separately from -Preview' }
         if ($WindowFrames -gt 0 -and $WindowFrames -lt 3) { throw 'The window check needs at least 3 frames' }
@@ -83,7 +129,7 @@ try {
         if ($LASTEXITCODE) { throw 'Knit window failed' }
         return
     }
-    if ($WindowFrames) { throw 'Set -Knit to use -WindowFrames' }
+    if ($WindowFrames) { throw 'Set -Knit or -Scene to use -WindowFrames' }
     & $w check "$d/WanxiRuntime.wang"
     if ($LASTEXITCODE) { throw 'Ownership check failed' }
     & $w build-bin "$d/WanxiRuntime.wang" --backend native --no-plugins -o "$d/player"

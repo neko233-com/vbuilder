@@ -71,6 +71,20 @@ if ($LASTEXITCODE) { throw 'View capture failed' }
 
 [接触检查](../../../integration/WanxiContact.wang) 按播放网格的三角面范围恢复分件。日巡与夜潮每个身体剪辑取 24 个时刻，检查双腿之间、左右袜筒与双腿之间、手和腿与裙片及内衬之间、手与腰包之间的严格三角面相交。夜潮另查雨衣后摆与包边。每套 744 个姿势，报告写入 `{id}-contact.csv`。该检查不排除两采样时刻之间的穿插、共面重叠或整体包含，也不代表动态布料仿真。
 
+## 港口训练场
+
+```powershell
+& ./scripts/test-wanxi.ps1 -Character $out -Scene patrol -Preview -WindowFrames 6
+& ./scripts/test-wanxi.ps1 -Character $out -Scene storm -Preview -WindowFrames 5
+& ./scripts/test-wanxi.ps1 -Character $out -Scene patrol -Play
+```
+
+[场景入口](../../../integration/WanxiScene.wang)加载 BlackEngine 的 SceneStack、World 和实体组件。地面射线来自 Physics3d，限位条用 StaticSweep 约束水平移动。地面是平面，限位条是一段不可跨越的训练边界。控制器按 60 Hz 读取碰撞后的实际速度和接地状态，驱动 ALS、SkeletalAnimator 与足部 IK。腾空时按离地高度和纵向速度对齐跳跃剪辑。每个显示帧将引擎骨骼矩阵送入 GPU 蒙皮，按部件抽查顶点，并将形变后的局部坐标写回角色实体。vbuilder 负责材质显示和 GPU 光栅化。图中的接触影是脚底投影标记。
+
+`-Scene` 每轮 270 步。日巡与夜潮在相同动作下分别测试左右两侧，保持一处抓点跨越跳跃和落地。只有实际移动超过 1 mm 的抓持才计入相应动作。每一步检查固定端、回复、塌面、自交、同侧和对侧穿腿、两筒相交。结果覆盖离散采样时刻的严格交叉与包含，未覆盖帧间连续碰撞和完全共面重叠。查看输出目录中的 `<outfit>.scene.json`、`<outfit>.ticks.json` 和 `run.json`。后者记录引擎版本、装束和源文件摘要。`-Preview` 用 wang-av 生成 20 fps 的 90 帧 WebM 并逐帧解码。逻辑频率和预览帧率都不能用来推断实际窗口性能。
+
+`-WindowFrames N` 另起一次原生窗口验证，沿渲染得到的可见三角形反算抓点。至少两帧可确认抓取后产生形变，第三帧起释放。`-Play` 单独打开循环演示，拖动运动中的织物，空格暂停或恢复角色运动，Esc 退出。暂停期间仍可测试拉扯与回弹。交互运行不计入自动验收。
+
 ## 头颈和袜筒的调整
 
 脸部截面在鼻根和眼窝附近加密，改变眼形时要一起复拍 45°、60°、65° 和正侧面。颈部用 15 圈截面从肩部延伸到下颌，140.8 至 146.65 cm 在颈骨与头骨间过渡。立领与滚边带内壁，从胸骨过渡到颈骨。检查 `listen` 时要同时看下巴、领口后沿和耳机。
