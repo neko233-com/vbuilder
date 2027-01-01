@@ -9,6 +9,7 @@
 | 文件或标记 | 可编辑内容 | 同步检查 |
 | --- | --- | --- |
 | [wanxi.vbuilder](wanxi.vbuilder) 的 HEAD 和 HAIR | 五官壳、独立发束和两节马尾 | 角色面向 −Y，左侧在 +X。保留左额两枚青夹。 |
+| [hair.guides.json](hair.guides.json) | 发根到发梢的引导线、截面、扭转角和色板 | 保留源里的发饰和绑定标记。 |
 | `# FACE`、`fx_表情_侧别_部件` | 眉眼、口形和图形化表情 | [十二格参考](art/reactions.png) 按行读取。未启用的面部组在颅内收纳。 |
 | `# @outfit patrol` 以下 | 日巡装、袖口、黑靴、腰包和电台 | 修改时注意相对骨架的偏移。 |
 | [storm.vbuilder](storm.vbuilder)、[workshop.vbuilder](workshop.vbuilder) | 仅衣装与身体替换段 | 头和表情取自日巡源。三个完整工程在构建后生成。 |
@@ -17,6 +18,26 @@
 | [bake.wang](bake.wang) | 组合、逐件检查、权重和多动作导出 | 几何修改后重建。旧绑定的几何摘要会失效。 |
 
 每个 `part "ID" = ...` 独立命名。材质在下一行。保留分组注释和每行一个声明的约定。长度单位 cm。角色配方读取 `# @bind A` 作为刚性归属。写成 `# @bind A B 39 49` 时，Z 不高于 39 的顶点归 B，不低于 49 的归 A，区间用平滑权重。腿和袜筒在膝后将区间两端各放宽至多 10 cm，减少冲刺时膝后折叠。此约定由本目录的构建工具读取，普通建模脚本仍将它视为注释。先改一组，检查轮廓和动画，再考虑相邻组。
+
+## 调整发束
+
+按组名和部件 ID 定位 84 片弧形发片和 48 根细丝。引导线每行依次给出中心点的 X、Y、Z 和半宽，发片可以增加第五个数控制截面滚转角。先改轮廓和发梢走向，再调宽度。
+
+| 分组 | 位置 | 绑定 |
+| --- | --- | --- |
+| `fringe`、`sides` | 刘海和两侧鬓发 | 随头骨，露出眉眼、耳廓与青夹 |
+| `cap`、`nape` | 头顶分缝、后脑和颈后 | 随头骨，发根汇入发帽或相邻发束 |
+| `fall`、`flyaways` | 高马尾、散开的长发和细丝 | `pony_root` 到 `pony_end`，在 135 至 153 cm 之间平滑过渡 |
+
+用 [GenerateHair](../../../docs/cli.md#hair-guides) 传入引导线、新输出路径和现有 `wanxi.vbuilder` 模板。确认差异只涉及预期发束后更新模板。也可在 [Code Mode](../../../docs/agent.md#code-mode) 中直接定位生成的曲面。
+
+```
+const groom=vb.hair_generate({guides:input.guides,template:input.template});
+const page=vb.scene_state({script:groom.source,compact:true,part:"hair_fringe_inner",stages:true});
+return {sha256:groom.sha256,count:groom.count,lock:page.parts[0]};
+```
+
+运行 `wang test tests/wanxi_hair.test.wang --native` 检查模板是否逐字节重建、实体是否闭合、逐角 UV 是否完整、静止时发根能否沿接触的网格连到头部。检查动画时另看马尾根部、发带和领口。
 
 ## 本地构建
 
@@ -104,6 +125,23 @@ if ($LASTEXITCODE) { throw 'View capture failed' }
 ## 头颈和袜筒的调整
 
 脸部截面在鼻根和眼窝附近加密。微笑和眨眼共用 `eye_*` 开眼轮廓，左右眼分别布置高光。改眼形后复拍 45°、60°、65° 和正侧面，检查上睑是否贴合眼白、远眼是否越过脸颊轮廓。口形用 `mouth_*` 在头部原位编辑，收纳偏移保留在各表情的 `part` 上。颈部用 26 圈截面从肩部延伸到下颌，140.8 至 146.65 cm 在颈骨与头骨间过渡。立领与滚边带内壁，从胸骨过渡到颈骨。检查 `listen` 时要同时看下巴、领口后沿和耳机。
+
+烘焙后运行 [HeadCheck.wang](HeadCheck.wang) 复查日巡装。沿用上文的 `$w`、`$src`、`$out` 和 `$exe`，原生 GPU 视口按应用配置编译。
+
+```powershell
+$old = $env:CWANG
+try {
+    $env:CWANG = & ./scripts/wang-mode.ps1 -Profile Application
+    & $w check "$src/HeadCheck.wang" && & $w build-bin "$src/HeadCheck.wang" --backend native --no-plugins -o "$out-head"
+    if ($LASTEXITCODE) { throw 'Head check build failed' }
+    & "$out-head/$exe" $out
+    if ($LASTEXITCODE) { throw 'Check the patrol head and collar' }
+} finally { $env:CWANG = $old }
+```
+
+- 耳部检查采样耳根、耳轮、内耳与后脑发帽的网格顶点，确认各层贴合，排查发帽穿入耳廓。它无法排除仅由三角形边界造成的交叉。
+- 颈部检查回读绑定和动作库。每个身体动作取 49 个姿势，以立领末圈的 56 个顶点确定内沿，测量颈部截线到内沿的最小间隙和下巴到领口平面的最小高度。数值以 cm 计，覆盖采样姿势。
+- 眼缘检查在 19 个水平视角中分别绘制脸壳与微笑眉眼。每厘米 100 像素，按可见部件编号测量近侧眼上睑的缝隙和远侧眼越过脸部轮廓的像素。验收允许少于 1% 的采样列存在单像素间隙。远侧眼白和虹膜必须留在轮廓内。检查时隐藏头发，避免刘海遮住问题，软件光栅回退会失败。
 
 日巡的长筒袜上缘在 39.8 cm，夜潮的中筒袜上缘在 33.3 cm。高度以静置鞋底为基准。两套都露出膝盖和大腿。原画保留初始服装，当前网格以 [角色索引](character.json) 为准。每只袜筒使用 0.09 cm 厚的中空放样，靴口以下固定。支撑面 `left_leg_skin` 和 `right_leg_skin` 分别保留，方便独立检查。
 
