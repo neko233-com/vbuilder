@@ -3,6 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Character,
     [switch]$Preview,
+    [ValidateSet('patrol','storm')][string]$Knit,
+    [ValidateRange(0,10000)][int]$WindowFrames=0,
     [string]$EngineRoot='../BlackEngine',
     [string]$WangExe=$env:WANG_EXE
 )
@@ -55,7 +57,7 @@ try {
     if (!(Test-Path $animator)) { $animator="$e/src/animation/Animator.wang" }
     if (!(Test-Path $water)) { $water="$e/src/physics/Water.wang" }
     Copy-Item $animator,"$e/src/animation/SkeletalAnimator.wang","$e/src/animation/Locomotion.wang","$e/src/animation/LegIK.wang" "$d/src/animation"
-    Copy-Item "$e/src/render/StockingMaterial.wang" $d
+    Copy-Item "$e/src/render/StockingMaterial.wang","$e/src/physics/KnitPull.wang" $d
     Copy-Item $water $d
     $inputs=@((Get-ChildItem $d -Recurse -Filter '*.wang').FullName)
     $hashes=@($inputs | ForEach-Object { [ordered]@{
@@ -64,7 +66,24 @@ try {
     } })
     & ./scripts/stage-imports.ps1 -WangExe $w -EngineFiles $inputs
     if ($LASTEXITCODE) { throw 'Engine imports failed' }
-    Copy-Item integration/WanxiRuntime.wang $d
+    Copy-Item integration/WanxiRuntime.wang,integration/KnitFit.wang $d
+    if ($Knit) {
+        if ($Preview) { throw 'Run -Knit separately from -Preview' }
+        if ($WindowFrames -gt 0 -and $WindowFrames -lt 3) { throw 'The window check needs at least 3 frames' }
+        Assert-WanxiParts "$Character/$Knit"
+        & ./scripts/stage-imports.ps1 -WangExe $w
+        if ($LASTEXITCODE) { throw 'GUI imports failed' }
+        Copy-Item integration/WanxiKnit.wang $d
+        & $w check "$d/WanxiKnit.wang"
+        if ($LASTEXITCODE) { throw 'Window ownership check failed' }
+        & $w build-bin "$d/WanxiKnit.wang" --backend native --no-plugins -o "$d/knit"
+        if ($LASTEXITCODE) { throw 'Window AOT build failed' }
+        $exe=if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
+        & "$d/knit/$exe" "$Character/$Knit.glb" $WindowFrames
+        if ($LASTEXITCODE) { throw 'Knit window failed' }
+        return
+    }
+    if ($WindowFrames) { throw 'Set -Knit to use -WindowFrames' }
     & $w check "$d/WanxiRuntime.wang"
     if ($LASTEXITCODE) { throw 'Ownership check failed' }
     & $w build-bin "$d/WanxiRuntime.wang" --backend native --no-plugins -o "$d/player"
@@ -102,6 +121,17 @@ try {
                   $report.knit_oriented -lt 1 -or $report.max_sheen -le 0) {
             throw "Missing textile response for $style"
         } else {
+            $height=if ($style -eq 'patrol') { 39.8 } else { 33.3 }
+            if ([Math]::Abs($height-$report.cuff_cm) -gt 0.01) { throw "Unexpected cuff height for $style" }
+            $rest=(Get-FileHash "$d/frames/${style}_rest.png").Hash
+            foreach ($side in 1,2) {
+                if ($report."pull_cm_$side" -le 1 -or $report."shifted_$side" -lt 1 -or
+                    $report."return_ticks_$side" -notin (2..119) -or
+                    (Get-FileHash "$d/frames/${style}_pull$side.png").Hash -eq $rest -or
+                    (Get-FileHash "$d/frames/${style}_settled$side.png").Hash -ne $rest) {
+                    throw "Unexpected knit response for $style / $side"
+                }
+            }
             $csv="$d/frames/$style-contact.csv"
             & "$d/contact/$exe" $Character 24 all $style > $csv
             if ($LASTEXITCODE) { throw "Garment contact check failed for $style. See $csv" }
@@ -126,6 +156,7 @@ try {
     }
     [ordered]@{ engine=$rev; sources=$hashes; models=$models; wang=(& $w --version | Out-String).Trim()
         cwang=$env:CWANG; host=[Runtime.InteropServices.RuntimeInformation]::OSDescription
+        fit=(Get-FileHash "$d/KnitFit.wang").Hash
         driver=(Get-FileHash "$d/WanxiRuntime.wang").Hash; contact=(Get-FileHash "$d/WanxiContact.wang").Hash
     } | ConvertTo-Json -Depth 5 | Set-Content "$d/frames/run.json"
     Write-Output "$d/frames"
