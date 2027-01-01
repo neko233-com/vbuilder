@@ -995,7 +995,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `assets import FILE [--format FMT] [-o NEW.glb]` | Read static DAE/USDA, ASCII FBX 7.4, binary FBX 7.4/7.5 or delegated OBJ/STL/PLY/GLB/glTF. Report tier, units, parts, normals and losses. Optionally write static GLB. |
 | `timeline bake A.json --model hero.vbuilder --add-take B.json -o set.fbx` | Repeat `--add-take` up to 31 times with distinct clip names. Omit `--events`. Read back `animations` for all takes or `animation` for the current take. |
 | `assets import hero.fbx --skeletal --json` | Return `vbuilder.fbx.import/1` with joints, weights, UVs and baked tracks for the [supported layout](fbx-skel.md). Incompatible with mesh output. |
-| `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |
+| `assets reimport LOCAL.json PREVIOUS.json INCOMING.json [--apply]` | Read up to 256 MiB of UTF-8 per input. Plan (default) or apply reimport merge preserving local overrides and emitting pending mappings for disappeared parts/materials/bones. |
 | `geometry holes FILE.json [--fix]` | Validate planar multi-loop face with holes, report outer/hole/net areas and triangulate deterministically. |
 | `geometry retopo DRAFT.json [--reference FILE.vbuilder [--part NAME]] [-o NEW.vbuilder]` | Reopen a surface-snapped retopology draft, build its mesh against a reference scene and optionally write a new `.vbuilder` snapshot. |
 | `geometry branch SPEC.json` | Parse compact JSON branch seam spec, stitch shells/layers into continuous topology and report manifold/watertight counts. |
@@ -1003,7 +1003,7 @@ The following file/JSON driven subcommands expose the pure-Wang modules added in
 | `anim lip-sync TIMING.json FACE.json BODY.json [--offset-frames N] -o NEW.timeline.json` | [Merge mouth cues](lipsync.md) with an existing single-character take. |
 | `anim face-presets` | List character-independent face controller presets/channels. |
 | `anim face-eval BINDING.json VALUES.json` | Evaluate abstract expression channels into local bone rotations and shape weights. |
-| `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE]` | Record only changed object/bone/shape/material/controller/custom channels and merge into timeline-style tracks. |
+| `anim autokey PREV.json NEXT.json --frame N [--forced JSON] [--tracks FILE]` | Read snapshots and tracks up to 256 MiB each. Record only changed object/bone/shape/material/controller/custom channels and merge into timeline-style tracks. |
 | `anim remap CLIP.json CURVE.json [--apply]` | Sample nonlinear local time remap curve, or apply it to a timeline JSON while preserving unaffected ranges/endpoints. |
 | `views repair FILE.json [-o NEW.png]` | Run manual multi-view projection repair using `vbuilder.views-repair/1` request (atlas PNG + views + source/lock/seam/fallback rules), optionally write repaired PNG. |
 | `viewport quad FILE.json [--apply]` | Resolve linked four-pane camera/selection/center workspace bookmarks and axis locks. |
