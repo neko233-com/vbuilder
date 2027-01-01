@@ -104,7 +104,7 @@ The [compass shot](../examples/characters/astrolabe.shot.timeline.json) maps 24 
 {"id":"compass","kind":"actor","project_take":{"map":[[0,0],[15,24],[60,72],[75,24],[90,0]]}}
 ```
 
-Scene frames increase from zero through the last frame. Source frames may be fractional, repeat to hold a pose, or decrease to reverse motion. The map interpolates linearly between pairs and samples solved local keys and shape weights. Looping shots must return to the first sample or span a complete source loop. A mapped take drops clip metadata and rejects projects with equipment events or cloth bakes. Use matching clocks for those. The composition allows up to 1,048,576 mapped channel samples and 32 MiB expanded JSON.
+Scene frames increase from zero through the last frame. Source frames may be fractional, repeat to hold a pose, or decrease to reverse motion. The map interpolates linearly between pairs and samples solved local keys and shape weights. Looping shots must return to the first sample or span a complete source loop. A mapped take drops clip metadata and rejects projects with equipment events or cloth bakes. Use matching clocks for those. The composition allows up to 1,048,576 mapped channel samples and 256 MiB of expanded JSON.
 
 In Motion select an animated project actor and open **References → Project take**. Edit the JSON, scrub, undo or redo, then **Save refs** to retain a local override. **Make local** or CLI `--flatten` detaches the motion from its take and keeps the project link for the model and binding. Inspect the take in `references` from `timeline scene compose`. Copy its `revision_sha256` inside `project_take` to reject a changed project on reload.
 
@@ -367,7 +367,7 @@ Object references inside replacement values use final scene IDs. An optional
 `expect` tests the current value before replacement. Conflicts, cycles,
 duplicate IDs, mismatched rates, frame counts or loop modes fail composition.
 Limits include 12 nesting levels, 128 visited scenes including the root,
-128 objects, 256 edits per list and 32 MiB of expanded source text.
+128 objects, 256 edits per list and 256 MiB of expanded source text.
 
 Open a listed actor project and the shot, then choose **Motion → References**.
 Toggle loading and cameras, or paste a JSON object into **Edit refs** to replace

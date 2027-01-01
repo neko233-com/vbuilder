@@ -74,7 +74,7 @@ $hero = 'examples/characters/lune.vbuilder'
 }
 ```
 
-`schema`、`name`、`fps`、`duration` 必填。`name` 为 1–48 个小写 ASCII 字母、数字或下划线，导出自动加 `custom_`。`fps` 可为 1–120 的整数或 `[num,den]` 有理帧率（`den` 1–1001、`num` ≤ 120000 且 `1 ≤ num/den ≤ 120`；例如 NTSC `[24000,1001]`），`duration` 以秒计，必须对应 1–3600 个完整帧间隔（按有理数精确判断，小数 JSON 容差 0.0001 帧）。整数 `fps` 行为保持不变；有理帧率下 `Sequence.fps` 仍提供四舍五入的旧整数供旧调用方使用，精确值由 `timeline.rate_of(seq)` 与 `seq.clip.fps_num/fps_den` 给出。`loop` 默认 false；true 时以第 0 帧闭合最后一帧，作者仍需检查跨边界动作是否自然。`strips`、`markers` 各不超过 128 项，`tracks` 不超过 1024 项，至少有一个动作条、骨骼轨或形态轨。文档上限 32 MiB，骨骼总采样数不超过 1,048,576，未知字段、未知动作、无效骨骼或错序关键帧会报错。
+`schema`、`name`、`fps`、`duration` 必填。`name` 为 1–48 个小写 ASCII 字母、数字或下划线，导出自动加 `custom_`。`fps` 可为 1–120 的整数或 `[num,den]` 有理帧率（`den` 1–1001、`num` ≤ 120000 且 `1 ≤ num/den ≤ 120`；例如 NTSC `[24000,1001]`），`duration` 以秒计，必须对应 1–3600 个完整帧间隔（按有理数精确判断，小数 JSON 容差 0.0001 帧）。整数 `fps` 行为保持不变；有理帧率下 `Sequence.fps` 仍提供四舍五入的旧整数供旧调用方使用，精确值由 `timeline.rate_of(seq)` 与 `seq.clip.fps_num/fps_den` 给出。`loop` 默认 false；true 时以第 0 帧闭合最后一帧，作者仍需检查跨边界动作是否自然。`strips`、`markers` 各不超过 128 项，`tracks` 不超过 1024 项，至少有一个动作条、骨骼轨或形态轨。文档上限 256 MiB，骨骼总采样数不超过 1,048,576，未知字段、未知动作、无效骨骼或错序关键帧会报错。
 
 除源素材的 `offset`、`limit` 外，时间轴中的时间均以秒表示且必须落在整帧上（容许小数表示误差 0.0001 帧）。例如第 7 帧 / 24 fps 可写作 `0.29166667`。同一骨架的动作条先各重定向一次，再按数组顺序从绑定姿势逐层混合，最后应用编辑轨。
 

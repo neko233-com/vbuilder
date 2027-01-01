@@ -5,6 +5,7 @@ import "FsUtil.wang" as Files;
 import "ProjectFile.wang" as Project;
 import "ProjectPlan.wang" as Plan;
 import "ProjectObject.wang" as Objectdb;
+import "ProjectCapacity.wang" as Capacity;
 import "EditJson.wang" as J;
 import "DeliveryFrames.wang" as Images;
 import "AgentPublish.wang" as Writer;
@@ -27,7 +28,7 @@ fn copy_bytes(src:bytes) -> bytes {
 
 pub fn asset(rel:string,kind:string,data:bytes) -> Asset {
     const owned=copy_bytes(data);
-    var hash=""; if (owned.Len()>0) { hash=Images.signature(owned); }
+    const hash=Objectdb.digest(owned);
     return new Asset {rel:rel,kind:kind,hash:hash,data:owned};
 }
 
@@ -50,9 +51,10 @@ pub class Tree {
     pub fn add(item:Asset) {
         if (self.error!="") { return; }
         if (!safe(item.rel) || self.find(item.rel)>=0) { self.error="Duplicate or unsafe snapshot path: "+item.rel; return; }
+        self.error=Capacity.snapshot_error(item.rel,item.data.Len(),self.size,self.items.Len());
+        if (self.error!="") { return; }
         const owned=new Asset { rel:item.rel, kind:item.kind, hash:item.hash, data:copy_bytes(item.data) };
         self.size+=owned.data.Len() as int64;
-        if (self.items.Len()>=4096 || self.size>268435456 || owned.data.Len()>67108864) { self.error="Snapshot exceeds size limit"; return; }
         self.index.Set(Project.key(owned.rel),self.items.Len());
         self.items.Push(owned);
     }
@@ -65,13 +67,19 @@ pub class Tree {
         if (!safe(rel)) { self.error="Unsafe snapshot path: "+rel; return; }
         const path=Project.full(dir,rel);
         if (!Files.exists(path)) { self.add(asset(rel,kind,Bytes.New(0))); return; }
-        const meta=Plan.stat(path); const size=Json.AsI64(Json.Get(meta,"size"));
-        if (!J.flag(meta,"is_file") || J.flag(meta,"is_symlink") || size<1 || size>67108864 || self.size+size>268435456) {
-            self.error="Empty, unreadable, linked or oversized snapshot input: "+path; return;
+        const meta=Plan.stat(path); const size=Capacity.stat_size(meta);
+        if (!J.flag(meta,"is_file") || J.flag(meta,"is_symlink") || size<1) {
+            self.error="Empty, unreadable or linked snapshot input: "+path; return;
         }
-        const data=Files.read_bytes(path);
+        self.error=Capacity.snapshot_error(rel,size,self.size,self.items.Len()); if (self.error!="") { return; }
+        const data=Files.bounded_bytes(path,size as int32,size as int32);
         if (data.Len() as int64!=size) { self.error="Incomplete read: "+path; return; }
-        self.add(asset(rel,kind,data));
+        const hash=Objectdb.digest(data);
+        if (hash=="") { self.error="Cannot fingerprint snapshot file: "+path; return; }
+        // This fresh read already owns its bytes. Transfer them directly
+        // instead of copying once into an Asset and again into the Tree.
+        self.index.Set(Project.key(rel),self.items.Len()); self.size+=size;
+        self.items.Push(new Asset {rel:rel,kind:kind,hash:hash,data:data});
     }
     pub fn records() -> json {
         const rows=Json.Array();
@@ -151,6 +159,7 @@ pub fn read(path:string) -> Tree {
     if (m.code!="") { tree.error=m.error; return tree; }
     const leaf=Files.normalize_sep(Project.location(path)).Split("/").Last();
     tree.load(m.dir,leaf,"manifest");
+    if (tree.error!="") { return tree; }
     if (tree.items.Len()==0 || tree.items.Get(0).hash!=m.fingerprint) { tree.error="Project changed while reading"; return tree; }
     const fields=["binding","timeline","artReview","referenceViews"];
     for i in 0..m.inputs.Len() {
@@ -489,9 +498,11 @@ pub fn restore(root:string,rows:json) -> Tree {
     if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>4096) { tree.error="Invalid revision inventory"; return tree; }
     for i in 0..Json.Len(rows) {
         const row=J.row(rows,i); const hash=J.text(row,"sha256"); const rel=J.text(row,"path");
+        const size=J.get_int(row,"bytes",-1);
+        tree.error=Capacity.snapshot_error(rel,size,tree.size,tree.items.Len()); if (tree.error!="") { return tree; }
         var bytestr=Bytes.New(0);
-        if (hash!="") { bytestr=Objectdb.read(root,hash); }
-        if ((hash!="" && bytestr.Len()==0) || bytestr.Len()!=J.get_int(row,"bytes",-1)) {
+        if (hash!="") { bytestr=Objectdb.read_sized(root,hash,size); }
+        if ((hash!="" && bytestr.Len()==0) || bytestr.Len()!=size) {
             tree.error="Missing or corrupt object: "+rel; return tree;
         }
         tree.add(new Asset {rel:rel,kind:J.text(row,"kind"),hash:hash,data:bytestr});
