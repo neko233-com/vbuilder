@@ -128,7 +128,7 @@ vbuilder-cli viewport quad build/quad-request.json --json
 vbuilder-cli viewport quad build/quad-request.json --apply --json
 ```
 
-输入文件必须是 JSON 对象，schema 为 `vbuilder.viewport-quad-request/1`，字段严格校验（未知字段、未知窗格、非法值都会以 `E_INPUT` 拒绝）。文件上限 4 MiB。
+输入文件必须是 JSON 对象，schema 为 `vbuilder.viewport-quad-request/1`，字段严格校验（未知字段、未知窗格、非法值都会以 `E_INPUT` 拒绝）。文件上限 256 MiB。
 
 | 字段 | 必填 | 说明 |
 |---|---|---|

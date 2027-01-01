@@ -170,7 +170,7 @@ vbuilder-cli viewport cache build/cache-request.json --json
 vbuilder-cli viewport cache build/cache-request.json --disable-cache --json
 ```
 
-`FILE.json` must be a JSON object with schema `vbuilder.viewport-cache-request/1` (maximum 64 MiB, unknown fields rejected):
+`FILE.json` must be a JSON object with schema `vbuilder.viewport-cache-request/1` (maximum 256 MiB, unknown fields rejected):
 
 | Field | Required | Meaning |
 |---|---|---|
