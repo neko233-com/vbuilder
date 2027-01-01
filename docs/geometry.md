@@ -219,3 +219,15 @@ open_polygon_allowance(points=[(0,0),(4,0),(4,4),(0,4)],holes=[[(1,1),(1,3),(3,3
 ```
 
 Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1248 functions/52 modules, zero diagnostics and three selected Source tests passed. The 2×3 rectangle generated area 8.75 or 3.75 for signed ±0.25, and solid signed volume 4.375. The authored holed allowance produced area 18 and the two-loop UV-solidified result 16 vertices/32 triangles/96 UV corners and signed volume 5.4, retaining the front/back UV rows. Missing/duplicate arguments, invalid miter and collapsed hole refused. No integration native/WBC, full CLI, publisher, document transfer, GUI, renderer, physics, or user assets were tested.
+
+## Open sleeve/cuff loft (modeling script and geometry helper)
+
+`open_loft(rings,uv=true)` (or explicit `uv=false`) creates an uncapped side surface from equal-count, caller-corresponded horizontal XYZ rings. The underlying typed `OpenLoft.build` validates 2–32 rings of 3–128 vertices each, finite coordinates within ±1,000,000, strictly increasing ring heights, simple CCW XY boundaries and stable vertex order. It rejects opposing corresponding edges and degenerate side triangles before return. The existing uncapped BranchTopology side kernel is used without changing its established behavior. Vertices are listed in ring order; bottom/top boundary seams are the first vertex IDs of their rings. No cap, automatic correspondence, twist correction, global intersection check or physical garment fit is inferred.
+
+When UVs are enabled, each horizontal ring uses its own normalized perimeter arclength for U, with a seam at ring vertex zero (exact U=0/1), and V follows normalized authored height. Degenerate UV spans refuse. This gives an explicit side chart, not automatic atlas packing. Apply the verified open solidification profiles if thickness is wanted; the UV version needs two separated caller rectangles at the two cuff seams.
+
+```text
+open_loft([[(-2,-1,0),(2,-1,0),(2,1,0),(-2,1,0)],[(-1.5,-1,1),(1.5,-1,1),(1.5,1,1),(-1.5,1,1)],[(-1,-1,3),(1,-1,3),(1,1,3),(-1,1,3)]],uv=true) |> solidify_open_uv(-0.1,0.2,charts=[(0,2,3,3,4),(8,4,5,5,6)]) |> check(watertight)
+```
+
+Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1293 functions/54 modules, zero diagnostics; three selected Source tests passed. A tapered 3-ring sleeve produced 12 vertices/16 triangles/48 UV corners, eight boundary edges, exact sampled ring arclengths and normalized heights; `uv=false` retained the same side topology. The two-cuff pipeline produced a watertight shell of 24 vertices/48 triangles/144 UV corners with positive signed volume and retained front/back source UV rows. Missing/wrong UV flag, opposing correspondence, nonhorizontal/mismatched rings and wrong orientation refused. No full CLI, native/WBC integration, publisher, GUI, renderer, document transfer, global intersection or physical garment validation was performed.

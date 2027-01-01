@@ -475,10 +475,10 @@ Usable in `let` bindings or numeric expressions.
 
 ## 5. Primitives
 
-All return a new `core.Mesh`; closed primitives use CCW outward normals, and `open_panel` / `open_polygon` / `open_polygon_allowance` use +Z orientation. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel`, `open_polygon` and `open_polygon_allowance` accept the common placement kwargs
+All return a new `core.Mesh`; closed primitives use CCW outward normals, and `open_panel` / `open_polygon` / `open_polygon_allowance` use +Z orientation and `open_loft` produces outward uncapped side faces. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel`, `open_polygon`, `open_polygon_allowance` and `open_loft` accept the common placement kwargs
 in fixed order: `rot=(rx,ry,rz)` → `z0=<number>` → `at=(x,y)` / `(x,y,z)` / point list.
 
-Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel`, `open_polygon`, `open_polygon_allowance` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
+Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel`, `open_polygon`, `open_polygon_allowance`, `open_loft` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
 given Z.
 
 | Primitive | Parameters, defaults, valid ranges |
@@ -494,6 +494,7 @@ given Z.
 | `open_panel(width,height)` | Explicit open XY rectangle from origin to (width,height,0), two +Z-oriented triangles, no UV. Dimensions required, finite positive ≤1,000,000 scene units and product >1e-12; use pipeline transforms. |
 | `open_polygon(points,holes=[])` | Authored XY outline with optional holes, +Z orientation, outer CCW and holes CW, no repeated endpoint. 3–256 points per loop, at most 16 holes/512 points total; finite coordinates ±1,000,000. Validated triangulation retains declared vertex order; no UV; use existing `uv()`/solidification pipeline. |
 | `open_polygon_allowance(points,distance,max_miter=...,holes=[])` | Signed XY pattern offset with the same loop limits: required distance magnitude 1e-6–10,000 and explicit miter ratio 1–16. Positive expands outer/shrinks holes; negative reverses. Preserves vertex IDs and refuses malformed/collapsed/non-nested endpoint results, no automatic repair or physical fit. No UV; use pipeline operations. |
+| `open_loft(rings,uv=true/false)` | Uncapped side loft of 2–32 strictly increasing-Z horizontal, matching 3–128 CCW XYZ vertex rows. Explicit UV boolean, per-ring arclength U/seam and normalized height V. Validates finite bounds and local correspondence/side degeneration; no automatic twist, global intersection or cap. |
 | `cylinder(radius, height, segments=32)` | Alias `cyl`. `radius > 0`, `height > 0`, `segments` integer ≥ 6. |
 | `cone(radius1, radius2, height, segments=32)` | Bottom `radius1`, top `radius2` (≥ 0; at least one > 0; `radius2=0` for pointed cone), `height > 0`, `segments` ≥ 6. |
 | `sphere(radius, segments=32, rings=16)` | `radius > 0`, `segments` ≥ 6, `rings` ≥ 3. |
