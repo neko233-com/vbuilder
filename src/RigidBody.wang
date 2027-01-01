@@ -21,6 +21,20 @@ fn turn(v:C.V3,n:C.V3,cs:float64,sn:float64) -> C.V3 {
     return plus(plus(C.vMul(v,cs),n,C.vDot(v,n)*(1-cs)),C.vCross(n,v),sn);
 }
 
+// Binary64 exponent check before any ordered numeric comparisons.
+fn finite_scalar(v:float64) -> bool {
+    return (Math.Float64ToBits(v)/(4503599627370496 as uint64)) % (2048 as uint64)!=2047 as uint64;
+}
+fn finite_vector(v:C.V3) -> bool {
+    return finite_scalar(v.x) && finite_scalar(v.y) && finite_scalar(v.z);
+}
+fn valid_rows(m:C.Mesh) -> bool {
+    const nv=m.vcount();
+    if (m.y.Len()!=nv || m.z.Len()!=nv || m.tris.Len()%3!=0) { return false; }
+    for id in m.tris { if (id<0 || id>=nv) { return false; } }
+    return true;
+}
+
 pub class Body {
     surface:C.Mesh; tree:Bvh.BvhT; hull:Hull.Mass;
     // Keep a rigid prop's BVH in scaled local metres. The transform pivot
@@ -36,37 +50,66 @@ pub class Body {
         const d=C.vSub(p,self.center);
         return C.v3(C.vDot(d,self.basis.Get(0)),C.vDot(d,self.basis.Get(1)),C.vDot(d,self.basis.Get(2)));
     }
-    pub fn attach(parts:List<C.Mesh>,scale:C.V3) -> string {
+    // Validate all defining rows before any part-local index receives its
+    // aggregate offset. The old collider remains unchanged until commit.
+    fn attach_candidate(parts:List<C.Mesh>,scale:C.V3,dynamic:bool) -> string {
         if (self.inv!=0 || self.sphere || self.tree.node_count>0) { return "expected a fresh infinite-mass mesh collider"; }
-        const m=self.surface;
+        if (!finite_vector(scale)) { return "non-finite mesh collider scale"; }
+        var triangles=self.surface.tcount() as int64;
+        var vertices=self.surface.vcount() as int64;
+        if (triangles>200000 || vertices>400000) { return "mesh collider exceeds geometry budget"; }
+        if (!valid_rows(self.surface)) { return "invalid mesh collider coordinate or index extent"; }
         for part in parts {
-            if (m.tcount()+part.tcount()>200000 || m.vcount()+part.vcount()>400000) { return "mesh collider exceeds geometry budget"; }
-            m.append(part);
+            triangles+=part.tcount() as int64; vertices+=part.vcount() as int64;
+            if (triangles>200000 || vertices>400000) { return "mesh collider exceeds geometry budget"; }
+            if (!valid_rows(part)) { return "invalid mesh collider coordinate or index extent"; }
         }
-        if (m.tcount()==0) { return "empty mesh collider"; }
+        if (dynamic && triangles>128) { return "use up to 128 dynamic triangles"; }
+        if (triangles==0) { return "empty mesh collider"; }
+        const m=self.surface.clone();
+        for part in parts { m.append(part); }
+        var reach=self.reach;
         for i in 0..m.vcount() {
             const p=m.pt(i);
             const q=C.v3(p.x*scale.x,p.y*scale.y,p.z*scale.z);
-            self.reach=Math.Max(self.reach,C.vLen(q));
-            if (!(C.vLen(self.point(q))<1e6)) { return "mesh collider outside simulation bounds"; }
+            if (!finite_vector(q)) { return "non-finite scaled mesh collider coordinate"; }
+            const radius=C.vLen(q);
+            const wp=self.point(q);
+            if (!finite_scalar(radius) || !finite_vector(wp)) { return "mesh collider outside simulation bounds"; }
+            reach=Math.Max(reach,radius);
+            if (!(C.vLen(wp)<1e6)) { return "mesh collider outside simulation bounds"; }
             m.set_pt(i,q);
         }
-        for f in 0..m.tcount() { if (!(C.vLen(m.fnormal(f))>0.99)) { return "degenerate mesh collider triangle"; } }
-        self.tree=Bvh.build(m);
-        const b=self.tree.bounds;
-        self.half.set((b.Get(3)-b.Get(0))*0.5,(b.Get(4)-b.Get(1))*0.5,(b.Get(5)-b.Get(2))*0.5);
+        for f in 0..m.tcount() {
+            // Avoid a NaN ordered comparison inside fnormal for otherwise
+            // finite but extreme intermediate cross products.
+            const a=m.pt(m.tris.Get(f*3)); const b=m.pt(m.tris.Get(f*3+1)); const c=m.pt(m.tris.Get(f*3+2));
+            const cross=C.vCross(C.vSub(b,a),C.vSub(c,a));
+            if (!finite_vector(cross) || !finite_scalar(C.vLen(cross))) { return "invalid mesh collider triangle arithmetic"; }
+            if (!(C.vLen(m.fnormal(f))>0.99)) { return "degenerate mesh collider triangle"; }
+        }
+        var tree=Bvh.build(m);
+        const b=tree.bounds;
+        const half=C.v3((b.Get(3)-b.Get(0))*0.5,(b.Get(4)-b.Get(1))*0.5,(b.Get(5)-b.Get(2))*0.5);
+        const hull=Hull.mass();
+        var center=C.vMul(self.center,1);
+        if (dynamic) {
+            if (Math.Min(half.x,Math.Min(half.y,half.z))<0.0005) { return "thin dynamic mesh"; }
+            const err=hull.integrate(m); if (err!="") { return err; }
+            center=self.point(hull.center);
+            tree=Bvh.build(m); reach=0;
+            for i in 0..m.vcount() { reach=Math.Max(reach,C.vLen(m.pt(i))); }
+        }
+        self.surface=m; self.tree=tree; self.reach=reach;
+        self.half.set(half.x,half.y,half.z);
+        if (dynamic) { self.hull=hull; self.center=center; }
         return "";
     }
+    pub fn attach(parts:List<C.Mesh>,scale:C.V3) -> string {
+        return self.attach_candidate(parts,scale,false);
+    }
     pub fn convex(parts:List<C.Mesh>,scale:C.V3) -> string {
-        var count=0;
-        for part in parts { count+=part.tcount(); if (count>128) { return "use up to 128 dynamic triangles"; } }
-        const issue=self.attach(parts,scale); if (issue!="") { return issue; }
-        if (Math.Min(self.half.x,Math.Min(self.half.y,self.half.z))<0.0005) { return "thin dynamic mesh"; }
-        const err=self.hull.integrate(self.surface); if (err!="") { return err; }
-        self.center=self.point(self.hull.center);
-        self.tree=Bvh.build(self.surface); self.reach=0;
-        for i in 0..self.surface.vcount() { self.reach=Math.Max(self.reach,C.vLen(self.surface.pt(i))); }
-        return "";
+        return self.attach_candidate(parts,scale,true);
     }
     fn poly_from(m:C.Mesh) -> Hull.Poly {
         const p=Hull.poly();

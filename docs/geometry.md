@@ -131,3 +131,10 @@ vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder -
 `Diagnostics.diagnose(mesh).input_error` 非空时，几何统计尚未计算；此时 `finite=false` 表示输入未通过诊断预检，而不是断言每个坐标都是非有限值，`watertight=false` 也不是开放曲面的结论。不得把未计算的零值当作面积、体积或边数结果。命名拓扑 profile 直接返回失败和该输入原因，不进入后续面审计；警告汇总记录 `W_MESH_INPUT`，不把无效输入当作一个开放网格或参与相邻部件间隙计算。单独调用旧有低层 `audit_faces`、`closed_components`、`mesh_hash` 或 Core 统计仍须由调用者确保输入有效；此项不是整套 CLI、导入发布或所有调用路径的异常安全保证。
 
 实际证据：官方 Wang 1.1.0、macOS arm64、`CWANG=0`，直接测试模块 `tests/diagnostics_input.test.wang`（不经 AgentPublish）。所有权严格检查 87 函数 / 3 模块 / 0 诊断；新增 4 例在 Source、WBC、native 各 4/4 通过，共 12/12，无 unsupported，四次命令 stderr 均空，独立临时目录已清理。小四面体验证 4 顶点、4 面、6 边、1 连通分量及解析面积/体积；合成 NaN、正负无穷、有限超范围、数组长度/尾索引/越界、输入警告等均按预期拒绝。未重跑旧套件；未验证整套原生 CLI、Agent 工程发布、GPU、Windows 或其他平台。
+
+
+## 刚体碰撞网格的事务式挂接（定向 stock0 验收 · 2027-01-01）
+
+刚体数据层的 `RigidBody.Body.attach` 与 `convex` 在提交前先检查每个输入部件的独立坐标数组和三角形索引；禁止无效局部索引在拼接偏移后意外指向其他部件的顶点。总顶点/三角形预算使用 int64 累加，拒绝非有限缩放、缩放后非有限坐标、超出原有模拟范围以及不可用的法线计算。通过后在分离的候选网格上执行原有缩放、BVH、动态凸体质心与惯性张量计算；只有完整成功后才更新刚体的碰撞网格、BVH、范围和必要的质心/惯性状态。未通过时原刚体不发生部分挂接，调用者可修复输入后在同一对象重试，源网格不改写。已成功挂接的对象仍不允许直接再次挂接。此处不增加凹体分解、GPU 物理或实时模拟能力。
+
+实际证据：官方 Wang 1.1.0、macOS arm64、`CWANG=0`；直接模块 `tests/rigid_attach_transaction.test.wang` 严格所有权检查 212 函数 / 9 模块 / 0 诊断；新增 3 例 Source、WBC、native 各 3/3 通过，共 9/9，无 unsupported，四次命令 stderr 均为空且独立临时目录已清理。实际覆盖负索引/跨部件越界、缩放与范围晚期失败、退化三角形、非有限缩放/坐标、薄体/开放动态网格失败后的同对象重试，以及合法缩放、BVH、四面体质心和平移后的完整惯性响应。未重跑旧测试，未验证整套 CLI、发布锁、真实物理场景/求解器、GPU、Windows 或其他平台。
