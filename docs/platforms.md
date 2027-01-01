@@ -148,3 +148,24 @@ UE 夹具要求：手工预审的无脚本单文件 `/Game/VBFirst`（≤16 MiB�
 - 未验证/非目标：macOS arm64 实机运行与 GUI/Metal 验收、Linux（不构建、不发布、不验证）；当时跳过游戏引擎（VB-189/190）；新门禁见上。跨构建成功不等于目标平台验收通过。
 - Batch 8（2026-12-27，Blender 对标验证范围）：`release-candidate.ps1 -Mode Full` 使用当时脚本执行 12/12 套件通过（`passed=13` 含 Windows 平台项、`failed=0`、`untested=1` 仅 `platform:macos-arm64`、`non_target=2` Linux；Unity/Unreal/BlackEngine 三项 `status=skipped`，不阻塞验收），报告 `build/release-candidate/windows-x64-batch8-final/report.json`。真实 Blender 5.4 工程 `.blend` 导入/原生工程检查构建、Blender 能力表与测试证据见 [testing.md](testing.md) 与 [blend.md](blend.md)。
 - Batch 9（2026-12-27）：`release-candidate.ps1 -Mode Full`（引擎跳过）Windows x64 12/12 suites 通过（13 passed / 0 failed / 1 untested [macos-arm64] / 2 non-target；engines 3 skipped），报告 `build/release-candidate/windows-x64-batch9-final/report.json`；桌面 QuadView/ViewportCache 接线与 P11 深度 Blender 迁移验证见 [testing.md](testing.md)、[blend.md](blend.md)。
+
+### 2027-01-01 · 微型 vbuilder → BlackEngine 蒙皮导入边界
+
+这次只验证实际资产生产与指定 `--skinned` 读取器，不启动渲染器，不运行旧的人物/多帧夹具。vbuilder 生产版本 [85db49b](https://github.com/neko233-com/vbuilder/commit/85db49b9738ea7624affae8410bf7340d35b8f07)，官方 Wang 1.1.0 macOS arm64，当前整套 native CLI 为 hosted CWANG=1、plugins off（二进制 26,754,024 bytes，SHA-256 `f26eb6f998c0b51e3c3f6e45a5b1cd892c929b3d9ebc599ebf562c0062c0d493`）。只用自有微型合成夹具：`units("mm")`、`box(6,6,6) |> uv() |> material("steel")`、一个刚性骨骼、24 FPS 两帧间隔动作；再通过 revision-pinned `shape.set` 与 `shape.key` 生成相同网格的形态版本。两个文件都由真实 `agent bake` 生成并通过 vbuilder 通用 `delivery audit`（1 mesh/skin/joint/clip，12 三角面、24 展开顶点、0 退化 UV、0 贴图）；最初无 UV 的合成箱子被通用角色审计正确拒绝，补 UV 后才进入交接。
+
+| 合成 GLB | 原始字节 | SHA-256 | vbuilder 通用角色审计 | BlackEngine 指定蒙皮 profile |
+| --- | ---: | --- | --- | --- |
+| 基础蒙皮，无形态 | 4,524 | `089d8a783f1d09b0738d1ae5d91bf9d2a2a21635a4ff50641e63f86aacc6f5ce` | 通过 | source/native 均通过 |
+| 保留形态目标 | 5,940 | `3659c818a5c616ba8e678b6682d661bdef84de30e231e9c4c8d3691fd7525772` | 通过（1 目标、576 morph bytes） | source/native 均 exit 1，`unsupported morph mesh 0` |
+
+独立读取 GLB JSON/BIN 证明第二个文件保留真实、非零的紧密 FLOAT VEC3 POSITION 形态目标：accessor count 24，与基础位置数量相同，24 个非零差分标量。没有为了通过目标 profile 而删除形态数据。
+
+BlackEngine 使用 [ca539e7e](https://github.com/neko233-com/BlackEngine/commit/ca539e7ef2caf3908dfbf6baec716f5422736d65) 的专用 CLI 工程 `src/tools/gltf-inspect/Main.wang` 与现有共享读取器（不是复制整个引擎根工程）。官方 Wang 1.0.11 macOS arm64 stock CWANG=0，SHA-256 `da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`；ownership check 17 modules / 411 functions / 81 structs，exit 0。原生 arm64 Mach-O 646,640 bytes，SHA-256 `ef5e2359203dab05ab6e0610d71e2047cbefe6f585bdf44f258318b528e8d10c`，plugins off。对两份完全相同的独立复制字节运行：
+
+```powershell
+# 在 BlackEngine 根目录，输入仅为调用方提供的自有普通文件
+wang run src/tools/gltf-inspect/Main.wang -- FILE.glb --skinned
+blackengine-gltf-inspect FILE.glb --skinned
+```
+
+基础 positive 的 source/native JSON 原始字节完全相同，`blackengine.gltf-inspect/1`、`skinned:true`、1 个采样 clip `custom_gear_clip`、fingerprint `4524-2823071839`。形态变体两种运行均为明确拒绝、stdout 空，未生成 .meta；输入原始散列未改变，两边自有临时夹具已清理。普通通用 audit/inspect 不等同于显式 `--skinned` 目标验收；当前编辑和交付应保留形态，针对该读取器单独报告能力缺口，不静默剥离形态。此结果不代表渲染、GPU、真实机器的平台覆盖、Windows、旧 PowerShell 多帧脚本或整个 vbuilder stock-native 应用通过，也不是引擎真实 DrawCall 测量。
