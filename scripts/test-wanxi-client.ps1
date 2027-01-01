@@ -67,7 +67,7 @@ pub const height:int64 = 720;' |Set-Content "$Target/src/MacPlayerConfig.wang" -
     foreach($file in 'WanxiRuntime','WanxiHost','WanxiScene','PaletteSkin','KnitFit','KnitChecks','Yard'){
         Copy-Item "integration/$file.wang" $Target
     }
-    foreach($file in 'WanxiRoom','WanxiPages','WanxiPony','WanxiClient'){Copy-Item "integration/client/$file.wang" $Target}
+    foreach($file in 'WanxiRoom','WanxiLight','WanxiPages','WanxiPony','WanxiClient'){Copy-Item "integration/client/$file.wang" $Target}
     $hashes
 }
 
@@ -132,6 +132,59 @@ function Test-PlayerHair($Rows,$Checked,$Display) {
     }
 }
 
+function Test-ClientLighting([string]$Stem,$Checked,$Display,$Rows) {
+    $map=$Checked.hair_light.mapping
+    $hash=Get-ClientDigest "$Stem.light.json"
+    if($Checked.hair_light.shader -cne 'metal.be2.skin.cel_hair' -or $map.Count -lt 2 -or
+       $Checked.hair_light.changed_by_view -le 0 -or $Checked.hair_light.changed_by_sun -le 0 -or
+       $Checked.skin_dispatches -ne 273 -or $Display.skin_dispatches -ne 270 -or
+       ($map|ConvertTo-Json -Compress) -cne ($Display.hair_light.mapping|ConvertTo-Json -Compress) -or
+       $hash -cne (Get-ClientDigest "$Stem.display.light.json")){
+        throw 'Missing view, sun or deterministic Metal hair response'
+    }
+    foreach($pass in $Checked,$Display){
+        if($pass.hair_light.max_normal_error -gt 0.0001 -or $pass.hair_light.samples -ne 270*$map.Count){
+            throw 'Invalid hair normal or sample count'
+        }
+    }
+    $samples=Get-Content "$Stem.light.json" -Raw | ConvertFrom-Json
+    if($samples.Count -ne 270){throw 'Missing lighting frames'}
+    $changed=0
+    $crest=0
+    $picks=@()
+    for($i=0;$i -lt 270;$i++){
+        $f=$samples[$i]
+        if($f.tick -ne $i+1 -or $f.rgb.Count -ne $map.Count -or $f.shine_x10000.Count -ne $map.Count){
+            throw "Invalid light frame $i"
+        }
+        if($f.pick_rgb -ge 0){
+            $red=[int]$f.pick_rgb -shr 16
+            if($red -notin 252,253 -or $red-251 -ne $Rows[$i].grip -or !$Rows[$i].pointer_down){
+                throw "Hair lighting changed fabric selection at tick $($f.tick)"
+            }
+            $picks+=$f.tick
+        }
+        $colour=$false
+        $shine=$false
+        for($k=0;$k -lt $map.Count;$k++){
+            if($f.rgb[$k] -ge 251*65536){throw 'Hair intruded into the cuff selection codes'}
+            if($i -eq 0 -or $map[$k].name -cnotlike 'hair_tail_*'){continue}
+            if($f.rgb[$k] -ne $samples[$i-1].rgb[$k]){$colour=$true}
+            if($f.shine_x10000[$k] -ne $samples[$i-1].shine_x10000[$k]){$shine=$true}
+        }
+        if($colour){$changed++}
+        if($shine){$crest++}
+    }
+    if(($picks -join ',') -cne '22,61,127,180'){throw 'Unexpected pick pass result'}
+    if($changed -lt 100 -or $crest -lt 100){throw 'Static ponytail colour or highlights'}
+    [ordered]@{
+        trace=$hash; samples=$Checked.hair_light.samples; batches=$map.Count; cuff_pick_ticks=$picks
+        tail_colour_changes=$changed; tail_highlight_changes=$crest
+        changed_by_view=$Checked.hair_light.changed_by_view; changed_by_sun=$Checked.hair_light.changed_by_sun
+        max_normal_error=$Checked.hair_light.max_normal_error
+    }
+}
+
 function Test-ClientFrames([string]$Folder,[string]$Outfit,[bool]$Video,[long]$Triangles) {
     $stem="$Folder/$Outfit.client"
     $receipt=Get-Content "$stem.json" -Raw | ConvertFrom-Json
@@ -178,6 +231,7 @@ function Test-ClientFrames([string]$Folder,[string]$Outfit,[bool]$Video,[long]$T
     [ordered]@{
         trace=$digest; frames=$display.presented; window_ms=$display.window_ms
         pony=Test-PlayerHair $rows $receipt $display
+        lighting=Test-ClientLighting $stem $receipt $display $rows
         submissions_per_second=[math]::Round(1000*$display.presented/$display.window_ms,2)
         median_ms=$intervals[134]; p95_ms=$intervals[255]; slowest_ms=$intervals[-1]
     }

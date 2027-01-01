@@ -12,9 +12,8 @@ import "WanxiRuntime.wang" as Wanxi;
 import "KnitFit.wang" as Knit;
 import "KnitChecks.wang" as QA;
 import "../../src/Core.wang" as C;
-import "../../src/Cel.wang" as Cel;
+import "WanxiLight.wang" as Light;
 import "../../src/Viewport.wang" as V;
-import "../../src/GameSkin.wang" as Skin;
 import "../../src/MetalCompute.wang" as M;
 
 fn number(p:ptr,at:int64,value:float64) {
@@ -55,8 +54,8 @@ class Extent {
 
 pub class Stream {
     vertices:ptr; indices:ptr; writable:ptr; uniforms:ptr; count:int64;
-    gpu:M.Compute; skin:Skin.Packet; scratch:V.Raster;
-    draw:ptr; draws:int64; picks:int64; samples:int64; error:float64; grip:int32; hairVertices:int32;
+    gpu:M.Compute; skin:Light.Packet; scratch:V.Raster;
+    draw:ptr; draws:int64; picks:int64; pickPixel:int64; samples:int64; error:float64; grip:int32;
 
     // Metal's shared BE2 buffer remains immutable between the indexed draw
     // and the next wait(scene). Read its float32 XYZ directly, in cm.
@@ -68,51 +67,10 @@ pub class Stream {
               100*(Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,8)) as uint32) as float64));
     }
 
-    // Bind-pose lighting in the yard camera. Preserve some of the original
-    // base coat under cel_hair so highlights don't flatten silver and ivory
-    // into the same white. The cuffs supply their own posed material.
-    fn colors(a:GL.Asset,doc:Format.Document) {
-        const m=C.new_mesh("hair");m.metallic=0;
-        const shade=C.v3(0,0,0);
-        const style=Cel.surface("cel_hair");
-        const yaw=37*C.deg2rad();const co=Math.Cos(yaw);const si=Math.Sin(yaw);
-        const pitch=Math.Atan2(2.2,10);const cv=Math.Cos(pitch);const sv=Math.Sin(pitch);
-        var first=0;
-        for mesh in doc.Meshes {
-            if(mesh.Primitives.Len()!=1){Panic("Expected one primitive per part");}
-            const q=mesh.Primitives.Get(0);
-            const count=doc.Accessors.Get(q.Attributes.Get("POSITION") as int32).Count as int32;
-            if(count<1 || count>a.positions.Len()/3-first){Panic("Invalid material range");}
-            const name=mesh.Name;
-            const hair=name.StartsWith("hair_") && name!="hair_tie" && name!="hair_band" && name!="hair_bow" && name!="hair_ribbon";
-            if(hair){self.hairVertices+=count;}
-            for j in 0..count {
-                const i=first+j;
-                const dst=Ptr.Add(self.writable,i*44);
-                for k in 0..11 {Ptr.StoreI32(Ptr.Add(dst,k*4),0);}
-                const x=a.normals.Get(3*i);const y=a.normals.Get(3*i+1);const z=a.normals.Get(3*i+2);
-                const light=Math.Max(0,0.36*x+0.74*y+0.56*z);
-                const k=0.77+0.23*Math.Min(1,light*3);
-                var r=Cel.srgb(a.colors.Get(i*4))*k;
-                var g=Cel.srgb(a.colors.Get(i*4+1))*k;
-                var b=Cel.srgb(a.colors.Get(i*4+2))*k;
-                if(hair){
-                    const depth=x*si+z*co;
-                    m.r=a.colors.Get(4*i);m.g=a.colors.Get(4*i+1);m.b=a.colors.Get(4*i+2);
-                    Cel.sample_into(m,x*co-z*si,y*cv-depth*sv,y*sv+depth*cv,style,shade);
-                    r=0.45*r+0.54*shade.x;g=0.45*g+0.54*shade.y;b=0.45*b+0.54*shade.z;
-                }
-                // Reserve red 252/253 exclusively for the ID pass.
-                number(dst,24,Room.rgb(Math.Min(0.98,r),g,b) as float64);
-            }
-            first+=count;
-        }
-        if(first!=a.positions.Len()/3){Panic("Incomplete material ranges");}
-    }
-
     pub fn close() {
         self.skin.close(); self.gpu.close(); self.scratch.batch.close();
-        M.release(self.vertices); M.release(self.indices);
+        // The channel owns the shared vertex buffer until gpu.close().
+        M.release(self.indices);
         Ptr.Free(self.uniforms);
     }
     // The Player's VP is column-major f64 and has already been converted
@@ -137,46 +95,38 @@ pub class Stream {
 
     // During interactive play use only the solver. The acceptance replay
     // also runs the independent triangle probes on every 60 Hz step.
-    fn project(a:GL.Asset,actor:Scene.Actor,q:QA.Probe,fit:Knit.Fit,data:ptr) {
+    fn project(a:GL.Asset,actor:Scene.Actor,q:QA.Probe,fit:Knit.Fit) {
         const pt=C.v3(0,0,0);
         for i in 0..q.tube.vcount(){
-            if(!Skin.read_point(data,q.start+i,pt)){Panic("Invalid Metal sleeve");}
-            pt.set(100*pt.x,-100*pt.z,100*pt.y);
+            self.position(q.start+i,pt);
+            pt.set(pt.x,-pt.z,pt.y);
             q.tube.set_pt(i,pt);
         }
         if(!fit.deform(a,actor.p.pose,q.tube)){Panic("Invalid sleeve deformation");}
     }
 
-    fn body(a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe) {
-        const packet=self.skin;
+    fn body(a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe,vp:ptr,lights:ptr,gi:int64,checks:bool) {
         const pose=actor.p.pose;
-        if(!packet.linear(a.fingerprint,a.positions,a.bones,a.weights,pose.palette.data)){Panic(packet.error);}
-        const data=self.gpu.rasterize(packet.data,packet.rows,packet.vertices);
-        if(Ptr.IsNull(data)){Panic(self.gpu.error);}
-        // Reuse the stock viewport's Metal skin kernel. Check a rotating
-        // sample of the exact stream being submitted to the engine.
-        const point=C.v3(0,0,0);
+        self.writable=self.skin.pose(self.gpu,pose.palette.data,vp,lights,gi,checks);
+        // The GPU writes directly into this channel's shared BE2 buffer.
+        // Do not remap it until the previous page draw has completed.
+        self.vertices=self.gpu.cache.slots.Get(1).target;
+        if(Ptr.IsNull(self.vertices) || M.get(self.vertices,"contents")!=self.writable){Panic("Metal skin buffer mismatch");}
+        const pt=C.v3(0,0,0);
         var i=((actor.host.tick*31)%257) as int32;
-        while(i<packet.vertices){
-            if(!Skin.read_point(data,i,point)){Panic("Invalid Metal skin result");}
-            const x=point.x-pose.Coordinate(a,i,0);
-            const y=point.y-pose.Coordinate(a,i,1);
-            const z=point.z-pose.Coordinate(a,i,2);
-            const cm=Math.Sqrt(x*x+y*y+z*z)*100;
+        while(i<self.skin.vertices){
+            self.position(i,pt);
+            const x=pt.x-100*pose.Coordinate(a,i,0);
+            const y=pt.y-100*pose.Coordinate(a,i,1);
+            const z=pt.z-100*pose.Coordinate(a,i,2);
+            const cm=Math.Sqrt(x*x+y*y+z*z);
             if(!(cm<=0.001)){Panic("GPU/CPU skin mismatch");}
             self.error=Math.Max(self.error,cm);self.samples+=1;
             i+=257;
         }
-        for j in 0..packet.vertices {
-            const dst=Ptr.Add(self.writable,j*44);
-            const src=Ptr.Add(data,j*16);
-            Ptr.StoreI32(dst,Ptr.LoadI32(src));
-            Ptr.StoreI32(Ptr.Add(dst,4),Ptr.LoadI32(Ptr.Add(src,4)));
-            Ptr.StoreI32(Ptr.Add(dst,8),Ptr.LoadI32(Ptr.Add(src,8)));
-        }
         if(!left.ready && !right.ready){
-            self.project(a,actor,left,actor.f.first,data);
-            self.project(a,actor,right,actor.f.second,data);
+            self.project(a,actor,left,actor.f.first);
+            self.project(a,actor,right,actor.f.second);
         }
         self.gpu.unmap();
     }
@@ -194,9 +144,10 @@ pub class Stream {
         }
     }
 
-    pub fn frame(scene:Metal.MetalScene,a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe) {
+    pub fn frame(scene:Metal.MetalScene,a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe,
+                 vp:ptr,lights:ptr,gi:int64,checks:bool) {
         wait(scene);
-        self.body(a,actor,left,right);
+        self.body(a,actor,left,right,vp,lights,gi,checks);
         self.cloth(a,actor,left);self.cloth(a,actor,right);
     }
     pub fn render(scene:Metal.MetalScene,cache:Pages.Cache,vp:ptr,actor:Scene.Actor)->bool {
@@ -274,6 +225,7 @@ pub class Stream {
         const u=((pixel/256)%256) as float64/255;
         const angle=((pixel%256) as float64/255-0.5)*2*C.pi();
         if(!f.grabPatch(side,u,angle,x as int32,y as int32)){return false;}
+        self.pickPixel=pixel;
         if(side==1){self.closest(a,f.first,u,angle);}else{self.closest(a,f.second,u,angle);}
         return true;
     }
@@ -293,20 +245,18 @@ pub class Stream {
 
 pub fn open(device:ptr,a:GL.Asset,doc:Format.Document)->Stream {
     const count=a.positions.Len()/3;
-    const buf=upload(device,(count as int64)*44);
     const idx=upload(device,(a.indices.Len() as int64)*4);
-    const out=new Stream{vertices:buf,indices:idx,writable:M.get(buf,"contents"),uniforms:Ptr.Alloc(96),
-        count:a.indices.Len() as int64,gpu:M.idle(),skin:Skin.packet(),scratch:V.raster(),
+    const out=new Stream{vertices:Ptr.Null(),indices:idx,writable:Ptr.Null(),uniforms:Ptr.Alloc(96),
+        count:a.indices.Len() as int64,gpu:M.idle(),skin:Light.create(a,doc),scratch:V.raster(),
         draw:M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
-        draws:0,picks:0,samples:0,error:0,grip:0,hairVertices:0};
-    if(!out.gpu.open_view()){Panic(out.gpu.error);}
+        draws:0,picks:0,pickPixel: -1,samples:0,error:0,grip:0};
+    if(!out.gpu.open_span(Light.kernel())){Panic(out.gpu.error);}
     const ib=M.get(idx,"contents");
     for i in 0..a.indices.Len(){
         const v=a.indices.Get(i);
         if(v<0 || v>=count){Panic("Invalid skin index");}
         Ptr.StoreI32(Ptr.Add(ib,4*i),v);
     }
-    out.colors(a,doc);
     for i in 0..24 {number(out.uniforms,4*i,0);}
     number(out.uniforms,80,1);number(out.uniforms,84,1);
     return out;

@@ -1,0 +1,235 @@
+// One Metal dispatch skins the body and writes the exact shared vertex
+// buffer consumed by BlackEngine's indexed BE2 draw. Only the matrix
+// palette and live view/light rows change. The hair albedo stays resident.
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "packages/wang-gltf/src/lib.wang" as Format;
+import "../../src/Core.wang" as C;
+import "../../src/Cel.wang" as Cel;
+import "../../src/GameSkin.wang" as Skin;
+import "../../src/MetalCompute.wang" as M;
+import "../../src/RasterLimits.wang" as Limits;
+import "WanxiRoom.wang" as Room;
+
+// MetalCompute's span length counts 16-byte output rows. Each active
+// invocation writes eleven floats, the remaining lanes have no vertex.
+pub fn kernel()->string {
+    return r#"
+    const uint i=first+lane, count=rows[0].w;
+    if(lane>=amount || i>=count) return;
+    const uint v=rows[0].y+3u*i;
+    const uint attr=rows[0].y+3u*count;
+    const uint4 material=rows[attr+i];
+    const bool hair=(material.w & 0x1000000u)!=0u;
+    const float4 basis=float4(vec3bits(rows[v].xyz),1.0f);
+    const float3 normal=vec3bits(material.xyz);
+    const uint4 joints=rows[v+1u];
+    const float4 weights=vec4bits(rows[v+2u]);
+    float3 pos=float3(0.0f), n=float3(0.0f);
+    for(uint j=0u;j<4u;j++){
+        if(weights[j]<=0.0f) continue;
+        uint b=1u+3u*joints[j];
+        float4 x=vec4bits(rows[b]), y=vec4bits(rows[b+1u]), z=vec4bits(rows[b+2u]);
+        pos+=weights[j]*float3(dot(basis,x),dot(basis,y),dot(basis,z));
+        if(hair) n+=weights[j]*float3(dot(normal,x.xyz),dot(normal,y.xyz),dot(normal,z.xyz));
+    }
+    uint rgb=material.w&0xffffffu;
+    float shine=0.0f;
+    if(hair){
+        n*=rsqrt(max(dot(n,n),1e-12f));
+        uint env=attr+count;
+        float3 right=normalize(vec3bits(rows[env].xyz));
+        float3 up=normalize(vec3bits(rows[env+1u].xyz));
+        float3 eye=normalize(cross(right,up));
+        float4 sun=vec4bits(rows[env+2u]);
+        float3 key=-sun.xyz*rsqrt(max(dot(sun.xyz,sun.xyz),1e-12f));
+        float ambient=vec4bits(rows[env+3u]).x;
+        uint gi=rows[env+3u].y;
+        float3 bounce=float3(gi>>16u,(gi>>8u)&255u,gi&255u)*(0.125f/255.0f);
+        float3 base=float3(rgb>>16u,(rgb>>8u)&255u,rgb&255u)/255.0f;
+        float3 view=float3(dot(n,right),dot(n,up),dot(n,eye));
+        float diffuse=saturate(dot(n,key));
+        float lit=saturate(7.0f*(diffuse-0.23f));
+        float rim=saturate(1.0f-3.8f*view.z)*saturate(0.61f+0.55f*view.y+0.39f*view.x);
+        float3 h=eye+key;
+        h*=rsqrt(max(dot(h,h),1e-12f));
+        float gloss=pow(saturate(dot(n,h)),14.0f);
+        float silk=saturate(1.0f-abs(view.y-0.36f)*7.0f)*saturate(view.z*2.0f+0.2f);
+        shine=sun.w*(0.44f*rim+0.12f*gloss+0.25f*silk)*(0.45f+0.55f*diffuse);
+        float3 gain=ambient+sun.w*(0.71f*lit+0.47f*diffuse)+bounce;
+        float3 cel=saturate(base*gain+shine*float3(1.f,0.95f,1.f)+float3(0,0,0.14f*(1.f-lit)));
+        float3 fill=saturate(ambient+sun.w*(0.29f+0.60f*saturate(3.f*diffuse))+bounce);
+        // The white fibres scatter the ambient light into their shadow.
+        // Keep the guide's warm/silver hue under a side- or back-light.
+        float3 shaded=base*fill*0.45f+cel*0.54f;
+        float lift=saturate(0.77f*ambient)*(1.0f-0.70f*lit);
+        uint3 c=uint3(saturate(mix(shaded,0.995f*base,lift))*255.0f+0.5f);
+        // 252 and 253 in red are reserved for the depth-tested pick pass.
+        rgb=(min(250u,c.r)<<16u)|(c.g<<8u)|c.b;
+    }
+    device float *out=reinterpret_cast<device float *>(result)+11u*i;
+    out[0]=pos.x;out[1]=pos.y;out[2]=pos.z;
+    out[3]=n.x;out[4]=n.y;out[5]=n.z;
+    out[6]=float(rgb);out[7]=shine;out[8]=0.f;out[9]=0.f;out[10]=0.f;
+}
+"#;
+}
+
+fn put(p:ptr,i:int32,x:float64){
+    Ptr.StoreI32(Ptr.Add(p,4*i),Math.Float32ToBits(x as float32) as int64);
+}
+fn value(p:ptr,i:int32)->float64 {
+    return Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,4*i)) as uint32) as float64;
+}
+
+pub class Packet {
+    data:ptr; rows:int32; vertices:int32; joints:int32; hair:int32;
+    ids:List<int32>; names:json; frames:json; samples:int64; normalError:float64;
+    viewResponse:int32; sunResponse:int32;
+
+    pub fn close(){
+        Ptr.Free(self.data);self.data=Ptr.Null();
+    }
+
+    fn dispatch(gpu:M.Compute)->ptr {
+        const p=gpu.rasterize(self.data,self.rows,(11*self.vertices+3)/4);
+        if(Ptr.IsNull(p)){Panic(gpu.error);}
+        return p;
+    }
+
+    fn swatches(buf:ptr)->List<int32> {
+        const colors:List<int32> = List.New();
+        for i in self.ids {colors.Push(value(buf,11*i+6) as int32);}
+        return colors;
+    }
+
+    // The acceptance path replays a single pose while changing one
+    // input at a time. Restore the exact live uniforms before rendering.
+    fn sensitivity(gpu:M.Compute,env:ptr) {
+        const reference=self.swatches(self.dispatch(gpu));gpu.unmap();
+        for pass in 0..2 {
+            var base=0;var rows=2;
+            if(pass==1){base=8;rows=1;}
+            const backup:List<float64> = List.New();
+            for j in 0..rows {
+                const k=base+4*j;
+                const x=value(env,k);const z=value(env,k+2);
+                backup.Push(x);backup.Push(z);
+                put(env,k,z);put(env,k+2,-x);
+            }
+            const other=self.swatches(self.dispatch(gpu));gpu.unmap();
+            var changed=0;
+            for i in 0..other.Len(){if(other.Get(i)!=reference.Get(i)){changed+=1;}}
+            if(pass==0){self.viewResponse=changed;}else{self.sunResponse=changed;}
+            for j in 0..rows {
+                const k=base+4*j;
+                put(env,k,backup.Get(j*2));put(env,k+2,backup.Get(j*2+1));
+            }
+        }
+    }
+
+    pub fn pose(gpu:M.Compute,m:List<float64>,vp:ptr,lights:ptr,gi:int64,check:bool)->ptr {
+        if(m.Len()!=16*self.joints){Panic("Changed skin palette");}
+        for i in 0..self.joints {
+            for k in 0..3 {
+                const row=Ptr.Add(self.data,(1+3*i+k)*16);
+                for col in 0..4 {put(row,col,m.Get(16*i+4*col+k));}
+            }
+        }
+        const env=Ptr.Add(self.data,(self.rows-4)*16);
+        // Orthographic VP rows, normalized in Metal to remove viewport fit.
+        for j in 0..2 {for i in 0..4 {put(env,j*4+i,Ptr.LoadF64(Ptr.Add(vp,(4*i+j)*8)));}}
+        for i in 0..5 {Ptr.StoreI32(Ptr.Add(env,32+4*i),Ptr.LoadI32(Ptr.Add(lights,64+4*i)));}
+        Ptr.StoreI32(Ptr.Add(env,52),gi);Ptr.StoreI64(Ptr.Add(env,56),0);
+        if(check && self.samples==0){self.sensitivity(gpu,env);}
+        return self.dispatch(gpu);
+    }
+
+    // Probe one submitted index per hair batch. Verify the normal against
+    // an independent weighted rigid-joint transform and trace the actual
+    // packed colour and specular term for deterministic replay.
+    pub fn record(a:GL.Asset,m:List<float64>,buf:ptr,tick:int64,pick:int64) {
+        const colors=Json.Array();const highlights=Json.Array();
+        for i in self.ids {
+            const x=a.normals.Get(3*i);const y=a.normals.Get(3*i+1);const z=a.normals.Get(3*i+2);
+            const v=C.v3(0,0,0);
+            for j in 0..4 {
+                const b=16*a.bones.Get(i*4+j);const w=a.weights.Get(i*4+j);
+                if(w<=0){continue;}
+                v.x+=w*(m.Get(b)*x+m.Get(b+4)*y+m.Get(b+8)*z);
+                v.y+=w*(m.Get(b+1)*x+m.Get(b+5)*y+m.Get(b+9)*z);
+                v.z+=w*(m.Get(b+2)*x+m.Get(b+6)*y+m.Get(b+10)*z);
+            }
+            const n=C.vNorm(v);
+            const off=i*11;
+            const dx=n.x-value(buf,off+3);const dy=n.y-value(buf,off+4);const dz=n.z-value(buf,off+5);
+            const error=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+            const rgb=value(buf,off+6);const shine=value(buf,off+7);
+            if(!(error<0.0001 && rgb>=0 && rgb<251.0*65536.0 && shine>=0 && shine<=1)){Panic("Invalid hair material sample");}
+            self.normalError=Math.Max(self.normalError,error);self.samples+=1;
+            Json.Push(colors,Json.FromI64(rgb as int64));Json.Push(highlights,Json.FromI64(Math.Round(shine*10000) as int64));
+        }
+        const row=Json.Object();
+        Json.Set(row,"tick",Json.FromI64(tick));Json.Set(row,"rgb",colors);Json.Set(row,"shine_x10000",highlights);
+        Json.Set(row,"pick_rgb",Json.FromI64(pick));
+        Json.Push(self.frames,row);
+    }
+
+    pub fn report()->json {
+        const out=Json.Object();
+        Json.Set(out,"shader",Json.FromString("metal.be2.skin.cel_hair"));
+        Json.Set(out,"mapping",self.names);Json.Set(out,"samples",Json.FromI64(self.samples));
+        Json.Set(out,"max_normal_error",Json.FromF64(self.normalError));
+        Json.Set(out,"changed_by_view",Json.FromI64(self.viewResponse));Json.Set(out,"changed_by_sun",Json.FromI64(self.sunResponse));
+        return out;
+    }
+}
+
+pub fn create(a:GL.Asset,doc:Format.Document)->Packet {
+    // Reuse the validated GameSkin position, influence and joint row layout.
+    const body=Skin.packet();
+    if(!body.linear(a.fingerprint,a.positions,a.bones,a.weights,a.inverse)){Panic(body.error);}
+    const rows=body.rows+body.vertices+4;
+    if(rows>Limits.rows()){Panic("Skin material input exceeds the device row capacity");}
+    const data=Ptr.Alloc(rows*16);
+    if(Ptr.IsNull(data)){Panic("Skin material buffer allocation failed");}
+    const copy=Ptr.Resolve("/usr/lib/libSystem.B.dylib","memcpy");
+    Ptr.CallPtr(copy,data,body.data,16*body.rows);
+    const start=body.rows;
+    const out=new Packet{data:data,rows:rows,vertices:body.vertices,joints:a.joints.Len(),hair:0,
+        ids:List.New(),names:Json.Array(),frames:Json.Array(),samples:0,normalError:0,viewResponse:0,sunResponse:0};
+    body.close();
+    Ptr.StoreI32(Ptr.Add(data,12),out.vertices);
+    var first=0;var index=0;
+    for mesh in doc.Meshes {
+        if(mesh.Primitives.Len()!=1){Panic("Expected one primitive per part");}
+        const q=mesh.Primitives.Get(0);
+        const count=doc.Accessors.Get(q.Attributes.Get("POSITION") as int32).Count as int32;
+        if(q.Indices<0 || count<1 || count>out.vertices-first){Panic("Invalid material range");}
+        const n=doc.Accessors.Get(q.Indices as int32).Count as int32;
+        const name=mesh.Name;
+        const hair=name.StartsWith("hair_") && name!="hair_tie" && name!="hair_band" && name!="hair_bow" && name!="hair_ribbon";
+        if(hair){
+            const id=a.indices.Get(index+n/2);
+            out.hair+=count;out.ids.Push(id);
+            const item=Json.Object();Json.Set(item,"name",Json.FromString(name));Json.Set(item,"vertex",Json.FromI64(id));
+            Json.Push(out.names,item);
+        }
+        for j in 0..count {
+            const i=first+j;
+            const dst=Ptr.Add(data,(start+i)*16);
+            const x=a.normals.Get(3*i);const y=a.normals.Get(3*i+1);const z=a.normals.Get(3*i+2);
+            put(dst,0,x);put(dst,1,y);put(dst,2,z);
+            var k=0.77+0.23*Math.Min(1,Math.Max(0,0.36*x+0.74*y+0.56*z)*3);
+            var flag=0;
+            if(hair){k=1;flag=16777216;}
+            const r=Cel.srgb(a.colors.Get(i*4))*k;
+            const g=Cel.srgb(a.colors.Get(i*4+1))*k;
+            const b=Cel.srgb(a.colors.Get(i*4+2))*k;
+            var red=r;if(!hair){red=Math.Min(0.98,r);}
+            Ptr.StoreI32(Ptr.Add(dst,12),flag+Room.rgb(red,g,b));
+        }
+        first+=count;index+=n;
+    }
+    if(first!=out.vertices || index!=a.indices.Len()){Panic("Incomplete material ranges");}
+    return out;
+}
