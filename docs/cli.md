@@ -656,6 +656,8 @@ Append a template path to regenerate matching blocks between `# @hair_locks GROU
 
 For large scenes, use `vb.scene_state({path:input.path,compact:true,limit:32})` inside the program. Request another page with `offset` and `expect_sha256`.
 
+Use `code search --name hair_generate` for editable guide groups. Add `stages:true` to the compact query to inspect the selected pipelines. [Motion programs](agent.md#retarget-edit-and-bake-a-take) can combine `vb.motion_sample`, `vb.motion_edit` and `vb.motion_bake`. Review the bake preview and repeat the request with `--commit TOKEN` to create a new GLB or timeline.
+
 ```text
 vbuilder-cli code search [QUERY] [--limit N] [--offset N] --json
 vbuilder-cli code search --name TOOL --json

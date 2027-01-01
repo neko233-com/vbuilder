@@ -17,6 +17,7 @@ Open `vbuilder` for the desktop or use `vbuilder-cli` for batch jobs, MCP and LS
 Shape layered [hair ribbons and fine strands](docs/cli.md#hair-guides) with editable guides and regenerate just the marked sections of a character.
 Start [Code Mode](docs/agent.md#code-mode) with `vbuilder-cli mcp --code-mode` to inspect several models or preview an animation in one request and return only the fields you need.
 Use `compact:true` in `vb.scene_state` to page through large part inventories.
+Use [hair guides and motion takes](docs/agent.md#code-mode) to generate editable locks, transfer clips, check bone poses and preview an export before writing it.
 Try [the lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
 
 ## Noon · Keeper of Meridian Court

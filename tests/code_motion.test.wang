@@ -1,0 +1,190 @@
+import "../src/CodeMode.wang" as Code;
+import "../src/CodeMachine.wang" as VM;
+import "../src/CodeSyntax.wang" as Syntax;
+import "../src/CodeHost.wang" as Host;
+import "../src/CodeBake.wang" as Bake;
+import "../src/PerformanceCli.wang" as Performance;
+import "../src/EditJson.wang" as J;
+import "../src/GlbSkin.wang" as Skin;
+import "../src/ProjectObject.wang" as Objects;
+import "../src/FsUtil.wang" as Files;
+
+fn main() {}
+
+fn request(label:string,code:string,output:string) -> json {
+    const root="build/bridge-r5/tests/"+label+"-"+ToString(Time.NowMs())+"/";
+    Files.write_text(root+"mesh.vbuilder","let h = 10\npart torso = box(1,1,h)\n");
+    Files.write_text(root+"actor.vproject",r#"{"schema":"vbuilder.project/1","sceneSources":["mesh.vbuilder"]}"#);
+    const input=Json.Parse(r#"{"timeline":{"schema":"vbuilder.timeline/1","name":"probe","fps":30,"duration":1,"tracks":[{"id":"lift","bone":"hips","keys":[[0,0,0,0,0,0,0],[1,0,0,0,0,0,8]]}]}}"#);
+    Json.Set(input,"project",Json.FromString(root+"actor.vproject"));
+    Json.Set(input,"mesh",Json.FromString(root+"mesh.vbuilder"));
+    Json.Set(input,"path",Json.FromString(root+output));
+    const req=Json.Object();
+    Json.Set(req,"input",input);
+    Json.Set(req,"code",Json.FromString(code));
+    return req;
+}
+
+fn run(req:json) -> json {
+    const result=Code.execute(req);
+    if (!J.flag(result,"ok")) { Io.Println(Json.Stringify(result)); }
+    Assert(J.flag(result,"ok"));
+    return result;
+}
+
+fn rejected(q:json,code:string,expected:string) {
+    Json.Set(q,"code",Json.FromString(code));
+    const result=Code.execute(q);
+    if (J.flag(result,"ok") || !J.text(result,"error").Contains(expected)) { Io.Println(code+" -> "+Json.Stringify(result)); }
+    Assert(!J.flag(result,"ok") && !J.flag(result,"committed") && J.text(result,"error").Contains(expected));
+}
+
+@Test fn catalog_and_scene_selection_expose_the_actual_stage_text() {
+    for name in ["motion_sample","motion_edit","motion_bake"] {
+        const result=Code.cli(["search","--name",name]);
+        Assert(J.flag(result,"ok") && J.text(result,"method.name")==name);
+        Assert(Json.Has(result,"method.inputSchema.properties.project_revision"));
+        Assert(!Json.Has(result,"method.inputSchema.properties.out"));
+        Assert((J.text(result,"method.effect")=="stage")==(name=="motion_bake"));
+    }
+    const q=request("select",r#"return vb.scene_state({script:input.src,compact:true,query:"eye",offset:1,limit:1,stages:true});"#,"out.glb");
+    const input=Json.Get(q,"input");
+    Json.Set(input,"src",Json.FromString(r##"part eye_l = box(1,2,3)
+part "eye=右" = box(2,3,4) |> color("#ffffff") // |> ignored
+  |> translate(dx=2)
+part eye_m = box(3,4,5)
+"##));
+    Json.Set(q,"input",input);
+    const page=Json.Get(run(q),"result");
+    Assert(J.get_int(page,"matches",0)==3 && J.get_int(page,"next",0)==2);
+    Assert(Json.Len(Json.Get(page,"parts"))==1 && J.text(page,"parts[0].name")=="eye=右");
+    Assert(J.get_int(page,"parts[0].stage_count",0)==3 && J.text(page,"parts[0].stages[2]")=="translate(dx=2)");
+    rejected(q,r#"return vb.scene_state({script:input.src,stages:true});"#,"compact");
+}
+
+@Test fn pose_sampling_preserves_hierarchy_rate_and_selected_order() {
+    const q=request("pose",r#"const r=vb.motion_sample({project:input.project,bones:["head","hips"]});
+const s=vb.motion_sample({project:input.project,project_revision:r.project_revision,bank_sha256:r.bank_sha256,timeline:input.timeline,frames:[30,0,15],bones:["head","hips"],shapes:true});
+const walk=vb.motion_sample({project:input.project,clip:"walk",frames:[0,5],fps:[30000,1001],bones:["left_foot"]});
+return {rig:r.joints,rows:s.poses,step:walk.poses[1].seconds,rate:walk.fps};"#,"out.glb");
+    const result=Json.Get(run(q),"result");
+    Assert(J.text(result,"rig[0].parent")=="neck" && J.text(result,"rows[0].bones[0].bone")=="head");
+    Assert(Json.Len(Json.Get(result,"rows"))==3 && Json.Len(Json.Get(result,"rows[0].bones"))==2);
+    Assert(Json.Type(Json.Get(result,"rows[1].shapes"))=="array");
+    const z=Json.AsF64(Json.Get(result,"rig[0].head[2]"));
+    Assert(Math.Abs(Json.AsF64(Json.Get(result,"rows[0].bones[0].world[2]"))-z-8)<1e-8);
+    Assert(Math.Abs(Json.AsF64(Json.Get(result,"rows[2].bones[1].translation[2]"))-4)<1e-8);
+    Assert(Json.Stringify(Json.Get(result,"rate"))=="[30000,1001]");
+    Assert(Math.Abs(Json.AsF64(Json.Get(result,"step"))-5.0*1001/30000)<1e-8);
+}
+
+@Test fn edits_recompile_each_step_and_do_not_change_the_input_or_saved_project() {
+    const q=request("edit",r#"const t=vb.motion_edit({project:input.project,timeline:input.timeline,ops:[
+    {op:"anim.correct",id:"nod",bone:"head",frame:12,radius:3,rotation:[10,0,0]},
+    {op:"anim.interpolation",tracks:["nod"],curve:"linear"},
+    {op:"anim.marker",name:"blink",frame:12}]});
+const p=vb.motion_sample({project:input.project,timeline:t.timeline,frames:[9,11,12,15],bones:["head"]});
+assert(t.timeline_sha256==p.timeline_sha256);
+return {take:t,poses:p.poses,original:input.timeline};"#,"out.glb");
+    const before=Json.Stringify(q);
+    const result=Json.Get(run(q),"result");
+    Assert(Json.Stringify(q)==before && !Files.exists(J.text(q,"input.path")));
+    Assert(J.get_int(result,"take.ops",0)==3 && J.get_int(result,"take.keys",0)==5);
+    Assert(J.get_int(result,"take.tracks",0)==2 && J.get_int(result,"take.markers",0)==1);
+    Assert(Json.Len(Json.Get(result,"original.tracks"))==1 && !Json.Has(result,"original.markers"));
+    Assert(Json.AsF64(Json.Get(result,"poses[0].bones[0].rotation[0]"))==0);
+    Assert(Math.Abs(Json.AsF64(Json.Get(result,"poses[1].bones[0].rotation[0]"))-20.0/3)<1e-8);
+    Assert(Json.AsF64(Json.Get(result,"poses[2].bones[0].rotation[0]"))==10);
+    Assert(Json.AsF64(Json.Get(result,"poses[3].bones[0].rotation[0]"))==0);
+    Assert(!Files.read_text(J.text(q,"input.project")).Contains("timeline"));
+}
+
+fn stage() -> string {
+    return r#"const f=vb.motion_bake({project:input.project,timeline:input.timeline,path:input.path});"#;
+}
+
+@Test fn bake_has_one_explicit_commit_and_reads_back_both_formats() {
+    for output in ["out.glb","out.timeline.json"] {
+        const q=request(output,stage()+"return f.sha256;",output);
+        const dest=J.text(q,"input.path");
+        const plan=run(q); const token=J.text(plan,"commit_token");
+        Assert(!Files.exists(dest) && !J.flag(plan,"committed") && J.flag(plan,"preview.dry_run"));
+        Assert(token.Len()==64 && J.text(plan,"preview.sha256")==J.text(plan,"result"));
+        Json.Set(q,"commit",Json.FromString(token));
+        const saved=run(q);
+        Assert(J.flag(saved,"committed") && !J.flag(saved,"receipt.dry_run"));
+        const data=Files.read_bytes(dest); const sha=Objects.digest(data);
+        Assert(sha==J.text(plan,"result") && sha==J.text(saved,"receipt.sha256"));
+        Assert(data.Len()==J.get_int(saved,"receipt.bytes",0));
+        if (output=="out.glb") {
+            const chk=Skin.check(dest,true);
+            Assert(chk.ok && chk.anims==1 && chk.channels==J.get_int(saved,"receipt.channels",0));
+            Assert(chk.bad_quats==0 && chk.bad_weights==0 && chk.joints==J.get_int(saved,"receipt.bones",0));
+        } else {
+            Assert(sha==J.text(plan,"preview.timeline_sha256"));
+            Assert(data.AsString()==Json.Stringify(Json.Get(q,"input.timeline"))+"\n");
+        }
+        Assert(!J.flag(Code.execute(q),"ok") && Objects.digest(Files.read_bytes(dest))==sha);
+    }
+}
+
+@Test fn errors_stale_revisions_and_competing_outputs_cancel_the_write() {
+    const code=stage()+"return f;";
+    const q=request("abort",code,"take.glb"); const dest=J.text(q,"input.path");
+    const first=run(q);
+    Json.Set(q,"commit",Json.Get(first,"commit_token"));
+    rejected(q,stage()+"assert(false); return f;","Assertion failed");
+    rejected(q,stage()+"return f.path;","differs from preview");
+    rejected(q,stage()+r#"return vb.motion_bake({project:input.project,timeline:input.timeline,path:input.path});"#,"only one");
+    rejected(q,stage()+r#"return vb.patch({path:input.mesh,base_sha256:"",edits:[]});"#,"only one");
+    rejected(q,r#"const s=vb.scene_state({path:input.mesh});
+vb.patch({path:input.mesh,base_sha256:s.sha256,edits:[{op:"set_let",name:"h",value:"6"}]});"#+code,"only one");
+    Assert(!Files.exists(dest));
+    const src=J.text(q,"input.mesh");
+    Files.write_text(src,Files.read_text(src)+"\n");
+    rejected(q,code,"differs from preview");
+    Assert(!Files.exists(dest));
+    const state=Performance.snapshot(); const bake=Bake.create();
+    const args=Json.Object();
+    for k in ["project","timeline","path"] { Json.Set(args,k,Json.Get(q,"input."+k)); }
+    const preview=bake.stage(args,state);
+    Assert(J.flag(preview,"ok") && !Files.exists(dest));
+    Files.write_text(dest,"another editor");
+    Assert(!J.flag(bake.commit(preview),"ok") && Files.read_text(dest)=="another editor");
+}
+
+@Test fn bounded_sampling_editing_and_baking_reject_invalid_requests() {
+    const q=request("bad","return 0;","invalid.bin");
+    const locked=VM.run(Syntax.parse(stage()+"return f;"),Json.Get(q,"input"),Host.create(false));
+    Assert(locked.error.Contains("Bakes are disabled"));
+    rejected(q,stage()+"return f;",".timeline.json");
+    rejected(q,r#"return vb.motion_sample({project:input.project,clip:"walk",bones:["head","head"]});"#,"repeated");
+    rejected(q,r#"return vb.motion_sample({project:input.project,clip:"bad"});"#,"Unknown clip");
+    rejected(q,r#"return vb.motion_sample({project:input.project,timeline:input.timeline,frames:[31]});"#,"outside");
+    rejected(q,r#"return vb.motion_sample({project:input.project,timeline:input.timeline,frames:range(4000)});"#,"4096 bone");
+    rejected(q,r#"return vb.motion_sample({project:input.project,timeline:input.timeline,fps:30});"#,"own clip");
+    rejected(q,r#"return vb.motion_sample({project:input.project,project_revision:"stale"});"#,"E_CONFLICT");
+    rejected(q,r#"return vb.motion_sample({project:input.project,bank_sha256:"stale"});"#,"E_CONFLICT");
+    rejected(q,r#"return vb.motion_sample({project:input.project,timeline:{camera:[]}});"#,"Actor timelines");
+    rejected(q,r#"return vb.motion_edit({project:input.project,timeline:input.timeline,ops:[{op:"anim.marker",name:"test",frame:5},{op:"anim.unwrap",tracks:["oops"]}]});"#,"ops[1]");
+    rejected(q,r#"return vb.motion_edit({project:input.project,timeline:input.timeline,ops:[{op:"anim.stack"}]});"#,"Unknown animation edit");
+    rejected(q,r#"return vb.motion_edit({project:input.project,timeline:input.timeline,ops:range(33)});"#,"1..32");
+    Assert(!Files.exists(J.text(q,"input.path")));
+}
+
+@Test fn a_read_from_another_project_is_also_part_of_the_commit_token() {
+    const code=r#"vb.motion_sample({project:input.other,bones:["hips"]});"#+stage()+"return f.sha256;";
+    const q=request("multi",code,"single.timeline.json");
+    const input=Json.Get(q,"input");
+    const path=Files.parent_of(J.text(input,"mesh"))+"/other.vbuilder";
+    Files.write_text(path,"part root = box(2,3,4)\n");
+    Json.Set(input,"other",Json.FromString(path)); Json.Set(q,"input",input);
+    const first=run(q);
+    Files.write_text(path,"part root = box(2,3,5)\n");
+    const second=run(q);
+    Assert(J.text(first,"result")==J.text(second,"result"));
+    Assert(J.text(first,"commit_token")!=J.text(second,"commit_token"));
+    Json.Set(q,"commit",Json.Get(first,"commit_token"));
+    rejected(q,code,"differs from preview");
+    Assert(!Files.exists(J.text(q,"input.path")));
+}

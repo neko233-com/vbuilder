@@ -1,0 +1,230 @@
+// In-memory animation operations share the project and action snapshot used
+// by motion_compose. Only CodeBake crosses the output barrier.
+import "AgentDoc.wang" as Docs;
+import "AgentMotion.wang" as Changes;
+import "Anim.wang" as Anim;
+import "Core.wang" as Core;
+import "EditJson.wang" as J;
+import "MotionEdit.wang" as Edits;
+import "MovieFile.wang" as Native;
+import "PerformanceCli.wang" as Performance;
+import "Rig.wang" as Rig;
+import "Timeline.wang" as Timeline;
+
+pub fn failure(message:string) -> json {
+    const doc=Json.Object();
+    Json.Set(doc,"ok",Json.FromBool(false));
+    Json.Set(doc,"error",Json.FromString(message));
+    return doc;
+}
+
+pub fn actor_error(timeline:json) -> string {
+    for key in ["objects","camera","active"] {
+        if (Json.Has(timeline,key)) { return "Actor timelines only. Use the scene timeline tools for "+key; }
+    }
+    return "";
+}
+
+pub fn prepare(args:json,state:Performance.Snapshot) -> string {
+    const project=J.text(args,"project");
+    if (!Native.clean(project)) { return "Expected a local project path"; }
+    const report=state.prepare(project);
+    if (Json.Type(report)!="null") { return J.text(report,"code")+" "+J.text(report,"message"); }
+    if (Json.Has(args,"project_revision") && J.text(args,"project_revision")!=state.document.revision) {
+        return "E_CONFLICT: project revision changed";
+    }
+    if (Json.Has(args,"bank_sha256") && J.text(args,"bank_sha256")!=state.bank.digest) {
+        return "E_CONFLICT: action bank changed";
+    }
+    return "";
+}
+
+pub fn report(state:Performance.Snapshot,schema:string) -> json {
+    const out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"schema",Json.FromString(schema));
+    Json.Set(out,"project",Json.FromString(state.path));
+    Json.Set(out,"project_revision",Json.FromString(state.document.revision));
+    Json.Set(out,"bank_sha256",Json.FromString(state.bank.digest));
+    Json.Set(out,"unit",Json.FromString(state.document.unit));
+    Json.Set(out,"unit_scale",Json.FromF64(Core.unit_scale(state.document.unit)));
+    Json.Set(out,"rig",Json.FromString(state.document.r.kind));
+    Json.Set(out,"bones",J.idx(state.document.r.count()));
+    return out;
+}
+
+pub fn summary(out:json,seq:Timeline.Sequence,body:string) {
+    var keys=0;
+    for i in 0..seq.tracks.Len() { keys+=seq.tracks.Get(i).keys.Len(); }
+    Json.Set(out,"timeline_sha256",Json.FromString(Crypto.Sha256(body+"\n")));
+    Json.Set(out,"frames",J.idx(seq.frames));
+    Json.Set(out,"fps",Json.Parse(Timeline.rate_json(Timeline.rate_of(seq))));
+    Json.Set(out,"tracks",J.idx(seq.tracks.Len()));
+    Json.Set(out,"markers",J.idx(seq.markers.Len()));
+    Json.Set(out,"shapes",J.idx(seq.clip.shapes.items.Len()));
+    Json.Set(out,"keys",J.idx(keys));
+}
+
+// Keep full FK in the native sampler even when the caller only wants a hand
+// or ankle. The rows contain local animation deltas and the world-space head.
+fn sample_frames(args:json,state:Performance.Snapshot,clip:Anim.Clip,rate:Timeline.Rate) -> json {
+    const r=state.document.r;
+    const names=Json.Get(args,"bones"); const ids:List<int32> = List.New();
+    if (Json.Has(args,"bones")) {
+        if (Json.Len(names)<1 || Json.Len(names)>r.count() || Json.Len(names)>4096) { return failure("Choose 1..4096 target bones"); }
+        for i in 0..Json.Len(names) {
+            const name=J.text(names,J.at(i)); const id=r.index_of(name);
+            if (id<0 || ids.Contains(id)) { return failure("Unknown or repeated bone "+name); }
+            ids.Push(id);
+        }
+    } else {
+        if (r.count()>4096) { return failure("Select up to 4096 bones"); }
+        for i in 0..r.count() { ids.Push(i); }
+    }
+    var frames=Json.Parse("[0]");
+    if (Json.Has(args,"frames")) { frames=Json.Get(args,"frames"); }
+    var width=ids.Len();
+    const shapes=J.flag(args,"shapes");
+    if (shapes) { width+=r.shapes.items.Len(); }
+    if (width<1 || Json.Len(frames)<1 || Json.Len(frames)>4096/width ||
+        Json.Len(frames)>1048576/r.count()) {
+        return failure("Request 1..4096 bone and shape samples, up to 1048576 FK joints. Split frames or select bones.");
+    }
+    const out=report(state,"vbuilder.motion-sample/1");
+    Json.Set(out,"clip",Json.FromString(clip.name));
+    Json.Set(out,"duration",Json.FromF64(clip.duration));
+    Json.Set(out,"loop",Json.FromBool(clip.loop));
+    Json.Set(out,"fps",Json.Parse(Timeline.rate_json(rate)));
+    const joints=Json.Array();
+    for i in 0..ids.Len() {
+        const b=r.bones.Get(ids.Get(i)); const joint=Json.Object();
+        Json.Set(joint,"name",Json.FromString(b.name));
+        var parent="";
+        if (b.parent>=0) { parent=r.bones.Get(b.parent).name; }
+        Json.Set(joint,"parent",Json.FromString(parent));
+        Json.Set(joint,"head",J.xyz(b.head)); Json.Set(joint,"tail",J.xyz(b.tail));
+        Json.Push(joints,joint);
+    }
+    Json.Set(out,"joints",joints);
+    const samples=Json.Array(); const pose=Anim.sampler(r,clip);
+    for i in 0..Json.Len(frames) {
+        const f=J.get_int(frames,J.at(i),-1);
+        const time=Timeline.seconds_at(f,rate);
+        if (f<0 || time>clip.duration+1e-9) { return failure("Invalid frame "+J.at(i)+" outside the clip"); }
+        pose.tick(r,clip,time);
+        const frame=Json.Object(); const rows=Json.Array();
+        Json.Set(frame,"frame",J.idx(f)); Json.Set(frame,"seconds",Json.FromF64(time));
+        for j in 0..ids.Len() {
+            const id=ids.Get(j); const name=r.bones.Get(id).name;
+            const m=pose.worlds.Get(id).m; const k=Anim.sample(clip,name,time);
+            const row=Json.Object();
+            Json.Set(row,"bone",Json.FromString(name));
+            Json.Set(row,"rotation",J.xyz(Core.v3(k.rx,k.ry,k.rz)));
+            Json.Set(row,"translation",J.xyz(Core.v3(k.tx,k.ty,k.tz)));
+            Json.Set(row,"world",J.xyz(Core.v3(m.Get(12),m.Get(13),m.Get(14))));
+            Json.Push(rows,row);
+        }
+        Json.Set(frame,"bones",rows);
+        if (shapes) { Json.Set(frame,"shapes",pose.shape_rows(r)); }
+        Json.Push(samples,frame);
+    }
+    Json.Set(out,"poses",samples);
+    return out;
+}
+
+pub fn sample(args:json,state:Performance.Snapshot) -> json {
+    const issue=prepare(args,state);
+    if (issue!="") { return failure(issue); }
+    if (Json.Has(args,"timeline")) {
+        if (Json.Has(args,"clip") || Json.Has(args,"fps")) { return failure("A timeline has its own clip and fps"); }
+        const body=Json.Stringify(Json.Get(args,"timeline"));
+        const seq=Timeline.compile_with(body,state.document.r,state.store);
+        if (!seq.ok) { return failure("E_TIMELINE: "+seq.error); }
+        const out=sample_frames(args,state,seq.clip,Timeline.rate_of(seq));
+        if (J.flag(out,"ok")) { summary(out,seq,body); }
+        return out;
+    }
+    if (!Json.Has(args,"clip")) {
+        if (Json.Has(args,"fps")) { return failure("Specify a clip to set fps"); }
+        return sample_frames(args,state,Anim.blank_clip("",0,false),new Timeline.Rate {num:30,den:1});
+    }
+    const name=J.text(args,"clip");
+    for i in 0..state.clips.Len() {
+        const clip=state.clips.Get(i);
+        if (clip.name!=name) { continue; }
+        var rate=new Timeline.Rate {num:30,den:1};
+        if (Json.Has(args,"fps")) {
+            const parsed=Timeline.parse_rate_value(Json.Get(args,"fps"));
+            if (!parsed.ok) { return failure(parsed.error); }
+            rate=parsed.rate;
+        } else if (clip.rate_num()>0 && clip.rate_den()>0) {
+            rate.num=clip.rate_num(); rate.den=clip.rate_den();
+        }
+        return sample_frames(args,state,clip,rate);
+    }
+    return failure("Unknown clip "+name);
+}
+
+fn known(name:string) -> bool {
+    return Edits.known(name) || name=="anim.key" || name=="anim.correct" || name=="anim.erase" ||
+        name=="anim.marker" || name=="anim.ik" || name=="anim.strip" || name=="anim.flatten";
+}
+
+pub class Batch {
+    edits:int32; bytes_left:int32; history:string;
+
+    pub fn budget(available:int32) { self.bytes_left=available; }
+
+    // A preview token also pins the upstream animation revisions. This
+    // catches a new donor even if a change leaves its sampled keys unchanged.
+    pub fn remember(result:json) {
+        const ids=Json.Array();
+        for key in ["project","project_revision","bank_sha256","sources","timeline_sha256"] {
+            Json.Push(ids,Json.Get(result,key));
+        }
+        self.history=Crypto.Sha256(self.history+Json.Stringify(ids));
+    }
+
+    pub fn edit(args:json,state:Performance.Snapshot) -> json {
+        const ops=Json.Get(args,"ops");
+        if (Json.Len(ops)<1 || Json.Len(ops)>32-self.edits) { return failure("Use 1..32 animation edits per program"); }
+        self.edits+=Json.Len(ops);
+        const issue=prepare(args,state);
+        if (issue!="") { return failure(issue); }
+        const r=state.document.r;
+        const d=Docs.empty();
+        // Working bones and timeline are detached. Compile against the
+        // original bound rig so the shape targets remain available.
+        d.r=Rig.from_bones(r.kind,r.height,r.bones);
+        d.take_text=Json.Stringify(Json.Get(args,"timeline"));
+        d.seq=Timeline.compile_with(d.take_text,r,state.store);
+        if (!d.seq.ok) { return failure("E_TIMELINE: "+d.seq.error); }
+        for i in 0..Json.Len(ops) {
+            const op=J.row(ops,i); const prefix="ops"+J.at(i)+": ";
+            const name=J.text(op,"op");
+            if (!known(name)) { return failure(prefix+"Unknown animation edit "+name); }
+            if (name=="anim.flatten") {
+                const frames=J.get_int(op,"frames",d.frames());
+                if (frames<1 || frames>3600 || r.count()>1048576/(frames+1)) { return failure(prefix+"Flatten exceeds the timeline sample budget"); }
+            }
+            const result=Changes.edit(d,op);
+            if (result.error!="") { return failure(prefix+result.error); }
+            d.take_text=Json.Stringify(result.data);
+            const bytes_used=d.take_text.AsBytes().Len();
+            if (bytes_used>8388608 || bytes_used>self.bytes_left) { return failure(prefix+"Edited timeline exceeds the Code Mode data budget"); }
+            // The VM already charges the final timeline as the tool reply.
+            if (i+1<Json.Len(ops)) { self.bytes_left-=bytes_used; }
+            d.seq=Timeline.compile_with(d.take_text,r,state.store);
+            if (!d.seq.ok) { return failure(prefix+d.seq.error); }
+        }
+        const out=report(state,"vbuilder.motion-edit/1");
+        summary(out,d.seq,d.take_text);
+        Json.Set(out,"ops",J.idx(Json.Len(ops)));
+        Json.Set(out,"timeline",Json.Parse(d.take_text));
+        return out;
+    }
+}
+
+pub fn batch() -> Batch {
+    return new Batch {edits:0,bytes_left:67108864,history:""};
+}

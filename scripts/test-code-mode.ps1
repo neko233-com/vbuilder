@@ -2,7 +2,7 @@
 # Drive the public stdio endpoint. Run inside a disposable project so both
 # the journal and every scene lock stay out of the user's workspace.
 [CmdletBinding()]
-param([string]$Binary, [string]$Character)
+param([string]$Binary, [string]$Character, [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$RunGroup)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path -Parent $PSScriptRoot
@@ -16,7 +16,9 @@ if (!$Binary) {
 }
 $Binary = (Resolve-Path -LiteralPath $Binary).Path
 if ($Character) { $Character = (Resolve-Path -LiteralPath $Character).Path }
-$dir = Join-Path $root ('build/code-mode-' + [guid]::NewGuid().ToString('N'))
+$runRoot = Join-Path $root 'build'
+if ($RunGroup) { $runRoot = Join-Path $runRoot $RunGroup }
+$dir = Join-Path $runRoot ('code-mode-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dir | Out-Null
 $homeBefore = $env:VBUILDER_HOME
 $script:passed = 0
@@ -89,6 +91,14 @@ return {count:p.parts,name:s.parts[0].name};
     $journal = @(Get-Content '.vbuilder/journal.ndjson' | ConvertFrom-Json | Where-Object source -eq 'patch')
     Confirm-CodeMode ($journal.Count -eq 1) 'only one recorded patch'
     $report = [ordered]@{ full_list_bytes=Measure-CodeBytes $full; compact_list_bytes=Measure-CodeBytes $lines[0] }
+    $selection = New-CodeRequest 12 'code_execute' @{
+        code='return vb.scene_state({path:input.path,expect_sha256:input.digest,compact:true,part:"base",stages:true});'
+        input=@{path='model.vbuilder';digest=$r.preview.after_sha256}
+    }
+    $page = Read-CodeResult (Invoke-CodeStream @($selection)) 12
+    Confirm-CodeMode ($page.result.matches -eq 1 -and $page.result.parts[0].stages.Count -eq 3) 'page selected pipeline only'
+    $bakeTool = Read-CodeResult (Invoke-CodeStream @((New-CodeRequest 13 'code_search' @{name='motion_bake'}))) 13
+    Confirm-CodeMode ($bakeTool.method.effect -ceq 'stage' -and !$bakeTool.method.inputSchema.properties.out) 'bake has a write barrier'
     if ($Character) {
         $project = Join-Path $Character 'patrol.vproject'
         $recipe = Get-Content (Join-Path $Character 'patrol.performance.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -110,6 +120,41 @@ return {count:p.parts,name:s.parts[0].name};
         $report.direct_reply_bytes = Measure-CodeBytes ($pair -join "`n")
         $report.compact_reply_bytes = Measure-CodeBytes $one
         $report.performance = $summary.result
+        $transfer = New-CodeRequest 14 'code_execute' @{
+            code=Get-Content (Join-Path $root 'examples/code/wanxi-transfer.vbcode') -Raw
+            input=@{
+                target=Join-Path $root 'examples/hero_champion.vbuilder'
+                donor=$project
+                project_revision=$bank.project_revision
+                bank_sha256=$bank.bank_sha256
+            }
+        }
+        $other = Read-CodeResult (Invoke-CodeStream @($transfer)) 14
+        Confirm-CodeMode ($other.calls -eq 2 -and $other.result.source_bones -eq $bank.bones -and
+            $other.result.target_bones -eq 21 -and $other.result.matched -eq 21 -and $other.result.rise_m -gt 0.1) 'retarget character jump and sample root'
+        $report.transfer = $other.result
+        $output = 'watch-quay.glb'
+        $bake = @{
+            code=Get-Content (Join-Path $root 'examples/code/wanxi-bake.vbcode') -Raw
+            input=@{project=$project;recipe=$recipe;path=$output}
+        }
+        $plan = Read-CodeResult (Invoke-CodeStream @((New-CodeRequest 15 'code_execute' $bake))) 15
+        Confirm-CodeMode ($plan.calls -eq 5 -and !$plan.committed -and $plan.preview.dry_run -and
+            !(Test-Path $output) -and $plan.commit_token.Length -eq 64) 'preview leaves no model'
+        Confirm-CodeMode ($plan.result.tracks -eq ($motion.tracks+1) -and
+            [Math]::Abs($plan.result.head_turn_deg - 8.0) -lt 0.001) 'bounded head correction'
+        $bake.commit = $plan.commit_token
+        $posted = Read-CodeResult (Invoke-CodeStream @((New-CodeRequest 16 'code_execute' $bake))) 16
+        Confirm-CodeMode ($posted.committed -and !$posted.receipt.dry_run -and
+            $posted.receipt.sha256 -ceq $plan.preview.sha256 -and
+            (Get-FileHash $output).Hash -eq $posted.receipt.sha256 -and
+            (Get-Item $output).Length -eq $posted.receipt.bytes) 'GLB matches its preview'
+        $check = & $Binary anim check $output --json | ConvertFrom-Json
+        Confirm-CodeMode ($LASTEXITCODE -eq 0 -and $check.ok -and $check.clips -eq 1 -and
+            $check.joints -eq $bank.bones -and $check.channels -eq $posted.receipt.channels -and
+            $check.badWeightVertices -eq 0 -and $check.badQuaternions -eq 0) 'animated GLB readback'
+        $report.bake = $posted.result
+        $report.readback = $check
     }
     $report.passed = $script:passed
     $report | ConvertTo-Json -Depth 20 | Tee-Object -FilePath 'report.json'

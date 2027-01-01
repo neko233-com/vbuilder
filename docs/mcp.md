@@ -28,7 +28,9 @@ Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `notificati
 
 ### `code_search` and `code_execute`
 
-Use `vb.scene_state({path:input.path,compact:true,limit:32})` inside a program to page through a large script. The direct `scene_state` tool retains the full outline.
+Use `vb.scene_state({path:input.path,compact:true,limit:32})` inside a program to page through a large script. Add `stages:true` for the selected page's pipelines. The direct `scene_state` tool retains the full outline.
+
+Inside `code_execute`, use `vb.motion_compose` for project actions and retargeting, `vb.motion_sample` for pose checks and `vb.motion_edit` for ordered animation edits. The [bake workflow](agent.md#retarget-edit-and-bake-a-take) stages a new GLB or editable timeline with `vb.motion_bake`. A program can stage one bake or one source patch. Check the preview and repeat with the returned `commit_token` in `arguments.commit` to save. The three additional motion methods are discoverable through `code_search` and run only inside a program.
 
 Start `vbuilder-cli mcp --code-mode` to expose just these two tools. Direct tool calls and plugin contributions are unavailable on that connection. The regular server supports both tools alongside the standard catalog.
 

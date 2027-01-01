@@ -27,7 +27,7 @@ The bracket has one part. To repeat this check over several files in one request
 }
 ```
 
-For large scripts, page the declarations in source order. Filters run before the page is built. Use `part` for an exact match or `query` for a case-insensitive substring. A compact result omits expressions, variable values and checks. Each row reports the declared name, one-based physical line and pipeline stage count. This indexes explicit part declarations without evaluating geometry. Use `vb.verify` to check the evaluated scene.
+For large scripts, page the declarations in source order. Filters run before the page is built. Use `part` for an exact match or `query` for a case-insensitive substring. Each compact row reports the declared name, one-based physical line and pipeline stage count. Add `stages:true` to include the pipeline strings for just this page. For example, `vb.scene_state({path:input.path,compact:true,part:input.part,stages:true,limit:1,expect_sha256:input.sha256})` reads one saved selection before a stage edit. This indexes explicit part declarations without evaluating geometry. Use `vb.verify` to check the evaluated scene.
 
 ```json
 {
@@ -51,6 +51,40 @@ $options | ConvertTo-Json -Depth 32 -Compress | Set-Content build/wanxi-input.js
 & $vb code execute examples/code/wanxi.vbcode --input-file build/wanxi-input.json --json
 & ./scripts/test-code-mode.ps1 -Character $out
 ```
+
+### Retarget, edit and bake a take
+
+Use `vb.motion_compose` with `recipe.sources` and a layer `source` to transfer clips between projects. The [jump transfer](../examples/code/wanxi-transfer.vbcode) reads the donor's saved project and action bank revisions, targets the champion's skeleton and measures hip rise in metres. Check `sources[].omitted` when opting into partial mapping. A donor change invalidates the preview even if the resulting curves happen to be identical.
+
+The following Code Mode methods take a `project` path. Supply `project_revision` and `bank_sha256` from a previous composition to require that version. Pass actor timelines inline. Scene object and camera tracks belong in the scene timeline workflow.
+
+| Method | Inputs and result |
+|---|---|
+| `vb.motion_sample` | With just `project`, inspect the rest skeleton. Otherwise choose a `clip` from the list or a `timeline`. Supply `frames` and `bones` in the desired order. Defaults are frame 0 and all bones. A clip accepts an optional `fps` integer or ratio, defaulting to its rate or 30. Timelines keep their authored rate. |
+| `vb.motion_edit` | Pass a `timeline` and an ordered `ops` array. Returns a new `timeline`, track, key and marker counts and `timeline_sha256`. Each operation recompiles before the next. The original document stays unchanged. |
+| `vb.motion_bake` | Pass a `timeline` and a new `path` in an existing directory. A `.timeline.json` retains editable curves and markers. A `.glb` contains the model and one skinned clip. Event markers are excluded from GLB and reported by count. The preview contains the format, byte count and SHA-256 of the output. |
+
+The `vbuilder.motion-sample/1` report includes rest `joints` with parents, heads and tails. Each `poses[].bones[]` row contains local XYZ rotation in degrees, local translation delta and the joint's world position in Z-up author coordinates. Multiply distances by `unit_scale` to convert to metres. Request `shapes:true` for resolved morph weights. Split the frame or bone list above 4,096 sampled bones and shapes or 1,048,576 forward kinematics evaluations.
+
+The `vbuilder.motion-edit/1` report supports up to 32 edits across a program. Operations include `anim.key`, `anim.correct`, `anim.erase`, `anim.marker`, `anim.ik`, `anim.strip`, `anim.strip_state`, `anim.flatten`, `anim.retime`, `anim.unwrap`, `anim.reduce`, `anim.interpolation`, `anim.mirror`, `anim.root_motion`, `anim.window` and `anim.seam`. Use `vb.describe({name:"motion_edit"})` to discover the supported set.
+
+The [Wanxi bake program](../examples/code/wanxi-bake.vbcode) checks the head and neck before and after adding an eight-degree head turn and a marker. It asserts the turn at frame 48 and checks that frames 42 and 54 keep their original rotations. Continue with `$options` and `$vb` from above.
+
+```powershell
+$options.path = "build/watch-$([guid]::NewGuid().ToString('N')).glb"
+$data = $options | ConvertTo-Json -Depth 32 -Compress
+$plan = & $vb code execute examples/code/wanxi-bake.vbcode --input $data --json | ConvertFrom-Json
+$plan.preview
+```
+
+Inspect the `vbuilder.motion-bake/1` preview. Repeat the program with the same input and the returned token to create the file.
+
+```powershell
+& $vb code execute examples/code/wanxi-bake.vbcode --input $data --commit $plan.commit_token --json
+& $vb anim check $options.path --json
+```
+
+One program stages at most one write, either `motion_bake` or `patch`. A failed assertion, changed input, stale dependency, linked destination or existing bake target prevents publication. Check `committed` and `receipt.sha256`. Keep a new destination for each take.
 
 ### Preview and commit one source edit
 
@@ -113,6 +147,37 @@ Use an unbound explicit part and a dedicated `vbuilder.agent-edit/1` plan contai
 Set `level` alone to change display resolution. Optional `detail` replaces all [offset rows](spec.md#multiresolution-sculpting). Alternatively `stroke` uses local `mesh.brush` settings at the current level without an op or part. A final generated stage on its own line holds all offsets in the script. Other geometry stages after that line start a new cage. Each step reports `level` and `detail_rows`. A changed recipe reports `sculpt_source_changed` even if the visible geometry is unchanged. Protecting the part or its vertices prevents stack edits. Geometry checks and budgets measure the displayed level.
 
 For a high-resolution reference in the same scene, use `{"op":"mesh.multires","part":"boot","level":1,"projection":{"source":"boot_high","all":true,"surface":{"tolerance":0.2,"min_dot":0.1},"strength":0.5}}` while level 1 is active. The `projection` object takes the local `mesh.wrap` settings, including a vertex selection, maximum search distance in model units and optional normal offset. It replaces `stroke` or `detail` for this operation. A miss or ambiguous correspondence aborts the operation. The receipt includes the correspondence under `projection`.
+
+## Hair guides
+
+`vb.hair_generate({guides:input.guides,template:input.template})` takes an inline `vbuilder.hair-guides/1` object and an optional script string. The `vbuilder.hair-source/1` reply includes editable `source`, generated lock `count` and the exact source `sha256`. Without a template it returns a standalone groom. With a template, enclose each named group once between `# @hair_locks GROUP` and `# @end_hair_locks`. Keep binding comments outside the sections. The generator preserves other text and the template's line endings.
+
+For example, pass the following object as the `input` of `code_execute`.
+
+```json
+{
+  "guides": {
+    "schema":"vbuilder.hair-guides/1",
+    "palette":{"ice":"#fff0fd"},
+    "groups":[{"id":"fringe","pivot":[0,2,1],"locks":[
+      {"id":"silver","tone":"ice","steps":17,"guide":[[0,0,4,0.1],[0,-1,3,0.72],[0,-2,1,0.64,17],[1,-2,-2,0.02,38]]},
+      {"id":"fly","kind":"filament","tone":"ice","steps":17,"guide":[[0,0,4,0.05],[0,-2,3,0.08],[1,-2,0,0.04]]}
+    ]}]
+  }
+}
+```
+
+Each station holds X, Y, Z and half-width. A blade can add roll in degrees as the fifth value. Give blades a scalp `pivot` or a fixed `normal`. The program below generates a solid ribbon and a thin filament, inspects one part and verifies the geometry in memory.
+
+```text
+const g=vb.hair_generate({guides:input.guides});
+const s=vb.scene_state({script:g.source,compact:true,part:"silver",stages:true,expect_sha256:g.sha256});
+assert(s.matches==1);
+vb.verify({script:g.source,scene:true});
+return {locks:g.count,stages:s.parts[0].stages,sha256:g.sha256};
+```
+
+Generation is read-only. The same per-value and cumulative Code Mode budgets apply to the recipe, generated script and encoded reply. Split large grooms by group and return only the fields needed by the client.
 
 ## Face light
 
