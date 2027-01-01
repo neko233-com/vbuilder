@@ -41,6 +41,8 @@ $s.actions | Select-Object id,writes,argv
 - `project status --check` 才运行既有 `project check`，包含源文件求值和已绑定时间轴的编译；不渲染、不烘焙。`checked:true` 表示执行过，`check.ok` 表示结果。失败时非零退出，原因在 `check.results`。不会把上次运行缓存为本次成功。
 - `export.state` 分别为 missing_source、missing_dependency、unchecked、review_pending、check_failed 或 checked。checked 只说明静态构建前检查通过，不代表已交付、绑定完善或外观合格。查询时提供的构建参数会带入建议的构建命令；不要预览图时显式给 `--no-render`。
 - `blockers` 是阻塞原因，`advice` 是可选建议，`actions` 是可执行步骤。缺可选参考只提示 repair_optional_views。`readiness` 分别给出所选资产的 geometry、staticDelivery 以及活动入口的 appearance、binding、animation、animatedDelivery。ready_to_bake 表示时间轴检查通过，非已烘焙或已在引擎验证。
+- 新增 `sourceReadiness`（`vbuilder.project.source-readiness/1`），不改变旧汇总 `readiness`。每个源按清单顺序保留 source/alias/role/selected，分别报告 geometry、binding、animation、textures。只对当前计划及清单摘要匹配的检查回执按精确源、别名、角色、类型、路径归属结果；未选中或未检查项是 unchecked，未配置项是 not_configured，失败项是 failed。贴图另给配置、检查通过与失败数量。回执状态为 not_requested、matched、mismatch 或 invalid_results；重复、归属错误、非布尔结果等使整份投影不再使用已通过结果。投影上限 4096 源/16384 预期或实际结果，超限返回 limit。matched 只表示当前计划回执匹配，不代表结果完整、读盘快照、独立认证、发布或引擎验收。
+- 实测 Apple ARM64 正式 Wang 1.1.0 CWANG=0：纯回执投影 strict 97 functions/5 modules、Source 3/3；现有项目内锁定缓存 WANG_HOME=build/wang-home（7 个精确包提交前后干净、清单/锁无变化），真正的 `Project.run_project("status", [path,"--only","b","--check","--no-render","--json"], true)` strict 6682 functions/342 modules、Source 1/1。受控双别名同源文件中 a 未选中/unchecked，b 已检查/checked，实际 check.results 只有一行，无输出目录。先前默认缓存缺 Pdf/Gltf 时编译预检拒绝；未下载、安装或修改缓存。未测试完整 CLI 二进制、native/WBC、GUI 或发布。
 - `next` 是建议而非自动执行。典型人工步骤：restore_sources、repair_timeline_link、inspect_check_results、choose_export。机器步骤使用 `actions[].argv` 数组（不含可执行文件），附有 `writes`。只执行明确选中的操作，不执行整张清单，不用字符串拼 shell。比较动作带参考指纹和当前源文件摘要。若有并行编辑，收到 E_CONFLICT 后重新查询，不静默放弃校验。
 
 ## 根据项目阶段选一个动作
