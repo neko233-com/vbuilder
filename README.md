@@ -547,6 +547,7 @@ Sculta, CSG concepts) and the `wang-gui` dependency license note.
   `curve_tube`, `nurbs_patch`, `curve_array`, `profile_loft`, `rounded_box` (use `profile="round"` for spherical corners), `revolve`/`lathe`, `sweep`/`tube`, `bevel`, `inset`, `subdivide`,
   `smooth` (Taubin), `decimate` (watertight LOD), `weld`, `flip`, `recalc`, `hollow`/`solidify`, `uv`.
 - **[Hair and folds](docs/spec.md#paths-array-and-studio-appearance)**. Use `curve_tube` with `aspect` to flatten a section, `roll` and `twist` to orient it, and `widths` to vary its thickness along the path. The caps and UVs follow the profile.
+- **[Hollow cuffs and guards](docs/spec.md#hollow-profiles)**. Set `wall` on `profile_loft` to build an inner surface and two rims while preserving every exterior section. Each surface has its own UV strip.
 - **[Built-in kits](docs/agent.md#built-in-kits-and-auto-lod)**: bevel cases, automatic LOD, socket characters, [ARC weapons and Relay recorders](docs/game-assets.md#equipment) with three detail tiers, and modifier presets. **Insert kit** and `model.kit` preserve editable stages and place gear at named sockets. Use `addon builtin`, MCP `addon_builtin` or Studio’s .wang tab without a plugin host.
 - **Blender-style add-ons** (`vbuilder-cli addon list|info|run|enable|disable|catalog`, MCP `addon_*`):
   four bundled native `.wang` hot-reload add-ons in `examples/addons/` — `quick_hardsurface`,

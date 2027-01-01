@@ -457,7 +457,7 @@ given Z.
 | `nurbs_patch(points, cols, thickness=1, degree_u=auto, degree_v=auto, steps_u=24, steps_v=24, weights=[])` | Rectangular control grid, U varies fastest. Offset both ways by half the positive thickness along sampled normals and close all four edges. Steps 1..256 per direction. |
 | `panel_profile(points, profile, frame=false)` | 3..256 strictly convex XY points in perimeter order. Each section point gives (inward distance from original edges, absolute Z). Use 2..128 points from one cap to the other. Keyword `frame=true` closes the section around a through opening and needs ≥3 points. A cut that collapses an edge is rejected. |
 | `ring_profile(profile, segments=48)` | Revolve a simple closed section of 3..128 (positive radius, absolute Z) points around Z. 3..256 integer segments. Both profile tools accept either winding, omit the repeated endpoint and include UVs. |
-| `profile_loft(sections, segments=48, pins=[])` | 2..1024 numeric tuples `(z,xmin,xmax,ymin,ymax)` in **strictly increasing Z**; width and depth positive. Segments 8..256, multiple of four. Keyword-only pins: ≤64 tuples `(x,z,target_y,radius)`, radius positive. Magnitudes ≤1e6 in scene units. Fixed X/Z, back and cap rings; compact support moves only front vertices. Chart seam +X, two cap islands, corner UV. Apply placement via pipeline operators. |
+| `profile_loft(sections, segments=48, pins=[], wall=0)` | 2..1024 numeric tuples `(z,xmin,xmax,ymin,ymax)` in **strictly increasing Z**, with positive width and depth. Segments 8..256, multiple of four. Coordinates and pin values within ±1e6 in scene units. At `wall=0` the solid has a +X seam and two cap islands. Up to 64 optional `(x,z,target_y,radius)` pins of positive radius affect only front vertices, keeping X/Z and the end rings fixed. A positive `wall` creates a [hollow profile](#hollow-profiles). Use keyword arguments for pins and wall, and pipeline operators for placement. |
 | `atelier(layer)` | One string, e.g. `atelier("lune_head_porcelain")`. Loads a fresh UV-mapped layer at its authored position in mm. The [legacy fixture](../examples/characters/lune.vbuilder) enumerates legal IDs. Prefix an ID with `mini_` only for the optional miniature. Unknown or extra arguments produce E_ARGS. Apply transforms via `\|>`. |
 | `box(width, depth, height)` | Required `width`, `depth`, `height` > 0. |
 | `cylinder(radius, height, segments=32)` | Alias `cyl`. `radius > 0`, `height > 0`, `segments` integer ≥ 6. |
@@ -471,6 +471,17 @@ given Z.
 | `rounded_box(width, depth, height, radius, segments=2, profile="bevel")` | Alias `bevel_box`. The default polygon bevel preserves existing meshes. Use the keyword `profile="round"` for tangent planes, quarter cylinders and spherical corners with 1–64 equal angular segments per quarter arc. Both modes cap the radius at 45% of the shortest side. |
 | `revolve(profile, segments=32)` | Alias `lathe`. Axisymmetric solid around +Z from `profile=[(r,z), ...]` (2D pairs, bottom→top; `r=0` creates a pole instead of a flat cap). |
 | `sweep(profile, path)` | Alias `tube`. Closed 2D `profile=[(x,y), ...]` swept along a 3D polyline `path=[(x,y,z), ...]` with parallel-transport frames; caps triangulated by ear clipping. |
+
+### Hollow profiles
+
+```vbuilder
+units("cm")
+part "cuff" = profile_loft([(0,-4,4,-3,3),(2,-4.2,4.2,-3.2,3.2),(3,-4,4,-3,3)],segments=32,wall=0.2)
+```
+
+The outer ellipses keep their original dimensions and positions. At each height, subtract `wall` from both semi-axes to make a concentric inner ellipse. On tapered or elliptical surfaces the perpendicular thickness can vary. The rims join the two surfaces while keeping the bore open through the entire part. Outer wall, inner wall and each rim occupy separate UV strips with seams at +X. A loft with `k` sections and `n` segments has `2kn` vertices and `4kn` triangles.
+
+Omit `pins` or use `pins=[]`. The wall must be smaller than every semi-axis. To keep vertices distinct on the diagnostic weld grid, the wall, successive Z gaps and the inner ring chord bound `2 * min(rx-wall, ry-wall) * sin(pi/segments)` must each be at least 0.00002 scene units.
 
 ## 6. Mesh operators
 

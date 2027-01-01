@@ -217,6 +217,8 @@ records are deduplicated; edits are normal pipeline stages on independent decode
 
 [views](views.md) converts referenced PNGs into explicit `profile_loft` sections and optional front-depth pins. The evaluator never decodes a reference, loads a network model or executes image metadata. Each split silhouette run becomes a named, independently editable shell. Generated source can be replayed offline after the reference directory moves. It retains an input fingerprint, not image data. The UV projection command is separate and explicit.
 
+For a [hollow profile](spec.md#hollow-profiles), `wall` reduces both ellipse semi-axes in each section's XY plane. The evaluator keeps the original outer rings first and appends the inner rings in section order. Matching quad diagonals preserve the correspondence across changes in center and aspect. Inner faces reverse winding and U together. Two annular rims complete the single closed surface. Front pins require a solid loft.
+
 Profile vertices trace CCW ellipses in increasing Z. A pin has nonnegative weight `max(0,1-(dx²+dz²)/r²)²`; the weighted sum of target-Y offsets is divided by the greater of one and total weight. Preserve a 2.5% minimum distance to the mid-plane. This is a surface adjustment, not an exact interpolation guarantee. Fit controls and held-out measurements are distinct. Reprojection checks candidate triangles at the reference scale, not the source profiles. A named focus window reprojects triangles again at local resolution. It does not upscale the global preview or substitute source colour for depth.
 
 ## Editable geometry, motion and first-frame review

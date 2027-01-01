@@ -49,6 +49,8 @@ Set `units("ft")` or `units("in")` at the start of a scene. Use `feet(x)` and `i
 
 In an `agent apply` plan, [loft two boundaries](agent.md#profile-loft) with `mesh.loft` and check `loft_segments` in the receipt.
 
+For a scripted sleeve or collar, save the [hollow profile](spec.md#hollow-profiles) as `build/cuff.vbuilder` and run `vbuilder-cli verify build/cuff.vbuilder --json`. This `profile_loft` uses `wall=0.2` cm. The example produces 384 triangles with zero boundary edges and an open bore.
+
 Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) in an `agent apply` plan to preserve chart placement inside a group.
 
 **[UDIM layout](uv-tools.md#udim)**: use `agent spec --json` → `uv_udim`, then pass the same `tiles` to `uv.pack` and `agent probe --uv`.

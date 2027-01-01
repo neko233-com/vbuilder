@@ -291,7 +291,7 @@ check max_tris=3000
 | `gear(teeth, module, height, bore=0)` | basic trapezoidal profile gear; verify before use |
 | `rounded_box(width, depth, height, radius, segments=2, profile="bevel")` | Alias `bevel_box`. For hard-surface shells and inset visors, `profile="round"` uses circular edges and spherical corners. Select 1–64 segments per quarter arc. |
 | `revolve(profile, segments=32)` | alias `lathe`; `profile=[(r,z), ...]` bottom→top around +Z |
-| `profile_loft(sections, segments=48, pins=[])` | increasing (Z, Xmin, Xmax, Ymin, Ymax); optional (X, Z, target Y, radius) front pins |
+| `profile_loft(sections, segments=48, pins=[], wall=0)` | Increasing (Z, Xmin, Xmax, Ymin, Ymax). Solids accept (X, Z, target Y, radius) front pins. Use [positive wall](../../docs/spec.md#hollow-profiles) below both semi-axes and omit pins for hollow cuffs and guards. |
 | `sweep(profile, path)` | alias `tube`; closed 2D profile swept along 3D polyline |
 
 ### Operators (pipe stage or function call)
