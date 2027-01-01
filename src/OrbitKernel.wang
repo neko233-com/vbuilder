@@ -1,4 +1,4 @@
-// Hardware visibility for fast camera motion. Coordinates are relative to
+// Hardware visibility for camera motion and settled cel frames. Coordinates are relative to
 // the framing center, measured in units of its longest side.
 pub fn source() -> string {
     return r#"
@@ -62,6 +62,94 @@ fragment uint4 orbitHit(OrbitVertex in [[stage_in]], constant float4 *data [[buf
     uint3 rgb=uint3(saturate(float3(0.5f*n.xy+0.5f,n.z))*255.0f+0.5f);
     float depth=in.eye.z*in.position.w*data[1].z;
     return uint4(0xff000000u|(rgb.x<<16u)|(rgb.y<<8u)|rgb.z,in.part,as_type<uint>(depth),0u);
+}
+
+// Build a one-ring over the original indices once per geometry revision.
+// The head table, face normals and links only live through these dispatches.
+// Each corner needs its own normal at hard edges, including shared vertices.
+struct OrbitIncident {
+    packed_float3 unit;
+    uint next[3];
+};
+kernel void orbitClear(device uint2* heads [[buffer(0)]],
+                       constant uint2& size [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+    if(i<size.x) heads[i]=uint2(0u);
+}
+kernel void orbitLink(device const float4* pos [[buffer(0)]],
+                      device const uint* index [[buffer(1)]],
+                      device atomic_uint* heads [[buffer(2)]],
+                      device OrbitIncident* faces [[buffer(3)]],
+                      constant uint2& size [[buffer(4)]],
+                      uint f [[thread_position_in_grid]]) {
+    if(f>=size.y) return;
+    uint k=3u*f;
+    float3 a=pos[index[k]].xyz;
+    float3 n=cross(pos[index[k+1u]].xyz-a,pos[index[k+2u]].xyz-a);
+    float q=dot(n,n);
+    faces[f].unit=q>1e-35f ? n*rsqrt(q) : float3(0.0f);
+    for(uint j=0u;j<3u;j++) {
+        uint v=index[k+j]*2u;
+        faces[f].next[j]=atomic_exchange_explicit(heads+v,k+j+1u,memory_order_relaxed);
+        atomic_fetch_add_explicit(heads+v+1u,1u,memory_order_relaxed);
+    }
+}
+kernel void orbitNormals(device const uint* index [[buffer(0)]],
+                         device const uint2* heads [[buffer(1)]],
+                         device const OrbitIncident* faces [[buffer(2)]],
+                         device half4* normals [[buffer(3)]],
+                         constant uint2& size [[buffer(4)]],
+                         device atomic_uint* invalid [[buffer(5)]],
+                         uint k [[thread_position_in_grid]]) {
+    if(k>=3u*size.y) return;
+    uint2 fan=heads[index[k]];
+    // Avoid quadratic work on a pathological fan. Fall back to the general
+    // renderer for this revision instead of truncating the neighborhood.
+    if(fan.y>2048u) {
+        atomic_store_explicit(invalid,1u,memory_order_relaxed);
+        return;
+    }
+    float3 face=faces[k/3u].unit;
+    // Sum in fixed point so that atomic insertion order cannot change the
+    // result on a later upload. Test the 45 degree crease in full precision.
+    int3 sum=int3(0);
+    for(uint link=fan.x;link!=0u;) {
+        uint c=link-1u;
+        float3 n=faces[c/3u].unit;
+        if(dot(face,n)>=0.70710678f) sum+=int3(rint(n*524288.0f));
+        link=faces[c/3u].next[c%3u];
+    }
+    float3 normal=any(sum!=int3(0)) ? normalize(float3(sum)) : face;
+    normals[k]=half4(half3(normal),0.0h);
+}
+
+struct OrbitCorner {
+    float4 position [[position]];
+    float4 sampleValue [[center_no_perspective]];
+    uint part [[flat]];
+};
+vertex OrbitCorner orbitCorner(device const float4* pos [[buffer(0)]],
+                               constant float4* data [[buffer(1)]],
+                               device const uint* index [[buffer(2)]],
+                               device const half4* normals [[buffer(3)]],
+                               uint k [[vertex_id]]) {
+    float4 v=pos[index[k]];
+    float3 eye=toEye(v.xyz,data[0]);
+    float w=max(0.0001f,1.0f-eye.z*data[1].x);
+    float4 pan=data[2];
+    float3 n=toEye(float3(normals[k].xyz),data[0]);
+    if(n.z<0.0f) n=-n;
+    OrbitCorner out;
+    out.position=float4(pan.xy*w+eye.xy*pan.zw,0.5f*w-eye.z*data[1].w,w);
+    // Match the screen-linear interpolation in RasterKernel, including
+    // double-sided normal orientation before the interpolation.
+    out.sampleValue=float4(n.xy*0.5f+0.5f,n.z,eye.z*data[1].z/w);
+    out.part=as_type<uint>(v.w);
+    return out;
+}
+fragment uint4 orbitSmoothHit(OrbitCorner in [[stage_in]]) {
+    uint3 rgb=uint3(saturate(in.sampleValue.xyz)*255.0f);
+    return uint4(0xff000000u|(rgb.x<<16u)|(rgb.y<<8u)|rgb.z,in.part,as_type<uint>(in.sampleValue.w),0u);
 }
 "#;
 }

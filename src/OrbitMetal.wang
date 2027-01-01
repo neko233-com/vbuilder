@@ -36,6 +36,19 @@ fn compute(dev:ptr,lib:ptr,name:string,err:ptr) -> ptr {
     const pipe=Ptr.CallPtr(M.send(),dev,M.sel("newComputePipelineStateWithFunction:error:"),fnc,err);
     M.release(fnc); return pipe;
 }
+fn graphics(dev:ptr,lib:ptr,point:string,hit:string,err:ptr) -> ptr {
+    const vs=entry(lib,point); const frag=entry(lib,hit);
+    var pipe=Ptr.Null();
+    if (!Ptr.IsNull(vs) && !Ptr.IsNull(frag)) {
+        const desc=M.get(M.klass("MTLRenderPipelineDescriptor"),"new");
+        attach(desc,"setVertexFunction:",vs); attach(desc,"setFragmentFunction:",frag);
+        field(color(desc),"setPixelFormat:",123); // RGBA32Uint
+        field(desc,"setDepthAttachmentPixelFormat:",252); // Depth32Float
+        pipe=Ptr.CallPtr(M.send(),dev,M.sel("newRenderPipelineStateWithDescriptor:error:"),desc,err);
+        M.release(desc);
+    }
+    M.release(vs); M.release(frag); return pipe;
+}
 fn bind(enc:ptr,b:ptr,i:int32) {
     Ptr.CallVoid(M.send(),enc,M.sel("setBuffer:offset:atIndex:"),b,0,i);
 }
@@ -51,7 +64,10 @@ fn dispatch(enc:ptr,scratch:ptr,groups:int32,lanes:int32) {
 
 pub class Renderer {
     pipeline:ptr; fit:ptr; light:ptr; depth_state:ptr; scratch:ptr;
+    smooth_pipe:ptr; clear_heads:ptr; link_faces:ptr; smooth_normals:ptr;
+    normals:ptr; vertices:int32; smooth_blocked:bool; normal_builds:int64;
     hit:ptr; depth:ptr; output:ptr; width:int32; height:int32;
+    reserved_w:int32; reserved_h:int32;
     positions:ptr; indices:ptr; materials:ptr; rest:ptr; rects:ptr;
     epoch:int64; generation:int64; count:int32; triangles:int32; points:int32;
     cx:float64; cy:float64; cz:float64; floor_z:float64; span:float64;
@@ -66,18 +82,13 @@ pub class Renderer {
         const src=M.string_obj(Kernel.source()+Surface.metal());
         const lib=Ptr.CallPtr(M.send(),dev,M.sel("newLibraryWithSource:options:error:"),src,Ptr.Null(),err);
         if (!Ptr.IsNull(lib)) {
-            const vs=entry(lib,"orbitPoint"); const frag=entry(lib,"orbitHit");
-            if (!Ptr.IsNull(vs) && !Ptr.IsNull(frag)) {
-                const desc=M.get(M.klass("MTLRenderPipelineDescriptor"),"new");
-                attach(desc,"setVertexFunction:",vs); attach(desc,"setFragmentFunction:",frag);
-                field(color(desc),"setPixelFormat:",123); // RGBA32Uint
-                field(desc,"setDepthAttachmentPixelFormat:",252); // Depth32Float
-                self.pipeline=Ptr.CallPtr(M.send(),dev,M.sel("newRenderPipelineStateWithDescriptor:error:"),desc,err);
-                M.release(desc);
-            }
-            M.release(vs); M.release(frag);
+            self.pipeline=graphics(dev,lib,"orbitPoint","orbitHit",err);
             self.fit=compute(dev,lib,"orbitFit",err);
             self.light=compute(dev,lib,"orbitLight",err);
+            self.smooth_pipe=graphics(dev,lib,"orbitCorner","orbitSmoothHit",err);
+            self.clear_heads=compute(dev,lib,"orbitClear",err);
+            self.link_faces=compute(dev,lib,"orbitLink",err);
+            self.smooth_normals=compute(dev,lib,"orbitNormals",err);
             M.release(lib);
         }
         if (Ptr.IsNull(self.pipeline) || Ptr.IsNull(self.fit) || Ptr.IsNull(self.light)) {
@@ -93,10 +104,15 @@ pub class Renderer {
     fn drop_targets() {
         M.release(self.hit); M.release(self.depth); M.release(self.output);
         self.hit=Ptr.Null(); self.depth=Ptr.Null(); self.output=Ptr.Null();
-        self.width=0; self.height=0;
+        self.width=0; self.height=0; self.reserved_w=0; self.reserved_h=0;
     }
     fn resize(dev:ptr,w:int32,h:int32) -> bool {
         if (self.width==w && self.height==h) { return true; }
+        // A settled frame can be up to twice the moving resolution.
+        // Reuse its planes over a drag, but shed them after a larger shrink.
+        if (w<=self.reserved_w && h<=self.reserved_h && self.reserved_w<=2*w+1 && self.reserved_h<=2*h+1) {
+            self.width=w; self.height=h; return true;
+        }
         self.drop_targets();
         self.hit=texture(dev,123,w,h,5);
         self.depth=texture(dev,252,w,h,4);
@@ -104,9 +120,10 @@ pub class Renderer {
         if (Ptr.IsNull(self.hit) || Ptr.IsNull(self.depth) || Ptr.IsNull(self.output)) {
             self.drop_targets(); return self.fail("orbit render targets");
         }
-        self.width=w; self.height=h; return true;
+        self.width=w; self.height=h; self.reserved_w=w; self.reserved_h=h; return true;
     }
     pub fn invalidate() {
+        M.release(self.normals); self.normals=Ptr.Null(); self.smooth_blocked=false;
         M.release(self.positions); M.release(self.indices); M.release(self.materials);
         M.release(self.rects); M.release(self.rest);
         self.positions=Ptr.Null(); self.indices=Ptr.Null(); self.materials=Ptr.Null();
@@ -115,6 +132,8 @@ pub class Renderer {
     }
     pub fn close() {
         self.invalidate(); self.drop_targets();
+        M.release(self.smooth_pipe); M.release(self.clear_heads); M.release(self.link_faces); M.release(self.smooth_normals);
+        self.smooth_pipe=Ptr.Null(); self.clear_heads=Ptr.Null(); self.link_faces=Ptr.Null(); self.smooth_normals=Ptr.Null();
         M.release(self.pipeline); M.release(self.fit); M.release(self.light); M.release(self.depth_state);
         self.pipeline=Ptr.Null(); self.fit=Ptr.Null(); self.light=Ptr.Null(); self.depth_state=Ptr.Null();
         if (!Ptr.IsNull(self.scratch)) { Ptr.Free(self.scratch); self.scratch=Ptr.Null(); }
@@ -179,7 +198,7 @@ pub class Renderer {
             if (Ptr.IsNull(self.rest) || !self.write_positions(fixed,M.get(self.rest,"contents"),Ptr.Null())) { return false; }
             self.bytes=self.points*16;
         }
-        self.triangles=(corners/3) as int32;
+        self.triangles=(corners/3) as int32; self.vertices=verts as int32;
         self.positions=buffer(dev,(verts*16) as int32);
         self.indices=buffer(dev,(corners*4) as int32);
         self.rects=buffer(dev,16*((self.points+1023)/1024));
@@ -199,6 +218,56 @@ pub class Renderer {
             return self.fail("orbit submission: "+M.text(M.get(M.get(cmd,"error"),"localizedDescription")));
         }
         return true;
+    }
+    fn build_normals(queue:ptr,heads:ptr,faces:ptr,status:ptr) -> bool {
+        if (Ptr.IsNull(heads) || Ptr.IsNull(faces) || Ptr.IsNull(status) || Ptr.IsNull(self.normals)) {
+            return self.fail("orbit corner buffers");
+        }
+        const flag=M.get(status,"contents");
+        if (Ptr.IsNull(flag)) { return self.fail("orbit normal status"); }
+        Ptr.StoreI32(flag,0);
+        const dims=self.scratch; const sizes=Ptr.Add(dims,192);
+        Ptr.StoreI32(dims,self.vertices); Ptr.StoreI32(Ptr.Add(dims,4),self.triangles);
+        const cmd=M.get(queue,"commandBuffer");
+        const clear=M.get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(clear)) { return self.fail("orbit clear encoder"); }
+        attach(clear,"setComputePipelineState:",self.clear_heads); bind(clear,heads,0);
+        Ptr.CallVoid(M.send(),clear,M.sel("setBytes:length:atIndex:"),dims,8,1);
+        dispatch(clear,sizes,(self.vertices+127)/128,128);
+        const link=M.get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(link)) { return self.fail("orbit link encoder"); }
+        attach(link,"setComputePipelineState:",self.link_faces);
+        bind(link,self.positions,0); bind(link,self.indices,1); bind(link,heads,2); bind(link,faces,3);
+        Ptr.CallVoid(M.send(),link,M.sel("setBytes:length:atIndex:"),dims,8,4);
+        dispatch(link,sizes,(self.triangles+127)/128,128);
+        const smooth=M.get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(smooth)) { return self.fail("orbit smoothing encoder"); }
+        attach(smooth,"setComputePipelineState:",self.smooth_normals);
+        bind(smooth,self.indices,0); bind(smooth,heads,1); bind(smooth,faces,2);
+        bind(smooth,self.normals,3); bind(smooth,status,5);
+        Ptr.CallVoid(M.send(),smooth,M.sel("setBytes:length:atIndex:"),dims,8,4);
+        dispatch(smooth,sizes,(3*self.triangles+127)/128,128);
+        if (!self.complete(cmd)) { return false; }
+        if (Ptr.LoadI32(flag)!=0) { return self.fail("orbit high-valence fan"); }
+        self.normal_builds+=1;
+        return true;
+    }
+    fn corners(dev:ptr,queue:ptr) -> bool {
+        if (!Ptr.IsNull(self.normals)) { return true; }
+        if (self.smooth_blocked || Ptr.IsNull(self.smooth_pipe) || Ptr.IsNull(self.clear_heads) ||
+            Ptr.IsNull(self.link_faces) || Ptr.IsNull(self.smooth_normals)) { return false; }
+        // Both an incident triangle and three half4 normals occupy 24 bytes.
+        if (self.triangles>2147483647/24) { return self.fail("orbit normal buffer size"); }
+        const heads=buffer(dev,self.vertices*8);
+        const faces=buffer(dev,self.triangles*24);
+        const status=buffer(dev,4);
+        self.normals=buffer(dev,self.triangles*24);
+        const ok=self.build_normals(queue,heads,faces,status);
+        M.release(heads); M.release(faces); M.release(status);
+        if (!ok) {
+            M.release(self.normals); self.normals=Ptr.Null(); self.smooth_blocked=true;
+        }
+        return ok;
     }
     fn projection(queue:ptr,frame:Vp.Frame,view:Vp.View,ratio:float64) -> bool {
         const empty:List<Core.Mesh> = List.New();
@@ -238,7 +307,7 @@ pub class Renderer {
         Surface.uniform(Ptr.Add(data,64),frame,view,p,ratio,self.count);
         return true;
     }
-    fn draw(queue:ptr,frame:Vp.Frame,view:Vp.View,ratio:float64) -> bool {
+    fn draw(queue:ptr,frame:Vp.Frame,view:Vp.View,ratio:float64,smooth:bool) -> bool {
         if (!self.projection(queue,frame,view,ratio)) { return false; }
         const data=self.scratch; const params=Ptr.Add(data,64);
         const cmd=M.get(queue,"commandBuffer");
@@ -248,13 +317,30 @@ pub class Renderer {
         attach(depth,"setTexture:",self.depth); field(depth,"setLoadAction:",2); field(depth,"setStoreAction:",0);
         const enc=Ptr.CallPtr(M.send(),cmd,M.sel("renderCommandEncoderWithDescriptor:"),desc);
         if (Ptr.IsNull(enc)) { return self.fail("orbit render encoder"); }
-        attach(enc,"setRenderPipelineState:",self.pipeline);
+        if (self.width!=self.reserved_w || self.height!=self.reserved_h) {
+            // MTLViewport and MTLScissorRect use the arm64 aggregate ABI.
+            const box=Ptr.Add(data,192);
+            Ptr.StoreI64(box,0); Ptr.StoreI64(Ptr.Add(box,8),0);
+            Ptr.StoreF64(Ptr.Add(box,16),self.width as float64); Ptr.StoreF64(Ptr.Add(box,24),self.height as float64);
+            Ptr.StoreF64(Ptr.Add(box,32),0.0); Ptr.StoreF64(Ptr.Add(box,40),1.0);
+            Ptr.CallVoid(M.send(),enc,M.sel("setViewport:"),box);
+            Ptr.StoreI64(Ptr.Add(box,16),self.width); Ptr.StoreI64(Ptr.Add(box,24),self.height);
+            Ptr.CallVoid(M.send(),enc,M.sel("setScissorRect:"),box);
+        }
+        var pipeline=self.pipeline; if (smooth) { pipeline=self.smooth_pipe; }
+        attach(enc,"setRenderPipelineState:",pipeline);
         attach(enc,"setDepthStencilState:",self.depth_state);
         Ptr.CallVoid(M.send(),enc,M.sel("setVertexBuffer:offset:atIndex:"),self.positions,0,0);
         Ptr.CallVoid(M.send(),enc,M.sel("setVertexBytes:length:atIndex:"),data,48,1);
-        Ptr.CallVoid(M.send(),enc,M.sel("setFragmentBytes:length:atIndex:"),data,48,0);
-        Ptr.CallVoid(M.send(),enc,M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
-            3,self.triangles*3,1,self.indices,0);
+        if (smooth) {
+            Ptr.CallVoid(M.send(),enc,M.sel("setVertexBuffer:offset:atIndex:"),self.indices,0,2);
+            Ptr.CallVoid(M.send(),enc,M.sel("setVertexBuffer:offset:atIndex:"),self.normals,0,3);
+            Ptr.CallVoid(M.send(),enc,M.sel("drawPrimitives:vertexStart:vertexCount:"),3,0,self.triangles*3);
+        } else {
+            Ptr.CallVoid(M.send(),enc,M.sel("setFragmentBytes:length:atIndex:"),data,48,0);
+            Ptr.CallVoid(M.send(),enc,M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
+                3,self.triangles*3,1,self.indices,0);
+        }
         Ptr.CallVoid(M.send(),enc,M.sel("endEncoding"));
         const post=M.get(cmd,"computeCommandEncoder");
         if (Ptr.IsNull(post)) { return self.fail("orbit light encoder"); }
@@ -275,7 +361,7 @@ pub class Renderer {
     // Empty fixed bounds means frame by the same vertices being drawn.
     // Only a versioned caller may reuse geometry between camera events.
     pub fn render(mac:M.Compute,frame:Vp.Frame,parts:List<Core.Mesh>,fixed:List<Core.Mesh>,view:Vp.View,
-                  ratio:float64,epoch:int64,generation:int64,warm:bool) -> bool {
+                  ratio:float64,epoch:int64,generation:int64,warm:bool,smooth:bool) -> bool {
         if (self.off || Ptr.IsNull(mac.device) || Ptr.IsNull(mac.queue) || epoch<0 || generation<0 ||
             frame.w<1 || frame.h<1 || frame.w>4096 || frame.h>4096 || !(ratio>0)) { return false; }
         const pool=M.push_pool();
@@ -287,8 +373,9 @@ pub class Renderer {
             if (ok) { self.epoch=epoch; self.generation=generation; }
             else { self.invalidate(); self.fail("unsupported orbit geometry"); }
         }
+        if (ok && smooth) { ok=self.corners(mac.device,mac.queue); }
         if (ok && !warm) {
-            ok=self.resize(mac.device,frame.w,frame.h) && self.draw(mac.queue,frame,view,ratio);
+            ok=self.resize(mac.device,frame.w,frame.h) && self.draw(mac.queue,frame,view,ratio,smooth);
         }
         M.pop_pool(pool);
         return ok;
@@ -296,7 +383,9 @@ pub class Renderer {
 }
 pub fn create() -> Renderer {
     return new Renderer {pipeline:Ptr.Null(),fit:Ptr.Null(),light:Ptr.Null(),depth_state:Ptr.Null(),scratch:Ptr.Null(),
-        hit:Ptr.Null(),depth:Ptr.Null(),output:Ptr.Null(),width:0,height:0,
+        smooth_pipe:Ptr.Null(),clear_heads:Ptr.Null(),link_faces:Ptr.Null(),smooth_normals:Ptr.Null(),
+        normals:Ptr.Null(),vertices:0,smooth_blocked:false,normal_builds:0,
+        hit:Ptr.Null(),depth:Ptr.Null(),output:Ptr.Null(),width:0,height:0,reserved_w:0,reserved_h:0,
         positions:Ptr.Null(),indices:Ptr.Null(),materials:Ptr.Null(),rest:Ptr.Null(),rects:Ptr.Null(),
         epoch: -1,generation: -1,count:0,triangles:0,points:0,cx:0,cy:0,cz:0,floor_z:0,span:1,
         off:false,issue:"",frames:0,uploads:0,bytes:0,logical:0,uploaded:0,reused:0,pending:false};
