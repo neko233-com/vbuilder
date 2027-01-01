@@ -173,7 +173,9 @@ Material 视口按像素深度从前向后合成混合透明表面。GPU 对材�
 
 选中可编辑零件 → 左栏「网格编辑」→ 点左栏的「点」切换到「边」 → Shift 追加一条连续边链或边环，关闭衰减，在修改页使用成环、等距或拉直。成环要闭合，拉直要开放，不支持分叉路径；失败查看底部原因，成功可撤销和重做。三角化平面建议精确选边，避免选点时自动包含对角线。
 
-顶部 Agent 按钮打开本地交接面板，不连接网络。点「复制上下文」或 Ctrl+C 复制当前状态；「复制请求」为可检查的已保存文件生成含文件路径的只读 inspect 请求，其余情况生成 spec。发送前自行核对内容。也可用 `--agent-panel` 打开，截图加 `--json --ui-map` 可得到[控件坐标与状态](agent.md#desktop-context)。
+顶部 Agent 按钮打开本地交接面板，不连接网络。点「复制上下文」或 Ctrl+C 复制当前状态。「复制请求」为可检查的已保存文件生成含文件路径的只读 inspect 请求，其余情况生成 spec。也可用 `--agent-panel` 打开，截图加 `--json --ui-map` 可得到[控件坐标与状态](agent.md#desktop-context)。
+
+「复制 Code Mode」生成可粘贴给 `code_execute` 的参数。场景已保存时，程序核对文件摘要，再返回选中部件的行号和操作数。预览已保存的动作编排时，参数还包含当前帧、动作库摘要和编排内容。分享前请检查本机路径和编排数据。仍有未保存编辑时只复制工作区和选区信息，编辑器会等本地修改处理完再自动重载外部保存的场景。
 
 显式验证编辑器时，在 PowerShell 7 执行 `./scripts/test-studio-window.ps1 -Scene layout,hover,dock,edit,rig,uv,library,action,graph,dope,strips,mask,sources,baked,save,project,project-open`。测试入口按控件标识查找中心并走桌面命中与快捷键处理，随后把同一编辑器状态交给正式原生窗口绘制和截图。`hover`、`dock`、`mask` 固定悬停坐标，其余截图不受真实鼠标位置影响。截图和设备回执在 `build/test-out/studio-window/`，不操作用户工程。不注入操作系统鼠标事件，也不把有截图等同于人工视觉检查。可选 `-Language en`。
 
