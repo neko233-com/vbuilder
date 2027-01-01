@@ -42,6 +42,8 @@ return {sha256:groom.sha256,count:groom.count,lock:page.parts[0]};
 
 运行 `wang test tests/wanxi_hair.test.wang --native` 检查模板是否逐字节重建、实体是否闭合、逐角 UV 是否完整、静止时发根能否沿接触的网格连到头部。检查动画时另看马尾根部、发带和领口。
 
+[梳理马尾示例](../../code/wanxi-groom.vbcode) 用 `vb.hair_edit` 调整发尾、厚薄、滚转和发色。`radius` 按发束弧长的比例衰减，0 号发根保持固定。输入 `guides` 是解析后的 JSON，`template` 是完整脚本文本。结果会列出改过的发束，供下一轮核对。
+
 `wang test tests/wanxi_pony.test.wang --native` 检查两节马尾的循环、跳落衔接、转向和停止后的衰减。走跑等动作保留手工曲线。待机、蹲姿、跳落和转身在烘焙时解算。更换衣领或雨帽后还需在运动中复查间隙。
 
 ## 本地构建

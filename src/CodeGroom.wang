@@ -1,0 +1,276 @@
+// Pure brush operations on the saved guide format. Keep the frame and
+// solid construction in HairLocks so edited guides obey the same rules as
+// hand-authored guides. No geometry evaluation or disk IO is implicit.
+import "Core.wang" as C;
+import "EditJson.wang" as J;
+import "HairLocks.wang" as Hair;
+import "ProjectCapacity.wang" as Capacity;
+
+pub fn method() -> json {
+    return Json.Parse(r#"{
+        "name":"hair_edit","effect":"read",
+        "description":"Comb, smooth, resize, roll or recolor named guide locks or groups. The root station is fixed. Returns guides, changed lock IDs and guide digests. Pass guides to hair_generate to rebuild editable source.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["guides","ops"],"properties":{
+            "guides":{"type":"object","description":"Inline vbuilder.hair-guides/1 recipe."},
+            "expect_sha256":{"type":"string","description":"Optional guide digest from an earlier hair_edit."},
+            "ops":{"type":"array","minItems":1,"maxItems":256,"items":{
+                "type":"object","additionalProperties":false,"required":["op"],
+                "oneOf":[{"required":["lock"]},{"required":["group"]}],
+                "properties":{
+                    "op":{"enum":["comb","width","roll","tone","smooth"]},
+                    "lock":{"type":"string"},"group":{"type":"string"},
+                    "point":{"oneOf":[{"const":"tip"},{"type":"integer","minimum":1}],"description":"Zero-based station for comb, width or roll. Defaults to tip. Station zero is pinned."},
+                    "radius":{"type":"number","minimum":0,"maximum":1,"description":"Smooth falloff distance as a fraction of guide length. Defaults to 1. Zero affects just the selected station."},
+                    "delta":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"},"description":"Comb displacement in author XYZ units."},
+                    "factor":{"type":"number","exclusiveMinimum":0,"description":"Width multiplier at the brush center."},
+                    "degrees":{"type":"number","description":"Add blade roll. Filaments support only full-length twist at the tip."},
+                    "tone":{"type":"string","description":"Use a named swatch from the existing palette."},
+                    "strength":{"type":"number","minimum":0,"maximum":1,"description":"Smooth the interior guide positions in one pass. Preserve both ends."}
+                }
+            }}
+        }}
+    }"#);
+}
+
+fn failure(message:string) -> json {
+    const out=Json.Object(); Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(message)); return out;
+}
+
+fn scalar(row:json,key:string) -> float64 {
+    if (!Json.Has(row,key)) { return 0; }
+    return Json.AsF64(Json.Get(row,key));
+}
+
+fn coordinates(row:json,p:C.V3) -> string {
+    if (Math.Abs(p.x)>1e9 || Math.Abs(p.y)>1e9 || Math.Abs(p.z)>1e9) { return "Coordinates out of range"; }
+    if (p.x!=scalar(row,"[0]")) { Json.Set(row,"[0]",Json.FromF64(p.x)); }
+    if (p.y!=scalar(row,"[1]")) { Json.Set(row,"[1]",Json.FromF64(p.y)); }
+    if (p.z!=scalar(row,"[2]")) { Json.Set(row,"[2]",Json.FromF64(p.z)); }
+    return "";
+}
+
+// Parameterize the brush in actual guide distance, so a dense knot at
+// the fringe does not shorten the stroke. Recompute after every comb.
+fn distances(rows:json) -> List<float64> {
+    const lengths:List<float64> = List.New(); lengths.Push(0);
+    var previous=J.point(J.row(rows,0)); var total=0.0;
+    for i in 1..Json.Len(rows) {
+        const current=J.point(J.row(rows,i));
+        total+=C.vLen(C.vSub(current,previous));
+        lengths.Push(total); previous=current;
+    }
+    return lengths;
+}
+
+fn weight(i:int32,center:int32,lengths:List<float64>,span:float64) -> float64 {
+    if (i==center) { return 1; }
+    if (span==0) { return 0; }
+    const d=Math.Abs(lengths.Get(i)-lengths.Get(center));
+    if (d>=span) { return 0; }
+    const t=1.0-d/span;
+    return t*t*(3.0-2.0*t);
+}
+
+// Compare values rather than the spelling of JSON numbers. A pair of
+// cancelling strokes must preserve the original representation and digest.
+fn equivalent(a:json,b:json) -> bool {
+    if (J.text(a,"tone")!=J.text(b,"tone") || scalar(a,"twist")!=scalar(b,"twist")) { return false; }
+    const x=Json.Get(a,"guide"); const y=Json.Get(b,"guide");
+    for i in 0..Json.Len(x) {
+        const left=J.row(x,i); const right=J.row(y,i);
+        for k in 0..5 {
+            const key=J.at(k);
+            if (scalar(left,key)!=scalar(right,key)) { return false; }
+        }
+    }
+    return true;
+}
+
+class Stroke {
+    kind:string; group:string; lock:string; tone:string;
+    point:int32; radius:float64; amount:float64;
+    dx:float64; dy:float64; dz:float64;
+
+    pub fn read(op:json,palette:json) -> string {
+        self.kind=J.text(op,"op");
+        self.lock=J.text(op,"lock"); self.group=J.text(op,"group");
+        if (Json.Has(op,"lock")==Json.Has(op,"group") || (self.group=="" && self.lock=="")) {
+            return "Choose one lock or group by ID";
+        }
+        if (self.lock.Len()>128 || self.group.Len()>128) { return "Invalid guide selector"; }
+        const selector="op lock group ";
+        if (self.kind=="tone") {
+            const bad=J.fields(op,selector+"tone"); if (bad!="") { return bad; }
+            self.tone=J.text(op,"tone");
+            if (self.tone=="" || self.tone.Len()>128 || !Json.Keys(palette).Contains(self.tone)) {
+                return "Unknown palette swatch";
+            }
+            return "";
+        }
+        if (self.kind=="smooth") {
+            const bad=J.fields(op,selector+"strength"); if (bad!="") { return bad; }
+            if (!J.number(Json.Get(op,"strength"))) { return "Expected smoothing strength"; }
+            self.amount=scalar(op,"strength");
+            if (self.amount<0 || self.amount>1) { return "Smoothing strength must be in 0..1"; }
+            return "";
+        }
+        if (Json.Has(op,"point") && J.text(op,"point")!="tip") {
+            self.point=J.get_int(op,"point",-1);
+            if (self.point<1) { return "Use tip or a positive station index. The root is fixed."; }
+        }
+        if (Json.Has(op,"radius")) {
+            if (!J.number(Json.Get(op,"radius"))) { return "Expected numeric radius"; }
+            self.radius=scalar(op,"radius");
+            if (self.radius<0 || self.radius>1) { return "Radius must be in 0..1"; }
+        }
+        const fields=selector+"point radius ";
+        if (self.kind=="comb") {
+            const bad=J.fields(op,fields+"delta"); if (bad!="") { return bad; }
+            const value=Json.Get(op,"delta");
+            if (!J.vector(value,3)) { return "Expected XYZ delta"; }
+            const d=J.point(value); self.dx=d.x; self.dy=d.y; self.dz=d.z;
+            return "";
+        }
+        if (self.kind=="width") {
+            const bad=J.fields(op,fields+"factor"); if (bad!="") { return bad; }
+            if (!J.number(Json.Get(op,"factor")) || scalar(op,"factor")<=0) { return "Expected a positive width factor"; }
+            self.amount=scalar(op,"factor"); return "";
+        }
+        if (self.kind=="roll") {
+            const bad=J.fields(op,fields+"degrees"); if (bad!="") { return bad; }
+            if (!J.number(Json.Get(op,"degrees"))) { return "Expected roll in degrees"; }
+            self.amount=scalar(op,"degrees"); return "";
+        }
+        return "Unknown hair edit";
+    }
+
+    fn adjust(row:json,w:float64) -> string {
+        if (w==0) { return ""; }
+        if (self.kind=="comb") {
+            return coordinates(row,C.vAdd(J.point(row),C.v3(self.dx*w,self.dy*w,self.dz*w)));
+        }
+        if (self.kind=="width") {
+            const original=scalar(row,"[3]");
+            const width=original*(1-w+w*self.amount);
+            if (width<0.0001 || width>10000) { return "Half-width out of range"; }
+            if (width!=original) { Json.Set(row,"[3]",Json.FromF64(width)); }
+            return "";
+        }
+        if (self.amount!=0) {
+            const roll=scalar(row,"[4]")+w*self.amount;
+            if (Math.Abs(roll)>1e9) { return "Roll out of range"; }
+            if (Json.Len(row)==4) { Json.Push(row,Json.FromF64(roll)); }
+            else { Json.Set(row,"[4]",Json.FromF64(roll)); }
+        }
+        return "";
+    }
+
+    pub fn apply(item:json) -> string {
+        if (self.kind=="tone") { Json.Set(item,"tone",Json.FromString(self.tone)); return ""; }
+        const rows=Json.Get(item,"guide"); const tip=Json.Len(rows)-1;
+        var center=self.point;
+        if (center<0) { center=tip; }
+        if (center>tip) { return "Station outside guide"; }
+        if (self.kind=="roll" && J.text(item,"kind")=="filament") {
+            if (center!=tip || self.radius!=1) { return "Filament roll requires tip and full radius"; }
+            const twist=scalar(item,"twist")+self.amount;
+            if (Math.Abs(twist)>=90.0*(J.get_int(item,"steps",0) as float64)) { return "Filament twist out of range"; }
+            Json.Set(item,"twist",Json.FromF64(twist)); return "";
+        }
+        const lengths=distances(rows);
+        const span=self.radius*lengths.Get(tip);
+        const changed=Json.Array(); Json.Push(changed,J.row(rows,0));
+        var previous=J.point(J.row(rows,0));
+        for i in 1..tip+1 {
+            const row=J.row(rows,i);
+            if (self.kind=="smooth") {
+                // Read neighbors from the same pre-stroke curve. Arc-length
+                // interpolation leaves nonuniform straight sections alone.
+                if (i<tip && self.amount>0) {
+                    const left=J.point(J.row(rows,i-1)); const right=J.point(J.row(rows,i+1));
+                    const u=(lengths.Get(i)-lengths.Get(i-1))/(lengths.Get(i+1)-lengths.Get(i-1));
+                    const target=C.vLerp(left,right,u); const current=J.point(row);
+                    if (C.vLen(C.vSub(current,target))>1e-12) {
+                        const issue=coordinates(row,C.vLerp(current,target,self.amount));
+                        if (issue!="") { return issue; }
+                    }
+                }
+            } else {
+                const issue=self.adjust(row,weight(i,center,lengths,span));
+                if (issue!="") { return issue; }
+            }
+            const p=J.point(row);
+            if (C.vLen(C.vSub(p,previous))<0.0002) { return "Duplicate guide stations"; }
+            previous=p; Json.Push(changed,row);
+        }
+        Json.Set(item,"guide",changed);
+        return "";
+    }
+}
+
+fn guide_error(text:string,limit:int32) -> string {
+    if (!Capacity.text_fits(text,limit)) { return "Hair guides exceed the Code Mode byte budget"; }
+    const verified=Hair.generate_bounded(text,"",limit);
+    return verified.error;
+}
+
+pub fn edit(args:json,available:int32) -> json {
+    const issue=J.fields(args,"guides ops expect_sha256"); if (issue!="") { return failure(issue); }
+    if (available<=0) { return failure("Code Mode data budget exhausted"); }
+    var limit=8388608; if (available<limit) { limit=available; }
+    const ops=Json.Get(args,"ops");
+    if (Json.Type(ops)!="array" || Json.Len(ops)<1 || Json.Len(ops)>256) { return failure("Use 1..256 hair edits"); }
+    const guides=Json.Get(args,"guides");
+    if (Json.Type(guides)!="object") { return failure("Expected inline hair guides"); }
+    const body=Json.Stringify(guides); const digest=Crypto.Sha256(body);
+    if (Json.Has(args,"expect_sha256") && J.text(args,"expect_sha256")!=digest) {
+        return failure("E_CONFLICT: hair guides changed");
+    }
+    const bad=guide_error(body,limit); if (bad!="") { return failure(bad); }
+    const palette=Json.Get(guides,"palette");
+    const strokes:List<Stroke> = List.New(); const hits:List<bool> = List.New();
+    for i in 0..Json.Len(ops) {
+        const stroke=new Stroke {kind:"",group:"",lock:"",tone:"",point:-1,radius:1,amount:0,dx:0,dy:0,dz:0};
+        const error=stroke.read(J.row(ops,i),palette);
+        if (error!="") { return failure("ops"+J.at(i)+": "+error); }
+        strokes.Push(stroke); hits.Push(false);
+    }
+    // Each operation affects only one lock at a time. Process in author
+    // order to keep one working copy and deduplicate changed IDs naturally.
+    const groups=Json.Get(guides,"groups"); const result=Json.Array(); const changed=Json.Array();
+    var credit=available;
+    for g in 0..Json.Len(groups) {
+        const group=J.row(groups,g); const name=J.text(group,"id");
+        const locks=Json.Get(group,"locks"); const edited=Json.Array();
+        for i in 0..Json.Len(locks) {
+            const item=J.row(locks,i); const id=J.text(item,"id"); var touched=false;
+            for j in 0..strokes.Len() {
+                const stroke=strokes.Get(j);
+                if (stroke.lock!=id && stroke.group!=name) { continue; }
+                hits.Set(j,true); touched=true;
+                // Charge a three-coordinate read and write per station
+                // while bounding repeated full-groom brush passes.
+                credit-=48*Json.Len(Json.Get(item,"guide"));
+                if (credit<0) { return failure("Hair edits exceed the Code Mode data budget"); }
+                const error=stroke.apply(item);
+                if (error!="") { return failure("ops"+J.at(j)+" "+id+": "+error); }
+            }
+            const original=J.row(locks,i);
+            if (touched && !equivalent(original,item)) {
+                Json.Push(edited,item); Json.Push(changed,Json.FromString(id));
+            } else { Json.Push(edited,original); }
+        }
+        Json.Set(group,"locks",edited); Json.Push(result,group);
+    }
+    for i in 0..hits.Len() { if (!hits.Get(i)) { return failure("ops"+J.at(i)+": unknown lock or group"); } }
+    Json.Set(guides,"groups",result);
+    const text=Json.Stringify(guides);
+    const invalid=guide_error(text,limit); if (invalid!="") { return failure(invalid); }
+    const out=Json.Parse(r#"{"schema":"vbuilder.hair-edit/1","ok":true}"#);
+    Json.Set(out,"guides",guides); Json.Set(out,"changed",changed);
+    Json.Set(out,"count",J.idx(Json.Len(changed))); Json.Set(out,"ops",J.idx(strokes.Len()));
+    Json.Set(out,"base_sha256",Json.FromString(digest)); Json.Set(out,"sha256",Json.FromString(Crypto.Sha256(text)));
+    if (!Capacity.text_fits(Json.Stringify(out),limit)) { return failure("Edited guides exceed the Code Mode byte budget"); }
+    return out;
+}

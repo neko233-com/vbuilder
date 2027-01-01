@@ -4,6 +4,8 @@
 
 `vb.hair_generate` produces ordinary scene text. `vb.motion_sample` and `vb.motion_edit` work on project rigs and actor timelines in memory. `vb.motion_bake` uses the same explicit preview and commit boundary as `vb.patch` and only creates new files. See [Code Mode](agent.md#code-mode).
 
+[Hair edits](agent.md#style-selected-hair-guides) apply sequentially to named guides in memory. The first point stays fixed. Rebuild the affected template sections using the returned guide document.
+
 [Body capture](spec.md#body-capture) keeps the platform media reader separate from skeleton fitting. The solver accepts numeric observations and returns a validated project timeline. Saved scenes can use the result without invoking the detector.
 
 [Hair guides](cli.md#hair-guides) are authoring data. Each station gives a center, width and optional roll. The generator orients sections around a scalp pivot or a fixed direction. It emits solid patches and tubes with stable part names, so normal script editing and skin bindings continue to work.

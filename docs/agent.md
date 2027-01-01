@@ -210,6 +210,22 @@ return {locks:g.count,stages:s.parts[0].stages,sha256:g.sha256};
 
 Generation is read-only. The same per-value and cumulative Code Mode budgets apply to the recipe, generated script and encoded reply. Split large grooms by group and return only the fields needed by the client.
 
+### Style selected hair guides
+
+Use `vb.hair_edit({guides:input.guides,ops:input.ops})` to change a groom in memory. Every edit selects one `lock` or `group` by ID. The next invocation can supply the returned `sha256` as `expect_sha256`. The digest is over the JSON serialization of the guide data, independent of the generated scene's digest.
+
+| Operation | Settings | Effect |
+|---|---|---|
+| `comb` | `delta:[dx,dy,dz]` | Move the selected station in author units |
+| `width` | `factor` | Multiply its half-width by a positive factor |
+| `roll` | `degrees` | Add blade roll or full-length filament twist |
+| `smooth` | `strength` from 0 to 1 | Smooth positions using adjacent segment lengths, preserving both ends |
+| `tone` | `tone` | Choose an existing palette swatch |
+
+For the first three operations, `point` defaults to `"tip"`. Numeric indices start at 1 because station 0 is anchored. `radius` is a fraction of total arc length. It defaults to 1 and falls off smoothly. Use 0 for just the selected point. A filament accepts roll only at the tip with radius 1.
+
+The [Wanxi brush example](../examples/code/wanxi-groom.vbcode) takes the parsed `hair.guides.json` in `input.guides` and optional `wanxi.vbuilder` text in `input.template`. It combs the ponytail, adjusts individual locks, checks that the fringe was untouched and verifies the rebuilt scene. Inspect `changed` before saving edited guides. No file is written by the brush or generator.
+
 ## Face light
 
 `vbuilder-cli agent viewport examples/characters/lune.vbuilder --face-light examples/characters/lune.face-light.json --device gpu --ortho --yaw 0 --pitch 0 --dry-run --json` uses the [face light grid](../examples/characters/lune.face-light.json). MCP accepts the same object in `face_light` and the result echoes it. Select cel shading or omit shading. Incompatible with `viewport_pbr`.
