@@ -1,0 +1,272 @@
+// Dynamic indexed BE2 vertex stream in the Player's existing MetalPages
+// pipeline. The mesh shares the encoder, view-projection and scene depth.
+// Only the positions, fabric samples and actor transform change each tick.
+import "src/metal_host.wang" as Metal;
+import "src/graphics/MetalPages.wang" as Pages;
+import "src/runtime/DesktopFrame.wang" as Desktop;
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "WanxiRoom.wang" as Room;
+import "WanxiScene.wang" as Scene;
+import "WanxiRuntime.wang" as Wanxi;
+import "KnitFit.wang" as Knit;
+import "KnitChecks.wang" as QA;
+import "../../src/Core.wang" as C;
+import "../../src/Cel.wang" as Cel;
+import "../../src/Viewport.wang" as V;
+import "../../src/GameSkin.wang" as Skin;
+import "../../src/MetalCompute.wang" as M;
+
+fn number(p:ptr,at:int64,value:float64) {
+    Ptr.StoreI32(Ptr.Add(p,at),Math.Float32ToBits(value as float32) as int64);
+}
+fn upload(device:ptr,size:int64)->ptr {
+    const data=Ptr.CallPtr(M.send(),device,M.sel("newBufferWithLength:options:"),size,0);
+    if(Ptr.IsNull(data)){Panic("Cannot allocate dynamic Metal pages");}
+    return data;
+}
+fn wait(scene:Metal.MetalScene) {
+    if(Ptr.IsNull(scene.submitted)){return;}
+    Ptr.CallVoid(M.send(),scene.submitted,M.sel("waitUntilCompleted"));
+    if(Ptr.CallI64(M.send(),scene.submitted,M.sel("status"))!=4){Panic("Metal command failed");}
+}
+
+// Restrict automatic picking to the projected bounds of both actual
+// sleeves. A click only needs the one pixel beneath the cursor.
+class Extent {
+    x0:int64; y0:int64; x1:int64; y1:int64;
+    fn include(buf:ptr,vp:ptr,actor:Scene.Actor,fit:Knit.Fit,w:int64,h:int64){
+        const world=actor.host;
+        const xx=Ptr.LoadF64(vp);const xy=Ptr.LoadF64(Ptr.Add(vp,32));const xz=Ptr.LoadF64(Ptr.Add(vp,64));
+        const yx=Ptr.LoadF64(Ptr.Add(vp,8));const yy=Ptr.LoadF64(Ptr.Add(vp,40));const yz=Ptr.LoadF64(Ptr.Add(vp,72));
+        const dx=Ptr.LoadF64(Ptr.Add(vp,96));const dy=Ptr.LoadF64(Ptr.Add(vp,104));
+        for i in 0..fit.count {
+            const p=Ptr.Add(buf,(fit.start+i)*44);
+            const x=world.x+Math.Float32FromBits(Ptr.LoadI32(p) as uint32) as float64;
+            const y=world.y+actor.offset+Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,4)) as uint32) as float64;
+            const z=world.z+Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,8)) as uint32) as float64;
+            const u=(0.5*(w as float64)*(1+dx+xx*x+xy*y+xz*z)) as int64;
+            const v=(0.5*(h as float64)*(1-dy-yx*x-yy*y-yz*z)) as int64;
+            self.x0=Math.Imin(self.x0,u-2);self.x1=Math.Imax(self.x1,u+3);
+            self.y0=Math.Imin(self.y0,v-2);self.y1=Math.Imax(self.y1,v+3);
+        }
+    }
+}
+
+pub class Stream {
+    vertices:ptr; indices:ptr; writable:ptr; uniforms:ptr; count:int64;
+    gpu:M.Compute; skin:Skin.Packet; scratch:V.Raster;
+    draw:ptr; draws:int64; picks:int64; samples:int64; error:float64; grip:int32;
+
+    pub fn close() {
+        self.skin.close(); self.gpu.close(); self.scratch.batch.close();
+        M.release(self.vertices); M.release(self.indices);
+        Ptr.Free(self.uniforms);
+    }
+    // The Player's VP is column-major f64 and has already been converted
+    // to the Metal 0..w depth range. Fold in the object's translation.
+    fn submit(scene:Metal.MetalScene,cache:Pages.Cache,vp:ptr,actor:Scene.Actor)->bool {
+        const p=self.uniforms;
+        const h=actor.host;
+        for r in 0..4 {
+            const x=Ptr.LoadF64(Ptr.Add(vp,8*r));
+            const y=Ptr.LoadF64(Ptr.Add(vp,8*r+32));
+            const z=Ptr.LoadF64(Ptr.Add(vp,8*r+64));
+            number(p,r*4,x);number(p,r*4+16,y);number(p,r*4+32,z);
+            number(p,r*4+48,Ptr.LoadF64(Ptr.Add(vp,8*r+96))+x*h.x+y*(h.y+actor.offset)+z*h.z);
+        }
+        const enc=scene.encoder;
+        if(Ptr.IsNull(enc) || !cache.Valid()){return false;}
+        Ptr.CallVoid(cache.msg,enc,cache.bind,self.vertices,0,0);
+        Ptr.CallVoid(cache.msg,enc,cache.uniform,p,96,1);
+        Ptr.CallVoid(cache.msg,enc,self.draw,3,self.count,1,self.indices,0);
+        return true;
+    }
+
+    // During interactive play use only the solver. The acceptance replay
+    // also runs the independent triangle probes on every 60 Hz step.
+    fn project(a:GL.Asset,actor:Scene.Actor,q:QA.Probe,fit:Knit.Fit,data:ptr) {
+        const pt=C.v3(0,0,0);
+        for i in 0..q.tube.vcount(){
+            if(!Skin.read_point(data,q.start+i,pt)){Panic("Invalid Metal sleeve");}
+            pt.set(100*pt.x,-100*pt.z,100*pt.y);
+            q.tube.set_pt(i,pt);
+        }
+        if(!fit.deform(a,actor.p.pose,q.tube)){Panic("Invalid sleeve deformation");}
+    }
+
+    fn body(a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe) {
+        const packet=self.skin;
+        const pose=actor.p.pose;
+        if(!packet.linear(a.fingerprint,a.positions,a.bones,a.weights,pose.palette.data)){Panic(packet.error);}
+        const data=self.gpu.rasterize(packet.data,packet.rows,packet.vertices);
+        if(Ptr.IsNull(data)){Panic(self.gpu.error);}
+        // Reuse the stock viewport's Metal skin kernel. Check a rotating
+        // sample of the exact stream being submitted to the engine.
+        const point=C.v3(0,0,0);
+        var i=((actor.host.tick*31)%257) as int32;
+        while(i<packet.vertices){
+            if(!Skin.read_point(data,i,point)){Panic("Invalid Metal skin result");}
+            const x=point.x-pose.Coordinate(a,i,0);
+            const y=point.y-pose.Coordinate(a,i,1);
+            const z=point.z-pose.Coordinate(a,i,2);
+            const cm=Math.Sqrt(x*x+y*y+z*z)*100;
+            if(!(cm<=0.001)){Panic("GPU/CPU skin mismatch");}
+            self.error=Math.Max(self.error,cm);self.samples+=1;
+            i+=257;
+        }
+        for j in 0..packet.vertices {
+            const dst=Ptr.Add(self.writable,j*44);
+            const src=Ptr.Add(data,j*16);
+            Ptr.StoreI32(dst,Ptr.LoadI32(src));
+            Ptr.StoreI32(Ptr.Add(dst,4),Ptr.LoadI32(Ptr.Add(src,4)));
+            Ptr.StoreI32(Ptr.Add(dst,8),Ptr.LoadI32(Ptr.Add(src,8)));
+        }
+        if(!left.ready && !right.ready){
+            self.project(a,actor,left,actor.f.first,data);
+            self.project(a,actor,right,actor.f.second,data);
+        }
+        self.gpu.unmap();
+    }
+
+    fn cloth(a:GL.Asset,actor:Scene.Actor,q:QA.Probe) {
+        const m=q.tube;
+        const s=self.scratch;
+        s.start_heat(-1);
+        Wanxi.knit(a,actor.p,actor.f,m,q.start,true,true,37,s);
+        for i in 0..m.vcount() {
+            const dst=Ptr.Add(self.writable,(q.start+i)*44);
+            number(dst,0,m.x.Get(i)*0.01);number(dst,4,m.z.Get(i)*0.01);number(dst,8,-m.y.Get(i)*0.01);
+            const c=s.heat.Get(i);
+            number(dst,24,Room.rgb(c.x,c.y,c.z) as float64);
+        }
+    }
+
+    pub fn frame(scene:Metal.MetalScene,a:GL.Asset,actor:Scene.Actor,left:QA.Probe,right:QA.Probe) {
+        wait(scene);
+        self.body(a,actor,left,right);
+        self.cloth(a,actor,left);self.cloth(a,actor,right);
+    }
+    pub fn render(scene:Metal.MetalScene,cache:Pages.Cache,vp:ptr,actor:Scene.Actor)->bool {
+        if(!self.submit(scene,cache,vp,actor)){return false;}
+        self.draws+=1;
+        return true;
+    }
+
+    // A pick pass uses identical indices, scene depth and current pose.
+    // R selects a sleeve, G encodes height and B encodes the rest angle.
+    fn tag(a:GL.Asset,fit:Knit.Fit,id:int32) {
+        for i in 0..fit.count {
+            const j=3*(fit.start+i);
+            const z=100*a.positions.Get(j+1);
+            fit.at(z);
+            const x=(100*a.positions.Get(j)-fit.cx)/fit.rx;
+            const y=(-100*a.positions.Get(j+2)-fit.cy)/fit.ry;
+            const u=Math.Max(0,Math.Min(1,(z-fit.low)/(fit.high-fit.low)));
+            const theta=0.5+Math.Atan2(y,x)/(2*C.pi());
+            const marker=Room.rgb((251+id) as float64/255,u,theta);
+            number(self.writable,44*(fit.start+i)+24,marker as float64);
+        }
+    }
+
+    // Choose an unobstructed point on the previously presented fabric for
+    // scripted play. Manual play always uses the window's original pixel.
+    fn closest(a:GL.Asset,fit:Knit.Fit,u:float64,theta:float64) {
+        const z=fit.low+u*(fit.high-fit.low);
+        fit.at(z);
+        const x=fit.cx+fit.rx*Math.Cos(theta);const y=fit.cy+fit.ry*Math.Sin(theta);
+        var best=1e30;
+        for i in 0..fit.count {
+            const j=3*(fit.start+i);
+            const dx=100*a.positions.Get(j)-x;
+            const dy= -100*a.positions.Get(j+2)-y;
+            const dz=100*a.positions.Get(j+1)-z;
+            const distance=dx*dx+dy*dy+dz*dz;
+            if(distance<best){self.grip=i;best=distance;}
+        }
+    }
+    fn sample(a:GL.Asset,scene:Metal.MetalScene,actor:Scene.Actor,vp:ptr,want:int32,px:int64,py:int64)->bool {
+        var x=px;var y=py;
+        const f=actor.f;
+        if(want>0){
+            const width=scene.image.w;const height=scene.image.h;
+            const rect=new Extent{x0:width,y0:height,x1:0,y1:0};
+            rect.include(self.writable,vp,actor,f.first,width,height);
+            rect.include(self.writable,vp,actor,f.second,width,height);
+            const x0=Math.Imax(0,rect.x0);const y0=Math.Imax(0,rect.y0);
+            const w=Math.Imin(width,rect.x1)-x0;const h=Math.Imin(height,rect.y1)-y0;
+            if(w<1 || h<1){return false;}
+            const bytes=Ptr.Alloc(w*h*4);
+            if(Ptr.IsNull(bytes)){return false;}
+            var score=1e9;
+            if(Metal.scene_read(scene,x0,y0,w,h,bytes)){
+                for j in 0..h {
+                    for i in 0..w {
+                        const p=Ptr.Add(bytes,(j*w+i)*4);
+                        const side=Ptr.LoadU8(Ptr.Add(p,2))-251;
+                        if(side!=1 && side!=2){continue;}
+                        const u=Ptr.LoadU8(Ptr.Add(p,1));
+                        const b=Ptr.LoadU8(p);
+                        const d=Math.Abs((u-221) as float64)+Math.Abs((b-78) as float64)+
+                            Math.Abs((side-want) as float64)*120;
+                        if(u>110 && d<score){score=d;x=x0+i;y=y0+j;}
+                    }
+                }
+            }
+            Ptr.Free(bytes);
+            if(score==1e9){return false;}
+        }
+        const pixel=Metal.scene_rgb(scene,x,y);
+        const side=(pixel/65536-251) as int32;
+        if(side!=1 && side!=2){return false;}
+        const u=((pixel/256)%256) as float64/255;
+        const angle=((pixel%256) as float64/255-0.5)*2*C.pi();
+        if(!f.grabPatch(side,u,angle,x as int32,y as int32)){return false;}
+        if(side==1){self.closest(a,f.first,u,angle);}else{self.closest(a,f.second,u,angle);}
+        return true;
+    }
+    pub fn pick(a:GL.Asset,actor:Scene.Actor,scene:Metal.MetalScene,cache:Pages.Cache,
+                packet:Desktop.Packet,values:List<float64>,vp:ptr,want:int32,x:int64,y:int64)->bool {
+        if(self.draws==0 || actor.f.grab!=0){return false;}
+        wait(scene);
+        self.tag(a,actor.f.first,1);self.tag(a,actor.f.second,2);
+        if(!Metal.begin_scene(scene,0) || !cache.Draw(scene.encoder,values,packet,vp,
+            scene.image.h as float64/scene.image.w as float64,false) ||
+            !self.submit(scene,cache,vp,actor) || !Metal.end_scene(scene)){Panic("Metal pick pass failed");}
+        if(!self.sample(a,scene,actor,vp,want,x,y)){return false;}
+        self.picks+=1;
+        return true;
+    }
+}
+
+pub fn open(device:ptr,a:GL.Asset)->Stream {
+    const count=a.positions.Len()/3;
+    const buf=upload(device,(count as int64)*44);
+    const idx=upload(device,(a.indices.Len() as int64)*4);
+    const out=new Stream{vertices:buf,indices:idx,writable:M.get(buf,"contents"),uniforms:Ptr.Alloc(96),
+        count:a.indices.Len() as int64,gpu:M.idle(),skin:Skin.packet(),scratch:V.raster(),
+        draw:M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
+        draws:0,picks:0,samples:0,error:0,grip:0};
+    if(!out.gpu.open_view()){Panic(out.gpu.error);}
+    const ib=M.get(idx,"contents");
+    for i in 0..a.indices.Len(){
+        const v=a.indices.Get(i);
+        if(v<0 || v>=count){Panic("Invalid skin index");}
+        Ptr.StoreI32(Ptr.Add(ib,4*i),v);
+    }
+    // The base coat has a baked directional cel ramp. The sleeve solver
+    // supplies its own posed lighting, so the page light gain stays at 1.
+    for i in 0..count {
+        const dst=Ptr.Add(out.writable,i*44);
+        for k in 0..11 {Ptr.StoreI32(Ptr.Add(dst,k*4),0);}
+        const light=Math.Max(0,0.36*a.normals.Get(3*i)+0.74*a.normals.Get(3*i+1)+0.56*a.normals.Get(3*i+2));
+        const k=0.77+0.23*Math.Min(1,light*3);
+        const r=Cel.srgb(a.colors.Get(i*4))*k;
+        const g=Cel.srgb(a.colors.Get(i*4+1))*k;
+        const b=Cel.srgb(a.colors.Get(i*4+2))*k;
+        // Reserve red 252/253 exclusively for the ID pass.
+        number(dst,24,Room.rgb(Math.Min(0.98,r),g,b) as float64);
+    }
+    for i in 0..24 {number(out.uniforms,4*i,0);}
+    number(out.uniforms,80,1);number(out.uniforms,84,1);
+    return out;
+}

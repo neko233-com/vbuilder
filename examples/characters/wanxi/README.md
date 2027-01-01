@@ -108,6 +108,21 @@ if ($LASTEXITCODE) { throw 'View capture failed' }
 
 [接触检查](../../../integration/WanxiContact.wang) 按播放网格的三角面范围恢复分件。日巡与夜潮每个身体剪辑取 24 个时刻，检查双腿之间、左右袜筒与双腿之间、手和腿与裙片及内衬之间、手与腰包之间的严格三角面相交。夜潮另查雨衣后摆与包边。每套 744 个姿势，报告写入 `{id}-contact.csv`。该检查不排除两采样时刻之间的穿插、共面重叠或整体包含，也不代表动态布料仿真。
 
+## BlackEngine 完整客户端
+
+macOS arm64 上，在仓库根运行以下命令。需要可用的 `vbuilder-cli`、BlackEngine 源码、macOS SDK 和 Cargo。第一次运行会按正式 Wang 版本取得匹配的 Wang Embed SDK，构建和校验 `libwang_embed.dylib`。可用 `-GameCache` 指定已有的构建缓存。WBC 游戏逻辑采用 `CWANG=0`，Apple 原生客户端和动态加载器采用 `CWANG=1`。
+
+```powershell
+& ./scripts/test-wanxi-client.ps1 -Character $out -Preview
+& ./scripts/test-wanxi-client.ps1 -Character $out -Scene patrol -Play
+```
+
+第一条命令通过 [Code Mode](../../../integration/client/WanxiPreflight.vbcode) 核对工程、袜筒拓扑和动作库。在 `build/` 中的 MacMetalPlayer 源码副本接入角色回调，保留 BlackEngine 的窗口、WBC 帧接口、工作线程、场景深度和 Metal 提交流程。引擎检出目录保持原样。
+
+日巡和夜潮各执行两轮 270 步回放。第一轮用自动按键和指针轨迹，通过画面拾取袜筒并在跑动、腾空、落地、下蹲和倒跑期间拉扯。检查回弹、姿态和每步的三角面。`-Preview` 另存窗口录像。第二轮关闭逐面取证和录制，对比输入、姿态和织物轨迹，测量窗口提交间隔。结果在输出目录的 `frames/run.json` 与各装束的 `*.client.json`。
+
+第二条命令打开手动模式。W 和 S 持续向前和向后移动，R 停止，空格跳跃，Q 切换蹲姿，鼠标左键抓住袜筒，松开回弹，Esc 退出。把 `patrol` 改成 `storm` 可试穿中筒袜。手动模式单独运行。
+
 ## 港口训练场
 
 ```powershell

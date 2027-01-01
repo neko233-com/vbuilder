@@ -1,0 +1,269 @@
+// Extension points in BlackEngine's staged MacMetalPlayer. All commands
+// pass through EmbeddedGame before they can advance the scene actor.
+import FileSystem;
+import Png;
+import OperatingSystem;
+import "src/runtime/PlayerHud.wang" as Hud;
+import "src/metal_host.wang" as Metal;
+import "src/graphics/MetalPages.wang" as Pages;
+import "src/runtime/DesktopFrame.wang" as Desktop;
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "WanxiScene.wang" as Scene;
+import "WanxiRuntime.wang" as Wanxi;
+import "WanxiPages.wang" as Mesh;
+import "KnitChecks.wang" as QA;
+import "../../src/FilmAv.wang" as Film;
+
+fn mask(t:int64)->int64 {
+    if(t==55){return 8+64;}
+    if(t>=13 && t<109){return 8;}
+    if(t>=118 && t<171){return 16;}
+    if(t>=171 && t<256){return 4;}
+    return 0;
+}
+
+fn rgba(host:Metal.MetalHost)->bytes {
+    const src=Metal.read_bgra(host);
+    if(Ptr.IsNull(src)){Panic("Metal window readback failed");}
+    const n=(host.width*host.height) as int32;
+    const out=Bytes.New(n*4);
+    for i in 0..n {
+        const p=Ptr.Add(src,4*i);
+        out[4*i]=Ptr.LoadU8(Ptr.Add(p,2)) as int32;
+        out[4*i+1]=Ptr.LoadU8(Ptr.Add(p,1)) as int32;
+        out[4*i+2]=Ptr.LoadU8(p) as int32;out[4*i+3]=255;
+    }
+    Metal.free_pixels(src);return out;
+}
+
+pub class Client {
+    a:GL.Asset; actor:Scene.Actor; left:QA.Probe; right:QA.Probe; mesh:Mesh.Stream;
+    preview:bool; replay:bool; checks:bool; reverse:bool; movie:Film.Writer; rows:json; stem:string;
+    draws:int64; shots:int64; video:int32; landed:int64; height:float64; distance:float64;
+    held:List<int64>; anchor:List<float64>; movement:int64; crouch:bool;
+    origin:int64; x:int32; y:int32; down:bool; hud:Hud.Hud; started:int64; previous:int64; intervals:json;
+
+    pub fn keys(physical:int64)->int64 {
+        if(self.replay){return mask(self.actor.host.tick+1);}
+        // W/S set a persistent direction. R stops, Q toggles crouch.
+        if((physical/8)%2!=0){self.movement=8;}
+        if((physical/4)%2!=0){self.movement=4;}
+        if((physical/128)%2!=0){self.movement=0;}
+        if((physical/16)%2!=0){self.crouch= !self.crouch;}
+        var keys=self.movement+64*((physical/64)%2);
+        if(self.crouch){keys+=16;}
+        return keys;
+    }
+
+    pub fn pointer(host:Metal.MetalHost,scene:Metal.MetalScene,cache:Pages.Cache,
+                   packet:Desktop.Packet,values:List<float64>,vp:ptr) {
+        const f=self.actor.f;
+        const t=self.actor.host.tick+1;
+        var press=host.code==513;
+        self.down=host.lbtn && host.code!=514;
+        self.x=host.x as int32;self.y=host.y as int32;
+        var want=0;
+        if(self.replay){
+            press=t==22 || t==61 || t==127 || t==180;
+            self.down=(t>=22 && t<47) || (t>=61 && t<107) || (t>=127 && t<159) || (t>=180 && t<202);
+            if(press){
+                self.origin=t;
+                want=1;if(t==61 || t==180){want=2;}
+                if(self.reverse){want=3-want;}
+            }
+        }
+        if(press && f.grab==0){
+            const hit=self.mesh.pick(self.a,self.actor,scene,cache,packet,values,vp,want,self.x,self.y);
+            if(self.replay && !hit){Panic("No visible cuff at tick "+ToString(t));}
+        }
+        if(self.replay){
+            const drag=Math.Imin(7,t-self.origin+1);
+            self.x=f.x0+(51*drag/7) as int32;
+            self.y=f.y0-(26*drag/7) as int32;
+        }
+        if(f.grab>0){Wanxi.labInput(f,self.x,self.y,self.down);}
+    }
+
+    fn sample(keys:int64) {
+        const h=self.actor.host;const f=self.actor.f;
+        const t=h.tick;const state=self.actor.loc.state;
+        const row=Scene.trace(self.actor);
+        Json.Set(row,"keys",Json.FromI64(keys));Json.Set(row,"grip",Json.FromI64(f.grab));
+        Json.Set(row,"x",Json.FromI64(self.x));Json.Set(row,"y",Json.FromI64(self.y));
+        Json.Set(row,"pointer_down",Json.FromBool(self.down));
+        Json.Push(self.rows,row);
+        self.height=Math.Max(self.height,h.y);self.distance=Math.Max(self.distance,h.z);
+        if((state=="jump")==h.ground){Panic("ALS disagrees with contact at "+ToString(t));}
+        if((f.first.field.held && f.first.peak>0.1) || (f.second.field.held && f.second.peak>0.1)){
+            const states=["run","jump","land","crouch","reverse"];
+            for i in 0..states.Len(){if(state==states.Get(i)){self.held.Set(i,self.held.Get(i)+1);}}
+            if(h.landed && state=="land"){self.landed+=1;}
+        }
+    }
+
+    pub fn step(packet:Desktop.Packet,ticks:int64,keys:int64,scene:Metal.MetalScene) {
+        const pose=packet.poses;
+        const a=self.a;const actor=self.actor;const h=actor.host;
+        if(pose.Get(4)!=((h.tick+ticks)%16777216) as float64 ||
+           pose.Get(5)!=(((keys/8)%2-(keys/4)%2)*216) as float64 ||
+           pose.Get(6)!=((keys/64)%2) as float64 || pose.Get(7)!=((keys/16)%2) as float64){
+            Panic("WBC actor packet changed at "+ToString(h.tick));
+        }
+        for i in 0..ticks {
+            actor.move(a,pose.Get(5),pose.Get(6)==1,pose.Get(7)==1);
+            actor.cloth(a);
+            if(self.checks){
+                if(!self.left.Sample(a,actor.p.pose,actor.f.first) || !self.right.Sample(a,actor.p.pose,actor.f.second)){
+                    Panic("Invalid garment geometry");
+                }
+                if(!QA.Pair(self.left,self.right)){Panic("Incomplete collision pair");}
+            }
+        }
+        self.mesh.frame(scene,a,actor,self.left,self.right);
+        if(self.replay){self.sample(keys);}
+    }
+    pub fn follow(values:List<float64>,i:int32)->float64 {
+        const h=self.actor.host;
+        return self.anchor.Get(i)-h.x*values.Get(i)-h.z*values.Get(i+8);
+    }
+    pub fn draw(scene:Metal.MetalScene,cache:Pages.Cache,vp:ptr)->bool {
+        return self.mesh.render(scene,cache,vp,self.actor);
+    }
+
+    pub fn status(view:int64,v:List<float64>)->string {
+        const bar=self.hud;
+        bar.Begin(view,0);
+        const f=self.actor.f;
+        var text="Released";
+        if(f.first.field.active || f.second.field.active){text="Returning";}
+        if(f.grab==1){text="Left grip";}
+        if(f.grab==2){text="Right grip";}
+        if(bar.locale!=0){
+            text="已松开";
+            if(bar.locale==2){text="已鬆開";}
+            if(f.first.field.active || f.second.field.active){text="回弹";if(bar.locale==2){text="回彈";}}
+            if(f.grab==1){text="左腿拉伸";}
+            if(f.grab==2){text="右腿拉伸";}
+        }
+        const mm=Math.Round(Math.Max(f.first.peak,f.second.peak)*10) as int64;
+        const left=bar.width-326;
+        bar.Text(left,18,308,0x121e2a,0xffffff,"  ALS    "+self.actor.clip+"    /    "+text+"   "+ToString(mm)+" mm");
+        if(mm>0){bar.order.Push("Q\t"+ToString(left)+"\t42\t"+ToString(Math.Imin(308,mm*7))+"\t3\t16746274\t-");}
+        if(f.grab>0){
+            // The line starts at the same rest-space grip as it follows the
+            // animated, deformed cuff. Use the BE2 orthographic camera fit.
+            var tube=self.left.tube;if(f.grab==2){tube=self.right.tube;}
+            const k=self.mesh.grip;const h=self.actor.host;
+            const x=h.x+tube.x.Get(k)*0.01;
+            const y=h.y+self.actor.offset+tube.z.Get(k)*0.01;
+            const z=h.z-tube.y.Get(k)*0.01;
+            const fit=0.5*Math.Min(bar.width as float64,bar.height as float64);
+            const px=bar.width/2+Math.Round((v.Get(0)*x+v.Get(4)*y+v.Get(8)*z+v.Get(12))*fit) as int64;
+            const py=bar.height/2-Math.Round((v.Get(1)*x+v.Get(5)*y+v.Get(9)*z+v.Get(13))*fit) as int64;
+            bar.order.Push("L\t"+ToString(px)+"\t"+ToString(py)+"\t"+ToString(self.x)+"\t"+ToString(self.y)+"\t9433063\t-");
+            bar.order.Push("Q\t"+ToString(self.x-3)+"\t"+ToString(self.y-3)+"\t7\t7\t16777215\t-");
+        }
+        return bar.order.Join("\n");
+    }
+
+    pub fn presented(host:Metal.MetalHost)->bool {
+        if(host.drawableSubmitted){self.draws+=1;}
+        if(!self.replay){return false;}
+        const now=OperatingSystem.monotonic_ms();
+        if(!self.checks && self.previous>0){Json.Push(self.intervals,Json.FromI64(now-self.previous));}
+        self.previous=now;
+        const t=self.actor.host.tick;
+        const photo=t==30 || t==75 || t==102 || t==147 || t==192 || t==270;
+        const movie=self.preview && t%3==0;
+        if(self.checks && (photo || movie)){
+            if(!host.drawableSubmitted || host.width!=self.movie.width || host.height!=self.movie.height){
+                Panic("Player drawable missing or resized during acceptance");
+            }
+            const data=rgba(host);
+            if(photo){
+                const w=host.width as int32;const h=host.height as int32;
+                const png=Png.encode_rgba8(data,0,w,h,w*4,8388608);
+                if(!png.ok){Panic("Cannot encode native frame");}
+                FileSystem.write_byte_buf(self.stem+"."+self.actor.loc.state+".png",png.data);
+                self.shots+=1;
+            }
+            if(movie){
+                if(!self.movie.push(data)){Panic(self.movie.error);}
+                self.video+=1;
+            }
+        }
+        return t>=270;
+    }
+
+    pub fn close(host:Metal.MetalHost,api:int64,lanes:int64,triangles:int64)->bool {
+        const h=self.actor.host;const f=self.actor.f;
+        const mesh=self.mesh;const n=h.tick;
+        const states=["run","jump","land","crouch","reverse"];
+        const held=Json.Object();
+        var complete=true;
+        for i in 0..states.Len(){
+            Json.Set(held,states.Get(i),Json.FromI64(self.held.Get(i)));
+            if(self.held.Get(i)<3){complete=false;}
+        }
+        const released= !f.first.field.active && !f.second.field.active && f.grab==0;
+        const coverage=complete && self.landed==1 && self.height>0.5 && h.hits>0 && Math.Abs(self.distance-3.06)<0.001;
+        const geometry=self.left.problems+self.right.problems==0 && self.left.pairs==n && self.right.pairs==n &&
+            self.left.returning>0 && self.right.returning>0 && released;
+        const graphics=mesh.draws==n && self.draws==n && (!self.checks || self.shots==6) && mesh.picks==4 && mesh.samples>0 &&
+            f.oriented>0 && f.maxSheen>0 && (!self.preview || self.video==90);
+        const ok=api==2 && lanes>=1 && n>0 && (!self.replay || (n==270 && coverage && released && (!self.checks || geometry) && graphics));
+        const elapsed=OperatingSystem.monotonic_ms()-self.started;
+        if(self.preview && ok){Wanxi.finish(self.movie,self.stem+".webm",self.video);}
+        const doc=Json.Object();
+        Json.Set(doc,"ok",Json.FromBool(ok));
+        Json.Set(doc,"triangle_checks",Json.FromBool(self.checks));
+        Json.Set(doc,"window_ms",Json.FromI64(elapsed));
+        if(self.replay && !self.checks){Json.Set(doc,"submit_intervals_ms",self.intervals);}
+        Json.Set(doc,"fixed_hz",Json.FromI64(60));
+        Json.Set(doc,"player",Json.FromString("MacMetalPlayer"));
+        Json.Set(doc,"device",Json.FromString(Metal.device_name(host)));
+        Json.Set(doc,"compute",Json.FromString(mesh.gpu.name));
+        Json.Set(doc,"wbc_frame_api",Json.FromI64(api));Json.Set(doc,"lanes",Json.FromI64(lanes));
+        Json.Set(doc,"scene_triangles",Json.FromI64(triangles));Json.Set(doc,"actor_triangles",Json.FromI64(mesh.count/3));
+        Json.Set(doc,"ticks",Json.FromI64(n));Json.Set(doc,"draws",Json.FromI64(mesh.draws));
+        Json.Set(doc,"presented",Json.FromI64(self.draws));Json.Set(doc,"shots",Json.FromI64(self.shots));
+        Json.Set(doc,"movie_frames",Json.FromI64(self.video));Json.Set(doc,"replay",Json.FromBool(self.replay));
+        Json.Set(doc,"skin_samples",Json.FromI64(mesh.samples));Json.Set(doc,"max_skin_error_cm",Json.FromF64(mesh.error));
+        Json.Set(doc,"pick_hits",Json.FromI64(mesh.picks));Json.Set(doc,"released",Json.FromBool(released));
+        if(self.checks){Json.Set(doc,"left",self.left.Report());Json.Set(doc,"right",self.right.Report());}
+        Json.Set(doc,"held_ticks",held);Json.Set(doc,"landing_events",Json.FromI64(self.landed));
+        Json.Set(doc,"height_m",Json.FromF64(self.height));Json.Set(doc,"distance_m",Json.FromF64(self.distance));
+        Json.Set(doc,"collision_hits",Json.FromI64(h.hits));Json.Set(doc,"knit_samples",Json.FromI64(f.samples));
+        Json.Set(doc,"knit_oriented",Json.FromI64(f.oriented));Json.Set(doc,"max_stretch",Json.FromF64(f.maxStretch));
+        Json.Set(doc,"max_sheen",Json.FromF64(f.maxSheen));
+        Wanxi.labInput(f,0,0,false);h.Close();mesh.close();
+        if(self.replay){
+            FileSystem.write_text(self.stem+".ticks.json",Json.Stringify(self.rows));
+            FileSystem.write_text(self.stem+".json",Json.Stringify(doc));
+        }
+        Io.Println(Json.Stringify(doc));return ok;
+    }
+}
+
+pub fn open(host:Metal.MetalHost,values:List<float64>,app:json)->Client {
+    const outfit=Json.AsString(Json.Get(app,"outfit"));
+    if(outfit!="patrol" && outfit!="storm"){Panic("Unknown outfit");}
+    if(Ptr.IsNull(host.win)){Panic("A visible Metal Player is required");}
+    const data=FileSystem.read_byte_buf("actor.glb");
+    const bundle=GL.ReadBundle(data);
+    const a=bundle.asset;
+    if(!a.ok){Panic(a.error);}
+    const actor=Scene.actor(a,bundle.document);
+    const left=QA.New(a,bundle.document,"left_");const right=QA.New(a,bundle.document,"right_");
+    if(!left.valid || !right.valid){Panic("Fitted cuffs required");}
+    const mode=Json.AsString(Json.Get(app,"mode"));
+    if(mode!="preview" && mode!="qa" && mode!="play" && mode!="display"){Panic("Invalid client mode");}
+    var stem=outfit+".client";
+    if(mode=="display"){stem+=".display";}
+    return new Client{a:a,actor:actor,left:left,right:right,mesh:Mesh.open(host.device,a),
+        preview:mode=="preview",replay:mode!="play",checks:mode=="preview" || mode=="qa",reverse:outfit=="storm",
+        movie:Film.webm_reel(host.width as int32,host.height as int32,20,1),
+        rows:Json.Array(),stem:stem,draws:0,shots:0,video:0,landed:0,height:0,distance:0,
+        held:[0,0,0,0,0],anchor:[values.Get(12),values.Get(13),values.Get(14)],
+        movement:0,crouch:false,origin:0,x:0,y:0,down:false,hud:Hud.New(0),started:OperatingSystem.monotonic_ms(),previous:0,intervals:Json.Array()};
+}
