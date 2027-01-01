@@ -560,7 +560,7 @@ Blender 工程导入见 [P11](#tool-p) 和[静态网格可编辑原生工程](do
 - [ ] **C05** 开放曲面加厚 Solidify — 已有闭壳空心化；要能为衣片加厚、封侧边并控制内外偏移。 已新增独立纯几何开壳加厚、定向边界封闭及显式偏移（Source/WBC/native 9/9）；单边界带 UV 纯几何衣片已支持显式侧面图表与前后角属性保留（Source/WBC/native 9/9）；另新增多边界显式每环 UV 图表、精确周长缝与独立图表防重叠（Source/WBC/native 9/9，单环兼容）；已接入建模脚本 open_panel/solidify_open（直接 Script.eval_script Source 3/3，旧 solidify 别名不变）；已接入显式固化 UV 脚本 solidify_open_uv（直接 Script.eval_script Source 3/3，真实嵌入式双环快照与单环流程）；已新增任意凹形/孔洞平面轮廓脚本 open_polygon（直接 Script.eval_script Source 3/3，真实双环 UV 加厚）；另新增纯几何平面轮廓正负缝份、斜接与端点拓扑拒绝（Source/WBC/native 9/9）；已接入 open_polygon_allowance 实际建模缝份脚本（Source 3/3，真实双环 UV 加厚）；文档属性映射、交互 UI 与完整发布仍待验证。
 - [ ] **C08** 晶格变形 Lattice — 以少量控制点整体调整脸宽、发型和躯干比例。Agent/纯 CPU 已支持原线性与显式 cubic（纯采样器 Source/WBC/native 9/9，SculptTools 直接 Source 2/2）；交互 UI/发布及完整 CLI 验证仍待完成。
 - [ ] **C09** 简易形变 Simple Deform — 沿指定轴完成弯曲、扭转、锥化和拉伸，可限制生效范围。
-- [ ] **C10** 曲线变形 Curve Deform — 让已经建好的腰带、发辫或链条沿曲线弯曲，而不是重新扫掠。
+- [ ] **C10** 曲线变形 Curve Deform — 让已经建好的腰带、发辫或链条沿曲线弯曲，而不是重新扫掠。 已新增显式逐面面积比守卫 area_guard（直接 Script.eval_script Source 3/3，弯曲袖口 UV 加厚、默认输出保持和异常缩放拒绝）；物理穿插/全局翻转、交互 UI 与完整发布待验证。
 - [ ] **C11** 表面绑定 Surface Deform — 将细密衣料绑定到低模代理，改变代理时保持细节并同步跟随。
 - [ ] **C12** 置换 Displace — 用高度图或顶点属性驱动真实表面起伏，支持局部遮罩。
 
