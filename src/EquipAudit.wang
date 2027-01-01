@@ -6,6 +6,7 @@ import "MovieFile.wang" as Disk;
 import "EditJson.wang" as J;
 import Binary;
 import Utf8;
+import OperatingSystem;
 
 const SCHEMA:string="vbuilder.equip-delivery-audit/1";
 const MANIFEST_LIMIT:int64=8388608;
@@ -160,4 +161,128 @@ pub fn verify(path:string,pin:string,limit:int64) -> json {
     Json.Set(out,"glb_bytes_verified",Json.FromI64(total)); Json.Set(out,"byte_limit",Json.FromI64(limit));
     Json.Set(out,"legacy_paths_authoritative",Json.FromBool(false)); Json.Set(out,"pose_reverified",Json.FromBool(false));
     return out;
+}
+
+const PACK_SCHEMA:string="vbuilder.equip-delivery-pack/1";
+fn pack_failure(code:string,reason:string,stage:string) -> json {
+    const out=refusal(code,reason);
+    Json.Set(out,"schema",Json.FromString(PACK_SCHEMA));
+    Json.Set(out,"published",Json.FromBool(false));
+    if (stage!="") { Json.Set(out,"pending_directory",Json.FromString(stage)); }
+    return out;
+}
+pub fn pack_usage(reason:string) -> json { return pack_failure("E_USAGE",reason,""); }
+fn stat_path(path:string) -> json {
+    const s=Sys.FsStat(Files.to_fs_path(path),false); Files.restore_cwd_root(); return s;
+}
+fn directory(path:string) -> bool {
+    const s=stat_path(path);
+    return J.flag(s,"ok") && J.flag(s,"value.is_dir") && !J.flag(s,"value.is_symlink");
+}
+// Open the writer first, keep the source reader's root stable throughout the
+// transfer, and commit the writer only after the held source closes. Stream
+// uses the existing <=8 MiB buffer then native spill with <=1 MiB windows.
+fn copy_held(src:string,dst:string,n:int64) -> bool {
+    if (n<1 || size_of(src)!=n) { return false; }
+    const w=Disk.stream();
+    if (!w.open(dst,true)) { return false; }
+    const r=Disk.reader();
+    if (!r.open(src)) { w.error="cannot read pinned input"; w.close(); return false; }
+    if (r.size!=n) { r.close(); w.error="input extent changed"; w.close(); return false; }
+    var p:int64=0;
+    while (p<n) {
+        var take=1048576; if (n-p<take) { take=(n-p) as int32; }
+        const bytes=r.read_at(p,take);
+        if (bytes.Len()!=take || !w.write(bytes)) {
+            r.close(); w.error="incomplete held copy"; w.close(); return false;
+        }
+        p+=take;
+    }
+    r.close();
+    if (r.error!="" || size_of(src)!=n || w.size!=n) {
+        w.error="input extent changed"; w.close(); return false;
+    }
+    w.close();
+    return w.error=="" && w.created && size_of(dst)==n;
+}
+// Accept only the exact staged root roster. The newly created stage is
+// caller-controlled; FsWalk materializes its listing before this accepted
+// count check, as with the existing project inventory.
+fn stage_roster(stage:string,name:string,manifest_bytes:int64,rows:json) -> bool {
+    if (!directory(stage) || Json.Len(rows)<1 || Json.Len(rows)>8193) { return false; }
+    const expected:Map<string,int64> = Map.New();
+    expected.Set(name,manifest_bytes);
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i); const glb=J.text(row,"glb_leaf");
+        if (expected.Has(glb)) { return false; }
+        expected.Set(glb,Json.AsI64(Json.Get(row,"glb_bytes")));
+    }
+    const walk=Sys.FsWalk(Files.to_fs_path(stage)); Files.restore_cwd_root();
+    const names=Json.Get(walk,"value");
+    if (!J.flag(walk,"ok") || Json.Type(names)!="array" || Json.Len(names)!=Json.Len(rows)+1) { return false; }
+    const seen:Map<string,bool> = Map.New();
+    for i in 0..Json.Len(names) {
+        const item=J.row(names,i);
+        if (Json.Type(item)!="string") { return false; }
+        const leaf_name=Json.AsString(item);
+        if (!valid_leaf(leaf_name) || !expected.Has(leaf_name) || seen.Has(leaf_name) ||
+            size_of(stage+"/"+leaf_name)!=expected.Get(leaf_name)) { return false; }
+        seen.Set(leaf_name,true);
+    }
+    return true;
+}
+pub fn pack(path:string,pin:string,limit:int64,target:string) -> json {
+    if (!hex_digest(pin) || target.Len()<1 || target.Len()>400 || !Disk.clean(target)) {
+        return pack_usage("expected manifest SHA-256 and new output directory");
+    }
+    if (OperatingSystem.platform()!="windows" && OperatingSystem.platform()!="macos" &&
+        OperatingSystem.platform()!="darwin") { return pack_failure("E_UNSUPPORTED","directory promotion unavailable on this platform",""); }
+    const dest=Files.abs_path(target); const dir=Files.parent_of(dest);
+    if (!valid_leaf(leaf(dest)) || !directory(dir) || J.flag(stat_path(dest),"ok") || Files.exists(dest)) {
+        return pack_failure("E_EXISTS","choose a new directory under an existing regular parent","");
+    }
+    const verified=verify(path,pin,limit);
+    if (!J.flag(verified,"ok")) { return pack_failure(J.text(verified,"code"),J.text(verified,"error"),""); }
+    const input=Files.abs_path(path); const name=leaf(input);
+    const rec=manifest(input);
+    if (rec.error!="" || rec.sha256!=pin || rec.bytes!=Json.AsI64(Json.Get(verified,"manifest_bytes"))) {
+        return pack_failure("E_PIN","manifest changed before copy","");
+    }
+    const rows=Json.Get(Json.Parse(rec.text),"segments");
+    // The preliminary audit established each canonical sibling and budget;
+    // this second read is bound by the same raw manifest SHA-256.
+    const stage=dest+".equip-pending-"+ToString(Time.NowMs());
+    if (!valid_leaf(leaf(stage)) || (stage+"/"+name).Len()>512 ||
+        J.flag(stat_path(stage),"ok") || Files.exists(stage)) {
+        return pack_failure("E_WRITE","staging path unavailable","");
+    }
+    const made=Sys.FsMkdir(Files.to_fs_path(stage)); Files.restore_cwd_root();
+    if (!J.flag(made,"ok")) { return pack_failure("E_WRITE","cannot create staging directory",""); }
+    if (!directory(stage)) { return pack_failure("E_WRITE","cannot confirm new staging directory",stage); }
+    const source_dir=Files.parent_of(input);
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i); const glb=J.text(row,"glb_leaf");
+        const n=Json.AsI64(Json.Get(row,"glb_bytes"));
+        if (!copy_held(source_dir+"/"+glb,stage+"/"+glb,n)) {
+            return pack_failure("E_CUSTODY","held segment copy failed: "+ToString(i),stage);
+        }
+    }
+    const staged_manifest=stage+"/"+name;
+    if (!copy_held(input,staged_manifest,rec.bytes)) { return pack_failure("E_CUSTODY","held manifest copy failed",stage); }
+    const replay=verify(staged_manifest,pin,limit);
+    if (!J.flag(replay,"ok")) { return pack_failure("E_CUSTODY","staged custody audit failed: "+J.text(replay,"code"),stage); }
+    if (!stage_roster(stage,name,rec.bytes,rows)) {
+        return pack_failure("E_CUSTODY","staged directory has unexpected or nonregular entries",stage);
+    }
+    if (!Disk.promote(stage,dest)) {
+        return pack_failure("E_WRITE","no-replace directory publication failed",stage);
+    }
+    Json.Set(replay,"schema",Json.FromString(PACK_SCHEMA));
+    Json.Set(replay,"published",Json.FromBool(true));
+    Json.Set(replay,"directory",Json.FromString(dest));
+    Json.Set(replay,"manifest",Json.FromString(dest+"/"+name));
+    Json.Set(replay,"files_copied",J.idx(Json.Len(rows)+1));
+    Json.Set(replay,"stage_roster_verified",Json.FromBool(true));
+    Json.Set(replay,"no_replace_directory_promotion",Json.FromBool(true));
+    return replay;
 }

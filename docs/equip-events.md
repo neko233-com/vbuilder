@@ -120,6 +120,7 @@ vbuilder-cli equip check    FILE.vproject [--step N] [--limit N] [--pairs a:b,..
 vbuilder-cli equip sweep    FILE.vproject --from N --to N --pairs JSON [--limit N] [--json]
 vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
 vbuilder-cli equip audit    FILE.equip.json [--expect-sha256 HASH --byte-limit N] [--json]
+vbuilder-cli equip pack     FILE.equip.json --expect-sha256 HASH --out NEW_DIR [--byte-limit N] [--json]
 ```
 
 - `timeline` and `export` split at the union of socket, visibility and variant changes.
@@ -144,6 +145,8 @@ vbuilder-cli equip audit    FILE.equip.json [--expect-sha256 HASH --byte-limit N
   manifest's event frames. Each segment also records `glb_leaf`, raw `glb_bytes` and `glb_sha256` from the verified output; the export result gives the raw `manifest_sha256` and `manifest_bytes`.
 - `audit` verifies a complete `vbuilder.equip-delivery/1` manifest with the new byte-custody fields, contiguous frame coverage and exact canonical sibling filename per segment. It validates the entire manifest and byte budget before opening any asset, rejects missing/nonregular/symlink sibling files, and compares the held GLB header, size and raw streaming SHA-256. It never reads the manifest's source/project paths or follows its legacy GLB parent paths. A moved delivery can be checked using its canonical sibling leaves; legacy paths are not authoritative for this audit. Optional `--expect-sha256` binds the exact raw manifest; without it the audit checks self-described consistency, not provenance. Default cumulative budget 4 GiB, explicit cap 8 GiB, per-GLB cap 1 GiB and manifest cap 8 MiB. Legacy manifests without complete custody fields return `E_CUSTODY_UNSUPPORTED` and must be re-exported. This is read-only held-file evidence, not a concurrent directory snapshot (including concurrent same-size writes), an all-ancestor no-symlink guarantee, pose re-verification, or atomic multi-file publication. Existing manifest-last output behavior and legacy fields are unchanged.
 
+- `pack` requires the exact raw manifest SHA-256 and a new output directory under an existing parent. It pre-audits the source and copies only the canonical manifest and sibling GLBs into a newly created sibling staging directory with the existing bounded held-reader/stream writer, then independently re-audits the same pinned staged manifest and checks the exact accepted stage roster (at most 8194 regular canonical files, no extras; the existing `FsWalk` materializes its listing before the count guard). Hosted directory promotion uses the existing no-replace platform rename (macOS/Windows); it does not modify or follow the manifest's source/project paths. The published directory is a byte-identical portable handoff, not a concurrent source snapshot, durability guarantee, or pose qualification. Use a caller-controlled parent without concurrent external writers; no all-ancestor symlink guarantee. GLB/manifest budgets match audit; the original export behavior is unchanged. If a failure occurs after stage creation, `pending_directory` identifies the incomplete private stage for explicit caller cleanup; it is not a successful package. No automatic recursive deletion of an untrusted directory. Native verification scope is recorded separately.
+
 ### Focused macOS arm64 witness (2027-01-01)
 
 Run against the built headless CLI:
@@ -164,3 +167,11 @@ pwsh -NoProfile -File ./scripts/test-equip-audit.ps1 -Binary ./build/bin/vbuilde
 ```
 
 Actual on macOS arm64, official Wang 1.1.0, unchanged locked dependencies: strict ownership 11,142 functions / 556 modules, zero diagnostics; one hosted CWANG=1 native build, plugins off, 26,668,424 bytes, SHA-256 `1e367430ce3578fa671232ed7a7575d6e9095fe4d9263264b58133247f9612d6`. The tiny owned two-GLB fixture covered three frames and 13,464 raw GLB bytes. All 15 hosted checks passed: export pin, both independent raw digests and lengths, pinned audit, read-only snapshots, total budget, same-size tamper, missing and symlink sibling, forged leaf, gap, legacy refusal, wrong pin and registry effect. A separate CWANG=0 source query matched raw custody and read-only behavior (2/2), using the hosted application to create the fixture. No old sweep suite, rendering, physical GPU, other platform, full stock-native application or release validation rerun. Fixture cleanup completed; no user artwork was used.
+
+### Portable equipment package witness (2027-01-01)
+
+```powershell
+pwsh -NoProfile -File ./scripts/test-equip-pack.ps1 -Binary ./build/bin/vbuilder-cli
+```
+
+Actual on macOS arm64, official Wang 1.1.0, unchanged locked dependencies: strict ownership 11,150 functions / 556 modules, zero diagnostics, one hosted CWANG=1 native application build, plugins off (26,690,872 bytes, SHA-256 `c40b02e7a17f747051b21786669e1a0fd83e64964f770f83b1406ceabe1c6cb4`). All 17 targeted checks passed, including the actual two-segment export, fixed manifest pin and independently checked bytes, preflight budget/pin/tamper/forged-leaf refusals, exact three-file roster, no-replace publication, independent raw bytes/lengths for all three files, existing destination untouched, source unchanged, and a relocated package that audits after the original source directory is moved away. The two GLBs covered three frames and 13,464 bytes. No pending stage remained on success or these preflight refusals, and the selected fixture was cleaned. The existing large-file spill backend, late stage failure, concurrent hostile writers, Windows execution, full stock-native application, rendering/GPU and release are not qualified by this tiny fixture; the old audit and sweep suites were not replayed.

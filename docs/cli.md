@@ -1138,7 +1138,7 @@ state segments and switches; `anchors` lists canonical socket anchors; `eval` re
 frame's active state, costume, geometry counts and pose checksum; `check` scans posed part pairs across the take
 for triangle intersections and reports the worst frame and pair; `sweep --from N --to N --pairs JSON` checks between adjacent poses with bounded linear CCD, reports exact earliest contact and marks discrete state switches as coverage gaps; `export` writes one verified,
 revision-pinned segment GLB per state combination plus a `vbuilder.equip-delivery/1` manifest
-mapping frame ranges, active states, targets and owner bones. New exports also pin each GLB's raw length/SHA and canonical sibling leaf. `equip audit FILE.equip.json [--expect-sha256 HASH --byte-limit N]` verifies byte custody and coverage without following manifest paths or re-evaluating poses. A change in visibility or
+mapping frame ranges, active states, targets and owner bones. New exports also pin each GLB's raw length/SHA and canonical sibling leaf. `equip audit FILE.equip.json [--expect-sha256 HASH --byte-limit N]` verifies byte custody and coverage without following manifest paths or re-evaluating poses. `equip pack FILE.equip.json --expect-sha256 HASH --out NEW_DIR [--byte-limit N]` copies the exact audited manifest and canonical sibling GLBs into a new directory, re-audits the staged bytes and uses hosted no-replace directory promotion. A change in visibility or
 variant starts a new segment even in projects with only costume tracks. See
 [event-driven equipment sockets](equip-events.md).
 
