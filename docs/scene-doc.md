@@ -4,6 +4,12 @@
 
 模块 `src/SceneDoc.wang` 不直接打开窗口或读取文件；桌面/CLI/测试共享其数据与变换规则。文档可直接 `Json.Stringify` / `Json.Parse` 保存与重载，游标（`cursor`）、修改器（`modifiers`）、骨架（`rig`）与修改器应用撤销栈（`stack_undo`）都是普通 JSON 字段，重载后原样保留。
 
+## 大型场景
+
+一个场景文档最多容纳 10,000 个对象和 10,000 份网格。每份网格最多 1,600,000 个顶点、4,000,000 个三角面和 24,000,000 个 UV 分量。可选的 `pbr` 字段保存通过 `PbrMaterial.validate_text` 校验的材质 JSON 字符串。文件读写、目标格式和 GPU 的限制分别计算。
+
+桌面对象列表只保留每个部件的名称、枢轴和三点代理。保存场景及导出时使用完整网格。重建时按部件名匹配原有 ID 和局部变换，整表校验通过后才替换当前场景。校验和层级报告按 ID 建立索引，沿父链迭代计算世界矩阵，允许子对象排在父对象前面。批量导出应在已校验的 `objects` 数组上使用 `SceneDoc.world_matrices`，结果按原行序排列。父节点缺失、循环引用或变换溢出会使整批计算失败。
+
 ## 对象、集合与变换（既有能力）
 
 - **对象与 ID**：对象字段包括 `id`、`name`、`kind`（mesh/empty/camera/light）、`mesh_id`、`parent`、`local`（平移、XYZ 度旋转、缩放）、`visible`、`frozen`、`collection`、`export_excluded`、`material_override`、`locators`。重命名、列表重排不改变 `id`；父子循环返回完整引用链。
