@@ -26,6 +26,17 @@ Supported methods: `initialize`, `ping`, `tools/list`, `tools/call`, `notificati
 
 ## 3. Tools
 
+### `code_search` and `code_execute`
+
+Start `vbuilder-cli mcp --code-mode` to expose just these two tools. Direct tool calls and plugin contributions are unavailable on that connection. The regular server supports both tools alongside the standard catalog.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"code_search","arguments":{"name":"scene_state"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_execute","arguments":{"code":"const s=vb.scene_state({path:input.path}); return {names:len(s.parts),sha:s.sha256};","input":{"path":"examples/bracket.vbuilder"}}}}
+```
+
+Read the JSON report from `result.content[0].text`. An unsuccessful program sets `isError` and returns diagnostics in that report. A runtime or syntax diagnostic includes a zero-based character position and one-based line and column. No bindings or loaded models carry over to the next request. The [program guide](agent.md#code-mode) covers operation discovery, examples, limits and the write protocol.
+
 ### `spec`
 
 `{ "topic"?: string }` → text content with the spec text. Topic: `core`, `materials`, `scene`,

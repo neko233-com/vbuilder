@@ -1,0 +1,229 @@
+// A code program can propose one patch. Keep a frozen copy of its arguments
+// until the caller has validated the entire program and its return value.
+import OperatingSystem;
+import "FsUtil.wang" as Files;
+import "ProjectCapacity.wang" as Capacity;
+import "EditJson.wang" as J;
+import "Patch.wang" as Patch;
+import "Script.wang" as Script;
+import "Session.wang" as Session;
+
+fn stat(path:string) -> json {
+    const reply=Sys.FsStat(Files.to_fs_path(path),false);
+    Files.restore_cwd_root();
+    return Json.Get(reply,"value");
+}
+
+fn digest_valid(s:string) -> bool {
+    if (s.Len()!=64) { return false; }
+    for i in 0..64 {
+        if (!"0123456789abcdef".Contains(s.Substr(i,1))) { return false; }
+    }
+    return true;
+}
+
+// Inspect ancestors before their children. A non-directory component must
+// stop traversal before the next filesystem lookup.
+pub fn source_error(path:string) -> string {
+    if (path.Len()>32767 || path.Trim()!=path || !path.ToLower().EndsWith(".vbuilder")) {
+        return "Expected a .vbuilder source path";
+    }
+    const data=path.AsBytes();
+    for i in 0..data.Len() {
+        if (data[i]<32 || data[i]==127) { return "Invalid source path"; }
+    }
+    const parts=Files.abs_path(path).Split("/");
+    var dir=parts.Get(0);
+    if (dir!="" && (dir.Len()!=2 || !dir.EndsWith(":"))) { return "Invalid drive"; }
+    for i in 1..parts.Len() {
+        const p=parts.Get(i);
+        if (p==".") { continue; }
+        if (p=="" || p==".." || p.Contains(":")) { return "Invalid source path component"; }
+        dir+="/"+p;
+        const meta=stat(dir);
+        if (J.flag(meta,"is_symlink")) { return "Linked source paths are not supported"; }
+        if (i==parts.Len()-1) {
+            if (p.ToLower()==".vbuilder" || !J.flag(meta,"is_file")) { return "Expected an existing regular .vbuilder file"; }
+            return Capacity.size_error(path,Capacity.stat_size(meta));
+        }
+        if (!J.flag(meta,"is_dir")) { return "Missing source directory"; }
+    }
+    return "Missing source file";
+}
+
+// Validate the strict subset understood by Patch.apply_edits. Never let
+// missing or fractional indices become a valid zero through coercion.
+fn edit_fields(item:json,mandatory:string,extra:string) -> string {
+    const why=J.fields(item,"op "+mandatory+" "+extra);
+    if (why!="") { return why; }
+    const names=mandatory.Split(" ");
+    for i in 0..names.Len() {
+        if (!Json.Has(item,names.Get(i))) { return "Missing "+names.Get(i); }
+    }
+    const keys=Json.Keys(item);
+    for i in 0..keys.Len() {
+        const k=keys.Get(i);
+        if (k=="line" || k=="index" || k=="start" || k=="end") {
+            var first=1;
+            if (k=="index" && J.text(item,"op")=="set_check") { first=0; }
+            if (!J.integer(Json.Get(item,k),first,2147483647)) { return "Invalid "+k; }
+        } else {
+            const s=J.text(item,k);
+            if (k=="" || Json.Type(Json.Get(item,k))!="string" || s.Contains("\n") || s.Contains("\r")) {
+                return "Expected one line of text for "+k;
+            }
+            if (s.Trim()=="" && k!="text" && k!="args") { return "Empty "+k; }
+        }
+    }
+    return "";
+}
+
+fn edit_error(item:json) -> string {
+    if (Json.Type(item)!="object") { return "Expected an edit object"; }
+    const op=J.text(item,"op");
+    if (op=="set_let") { return edit_fields(item,"name value","anchor"); }
+    if (op=="set_units") {
+        if (!Script.is_unit(J.text(item,"units"))) { return "Unknown units"; }
+        return edit_fields(item,"units","");
+    }
+    if (op=="set_part_expr") { return edit_fields(item,"part expr","anchor"); }
+    if (op=="set_stage" && !Json.Has(item,"stage")) { return edit_fields(item,"part index op_name args","anchor"); }
+    if (op=="set_stage" || op=="insert_stage") { return edit_fields(item,"part index stage","anchor"); }
+    if (op=="remove_stage") { return edit_fields(item,"part index","anchor"); }
+    if (op=="insert_part") { return edit_fields(item,"name expr","after"); }
+    if (op=="remove_part") { return edit_fields(item,"name",""); }
+    if (op=="set_check" || op=="insert_check") {
+        if (!J.text(item,"expr").Trim().StartsWith("check ")) { return "Expected a check statement"; }
+        if (op=="set_check") { return edit_fields(item,"index expr",""); }
+        return edit_fields(item,"expr","");
+    }
+    if (op=="replace_line") { return edit_fields(item,"line text","anchor"); }
+    if (op=="insert_before" || op=="insert_after") { return edit_fields(item,"line text",""); }
+    if (op=="delete_lines") { return edit_fields(item,"start end",""); }
+    return "Unknown patch operation "+op;
+}
+
+// Session metadata and locks must not follow a redirected sidecar. A missing
+// directory or file is normal on the first commit.
+fn sidecar_error(parent:string,script:string) -> string {
+    const dir=parent+"/.vbuilder";
+    const folder=stat(dir);
+    if (Json.Type(folder)!="object") { return ""; }
+    if (J.flag(folder,"is_symlink") || !J.flag(folder,"is_dir")) { return "Unsafe session directory"; }
+    var names=["scene-write.lock"];
+    if (script!="") { names=["session.lock","session.json","journal.ndjson"]; }
+    for i in 0..names.Len() {
+        const p=dir+"/"+names.Get(i);
+        const info=stat(p);
+        if (Json.Type(info)!="object") { continue; }
+        if (J.flag(info,"is_symlink") || !J.flag(info,"is_file")) { return "Unsafe session file "+p; }
+        if (names.Get(i)=="session.json") {
+            const raw=Files.read_text_record(p);
+            if (!raw.ok || !J.object(raw.data)) { return "Invalid session file "+p; }
+            const doc=Json.Parse(raw.data);
+            if (Json.Has(doc,"sessions") && Json.Type(Json.Get(doc,"sessions"))!="object") {
+                return "Invalid session entries "+p;
+            }
+            const sessions=Json.Get(doc,"sessions");
+            if (Json.Has(sessions,script)) {
+                const entry=Json.Get(sessions,script);
+                if (Json.Type(entry)!="object" || Json.Type(Json.Get(entry,"rev"))!="int") {
+                    return "Invalid session revision "+p;
+                }
+            }
+        }
+    }
+    return "";
+}
+
+pub class Draft {
+    error:string; pending:bool; used:bool;
+    root:string; path:string; request:string; after:string; parts:int32;
+
+    fn fail(reason:string) -> json {
+        self.pending=false; self.used=true; self.error=reason;
+        return Json.Null();
+    }
+    fn report(doc:json,dry:bool) -> json {
+        const out=Json.Object();
+        Json.Set(out,"ok",Json.FromBool(true));
+        Json.Set(out,"path",Json.FromString(self.path));
+        Json.Set(out,"dry_run",Json.FromBool(dry));
+        Json.Set(out,"actor",Json.Get(doc,"actor"));
+        Json.Set(out,"base_sha256",Json.Get(doc,"base_sha256"));
+        Json.Set(out,"after_sha256",Json.FromString(self.after));
+        Json.Set(out,"parts",J.idx(self.parts));
+        if (dry) { Json.Set(out,"ops",J.idx(Json.Len(Json.Get(doc,"edits")))); }
+        else {
+            Json.Set(out,"ops",Json.Get(doc,"ops"));
+            Json.Set(out,"rev",Json.Get(doc,"rev"));
+        }
+        return out;
+    }
+    pub fn stage(args:json) -> json {
+        if (self.used) { return self.fail("E_PATCH_STATE: only one patch per program"); }
+        self.used=true;
+        const invalid=J.fields(args,"path base_sha256 edits actor");
+        if (invalid!="") { return self.fail("E_PATCH_FORMAT: "+invalid); }
+        const path=J.text(args,"path");
+        const sha=J.text(args,"base_sha256");
+        if (!digest_valid(sha)) { return self.fail("E_PATCH_FORMAT: expected a 64-digit lowercase hex base_sha256"); }
+        var actor="agent";
+        if (Json.Has(args,"actor")) {
+            actor=J.text(args,"actor");
+            if (!J.label(actor)) { return self.fail("E_PATCH_FORMAT: invalid actor"); }
+        }
+        const edits=Json.Get(args,"edits");
+        if (Json.Type(edits)!="array" || Json.Len(edits)==0) {
+            return self.fail("E_PATCH_FORMAT: expected a nonempty edits array");
+        }
+        for i in 0..Json.Len(edits) {
+            const bad=edit_error(J.row(edits,i));
+            if (bad!="") { return self.fail("E_PATCH_FORMAT: edits"+J.at(i)+" "+bad); }
+        }
+        const why=source_error(path);
+        if (why!="") { return self.fail("E_PATCH_PATH: "+why); }
+        self.path=Files.abs_path(path);
+        const src=Files.read_text_record(self.path);
+        if (!src.ok) { return self.fail("E_READ: cannot read source"); }
+        if (Session.sha256_text(src.data)!=sha) { return self.fail("E_CONFLICT: base_sha256 does not match the saved source"); }
+        const lines=Patch.lines_from(src.data);
+        const issue=Patch.apply_edits(lines,edits);
+        if (issue!="") { return self.fail(issue); }
+        const body=lines.to_text();
+        if (body==src.data) { return self.fail("E_UNCHANGED: patch makes no change"); }
+        const size=Capacity.text_error("Patched source",body);
+        if (size!="") { return self.fail("E_PATCH_SIZE: "+size); }
+        const scene=Script.eval_script(body,true);
+        if (!scene.ok) { return self.fail("E_PATCH_SCENE: "+scene.err); }
+        self.parts=scene.parts.Len();
+        self.after=Session.sha256_text(body);
+        const doc=Json.Object();
+        Json.Set(doc,"base_sha256",Json.FromString(sha));
+        Json.Set(doc,"actor",Json.FromString(actor));
+        Json.Set(doc,"edits",edits);
+        self.request=Json.Stringify(doc);
+        self.pending=true;
+        return self.report(doc,true);
+    }
+    pub fn commit() -> json {
+        if (!self.pending) { return self.fail("E_PATCH_STATE: no pending patch"); }
+        self.pending=false;
+        const why=source_error(self.path);
+        if (why!="") { return self.fail("E_PATCH_PATH: "+why); }
+        const reg=sidecar_error(self.root,self.path);
+        if (reg!="") { return self.fail("E_PATCH_PATH: "+reg); }
+        const src=sidecar_error(Files.parent_of(self.path),"");
+        if (src!="") { return self.fail("E_PATCH_PATH: "+src); }
+        // Recompute the patch under the registry lock with the exact saved
+        // digest. Session.replace_saved compares bytes again under the scene
+        // lock before the atomic replacement.
+        const saved=Patch.apply_patch_doc(self.root,self.path,Json.Parse(self.request));
+        if (!saved.ok) { return self.fail(saved.code+": "+saved.message); }
+        return self.report(Json.Parse(saved.json_text),false);
+    }
+}
+
+pub fn create() -> Draft {
+    return new Draft {error:"",pending:false,used:false,root:OperatingSystem.cwd(),path:"",request:"",after:"",parts:0};
+}

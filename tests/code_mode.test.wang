@@ -1,0 +1,117 @@
+import "../src/CodeMode.wang" as Code;
+import "../src/Mcp.wang" as Mcp;
+import "../src/EditJson.wang" as J;
+import "../src/FsUtil.wang" as Files;
+import "../src/PerformanceCli.wang" as Motion;
+import "../src/SpecInfo.wang" as Spec;
+fn main() {}
+
+fn request(code:string) -> json {
+    const doc=Json.Object(); Json.Set(doc,"code",Json.FromString(code)); return doc;
+}
+fn rpc(method:string,name:string,args:json,compact:bool) -> json {
+    const params=Json.Object(); Json.Set(params,"name",Json.FromString(name)); Json.Set(params,"arguments",args);
+    const wire=Json.Parse(r#"{"jsonrpc":"2.0","id":"c7"}"#);
+    Json.Set(wire,"method",Json.FromString(method)); Json.Set(wire,"params",params);
+    const result=Json.Parse(Mcp.handle_line(Json.Stringify(wire),compact));
+    Assert(J.text(result,"id")=="c7"); return Json.Get(result,"result");
+}
+
+@Test fn compact_server_does_not_fall_through_to_the_full_catalog() {
+    const empty=Json.Object();
+    const compact=Json.Get(rpc("tools/list","",empty,true),"tools");
+    const normal=Json.Get(rpc("tools/list","",empty,false),"tools");
+    Assert(Json.Len(compact)==2 && Json.Len(normal)>2);
+    for i in 0..2 {
+        const key=J.text(J.row(compact,i),"name");
+        Assert((key=="code_search" || key=="code_execute") && Json.Stringify(normal).Contains(key));
+        Assert(Spec.spec_json("cli").Contains(key));
+    }
+    Assert(J.flag(rpc("tools/call","spec",empty,true),"isError"));
+    Assert(!J.flag(rpc("tools/call","spec",empty,false),"isError"));
+    Assert(J.flag(rpc("tools/call","patch",empty,true),"isError"));
+    const q=Json.Parse(r#"{"name":"vb.motion_compose"}"#);
+    const schema=Json.Parse(J.text(rpc("tools/call","code_search",q,true),"content[0].text"));
+    Assert(J.text(schema,"method.name")=="motion_compose");
+    Assert(!Json.Has(schema,"method.inputSchema.properties.out"));
+    const doc=Code.cli(["search","motion","--limit","1","--json"]);
+    Assert(J.get_int(doc,"next",0)==1 && Json.Len(Json.Get(doc,"results"))==1);
+    Assert(!J.flag(Code.cli(["search","--name","plugin_call"]),"ok"));
+    Assert(!J.flag(Code.cli(["search","--name","patch","--offset","1"]),"ok"));
+}
+
+@Test fn only_the_selected_values_leave_the_vm_and_both_entry_points_agree() {
+    const program=r#"const s = vb.scene_state({path:input.path});
+const v = vb.verify({path:input.path});
+assert(len(v.checks)>0);
+var labels=[];
+for part in s.parts { labels=push(labels,part.name); }
+return {names:labels,width:s.let_vars.w,sha:s.sha256};"#;
+    const data=r#"{"path":"examples/bracket.vbuilder"}"#;
+    const q=request(program); Json.Set(q,"input",Json.Parse(data));
+    const reply=rpc("tools/call","code_execute",q,true);
+    const result=Json.Parse(J.text(reply,"content[0].text"));
+    if (J.flag(reply,"isError")) { Io.Println(Json.Stringify(result)); }
+    Assert(J.flag(result,"ok") && !J.flag(result,"committed"));
+    Assert(J.get_int(result,"calls",0)==2 && J.text(result,"result.names[0]")=="base");
+    Assert(J.text(result,"result.width")=="60" && J.text(result,"result.sha").Len()==64);
+    Assert(!Json.Stringify(result).Contains("checks"));
+    const cli=Code.cli(["execute","--code",program,"--input",data,"--json"]);
+    Assert(Json.Stringify(cli)==Json.Stringify(result));
+}
+
+@Test fn bad_programs_fail_closed_before_publication() {
+    const path="build/code-mode/"+ToString(Time.NowMs())+"/scene.vbuilder";
+    const text="let w = 2\npart \"门框\" = box(w,3,4)\n";
+    Files.write_text(path,text);
+    const input=Json.Object(); Json.Set(input,"path",Json.FromString(path));
+    const stage=r#"const s=vb.scene_state({path:input.path});
+const p=vb.patch({path:input.path,base_sha256:s.sha256,edits:[{op:"set_let",name:"w",value:"6"}]});
+"#;
+    const q=request(stage+"return p.parts;"); Json.Set(q,"input",input);
+    const first=Code.execute(q); const token=J.text(first,"commit_token");
+    Assert(J.flag(first,"ok") && !J.flag(first,"committed") && token.Len()==64);
+    Assert(J.text(first,"preview.base_sha256")==Crypto.Sha256(text));
+    Json.Set(q,"commit",Json.FromString(token));
+    for tail in ["assert(false); return p;","return p.after_sha256;","return bad.key;",r#"vb.patch({}); return p;"#,"return ;"] {
+        Json.Set(q,"code",Json.FromString(stage+tail));
+        const bad=Code.execute(q); Assert(!J.flag(bad,"ok") && !J.flag(bad,"committed"));
+        Assert(Files.read_text(path)==text);
+    }
+    Json.Set(q,"code",Json.FromString(stage+"return p.parts;"));
+    Files.write_text(path,text+"\n");
+    const stale=Code.execute(q);
+    Assert(J.text(stale,"code")=="E_CONFLICT" && Files.read_text(path)==text+"\n");
+}
+
+@Test fn malformed_calls_keep_errors_local_and_enforce_budgets() {
+    for code in [r#"return vb.eval({script:"box(1,2,3)",out:"build/no.glb"});"#,
+        r#"return vb.motion_compose({project:"x",list:true,out:"build/no.timeline.json"});"#,
+        r#"return vb.agent({action:"apply",path:"x",dry_run:false});"#,
+        r#"return vb.verify({script:"box(1,2,3)",scene:"false"});"#,
+        r#"return vb.describe({name:"plugin_enable"});"#,
+        r#"return vb.code_execute({});"#,r#"return vb.search({limit:1234});"#,r#"for i in range(33) { vb.search({limit:1}); } return 0;"#] {
+        const bad=rpc("tools/call","code_execute",request(code),true);
+        Assert(J.flag(bad,"isError"));
+    }
+    const stopped=Code.execute(request(r#"vb.spec({}); if(false){ vb.plugin_call({}); } return 0;"#));
+    Assert(!J.flag(stopped,"ok") && J.get_int(stopped,"calls",-1)==0);
+    const syntax=Code.execute(request("const a=1;\nreturn ;"));
+    Assert(J.text(syntax,"code")=="E_CODE_SYNTAX" && J.get_int(syntax,"line",0)==2 && J.get_int(syntax,"column",0)==8);
+    Assert(J.flag(Code.execute(request(r#"return {ok:true};"#)),"ok"));
+}
+
+@Test fn consecutive_animation_calls_revalidate_the_same_snapshot() {
+    const path="build/code-mode/"+ToString(Time.NowMs())+"/actor.vbuilder";
+    Files.write_text(path,"part \"mesh\" = box(2,3,4)\n");
+    const q=Json.Parse(r#"{"list":true}"#); Json.Set(q,"project",Json.FromString(path));
+    const state=Motion.snapshot();
+    const first=Motion.dispatch_with(q,state);
+    if (!J.flag(first,"ok")) { Io.Println(Json.Stringify(first)); }
+    Assert(J.flag(first,"ok"));
+    Assert(Json.Stringify(first)==Json.Stringify(Motion.dispatch_with(q,state)));
+    Files.write_text(path,"part \"mesh\" = box(3,3,4)\n");
+    Assert(J.text(Motion.dispatch_with(q,state),"code")=="E_CONFLICT");
+    const next=Motion.dispatch(q);
+    Assert(J.flag(next,"ok") && J.text(next,"project_revision")!=J.text(first,"project_revision"));
+}

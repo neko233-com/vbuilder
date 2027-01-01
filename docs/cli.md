@@ -623,11 +623,22 @@ Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
 
 ## 8. `vbuilder-cli mcp`
 
-Start the pure Wang MCP stdio server. JSON-RPC 2.0 newline-delimited JSON (NDJSON), NOT
-`Content-Length` framing. Exits 0 cleanly when the client closes stdin (EOF) or sends a blank
-line. Never prints non-JSON noise to stdout.
+Start the pure Wang MCP stdio server. It uses JSON-RPC 2.0 with one JSON object per line (NDJSON). Closing stdin or sending a blank line exits cleanly. stdout carries only JSON.
+
+`vbuilder-cli mcp --code-mode` advertises and accepts only `code_search` and `code_execute`. Plain `mcp` includes both alongside the existing tools.
 
 See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and client configs.
+
+### Code Mode
+
+```text
+vbuilder-cli code search [QUERY] [--limit N] [--offset N] --json
+vbuilder-cli code search --name TOOL --json
+vbuilder-cli code execute FILE [--input JSON | --input-file FILE] [--commit TOKEN] --json
+vbuilder-cli code execute --code PROGRAM [--input JSON | --input-file FILE] [--commit TOKEN] --json
+```
+
+Use `--name` to inspect one method's argument schema. Program and input files use UTF-8. Pass program data as a JSON object through `--input` or `--input-file`. A source edit first returns a preview. Repeat the same program and input with `--commit` and the returned `commit_token` to apply the reviewed change. See [Code Mode examples and limits](agent.md#code-mode).
 
 ## 9. `version` and `help`
 

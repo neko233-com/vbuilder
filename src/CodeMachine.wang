@@ -1,0 +1,431 @@
+// Evaluate the flat Code Mode tree over immutable JSON values. Only the
+// allowlisted host can interact with vbuilder. No native code is evaluated.
+import "CodeSyntax.wang" as S;
+import "CodeHost.wang" as H;
+
+pub class Result {
+    value:json; error:string; pos:int32; steps:int32;
+}
+
+fn numeric(t:string) -> bool { return t=="int" || t=="float"; }
+
+// Wang's Json.Get and Json.Has take paths. The language exposes one literal
+// key at a time, so a variable cannot turn into a path or nested index.
+fn simple_key(key:string) -> bool {
+    return key!="" && !key.Contains(".") && !key.Contains("[") && !key.Contains("]");
+}
+fn array_key(index:int32) -> string { return "["+ToString(index)+"]"; }
+
+fn arity(name:string,n:int32,host:H.Host) -> string {
+    if (name.StartsWith("vb.")) { return host.check(name,n); }
+    if (name=="len" || name=="keys" || name=="string") {
+        if (n==1) { return ""; }
+    } else if (name=="contains" || name=="has" || name=="push") {
+        if (n==2) { return ""; }
+    } else if (name=="range" || name=="assert") {
+        if (n==1 || n==2) { return ""; }
+    } else { return "Unknown function "+name; }
+    return "Wrong argument count for "+name;
+}
+
+class Machine {
+    error:string; pos:int32; steps:int32; loops:int32; bytes_left:int32;
+    returned:bool; output:json;
+    names:List<string>; prior:List<int32>; fixed:List<bool>; values:List<json>;
+    slots:Map<string,int32>; sizes:List<int32>;
+
+    fn fail(at:int32,reason:string) -> json {
+        if (self.error=="") {
+            self.error=reason; self.pos=at;
+            if (reason.Len()>1024) { self.error=reason.Substr(0,1024); }
+        }
+        return Json.Null();
+    }
+
+    fn tick(at:int32,count:int32) -> bool {
+        if (self.error!="") { return false; }
+        if (count<0 || count>50000-self.steps) {
+            self.fail(at,"Code Mode step limit exceeded (50000)"); return false;
+        }
+        self.steps+=count; return true;
+    }
+
+    fn charge(at:int32,n:int32) -> bool {
+        if (n<0 || n>8388608) { self.fail(at,"Code Mode value exceeds 8 MiB"); return false; }
+        if (n>self.bytes_left) { self.fail(at,"Code Mode data budget exceeded (64 MiB)"); return false; }
+        self.bytes_left-=n; return true;
+    }
+
+    // Measure copies before appending them. Repeated aliases in an array or
+    // push(a,a) cannot allocate a tree larger than the per-value limit.
+    fn cost(v:json,at:int32,outer:int32) -> int32 {
+        if (self.error!="") { return 0; }
+        const raw=Json.Stringify(v).AsBytes();
+        const n=raw.Len();
+        if (!self.charge(at,n)) { return 0; }
+        if (Json.Type(v)=="object" || Json.Type(v)=="array") {
+            // Count storage for container nodes and slots too. Wire bytes
+            // alone dramatically underestimate arrays of tiny values.
+            var depth=outer; var quoted=false; var slash=false; var overhead=0;
+            for i in 0..n {
+                const b=raw[i];
+                if (quoted) {
+                    if (slash) { slash=false; }
+                    else if (b==92) { slash=true; }
+                    else if (b==34) { quoted=false; }
+                } else if (b==34) { quoted=true; }
+                else if (b==91 || b==123) {
+                    depth+=1; overhead+=64;
+                    if (depth>48) { self.fail(at,"Code Mode value exceeds depth 48"); return 0; }
+                } else if (b==93 || b==125) { depth-=1; }
+                else if (b==44) { overhead+=16; }
+            }
+            if (overhead>self.bytes_left) { self.fail(at,"Code Mode data budget exceeded (64 MiB)"); return 0; }
+            self.bytes_left-=overhead;
+        }
+        return n;
+    }
+
+    // Restoring the prior slot also restores a shadowed outer binding.
+    fn slot(name:string) -> int32 {
+        if (self.slots.Has(name)) { return self.slots.Get(name); }
+        return -1;
+    }
+    fn bind(name:string,v:json,immutable:bool) {
+        self.prior.Push(self.slot(name)); self.slots.Set(name,self.names.Len());
+        self.names.Push(name); self.fixed.Push(immutable); self.values.Push(Json.Get(v,"")); self.sizes.Push(-1);
+    }
+    fn unwind(base:int32) {
+        while (self.names.Len()>base) {
+            const name=self.names.Pop(); const old=self.prior.Pop();
+            self.slots.Set(name,old); self.fixed.Pop(); self.values.Pop(); self.sizes.Pop();
+        }
+    }
+
+    fn equal(a:json,b:json,at:int32) -> bool {
+        const t=Json.Type(a); const u=Json.Type(b);
+        if (t=="int" && u=="int") { return Json.AsI64(a)==Json.AsI64(b); }
+        if (numeric(t) && numeric(u)) { return Json.AsF64(a)==Json.AsF64(b); }
+        if (t!=u) { return false; }
+        if (t=="bool") { return Json.AsBool(a)==Json.AsBool(b); }
+        if (t=="null") { return true; }
+        const x=Json.Stringify(a); const y=Json.Stringify(b);
+        return self.charge(at,x.AsBytes().Len()) && self.charge(at,y.AsBytes().Len()) && x==y;
+    }
+
+    fn finite(x:float64,at:int32,whole:bool) -> json {
+        if (!(Math.Abs(x)<=1.7976931348623157e308)) { return self.fail(at,"Non-finite arithmetic result"); }
+        if (whole) {
+            if (Math.Abs(x)>9007199254740991.0) { return self.fail(at,"Integer arithmetic exceeds safe range"); }
+            return Json.FromI64(x as int64);
+        }
+        return Json.FromF64(x);
+    }
+
+    fn unary(op:string,v:json,at:int32) -> json {
+        const t=Json.Type(v);
+        if (op=="!" && t=="bool") { return Json.FromBool(!Json.AsBool(v)); }
+        if (op=="-" && numeric(t)) { return self.finite(-Json.AsF64(v),at,t=="int"); }
+        if (op=="+" && numeric(t)) { return self.finite(Json.AsF64(v),at,t=="int"); }
+        return self.fail(at,"Invalid operand for "+op);
+    }
+
+    fn binary(op:string,a:json,b:json,at:int32) -> json {
+        if (op=="==") { return Json.FromBool(self.equal(a,b,at)); }
+        if (op=="!=") { return Json.FromBool(!self.equal(a,b,at)); }
+        const t=Json.Type(a); const u=Json.Type(b);
+        if (op=="&&" || op=="||") {
+            if (u!="bool") { return self.fail(at,"Boolean condition required"); }
+            return Json.FromBool(Json.AsBool(b));
+        }
+        if (op=="+" && t=="string" && u=="string") {
+            const size=Json.Stringify(a).AsBytes().Len()+Json.Stringify(b).AsBytes().Len()-2;
+            if (!self.charge(at,size)) { return Json.Null(); }
+            return Json.FromString(Json.AsString(a)+Json.AsString(b));
+        }
+        if (!numeric(t) || !numeric(u)) { return self.fail(at,"Numbers required for "+op); }
+        const whole=t=="int" && u=="int";
+        const x=Json.AsF64(a); const y=Json.AsF64(b);
+        if ((t=="int" && Math.Abs(x)>9007199254740991.0) || (u=="int" && Math.Abs(y)>9007199254740991.0)) {
+            return self.fail(at,"Integer arithmetic exceeds safe range");
+        }
+        if (op=="<") { return Json.FromBool(x<y); }
+        if (op=="<=") { return Json.FromBool(x<=y); }
+        if (op==">") { return Json.FromBool(x>y); }
+        if (op==">=") { return Json.FromBool(x>=y); }
+        if (op=="+") { return self.finite(x+y,at,whole); }
+        if (op=="-") { return self.finite(x-y,at,whole); }
+        if (op=="*") { return self.finite(x*y,at,whole); }
+        if (y==0) { return self.fail(at,"Division by zero"); }
+        if (op=="/") { return self.finite(x/y,at,false); }
+        if (op=="%" && whole) { return Json.FromI64(Json.AsI64(a)%Json.AsI64(b)); }
+        return self.fail(at,"Integers required for "+op);
+    }
+
+    fn read(a:json,key:json,at:int32) -> json {
+        var field="";
+        if (Json.Type(a)=="object" && Json.Type(key)=="string") {
+            field=Json.AsString(key);
+            if (!simple_key(field)) { return self.fail(at,"Expected a single non-empty field name"); }
+            if (!Json.Has(a,field)) { return self.fail(at,"Missing field "+field); }
+        } else if (Json.Type(a)=="array" && Json.Type(key)=="int") {
+            const i=Json.AsI64(key);
+            if (i<0 || i>=Json.Len(a)) { return self.fail(at,"Array index out of range"); }
+            field=array_key(i as int32);
+        } else { return self.fail(at,"Expected an object key or integer array index"); }
+        const item=Json.Get(a,field);
+        self.cost(item,at,0); return item;
+    }
+
+    fn sequence(args:List<json>,at:int32) -> json {
+        var start:int64=0; var end:int64=0;
+        for i in 0..args.Len() {
+            if (Json.Type(args.Get(i))!="int") { return self.fail(at,"range expects integer endpoints"); }
+            const point=Json.AsI64(args.Get(i));
+            if (point< -9007199254740991 || point>9007199254740991) { return self.fail(at,"Unsafe range endpoint"); }
+            start=end; end=point;
+        }
+        if (end-start>4096) { return self.fail(at,"range cannot exceed 4096 entries"); }
+        const rows=Json.Array();
+        if (end>start) {
+            const n=(end-start) as int32;
+            if (!self.tick(at,n) || !self.charge(at,2+n*18)) { return Json.Null(); }
+            for j in 0..n { Json.Push(rows,Json.FromI64(start+j)); }
+        }
+        return rows;
+    }
+
+    fn call(name:string,args:List<json>,at:int32,host:H.Host) -> json {
+        const a=args.Get(0); const t=Json.Type(a);
+        if (name.StartsWith("vb.")) {
+            if (t!="object") { return self.fail(at,name+" expects an object"); }
+            const reply=host.invoke(name,args);
+            if (host.error!="") { return self.fail(at,host.error); }
+            self.cost(reply,at,0); return reply;
+        }
+        if (name=="range") { return self.sequence(args,at); }
+        if (name=="len") {
+            if (t!="string" && t!="array" && t!="object") { return self.fail(at,"len expects string, array or object"); }
+            return Json.FromI64(Json.Len(a));
+        }
+        if (name=="keys") {
+            if (t!="object") { return self.fail(at,"keys expects an object"); }
+            if (!self.tick(at,Json.Len(a))) { return Json.Null(); }
+            const keys=Json.Keys(a); const rows=Json.Array();
+            for i in 0..keys.Len() { Json.Push(rows,Json.FromString(keys.Get(i))); }
+            self.cost(rows,at,0); return rows;
+        }
+        if (name=="string") {
+            var text="";
+            if (t=="string") { text=Json.AsString(a); }
+            else { text=Json.Stringify(a); }
+            const v=Json.FromString(text); self.cost(v,at,0); return v;
+        }
+        if (name=="assert") {
+            if (t!="bool") { return self.fail(at,"assert expects a boolean"); }
+            var why="Assertion failed";
+            if (args.Len()==2) {
+                if (Json.Type(args.Get(1))!="string") { return self.fail(at,"assert message must be a string"); }
+                const text=Json.AsString(args.Get(1));
+                if (text.Len()>512) { why+=": "+text.Substr(0,512); }
+                else { why+=": "+text; }
+            }
+            if (!Json.AsBool(a)) { return self.fail(at,why); }
+            return Json.FromBool(true);
+        }
+        const b=args.Get(1); const u=Json.Type(b);
+        if (name=="has") {
+            if (t!="object" || u!="string" || !simple_key(Json.AsString(b))) {
+                return self.fail(at,"has expects an object and one field name");
+            }
+            return Json.FromBool(Json.Has(a,Json.AsString(b)));
+        }
+        if (name=="contains") {
+            if (t=="string" && u=="string") { return Json.FromBool(Json.AsString(a).Contains(Json.AsString(b))); }
+            if (t!="array") { return self.fail(at,"contains expects an array or two strings"); }
+            for i in 0..Json.Len(a) {
+                if (!self.tick(at,1)) { return Json.Null(); }
+                if (self.equal(Json.Get(a,array_key(i)),b,at)) { return Json.FromBool(true); }
+            }
+            return Json.FromBool(false);
+        }
+        if (name=="push" && t=="array") {
+            var size=self.cost(a,at,0)+self.cost(b,at,1);
+            if (Json.Len(a)>0) { size+=1; }
+            if (self.error!="") { return Json.Null(); }
+            if (size>8388608) { return self.fail(at,"Code Mode value exceeds 8 MiB"); }
+            const rows=Json.Get(a,""); Json.Push(rows,b); return rows;
+        }
+        return self.fail(at,"push expects an array");
+    }
+
+    fn expression(p:S.Program,index:int32,host:H.Host) -> json {
+        const n=p.nodes.Get(index); const at=n.pos;
+        if (!self.tick(at,1)) { return Json.Null(); }
+        const k=n.kind; const key=n.text; const c=n.children;
+        // CodeSyntax validated the complete JSON literal before this point.
+        if (k=="literal") {
+            if (!self.charge(at,key.AsBytes().Len())) { return Json.Null(); }
+            return Json.Parse(key);
+        }
+        if (k=="name") {
+            const slot=self.slot(key);
+            if (slot<0) { return self.fail(at,"Unknown variable "+key); }
+            const v=self.values.Get(slot);
+            self.cost(v,at,0);
+            if (self.error!="") { return Json.Null(); }
+            return Json.Get(v,"");
+        }
+        if (k=="call") {
+            const args:List<json> = List.New();
+            for i in 0..c.Len() {
+                const arg=self.expression(p,c.Get(i),host);
+                if (self.error!="") { return Json.Null(); }
+                args.Push(arg);
+            }
+            return self.call(key,args,at,host);
+        }
+        if (k=="object" || k=="array") {
+            var out=Json.Array(); var size=2;
+            if (k=="object") { out=Json.Object(); }
+            for i in 0..c.Len() {
+                var id=c.Get(i); var field="";
+                if (i>0) { size+=1; }
+                if (k=="object") {
+                    const pair=p.nodes.Get(id); field=pair.text; id=pair.children.Get(0);
+                    if (!self.tick(pair.pos,1)) { return Json.Null(); }
+                    size+=self.cost(Json.FromString(field),pair.pos,1)+1;
+                }
+                const item=self.expression(p,id,host);
+                size+=self.cost(item,at,1);
+                if (self.error!="") { return Json.Null(); }
+                if (size>8388608) { return self.fail(at,"Code Mode value exceeds 8 MiB"); }
+                if (k=="object") { Json.Put(out,field,item); }
+                else { Json.Push(out,item); }
+            }
+            return out;
+        }
+        if (k=="get" || k=="index") {
+            // Member access on a binding only snapshots the selected subtree.
+            // A large project report can serve many independent probes.
+            const lhs=p.nodes.Get(c.Get(0));
+            var source=Json.Null();
+            if (lhs.kind=="name") {
+                if (!self.tick(lhs.pos,1)) { return Json.Null(); }
+                const slot=self.slot(lhs.text);
+                if (slot<0) { return self.fail(lhs.pos,"Unknown variable "+lhs.text); }
+                source=self.values.Get(slot);
+            } else { source=self.expression(p,c.Get(0),host); }
+            if (self.error!="") { return Json.Null(); }
+            var field=Json.FromString(key);
+            if (k=="index") { field=self.expression(p,c.Get(1),host); }
+            if (self.error!="") { return Json.Null(); }
+            return self.read(source,field,at);
+        }
+        const a=self.expression(p,c.Get(0),host);
+        if (self.error!="") { return Json.Null(); }
+        if (k=="unary") { return self.unary(key,a,at); }
+        if (key=="&&" || key=="||") {
+            if (Json.Type(a)!="bool") { return self.fail(at,"Boolean condition required"); }
+            if (Json.AsBool(a)==(key=="||")) { return Json.FromBool(key=="||"); }
+        }
+        const b=self.expression(p,c.Get(1),host);
+        if (self.error!="") { return Json.Null(); }
+        return self.binary(key,a,b,at);
+    }
+
+    // Every binding owns a snapshot. For "a = push(a, item)" we can extend
+    // that private array once the RHS has finished without copying its prefix
+    // twice per iteration. Aliases and active iterators keep their snapshots.
+    fn append(p:S.Program,slot:int32,n:S.Node,host:H.Host) -> bool {
+        if (n.kind!="call" || n.text!="push") { return false; }
+        const first=p.nodes.Get(n.children.Get(0));
+        if (first.kind!="name" || first.text!=self.names.Get(slot)) { return false; }
+        if (!self.tick(n.pos,2)) { return true; }
+        const rows=self.values.Get(slot);
+        if (Json.Type(rows)!="array") { self.fail(n.pos,"push expects an array"); return true; }
+        const item=self.expression(p,n.children.Get(1),host);
+        var size=self.sizes.Get(slot);
+        if (size<0) { size=self.cost(rows,n.pos,0); }
+        size+=self.cost(item,n.pos,1);
+        if (self.error!="") { return true; }
+        if (Json.Len(rows)>0) { size+=1; }
+        if (size>8388608) { self.fail(n.pos,"Code Mode value exceeds 8 MiB"); return true; }
+        Json.Push(rows,item); self.sizes.Set(slot,size);
+        return true;
+    }
+
+    fn block(p:S.Program,index:int32,host:H.Host) {
+        const scope=p.nodes.Get(index);
+        if (!self.tick(scope.pos,1)) { return; }
+        const base=self.names.Len();
+        for i in 0..scope.children.Len() {
+            const n=p.nodes.Get(scope.children.Get(i));
+            if (self.returned || !self.tick(n.pos,1)) { break; }
+            const k=n.kind; const id=n.text; const c=n.children;
+            const slot=self.slot(id);
+            if (k=="const" || k=="var") {
+                if (slot>=base) { self.fail(n.pos,"Duplicate binding "+id); break; }
+            }
+            if (k=="assign") {
+                if (slot<0) { self.fail(n.pos,"Unknown variable "+id); break; }
+                if (self.fixed.Get(slot)) { self.fail(n.pos,"Cannot assign to read-only "+id); break; }
+                if (self.append(p,slot,p.nodes.Get(c.Get(0)),host)) { continue; }
+            }
+            const v=self.expression(p,c.Get(0),host);
+            if (self.error!="") { break; }
+            if (k=="return") { self.returned=true; self.output=v; break; }
+            if (k=="const" || k=="var") { self.bind(id,v,k=="const"); }
+            else if (k=="assign") { self.values.Set(slot,v); self.sizes.Set(slot,-1); }
+            else if (k=="if") {
+                if (Json.Type(v)!="bool") { self.fail(n.pos,"Boolean condition required"); break; }
+                if (Json.AsBool(v)) { self.block(p,c.Get(1),host); }
+                else if (c.Len()>2) { self.block(p,c.Get(2),host); }
+            } else if (k=="for") {
+                if (Json.Type(v)!="array") { self.fail(n.pos,"for expects an array"); break; }
+                const before=self.names.Len();
+                for j in 0..Json.Len(v) {
+                    if (self.loops>=4096) { self.fail(n.pos,"Code Mode loop limit exceeded (4096)"); break; }
+                    self.loops+=1;
+                    self.bind(id,Json.Get(v,array_key(j)),true);
+                    self.block(p,c.Get(1),host);
+                    self.unwind(before);
+                    if (self.returned || self.error!="") { break; }
+                }
+            }
+        }
+        self.unwind(base);
+    }
+}
+
+pub fn run(program:S.Program,input:json,host:H.Host) -> Result {
+    const result=new Result { value:Json.Null(),error:program.error,pos:program.pos,steps:0 };
+    if (result.error!="") { return result; }
+    if (program.root<0 || program.root>=program.nodes.Len()) { result.error="Missing Code Mode block"; return result; }
+    // Resolve the complete set of capabilities before the first host call,
+    // including unreachable branches. Wrong arity never reaches a builtin.
+    var has_return=false;
+    for i in 0..program.nodes.Len() {
+        const n=program.nodes.Get(i);
+        if (n.kind=="call") { result.error=arity(n.text,n.children.Len(),host); }
+        else if (n.kind=="pair" && !simple_key(n.text)) { result.error="Expected a single non-empty field name"; }
+        else if ((n.kind=="const" || n.kind=="var" || n.kind=="for" || n.kind=="assign") && (n.text=="input" || n.text=="vb")) {
+            result.error="Cannot assign to read-only "+n.text;
+        } else if (n.kind=="return") { has_return=true; }
+        if (result.error!="") { result.pos=n.pos; return result; }
+    }
+    if (!has_return) { result.error="Code Mode requires an explicit return"; return result; }
+    const m=new Machine {
+        error:"",pos:0,steps:0,loops:0,bytes_left:67108864,returned:false,output:Json.Null(),
+        names:List.New(),prior:List.New(),fixed:List.New(),values:List.New(),slots:Map.New(),sizes:List.New()
+    };
+    m.cost(input,0,0);
+    if (m.error=="") {
+        m.bind("input",input,true);
+        m.block(program,program.root,host);
+    }
+    if (!m.returned && m.error=="") { m.fail(program.nodes.Get(program.root).pos,"Execution ended without a return"); }
+    result.steps=m.steps; result.error=m.error; result.pos=m.pos;
+    if (m.error=="") { result.value=m.output; }
+    return result;
+}

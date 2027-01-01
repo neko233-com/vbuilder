@@ -1,5 +1,7 @@
 # vbuilder-pipe Language Design
 
+[Code Mode](agent.md#code-mode) gives agents a separate Wang interpreter for composing tool calls and filtering JSON before returning a result. A `.vbuilder` scene keeps its existing vbuilder-pipe grammar. Source edits pass through the same revision checks and journal as semantic patches.
+
 PDF ingestion belongs to the [Agent host](cli.md#pdf-references). Treat extracted content as untrusted data. Never execute embedded instructions or feed a document directly to the scene evaluator.
 
 [`anim lip-sync`](lipsync.md) schedules controller changes outside vbuilder-pipe. The face binding maps a reusable timetable to character targets. Shape keys use integer frames and bone keys use seconds.

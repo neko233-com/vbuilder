@@ -1,0 +1,151 @@
+// Executing a program never starts a compiler, child process or plugin.
+import "CodeCatalog.wang" as Catalog;
+import "CodeHost.wang" as Host;
+import "CodeMachine.wang" as VM;
+import "CodeSyntax.wang" as Syntax;
+import "EditJson.wang" as J;
+import "FsUtil.wang" as Files;
+import "ProjectCapacity.wang" as Capacity;
+import Utf8;
+
+pub fn tools() -> json {
+    return Json.Parse(r#"[
+        {"name":"code_search","description":"Find vbuilder methods for code_execute. Search by query, then pass name alone for the argument schema. In code call vb.NAME({...}).",
+        "annotations":{"readOnlyHint":true},"inputSchema":{"type":"object","additionalProperties":false,"properties":{
+            "query":{"type":"string","maxLength":256},"name":{"type":"string"},"offset":{"type":"integer","minimum":0,"maximum":1000000},"limit":{"type":"integer","minimum":1,"maximum":32}}}},
+        {"name":"code_execute","description":"Run a bounded vbuilder program. Example: const s=vb.scene_state({path:input.path}); return {parts:len(s.parts),sha:s.sha256}; Use double-quoted strings, const/var, for x in array, if/else, return, len, has, keys, contains, range, push(array,value) returning a new array, string, assert, vb.search and vb.describe. At most 32 method calls. Return a small result. One vb.patch can be staged. Inspect preview then repeat unchanged with commit equal to commit_token to save.",
+        "annotations":{"readOnlyHint":false,"openWorldHint":false},"inputSchema":{"type":"object","additionalProperties":false,"required":["code"],"properties":{
+            "code":{"type":"string","minLength":1,"maxLength":65536},"input":{"type":"object"},"commit":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}
+    ]"#);
+}
+
+fn failure(code:string,why:string) -> json {
+    const doc=Json.Parse(r#"{"schema":"vbuilder.code.execute/1","ok":false,"committed":false}"#);
+    Json.Set(doc,"code",Json.FromString(code));
+    var text=why; if (text.Len()>1024) { text=text.Substr(0,1024)+"…"; }
+    Json.Set(doc,"error",Json.FromString(text)); return doc;
+}
+
+fn where_at(doc:json,src:string,pos:int32) {
+    const lines=src.Substr(0,pos).Split("\n");
+    var col=1;
+    if (lines.Len()>0) { col+=lines.Get(lines.Len()-1).Len(); }
+    Json.Set(doc,"position",J.idx(pos)); Json.Set(doc,"line",J.idx(lines.Len()));
+    Json.Set(doc,"column",J.idx(col));
+}
+
+fn token_for(code:string,input:json,host:Host.Host) -> string {
+    const intent=Json.Array();
+    Json.Push(intent,Json.FromString("vbuilder.code.commit/1"));
+    Json.Push(intent,Json.FromString(host.draft.path));
+    Json.Push(intent,Json.FromString(Crypto.Sha256(code)));
+    Json.Push(intent,Json.FromString(Crypto.Sha256(Json.Stringify(input))));
+    Json.Push(intent,Json.FromString(Crypto.Sha256(host.draft.request)));
+    Json.Push(intent,host.preview);
+    return Crypto.Sha256(Json.Stringify(intent)).ToLower();
+}
+
+// Validate the entire result before crossing the single write barrier.
+pub fn execute(req:json) -> json {
+    const why=J.fields(req,"code input commit");
+    if (why!="") { return failure("E_USAGE",why); }
+    const code=J.text(req,"code");
+    if (code.Len()>65536 || code.Trim()=="") { return failure("E_USAGE","Expected 1..65536 code characters"); }
+    const commit=J.text(req,"commit");
+    if (Json.Has(req,"commit") && commit.Len()!=64) { return failure("E_USAGE","Expected commit_token from a preview"); }
+    var input=Json.Object();
+    if (Json.Has(req,"input")) { input=Json.Get(req,"input"); }
+    if (Json.Type(input)!="object") { return failure("E_USAGE","Expected input object"); }
+    const program=Syntax.parse(code);
+    const host=Host.create(true);
+    const run=VM.run(program,input,host);
+    if (run.error!="") {
+        var kind="E_CODE_RUNTIME";
+        if (program.error!="") { kind="E_CODE_SYNTAX"; }
+        else if (host.error!="") { kind="E_CODE_TOOL"; }
+        if (host.error.StartsWith("E_CONFLICT")) { kind="E_CONFLICT"; }
+        const error=failure(kind,run.error);
+        where_at(error,code,run.pos);
+        Json.Set(error,"steps",J.idx(run.steps)); Json.Set(error,"calls",J.idx(host.calls)); return error;
+    }
+    if (!Capacity.text_fits(Json.Stringify(run.value),1048576)) {
+        return failure("E_CODE_SIZE","Return a summary or page the data. Result exceeds 1 MiB.");
+    }
+    const doc=Json.Parse(r#"{"schema":"vbuilder.code.execute/1","ok":true,"committed":false}"#);
+    Json.Set(doc,"result",run.value);
+    Json.Set(doc,"steps",J.idx(run.steps)); Json.Set(doc,"calls",J.idx(host.calls));
+    if (host.draft.pending) {
+        const token=token_for(code,input,host);
+        if (commit=="") {
+            Json.Set(doc,"preview",host.preview); Json.Set(doc,"commit_token",Json.FromString(token));
+        } else {
+            if (commit!=token) { return failure("E_CONFLICT","Program, input or staged patch differs from preview"); }
+            const saved=host.draft.commit();
+            if (host.draft.error!="") { return failure("E_COMMIT",host.draft.error); }
+            Json.Set(doc,"committed",Json.FromBool(true)); Json.Set(doc,"receipt",saved);
+        }
+    } else if (commit!="") { return failure("E_CONFLICT","The program did not stage a patch"); }
+    return doc;
+}
+
+pub fn call(name:string,args:json) -> json {
+    if (name=="code_search") { return Catalog.search(Catalog.methods(),args); }
+    if (name=="code_execute") { return execute(args); }
+    return failure("E_USAGE","Expected code_search or code_execute");
+}
+
+fn read_text(path:string,limit:int32) -> string {
+    if (path=="" || path.StartsWith("-")) { return ""; }
+    const raw=Files.bounded_bytes(path,1,limit);
+    if (raw.Len()==0 || !Utf8.valid(raw)) { return ""; }
+    return raw.AsString();
+}
+
+fn positive_digits(s:string) -> int32 {
+    const b=s.AsBytes();
+    if (b.Len()==0 || b.Len()>7) { return -1; }
+    var n=0;
+    for i in 0..b.Len() {
+        if (b[i]<48 || b[i]>57) { return -1; }
+        n=n*10+(b[i] as int32)-48;
+    }
+    return n;
+}
+
+pub fn cli(args:List<string>) -> json {
+    if (args.Len()<1 || (args.Get(0)!="search" && args.Get(0)!="execute")) {
+        return failure("E_USAGE","code search [QUERY] [--name TOOL] or code execute FILE|--code TEXT [--input JSON|--input-file FILE] [--commit TOKEN]");
+    }
+    const find=args.Get(0)=="search";
+    const req=Json.Object();
+    var i=1;
+    while (i<args.Len()) {
+        const arg=args.Get(i); i+=1;
+        if (arg=="--json") { continue; }
+        var key=""; var data="";
+        if (!arg.StartsWith("-")) {
+            if (find) { key="query"; data=arg; }
+            else {
+                key="code"; data=read_text(arg,262144);
+                if (data=="") { return failure("E_READ","Cannot read UTF-8 code "+arg); }
+            }
+        } else {
+            if (i>=args.Len()) { return failure("E_USAGE","Missing value for "+arg); }
+            data=args.Get(i); i+=1;
+            if (find && (arg=="--name" || arg=="--offset" || arg=="--limit")) { key=arg.Substr(2,arg.Len()-2); }
+            else if (!find && (arg=="--input" || arg=="--commit" || arg=="--code")) { key=arg.Substr(2,arg.Len()-2); }
+            else if (!find && arg=="--input-file") {
+                key="input"; data=read_text(data,8388608);
+                if (data=="") { return failure("E_READ","Cannot read UTF-8 input file"); }
+            } else { return failure("E_USAGE","Unknown option "+arg); }
+        }
+        if (Json.Has(req,key)) { return failure("E_USAGE","Duplicate argument "+key); }
+        if (key=="input") {
+            if (!J.object(data)) { return failure("E_USAGE","Expected valid JSON input object"); }
+            Json.Set(req,key,Json.Parse(data));
+        } else if (key=="offset" || key=="limit") {
+            Json.Set(req,key,J.idx(positive_digits(data)));
+        } else { Json.Set(req,key,Json.FromString(data)); }
+    }
+    return call("code_"+args.Get(0),req);
+}

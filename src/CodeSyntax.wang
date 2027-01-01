@@ -1,0 +1,340 @@
+import "JsonGuard.wang" as Guard;
+
+// Flat syntax tree for Code Mode. References are local node indices, never
+// borrowed child objects. Source positions count Unicode scalars from zero.
+pub class Node {
+    kind:string; text:string; pos:int32; children:List<int32>;
+}
+
+pub class Program {
+    nodes:List<Node>; root:int32; error:string; pos:int32;
+}
+
+fn digit(c:int32) -> bool { return c>=48 && c<=57; }
+fn letter(c:int32) -> bool { return c==95 || (c>=65 && c<=90) || (c>=97 && c<=122); }
+
+fn keyword(s:string) -> bool {
+    return s=="true" || s=="false" || s=="null" || s=="const" || s=="var" || s=="let"
+        || s=="if" || s=="else" || s=="for" || s=="in" || s=="of" || s=="return"
+        || s=="while" || s=="do" || s=="switch" || s=="function" || s=="fn" || s=="new"
+        || s=="class" || s=="import" || s=="export" || s=="await" || s=="async"
+        || s=="break" || s=="continue" || s=="try" || s=="throw";
+}
+
+fn precedence(op:string) -> int32 {
+    if (op=="||") { return 1; }
+    if (op=="&&") { return 2; }
+    if (op=="==" || op=="!=") { return 3; }
+    if (op=="<" || op==">" || op=="<=" || op==">=") { return 4; }
+    if (op=="+" || op=="-") { return 5; }
+    if (op=="*" || op=="/" || op=="%") { return 6; }
+    return 0;
+}
+
+class Parser {
+    data:bytes; i:int32; scalar:int32;
+    token:string; kind:string; pos:int32; newline:bool;
+    nodes:List<Node>; heights:List<int32>; error:string; at:int32;
+
+    fn fail(reason:string,where:int32) -> int32 {
+        if (self.error=="") { self.error=reason; self.at=where; }
+        return -1;
+    }
+
+    fn peek() -> int32 {
+        if (self.i>=self.data.Len()) { return -1; }
+        return self.data[self.i] as int32;
+    }
+    fn step() {
+        const c=self.peek();
+        if (c<0) { return; }
+        if (c<128 || c>=192) { self.scalar+=1; }
+        self.i+=1;
+    }
+    fn digits() {
+        while (digit(self.peek())) { self.step(); }
+    }
+
+    // Keep only one token. No slicing by scalar index into the entire source
+    // on each step, even after a non-ASCII string or comment.
+    fn advance() {
+        if (self.error!="") { return; }
+        self.newline=false;
+        while (true) {
+            const w=self.peek();
+            if (w==13 || w==10) { self.newline=true; self.step(); }
+            else if (w==32 || w==9) { self.step(); }
+            else if (w==47 && self.i+1<self.data.Len() && self.data[self.i+1]==47) {
+                while (self.peek()>=0 && self.peek()!=10 && self.peek()!=13) { self.step(); }
+            } else { break; }
+        }
+        self.pos=self.scalar;
+        const start=self.i; const c=self.peek();
+        if (c<0) { self.token=""; self.kind="eof"; return; }
+        self.step();
+        if (letter(c)) {
+            self.kind="id";
+            while (letter(self.peek()) || digit(self.peek())) { self.step(); }
+        } else if (digit(c)) {
+            self.kind="number"; self.digits();
+            if (self.peek()==46) { self.step(); self.digits(); }
+            if (self.peek()==69 || self.peek()==101) {
+                self.step();
+                if (self.peek()==43 || self.peek()==45) { self.step(); }
+                self.digits();
+            }
+            if (letter(self.peek()) || self.peek()==46) { self.fail("Invalid number",self.pos); return; }
+        } else if (c==34) {
+            self.kind="string";
+            while (self.peek()!=34) {
+                if (self.peek()<32) { self.fail("Unterminated string or control character",self.scalar); return; }
+                if (self.peek()==92) { self.step(); }
+                self.step();
+            }
+            self.step();
+        } else {
+            self.kind="sign";
+            const b=self.peek();
+            if ((b==61 && (c==33 || c==60 || c==61 || c==62)) || (c==b && (c==38 || c==124))) {
+                self.step();
+            } else if (c>=128 || !r#"()[]{}.,:;+-*/%!<>="#.Contains(self.data.Slice(start,self.i).AsString())) {
+                self.fail("Unexpected character",self.pos); return;
+            }
+        }
+        self.token=self.data.Slice(start,self.i).AsString();
+        // Native Json.Parse requires valid, representable literals, including
+        // paired Unicode surrogates. Validate before decoding even object keys.
+        if ((self.kind=="string" || self.kind=="number") && !Guard.valid(self.token)) {
+            self.fail("Invalid JSON "+self.kind,self.pos);
+        }
+    }
+
+    fn eat(s:string) -> bool {
+        if (self.error!="" || self.token!=s) { return false; }
+        self.advance(); return true;
+    }
+    fn need(s:string) {
+        if (!self.eat(s)) { self.fail("Expected '"+s+"'",self.pos); }
+    }
+
+    fn node(kind:string,text:string,pos:int32) -> int32 {
+        if (self.error!="") { return -1; }
+        const id=self.nodes.Len();
+        if (id>=8192) { return self.fail("Code exceeds 8192 nodes",pos); }
+        self.nodes.Push(new Node {kind:kind,text:text,pos:pos,children:List.New()});
+        self.heights.Push(1);
+        return id;
+    }
+    // Checking parser recursion alone misses long, left-associative expressions
+    // and field chains. Account for the final tree height as each edge is added.
+    fn link(parent:int32,child:int32) {
+        if (self.error!="") { return; }
+        const height=self.heights.Get(child)+1;
+        if (height>48) { self.fail("Code exceeds depth 48",self.nodes.Get(parent).pos); return; }
+        if (height>self.heights.Get(parent)) { self.heights.Set(parent,height); }
+        self.nodes.Get(parent).children.Push(child);
+    }
+
+    fn items(id:int32,close:string,depth:int32) {
+        if (self.eat(close)) { return; }
+        while (self.error=="") {
+            const child=self.expression(depth+1,1); self.link(id,child);
+            if (self.eat(close)) { return; }
+            self.need(",");
+            if (self.eat(close)) { return; }
+        }
+    }
+
+    fn dictionary(depth:int32) -> int32 {
+        const obj=self.node("object","",self.pos);
+        self.advance();
+        if (self.eat(r#"}"#)) { return obj; }
+        const seen:Map<string,bool> = Map.New();
+        while (self.error=="") {
+            const pos=self.pos;
+            var key=self.token;
+            if (self.kind=="string") { key=Json.AsString(Json.Parse(self.token)); }
+            else if (self.kind!="id") { return self.fail("Expected an object key",pos); }
+            if (seen.Has(key)) { return self.fail("Duplicate object key",pos); }
+            seen.Set(key,true);
+            self.advance(); self.need(":");
+            const pair=self.node("pair",key,pos);
+            const value=self.expression(depth+2,1);
+            self.link(pair,value); self.link(obj,pair);
+            if (self.eat(r#"}"#)) { break; }
+            self.need(",");
+            if (self.eat(r#"}"#)) { break; }
+        }
+        return obj;
+    }
+
+    // Calls have static names. An index, call result or computed expression
+    // cannot be used to construct a dynamic dispatch target.
+    fn identifier(depth:int32) -> int32 {
+        const pos=self.pos;
+        if (keyword(self.token)) { return self.fail("Unexpected keyword",pos); }
+        const path:List<string> = List.New(); const offsets:List<int32> = List.New();
+        path.Push(self.token); offsets.Push(pos); self.advance();
+        while (self.eat(".")) {
+            if (self.kind!="id") { return self.fail("Expected a field name",self.pos); }
+            if (path.Len()>=48) { return self.fail("Code exceeds depth 48",self.pos); }
+            path.Push(self.token); offsets.Push(self.pos); self.advance();
+        }
+        if (self.eat("(")) {
+            const call=self.node("call",path.Join("."),pos);
+            self.items(call,")",depth); return call;
+        }
+        var id=self.node("name",path.Get(0),pos);
+        for k in 1..path.Len() {
+            const next=self.node("get",path.Get(k),offsets.Get(k));
+            self.link(next,id); id=next;
+        }
+        return id;
+    }
+
+    fn atom(depth:int32) -> int32 {
+        const pos=self.pos; const s=self.token;
+        if (self.kind=="string" || self.kind=="number" || s=="true" || s=="false" || s=="null") {
+            self.advance(); return self.node("literal",s,pos);
+        }
+        if (self.kind=="id") { return self.identifier(depth); }
+        if (self.eat("(")) {
+            const id=self.expression(depth+1,1);
+            self.need(")"); return id;
+        }
+        if (self.eat("[")) {
+            const id=self.node("array","",pos);
+            self.items(id,"]",depth); return id;
+        }
+        if (s==r#"{"#) { return self.dictionary(depth); }
+        return self.fail("Expected an expression",pos);
+    }
+
+    fn expression(depth:int32,minimum:int32) -> int32 {
+        if (self.error!="") { return -1; }
+        if (depth>48) { return self.fail("Code exceeds depth 48",self.pos); }
+        var left= -1;
+        if (self.token=="-" || self.token=="!" || self.token=="+") {
+            left=self.node("unary",self.token,self.pos); self.advance();
+            const arg=self.expression(depth+1,7); self.link(left,arg);
+        } else {
+            left=self.atom(depth);
+            while (self.error=="") {
+                if (self.token=="[") {
+                    const id=self.node("index","",self.pos); self.advance();
+                    const key=self.expression(depth+1,1); self.need("]");
+                    self.link(id,left); self.link(id,key); left=id;
+                } else if (self.eat(".")) {
+                    if (self.kind!="id") { return self.fail("Expected a field name",self.pos); }
+                    const id=self.node("get",self.token,self.pos); self.advance();
+                    self.link(id,left); left=id;
+                } else { break; }
+            }
+        }
+        while (self.error=="") {
+            const p=precedence(self.token);
+            if (p<minimum) { break; }
+            const id=self.node("binary",self.token,self.pos); self.advance();
+            const right=self.expression(depth+1,p+1);
+            self.link(id,left); self.link(id,right); left=id;
+        }
+        return left;
+    }
+
+    fn binding() -> string {
+        const name=self.token;
+        if (self.kind!="id" || keyword(name)) { self.fail("Expected a variable name",self.pos); return ""; }
+        self.advance(); return name;
+    }
+
+    fn branch(depth:int32) -> int32 {
+        const id=self.node("if","",self.pos); self.advance();
+        const cond=self.expression(depth+1,1);
+        const yes=self.block(depth+1);
+        self.link(id,cond); self.link(id,yes);
+        if (self.eat("else")) {
+            if (self.token=="if") {
+                if (depth+2>48) { return self.fail("Code exceeds depth 48",self.pos); }
+                const box=self.node("block","",self.pos);
+                const other=self.branch(depth+2);
+                self.link(box,other); self.link(id,box);
+            } else {
+                const no=self.block(depth+1); self.link(id,no);
+            }
+        }
+        return id;
+    }
+
+    fn loop_stmt(depth:int32) -> int32 {
+        const pos=self.pos; self.advance();
+        const wrapped=self.eat("(");
+        if (wrapped && (self.token=="const" || self.token=="let" || self.token=="var")) { self.advance(); }
+        const name=self.binding();
+        if (!wrapped || !self.eat("of")) { self.need("in"); }
+        const id=self.node("for",name,pos);
+        const seq=self.expression(depth+1,1);
+        if (wrapped) { self.need(")"); }
+        const body=self.block(depth+1);
+        self.link(id,seq); self.link(id,body);
+        return id;
+    }
+
+    fn statement(depth:int32) -> int32 {
+        const pos=self.pos; var op=self.token;
+        if (op=="if") { return self.branch(depth); }
+        if (op=="for") { return self.loop_stmt(depth); }
+        var id= -1;
+        if (op=="const" || op=="var" || op=="let") {
+            if (op=="let") { op="var"; }
+            self.advance(); const name=self.binding(); self.need("=");
+            id=self.node(op,name,pos);
+        } else if (op=="return") {
+            self.advance(); id=self.node(op,"",pos);
+        } else {
+            const lhs=self.expression(depth+1,1);
+            if (self.error!="") { return -1; }
+            if (self.eat("=")) {
+                const target=self.nodes.Get(lhs);
+                if (target.kind!="name" || target.pos!=pos) { return self.fail("Expected a variable assignment",pos); }
+                target.kind="assign"; id=lhs;
+            } else {
+                id=self.node("expr","",pos); self.link(id,lhs);
+            }
+        }
+        if (self.error!="" || id<0) { return -1; }
+        if (self.nodes.Get(id).kind!="expr") {
+            const rhs=self.expression(depth+1,1); self.link(id,rhs);
+        }
+        if (!self.eat(";") && !self.newline && self.token!="" && self.token!=r#"}"#) {
+            return self.fail("Expected a statement separator",self.pos);
+        }
+        return id;
+    }
+
+    fn block(depth:int32) -> int32 {
+        if (self.error!="") { return -1; }
+        if (depth>48) { return self.fail("Code exceeds depth 48",self.pos); }
+        const id=self.node("block","",self.pos);
+        if (depth>1) { self.need(r#"{"#); }
+        while (self.error=="" && self.token!="" && self.token!=r#"}"#) {
+            if (self.eat(";")) { continue; }
+            const child=self.statement(depth+1); self.link(id,child);
+        }
+        if (depth>1) { self.need(r#"}"#); }
+        else if (self.token!="") { self.fail("Unexpected '}'",self.pos); }
+        return id;
+    }
+}
+
+pub fn parse(code:string) -> Program {
+    if (code.Len()>65536) {
+        return new Program {nodes:List.New(),root: -1,error:"Code exceeds 65536 characters",pos:65536};
+    }
+    const p=new Parser {data:code.AsBytes(),i:0,scalar:0,token:"",kind:"",pos:0,newline:false,
+        nodes:List.New(),heights:List.New(),error:"",at:0};
+    p.advance();
+    const top=p.block(1);
+    if (p.error=="" && p.nodes.Get(top).children.Len()==0) { p.fail("Expected a statement",p.pos); }
+    if (p.error!="") { return new Program {nodes:List.New(),root: -1,error:p.error,pos:p.at}; }
+    return new Program {nodes:p.nodes,root:top,error:"",pos:0};
+}

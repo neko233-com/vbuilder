@@ -1,5 +1,92 @@
 # Agent-first asset repair
 
+## Code Mode
+
+Start `vbuilder-cli mcp --code-mode` for two tools, `code_search` and `code_execute`. Ordinary `mcp` exposes both alongside the existing tools. Use Code Mode to keep intermediate scene data, animation curves and selection logic inside vbuilder. The client receives the value you return and an execution receipt.
+
+### Find a tool and inspect a scene
+
+Send `{"query":"scene"}` to `code_search` for matches in `results`. The default page has up to eight matches. Set `limit` from 1 to 32 and pass `next` back as `offset` when present. For a single argument schema in `method.inputSchema`, send `{"name":"scene_state"}` alone. Inside a program, use `vb.search({query:"scene"})` and `vb.describe({name:"scene_state"})`. Each `vb.*` call takes one object.
+
+From the repository root, try the same operations in PowerShell.
+
+```powershell
+$vb = "./build/bin/vbuilder-cli"
+& $vb code search scene --json
+& $vb code search --name scene_state --json
+$read = 'const s = vb.scene_state({path:input.path}); return {parts:len(s.parts), sha:s.sha256};'
+& $vb code execute --code $read --input '{"path":"examples/bracket.vbuilder"}' --json
+```
+
+The bracket has one part. To repeat this check over several files in one request, pass the following arguments to `code_execute`.
+
+```json
+{
+  "code": "var rows = []; for path in input.files { const s = vb.scene_state({path:path}); rows = push(rows,{path:path,parts:len(s.parts),sha:s.sha256}); } return rows;",
+  "input": {"files":["examples/bracket.vbuilder","examples/hero_champion.vbuilder"]}
+}
+```
+
+For animation, `vb.motion_compose({project:input.project,list:true})` returns the resolved `clips`. Preview an inline [performance](spec.md#project-actions-and-layered-performances) with `vb.motion_compose({project:input.project,recipe:input.recipe})`. Omit `out`. Return the track and key counts if the client only needs to decide whether to bake.
+
+The [Wanxi program](../examples/code/wanxi.vbcode) filters expressions and checks that each layer uses a project clip. It returns counts and a digest of the baked curves. Build [Wanxi](../examples/characters/wanxi/README.md) and set `$out` to its output directory. The program shares one loaded rig and action library across both calls. A change to the source project or library between calls invalidates that snapshot.
+
+```powershell
+$options = @{
+    project = "$out/patrol.vproject"
+    recipe = Get-Content "$out/patrol.performance.json" -Raw | ConvertFrom-Json
+}
+$options | ConvertTo-Json -Depth 32 -Compress | Set-Content build/wanxi-input.json -Encoding utf8NoBOM
+& $vb code execute examples/code/wanxi.vbcode --input-file build/wanxi-input.json --json
+& ./scripts/test-code-mode.ps1 -Character $out
+```
+
+### Preview and commit one source edit
+
+Use a new copy for this exercise. The example reads the file digest and stages a change to the bracket width. The assertion checks the saved parameter before any edit.
+
+```powershell
+$dest = "build/bracket-$([guid]::NewGuid().ToString('N')).vbuilder"
+New-Item -ItemType Directory -Path build -Force | Out-Null
+Copy-Item examples/bracket.vbuilder $dest
+$data = @{path=$dest} | ConvertTo-Json -Compress
+$edit = @'
+const s = vb.scene_state({path:input.path});
+assert(s.let_vars.w == "60", "Unexpected width");
+return vb.patch({
+  path:input.path,
+  base_sha256:s.sha256,
+  edits:[{op:"set_let", name:"w", value:"64"}]
+});
+'@
+$plan = & $vb code execute --code $edit --input $data --json | ConvertFrom-Json
+$plan.preview
+```
+
+Check the target and the before and after digests in `preview`. To apply that exact preview, repeat the request with its `commit_token` in the MCP `commit` field or the CLI `--commit` option.
+
+```powershell
+& $vb code execute --code $edit --input $data --commit $plan.commit_token --json
+& $vb verify $dest --json
+```
+
+Check the top-level `committed` flag and `receipt.rev` for the new revision. The program's own `result` still describes its staged operation. A program can stage at most one `vb.patch` with several edits to one existing regular `.vbuilder` file. Linked paths are rejected. The program must finish successfully before the host can write. The host checks the preview and compares the saved source digest again at commit. If the source changes, read the current file and review a fresh preview. This workflow operates on saved files. Unsaved editor changes remain outside the preview.
+
+### Program rules
+
+The Wang interpreter exposes JSON data, a read-only `input` binding and the methods in the Code Mode catalog. Use double quotes for strings. Object keys can be identifiers. Separate statements with a newline or a semicolon. Use `const` for fixed bindings, `var` or `let` for assignment, `for item in items` for iteration, `if` and `else` for branches, and an explicit `return`. Expressions support field and index access, arithmetic, comparisons and short-circuit logic.
+
+Use `len(value)`, `keys(object)`, `contains(collection,item)` and `string(value)` to inspect data. Assign the new array returned by `push(array,item)`. Use `range(start,end)` for integers up to but excluding `end`. The start defaults to zero with `range(end)`. Test optional fields with `has(object,key)` before reading them. Use `assert(condition,message)` to stop on unexpected data.
+
+| Per program | Budget |
+|---|---|
+| Source | 65,536 characters, 8,192 syntax nodes, depth 48 |
+| Execution | 32 tool calls, 50,000 evaluation steps, 4,096 loop iterations across all loops |
+| Intermediate JSON | 8 MiB per value, depth 48, 64 MiB cumulative processing budget |
+| Returned value | 1 MiB |
+
+Filter early and page long inventories. Programs have no shell, arbitrary native Wang evaluation or direct file API. The allowed tools can access local files under the server account. Run the server with appropriate filesystem permissions. `vb.agent` retains the MCP inspection and dry-run rules.
+
 ## Multiresolution sculpting
 
 Use an unbound explicit part and a dedicated `vbuilder.agent-edit/1` plan containing only `mesh.multires` operations. The following `ops` adds a fine stroke and returns to the original cage.

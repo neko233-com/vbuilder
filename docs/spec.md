@@ -1,5 +1,7 @@
 # vbuilder-pipe Specification
 
+[Code Mode](agent.md#code-mode) runs in the Agent host. `code_search` accepts `query`, `offset` and `limit` for search or `name` alone for schema lookup. Its report uses `vbuilder.code.search/1`. `code_execute` takes a program string in `code`, an optional JSON object in `input` and an optional `commit` token. A successful `vbuilder.code.execute/1` report contains the returned `result`, `steps`, `calls` and `committed`. `vb.scene_state` includes the source `sha256`. A staged `vb.patch` requires `path`, `base_sha256` and `edits`. Inspect `preview` before sending its `commit_token` as `commit`. A successful write sets `committed` to true and adds a `receipt`.
+
 The host action [agent pdf](cli.md#pdf-references) returns reference data. It introduces no file reads, execution or grammar changes in a scene.
 
 [`anim lip-sync`](lipsync.md) emits a separate `vbuilder.timeline/1` document. Its `vbuilder.lip-sync/1` CLI receipt reports `out`, `offset_frames`, `fps` and `frames`. The model grammar is unchanged.

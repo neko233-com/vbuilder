@@ -1,0 +1,195 @@
+// Isolate every registry, source lock and journal under build/.
+import "../src/CodePatch.wang" as Change;
+import "../src/EditJson.wang" as J;
+import "../src/FsUtil.wang" as Files;
+import "../src/Session.wang" as Session;
+fn main() {}
+
+fn directory(label:string) -> string {
+    return "build/code-patch/"+label+"-"+ToString(Time.NowMs());
+}
+
+fn source(root:string) -> string {
+    const p=root+"/model/part.vbuilder";
+    Files.write_text(p,"let w = 2\npart \"护腕\" = box(w,3,4)\ncheck min_volume=1\n");
+    return p;
+}
+
+fn request(p:string) -> json {
+    const doc=Json.Parse(r#"{"actor":"code-test","edits":[{"op":"set_let","name":"w","value":"4"},{"op":"insert_stage","part":"护腕","index":1,"stage":"translate(dx=2)"}]}"#);
+    Json.Set(doc,"path",Json.FromString(p));
+    Json.Set(doc,"base_sha256",Json.FromString(Crypto.Sha256(Files.read_text(p))));
+    return doc;
+}
+
+fn draft(root:string) -> Change.Draft {
+    const d=Change.create();
+    d.root=root;
+    return d;
+}
+
+@Test fn preview_is_read_only_and_publishing_uses_one_frozen_request() {
+    const root=directory("publish");
+    const p=source(root); const before=Files.read_text(p);
+    const req=request(p);
+    const d=draft(root);
+    const plan=d.stage(req);
+    if (d.error!="") { Io.Println(d.error); }
+    Assert(d.pending && d.error=="" && J.flag(plan,"dry_run") && J.flag(plan,"ok"));
+    Assert(J.get_int(plan,"ops",0)==2 && J.get_int(plan,"parts",0)==1);
+    Assert(!Files.exists(root+"/.vbuilder") && !Files.exists(root+"/model/.vbuilder"));
+    Assert(Files.read_text(p)==before && J.text(plan,"base_sha256")==Crypto.Sha256(before));
+    const wanted=J.text(plan,"after_sha256");
+    Json.Set(req,"edits[0].value",Json.FromString("999"));
+    Json.Set(plan,"actor",Json.FromString("changed"));
+    const report=d.commit();
+    if (d.error!="") { Io.Println(d.error); }
+    Assert(d.error=="" && !d.pending && J.flag(report,"ok") && !J.flag(report,"dry_run"));
+    Assert(J.get_int(report,"rev",0)==2 && J.text(report,"actor")=="code-test");
+    const after=Files.read_text(p);
+    Assert(after.Contains("w = 4") && after.Contains("|> translate(dx=2)"));
+    Assert(Crypto.Sha256(after)==wanted && J.text(report,"after_sha256")==wanted);
+    Assert(!Json.Has(report,"diff") && !Json.Has(report,"changes"));
+    d.commit();
+    Assert(d.error.StartsWith("E_PATCH_STATE") && Files.read_text(p)==after);
+    const journal=Session.read_journal(root,10);
+    Assert(journal.Len()==1 && J.text(journal.Get(0),"sha256")==wanted);
+    Assert(J.text(journal.Get(0),"source")=="patch" && J.text(journal.Get(0),"actor")=="code-test");
+}
+
+@Test fn external_save_between_preview_and_commit_wins() {
+    const root=directory("conflict"); const p=source(root);
+    const d=draft(root);
+    const old=Session.sync_session(root,p);
+    Assert(old.ok && old.rev==1);
+    d.stage(request(p)); Assert(d.pending);
+    const user="part \"人工作品\" = box(4,5,6)\n";
+    Files.write_text(p,user);
+    d.commit();
+    Assert(!d.pending && d.error.StartsWith("E_CONFLICT"));
+    Assert(Files.read_text(p)==user);
+    const status=Session.sync_session(root,p);
+    Assert(status.rev==2 && status.actor=="external");
+    const log=Session.read_journal(root,10);
+    Assert(log.Len()==1 && J.text(log.Get(0),"source")=="external");
+}
+
+@Test fn busy_writer_and_duplicate_stages_never_commit() {
+    const root=directory("busy"); const p=source(root);
+    const before=Files.read_text(p); const req=request(p);
+    const d=draft(root); d.stage(req); Assert(d.pending);
+    d.stage(req); Assert(!d.pending && d.error.StartsWith("E_PATCH_STATE"));
+    d.commit(); Assert(Files.read_text(p)==before && !Files.exists(root+"/.vbuilder"));
+    const active=draft(root); active.stage(req); Assert(active.pending);
+    const lock=Session.lock_source(p);
+    Assert(lock>=0);
+    active.commit();
+    Files.unlock(lock);
+    Assert(active.error.StartsWith("E_BUSY") && !active.pending);
+    active.commit();
+    Assert(active.error.StartsWith("E_PATCH_STATE") && Files.read_text(p)==before);
+    Assert(Session.read_journal(root,1).Len()==0);
+}
+
+fn rejected(root:string,req:json,code:string) {
+    const d=draft(root);
+    d.stage(req);
+    if (d.pending || !d.error.StartsWith(code)) { Io.Println(Json.Stringify(req)+" "+d.error); }
+    Assert(!d.pending && d.error.StartsWith(code));
+    d.commit();
+    Assert(d.error.StartsWith("E_PATCH_STATE"));
+}
+
+@Test fn missing_digest_invalid_source_and_unknown_fields_are_blocked() {
+    const root=directory("bad"); const p=source(root);
+    const req=request(p); const old=Files.read_text(p);
+    for hash in ["","abc","x"+Crypto.Sha256("bad").Substr(1,63)] {
+        Json.Set(req,"base_sha256",Json.FromString(hash));
+        rejected(root,req,"E_PATCH_FORMAT");
+    }
+    Json.Set(req,"base_sha256",Json.FromString(Crypto.Sha256("old")));
+    rejected(root,req,"E_CONFLICT");
+    const option=request(p);
+    Json.Set(option,"dry_run",Json.FromBool(false));
+    rejected(root,option,"E_PATCH_FORMAT");
+    const invalid=request(p);
+    Json.Set(invalid,"actor",Json.FromString("a\nb")); rejected(root,invalid,"E_PATCH_FORMAT");
+    for path in [root+"/missing.vbuilder",root+"/model",root+"/model/../model/part.vbuilder",p+"/new.vbuilder"] {
+        Json.Set(req,"path",Json.FromString(path));
+        rejected(root,req,"E_PATCH_PATH");
+    }
+    const alias=root+"/model/part.vb";
+    Files.write_text(alias,old);
+    rejected(root,request(alias),"E_PATCH_PATH");
+    Assert(Files.read_text(p)==old && Files.read_text(alias)==old && !Files.exists(root+"/.vbuilder"));
+}
+
+@Test fn invalid_locators_noops_and_invalid_scenes_never_publish() {
+    const root=directory("invalid"); const p=source(root);
+    const req=request(p); const before=Files.read_text(p);
+    for item in [r#"[]"#,r#"[{}]"#,r#"[{"op":"delete_lines","start":1}]"#,
+        r#"[{"op":"set_let","name":"w","value":"3","unknown":true}]"#,
+        r#"[{"op":"set_let","name":"w","value":4}]"#,
+        r#"[{"op":"insert_stage","index":1.5,"part":"护腕","stage":"center()"}]"#,
+        r#"[{"op":"set_check","index":4294967296,"expr":"check min_volume=0"}]"#,
+        r#"[{"op":"set_check","index":0,"expr":"let x = 3"}]"#] {
+        Json.Set(req,"edits",Json.Parse(item));
+        rejected(root,req,"E_PATCH_FORMAT");
+    }
+    Json.Set(req,"edits",Json.Parse(r#"[{"op":"set_let","name":"w","value":"2"}]"#));
+    rejected(root,req,"E_UNCHANGED");
+    Json.Set(req,"edits",Json.Parse(r#"[{"op":"set_let","name":"w","value":"4","anchor":"bogus"}]"#));
+    rejected(root,req,"E_PATCH_ANCHOR");
+    for item in [r#"[{"op":"set_let","name":"w","value":"("}]"#,
+        r#"[{"op":"set_let","name":"w","value":"missing"}]"#,
+        r#"[{"op":"set_let","name":"w","value":"-1"}]"#,
+        r#"[{"op":"insert_check","expr":"check min_volume=1000"}]"#] {
+        Json.Set(req,"edits",Json.Parse(item));
+        rejected(root,req,"E_PATCH_SCENE");
+    }
+    Assert(Files.read_text(p)==before && !Files.exists(root+"/.vbuilder") && !Files.exists(root+"/model/.vbuilder"));
+}
+
+@Test fn corrupted_session_does_not_replace_the_source() {
+    const root=directory("registry"); const p=source(root);
+    const before=Files.read_text(p);
+    const d=draft(root);
+    d.stage(request(p)); Assert(d.pending);
+    Files.write_text(root+"/.vbuilder/session.json",r#"{"#);
+    d.commit();
+    Assert(d.error.StartsWith("E_PATCH_PATH") && Files.read_text(p)==before);
+    Assert(Files.read_text(root+"/.vbuilder/session.json")==r#"{"#);
+    const broken=Json.Object();
+    Json.Set(broken,"sessions."+Files.abs_path(p)+".rev",Json.FromString("bad"));
+    Files.write_text(root+"/.vbuilder/session.json",Json.Stringify(broken));
+    const again=draft(root);
+    again.stage(request(p)); Assert(again.pending);
+    again.commit();
+    Assert(again.error.StartsWith("E_PATCH_PATH") && Files.read_text(p)==before);
+}
+
+@Test fn staged_semantic_edits_and_line_edits_match_saved_bytes() {
+    const root=directory("combined"); const p=source(root);
+    const req=request(p);
+    const ops=Json.Parse(r#"[
+        {"op":"set_units","units":"cm"},
+        {"op":"insert_part","name":"new","expr":"box(1,2,3)","after":"护腕"},
+        {"op":"remove_part","name":"new"},
+        {"op":"set_part_expr","part":"护腕","expr":"box(w,4,5) |> center()"},
+        {"op":"set_stage","part":"护腕","index":1,"op_name":"translate","args":"dy=2"},
+        {"op":"set_check","index":0,"expr":"check min_volume=2"},
+        {"op":"insert_before","line":2,"text":"// test"},
+        {"op":"insert_after","line":2,"text":"// old"},
+        {"op":"replace_line","line":3,"text":"// revised","anchor":"old"},
+        {"op":"delete_lines","start":2,"end":2}
+    ]"#);
+    Json.Set(req,"edits",ops);
+    const d=draft(root);
+    const plan=d.stage(req);
+    if (d.error!="") { Io.Println(d.error); }
+    Assert(d.pending && J.get_int(plan,"ops",0)==10 && !Json.Has(req,"edits[9].line"));
+    const report=d.commit();
+    const after=Files.read_text(p);
+    Assert(J.flag(report,"ok") && J.text(plan,"after_sha256")==Crypto.Sha256(after));
+    Assert(after.Contains("// revised") && after.Contains("translate(dy=2)") && after.Contains("min_volume=2"));
+}
