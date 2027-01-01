@@ -5,6 +5,8 @@ description: Build, debug and verify parametric 3D models in pure-Wang vbuilder 
 
 # vbuilder skill
 
+For [hair guides](../../docs/cli.md#hair-guides), edit guide points in model units. Keep the part IDs stable and binding directives outside generated blocks. Check a newly generated file in profile and from the rear before replacing an existing character.
+
 For multi-step inspections, start [Code Mode](../../docs/agent.md#code-mode) with `vbuilder-cli mcp --code-mode`. Discover methods using `code_search` and request a schema by `name`. Pass values in `input` to `code_execute` and return only the fields needed for the next decision. For a source edit, use the current `vb.scene_state` digest as `base_sha256` in one `vb.patch`. Review the preview, then repeat the same request with `commit` set to its `commit_token`. Check `committed` before reporting success.
 
 For a large scene use `vb.scene_state({path:input.path,compact:true,query:input.query,limit:32})`. Continue with the returned `next` as `offset` and `sha256` as `expect_sha256`. Verify geometry separately.

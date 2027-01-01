@@ -629,6 +629,18 @@ Start the pure Wang MCP stdio server. It uses JSON-RPC 2.0 with one JSON object 
 
 See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and client configs.
 
+### Hair guides
+
+Generate solid ribbons or filaments with [GenerateHair.wang](../scripts/GenerateHair.wang). Its header includes a complete [guide](spec.md) example. Run these commands at the repository root with a new output name.
+
+```powershell
+$w = & ./scripts/resolve-wang.ps1
+& $w build-bin scripts/GenerateHair.wang --backend native --no-plugins -o build/hair
+& ./build/hair/vbuilder profile.json build/new-hair.vbuilder
+```
+
+Append a template path to regenerate matching blocks between `# @hair_locks GROUP` and `# @end_hair_locks`. Keep binding directives outside these blocks. Each group needs exactly one block. The helper checks the entire candidate scene for unique names, watertightness and positive volume before writing.
+
 ### Code Mode
 
 For large scenes, use `vb.scene_state({path:input.path,compact:true,limit:32})` inside the program. Request another page with `offset` and `expect_sha256`.

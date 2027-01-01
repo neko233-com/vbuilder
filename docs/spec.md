@@ -4,6 +4,8 @@
 
 [Compact Code Mode queries](agent.md#code-mode) on `vb.scene_state` with `compact:true` yield `vbuilder.scene.index/1` with `sha256`, `total`, `matches`, `offset`, `parts` and optional `next`. Each row contains `name`, `line` and `stage_count`. The selector accepts an exact `part` or a substring `query` and optional `offset`, `limit` and `expect_sha256`.
 
+[Hair guides](cli.md#hair-guides) use `vbuilder.hair-guides/1`. The document has a `palette` of named `#RRGGBB` colors and an array of `groups`. Each group has a unique `id`, a `locks` array and an optional common `pivot` or `normal`. Each lock has a unique part `id`, a palette key in `tone`, 2–256 `steps` and at least two `guide` rows of `[x,y,z,half_width]` in model units. For the default `blade`, an optional fifth number rolls that section in degrees. Supply either a scalp `pivot` or a fixed `normal` at lock or group scope. Adjust `arch`, `thickness` and `across` for a curved solid ribbon. For `kind:"filament"`, adjust `aspect`, `roll` and `twist` instead. The resulting scene remains editable without its guide file.
+
 The host action [agent pdf](cli.md#pdf-references) returns reference data. It introduces no file reads, execution or grammar changes in a scene.
 
 [`anim lip-sync`](lipsync.md) emits a separate `vbuilder.timeline/1` document. Its `vbuilder.lip-sync/1` CLI receipt reports `out`, `offset_frames`, `fps` and `frames`. The model grammar is unchanged.
