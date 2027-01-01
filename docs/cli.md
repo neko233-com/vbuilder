@@ -556,6 +556,10 @@ Built-ins are protected. See the [schemas](spec.md#studio-data-contracts),
   Target-native OBJ/STL/PLY differ from eval/convert's author axes. Other exports use RH Y-up meters.
 - GLB and split glTF share positions, normals, optional UV and PBR data. Distribute the .bin in
   `written` beside the .gltf. The BIN basename uses ~HH for unsafe UTF-8 bytes, including ~.
+  For split output, the writer stages both files before publishing the BIN followed by the JSON.
+  These two renames are separate. If publishing the JSON fails, the writer attempts to restore
+  the previous BIN. A remaining `.vbuilder-restore` holds that previous BIN. Check it against the
+  JSON before retrying. A `.vbuilder-pending` file can belong to another export in progress.
 - Static ASCII FBX 7.4, COLLADA 1.4.1 DAE and USDA are **static mesh subsets** with color and
   optional UV. No textures, material node graphs, cameras/lights, constraints, DCC round-trip
   or universal importer compatibility is implied.
