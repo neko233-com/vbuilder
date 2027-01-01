@@ -90,7 +90,7 @@ Place the timeline beside the bound projects or above them in the directory tree
 }
 ```
 
-Each actor selects a zero-based project index with `rig` (default 0). Reuse the same index for multiple instances. Supply 1–64 distinct relative project paths without parent traversal. Each project must have a saved model and matching binding in the same units as its peers. The combined source limit is two million vertices and two million triangles. The viewport applies those limits again to visible instances, plus a 65,535-part limit.
+Each actor selects a zero-based project index with `rig` (default 0). Reuse the same index for multiple instances. Supply 1–64 distinct relative project paths without parent traversal. Each project must have a saved model and matching binding in the same units as its peers. The editor estimates 1 GiB for the combined source geometry and weights and 512 MiB for visible poses and prop batches. An actor reuses its source asset but owns its pose. A budget error identifies the project, actor or prop and lists the estimated and permitted bytes. Decoder scratch space and GPU buffers are additional.
 
 Omit explicit rig arguments. Open a listed project first in Motion. The desktop selects its active or first matching actor. Picking another actor loads its project at the same frame, including its equipment events. Save local edits first. Changes to a referenced project on disk require a reload. Save scene copies and constraint bakes beside the original so relative paths resolve identically.
 

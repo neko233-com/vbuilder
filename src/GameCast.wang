@@ -9,6 +9,67 @@ import "StudioMotion.wang" as Motion;
 import "GameViewport.wang" as Viewport;
 
 import "PaintView.wang" as Paint;
+
+// Rigid skinning consumes positions and matrices only. Reuse each input
+// block across equal runs of copies, keeping a separate drawable mesh and
+// picking range per instance. A single copy borrows the asset for the call.
+class PropBlock {
+    key:string; asset:int32; copies:int32; xyz:List<Core.Mesh>; matrices:List<List<float64>>;
+    fn fill(parts:List<Core.Mesh>) {
+        if (self.copies==1) { return; }
+        for instance in 0..self.copies {
+            for m in parts {
+                const pos=Core.new_mesh("");
+                for v in 0..m.vcount() { pos.add_vert(m.x.Get(v),m.y.Get(v),m.z.Get(v)); }
+                self.xyz.Push(pos);
+            }
+        }
+    }
+    fn transform(slot:int32,source:List<float64>) {
+        if (slot==self.matrices.Len()) {
+            const row:List<float64> = List.New();
+            for k in 0..16 { row.Push(source.Get(k)); }
+            self.matrices.Push(row);
+        } else {
+            const row=self.matrices.Get(slot);
+            for k in 0..16 { row.Set(k,source.Get(k)); }
+        }
+    }
+}
+
+class PropPlan {
+    blocks:List<PropBlock>; runs:List<int32>;
+    // Plan only metadata until the complete layout fits. Each output owns
+    // its full topology. Charge the retained input and palette once per
+    // distinct block, even when several arrays share the same source.
+    fn add(asset:int32,copies:int32,revision:string,parts:List<Core.Mesh>) -> int64 {
+        var vertices=0; var draw:int64=0;
+        for m in parts {
+            vertices+=m.vcount(); draw+=Cast.mesh_bytes(m);
+        }
+        var bytes=draw*copies;
+        // Respect the rigid palette. Aim for 48 MB of vertex payload per
+        // GPU dispatch (48 bytes/vertex), allowing larger individual props.
+        var batch=4096/parts.Len();
+        if (vertices>0 && batch>1000000/vertices) { batch=1000000/vertices; }
+        if (batch<1) { batch=1; }
+        var remaining=copies;
+        while (remaining>0) {
+            if (batch>remaining) { batch=remaining; }
+            var slot=0;
+            while (slot<self.blocks.Len() && (self.blocks.Get(slot).asset!=asset || self.blocks.Get(slot).copies!=batch)) { slot+=1; }
+            if (slot==self.blocks.Len()) {
+                const key="cast/"+ToString(asset)+"/"+revision+"/"+ToString(batch);
+                self.blocks.Push(new PropBlock {key:key,asset:asset,copies:batch,xyz:List.New(),matrices:List.New()});
+                bytes+=256*(parts.Len() as int64)*batch;
+                if (batch>1) { bytes+=(1024*(parts.Len() as int64)+24*(vertices as int64))*batch; }
+            }
+            self.runs.Push(slot); remaining-=batch;
+        }
+        return bytes;
+    }
+}
+
 pub class Stage {
     pub fn paint_slots(mt:Tl.MultiTake,cache:Paint.Cache,size:int32) {
         if (size==0) { cache.reset(); return; }
@@ -25,16 +86,16 @@ pub class Stage {
         }
     }
     camera:json;
-    matrices:List<List<float64>>;
     parts:List<Core.Mesh>; bounds:List<Core.Mesh>;
-    props:List<Core.Mesh>; prop_ids:List<int32>; prop_base:int32; prop_key:string;
+    blocks:List<PropBlock>; runs:List<int32>; prop_ids:List<int32>; prop_base:int32;
+    pose_bytes:int64;
     indices:List<int32>; players:List<Anim.Sampler>;
     sources:Cast.Sources; models:List<Motion.Transport>; offsets:List<int32>; layout:string;
     primary:int32; generation:int64; revision:int64; equipment:int64;
     current:int32; frame:int32; error:string; ready:bool; preview:bool;
 
     pub fn reset() {
-        self.props.Clear(); self.prop_ids.Clear(); self.matrices.Clear(); self.prop_base=0; self.prop_key="";
+        self.blocks.Clear(); self.runs.Clear(); self.prop_ids.Clear(); self.prop_base=0; self.pose_bytes=0;
         self.offsets.Clear(); self.layout="";
         self.ready=false; self.frame= -1; self.current= -1;
         self.parts.Clear(); self.players.Clear(); self.indices.Clear(); self.bounds.Clear();
@@ -199,13 +260,6 @@ pub class Stage {
             self.reset(); self.current=active; self.generation=t.bound;
             self.revision=t.skin_revision; self.equipment=t.equip_revision;
         }
-        if (self.bounds.Len()==0) {
-            self.fit(mt,t,parts,self.primary);
-            if (self.sources.props.Len()>0) { self.fit_props(mt); }
-            for i in 0..self.models.Len() {
-                if (i!=self.primary) { self.fit(mt,t,self.sources.models.Get(i).parts,i); }
-            }
-        }
         self.indices.Clear(); self.frame=frame;
         if (mt.objects.Get(active).active(frame)) { self.indices.Push(active); }
         for i in 0..mt.objects.Len() {
@@ -213,7 +267,11 @@ pub class Stage {
             if (i!=active && o.kind=="actor" && o.active(frame)) { self.indices.Push(i); }
         }
         var layout=""; self.offsets.Clear();
-        var vertices:int64=0; var faces:int64=0; var total=0;
+        // The byte guard also bounds integer picking offsets. Every part
+        // costs at least 1 KiB, so narrow only after a successful check.
+        const limit:int64=536870912;
+        self.pose_bytes=0;
+        var total:int64=0;
         for n in 0..visible {
             const index=self.indices.Get(n); const model=mt.objects.Get(index).rig_index;
             var local=t; var rest=parts;
@@ -222,30 +280,40 @@ pub class Stage {
                 local.sync_equip_at(rest,frame);
             }
             if (local.equipped.Len()>0) { rest=local.equipped.Get(0).parts; }
-            self.offsets.Push(total); total+=rest.Len();
+            self.offsets.Push(total as int32); total+=rest.Len();
             layout+="/"+ToString(index)+"."+ToString(model)+"."+ToString(local.equip_revision);
-            for i in 0..rest.Len() {
-                vertices+=rest.Get(i).vcount() as int64; faces+=rest.Get(i).tcount() as int64;
-            }
-            if (vertices>2000000 || faces>2000000 || total>65535) {
-                self.error="Scene exceeds viewport budget. Showing the selected actor"; return false;
+            for m in rest { self.pose_bytes+=Cast.mesh_bytes(m); }
+            if (self.pose_bytes>limit) {
+                self.error=Cast.over_budget("Scene pose through actor "+mt.objects.Get(index).id,self.pose_bytes,limit);
+                return false;
             }
         }
-        self.prop_ids.Clear(); self.prop_base=total; var key="";
+        self.prop_ids.Clear(); self.prop_base=total as int32;
+        const plan=new PropPlan {blocks:List.New(),runs:List.New()};
         for i in 0..mt.objects.Len() {
             const o=mt.objects.Get(i); if (o.asset<0 || !o.active(frame)) { continue; }
             if (o.asset>=self.sources.props.Len()) { self.error="Missing prop asset"; return false; }
             const d=self.sources.props.Get(o.asset);
             const copies=o.copies();
-            self.prop_ids.Push(i); key+="/"+d.revision+"."+ToString(copies); total+=d.parts.Len()*copies;
-            for m in d.parts { vertices+=(m.vcount() as int64)*copies; faces+=(m.tcount() as int64)*copies; }
-            if (vertices>2000000 || faces>2000000 || total>65535) {
-                self.error="Scene props exceed viewport budget. Showing the selected actor"; return false;
+            if (d.parts.Len()<1 || copies<1) { self.error="Empty prop "+o.id; return false; }
+            self.prop_ids.Push(i); layout+="#"+ToString(o.asset)+"/"+d.revision+"."+ToString(copies);
+            self.pose_bytes+=plan.add(o.asset,copies,d.revision,d.parts);
+            if (self.pose_bytes>limit) {
+                self.error=Cast.over_budget("Scene pose through prop "+o.id+" x"+ToString(copies),self.pose_bytes,limit);
+                return false;
             }
         }
-        layout+="#"+key;
+        if (self.bounds.Len()==0) {
+            self.fit(mt,t,parts,self.primary);
+            if (self.sources.props.Len()>0) { self.fit_props(mt); }
+            for i in 0..self.models.Len() {
+                if (i!=self.primary) { self.fit(mt,t,self.sources.models.Get(i).parts,i); }
+            }
+        }
         if (layout!=self.layout) {
             self.parts.Clear(); self.players.Clear(); self.layout=layout;
+            self.blocks=plan.blocks; self.runs=plan.runs;
+            for block in self.blocks { block.fill(self.sources.props.Get(block.asset).parts); }
             for n in 0..visible {
                 const model=mt.objects.Get(self.indices.Get(n)).rig_index;
                 var local=t; var rest=parts;
@@ -253,12 +321,10 @@ pub class Stage {
                 if (local.equipped.Len()>0) { rest=local.equipped.Get(0).parts; }
                 for i in 0..rest.Len() { self.parts.Push(rest.Get(i).clone()); }
             }
-            self.props.Clear(); self.matrices.Clear(); self.prop_key=key;
             for id in self.prop_ids {
-                const d=self.sources.props.Get(mt.objects.Get(id).asset);
-                for instance in 0..mt.objects.Get(id).copies() {
-                    for m in d.parts { self.props.Push(m.clone()); self.parts.Push(m.clone()); }
-                }
+                const o=mt.objects.Get(id);
+                const d=self.sources.props.Get(o.asset);
+                for instance in 0..o.copies() { for m in d.parts { self.parts.Push(m.clone()); } }
             }
         }
         self.ready=true; return true;
@@ -280,31 +346,28 @@ pub class Stage {
             session.pose_at(local,rest,p,self.parts,self.offsets.Get(slot),gpu);
             session.record_actor(mt.objects.Get(index).id);
         }
-        if (self.props.Len()>0) {
-            var slot=0;
-            for id in self.prop_ids {
-                const transforms=self.prop_transforms(mt,id,self.frame,true);
-                const d=self.sources.props.Get(mt.objects.Get(id).asset);
-                for mat in transforms {
-                    for k in 0..d.parts.Len() {
-                        if (slot==self.matrices.Len()) {
-                            const copy:List<float64> = List.New();
-                            for k2 in 0..16 { copy.Push(mat.Get(k2)); }
-                            self.matrices.Push(copy);
-                        } else {
-                            const copy=self.matrices.Get(slot);
-                            for k2 in 0..16 { copy.Set(k2,mat.Get(k2)); }
-                        }
-                        slot+=1;
-                    }
+        var run=0; var base=self.prop_base;
+        for id in self.prop_ids {
+            const transforms=self.prop_transforms(mt,id,self.frame,true);
+            const d=self.sources.props.Get(mt.objects.Get(id).asset);
+            var at=0;
+            while (at<transforms.Len()) {
+                const block=self.blocks.Get(self.runs.Get(run)); run+=1;
+                var slot=0;
+                for n in 0..block.copies {
+                    const mat=transforms.Get(at+n);
+                    for k in 0..d.parts.Len() { block.transform(slot,mat); slot+=1; }
                 }
+                var rest=d.parts;
+                if (block.copies>1) { rest=block.xyz; }
+                session.props(t,block.key,rest,block.matrices,self.parts,base,gpu);
+                at+=block.copies; base+=rest.Len();
             }
-            session.props(t,self.prop_key,self.props,self.matrices,self.parts,self.prop_base,gpu);
         }
     }
 }
 
 pub fn create() -> Stage {
-    return new Stage {camera:Json.Object(),matrices:List.New(),props:List.New(),prop_ids:List.New(),prop_key:"",prop_base:0,parts:List.New(),bounds:List.New(),indices:List.New(),players:List.New(),
+    return new Stage {camera:Json.Object(),blocks:List.New(),runs:List.New(),prop_ids:List.New(),pose_bytes:0,prop_base:0,parts:List.New(),bounds:List.New(),indices:List.New(),players:List.New(),
         primary:0,sources:Cast.empty(),models:List.New(),offsets:List.New(),layout:"",generation: -1,revision: -1,equipment: -1,current: -1,frame: -1,error:"",ready:false,preview:false};
 }
