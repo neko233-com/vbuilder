@@ -282,7 +282,7 @@ byte-stable.
 | Points per draft | 20,000 |
 | Edges per draft | 40,000 |
 | Faces per draft | 40,000 |
-| JSON text size | 64,000,000 characters |
+| Draft JSON | 256 MiB of UTF-8, including whitespace |
 | Face arity | 3 or 4 only |
 | Coordinates | finite, abs <= 1e12 (configured numbers use JSON guard abs <= 1e9) |
 

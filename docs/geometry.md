@@ -97,6 +97,8 @@ vbuilder-cli geometry branch build/seams.json --json
 
 ### 局部重算事务 `geometry rebuild`
 
+`prior.json` 与 `candidate.json` 分别按 UTF-8 字节计量，每份上限 256 MiB。`geometry retopo` 的草稿使用相同上限。局部重算的 `request.json` 仍限 16,000,000 个字符。
+
 ```powershell
 vbuilder-cli geometry rebuild build/prior.json build/candidate.json build/request.json --json
 ```

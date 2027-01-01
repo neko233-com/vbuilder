@@ -219,7 +219,7 @@
 vbuilder-cli geometry rebuild build/prior.json build/candidate.json build/request.json --json
 ```
 
-三个参数必须是 `.json` 文件；命令解析 JSON 后直接返回
+三个参数必须是 `.json` 文件。原快照和候选快照各自最多 256 MiB，按 UTF-8 实际字节数计量。选择与审批请求最多 16,000,000 个字符。命令解析 JSON 后直接返回
 `PartRebuild.transaction(prior, candidate, request)` 的 JSON（`schema` 为
 `vbuilder.part-rebuild/1`，包含成功回执、快照或阻断/错误报告）。参数数量或
 扩展名错误返回几何外壳的 `E_USAGE`；JSON 无法读取或语法不合法返回
