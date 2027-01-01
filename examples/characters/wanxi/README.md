@@ -66,6 +66,8 @@ try {
 } finally { $env:CWANG = $old }
 ```
 
+从[桌面](../../../docs/studio.md)或 [Code Mode](../../../docs/agent.md#save-an-editable-hair-copy) 另存发型后，把副本的脚本路径作为上面构建命令的第三个参数。例如 `& "$out-tools/$exe" $src $out build/comb-01/wanxi.vbuilder`。指定新的 `$out`。工具从副本旁读取 `hair.guides.json`，用原配方把这组发束应用到日巡、夜潮和修造，并为三套装束分别重新生成绑定与动作。若脚本其他部分也变动，或引导线无法重建该副本，会在创建输出目录前停止。
+
 打开输出目录中对应的 `.vproject`，时间线默认是呼吸待机。分件、四权重和 UV 以 `.vbuilder` 和绑定文件为准。整套换装通过切换项目或模型完成。GLB 按材质和部件用途合并播放网格，将配方的 sRGB 颜色写为线性材质因子。`{id}.parts.json` 用源部件名查播放网格 `mesh`，从零起的 `first_triangle` 开始连续取 `triangles` 个三角形。不要从合批后的网格名猜测原始分件。
 
 三套 GLB 各有 43 个剪辑。walk、run、sprint 各有前后左右与四个斜向，后退走沿用 reverse。另有 idle、crouch、jump、land、turn_left、turn_right、listen 和十二个 face_ 表情。listen 单独保存侧头倾听的站姿，不修改绑定姿势。移动循环由宿主提供根位移。表情直接切换，避免让收纳位置的几何穿过脸部。
@@ -89,6 +91,8 @@ $cli = './build/bin/vbuilder-cli'
 ## 对照 PDF 的局部视图
 
 使用 `pwsh -NoProfile -File ./scripts/wanxi-hair-book.ps1 -Output build/Wanxi-Guide` 生成《万汐的银白马尾》。请选择尚不存在的输出目录。工具用本机 GPU 渲染分件与装配视角，核对引导线能否重建当前角色，再调用 Edge 或 Chrome 输出 13 页的 `Model-Book.pdf`。X13、X16、X20、X27、X35、X100、X127 对应《夜希》增补页编号。H02、H03 合为八向全身参考。
+
+要在相同机位比较修改前后效果，给脚本传入 `-Scene build/comb-01/wanxi.vbuilder -Output build/Wanxi-Comb-01`。图册和索引会跟随该副本的模型与引导线，默认使用原始日巡装。
 
 每行 `index.jsonl` 对应一页。要找某束头发，按 `parts` 过滤，再把该页的 `views` 与 `plates/views.json` 的机位 ID 对应。只计画面里实际可见的部件。下面查找马尾主束 G 出现的页码。
 

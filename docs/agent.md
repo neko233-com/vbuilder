@@ -247,7 +247,7 @@ $plan.result.changed
 $plan.preview
 ```
 
-After reviewing the affected lock and both output paths, run `& $cli @task --commit $plan.commit_token`. Reopen `build/comb-01/wanxi.vbuilder` alongside the new `hair.guides.json`. Keep both files together. Each lock occupies one line in the new guide file. Compare `data_sha256` with the brush result and `guides_sha256` with the file bytes. Rebuild the rig and animation exports after editing the geometry.
+After reviewing the affected lock and both output paths, run `& $cli @task --commit $plan.commit_token`. Reopen `build/comb-01/wanxi.vbuilder` alongside the new `hair.guides.json`. Keep both files together. Each lock occupies one line in the new guide file. Compare `data_sha256` with the brush result and `guides_sha256` with the file bytes. For Wanxi, pass the copy as the third argument when [rebuilding all three outfits](../examples/characters/wanxi/README.md#本地构建).
 
 `vb.hair_open({path:input.source})` checks that the adjacent guides reproduce the source exactly. Add `template:true` to get the text for `vb.hair_generate` as well. For large scripts omit it and pass the edited guides directly to `vb.hair_save` with the original `source`, the pair's `revision` as `expect_revision` and a new output `path`. Its preview evaluates the complete scene from disk and reports both file digests. The guide file and intermediate JSON must fit the respective 8 MiB limits. The single commit publishes both files under the new directory. If either original changes, open it again and review a new preview.
 
