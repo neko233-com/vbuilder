@@ -849,6 +849,7 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 |---|---|
 | `anim compose HERO.vproject --list --json` | List the actor's resolved actions with source, exact name, duration, loop flag and track count. |
 | `anim compose HERO.vproject RECIPE.json [-o NEW.timeline.json] [--json]` | Evaluate [ordered layers](spec.md#project-actions-and-layered-performances). Omit `-o` to preview. Output creation refuses existing files and detects changed inputs. |
+| `anim compose TARGET.vproject TRANSFER.json --json` | [Use clips from another project](ANIMATION.md#transfer-a-project-action). Check mappings, omitted tracks, ankle contacts and source digests in the preview. |
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
 | `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--surface-ccd] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
 | `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |

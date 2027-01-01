@@ -1,0 +1,298 @@
+// Ground contact is opt-in. Preserve horizontal ankle paths, including
+// deliberate backward travel in an in-place cycle. Leave flight untouched.
+import "Anim.wang" as Anim;
+import "Core.wang" as V;
+import "EditJson.wang" as J;
+import "MotionMap.wang" as Maps;
+import "PoseMath.wang" as Pose;
+import "Rig.wang" as Rig;
+import "StudioPacks.wang" as Packs;
+import "TakeBake.wang" as Bake;
+import "Timeline.wang" as Tl;
+import "TwoBone.wang" as Ik;
+
+fn distance(a:V.V3,b:V.V3) -> float64 { return V.vLen(V.vSub(a,b)); }
+fn point(sample:Anim.Sampler,i:int32) -> V.V3 {
+    const m=sample.worlds.Get(i).m;
+    return V.v3(m.Get(12),m.Get(13),m.Get(14));
+}
+fn reference(r:Rig.Rig,s:Anim.Sampler,i:int32) -> V.V3 {
+    const offset=V.vSub(r.bones.Get(i).head,r.bones.Get(0).head);
+    return Rig.mat_apply(s.worlds.Get(0).m,offset);
+}
+
+pub class Leg {
+    source:int32; hip:int32; knee:int32; foot:int32; span:float64; length:float64;
+    goal:V.V3; pole:V.V3; weight:float64; heading:float64;
+    active:bool; count:int32; limited:int32; before:float64; after:float64;
+    gains:List<float64>;
+
+    pub fn blend(frame:int32,w:float64,gain:float64) {
+        const prior=self.gains.Get(frame);
+        self.gains.Set(frame,prior+(w-prior)*gain);
+    }
+    fn request(src:Rig.Rig,dst:Rig.Rig,a:Anim.Sampler,b:Anim.Sampler,f:int32) -> float64 {
+        if (self.gains.Len()>0) {
+            self.weight=self.gains.Get(f);
+            if (self.weight<=0) { return 0; }
+            const p=point(b,self.foot);
+            self.goal.set(p.x,p.y,dst.bones.Get(self.foot).head.z);
+            // Treat the floor as a unilateral constraint during release.
+            // Blending two individually grounded poses can bend a knee
+            // through the floor even when neither endpoint does.
+            if (p.z<self.goal.z || self.weight>1.0-1e-9) { self.weight=1; }
+            return self.aim(b);
+        }
+        const foot=point(a,self.source);
+        const height=(foot.z-src.bones.Get(self.source).head.z)/self.span;
+        // Full support up to 2% of a leg above the rest ankle, then a
+        // smooth release by 6%. Never pull a jump back to the floor.
+        const u=Math.Max(0,Math.Min(1,(height-0.02)/0.04));
+        self.weight=1-u*u*(3-2*u);
+        if (self.weight<=0) { return 0; }
+        const delta=V.vSub(foot,reference(src,a,self.source));
+        const ref=reference(dst,b,self.foot);
+        self.goal.set(ref.x+delta.x*self.length/self.span,ref.y+delta.y*self.length/self.span,dst.bones.Get(self.foot).head.z);
+        return self.aim(b);
+    }
+
+    fn aim(b:Anim.Sampler) -> float64 {
+        const p=point(b,self.hip); const k=point(b,self.knee); const f=point(b,self.foot);
+        const first=V.vSub(k,p); const axis=V.vNorm(V.vSub(f,p));
+        var bend=V.vSub(first,V.vMul(axis,V.vDot(first,axis)));
+        if (V.vLen(bend)<self.length*0.001) { bend=Rig.mat_apply_dir(b.worlds.Get(0).m,V.v3(0,-1,0)); }
+        self.pole=V.vAdd(p,V.vMul(V.vNorm(bend),self.length));
+        const m=b.worlds.Get(self.foot).m;
+        self.heading=Math.Atan2(m.Get(1),m.Get(0))/V.deg2rad();
+        if (self.weight==1) {
+            self.count+=1;
+            self.before=Math.Max(self.before,distance(f,self.goal));
+        }
+        const dx=p.x-self.goal.x; const dy=p.y-self.goal.y;
+        const radius=V.vLen(first)+distance(k,f);
+        const reach=Math.Sqrt(Math.Max(0,radius*radius-dx*dx-dy*dy));
+        return self.weight*Math.Min(0.08*self.length,Math.Max(0,p.z-self.goal.z-reach));
+    }
+
+    fn solve(dst:Rig.Rig,b:Anim.Sampler,out:Anim.Clip,solver:Ik.Result,world:List<float64>,f:int32,u:float64,drop:float64) -> string {
+        if (!self.active || self.weight<=0) { return ""; }
+        self.pole.z-=drop;
+        solver.plant(dst,world,self.foot,f,self.goal,self.pole,self.heading);
+        if (solver.error!="") { return solver.error; }
+        for i in [self.hip,self.knee,self.foot] {
+            const slot=b.track_ids.Get(i);
+            const key=Anim.rot_key(0,0,0,0);
+            if (slot>=0) { Anim.sample_track(out.tracks.Get(slot),u,key); }
+            const k=solver.clip.tracks.Get(i).keys.Get(f);
+            const x=key.rx+(Pose.near(key.rx,k.rx)-key.rx)*self.weight;
+            const y=key.ry+(Pose.near(key.ry,k.ry)-key.ry)*self.weight;
+            const z=key.rz+(Pose.near(key.rz,k.rz)-key.rz)*self.weight;
+            k.set_from(Anim.key(u,x,y,z,k.tx,k.ty,k.tz));
+        }
+        if (self.weight==1) {
+            // Measure the actual solved pose from local keys, independently
+            // of the solver's reach clamp.
+            var m=Anim.mat_at(world,dst.bones.Get(self.hip).parent);
+            for i in [self.hip,self.knee,self.foot] {
+                const bone=dst.bones.Get(i); const k=solver.clip.tracks.Get(i).keys.Get(f);
+                const offset=V.vSub(bone.head,dst.bones.Get(bone.parent).head);
+                const t=V.vAdd(offset,V.v3(k.tx,k.ty,k.tz));
+                m=Rig.mat_mul(m,Rig.mat_rot_t(k.rx,k.ry,k.rz,t));
+            }
+            const error=distance(V.v3(m.Get(12),m.Get(13),m.Get(14)),self.goal);
+            self.after=Math.Max(self.after,error);
+            if (error>self.length*1e-5) { self.limited+=1; }
+        }
+        return "";
+    }
+}
+
+pub class Feet {
+    error:string; legs:List<Leg>; ratio:float64; curves:List<Anim.Track>;
+
+    // Crossfades and root matching can lift or push down an already fitted
+    // ankle. Carry the source's contact weights to the final frame grid.
+    pub fn add(r:Rig.Rig,foot:int32,frames:int32) -> string {
+        if (foot<0) { return "unknown support foot"; }
+        const knee=r.bones.Get(foot).parent;
+        if (knee<0) { return "missing support knee"; }
+        const hip=r.bones.Get(knee).parent;
+        if (hip<=0) { return "foot contacts require an independent root above the thigh"; }
+        for leg in self.legs {
+            if (leg.foot==foot) { return ""; }
+            for joint in [hip,knee,foot] {
+                if (joint==leg.hip || joint==leg.knee || joint==leg.foot) { return "foot chains overlap"; }
+            }
+        }
+        const length=distance(r.bones.Get(foot).head,r.bones.Get(knee).head)+distance(r.bones.Get(knee).head,r.bones.Get(hip).head);
+        const gains:List<float64> = List.New();
+        for i in 0..frames+1 { gains.Push(0); }
+        self.legs.Push(new Leg {source:foot,hip:hip,knee:knee,foot:foot,span:length,length:length,
+            goal:V.v3(0,0,0),pole:V.v3(0,0,0),weight:0,heading:0,active:false,count:0,limited:0,before:0,after:0,gains:gains});
+        return "";
+    }
+
+    pub fn settle(r:Rig.Rig,doc:json,report:json) -> string {
+        if (self.legs.Len()==0) { return ""; }
+        const seq=Tl.compile_with(Json.Stringify(doc),r,Packs.builtins());
+        if (!seq.ok) { return seq.error; }
+        if (seq.clip.loop) {
+            for leg in self.legs { leg.gains.Set(seq.frames,leg.gains.Get(0)); }
+        }
+        const metrics=Json.Object();
+        const why=self.correct(r,r,seq.clip,seq.clip,metrics,Anim.blank_clip("",0,false),seq.frames);
+        if (why!="") { return why; }
+        const rows=Json.Get(doc,"tracks"); const rate=Tl.rate_of(seq);
+        var total=J.get_int(report,"keys",0);
+        for t in self.curves {
+            const row=Bake.direct_track(t,rate,r.index_of(t.bone));
+            Json.Set(row,"mode",Json.FromString("replace")); Json.Remove(row,"id");
+            var slot= -1;
+            for i in 0..Json.Len(rows) { if (J.text(J.row(rows,i),"bone")==t.bone) { slot=i; break; } }
+            if (slot<0) { Json.Push(rows,row); }
+            else {
+                total-=Json.Len(Json.Get(J.row(rows,slot),"keys"));
+                Json.Set(rows,J.at(slot),row);
+            }
+            total+=Json.Len(Json.Get(row,"keys"));
+        }
+        Json.Set(report,"contacts",metrics); Json.Set(report,"keys",J.idx(total));
+        Json.Set(report,"tracks",J.idx(Json.Len(rows))); Json.Set(doc,"tracks",rows);
+        return "";
+    }
+
+    fn prepare(src:Rig.Rig,dst:Rig.Rig,links:Maps.Plan) {
+        var total=0.0; var length=0.0;
+        const used:Map<int32,bool> = Map.New();
+        for i in 0..src.count() {
+            const j=links.links.Get(i).target;
+            if (j<0) { continue; }
+            const foot=src.bones.Get(i); const ankle=dst.bones.Get(j);
+            const role=Maps.anatomy(foot.name); const other=Maps.anatomy(ankle.name);
+            if (role!="left_foot" && role!="right_foot" && other!="left_foot" && other!="right_foot") { continue; }
+            if (foot.parent<0 || ankle.parent<0 || links.links.Get(foot.parent).target!=ankle.parent) { continue; }
+            const lower=src.bones.Get(foot.parent); const calf=dst.bones.Get(ankle.parent);
+            if (lower.parent<0 || calf.parent<0 || links.links.Get(lower.parent).target!=calf.parent) { continue; }
+            const a=distance(foot.head,lower.head); const b=distance(lower.head,src.bones.Get(lower.parent).head);
+            const c=distance(ankle.head,calf.head); const d=distance(calf.head,dst.bones.Get(calf.parent).head);
+            if (a<=1e-8 || b<=1e-8 || c<=1e-8 || d<=1e-8) { continue; }
+            for id in [calf.parent,ankle.parent,j] {
+                if (used.Has(id)) { self.error="foot chains overlap"; return; }
+                used.Set(id,true);
+            }
+            total+=a+b; length+=c+d;
+            self.legs.Push(new Leg {source:i,hip:calf.parent,knee:ankle.parent,foot:j,span:a+b,length:c+d,
+                goal:V.v3(0,0,0),pole:V.v3(0,0,0),weight:0,heading:0,active:false,count:0,limited:0,before:0,after:0,gains:List.New()});
+        }
+        if (total<=0) { self.error="foot contacts and leg scaling require a corresponding thigh, shin and foot chain"; return; }
+        self.ratio=length/total;
+    }
+
+    pub fn correct(src:Rig.Rig,dst:Rig.Rig,source:Anim.Clip,out:Anim.Clip,report:json,support:Anim.Clip,frames:int32) -> string {
+        self.curves.Clear();
+        const b=Anim.sampler(dst,out);
+        const channels:List<int32> = List.New(); channels.Push(0);
+        for leg in self.legs {
+            leg.count=0; leg.limited=0; leg.before=0; leg.after=0;
+            leg.active=b.track_ids.Get(leg.hip)>=0 || b.track_ids.Get(leg.knee)>=0 || b.track_ids.Get(leg.foot)>=0;
+            if (!leg.active) { continue; }
+            if (leg.hip==0) { return "foot contacts require an independent root above the thigh"; }
+            channels.Push(leg.hip); channels.Push(leg.knee); channels.Push(leg.foot);
+            if (frames==0) { support.new_track(dst.bones.Get(leg.foot).name); }
+        }
+        if (channels.Len()==1) { return ""; }
+        var times:List<float64> = List.New();
+        if (frames==0) { times=sampling(out,b,channels); }
+        else { for i in 0..frames+1 { times.Push(i as float64/frames as float64); } }
+        if (times.Len()<2) { return "foot contact bake exceeds 1,048,576 joint samples"; }
+        const a=Anim.sampler(src,source);
+        const solved=Ik.editable(Anim.blank_clip(out.name,out.duration,false));
+        const world:List<float64> = List.New();
+        for i in 0..dst.count() { solved.clip.new_track(dst.bones.Get(i).name); }
+        for i in 0..dst.count()*16 { world.Push(0); }
+        var maximum=0.0;
+        const key=Anim.rot_key(0,0,0,0);
+        for f in 0..times.Len() {
+            const u=times.Get(f);
+            if (frames==0) { a.tick_phase(src,source,u); }
+            b.tick_phase(dst,out,u);
+            var drop=0.0; var branch=0;
+            for leg in self.legs {
+                if (!leg.active) { continue; }
+                drop=Math.Max(drop,leg.request(src,dst,a,b,f));
+                if (frames==0) { support.tracks.Get(branch).append_rotation(u,leg.weight,0,0); }
+                branch+=1;
+            }
+            maximum=Math.Max(maximum,drop);
+            // Lower both chains together only when a goal lies outside
+            // reach. Never alter the horizontal root trajectory.
+            for ci in 0..channels.Len() {
+                const i=channels.Get(ci);
+                const slot=b.track_ids.Get(i);
+                if (slot<0) { key.rest(); }
+                else { Anim.sample_track(out.tracks.Get(slot),u,key); }
+                key.u=u;
+                if (i==0) { key.tz-=drop; }
+                solved.clip.tracks.Get(i).append(key);
+            }
+            for leg in self.legs {
+                if (!leg.active || leg.weight<=0) { continue; }
+                for i in [dst.bones.Get(leg.hip).parent,leg.hip,leg.knee,leg.foot] {
+                    const m=b.worlds.Get(i).m;
+                    for k in 0..16 { world.Set(i*16+k,m.Get(k)); }
+                    world.Set(i*16+14,m.Get(14)-drop);
+                }
+                const why=leg.solve(dst,b,out,solved,world,f,u,drop);
+                if (why!="") { return why; }
+            }
+        }
+        var samples=0; var limited=0; var before=0.0; var after=0.0;
+        for leg in self.legs {
+            samples+=leg.count; limited+=leg.limited;
+            before=Math.Max(before,leg.before); after=Math.Max(after,leg.after);
+        }
+        for ci in 0..channels.Len() {
+            const i=channels.Get(ci);
+            if (i==0 && maximum==0) { continue; }
+            self.curves.Push(solved.clip.tracks.Get(i));
+        }
+        Json.Set(report,"support_samples",J.idx(samples)); Json.Set(report,"reach_limited",J.idx(limited));
+        Json.Set(report,"max_before",Json.FromF64(before)); Json.Set(report,"max_after",Json.FromF64(after));
+        Json.Set(report,"root_drop",Json.FromF64(maximum));
+        return "";
+    }
+}
+
+// Merge original knots with a 120 Hz support grid, preserving endpoints.
+// Inputs are ordered, so a dense capture stays linear in its key count.
+fn sampling(c:Anim.Clip,s:Anim.Sampler,channels:List<int32>) -> List<float64> {
+    const bound=1048576/channels.Len();
+    if (c.duration*120>=bound as float64) { return List.New(); }
+    const n=Math.Ceil(c.duration*120) as int32;
+    var times:List<float64> = List.New();
+    for f in 0..n+1 { times.Push(f as float64/n as float64); }
+    for i in channels {
+        const slot=s.track_ids.Get(i); if (slot<0) { continue; }
+        const keys=c.tracks.Get(slot).keys;
+        const merged:List<float64> = List.New();
+        var x=0; var y=0;
+        while (x<times.Len() || y<keys.Len()) {
+            if (merged.Len()>=bound) { return List.New(); }
+            if (x>=times.Len()) { merged.Push(keys.Get(y).u); y+=1; }
+            else if (y>=keys.Len() || times.Get(x)<keys.Get(y).u) { merged.Push(times.Get(x)); x+=1; }
+            else {
+                const u=keys.Get(y).u;
+                if (times.Get(x)==u) { x+=1; }
+                merged.Push(u); y+=1;
+            }
+        }
+        times=merged;
+    }
+    return times;
+}
+
+pub fn empty() -> Feet { return new Feet {error:"",legs:List.New(),ratio:0,curves:List.New()}; }
+
+pub fn plan(src:Rig.Rig,dst:Rig.Rig,mapping:Maps.Plan) -> Feet {
+    const feet=empty(); feet.prepare(src,dst,mapping); return feet;
+}

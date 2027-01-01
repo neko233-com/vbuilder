@@ -250,6 +250,7 @@ The earlier blockouts remain [regression fixtures](demo/README.md), not alternat
 ## Layered animation
 
 Use the Motion panel to combine project actions, body regions and facial cues. Save an editable recipe or transfer the result to the timeline. The same [workflow](docs/ANIMATION.md#compose-a-performance) is available through `anim compose` and MCP `motion_compose`. [Wanxi](examples/characters/wanxi/README.md) includes 43 actions and a nine-layer example.
+[Transfer actions across projects](docs/ANIMATION.md#transfer-a-project-action), check the mapped joints, hold a pose or preserve grounded feet when proportions change.
 
 ## Character rigs and animation (v0.3.0)
 

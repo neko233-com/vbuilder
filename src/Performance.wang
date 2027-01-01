@@ -3,7 +3,11 @@
 // seconds. Destination windows and fades use inclusive frame numbers.
 import "Anim.wang" as Anim;
 import "EditJson.wang" as J;
+import "MotionMap.wang" as Maps;
 import "PoseMath.wang" as Pose;
+import "RetargetBank.wang" as Transfer;
+import "RetargetFeet.wang" as Footing;
+import "RetargetPins.wang" as Proof;
 import "Rig.wang" as Rig;
 import "StudioPacks.wang" as Packs;
 import "Timeline.wang" as Tl;
@@ -34,7 +38,7 @@ fn face_joint(n:string) -> bool {
 }
 
 // Children such as fingers, ponytails and armour inherit their region.
-fn accepts(r:Rig.Rig,index:int32,mask:string) -> bool {
+fn accepts(r:Rig.Rig,roles:List<string>,index:int32,mask:string) -> bool {
     if (mask=="all") { return true; }
     if (mask=="root") { return r.bones.Get(index).parent<0; }
     var p=index;
@@ -43,7 +47,7 @@ fn accepts(r:Rig.Rig,index:int32,mask:string) -> bool {
     for depth in 0..r.count() {
         if (p<0 || p>=r.count()) { break; }
         const b=r.bones.Get(p);
-        const n=b.name.ToLower();
+        const n=roles.Get(p);
         if (face_joint(n)) { return mask=="face"; }
         if (n=="head" || n=="neck") { head=true; }
         if (n=="spine" || n.StartsWith("spine_") || n=="chest" || n=="upper_chest") { upper=true; }
@@ -86,21 +90,26 @@ fn check_track(t:Anim.Track) -> string {
 }
 
 class Layer {
-    source:int32; first:int32; last:int32;
-    lo:float64; hi:float64; speed:float64; weight:float64;
+    source:int32; bank:int32; first:int32; last:int32;
+    lo:float64; hi:float64; speed:float64; weight:float64; hold:float64;
     fade_in:int32; fade_out:int32; reverse:bool; repeat:bool;
     add:bool; mirror:bool; mute:bool; solo:bool; root:string;
     bones:Map<int32,int32>; shapes:Map<int32,int32>;
-    face_pose:bool;
+    face_pose:bool; grounded:bool;
 
     pub fn read(q:json,clips:List<Anim.Clip>,rig:Rig.Rig,frames:int32,
-                indices:Map<string,int32>,sources:Map<string,int32>) -> string {
-        const why=J.fields(q,"clip start end offset limit speed reverse repeat fadeIn fadeOut weight mode root mirror mask mute solo");
+                indices:Map<string,int32>,sources:Map<string,int32>,roles:List<string>,opposites:Map<string,int32>) -> string {
+        const why=J.fields(q,"source clip start end offset limit hold speed reverse repeat fadeIn fadeOut weight mode root mirror mask mute solo");
         if (why!="") { return why; }
         const name=J.text(q,"clip");
         if (!J.label(name)) { return "clip: expected a non-empty source name"; }
-        if (!sources.Has(name)) { return "unknown clip: "+name; }
-        self.source=sources.Get(name);
+        const origin=J.text(q,"source");
+        const key=origin+":"+name;
+        if (!sources.Has(key)) {
+            if (origin!="") { return "unknown clip: "+name+" in source "+origin; }
+            return "unknown clip: "+name;
+        }
+        self.source=sources.Get(key);
         if (self.source<0) { return "ambiguous clip: "+name; }
         const c=clips.Get(self.source);
         if (!(c.duration>0 && c.duration<=1e9)) { return "invalid source duration: "+name; }
@@ -113,7 +122,7 @@ class Layer {
         self.fade_in=J.get_int(q,"fadeIn",0);
         self.fade_out=J.get_int(q,"fadeOut",0);
         if (self.fade_in+self.fade_out>self.last-self.first) { return "fadeIn + fadeOut exceeds layer length"; }
-        for k in ["speed","offset","limit","weight"] {
+        for k in ["speed","offset","limit","weight","hold"] {
             if (Json.Has(q,k) && !J.number(Json.Get(q,k))) { return k+": expected a finite number"; }
         }
         self.lo=number(q,"offset",0);
@@ -124,6 +133,12 @@ class Layer {
         if (self.weight<0 || self.weight>1) { return "weight must be 0..1"; }
         if (self.lo<0 || self.hi>c.duration || self.hi-self.lo<1e-9) {
             return "expected 0 <= offset < limit <= "+ToString(c.duration)+" seconds";
+        }
+        if (Json.Has(q,"hold")) {
+            self.hold=number(q,"hold",0);
+            if (self.hold<0 || self.hold>c.duration) {
+                return "hold: expected an absolute source time in 0.."+ToString(c.duration)+" seconds";
+            }
         }
         for k in ["reverse","repeat","mirror","mute","solo"] {
             if (Json.Has(q,k) && Json.Type(Json.Get(q,k))!="bool") { return k+": expected a boolean"; }
@@ -160,12 +175,23 @@ class Layer {
         for i in 0..c.tracks.Len() {
             const t=c.tracks.Get(i);
             var bone=t.bone;
-            if (self.mirror) { bone=Anim.mirror_name(bone); }
+            if (self.mirror && indices.Has(bone)) {
+                const role=roles.Get(indices.Get(bone));
+                const other=Anim.mirror_name(role);
+                const direct=Anim.mirror_name(bone);
+                if (direct!=bone && indices.Has(direct)) { bone=direct; }
+                else if (other!=role) {
+                    if (!opposites.Has(other) || opposites.Get(other)<0) {
+                        return "no unique mirror joint for "+bone;
+                    }
+                    bone=rig.bones.Get(opposites.Get(other)).name;
+                }
+            }
             if (!indices.Has(bone)) { return "clip "+name+" is not mapped to bone "+bone; }
             const bi=indices.Get(bone);
             if (mask=="custom") {
                 if (!selected.Has(bone)) { continue; }
-            } else if (!accepts(rig,bi,mask)) { continue; }
+            } else if (!accepts(rig,roles,bi,mask)) { continue; }
             if (self.bones.Has(bi)) { return "duplicate track on "+bone; }
             const problem=check_track(t);
             if (problem!="") { return problem; }
@@ -212,12 +238,13 @@ class Layer {
     }
 
     pub fn cycles(f:int32,rate:Tl.Rate) -> float64 {
-        if (!self.repeat) { return 0; }
+        if (!self.repeat || self.hold>=0) { return 0; }
         const x=Tl.seconds_at(f-self.first,rate)*self.speed/(self.hi-self.lo);
         return Math.Floor(x+1e-10);
     }
 
     pub fn time(f:int32,rate:Tl.Rate,turns:float64,duration:float64) -> float64 {
+        if (self.hold>=0) { return self.hold/duration; }
         const span=self.hi-self.lo;
         const elapsed=Tl.seconds_at(f-self.first,rate)*self.speed-turns*span;
         const step=Math.Min(span,Math.Max(0,elapsed));
@@ -227,9 +254,9 @@ class Layer {
 }
 
 fn layer() -> Layer {
-    return new Layer {source:-1,first:0,last:0,lo:0,hi:0,speed:1,weight:1,fade_in:0,fade_out:0,
+    return new Layer {source:-1,bank: -1,first:0,last:0,lo:0,hi:0,speed:1,weight:1,hold: -1,fade_in:0,fade_out:0,
         reverse:false,repeat:false,add:false,mirror:false,mute:false,solo:false,root:"source",
-        bones:Map.New(),shapes:Map.New(),face_pose:false};
+        bones:Map.New(),shapes:Map.New(),face_pose:false,grounded:false};
 }
 
 // For two complementary full-weight overrides, the incoming mix already
@@ -318,7 +345,7 @@ fn blank() -> Sample {
     return new Sample { rx:0,ry:0,rz:0,tx:0,ty:0,tz:0,live:false };
 }
 
-fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip>,rate:Tl.Rate,frames:int32,loop:bool) -> json {
+fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,local:List<Anim.Clip>,batch:Transfer.Batch,rate:Tl.Rate,frames:int32,loop:bool) -> json {
     const poses:List<Sample> = List.New();
     for i in 0..(frames+1) { poses.Push(blank()); }
     var written=false;
@@ -336,6 +363,8 @@ fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip
             }
             continue;
         }
+        var clips=local;
+        if (l.bank>=0) { clips=batch.banks.Get(l.bank).clips; }
         const c=clips.Get(l.source);
         const t=c.tracks.Get(l.bones.Get(index));
         const k=blank(); const d=blank();
@@ -347,6 +376,7 @@ fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip
         if (anchored) {
             var entry=l.lo/c.duration; var exit=l.hi/c.duration;
             if (l.reverse) { entry=l.hi/c.duration; exit=l.lo/c.duration; }
+            if (l.hold>=0) { entry=l.hold/c.duration; exit=entry; }
             first.read(t,entry,l.mirror); last.read(t,exit,l.mirror);
             if (!l.add) {
                 var at=l.first;
@@ -367,7 +397,11 @@ fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip
                 else {
                     k.tx+=x-first.tx+turns*(last.tx-first.tx);
                     k.ty+=y-first.ty+turns*(last.ty-first.ty);
-                    k.tz+=z-first.tz+turns*(last.tz-first.tz);
+                    // With fitted feet the rest floor sets the vertical
+                    // origin. Carrying over a prior bob on Z would lift
+                    // the whole run or shorten a jump.
+                    if (l.grounded) { k.tz+=turns*(last.tz-first.tz); }
+                    else { k.tz+=z-first.tz+turns*(last.tz-first.tz); }
                 }
             }
             const base=poses.Get(f);
@@ -404,7 +438,7 @@ fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip
     return keys;
 }
 
-fn shape_keys(index:int32,rig:Rig.Rig,layers:List<Layer>,clips:List<Anim.Clip>,rate:Tl.Rate,frames:int32,loop:bool) -> json {
+fn shape_keys(index:int32,rig:Rig.Rig,layers:List<Layer>,local:List<Anim.Clip>,batch:Transfer.Batch,rate:Tl.Rate,frames:int32,loop:bool) -> json {
     const target=rig.shapes.items.Get(index);
     const values:List<float64> = List.New();
     for f in 0..(frames+1) { values.Push(target.initial); }
@@ -412,6 +446,8 @@ fn shape_keys(index:int32,rig:Rig.Rig,layers:List<Layer>,clips:List<Anim.Clip>,r
         const l=layers.Get(i);
         if (!l.shapes.Has(index)) { continue; }
         const paired=crossfade(layers,i,index,true);
+        var clips=local;
+        if (l.bank>=0) { clips=batch.banks.Get(l.bank).clips; }
         const c=clips.Get(l.source);
         const curve=c.shapes.items.Get(l.shapes.Get(index)).curve;
         for f in l.first..(l.last+1) {
@@ -435,6 +471,57 @@ fn shape_keys(index:int32,rig:Rig.Rig,layers:List<Layer>,clips:List<Anim.Clip>,r
     return keys;
 }
 
+// Follow the same source time, mask, mirror and envelope as each leg. A
+// local override fades out the prior IK influence. Never augment a partial
+// selection with undeclared joints.
+fn settle(layers:List<Layer>,rig:Rig.Rig,batch:Transfer.Batch,rate:Tl.Rate,frames:int32,doc:json,report:json) -> string {
+    const floor=Footing.empty();
+    for i in 0..layers.Len() {
+        const l=layers.Get(i);
+        if (l.add || l.bank<0) { continue; }
+        const bank=batch.banks.Get(l.bank);
+        if (bank.support.Len()==0) { continue; }
+        const grip=bank.support.Get(l.source); const clip=bank.clips.Get(l.source);
+        for bi in 0..rig.count() {
+            if (!l.bones.Has(bi)) { continue; }
+            const name=clip.tracks.Get(l.bones.Get(bi)).bone;
+            for k in 0..grip.tracks.Len() {
+                if (grip.tracks.Get(k).bone!=name) { continue; }
+                const knee=rig.bones.Get(bi).parent;
+                if (knee<0 || !l.bones.Has(knee) || !l.bones.Has(rig.bones.Get(knee).parent)) { continue; }
+                const why=floor.add(rig,bi,frames); if (why!="") { return why; }
+            }
+        }
+    }
+    if (floor.legs.Len()==0) { return ""; }
+    const key=Anim.rot_key(0,0,0,0);
+    for leg in floor.legs {
+        for i in 0..layers.Len() {
+            const l=layers.Get(i);
+            if (l.add || (!l.bones.Has(leg.foot) && !l.bones.Has(leg.knee) && !l.bones.Has(leg.hip))) { continue; }
+            var track=Anim.track(""); var duration=1.0;
+            if (l.bank>=0 && l.bones.Has(leg.foot) && l.bones.Has(leg.knee) && l.bones.Has(leg.hip)) {
+                const bank=batch.banks.Get(l.bank);
+                if (bank.support.Len()>0) {
+                    const grip=bank.support.Get(l.source); duration=grip.duration;
+                    const name=bank.clips.Get(l.source).tracks.Get(l.bones.Get(leg.foot)).bone;
+                    for k in 0..grip.tracks.Len() { if (grip.tracks.Get(k).bone==name) { track=grip.tracks.Get(k); } }
+                }
+            }
+            const paired=crossfade(layers,i,leg.foot,false);
+            for f in l.first..l.last+1 {
+                var weight=0.0;
+                if (track.keys.Len()>0) {
+                    Anim.sample_track(track,l.time(f,rate,l.cycles(f,rate),duration),key);
+                    weight=key.rx;
+                }
+                leg.blend(f,weight,l.gain(f,paired));
+            }
+        }
+    }
+    return floor.settle(rig,doc,report);
+}
+
 fn markers_error(a:json,rate:Tl.Rate,frames:int32) -> string {
     if (Json.Type(a)!="array" || Json.Len(a)>128) { return "markers: expected up to 128 events"; }
     var prev=0;
@@ -452,8 +539,8 @@ fn markers_error(a:json,rate:Tl.Rate,frames:int32) -> string {
     return "";
 }
 
-fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
-    const err=J.fields(recipe,"schema name fps frames loop layers markers");
+fn build(recipe:json,local:List<Anim.Clip>,rig:Rig.Rig,bake:bool,pins:Proof.Pins,selected:Transfer.Batch,warm:bool) -> json {
+    const err=J.fields(recipe,"schema name fps frames loop layers markers sources");
     if (err!="") { return failed(err); }
     if (J.text(recipe,"schema")!="vbuilder.performance/1") { return failed("expected schema vbuilder.performance/1"); }
     const name=J.text(recipe,"name");
@@ -478,27 +565,58 @@ fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
     if (rig.count()<1) { return failed("empty target rig"); }
     if (rig.count()>1048576/(frames+1)) { return failed("timeline exceeds 1,048,576 joint samples"); }
     const indices:Map<string,int32> = Map.New();
+    // Match the same Mixamo, Blender and side-suffix labels during region
+    // selection and mirror edits as during cross-project transfer.
+    const roles:List<string> = List.New(); const opposites:Map<string,int32> = Map.New();
     for i in 0..rig.count() {
         const bone=rig.bones.Get(i);
         if (bone.name=="" || indices.Has(bone.name)) { return failed("empty or duplicate bone name: "+bone.name); }
         indices.Set(bone.name,i);
+        var role=Maps.anatomy(bone.name);
+        if (role=="") { role=bone.name.ToLower(); }
+        roles.Push(role);
+        if (opposites.Has(role)) { opposites.Set(role,-1); }
+        else { opposites.Set(role,i); }
     }
     const rows=Json.Get(recipe,"layers");
     if (Json.Type(rows)!="array" || Json.Len(rows)==0) { return failed("layers: expected a non-empty array"); }
-    // Resolve repeats in constant time. Unreferenced previews may share
-    // names, so only diagnose duplicates when a layer selects a source.
+    var definitions=Json.Array();
+    if (Json.Has(recipe,"sources")) { definitions=Json.Get(recipe,"sources"); }
+    var batch=selected;
+    if (!warm) { batch=Transfer.select_clips(definitions,rows,rig,pins); }
+    if (batch.error!="") { return failed(batch.error); }
+    // Keep project and imported actions in distinct namespaces. Resolve
+    // repeated layers by index without copying any library or curves.
+    const banks:Map<string,int32> = Map.New();
     const sources:Map<string,int32> = Map.New();
-    for i in 0..clips.Len() {
-        const id=clips.Get(i).name;
+    for i in 0..local.Len() {
+        const id=":"+local.Get(i).name;
         if (sources.Has(id)) { sources.Set(id,-1); }
         else { sources.Set(id,i); }
+    }
+    for i in 0..batch.banks.Len() {
+        const bank=batch.banks.Get(i);
+        const origin=J.text(bank.report,"id"); banks.Set(origin,i);
+        const prefix=origin+":";
+        for j in 0..bank.clips.Len() {
+            const c=bank.clips.Get(j); const id=prefix+c.name;
+            if (sources.Has(id)) { sources.Set(id,-1); }
+            else { sources.Set(id,j); }
+        }
     }
     const layers:List<Layer> = List.New();
     var soloing=false;
     for i in 0..Json.Len(rows) {
         const l=layer();
-        const reason=l.read(J.row(rows,i),clips,rig,frames,indices,sources);
+        const row=J.row(rows,i); const origin=J.text(row,"source");
+        var clips=local;
+        if (banks.Has(origin)) { l.bank=banks.Get(origin); clips=batch.banks.Get(l.bank).clips; }
+        const reason=l.read(row,clips,rig,frames,indices,sources,roles,opposites);
         if (reason!="") { return failed("layers"+J.at(i)+": "+reason); }
+        if (l.bank>=0) {
+            const support=batch.banks.Get(l.bank).support;
+            l.grounded=support.Len()>0 && support.Get(l.source).tracks.Len()>0;
+        }
         if (l.solo && !l.mute) { soloing=true; }
         layers.Push(l);
     }
@@ -524,6 +642,7 @@ fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
     Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
     Json.Set(out,"active_layers",J.idx(active.Len())); Json.Set(out,"frames",J.idx(frames));
     Json.Set(out,"tracks",J.idx(bones.Len())); Json.Set(out,"shapes",J.idx(targets.Len()));
+    if (Json.Has(recipe,"sources")) { Json.Set(out,"sources",batch.reports); }
     if (!bake) { return out; }
     const doc=Json.Object();
     Json.Set(doc,"schema",Json.FromString("vbuilder.timeline/1"));
@@ -536,7 +655,7 @@ fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
     const tracks=Json.Array();
     for i in 0..bones.Len() {
         const index=bones.Get(i); const joint=rig.bones.Get(index);
-        const keys=joint_keys(index,joint,active,clips,rate,frames,loop);
+        const keys=joint_keys(index,joint,active,local,batch,rate,frames,loop);
         if (Json.Len(keys)==0) { return failed("transform outside timeline range on "+joint.name); }
         const row=Json.Object();
         Json.Set(row,"bone",Json.FromString(joint.name)); Json.Set(row,"mode",Json.FromString("replace"));
@@ -547,21 +666,36 @@ fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
     const shapes=Json.Array();
     for i in 0..targets.Len() {
         const index=targets.Get(i); const target=rig.shapes.items.Get(index);
-        const keys=shape_keys(index,rig,active,clips,rate,frames,loop);
+        const keys=shape_keys(index,rig,active,local,batch,rate,frames,loop);
         const row=Json.Object();
         Json.Set(row,"part",Json.FromString(target.part)); Json.Set(row,"name",Json.FromString(target.name));
         Json.Set(row,"curve",Json.FromString("linear")); Json.Set(row,"keys",keys);
         Json.Push(shapes,row); total+=Json.Len(keys);
     }
     if (targets.Len()>0) { Json.Set(doc,"shapes",shapes); }
-    Json.Set(out,"keys",J.idx(total)); Json.Set(out,"timeline",doc);
+    Json.Set(out,"keys",J.idx(total));
+    if (batch.banks.Len()>0) {
+        const why=settle(active,rig,batch,rate,frames,doc,out);
+        if (why!="") { return failed("foot contacts: "+why); }
+    }
+    Json.Set(out,"timeline",doc);
     return out;
 }
 
 pub fn validate(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig) -> json {
-    return build(recipe,clips,rig,false);
+    return build(recipe,clips,rig,false,Proof.create(),Transfer.empty_batch(),false);
 }
 
 pub fn compose(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig) -> json {
-    return build(recipe,clips,rig,true);
+    return build(recipe,clips,rig,true,Proof.create(),Transfer.empty_batch(),false);
+}
+
+pub fn compose_with(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,pins:Proof.Pins) -> json {
+    return build(recipe,clips,rig,true,pins,Transfer.empty_batch(),false);
+}
+
+// A desktop drag may reuse its already validated source selection. File
+// publication and explicit commits always use fresh compose/validate paths.
+pub fn preview(recipe:json,local:List<Anim.Clip>,rig:Rig.Rig,selected:Transfer.Batch) -> json {
+    return build(recipe,local,rig,true,Proof.create(),selected,true);
 }

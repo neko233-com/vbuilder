@@ -9,6 +9,7 @@ import "FsUtil.wang" as Files;
 import "MovieFile.wang" as Native;
 import "Performance.wang" as Performance;
 import "ProjectCapacity.wang" as Capacity;
+import "RetargetPins.wang" as Proof;
 import "StudioPacks.wang" as Packs;
 import "Timeline.wang" as Timeline;
 import Utf8;
@@ -20,7 +21,7 @@ pub fn usage() -> string {
 pub fn tool() -> json {
     return Json.Parse(r#"{
         "name":"motion_compose",
-        "description":"List resolved project and library actions with list=true, or compose an inline vbuilder.performance/1 recipe. Preview returns a validated vbuilder.timeline/1. Only out creates a new timeline. The source project and existing files are preserved.",
+        "description":"List resolved actions with list=true or compose an inline vbuilder.performance/1 recipe. Retarget other project action banks via sources and layer source. Preview returns a validated vbuilder.timeline/1. Only out creates a new timeline. The source project and existing files are preserved.",
         "inputSchema":{
             "type":"object","required":["project"],"additionalProperties":false,
             "properties":{
@@ -38,6 +39,25 @@ pub fn tool() -> json {
                         ]},
                         "frames":{"type":"integer","minimum":1,"maximum":3600,"description":"Last frame, including both frame 0 and this endpoint."},
                         "loop":{"type":"boolean"},
+                        "sources":{"type":"array","description":"Use project-owned actions on a different binding. Relative paths resolve from the process working directory.","items":{
+                            "type":"object","required":["id","project"],"additionalProperties":false,
+                            "properties":{
+                                "id":{"type":"string","pattern":"^[A-Za-z0-9_]{1,48}$"},
+                                "project":{"type":"string","description":"Source .vproject with binding and sibling .actions.json."},
+                                "project_revision":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                                "bank_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+                                "pairs":{"type":"array","description":"Explicit [source joint, target joint] overrides before automatic matching.","items":{
+                                    "type":"array","items":{"type":"string"},"minItems":2,"maxItems":2
+                                }},
+                                "skip":{"type":"array","items":{"type":"string"},"uniqueItems":true},
+                                "scale":{"description":"Root translation multiplier. Defaults to target/source height.","oneOf":[
+                                    {"enum":["height","legs"]},{"type":"number","exclusiveMinimum":0,"maximum":1000000000}
+                                ]},
+                                "align":{"type":"boolean","description":"Correct local rotations for the two bind axes. Default true."},
+                                "contact":{"enum":["feet"],"description":"Transfer grounded ankle paths by leg length using two-bone IK. Requires matched leg chains."},
+                                "partial":{"type":"boolean","description":"Allow unmatched channels, reported in omitted. Default false."}
+                            }
+                        }},
                         "markers":{"type":"array","items":{
                             "type":"object","required":["name","time"],"additionalProperties":false,
                             "properties":{"name":{"type":"string"},"time":{"type":"number","description":"Seconds at a whole frame, ascending."}}
@@ -46,12 +66,14 @@ pub fn tool() -> json {
                             "type":"object","required":["clip"],"additionalProperties":false,
                             "properties":{
                                 "clip":{"type":"string","description":"Exact name returned by list=true."},
+                                "source":{"type":"string","description":"One of the recipe source ids. Omit to use the target project library."},
                                 "start":{"type":"integer","minimum":0,"description":"First frame, default 0."},
                                 "end":{"type":"integer","minimum":1,"description":"Inclusive last frame, default frames."},
                                 "fadeIn":{"type":"integer","minimum":0,"description":"Frames"},
                                 "fadeOut":{"type":"integer","minimum":0,"description":"Frames"},
                                 "offset":{"type":"number","minimum":0,"description":"Source start in seconds."},
                                 "limit":{"type":"number","exclusiveMinimum":0,"description":"Source end in seconds."},
+                                "hold":{"type":"number","minimum":0,"description":"Freeze at this absolute source second through the layer. Overrides trim, speed, repeat and reverse."},
                                 "speed":{"type":"number","exclusiveMinimum":0,"maximum":16},
                                 "weight":{"type":"number","minimum":0,"maximum":1},
                                 "mask":{"oneOf":[
@@ -105,13 +127,19 @@ fn publish(path:string,data:string) -> string {
 // to stale data or reuse an open document across separate client requests.
 pub class Snapshot {
     path:string; document:Docs.Document; store:Packs.Store;
-    bank:Bank.Bank; count:int32; clips:List<Anim.Clip>;
-    fn prepare(project:string) -> json {
+    bank:Bank.Bank; count:int32; clips:List<Anim.Clip>; pins:Proof.Pins;
+    pub fn current() -> bool {
+        return self.path!="" && self.document.current() && self.bank.current() && !self.store.refresh() && self.pins.current();
+    }
+    pub fn prepare(project:string) -> json {
         if (self.path==project && self.path!="") {
-            if (!self.document.current() || !self.bank.current() || self.store.refresh()) {
+            if (!self.current()) {
                 return failure("E_CONFLICT","Project or action library changed during the program");
             }
             return Json.Null();
+        }
+        if (self.path!="" && (!self.current() || !self.pins.remember(self.document,self.bank))) {
+            return failure("E_CONFLICT","An earlier project or action library changed during the program");
         }
         self.path=""; self.clips.Clear(); self.bank=Bank.empty();
         self.document=Docs.empty();
@@ -134,7 +162,7 @@ pub class Snapshot {
 }
 
 pub fn snapshot() -> Snapshot {
-    return new Snapshot { path:"",document:Docs.empty(),store:Packs.builtins(),bank:Bank.empty(),count:0,clips:List.New() };
+    return new Snapshot { path:"",document:Docs.empty(),store:Packs.builtins(),bank:Bank.empty(),count:0,clips:List.New(),pins:Proof.create() };
 }
 
 fn execute(project:string,listing:bool,recipe:json,out:string,recipe_path:string,recipe_text:string,state:Snapshot) -> json {
@@ -172,8 +200,14 @@ fn execute(project:string,listing:bool,recipe:json,out:string,recipe_path:string
         Json.Set(report,"count",J.idx(clips.Len())); Json.Set(report,"clips",rows);
         return report;
     }
-    const result=Performance.compose(recipe,clips,d.r);
-    if (!J.flag(result,"ok")) { return failure("E_PERFORMANCE",J.text(result,"error")); }
+    const result=Performance.compose_with(recipe,clips,d.r,state.pins);
+    if (!J.flag(result,"ok")) {
+        const why=J.text(result,"error");
+        if (why.Contains("E_CONFLICT:")) { return failure("E_CONFLICT",why); }
+        return failure("E_PERFORMANCE",why);
+    }
+    if (Json.Has(result,"sources")) { Json.Set(report,"sources",Json.Get(result,"sources")); }
+    if (Json.Has(result,"contacts")) { Json.Set(report,"contacts",Json.Get(result,"contacts")); }
     const timeline=Json.Get(result,"timeline");
     const data=Json.Stringify(timeline)+"\n";
     const why=verify(data,d,store,result);
@@ -195,7 +229,7 @@ fn execute(project:string,listing:bool,recipe:json,out:string,recipe_path:string
         const rec=Files.read_text_record(recipe_path);
         if (!rec.ok || rec.data!=recipe_text) { return failure("E_CONFLICT","recipe changed during composition"); }
     }
-    if (!d.current() || !bank.current() || store.refresh()) {
+    if (!state.current()) {
         return failure("E_CONFLICT","project or action library changed during composition");
     }
     const err=publish(out,data);

@@ -1,0 +1,150 @@
+// Project-owned actions only. Local packs and the destination library never
+// participate in the source lookup, even when a clip can be found in both.
+import "ActionBank.wang" as Actions;
+import "AgentDoc.wang" as Docs;
+import "Anim.wang" as Anim;
+import "EditJson.wang" as J;
+import "MovieFile.wang" as Native;
+import "ProjectFile.wang" as Project;
+import "RetargetMap.wang" as Maps;
+import "RetargetPins.wang" as Proof;
+import "Rig.wang" as Rig;
+import "StudioPacks.wang" as Packs;
+
+fn validate(source:json) -> string {
+    const extra=J.fields(source,"id project project_revision bank_sha256 pairs skip scale align partial contact");
+    if (extra!="") { return extra; }
+    const id=J.text(source,"id"); const path=J.text(source,"project");
+    if (!Packs.safe_id(id) || id.Contains("-")) { return "id: expected 1..48 letters, digits or underscores"; }
+    if (!Native.clean(path) || !Project.is_manifest(path)) { return "expected a local source .vproject path"; }
+    for key in ["project_revision","bank_sha256"] {
+        if (!Json.Has(source,key)) { continue; }
+        const s=J.text(source,key);
+        if (s.Len()!=64) { return key+": expected a SHA-256 digest"; }
+        for i in 0..s.Len() {
+            if (!"0123456789abcdef".Contains(s.Substr(i,1))) { return key+": expected lowercase SHA-256"; }
+        }
+    }
+    return Maps.options(source);
+}
+
+pub class Bank {
+    clips:List<Anim.Clip>; error:string; project_revision:string; bank_sha256:string; report:json;
+    support:List<Anim.Clip>;
+
+    fn load(source:json,target:Rig.Rig,all:bool,wanted:Map<string,bool>,pins:Proof.Pins) -> string {
+        const path=J.text(source,"project");
+        const d=Docs.read(path);
+        if (d.error!="") { return d.error; }
+        if (d.r.count()==0 || d.links.binding=="") { return "source project requires a saved binding"; }
+        d.parts.Clear(); d.r.skins.Clear();
+        self.project_revision=d.revision;
+        if (Json.Has(source,"project_revision") && J.text(source,"project_revision")!=self.project_revision) {
+            return "E_CONFLICT: source project revision changed";
+        }
+        const src=Actions.load(d.links.binding,d.r);
+        if (src.error!="") { return src.error; }
+        self.bank_sha256=src.digest;
+        if (Json.Has(source,"bank_sha256") && J.text(source,"bank_sha256")!=src.digest) {
+            return "E_CONFLICT: source action library changed";
+        }
+        if (src.clips.Len()==0) { return "source project has no .actions.json clips"; }
+        if (!pins.remember(d,src)) { return "E_CONFLICT: source changed during the program"; }
+        const map=Maps.prepare(d.r,target,source);
+        if (map.error!="") { return map.error; }
+        const rows=Json.Array(); const skipped=Json.Array();
+        for i in 0..src.clips.Len() {
+            const c=src.clips.Get(i);
+            if (!all && !wanted.Has(c.name)) { continue; }
+            const out=map.action(c);
+            if (map.error!="") { return map.error; }
+            if (out.tracks.Len()==0) {
+                if (!all) { return c.name+": no mapped tracks remain"; }
+                Json.Push(skipped,Json.FromString(c.name)); continue;
+            }
+            const row=Json.Object(); Json.Set(row,"name",Json.FromString(c.name));
+            if (J.text(source,"contact")=="feet") {
+                const schedule=Anim.blank_clip(c.name,c.duration,c.loop);
+                const why=map.feet.correct(d.r,target,c,out,row,schedule,0);
+                if (why!="") { return c.name+": "+why; }
+                self.support.Push(schedule);
+                for ci in 0..map.feet.curves.Len() {
+                    const curve=map.feet.curves.Get(ci);
+                    var slot= -1;
+                    for j in 0..out.tracks.Len() { if (out.tracks.Get(j).bone==curve.bone) { slot=j; } }
+                    if (slot<0) { out.tracks.Push(curve); } else { out.tracks.Set(slot,curve); }
+                }
+                out.root_motion=Anim.root_motion_of(out);
+            }
+            self.clips.Push(out);
+            Json.Set(row,"duration",Json.FromF64(c.duration)); Json.Set(row,"loop",Json.FromBool(c.loop));
+            Json.Set(row,"tracks",J.idx(out.tracks.Len())); Json.Push(rows,row);
+        }
+        if (all && self.clips.Len()==0) { return "no mapped actions remain"; }
+        self.report=map.report;
+        Json.Set(self.report,"id",Json.FromString(J.text(source,"id")));
+        Json.Set(self.report,"project",Json.FromString(path));
+        Json.Set(self.report,"project_revision",Json.FromString(self.project_revision));
+        Json.Set(self.report,"bank_sha256",Json.FromString(self.bank_sha256));
+        Json.Set(self.report,"clips",rows); Json.Set(self.report,"skipped_clips",skipped);
+        return "";
+    }
+}
+
+pub fn empty() -> Bank {
+    return new Bank {clips:List.New(),error:"",project_revision:"",bank_sha256:"",report:Json.Object(),support:List.New()};
+}
+
+// The shelf can preview and audition the whole group on the destination.
+pub fn library(source:json,target:Rig.Rig) -> Bank {
+    const bank=empty(); const pins=Proof.create();
+    bank.error=validate(source);
+    if (bank.error=="") { bank.error=bank.load(source,target,true,Map.New(),pins); }
+    if (bank.error=="" && !pins.current()) { bank.error="E_CONFLICT: source changed while loading"; }
+    if (bank.error!="") { bank.clips.Clear(); }
+    return bank;
+}
+
+class Selection { id:string; used:bool; clips:Map<string,bool>; }
+
+pub class Batch {
+    error:string; banks:List<Bank>; reports:json;
+    // Group clip requests before touching the filesystem. An unreferenced
+    // shelf is legal and never triggers I/O. Resolve repeats once per clip.
+    fn load(sources:json,layers:json,target:Rig.Rig,pins:Proof.Pins) -> string {
+        if (Json.Type(sources)!="array") { return "sources: expected an array"; }
+        const ids:Map<string,int32> = Map.New();
+        const requests:List<Selection> = List.New();
+        for i in 0..Json.Len(sources) {
+            const q=J.row(sources,i); const at="sources"+J.at(i)+": ";
+            const issue=validate(q); if (issue!="") { return at+issue; }
+            const id=J.text(q,"id");
+            if (ids.Has(id)) { return at+"duplicate source id "+id; }
+            ids.Set(id,i); requests.Push(new Selection {id:id,used:false,clips:Map.New()});
+        }
+        for i in 0..Json.Len(layers) {
+            const l=J.row(layers,i); if (!Json.Has(l,"source")) { continue; }
+            const id=J.text(l,"source"); const at="layers"+J.at(i)+": ";
+            if (!ids.Has(id)) { return at+"unknown source id "+id; }
+            const name=J.text(l,"clip");
+            if (!J.label(name)) { return at+"clip: expected a non-empty source name"; }
+            const request=requests.Get(ids.Get(id)); request.used=true; request.clips.Set(name,true);
+        }
+        for i in 0..requests.Len() {
+            const request=requests.Get(i); if (!request.used) { continue; }
+            const b=empty(); const q=J.row(sources,i);
+            const issue=b.load(q,target,false,request.clips,pins);
+            if (issue!="") { return "sources"+J.at(i)+" "+request.id+": "+issue; }
+            self.banks.Push(b); Json.Push(self.reports,b.report);
+        }
+        if (!pins.current()) { return "E_CONFLICT: a source changed during transfer"; }
+        return "";
+    }
+}
+
+pub fn empty_batch() -> Batch { return new Batch {error:"",banks:List.New(),reports:Json.Array()}; }
+
+pub fn select_clips(sources:json,layers:json,target:Rig.Rig,pins:Proof.Pins) -> Batch {
+    const b=empty_batch();
+    b.error=b.load(sources,layers,target,pins); return b;
+}

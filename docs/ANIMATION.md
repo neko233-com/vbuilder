@@ -47,6 +47,30 @@ A project's optional `.actions.json` sits next to its matching `.binding.json`. 
 
 `--model HERO.vproject` applies the project's active model, binding and art review rules to the explicit take. This leaves its linked timeline intact. The exported curves can play independently of the recipe and motion library. Keep the source recipe and bank to revise the mix. [Layer reference](spec.md#project-actions-and-layered-performances)
 
+### Transfer a project action
+
+Build the Wanxi example first. Use the following recipe with the actual source path in place of `build/wanxi/patrol.vproject`. Paths resolve from the working directory. Save it as `build/step.json` and preview on a second bound character.
+
+```json
+{
+  "schema":"vbuilder.performance/1",
+  "name":"transferred_step",
+  "fps":30,
+  "frames":42,
+  "sources":[{"id":"patrol","project":"build/wanxi/patrol.vproject","partial":true,"scale":"legs","contact":"feet"}],
+  "layers":[
+    {"source":"patrol","clip":"run","start":0,"end":30},
+    {"source":"patrol","clip":"run","hold":0.3,"start":26,"end":42,"fadeIn":4}
+  ]
+}
+```
+
+```powershell
+& $vb anim compose examples/characters/noon.vproject build/step.json --json
+```
+
+Inspect `sources[0].pairs` and `omitted`. The example allows missing accessory tracks because the destination has a smaller skeleton. For production, review missing tracks and specify intentional omissions in `skip`. Pin `project_revision` and `bank_sha256` from the preview on the source before baking. The reported `contacts` describe ankle support on the target's flat rest floor. Check slopes and obstacles separately in the game scene.
+
 ## Catalog and preview
 
 The first 20 entries are the core set below. Another 108 procedural clips cover Travel

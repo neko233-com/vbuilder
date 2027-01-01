@@ -238,6 +238,7 @@ pwsh -NoProfile -File ./scripts/build.ps1
 ## 动作合成
 
 在动画工作区的「动作合成」中接续动作、分部位叠加、镜像或倒放，保存编排或转成可编辑时间轴。CLI 的 `anim compose` 和 MCP 的 `motion_compose` 共用[同一套编排](docs/ANIMATION.md#compose-a-performance)。[万汐工程](examples/characters/wanxi/README.md)提供 43 个角色动作、九层巡检示例和 BlackEngine 运动场景。
+[跨工程动作转移](docs/ANIMATION.md#transfer-a-project-action)支持核对骨骼映射、保留某一时刻的姿势，并按目标腿长补偿触地动作。
 
 ## 骨骼与动画（v0.3.0）
 

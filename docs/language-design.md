@@ -136,6 +136,8 @@ A desktop preview is a separate actor and playback cache, not a script mutation.
 
 The animation workspace, CLI and MCP resolve the active binding's actions before the retargeted library. A `vbuilder.performance/1` document describes ordered clip placement in destination frames with independent source-time trims. Composition evaluates it against one target skeleton and emits editable timeline tracks. Local strips can also pin one action in `projectAction` so a same-named built-in cannot change playback after transfer. Geometry scripts remain independent of motion library installation. See [project actions](spec.md#project-actions-and-layered-performances).
 
+Cross-project layers qualify action names with a source ID. Resolve only referenced banks, reserve explicit joint pairs first and evaluate on the destination bind pose. A held pose samples one source second. Ground contact compensation operates on the target skeleton and reports residual error. Changing a referenced project or action bank invalidates the read snapshot.
+
 ## Motion identities
 
 Only a user-requested import may contact an HTTP(S) endpoint or fetch Git objects. Git reads a regular blob from a single commit without checking out a working tree; a directory, symlink or script is not a manifest. HTTP reads one response without following links. A preview does not publish. A confirmed import validates the whole group and can pin the source digest separately from the current installed revision.

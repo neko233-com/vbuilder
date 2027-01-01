@@ -762,12 +762,20 @@ A `vbuilder.performance/1` recipe produces a `vbuilder.timeline/1` document. Onl
 |---|---|
 | `name`, `fps`, `frames` | 1–48 lowercase ASCII letters, digits or underscores. Use a timeline frame rate or rational pair. Frame zero and the endpoint `frames` (1–3600) are both sampled. |
 | `layers`, `loop`, `markers` | Nonempty array of layers, optional timeline loop flag and ascending `{name,time}` markers. Marker time is in seconds on whole frames. |
+| `sources`, layer `source` | Optional array of source projects. Address one by ID on a layer to resolve a project-owned clip on the target skeleton. Omit `source` for the target's own library. |
+| Layer `hold` | Absolute source second from zero through the clip duration. The held pose overrides source trimming, speed, repeat and reverse. Windows, fades and masks still apply. |
 | Layer `clip`, `start`, `end` | Exact resolved name and inclusive destination frames. Defaults are 0 and the last frame. End must exceed start. |
 | `offset`, `limit`, `speed`, `reverse`, `repeat` | Source range in seconds, defaulting to the whole clip. Speed is greater than zero and at most 16. Reverse and repeat are boolean. |
 | `mask` | `all`, `body`, `upper`, `lower`, `root`, `head`, `face`, `hands`, `left_hand`, `right_hand`, `left_arm`, `right_arm` or a nonempty array of unique destination joint names. Shape tracks use `face` or `all`. |
 | `mode`, `weight`, `fadeIn`, `fadeOut` | `override` or `add`, weight in [0,1], two nonnegative fade lengths in frames whose sum cannot exceed the layer span. |
 | `mirror`, `mute`, `solo` | Boolean flags. Mirroring exchanges left and right before applying the target mask. |
 | `root` | `source` retains authored root motion. `match` aligns entry to earlier motion and carries loop displacement. `lock` fixes horizontal root position and keeps vertical motion. |
+
+A source requires a unique `id` (1–48 ASCII letters, digits or underscores) and a local `project` path to a bound `.vproject` with an action bank. Relative paths use the process working directory. Use the reported `project_revision` and `bank_sha256` to pin the two inputs. Changing either yields `E_CONFLICT`. The `sources` report includes mappings, joint counts, scale, omitted channels and the resolved clips.
+
+- Reserve unique `pairs` as `[sourceJoint,targetJoint]` before automatic matching. `skip` names source joints intentionally excluded. Review `omitted` when opting into `partial:true`. Unmatched tracks fail by default.
+- The root translation `scale` defaults to `height`. Choose `legs` for leg proportions, or set a positive number up to 1e9. Non-root segments use their relative lengths. Bind-axis alignment defaults to `align:true`.
+- Optional `contact:"feet"` requires mapped leg chains. It uses two-bone IK to restore ankle support while preserving airborne motion. Inspect the resulting `contacts` diagnostics, including `support_samples`, `reach_limited`, `max_before`, `max_after` and `root_drop`. Distances are in target model units.
 
 Desktop `--performance` resolves the same recipe in the animation workspace. The `vbuilder.gui.capture/1` report for a mix includes the `performance` path, `layers` count, current `frame` and `bank_sha256`.
 

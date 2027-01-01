@@ -1,0 +1,168 @@
+// One anatomical plan per pair of bindings. Keep the action knots sparse,
+// including the real u=1 displacement of a looping source clip.
+import "Anim.wang" as Anim;
+import "Binding.wang" as Binding;
+import "Core.wang" as Core;
+import "EditJson.wang" as J;
+import "MotionMap.wang" as Maps;
+import "RetargetFeet.wang" as Plant;
+import "Rig.wang" as Rig;
+
+fn length(b:Rig.Bone) -> float64 { return Core.vLen(Core.vSub(b.tail,b.head)); }
+
+fn labels(rows:json,i:int32) -> string {
+    const v=J.row(rows,i);
+    if (Json.Type(v)!="string" || !J.label(Json.AsString(v))) { return ""; }
+    return Json.AsString(v);
+}
+
+pub fn options(source:json) -> string {
+    if (Json.Has(source,"contact") && J.text(source,"contact")!="feet") { return "contact: expected feet"; }
+    for key in ["partial","align"] {
+        if (Json.Has(source,key) && Json.Type(Json.Get(source,key))!="bool") { return key+": expected a boolean"; }
+    }
+    const scale=Json.Get(source,"scale");
+    if (Json.Has(source,"scale") && J.text(source,"scale")!="height" && J.text(source,"scale")!="legs" &&
+        (!J.number(scale) || Json.AsF64(scale)<=0)) { return "scale: expected height, legs or a positive root translation factor"; }
+    const pairs=Json.Get(source,"pairs"); const skip=Json.Get(source,"skip");
+    if (Json.Has(source,"pairs") && Json.Type(pairs)!="array") { return "pairs: expected [source, target] rows"; }
+    if (Json.Has(source,"skip") && Json.Type(skip)!="array") { return "skip: expected an array of source joint names"; }
+    const seen:Map<string,bool> = Map.New(); const used:Map<string,bool> = Map.New();
+    for i in 0..Json.Len(pairs) {
+        const p=J.row(pairs,i); const at="pairs"+J.at(i)+": ";
+        if (Json.Type(p)!="array" || Json.Len(p)!=2 || labels(p,0)=="" || labels(p,1)=="") {
+            return at+"expected [source, target] joint names";
+        }
+        const src=labels(p,0); const dst=labels(p,1);
+        if (seen.Has(src)) { return at+"duplicate source joint "+src; }
+        if (used.Has(dst)) { return at+"duplicate target joint "+dst; }
+        seen.Set(src,true); used.Set(dst,true);
+    }
+    for i in 0..Json.Len(skip) {
+        const name=labels(skip,i);
+        if (name=="") { return "skip"+J.at(i)+": expected a joint name"; }
+        if (seen.Has(name)) { return "skip"+J.at(i)+": duplicate or paired source joint "+name; }
+        seen.Set(name,true);
+    }
+    return "";
+}
+
+// Reserve all explicit destinations before automatic matching. This makes
+// simultaneous swaps and tie-breaking independent of the input row order.
+fn overrides(plan:Maps.Plan,source:json) -> string {
+    const pairs=Json.Get(source,"pairs"); const skip=Json.Get(source,"skip");
+    const manual:Map<int32,int32> = Map.New(); const reserved:Map<int32,bool> = Map.New();
+    for i in 0..Json.Len(pairs) {
+        const p=J.row(pairs,i); const a=plan.slot(labels(p,0)); const b=plan.lookup(labels(p,1));
+        if (a<0) { return "pairs"+J.at(i)+": unknown source joint "+labels(p,0); }
+        if (b<0) { return "pairs"+J.at(i)+": unknown target joint "+labels(p,1); }
+        manual.Set(a,b); reserved.Set(b,true);
+    }
+    for i in 0..Json.Len(skip) {
+        const a=plan.slot(labels(skip,i));
+        if (a<0) { return "skip"+J.at(i)+": unknown source joint "+labels(skip,i); }
+        manual.Set(a,-1);
+    }
+    plan.reserve(manual,reserved);
+    for i in 0..plan.links.Len() {
+        if (!manual.Has(i)) { continue; }
+        const dst=manual.Get(i); const why=plan.set(i,dst,dst<0);
+        if (why!="") { return why; }
+    }
+    return "";
+}
+
+class Frame {
+    axes:List<float64>; scale:float64;
+    pub fn apply(track:Anim.Track,bone:string) -> Anim.Track {
+        if (self.axes.Len()!=0) { return Maps.change_basis(track,bone,self.axes,self.scale); }
+        // Keep authored Euler branches exactly on identical rest axes.
+        const t=Anim.track(bone);
+        for i in 0..track.keys.Len() {
+            const k=track.keys.Get(i);
+            t.keys.Push(Anim.key(k.u,k.rx,k.ry,k.rz,k.tx*self.scale,k.ty*self.scale,k.tz*self.scale));
+        }
+        return t;
+    }
+}
+
+pub class Transfer {
+    error:string; plan:Maps.Plan; frames:List<Frame>; target:string;
+    partial:bool; scale:float64; report:json; omitted:Map<string,bool>; feet:Plant.Feet;
+
+    fn initialize(src:Rig.Rig,dst:Rig.Rig,source:json) -> string {
+        const why=options(source); if (why!="") { return why; }
+        const a=Binding.rest_error(src); if (a!="") { return "source: "+a; }
+        const b=Binding.rest_error(dst); if (b!="") { return "target: "+b; }
+        if (!(src.height>0 && dst.height>0)) { return "expected positive character heights"; }
+        self.partial=J.flag(source,"partial");
+        self.plan=Maps.joints(src.names(),dst);
+        if (self.plan.error!="") { return self.plan.error; }
+        const err=overrides(self.plan,source); if (err!="") { return err; }
+        if (self.plan.mapped==0) { return "no joints map to this character; supply pairs"; }
+        self.scale=dst.height/src.height;
+        if (J.text(source,"scale")=="legs" || Json.Has(source,"contact")) {
+            self.feet=Plant.plan(src,dst,self.plan);
+            if (self.feet.error!="") { return self.feet.error; }
+            if (J.text(source,"scale")=="legs") { self.scale=self.feet.ratio; }
+        }
+        if (J.number(Json.Get(source,"scale"))) { self.scale=Json.AsF64(Json.Get(source,"scale")); }
+        const align=!Json.Has(source,"align") || J.flag(source,"align");
+        const mappings=Json.Array();
+        for i in 0..src.count() {
+            const f=new Frame {axes:List.New(),scale:self.scale};
+            self.frames.Push(f);
+            const link=self.plan.links.Get(i); const j=link.target;
+            if (j<0) { continue; }
+            const s=src.bones.Get(i); const t=dst.bones.Get(j);
+            // The root trajectory is already in a common Z-up world frame.
+            // Local offsets follow the corresponding bone instead.
+            if (s.parent>=0 && t.parent>=0 && Maps.anatomy(s.name)!="hips" && Maps.anatomy(t.name)!="hips") {
+                f.scale=length(t)/length(s);
+                if (align) {
+                    const axes=Anim.rest_basis(src,i,dst,j);
+                    if (axes.Get(0)+axes.Get(5)+axes.Get(10)<3.0-1e-14) { f.axes=axes; }
+                }
+            }
+            const pair=Json.Object();
+            Json.Set(pair,"source",Json.FromString(s.name)); Json.Set(pair,"target",Json.FromString(t.name));
+            Json.Set(pair,"method",Json.FromString(link.method())); Json.Set(pair,"scale",Json.FromF64(f.scale));
+            Json.Set(pair,"aligned",Json.FromBool(f.axes.Len()!=0)); Json.Push(mappings,pair);
+        }
+        self.target=Anim.skeleton_label(dst);
+        Json.Set(self.report,"pairs",mappings); Json.Set(self.report,"omitted",Json.Array());
+        Json.Set(self.report,"matched",J.idx(self.plan.mapped)); Json.Set(self.report,"scale",Json.FromF64(self.scale));
+        Json.Set(self.report,"source_bones",J.idx(src.count())); Json.Set(self.report,"target_bones",J.idx(dst.count()));
+        return "";
+    }
+
+    pub fn action(c:Anim.Clip) -> Anim.Clip {
+        const result=Anim.blank_clip(c.name,c.duration,c.loop);
+        if (self.error!="") { return result; }
+        result.copy_meta_from(c); result.source="retarget"; result.target=self.target;
+        const omitted=Json.Get(self.report,"omitted");
+        for i in 0..c.tracks.Len() {
+            const t=c.tracks.Get(i); const si=self.plan.slot(t.bone);
+            if (si<0) { self.error=c.name+": joint missing from source binding: "+t.bone; return result; }
+            const link=self.plan.links.Get(si);
+            if (link.target<0) {
+                if (!link.ignored && !self.partial) {
+                    self.error=c.name+": "+link.method()+" source joint "+t.bone+"; set pairs, skip or partial";
+                    return result;
+                }
+                if (!self.omitted.Has(t.bone)) { self.omitted.Set(t.bone,true); Json.Push(omitted,Json.FromString(t.bone)); }
+                continue;
+            }
+            result.tracks.Push(self.frames.Get(si).apply(t,self.plan.target(si)));
+        }
+        Json.Set(self.report,"omitted",omitted);
+        result.root_motion=Anim.root_motion_of(result);
+        return result;
+    }
+}
+
+pub fn prepare(src:Rig.Rig,dst:Rig.Rig,source:json) -> Transfer {
+    const t=new Transfer {error:"",plan:Maps.blank(),frames:List.New(),target:"",partial:false,scale:1,report:Json.Object(),omitted:Map.New(),feet:Plant.empty()};
+    t.error=t.initialize(src,dst,source);
+    return t;
+}
