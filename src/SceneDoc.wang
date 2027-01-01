@@ -10,8 +10,14 @@ import "PbrMaterial.wang" as Pm;
 
 pub fn schema_name() -> string { return "vbuilder.scene-doc/1"; }
 
+const MAX_MESHES:int32 = 10000;
+const MAX_VERTICES:int32 = 1600000;
+const MAX_TRIANGLES:int32 = 4000000;
+
 fn finite(x:float64) -> bool { return Math.Abs(x) <= 1000000000.0; }
-fn copy_json(x:json) -> json { return Json.Parse(Json.Stringify(x)); }
+// The empty path snapshots the root. A text round trip both allocates a
+// second representation and rounds some native float64 values on parse.
+fn copy_json(x:json) -> json { return Json.Get(x,""); }
 
 fn zero16() -> List<float64> {
     const m:List<float64> = List.New();
@@ -363,42 +369,58 @@ fn validate_locators_array(loc:json) -> string {
     return "";
 }
 
-fn validate_mesh_payload(mesh_id:string,mesh:json) -> string {
+// Every mesh uses the same dense array indices. Reuse the short decimal
+// paths across attributes and parts without retaining a per-vertex cache.
+class MeshCells {
+    paths:List<string>;
+    pub fn get(a:json,i:int32) -> json {
+        if (i<self.paths.Len()) { return Json.Get(a,self.paths.Get(i)); }
+        const key=ToString(i);
+        if (i==self.paths.Len() && i<65536) { self.paths.Push(key); }
+        return Json.Get(a,key);
+    }
+}
+
+fn validate_mesh_payload(mesh_id:string,mesh:json,cells:MeshCells) -> string {
     if (Json.Type(mesh)!="object") { return "invalid mesh payload: "+mesh_id; }
     const bad=J.fields(mesh,"vertices triangles uv material color metallic roughness pbr");
-    if (Json.Has(mesh,"pbr")) {
-        const pbr=Json.Get(mesh,"pbr");
-        if (Json.Type(pbr)!="string" || Pm.validate_text(Json.AsString(pbr))!="") { return "mesh "+mesh_id+" invalid pbr"; }
-    }
     if (bad!="") { return "mesh "+mesh_id+": "+bad; }
     if (!Json.Has(mesh,"vertices")) { return "mesh "+mesh_id+" missing vertices"; }
     const verts=Json.Get(mesh,"vertices");
     if (Json.Type(verts)!="array") { return "mesh "+mesh_id+" vertices must be an array"; }
     const n=Json.Len(verts);
-    if (n==0 || n%3!=0 || n/3>1600000) { return "mesh "+mesh_id+" invalid vertex count"; }
+    if (n==0 || n%3!=0 || n/3>MAX_VERTICES) { return "mesh "+mesh_id+" invalid vertex count"; }
     for i in 0..n {
-        const x=J.row(verts,i); const t=Json.Type(x);
+        const x=cells.get(verts,i); const t=Json.Type(x);
         if ((t!="int" && t!="float") || !finite(Json.AsF64(x))) { return "mesh "+mesh_id+" non-finite vertex"; }
     }
     if (!Json.Has(mesh,"triangles")) { return "mesh "+mesh_id+" missing triangles"; }
     const tris=Json.Get(mesh,"triangles");
     if (Json.Type(tris)!="array") { return "mesh "+mesh_id+" triangles must be an array"; }
     const tn=Json.Len(tris);
-    if (tn%3!=0 || tn/3>4000000) { return "mesh "+mesh_id+" invalid triangle count"; }
+    if (tn%3!=0 || tn/3>MAX_TRIANGLES) { return "mesh "+mesh_id+" invalid triangle count"; }
     const vc=n/3;
     for i in 0..tn {
-        const x=J.row(tris,i);
+        const x=cells.get(tris,i);
         if (Json.Type(x)!="int") { return "mesh "+mesh_id+" triangle index must be an integer"; }
         const idx=Json.AsI64(x);
         if (idx<0 || idx>=vc as int64) { return "mesh "+mesh_id+" triangle index out of range"; }
     }
     if (Json.Has(mesh,"uv")) {
         const uv=Json.Get(mesh,"uv");
-        if (Json.Type(uv)!="array" || Json.Len(uv)%2!=0 || Json.Len(uv)>24000000) { return "mesh "+mesh_id+" invalid uv array"; }
+        if (Json.Type(uv)!="array" || Json.Len(uv)%2!=0 || Json.Len(uv)>6*MAX_TRIANGLES) { return "mesh "+mesh_id+" invalid uv array"; }
         for i in 0..Json.Len(uv) {
-            const x=J.row(uv,i); const t=Json.Type(x);
+            const x=cells.get(uv,i); const t=Json.Type(x);
             if ((t!="int" && t!="float") || !finite(Json.AsF64(x))) { return "mesh "+mesh_id+" non-finite uv"; }
         }
+    }
+    return validate_material(mesh_id,mesh);
+}
+
+fn validate_material(mesh_id:string,mesh:json) -> string {
+    if (Json.Has(mesh,"pbr")) {
+        const pbr=Json.Get(mesh,"pbr");
+        if (Json.Type(pbr)!="string" || Pm.validate_text(Json.AsString(pbr))!="") { return "mesh "+mesh_id+" invalid pbr"; }
     }
     if (Json.Has(mesh,"material")) {
         const mat=Json.Get(mesh,"material");
@@ -420,6 +442,50 @@ fn validate_mesh_payload(mesh_id:string,mesh:json) -> string {
         const x=Json.Get(mesh,"roughness");
         if (!J.number(x) || Json.AsF64(x)<0.0 || Json.AsF64(x)>1.0) { return "mesh "+mesh_id+" invalid roughness"; }
     }
+    return "";
+}
+
+// For evaluated parts check the native arrays as we serialize them. Reading
+// the newly boxed scalars back via Json.Get would allocate a second snapshot
+// of every corner. External documents always use validate_mesh_payload.
+fn append_part(meshes:json,mesh_id:string,m:Core.Mesh) -> string {
+    const n=m.vcount(); const tn=m.tris.Len();
+    if (n==0 || n>MAX_VERTICES || m.y.Len()!=n || m.z.Len()!=n) { return "mesh "+mesh_id+" invalid vertex count"; }
+    if (tn%3!=0 || tn/3>MAX_TRIANGLES) { return "mesh "+mesh_id+" invalid triangle count"; }
+    if (m.has_uv && (m.uvu.Len()!=tn || m.uvv.Len()!=tn)) { return "mesh "+mesh_id+" invalid uv array"; }
+    const p=Json.Object();
+    var mat=m.mat_name; if (mat=="") { mat="default"; }
+    Json.Set(p,"material",Json.FromString(mat));
+    Json.Set(p,"color",J.xyz(Core.v3(m.r,m.g,m.b)));
+    Json.Set(p,"metallic",Json.FromF64(m.metallic));
+    Json.Set(p,"roughness",Json.FromF64(m.roughness));
+    if (m.pbr!="") { Json.Set(p,"pbr",Json.FromString(m.pbr)); }
+    const bad=validate_material(mesh_id,p);
+    if (bad!="") { return bad; }
+    const verts=Json.Array();
+    for i in 0..n {
+        const x=m.x.Get(i); const y=m.y.Get(i); const z=m.z.Get(i);
+        if (!finite(x) || !finite(y) || !finite(z)) { return "mesh "+mesh_id+" non-finite vertex"; }
+        Json.Push(verts,Json.FromF64(x)); Json.Push(verts,Json.FromF64(y)); Json.Push(verts,Json.FromF64(z));
+    }
+    Json.Set(p,"vertices",verts);
+    const tris=Json.Array();
+    for i in 0..tn {
+        const k=m.tris.Get(i);
+        if (k<0 || k>=n) { return "mesh "+mesh_id+" triangle index out of range"; }
+        Json.Push(tris,Json.FromI64(k as int64));
+    }
+    Json.Set(p,"triangles",tris);
+    if (m.has_uv) {
+        const uv=Json.Array();
+        for i in 0..tn {
+            const u=m.uvu.Get(i); const v=m.uvv.Get(i);
+            if (!finite(u) || !finite(v)) { return "mesh "+mesh_id+" non-finite uv"; }
+            Json.Push(uv,Json.FromF64(u)); Json.Push(uv,Json.FromF64(v));
+        }
+        Json.Set(p,"uv",uv);
+    }
+    Json.Set(meshes,mesh_id,p);
     return "";
 }
 
@@ -446,23 +512,58 @@ pub fn validate(doc:json) -> string {
     return validate_and_resolve(doc,scene_index());
 }
 
-fn validate_and_resolve(doc:json,batch:SceneIndex) -> string {
+fn validate_header(doc:json) -> string {
     if (Json.Type(doc)!="object") { return "expected a scene document object"; }
     if (J.text(doc,"schema")!=schema_name()) { return "expected schema "+schema_name(); }
     if (!Json.Has(doc,"revision")) { return "missing revision"; }
     const rev=Json.Get(doc,"revision"); const rt=Json.Type(rev);
     if ((rt!="int" && rt!="float") || !finite(Json.AsF64(rev)) || Json.AsF64(rev)<0.0) { return "invalid revision"; }
     if (Json.Has(doc,"active_scene") && Json.Type(Json.Get(doc,"active_scene"))!="string") { return "invalid active_scene"; }
+    return "";
+}
+
+// The editor has already matched the leading mesh rows to the evaluated
+// parts in script order. Publish only after geometry and links both pass.
+pub fn assemble_parts(doc:json,parts:List<Core.Mesh>) -> string {
+    const bad=validate_header(doc);
+    if (bad!="") { return bad; }
+    const rows=Json.Get(doc,"objects");
+    if (Json.Type(rows)!="array" || Json.Len(rows)<parts.Len()) { return "missing part objects"; }
+    if (parts.Len()>MAX_MESHES) { return "too many meshes"; }
+    const meshes=Json.Object();
+    for i in 0..parts.Len() {
+        const row=J.row(rows,i); const m=parts.Get(i);
+        if (J.text(row,"kind")!="mesh" || J.text(row,"part")!=m.name) { return "mismatched mesh for part: "+m.name; }
+        const mid=J.text(row,"mesh_id");
+        if (!J.label(mid) || mid.Len()>128 || mid.Contains(".") || mid.Contains("[")) { return "invalid mesh id"; }
+        if (Json.Has(meshes,mid)) { return "duplicate mesh id: "+mid; }
+        const why=append_part(meshes,mid,m);
+        if (why!="") { return why; }
+    }
+    const issue=validate_structure(doc,meshes,scene_index());
+    if (issue!="") { return issue; }
+    Json.Set(doc,"meshes",meshes);
+    return "";
+}
+
+fn validate_and_resolve(doc:json,batch:SceneIndex) -> string {
+    const header=validate_header(doc);
+    if (header!="") { return header; }
     const meshes=Json.Get(doc,"meshes");
     if (Json.Type(meshes)!="object") { return "expected meshes object"; }
     const mesh_ids=Json.Keys(meshes);
-    if (mesh_ids.Len()>10000) { return "too many meshes"; }
+    if (mesh_ids.Len()>MAX_MESHES) { return "too many meshes"; }
+    const cells=new MeshCells{paths:List.New()};
     for i in 0..mesh_ids.Len() {
         const mid=mesh_ids.Get(i);
         if (!J.label(mid) || mid.Len()>128) { return "invalid mesh id"; }
-        const why=validate_mesh_payload(mid,Json.Get(meshes,mid));
+        const why=validate_mesh_payload(mid,Json.Get(meshes,mid),cells);
         if (why!="") { return why; }
     }
+    return validate_structure(doc,meshes,batch);
+}
+
+fn validate_structure(doc:json,meshes:json,batch:SceneIndex) -> string {
     const collections=Json.Get(doc,"collections");
     if (Json.Type(collections)!="object") { return "expected collections object"; }
     const cnames=Json.Keys(collections);
@@ -630,11 +731,11 @@ pub fn add_mesh(doc:json,mesh_id:string,payload:json) -> string {
     if (Json.Type(meshes)!="object") { return "expected meshes object"; }
     if (!J.label(mesh_id) || mesh_id.Len()>128) { return "invalid mesh id"; }
     if (Json.Has(meshes,mesh_id)) { return "duplicate mesh id: "+mesh_id; }
-    if (Json.Keys(meshes).Len()>=10000) { return "mesh limit reached"; }
+    if (Json.Keys(meshes).Len()>=MAX_MESHES) { return "mesh limit reached"; }
     if (Json.Type(payload)!="object") { return "expected mesh payload object"; }
     const p=copy_json(payload);
     if (!Json.Has(p,"material")) { Json.Set(p,"material",Json.FromString("default")); }
-    const why=validate_mesh_payload(mesh_id,p);
+    const why=validate_mesh_payload(mesh_id,p,new MeshCells{paths:List.New()});
     if (why!="") { return why; }
     Json.Set(meshes,mesh_id,p);
     Json.Set(doc,"meshes",meshes);
