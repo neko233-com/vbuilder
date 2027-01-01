@@ -14,7 +14,7 @@ import "GltfFile.wang" as Gltf;
 import "GltfContainer.wang" as Container;
 import "ProjectLease.wang" as Lease;
 import OperatingSystem;
-import Utf8;
+import "ProjectCustody.wang" as Cust;
 
 fn is_output_of(row:json,src:Project.Input) -> bool {
     return J.text(row,"source")==src.rel && J.text(row,"alias")==src.alias && J.text(row,"role")==src.role;
@@ -52,24 +52,27 @@ fn unchanged(m:Project.Manifest,o:Plan.Options,p:Plan.Plan) -> bool {
         const row=J.row(p.outputs,i);
         if (J.text(row,"type")=="texture" && Disk.sha256(Project.full(m.dir,J.text(row,"texture")))!=J.text(row,"texture_sha256")) { return false; }
     }
-    if (p.previous=="") { return !Files.exists(p.receipt); }
-    return Plan.digest(p.receipt)==p.previous;
+    if (p.previous=="") { return !Cust.entry_exists(p.receipt); }
+    const old=Cust.held_receipt(p.receipt);
+    return old.error=="" && old.sha256==p.previous;
 }
 
 fn matches(path:string,prior:string) -> bool {
-    if (prior=="") { return !Files.exists(path); }
-    const meta=Plan.stat(path);
-    return J.flag(meta,"is_file") && !J.flag(meta,"is_symlink") && Disk.sha256(path)==prior;
+    if (prior=="") { return !Cust.entry_exists(path); }
+    const n=Cust.regular_size(path);
+    return n>=0 && Cust.held_digest(path,n)==prior;
 }
 
 fn mirror(row:json,artifact:json) -> bool {
     const path=J.text(row,"path"); const hash=J.text(artifact,"sha256"); const prior=J.text(row,"previous_sha256");
     if (!matches(path,prior)) { return false; }
     if (hash==prior) { return true; }
-    const data=Files.read_bytes(J.text(artifact,"published"));
-    if (data.Len()==0 || data.Len() as int64!=Json.AsI64(Json.Get(artifact,"bytes"))) { return false; }
+    const source=J.text(artifact,"published"); const n=Json.AsI64(Json.Get(artifact,"bytes"));
+    if (!Cust.regular_dir(Files.parent_of(source)) || Cust.regular_size(source)!=n) { return false; }
+    const data=Cust.held_bytes(source,n);
+    if (data.Len()==0 || data.Len() as int64!=n || Cust.bytes_digest(data)!=hash) { return false; }
     if (!Disk.write_atomic(path,data,prior!="")) { return false; }
-    return Disk.sha256(path)==hash;
+    return Cust.held_digest(path,n)==hash;
 }
 
 fn canonical_path(path:string) -> string {
@@ -128,48 +131,6 @@ fn path_identity(path:string) -> string {
     if (OperatingSystem.platform()=="windows") { return key.ToLower(); }
     return key;
 }
-fn hash_pin(s:string) -> bool {
-    return s.Len()==64 && Plan.valid_version(s.Substr(0,32)) && Plan.valid_version(s.Substr(32,32));
-}
-fn regular_dir(path:string) -> bool {
-    const st=Plan.stat(path); return J.flag(st,"is_dir") && !J.flag(st,"is_symlink");
-}
-fn regular_size(path:string) -> int64 {
-    const st=Plan.stat(path);
-    if (!J.flag(st,"is_file") || J.flag(st,"is_symlink")) { return -1; }
-    return Json.AsI64(Json.Get(st,"size"));
-}
-class DeliveryReceiptBytes {
-    text:string; sha256:string; bytes:int64; error:string;
-}
-fn held_receipt(path:string) -> DeliveryReceiptBytes {
-    const out=new DeliveryReceiptBytes {text:"",sha256:"",bytes:0,error:""};
-    const n=regular_size(path);
-    if (n<2 || n>33554432) { out.error="expected regular receipt of 2..33554432 bytes"; return out; }
-    const reader=Disk.reader();
-    if (!reader.open(path)) { out.error="cannot open delivery receipt"; return out; }
-    if (reader.size!=n) { reader.close(); out.error="receipt extent changed"; return out; }
-    const raw=reader.read_at(0,n as int32); reader.close();
-    if (reader.error!="" || raw.Len()!=n as int32 || regular_size(path)!=n || !Utf8.valid(raw)) {
-        out.error="receipt changed or is not UTF-8"; return out;
-    }
-    // Digest the exact held raw bytes, not a decoded or reformatted string.
-    const memory=Disk.reader(); memory.memory=raw; memory.size=n;
-    const sha=memory.digest(); memory.close();
-    if (!hash_pin(sha)) { out.error="receipt checksum failed"; return out; }
-    out.text=raw.AsString(); out.sha256=sha; out.bytes=n; return out;
-}
-fn held_artifact(path:string,n:int64,want:string) -> string {
-    const actual=regular_size(path);
-    if (actual<0) { return "missing"; }
-    if (actual!=n) { return "size"; }
-    const reader=Disk.reader();
-    if (!reader.open(path)) { return "missing"; }
-    if (reader.size!=n) { reader.close(); return "size"; }
-    const sha=reader.digest(); reader.close();
-    if (reader.error!="" || regular_size(path)!=n || sha!=want) { return "hash"; }
-    return "";
-}
 fn read_mismatch(rows:json,path:string,mirror:bool,problem:string) {
     if (problem=="") { return; }
     if (mirror) {
@@ -189,12 +150,12 @@ fn audit_fail(out:json,code:string,message:string) {
 // the old unqualified large-project audit; integer overflow always refuses.
 pub fn audit_pinned(path:string,pin:string,limit:int64) -> json {
     const out=Json.Parse(r#"{"schema":"vbuilder.project.delivery-audit/1","ok":false,"declared":0,"unique_declared":0,"readable":0,"unique_readable":0,"success_count":-1,"mismatches":[],"artifact_checks_started":0,"manifest_preflight":false,"match":false}"#);
-    if (limit<0 || (pin!="" && !hash_pin(pin))) { audit_fail(out,"E_USAGE","invalid receipt pin or byte limit"); return out; }
+    if (limit<0 || (pin!="" && !Cust.hash_pin(pin))) { audit_fail(out,"E_USAGE","invalid receipt pin or byte limit"); return out; }
     const receipt=resolve_receipt(path);
     Json.Set(out,"receipt",Json.FromString(receipt));
     const root=Files.parent_of(Files.abs_path(receipt)); const store=Project.full(root,".vbuilder");
-    if (!regular_dir(root)) { audit_fail(out,"E_READ","receipt parent must be a regular directory"); return out; }
-    const rec=held_receipt(receipt);
+    if (!Cust.regular_dir(root)) { audit_fail(out,"E_READ","receipt parent must be a regular directory"); return out; }
+    const rec=Cust.held_receipt(receipt);
     if (rec.error!="") { audit_fail(out,"E_READ",rec.error); return out; }
     Json.Set(out,"manifest_bytes",Json.FromI64(rec.bytes));
     Json.Set(out,"manifest_sha256",Json.FromString(rec.sha256));
@@ -219,7 +180,7 @@ pub fn audit_pinned(path:string,pin:string,limit:int64) -> json {
     for i in 0..declared {
         const a=J.row(arts,i); const leaf=J.text(a,"leaf"); const version=J.text(a,"version");
         const want=J.text(a,"sha256"); const bytes=row_i64(a,"bytes",-1);
-        if (!Plan.portable_output_leaf(leaf) || !Plan.valid_version(version) || !hash_pin(want) || bytes<1) {
+        if (!Plan.portable_output_leaf(leaf) || !Plan.valid_version(version) || !Cust.hash_pin(want) || bytes<1) {
             audit_mismatch(rows,"invalid_artifact","","artifact "+ToString(i)+" has invalid version, leaf, sha256 or byte extent"); continue;
         }
         const identity=version+"/"+leaf.ToLower();
@@ -248,14 +209,14 @@ pub fn audit_pinned(path:string,pin:string,limit:int64) -> json {
         var code="E_DELIVERY_AUDIT"; if (too_large) { code="E_LIMIT"; }
         audit_fail(out,code,"Delivery receipt failed preflight; no artifact content checked"); return out;
     }
-    if (declared>0 && !regular_dir(store)) {
+    if (declared>0 && !Cust.regular_dir(store)) {
         audit_mismatch(rows,"invalid_output_directory",".vbuilder","publication workspace must be a regular directory");
         Json.Set(out,"mismatches",rows); audit_fail(out,"E_DELIVERY_AUDIT","Publication workspace failed preflight"); return out;
     }
     const keys=versions.Keys();
     for i in 0..keys.Len() {
         const id=keys.Get(i);
-        if (!regular_dir(Project.full(store,id))) { audit_mismatch(rows,"invalid_output_directory",id,"publication version must be a regular directory"); }
+        if (!Cust.regular_dir(Project.full(store,id))) { audit_mismatch(rows,"invalid_output_directory",id,"publication version must be a regular directory"); }
     }
     if (Json.Len(rows)>0) {
         Json.Set(out,"mismatches",rows); audit_fail(out,"E_DELIVERY_AUDIT","Publication directories failed preflight"); return out;
@@ -265,12 +226,12 @@ pub fn audit_pinned(path:string,pin:string,limit:int64) -> json {
     for i in 0..declared {
         const a=J.row(arts,i); const leaf=J.text(a,"leaf"); const n=row_i64(a,"bytes",-1); const want=J.text(a,"sha256");
         const pub_path=Plan.published(root,J.text(a,"version"),leaf); const mir=Project.full(root,leaf);
-        const first=held_artifact(pub_path,n,want); started+=1;
-        const second=held_artifact(mir,n,want); started+=1;
+        const first=Cust.held_artifact(pub_path,n,want); started+=1;
+        const second=Cust.held_artifact(mir,n,want); started+=1;
         read_mismatch(rows,pub_path,false,first); read_mismatch(rows,mir,true,second);
         if (first=="" && second=="") { readable+=1; }
     }
-    const again=held_receipt(receipt);
+    const again=Cust.held_receipt(receipt);
     if (again.error!="" || again.bytes!=rec.bytes || again.sha256!=rec.sha256) {
         audit_mismatch(rows,"receipt_changed","","receipt changed during audit");
     }
@@ -300,9 +261,10 @@ pub class Batch {
         if (skip) { id=J.text(row,"version"); }
         if (Json.Has(row,"resume_version")) { id=J.text(row,"resume_version"); }
         const path=Plan.published(p.dir,id,leaf);
+        if (!Cust.regular_dir(Files.parent_of(path))) { return "Invalid publication version directory: "+path; }
         const meta=Plan.stat(path); const size=Json.AsI64(Json.Get(meta,"size"));
         if (size<=0 || !J.flag(meta,"is_file") || J.flag(meta,"is_symlink")) { return "Missing artifact: "+path; }
-        const hash=Disk.sha256(path);
+        const hash=Cust.held_digest(path,size);
         if (Json.Has(row,"resume_hash") && hash!=J.text(row,"resume_hash")) { return "Checkpoint artifact changed: "+path; }
         if (hash=="" || (skip && hash!=J.text(row,"previous_sha256"))) { return "Changed artifact: "+path; }
         if (fmt=="glb") {
@@ -500,7 +462,9 @@ pub class Batch {
             if (!Writer.write_new(p.receipt,body)) { return "Cannot create delivery manifest"; }
         } else if (Crypto.Sha256(body)!=p.previous) {
             const saved=Sys.FsWriteTextAtomic(Files.to_fs_path(p.receipt),body); Files.restore_cwd_root();
-            if (!J.flag(saved,"ok") || Plan.digest(p.receipt)!=Crypto.Sha256(body)) { return "Cannot publish delivery manifest"; }
+            if (!J.flag(saved,"ok")) { return "Cannot publish delivery manifest"; }
+            const rec=Cust.held_receipt(p.receipt);
+            if (rec.error!="" || rec.sha256!=Crypto.Sha256(body)) { return "Cannot publish delivery manifest"; }
         }
         const audited=audit(p.receipt);
         if (!J.flag(audited,"ok")) { self.code="E_AUDIT"; return J.text(audited,"message"); }

@@ -98,7 +98,7 @@ $preview.plan.outputs | Select-Object source,type,path,action
 - status、check、build 共用 `vbuilder.project.plan/1`。plan.sha256 绑定清单、输入角色、源码、关联检查文件、导出参数与目的地；不包含已有输出的状态。同源重复（含跨角色）报 E_SOURCE_CONFLICT；不同源同名输出报 E_OUTPUT_CONFLICT，大小写、斜线、重复分隔和单点目录不用于消歧。只做词法比较，不保证识别所有硬链接别名。
 - 输入计划额外记录每个源脚本的 `geometry_sha256` 与 `material_sha256`：只统计管道阶段 `|> material(...)` / `|> color(...)` 的材料参数与其余几何文本，独立调用形式保守地同时计入几何。GLB、PNG、glTF 使用几何+材料键；BIN、events 使用几何+绑定/时间轴链接键；纹理复制使用纹理内容键与源路径。仅改材质颜色/粗糙度等材料阶段时，受影响源只重建 glb/png/gltf（以及成对 BIN），其 events、纹理复制与未变化源保持 `skip`，增量产物哈希与全新目录构建一致。
 - 默认 GLB + PNG；`--size WxH` 每边 16–4096、最多 12 MiPixels，`--view` 支持 iso、quad、front、back、left、right、top、bottom。`--gltf` 追加外置 glTF 和对应 URI 的 BIN；`--events` 追加已绑定时间轴的 .events.json，不会把静态 GLB 变成动画。`--textures` 原样复制各资产显式声明的工程相对 `textureFiles` PNG 数组，不推断或改写材质。所有文件共用同一重名检查。`--only REL` 仅处理该声明，推荐另选独立输出目录，避免将原交付清单切换为单件。
-- build --dry-run 执行源、绑定、动作与评审预检，列出 create、replace、skip；不渲染、不创建目录或锁。正式构建的 built 是成功交付的源数，exported 是实际重新生成产物的源数，artifacts 是唯一文件清单（source、type、bytes、sha256）。命中缓存要求输入键与版本文件、兼容副本的内容哈希一致；未命中按产物重建，glTF 与 BIN 成对更新。仍执行输入检查，缓存不是安全信任边界。
+- build --dry-run 执行源、绑定、动作与评审预检，列出 create、replace、skip；不渲染、不创建目录或锁。正式构建的 built 是成功交付的源数，exported 是实际重新生成产物的源数，artifacts 是唯一文件清单（source、type、bytes、sha256）。命中缓存要求输入键与版本文件、兼容副本的内容哈希一致；未命中按产物重建，glTF 与 BIN 成对更新。缓存读取也复用有界 held 原始清单与精确散列；旧清单中的路径不参与读路径推导。构建规划在任何产物散列前校验派生版本目录与候选叶文件（缺失为普通未命中，已知符号链接/非普通条目拒绝），命中还需版本与兼容副本的 held 长度和散列一致。重复内容键保持既有索引行为，不是路径授权；提交时再次校验清单，并核对待发布副本原始字节。仍执行输入检查，缓存不是安全信任边界。
 - **消费正式版本**：读 outDir/vbuilder.build.json（`vbuilder.project.delivery/1`）一次，按 artifacts[].published 读取已回读的版本文件，或相对清单目录拼 `.vbuilder/<version>/<leaf>`。当前清单在所有文件完成后一次发布。路径 `path` 是旧工具用的平铺兼容副本，只保证单文件写入原子性；中途失败可能暂时新旧混合，不能用平铺目录枚举来判断批次成功。保留旧版本和未提交的暂存文件，不自动删除用户数据。发布锁只协调遵守同一协议的写入端，不承诺硬件断电耐久性。
 - **交付清单核对**：清单写入 `success_count`（唯一可读产物数），多输出（如 GLB + glTF + BIN、多部件）也按唯一文件计数。`project delivery-audit PATH [--json]`（别名 `project verify-delivery`，`PATH` 可为 .vproject、输出目录或 vbuilder.build.json）逐条校验 published 与兼容副本存在、为普通文件、字节数与 sha256 一致且路径不重复，报告 `ok`、`declared`、`unique_declared`、`readable`、`unique_readable`、`success_count`、`match` 与 `mismatches`；不一致返回 `E_DELIVERY_AUDIT`。审计按清单父目录与严格的 `version` / `leaf` 推导发布路径（`.vbuilder/<version>/<leaf>`）和兼容路径（`<leaf>`），旧路径仅用于校对归属，绝不作为读取指令。清单原始 UTF-8 字节上限 32 MiB；完整形状、重复与路径归属、总预算在产物内容读取前预检。拒绝已知符号链接的发布目录或非普通文件；使用 held reader 核对精确长度和 SHA-256。可选 `--expect-sha256 HASH` 固定原始清单，`--byte-limit N` 为两份产物的总读取字节预算（省略时维持原大型工程行为，整数溢出仍拒绝）；报告 `manifest_sha256`、`manifest_preflight`、`artifact_checks_started`。移动旧交付清单不会自动重新解释绝对/相对路径，请重新构建。父目录应由调用方控制；不是并发快照或全祖先无链接保证。`project build` 成功报告同样带 `success_count`、`artifact_count` 与 `delivery_audit`，清单与磁盘不一致不会冒充成功。
 
@@ -196,3 +196,11 @@ pwsh -NoProfile -File scripts/test-project-delivery-custody.ps1 -Binary build/bi
 ```
 
 官方 Wang 1.1.0，锁定依赖不变；最终所有权检查 11,170 函数 / 557 模块、0 诊断；一次 hosted CWANG=1 native CLI 构建，plugins off（26,754,024 bytes，SHA-256 `f26eb6f998c0b51e3c3f6e45a5b1cd892c929b3d9ebc599ebf562c0062c0d493`）。真实 `project build --no-render --gltf` 产生 ` lead.glb`、` lead.gltf`、`~20lead.gltf.bin` 三种产物（保留旧的前导空格与 BIN 编码命名）；内部交付审计及独立两份字节/散列核对成功。纠正夹具对 BIN 命名的错误预期后，用原二进制完成 17/17 项断言：固定原始清单散列与精确 6,764 字节预算、预算/散列/伪造同散列外部路径/非法版本/重复项预检拒绝（未启动产物检查），外部自有哨兵不变，同长度篡改、缺失版本产物、符号链接版本目录以及只读快照。八条 stderr 是预期拒绝诊断。成功 JSON 发出后，PowerShell 包装器仍保留最后一个预期失败命令的退出码；测试末尾显式成功退出修正这一包装问题；独立无产品执行的 PowerShell 小夹具证实正常收尾 exit 0、异常收尾 exit 1，未重跑已通过的产品检查。初次 strict 仅因错误回执助手返回借用对象被拒，改为调用者返回自有对象后通过；没有另一次 native 构建。未验 Windows、CWANG=0 整套原生应用、GPU、全量套件或发布，不承诺并发文件系统快照。
+
+### 2027-01-01 · 构建缓存预检定向验收（macOS arm64）
+
+```powershell
+pwsh -NoProfile -File scripts/test-project-cache-custody.ps1 -Binary build/bin/vbuilder-cli
+```
+
+官方 Wang 1.1.0、锁定依赖不变；所有权检查 11,176 函数 / 558 模块、0 诊断；一次 hosted CWANG=1 native CLI 构建、plugins off（26,773,000 bytes，SHA-256 `cbddacf53528e3be6f53338290af32c6f3087dc980c68a9034c3f0f26abedee9`）。9/9 项真实定向检查通过，包装器 exit 0，stderr 两条为预期的 `E_OUTPUT_CONFLICT`。先真实构建 GLB/glTF/BIN 三件产物，再预演三件精确缓存命中且计划 SHA 不变；同长度篡改与缺失 GLB 缓存均为普通未命中，另两件 glTF/BIN 仍跳过；链接缓存叶在预演时拒绝，链接版本目录在真实 build 规划阶段拒绝，未进入发布，原清单与版本目录列表不变。恢复夹具的故意改动后所有文件散列与原快照一致，临时夹具清理完成。未重放旧验收、未测试 Windows、完整 stock-native 应用、GPU、渲染、崩溃持久性或敌对并发文件系统快照。
