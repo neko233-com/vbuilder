@@ -978,6 +978,7 @@ See [face attributes](face-attributes.md) for quad pairing and shading. For a st
 
 ## Topology, diagnostics and protected-set preflight updates
 
+- `mesh.solidify` accepts optional explicit `charts:[[seam,u0,v0,u1,v1],...]` with `part`, positive `thickness` and optional `offset` in [-1,1]. This open UV profile requires 1–64 complete, strictly separated boundary rectangles, keyed by each actual loop’s minimum vertex ID. Original front face IDs and corner UVs remain exact; back faces and side stitches follow. The receipt includes charts, loop perimeter/edge data, wall count, signed volume, and first back/side IDs. The existing same-parent bound skin, locks and sparse morph remap is retained. Without charts the existing shell path is unchanged. Direct `AgentTopology.edit` tested; full CLI/publication not qualified.
 - `mesh.inset_faces` accepts `thickness` (even width), `distance` (radial distance clamped before crossing the center) or `factor`, with `individual:true` per-triangle inset. Optional `side_chart` is available on the thickness profile only.
 - `mesh.slide` accepts `distance` as fixed signed rail distance as well as `factor`; they are mutually exclusive and the distance must be shorter than each rail edge.
 - `mesh.knife` validates the entire explicit path before editing and supports `through:true` to split coincident disconnected layers (`cut_vertices`/`layers` receipt). `AgentTopology.bisect_preflight(mesh, op)` returns exact affected counts, ID ranges and coordinate bounds before `mesh.bisect`.
