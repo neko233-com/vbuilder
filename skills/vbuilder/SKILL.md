@@ -17,6 +17,8 @@ For a selected part add `stages:true`. Use `vb.hair_generate` on inline guides a
 
 Use [vb.hair_edit](../../docs/agent.md#style-selected-hair-guides) for a named lock or group. Check `changed` and pass the returned `guides` into `vb.hair_generate` with the original template. Keep `expect_sha256` for the guide digest and use the generated scene digest for `scene_state`.
 
+For a file-backed groom, use [vb.hair_open and vb.hair_save](../../docs/agent.md#save-an-editable-hair-copy). Use the original pair's `revision` for `expect_revision` and target a new folder. Check `changed` before committing, then reopen the copy and compare both output digests with the receipt.
+
 Use [hair-views.txt](../../examples/characters/wanxi/hair-views.txt) for indexed multi-angle plates. A `sample_grid` above 1 yields fractional part coverage in output pixels. Keep part masks at grid 1.
 
 For [body motion](../../docs/agent.md#solve-body-motion-from-a-local-recording), use `vb.body_capture` on one local subject on macOS 14+ or supply existing joint observations to `vb.motion_solve`. Check `missing`, `filled`, `root` and sample poses before baking. Preserve the same numeric capture for preview and commit.

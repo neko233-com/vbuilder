@@ -20,6 +20,7 @@
 大型场景可给 `vb.scene_state` 传入 `compact:true`，按部件名筛选并分页读取。
 [Code Mode](docs/agent.md#code-mode) 可按引导线生成可编辑发束，跨工程转移动作，逐帧检查骨骼姿态并预演导出。
 [梳理马尾](examples/code/wanxi-groom.vbcode)时用 `vb.hair_edit` 按发束或分组调整弧线、宽度和颜色，发根保持固定。
+用 `vb.hair_open` 和 `vb.hair_save` [将改过的模型和引导线一起另存](docs/agent.md#save-an-editable-hair-copy)，重开后可接着梳理。
 [发型取景表](examples/characters/wanxi/hair-views.txt) 可从同一场景输出八向全身和十个局部视角，保留细发丝的像素覆盖信息。
 用 [Code Mode 解算人体动作](docs/agent.md#solve-body-motion-from-a-local-recording)，把三维关节数据转成可编辑时间轴。macOS 14 及以上还可从本地视频识别单人姿态。
 

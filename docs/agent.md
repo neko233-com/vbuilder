@@ -84,7 +84,7 @@ Inspect the `vbuilder.motion-bake/1` preview. Repeat the program with the same i
 & $vb anim check $options.path --json
 ```
 
-One program stages at most one write, either `motion_bake` or `patch`. A failed assertion, changed input, stale dependency, linked destination or existing bake target prevents publication. Check `committed` and `receipt.sha256`. Keep a new destination for each take.
+One program stages at most one write with `motion_bake`, `patch` or `hair_save`. A failed assertion, changed input, stale dependency, linked destination or existing bake target prevents publication. Check `committed` and `receipt.sha256`. Keep a new destination for each take.
 
 ### Solve body motion from a local recording
 
@@ -227,6 +227,29 @@ Use `vb.hair_edit({guides:input.guides,ops:input.ops})` to change a groom in mem
 For the first three operations, `point` defaults to `"tip"`. Numeric indices start at 1 because station 0 is anchored. `radius` is a fraction of total arc length. It defaults to 1 and falls off smoothly. Use 0 for just the selected point. A filament accepts roll only at the tip with radius 1.
 
 The [Wanxi brush example](../examples/code/wanxi-groom.vbcode) takes the parsed `hair.guides.json` in `input.guides` and optional `wanxi.vbuilder` text in `input.template`. It combs the ponytail, adjusts individual locks, checks that the fringe was untouched and verifies the rebuilt scene. Inspect `changed` before saving edited guides. No file is written by the brush or generator.
+
+### Save an editable hair copy
+
+[The file-based brush program](../examples/code/wanxi-groom-copy.vbcode) takes a source file, a new path and a list of strokes. Use it from the repository root. The parent of the new folder must exist.
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+$options = @{
+    source = 'examples/characters/wanxi/wanxi.vbuilder'
+    path = 'build/comb-01/wanxi.vbuilder'
+    ops = @(@{ op='comb'; lock='hair_tail_g'; delta=@(-0.65,0.28,0.20); radius=0.62 })
+}
+$options | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8NoBOM build/style.json
+$task = @('code','execute','examples/code/wanxi-groom-copy.vbcode','--input-file','build/style.json','--json')
+$plan = & $cli @task | ConvertFrom-Json
+if (!$plan.ok) { throw $plan.error }
+$plan.result.changed
+$plan.preview
+```
+
+After reviewing the affected lock and both output paths, run `& $cli @task --commit $plan.commit_token`. Reopen `build/comb-01/wanxi.vbuilder` alongside the new `hair.guides.json`. Keep both files together. Each lock occupies one line in the new guide file. Compare `data_sha256` with the brush result and `guides_sha256` with the file bytes. Rebuild the rig and animation exports after editing the geometry.
+
+`vb.hair_open({path:input.source})` checks that the adjacent guides reproduce the source exactly. Add `template:true` to get the text for `vb.hair_generate` as well. For large scripts omit it and pass the edited guides directly to `vb.hair_save` with the original `source`, the pair's `revision` as `expect_revision` and a new output `path`. Its preview evaluates the complete scene from disk and reports both file digests. The guide file and intermediate JSON must fit the respective 8 MiB limits. The single commit publishes both files under the new directory. If either original changes, open it again and review a new preview.
 
 ## Face light
 

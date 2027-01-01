@@ -4,6 +4,8 @@
 
 `vb.hair_generate` produces ordinary scene text. `vb.motion_sample` and `vb.motion_edit` work on project rigs and actor timelines in memory. `vb.motion_bake` uses the same explicit preview and commit boundary as `vb.patch` and only creates new files. See [Code Mode](agent.md#code-mode).
 
+`vb.hair_open` checks that regenerating the marked sections reproduces the original script exactly. The revision covers both file contents. `vb.hair_save` evaluates the replacement script before staging a new directory with that script and the matching guide data. Both files become visible through the same no-replace rename. The [example](agent.md#save-an-editable-hair-copy) uses the same brush as the editor.
+
 [Hair edits](agent.md#style-selected-hair-guides) apply sequentially to named guides in memory. The first point stays fixed. Rebuild the affected template sections using the returned guide document.
 
 Detail view grids belong to the camera table. Supersampling retains subpixel part coverage and leaves the authored geometry and scene grammar unchanged.
