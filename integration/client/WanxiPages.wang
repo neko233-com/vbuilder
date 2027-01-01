@@ -5,6 +5,7 @@ import "src/metal_host.wang" as Metal;
 import "src/graphics/MetalPages.wang" as Pages;
 import "src/runtime/DesktopFrame.wang" as Desktop;
 import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "packages/wang-gltf/src/lib.wang" as Format;
 import "WanxiRoom.wang" as Room;
 import "WanxiScene.wang" as Scene;
 import "WanxiRuntime.wang" as Wanxi;
@@ -55,7 +56,59 @@ class Extent {
 pub class Stream {
     vertices:ptr; indices:ptr; writable:ptr; uniforms:ptr; count:int64;
     gpu:M.Compute; skin:Skin.Packet; scratch:V.Raster;
-    draw:ptr; draws:int64; picks:int64; samples:int64; error:float64; grip:int32;
+    draw:ptr; draws:int64; picks:int64; samples:int64; error:float64; grip:int32; hairVertices:int32;
+
+    // Metal's shared BE2 buffer remains immutable between the indexed draw
+    // and the next wait(scene). Read its float32 XYZ directly, in cm.
+    pub fn position(i:int32,v:C.V3) {
+        if(i<0 || i>=self.skin.vertices){Panic("Invalid indexed draw position");}
+        const p=Ptr.Add(self.writable,44*i);
+        v.set(100*(Math.Float32FromBits(Ptr.LoadI32(p) as uint32) as float64),
+              100*(Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,4)) as uint32) as float64),
+              100*(Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,8)) as uint32) as float64));
+    }
+
+    // Bind-pose lighting in the yard camera. Preserve some of the original
+    // base coat under cel_hair so highlights don't flatten silver and ivory
+    // into the same white. The cuffs supply their own posed material.
+    fn colors(a:GL.Asset,doc:Format.Document) {
+        const m=C.new_mesh("hair");m.metallic=0;
+        const shade=C.v3(0,0,0);
+        const style=Cel.surface("cel_hair");
+        const yaw=37*C.deg2rad();const co=Math.Cos(yaw);const si=Math.Sin(yaw);
+        const pitch=Math.Atan2(2.2,10);const cv=Math.Cos(pitch);const sv=Math.Sin(pitch);
+        var first=0;
+        for mesh in doc.Meshes {
+            if(mesh.Primitives.Len()!=1){Panic("Expected one primitive per part");}
+            const q=mesh.Primitives.Get(0);
+            const count=doc.Accessors.Get(q.Attributes.Get("POSITION") as int32).Count as int32;
+            if(count<1 || count>a.positions.Len()/3-first){Panic("Invalid material range");}
+            const name=mesh.Name;
+            const hair=name.StartsWith("hair_") && name!="hair_tie" && name!="hair_band" && name!="hair_bow" && name!="hair_ribbon";
+            if(hair){self.hairVertices+=count;}
+            for j in 0..count {
+                const i=first+j;
+                const dst=Ptr.Add(self.writable,i*44);
+                for k in 0..11 {Ptr.StoreI32(Ptr.Add(dst,k*4),0);}
+                const x=a.normals.Get(3*i);const y=a.normals.Get(3*i+1);const z=a.normals.Get(3*i+2);
+                const light=Math.Max(0,0.36*x+0.74*y+0.56*z);
+                const k=0.77+0.23*Math.Min(1,light*3);
+                var r=Cel.srgb(a.colors.Get(i*4))*k;
+                var g=Cel.srgb(a.colors.Get(i*4+1))*k;
+                var b=Cel.srgb(a.colors.Get(i*4+2))*k;
+                if(hair){
+                    const depth=x*si+z*co;
+                    m.r=a.colors.Get(4*i);m.g=a.colors.Get(4*i+1);m.b=a.colors.Get(4*i+2);
+                    Cel.sample_into(m,x*co-z*si,y*cv-depth*sv,y*sv+depth*cv,style,shade);
+                    r=0.45*r+0.54*shade.x;g=0.45*g+0.54*shade.y;b=0.45*b+0.54*shade.z;
+                }
+                // Reserve red 252/253 exclusively for the ID pass.
+                number(dst,24,Room.rgb(Math.Min(0.98,r),g,b) as float64);
+            }
+            first+=count;
+        }
+        if(first!=a.positions.Len()/3){Panic("Incomplete material ranges");}
+    }
 
     pub fn close() {
         self.skin.close(); self.gpu.close(); self.scratch.batch.close();
@@ -238,14 +291,14 @@ pub class Stream {
     }
 }
 
-pub fn open(device:ptr,a:GL.Asset)->Stream {
+pub fn open(device:ptr,a:GL.Asset,doc:Format.Document)->Stream {
     const count=a.positions.Len()/3;
     const buf=upload(device,(count as int64)*44);
     const idx=upload(device,(a.indices.Len() as int64)*4);
     const out=new Stream{vertices:buf,indices:idx,writable:M.get(buf,"contents"),uniforms:Ptr.Alloc(96),
         count:a.indices.Len() as int64,gpu:M.idle(),skin:Skin.packet(),scratch:V.raster(),
         draw:M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
-        draws:0,picks:0,samples:0,error:0,grip:0};
+        draws:0,picks:0,samples:0,error:0,grip:0,hairVertices:0};
     if(!out.gpu.open_view()){Panic(out.gpu.error);}
     const ib=M.get(idx,"contents");
     for i in 0..a.indices.Len(){
@@ -253,19 +306,7 @@ pub fn open(device:ptr,a:GL.Asset)->Stream {
         if(v<0 || v>=count){Panic("Invalid skin index");}
         Ptr.StoreI32(Ptr.Add(ib,4*i),v);
     }
-    // The base coat has a baked directional cel ramp. The sleeve solver
-    // supplies its own posed lighting, so the page light gain stays at 1.
-    for i in 0..count {
-        const dst=Ptr.Add(out.writable,i*44);
-        for k in 0..11 {Ptr.StoreI32(Ptr.Add(dst,k*4),0);}
-        const light=Math.Max(0,0.36*a.normals.Get(3*i)+0.74*a.normals.Get(3*i+1)+0.56*a.normals.Get(3*i+2));
-        const k=0.77+0.23*Math.Min(1,light*3);
-        const r=Cel.srgb(a.colors.Get(i*4))*k;
-        const g=Cel.srgb(a.colors.Get(i*4+1))*k;
-        const b=Cel.srgb(a.colors.Get(i*4+2))*k;
-        // Reserve red 252/253 exclusively for the ID pass.
-        number(dst,24,Room.rgb(Math.Min(0.98,r),g,b) as float64);
-    }
+    out.colors(a,doc);
     for i in 0..24 {number(out.uniforms,4*i,0);}
     number(out.uniforms,80,1);number(out.uniforms,84,1);
     return out;

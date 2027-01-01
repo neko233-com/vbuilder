@@ -1,0 +1,215 @@
+// Read indexed vertices from the Metal buffer bound to the player draw.
+// The eight long locks are selected by their editable guide endpoints,
+// independent of tessellation, split normals or the order of GLB meshes.
+import FileSystem;
+import "packages/wang-gltf/src/lib.wang" as Format;
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "packages/wang-gltf/src/SkinPose.wang" as Pose;
+import "WanxiPages.wang" as Pages;
+import "../../src/Core.wang" as C;
+
+class Section {
+    first:int32; count:int32;
+
+    fn closest(a:GL.Asset,p:C.V3,limit:float64)->int32 {
+        var best=limit*limit;var id= -1;
+        for j in 0..self.count {
+            const i=a.indices.Get(self.first+j);
+            const x=a.positions.Get(i*3)*100-p.x;
+            const y=a.positions.Get(i*3+1)*100-p.y;
+            const z=a.positions.Get(i*3+2)*100-p.z;
+            const d=x*x+y*y+z*z;
+            if(d<best){best=d;id=i;}
+        }
+        if(id<0){Panic("Guide and indexed hair surface disagree");}
+        return id;
+    }
+}
+
+// Playback batches unrelated locks into shared GLB meshes. Resolve the
+// original part's exact triangle interval, preserving the actual index IDs.
+fn section(doc:Format.Document,parts:json,name:string)->Section {
+    const entry=Json.Get(parts,name);
+    const mesh=Json.AsString(Json.Get(entry,"mesh"));
+    const start=Json.AsI64(Json.Get(entry,"first_triangle"));
+    const size=Json.AsI64(Json.Get(entry,"triangles"));
+    const out=new Section{first:0,count:0};
+    var first=0;
+    for m in doc.Meshes {
+        if(m.Primitives.Len()!=1){Panic("Expected one primitive per part");}
+        const q=m.Primitives.Get(0);
+        if(q.Indices<0){Panic("Expected indexed part");}
+        const count=doc.Accessors.Get(q.Indices as int32).Count as int32;
+        if(m.Name==mesh){
+            if(out.count!=0 || count%3!=0 || start<0 || size<=0 || start>count/3 || size>count/3-start){
+                Panic("Invalid hair mesh "+name);
+            }
+            out.first=first+(3*start) as int32;out.count=(3*size) as int32;
+        }
+        first+=count;
+    }
+    if(out.count<3){Panic("Missing mesh "+name);}
+    return out;
+}
+
+fn rest(a:GL.Asset,i:int32)->C.V3 {
+    return C.v3(100*a.positions.Get(3*i),100*a.positions.Get(3*i+1),100*a.positions.Get(3*i+2));
+}
+
+fn point(guide:json,i:int32)->C.V3 {
+    const p=Json.Get(guide,"["+ToString(i)+"]");
+    if(Json.Len(p)<3){Panic("Missing hair guide point");}
+    // Convert authored cm / Z-up to the draw buffer's Y-up frame.
+    return C.v3(Json.AsF64(Json.Get(p,"[0]")),Json.AsF64(Json.Get(p,"[2]")),-Json.AsF64(Json.Get(p,"[1]")));
+}
+
+fn vector(out:json,p:C.V3){
+    Json.Push(out,Json.FromF64(p.x));Json.Push(out,Json.FromF64(p.y));Json.Push(out,Json.FromF64(p.z));
+}
+
+pub class Probe {
+    head:int32; roots:List<int32>; tips:List<int32>; nearby:List<int32>; tie:Section; mapping:json;
+    edgeA:List<int32>; edgeB:List<int32>; lengths:List<float64>;
+    frames:int64; skinError:float64; maxTip:float64; maxDrift:float64;
+    minInset:float64; minRatio:float64; maxRatio:float64; planes:int64; edges:int64;
+
+    fn bind(a:GL.Asset,doc:Format.Document,parts:json,locks:json,name:string,check:bool){
+        const strand=section(doc,parts,name);
+        var found=false;
+        for j in 0..Json.Len(locks) {
+            const lock=Json.Get(locks,"["+ToString(j)+"]");
+            if(Json.AsString(Json.Get(lock,"id"))!=name){continue;}
+            if(found){Panic("Duplicate lock "+name);}
+            found=true;
+            const line=Json.Get(lock,"guide");
+            if(Json.Len(line)<2){Panic("Missing guide "+name);}
+            const root=strand.closest(a,point(line,0),0.5);
+            const tip=strand.closest(a,point(line,Json.Len(line)-1),0.2);
+            const anchor=self.tie.closest(a,rest(a,root),3.0);
+            if(root==tip || C.vLen(C.vSub(rest(a,tip),rest(a,root)))<15){Panic("Short ponytail lock "+name);}
+            self.roots.Push(root);self.tips.Push(tip);self.nearby.Push(anchor);
+            const item=Json.Object();
+            Json.Set(item,"name",Json.FromString(name));Json.Set(item,"root",Json.FromI64(root));
+            Json.Set(item,"tip",Json.FromI64(tip));Json.Set(item,"tie",Json.FromI64(anchor));
+            Json.Set(item,"first_index",Json.FromI64(strand.first));Json.Set(item,"indices",Json.FromI64(strand.count));
+            Json.Push(self.mapping,item);
+        }
+        if(!found){Panic("Missing guide "+name);}
+        if(!check){return;}
+        // Keep all triangle edges including both copies at normal/UV seams.
+        for j in 0..strand.count {
+            const i=a.indices.Get(strand.first+j);
+            const k=a.indices.Get(strand.first+j-j%3+(j+1)%3);
+            const d=C.vLen(C.vSub(rest(a,i),rest(a,k)));
+            if(d<0.001){continue;}
+            self.edgeA.Push(i);self.edgeB.Push(k);self.lengths.Push(d);
+        }
+    }
+
+    // The head is a rigid joint. Undo its current palette transform and
+    // subtract the bind coordinate, eliminating all body motion and camera
+    // following. Check the actual submitted sample against the scalar skin.
+    fn delta(a:GL.Asset,p:Pose.Pose,draw:Pages.Stream,i:int32)->C.V3 {
+        const v=C.v3(0,0,0);draw.position(i,v);
+        const ex=v.x-100*p.Coordinate(a,i,0);const ey=v.y-100*p.Coordinate(a,i,1);
+        const ez=v.z-100*p.Coordinate(a,i,2);
+        const error=Math.Sqrt(ex*ex+ey*ey+ez*ez);
+        if(!(error<0.001)){Panic("Invalid Metal hair sample");}
+        self.skinError=Math.Max(self.skinError,error);
+        const m=p.palette.data;const b=16*self.head;
+        const x=v.x-100*m.Get(b+12);const y=v.y-100*m.Get(b+13);const z=v.z-100*m.Get(b+14);
+        return C.v3(x*m.Get(b)+y*m.Get(b+1)+z*m.Get(b+2)-100*a.positions.Get(i*3),
+                    x*m.Get(b+4)+y*m.Get(b+5)+z*m.Get(b+6)-100*a.positions.Get(i*3+1),
+                    x*m.Get(b+8)+y*m.Get(b+9)+z*m.Get(b+10)-100*a.positions.Get(i*3+2));
+    }
+
+    // Test each attachment against every inward-facing plane of the
+    // convex hair tie, using the current draw positions for both surfaces.
+    fn audit(a:GL.Asset,draw:Pages.Stream) {
+        const v=C.v3(0,0,0);const w=C.v3(0,0,0);const u=C.v3(0,0,0);
+        for j in 0..self.lengths.Len(){
+            draw.position(self.edgeA.Get(j),v);draw.position(self.edgeB.Get(j),w);
+            const x=v.x-w.x;const y=v.y-w.y;const z=v.z-w.z;
+            const ratio=Math.Sqrt(x*x+y*y+z*z)/self.lengths.Get(j);
+            if(!(ratio>0)){Panic("Collapsed hair edge");}
+            self.minRatio=Math.Min(self.minRatio,ratio);self.maxRatio=Math.Max(self.maxRatio,ratio);
+        }
+        self.edges+=self.lengths.Len();
+        const center=C.v3(0,0,0);
+        for j in 0..self.tie.count {
+            draw.position(a.indices.Get(self.tie.first+j),v);
+            center.set(center.x+v.x,center.y+v.y,center.z+v.z);
+        }
+        const inside=C.vMul(center,1.0/(self.tie.count as float64));
+        for j in 0..(self.tie.count/3) {
+            const b=self.tie.first+j*3;
+            draw.position(a.indices.Get(b),v);draw.position(a.indices.Get(b+1),w);draw.position(a.indices.Get(b+2),u);
+            const n=C.vCross(C.vSub(w,v),C.vSub(u,v));
+            var d=C.vLen(n);
+            if(d<1e-8){continue;}
+            if(C.vDot(n,C.vSub(inside,v))<0){d= -d;}
+            for i in self.roots {
+                draw.position(i,w);
+                const depth=((w.x-v.x)*n.x+(w.y-v.y)*n.y+(w.z-v.z)*n.z)/d;
+                self.minInset=Math.Min(self.minInset,depth);
+                self.planes+=1;
+            }
+        }
+    }
+
+    pub fn record(a:GL.Asset,p:Pose.Pose,draw:Pages.Stream,row:json,check:bool){
+        if(self.frames+1!=draw.draws){Panic("Ponytail measurement is not aligned with draw");}
+        const tips=Json.Array();const roots=Json.Array();
+        for i in 0..self.tips.Len(){
+            const tip=self.delta(a,p,draw,self.tips.Get(i));
+            const root=self.delta(a,p,draw,self.roots.Get(i));
+            const tie=self.delta(a,p,draw,self.nearby.Get(i));
+            const drift=C.vSub(root,tie);
+            vector(tips,tip);vector(roots,drift);
+            self.maxTip=Math.Max(self.maxTip,C.vLen(tip));self.maxDrift=Math.Max(self.maxDrift,C.vLen(drift));
+        }
+        Json.Set(row,"pony_tip_delta_cm",tips);Json.Set(row,"pony_root_drift_cm",roots);
+        if(check){self.audit(a,draw);}
+        self.frames+=1;
+    }
+
+    pub fn report()->json {
+        const doc=Json.Object();
+        Json.Set(doc,"mapping",self.mapping);
+        Json.Set(doc,"frame",Json.FromString("head bind axes, glTF Y-up, xyz per lock"));
+        Json.Set(doc,"frames",Json.FromI64(self.frames));Json.Set(doc,"max_skin_error_cm",Json.FromF64(self.skinError));
+        Json.Set(doc,"max_tip_delta_cm",Json.FromF64(self.maxTip));Json.Set(doc,"max_root_drift_cm",Json.FromF64(self.maxDrift));
+        if(self.planes>0){
+            Json.Set(doc,"tie_plane_tests",Json.FromI64(self.planes));
+            Json.Set(doc,"min_tie_inset_cm",Json.FromF64(self.minInset));
+            Json.Set(doc,"edge_tests",Json.FromI64(self.edges));
+            Json.Set(doc,"min_edge_ratio",Json.FromF64(self.minRatio));
+            Json.Set(doc,"max_edge_ratio",Json.FromF64(self.maxRatio));
+        }
+        return doc;
+    }
+}
+
+pub fn open(a:GL.Asset,doc:Format.Document,replay:bool,check:bool)->Probe {
+    const tie=new Section{first:0,count:0};
+    const out=new Probe{head: -1,roots:List.New(),tips:List.New(),nearby:List.New(),tie:tie,
+        mapping:Json.Array(),edgeA:List.New(),edgeB:List.New(),lengths:List.New(),
+        frames:0,skinError:0,maxTip:0,maxDrift:0,minInset:1e9,minRatio:1,maxRatio:1,planes:0,edges:0};
+    if(!replay){return out;}
+    for i in 0..a.joints.Len(){if(a.nodes.Get(a.joints.Get(i)).name=="head"){out.head=i;}}
+    if(out.head<0){Panic("Missing head joint");}
+    const parts=Json.Parse(FileSystem.read_text("actor.parts.json"));
+    const band=section(doc,parts,"hair_tie");
+    out.tie.first=band.first;out.tie.count=band.count;
+    const guides=Json.Parse(FileSystem.read_text("hair.guides.json"));
+    if(Json.AsString(Json.Get(guides,"schema"))!="vbuilder.hair-guides/1"){Panic("Missing hair guides");}
+    const groups=Json.Get(guides,"groups");
+    for j in 0..Json.Len(groups) {
+        const group=Json.Get(groups,"["+ToString(j)+"]");
+        if(Json.AsString(Json.Get(group,"id"))!="fall"){continue;}
+        const locks=Json.Get(group,"locks");
+        for letter in ["a","b","c","d","e","f","g","h"]{out.bind(a,doc,parts,locks,"hair_tail_"+letter,check);}
+    }
+    if(out.tips.Len()!=8){Panic("Expected eight main ponytail locks");}
+    return out;
+}

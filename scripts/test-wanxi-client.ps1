@@ -67,8 +67,69 @@ pub const height:int64 = 720;' |Set-Content "$Target/src/MacPlayerConfig.wang" -
     foreach($file in 'WanxiRuntime','WanxiHost','WanxiScene','PaletteSkin','KnitFit','KnitChecks','Yard'){
         Copy-Item "integration/$file.wang" $Target
     }
-    foreach($file in 'WanxiRoom','WanxiPages','WanxiClient'){Copy-Item "integration/client/$file.wang" $Target}
+    foreach($file in 'WanxiRoom','WanxiPages','WanxiPony','WanxiClient'){Copy-Item "integration/client/$file.wang" $Target}
     $hashes
+}
+
+function Get-PonyStep([object[]]$Rows,[string]$Field) {
+    $peak=0.0
+    for($i=1;$i -lt $Rows.Count;$i++){
+        $a=$Rows[$i-1].$Field
+        $b=$Rows[$i].$Field
+        for($k=0;$k -lt 24;$k+=3){
+            $x=$b[$k]-$a[$k]
+            $y=$b[$k+1]-$a[$k+1]
+            $z=$b[$k+2]-$a[$k+2]
+            $peak=[math]::Max($peak,[math]::Sqrt($x*$x+$y*$y+$z*$z))
+        }
+    }
+    if(![double]::IsFinite($peak)){throw "Invalid ponytail trajectory $Field"}
+    $peak
+}
+
+function Test-PlayerHair($Rows,$Checked,$Display) {
+    $rootStep=Get-PonyStep $Rows 'pony_root_drift_cm'
+    $tipStep=Get-PonyStep $Rows 'pony_tip_delta_cm'
+    $audit=$Checked.pony
+    if($Checked.cel_hair_vertices -lt 1 -or $Display.cel_hair_vertices -ne $Checked.cel_hair_vertices -or
+       $audit.frames -ne 270 -or $Display.pony.frames -ne 270 -or $audit.mapping.Count -ne 8 -or
+       ($audit.mapping.name -join ',') -cne (([char[]](97..104) |ForEach-Object {"hair_tail_$_"}) -join ',') -or
+       ($audit.mapping|ConvertTo-Json -Compress) -cne ($Display.pony.mapping|ConvertTo-Json -Compress) -or
+       $audit.max_skin_error_cm -ge 0.001 -or $Display.pony.max_skin_error_cm -ge 0.001 -or
+       $audit.max_root_drift_cm -gt 0.8 -or $audit.min_tie_inset_cm -le 0 -or
+       $rootStep -gt 0.35 -or $tipStep -gt 12 -or
+       $audit.tie_plane_tests -lt 8*270 -or $audit.edge_tests -lt 8*270 -or
+       $audit.max_edge_ratio -gt 1.5 -or $audit.min_edge_ratio -lt 0.5) {
+        throw "Ponytail attachment, mesh or skin failed. See $($audit | ConvertTo-Json -Depth 3 -Compress)"
+    }
+    # Exclude the six ticks of crossfade. Compare each tip with its own
+    # settled location in the same state, after removing rigid head motion.
+    $states=[ordered]@{}
+    foreach($state in 'run','jump','land','crouch','reverse'){
+        $segment=@($Rows | Where-Object state -CEQ $state | Select-Object -Skip 6)
+        if($segment.Count -lt 4){throw "Short ponytail sample in $state"}
+        $start=$segment[0]
+        $excursions=@(for($k=0;$k -lt 24;$k+=3){
+            $peak=0.0
+            for($i=1;$i -lt $segment.Count;$i++){
+                $f=$segment[$i]
+                if($f.tick -ne $start.tick+$i){throw "Discontinuous ponytail sample in $state"}
+                $x=$f.pony_tip_delta_cm[$k]-$start.pony_tip_delta_cm[$k]
+                $y=$f.pony_tip_delta_cm[$k+1]-$start.pony_tip_delta_cm[$k+1]
+                $z=$f.pony_tip_delta_cm[$k+2]-$start.pony_tip_delta_cm[$k+2]
+                $peak=[math]::Max($peak,[math]::Sqrt($x*$x+$y*$y+$z*$z))
+            }
+            if(![double]::IsFinite($peak) -or $peak -lt 0.01){throw "Rigid ponytail in $state at lock $($k/3)"}
+            [math]::Round($peak,6)
+        })
+        $states[$state]=[ordered]@{first=$start.tick;frames=$segment.Count;excursion_cm=$excursions}
+    }
+    [ordered]@{
+        locks=$audit.mapping.name; max_tip_delta_cm=$audit.max_tip_delta_cm
+        max_root_step_cm=$rootStep; max_tip_step_cm=$tipStep
+        max_root_drift_cm=$audit.max_root_drift_cm; min_tie_inset_cm=$audit.min_tie_inset_cm
+        min_edge_ratio=$audit.min_edge_ratio; max_edge_ratio=$audit.max_edge_ratio; states=$states
+    }
 }
 
 function Test-ClientFrames([string]$Folder,[string]$Outfit,[bool]$Video,[long]$Triangles) {
@@ -83,7 +144,8 @@ function Test-ClientFrames([string]$Folder,[string]$Outfit,[bool]$Video,[long]$T
         throw "Incomplete client replay for $Outfit"
     }
     for($i=0;$i -lt 270;$i++){
-        if($rows[$i].tick -ne $i+1 -or $rows[$i].pointer_down -ne ($rows[$i].grip -gt 0)){
+        if($rows[$i].tick -ne $i+1 -or $rows[$i].pointer_down -ne ($rows[$i].grip -gt 0) -or
+           $rows[$i].pony_tip_delta_cm.Count -ne 24 -or $rows[$i].pony_root_drift_cm.Count -ne 24){
             throw "Inconsistent input at tick $($i+1)"
         }
     }
@@ -110,11 +172,12 @@ function Test-ClientFrames([string]$Folder,[string]$Outfit,[bool]$Video,[long]$T
        $display.window_ms -lt 1 -or !$display.released) { throw "Missing live rendering replay for $Outfit" }
     $digest=Get-ClientDigest "$stem.ticks.json"
     if((Get-ClientDigest "$stem.display.ticks.json") -cne $digest){
-        throw "Player inputs, pose or cuff response changed between checked and live rendering for $Outfit"
+        throw "Player inputs, pose, cuffs or ponytail changed between checked and live rendering for $Outfit"
     }
     $intervals=@($display.submit_intervals_ms|Sort-Object)
     [ordered]@{
         trace=$digest; frames=$display.presented; window_ms=$display.window_ms
+        pony=Test-PlayerHair $rows $receipt $display
         submissions_per_second=[math]::Round(1000*$display.presented/$display.window_ms,2)
         median_ms=$intervals[134]; p95_ms=$intervals[255]; slowest_ms=$intervals[-1]
     }
@@ -144,6 +207,7 @@ try {
     Write-Host "BlackEngine $rev  MacMetalPlayer CWANG=$requested  $mode  $run"
     $jobs=if($Scene -eq 'both'){@('patrol','storm')}else{$Scene.ToLowerInvariant()}
     $models=@{}
+    $guideHash=if($Play){''}else{Get-ClientDigest "$actor/hair.guides.json"}
     foreach($style in $jobs){
         $src="$actor/$style"
         $inputJson=@{scene="$src.vbuilder"; project="$src.vproject"; glb="$src.glb"}|ConvertTo-Json -Compress
@@ -154,7 +218,8 @@ try {
         $doc=Get-Content "$target/$style.preflight.json" -Raw|ConvertFrom-Json
         if(!$doc.ok -or $doc.committed -or $doc.result.bank -cne (Get-ClientDigest "$src.actions.json") -or
             $doc.result.scene -cne (Get-ClientDigest "$src.vbuilder")){throw "Invalid project snapshot for $style"}
-        $models[$style]=[ordered]@{source=$doc.result;glb=$glb;project=$project}
+        $parts=if($Play){''}else{Get-ClientDigest "$src.parts.json"}
+        $models[$style]=[ordered]@{source=$doc.result;glb=$glb;project=$project;parts=$parts}
     }
     $game=& ./scripts/stage-wanxi-game.ps1 -Engine $e -Output $GameCache -WangExe $w
     $env:CWANG='0'
@@ -171,6 +236,10 @@ try {
     $resources="$contents/Resources"
     $frames="$target/frames"
     $null=New-Item -ItemType Directory -Path "$contents/Frameworks",$resources,$frames
+    if(!$Play){
+        Copy-Item -LiteralPath "$actor/hair.guides.json" -Destination "$resources/hair.guides.json"
+        if((Get-ClientDigest "$resources/hair.guides.json") -cne $guideHash){throw 'Hair guides changed while staging'}
+    }
     # This is a development directory layout for AppBundlePaths, not a package.
     $null=New-Item -ItemType HardLink -Path "$contents/Frameworks/libwang_embed.dylib" -Target $game.library
     $null=New-Item -ItemType HardLink -Path "$resources/gameplay.wanglib" -Target $game.archive
@@ -188,7 +257,7 @@ try {
         wang=(& $w --version); cwang=$requested; mode=$mode; host=[Runtime.InteropServices.RuntimeInformation]::OSDescription
         gui=Get-ClientDigest "$target/src/metal_host.wang"; player=Get-ClientDigest $entry
         native=Get-ClientDigest $exe; room=Get-ClientDigest "$resources/default.bemesh"; actors=$models
-        drivers=@{}; artifacts=@{}; display=@{}
+        drivers=@{}; artifacts=@{}; display=@{}; hair_guides=$guideHash
     }
     foreach($file in Get-ChildItem -LiteralPath $target -Filter '*.wang'){
         $proof.drivers[$file.Name]=Get-ClientDigest $file.FullName
@@ -196,6 +265,10 @@ try {
     foreach($style in $jobs){
         $src="$actor/$style"
         Copy-Item "$src.glb" "$resources/actor.glb"
+        if(!$Play){
+            Copy-Item -LiteralPath "$src.parts.json" -Destination "$resources/actor.parts.json"
+            if((Get-ClientDigest "$resources/actor.parts.json") -cne $models[$style].parts){throw "Part mapping changed for $style"}
+        }
         if((Get-ClientDigest "$resources/actor.glb") -cne $models[$style].glb){throw "GLB changed for $style"}
         $modes=if($Play){$mode}else{@($mode,'display')}
         foreach($pass in $modes){
@@ -215,9 +288,11 @@ try {
                 $proof.artifacts[$file.Name]=Get-ClientDigest $file.FullName
                 Move-Item -LiteralPath $file.FullName -Destination $frames
             }
-            Remove-Item -LiteralPath "$resources/actor.glb"
+            if((Get-ClientDigest "$src.parts.json") -cne $models[$style].parts){throw "Part mapping changed during $style"}
+            Remove-Item -LiteralPath "$resources/actor.glb","$resources/actor.parts.json"
         }
     }
+    if(!$Play -and (Get-ClientDigest "$actor/hair.guides.json") -cne $guideHash){throw 'Hair guides changed during replay'}
     $proof | ConvertTo-Json -Depth 10|Set-Content -LiteralPath "$frames/run.json" -Encoding utf8NoBOM
     Write-Output "$run/frames"
 } finally {
