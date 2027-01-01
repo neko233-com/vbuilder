@@ -127,7 +127,7 @@ while the binding text, mesh snapshots and joints stay byte-for-byte
 identical. Selection by name is deterministic (first occurrence) and reports
 `clip_matches`; unsupported names still fail with `E_CLIP`.
 
-Limits: 512 MiB container / merged package, 32 MiB JSON, 128 MiB snapshot
+Limits: 512 MiB container / merged package, 128 MiB JSON (including encoded data URIs), 128 MiB snapshot
 and morph attribute budgets each, 1.6M packed vertices, 4M triangles,
 2,048 primitives, 512 editable shape targets, 1,048,576 joint samples,
 1 billion packed position comparisons. Split large sequences into

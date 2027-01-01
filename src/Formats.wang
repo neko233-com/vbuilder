@@ -14,6 +14,7 @@ import "GameFormats.wang" as Game;
 import "FsUtil.wang" as Fsutil;
 import Binary;
 import BinaryFloat;
+import Utf8;
 
 pub class FormatsResult {
     ok: bool;
@@ -337,34 +338,37 @@ fn encode(parts: List<Core.Mesh>, unit_scale: float64, extras_json: string, yup_
 
 // ---------- GLB reader ----------
 
+// Omitted byte offsets default to zero. Explicit nulls, fractional numbers
+// and out-of-range integers must fail bounds checks instead of trapping.
+fn glb_optional_int(row:json,key:string,missing:int32) -> int32 {
+    if (!Json.Has(row,key)) { return missing; }
+    return EditJson.get_int(row,key,-1);
+}
+
 // Flatten a GLB UV accessor into pairs before expanding indexed corners.
 // Both float and normalized byte/short UVs may live in interleaved views.
-fn read_uv(attrs: json, accessors: json, views: json, b: bytes, bin_start: int32, count: int32) -> List<float64> {
+fn read_uv(attrs: json, accessors: json, views: json, b: bytes, bin_start: int32, bin_len:int32, count: int32) -> List<float64> {
     const out: List<float64> = List.New();
     if (!Json.Has(attrs,"TEXCOORD_0") || count < 1) { return out; }
-    const index = Json.AsI64(Json.Get(attrs,"TEXCOORD_0"));
+    const index = EditJson.get_int(attrs,"TEXCOORD_0",-1);
     if (index < 0 || index >= Json.Len(accessors)) { return out; }
     const a = Json.Get(accessors,"["+ToString(index)+"]");
-    if (!Json.Has(a,"bufferView") || Json.Has(a,"sparse") || Json.AsString(Json.Get(a,"type")) != "VEC2"
-        || Json.AsI64(Json.Get(a,"count")) != count) { return out; }
-    const vi = Json.AsI64(Json.Get(a,"bufferView"));
+    if (!Json.Has(a,"bufferView") || Json.Has(a,"sparse") || EditJson.text(a,"type") != "VEC2"
+        || EditJson.get_int(a,"count",-1) != count) { return out; }
+    const vi = EditJson.get_int(a,"bufferView",-1);
     if (vi < 0 || vi >= Json.Len(views)) { return out; }
     const v = Json.Get(views,"["+ToString(vi)+"]");
-    const type_id = Json.AsI64(Json.Get(a,"componentType"));
+    const type_id = EditJson.get_int(a,"componentType",-1);
     var width: int32 = 4; var denom = 1.0;
     if (type_id == 5121) { width = 1; denom = 255; }
     else if (type_id == 5123) { width = 2; denom = 65535; }
     else if (type_id != 5126) { return out; }
-    if (width != 4 && !Json.AsBool(Json.Get(a,"normalized"))) { return out; }
-    var stride = width*2;
-    if (Json.Has(v,"byteStride")) { stride = Json.AsI64(Json.Get(v,"byteStride")) as int32; }
-    const offset = Json.AsI64(Json.Get(a,"byteOffset"));
-    const start = Json.AsI64(Json.Get(v,"byteOffset"));
-    const size = Json.AsI64(Json.Get(v,"byteLength"));
-    if (offset < 0 || start < 0 || size < 0 || offset > size || start > b.Len() || size > b.Len()
-        || stride < width*2 || stride > 252 || start+size+bin_start > b.Len()
-        || offset+(count as int64 - 1)*stride+width*2 > size) { return out; }
-    const base = bin_start+(start as int32)+(offset as int32);
+    if (width != 4 && !EditJson.flag(a,"normalized")) { return out; }
+    const stride=glb_optional_int(v,"byteStride",width*2);
+    const offset=glb_optional_int(a,"byteOffset",0);
+    const start=glb_optional_int(v,"byteOffset",0);
+    if (!fits(v,start,offset,stride,width*2,count,bin_len)) { return out; }
+    const base=bin_start+start+offset;
     for i in 0..count {
         for k in 0..2 {
             const at = base+i*stride+k*width;
@@ -377,7 +381,9 @@ fn read_uv(attrs: json, accessors: json, views: json, b: bytes, bin_start: int32
 
 pub fn read_glb(path: string) -> FormatsResult {
     if (!Fsutil.exists(path)) { return fail_result("file not found: " + path); }
-    return parse_glb(Fsutil.read_bytes(path));
+    const data=Fsutil.bounded_bytes(path,1,2147483647);
+    if (data.Len()==0) { return fail_result("glb: cannot read complete file or empty input"); }
+    return parse_glb(data);
 }
 
 fn fits(view:json,start:int32,offset:int32,stride:int32,width:int32,count:int32,total:int32) -> bool {
@@ -401,7 +407,9 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
     const jsonType = Binary.read_le(b, off + 4, 4);
     if (jsonType != 0x4E4F534A) { return fail_result("glb: first chunk not JSON"); }
     if (jsonLen < 0 || jsonLen > len-off-8) { return fail_result("glb: json chunk out of bounds"); }
-    const jsonText = b.Slice(off + 8, off + 8 + jsonLen).AsString();
+    const jsonBytes=b.Slice(off+8,off+8+jsonLen);
+    if (!Utf8.valid(jsonBytes)) { return fail_result("glb: invalid JSON UTF-8"); }
+    const jsonText=jsonBytes.AsString();
 
     const binBase = off + 8 + jsonLen;
     if (binBase > len-8) { return fail_result("glb: truncated BIN chunk"); }
@@ -411,10 +419,9 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
     if (binLen < 0 || binLen > len-binBase-8) { return fail_result("glb: bin chunk out of bounds"); }
     const binStart = binBase + 8;
 
-    const trim = jsonText.Trim();
-    if (trim.Len() == 0 || trim.Substr(0, 1) != r#"{"#) { return fail_result("glb: invalid json"); }
     if (!JsonGuard.valid(jsonText)) { return fail_result("glb: malformed JSON"); }
     const doc = Json.Parse(jsonText);
+    if (Json.Type(doc)!="object") { return fail_result("glb: invalid json"); }
     const tree=Nodes3d.tree(); const graph_error=tree.load(doc);
     if (graph_error!="") { return fail_result("glb: "+graph_error); }
 
@@ -430,6 +437,11 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
 
     const meshes = Json.Get(doc, "meshes");
     const meshCount = Json.Len(meshes);
+    // Json.Get owns its result. Fetch scene-wide arrays once; copying
+    // each of them per primitive makes large static scenes quadratic.
+    const accArr = Json.Get(doc, "accessors");
+    const bvArr = Json.Get(doc, "bufferViews");
+    const mats = Json.Get(doc, "materials");
 
     const refIds: List<int32> = List.New();
     const nodeNames: List<string> = List.New();
@@ -442,8 +454,8 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
             const node = Json.Get(nodes, "[" + ToString(i) + "]");
             if (Json.Has(node, "mesh")) {
                 hasNodes = true; nodeIds.Push(i);
-                refIds.Push(Json.AsI64(Json.Get(node, "mesh")) as int32);
-                if (Json.Has(node, "name")) { nodeNames.Push(Json.AsString(Json.Get(node, "name"))); }
+                refIds.Push(EditJson.get_int(node,"mesh",-1));
+                if (Json.Has(node, "name")) { nodeNames.Push(EditJson.text(node,"name")); }
                 else { nodeNames.Push(""); }
             }
         }
@@ -459,7 +471,7 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
         if (mi < 0 || mi >= meshCount) { continue; }
         const meshObj = Json.Get(meshes, "[" + ToString(mi) + "]");
         var meshName = "mesh";
-        if (Json.Has(meshObj, "name")) { meshName = Json.AsString(Json.Get(meshObj, "name")); }
+        if (Json.Has(meshObj, "name")) { meshName = EditJson.text(meshObj,"name"); }
         var partName = meshName;
         if (ri < nodeNames.Len() && nodeNames.Get(ri) != "") { partName = nodeNames.Get(ri); }
 
@@ -472,129 +484,97 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
         const pc = Json.Len(prims);
         for pi in 0..pc {
             const prim = Json.Get(prims, "[" + ToString(pi) + "]");
-            var mode: int64 = 4;
-            if (Json.Has(prim, "mode")) { mode = Json.AsI64(Json.Get(prim, "mode")); }
+            const mode=glb_optional_int(prim,"mode",4);
+            if (mode<0 || mode>6) { return fail_result("glb: invalid primitive mode"); }
             if (mode != 4) { continue; }
             const attrs = Json.Get(prim, "attributes");
             if (!Json.Has(attrs, "POSITION")) { continue; }
-            const posAcc = Json.AsI64(Json.Get(attrs, "POSITION"));
-            const accArr = Json.Get(doc, "accessors");
-            if (posAcc < 0 || posAcc >= Json.Len(accArr)) { continue; }
+            const posAcc = EditJson.get_int(attrs,"POSITION",-1);
+            if (posAcc < 0 || posAcc >= Json.Len(accArr)) { return fail_result("glb: invalid position accessor"); }
             const acc = Json.Get(accArr, "[" + ToString(posAcc) + "]");
-            if (Json.AsI64(Json.Get(acc, "componentType")) != 5126) { continue; }
-            const bvIdx = Json.AsI64(Json.Get(acc, "bufferView"));
-            const bvArr = Json.Get(doc, "bufferViews");
-            if (bvIdx < 0 || bvIdx >= Json.Len(bvArr)) { continue; }
+            if (EditJson.get_int(acc,"componentType",-1) != 5126) { continue; }
+            const bvIdx = EditJson.get_int(acc,"bufferView",-1);
+            if (bvIdx < 0 || bvIdx >= Json.Len(bvArr)) { return fail_result("glb: invalid position view"); }
             const bv = Json.Get(bvArr, "[" + ToString(bvIdx) + "]");
-            var bvOff: int32 = 0;
-            if (Json.Has(bv, "byteOffset")) { bvOff = Json.AsI64(Json.Get(bv, "byteOffset")) as int32; }
-            var accOff: int32 = 0;
-            if (Json.Has(acc, "byteOffset")) { accOff = Json.AsI64(Json.Get(acc, "byteOffset")) as int32; }
-            var stride: int32 = 12;
-            if (Json.Has(bv,"byteStride")) { stride = Json.AsI64(Json.Get(bv,"byteStride")) as int32; }
-            else if (Json.Has(acc, "byteStride")) { stride = Json.AsI64(Json.Get(acc, "byteStride")) as int32; }
-            if (stride < 12) { continue; }
-            var count: int32 = Json.AsI64(Json.Get(acc, "count")) as int32;
+            const bvOff=glb_optional_int(bv,"byteOffset",0);
+            const accOff=glb_optional_int(acc,"byteOffset",0);
+            const stride=glb_optional_int(bv,"byteStride",glb_optional_int(acc,"byteStride",12));
+            const count=EditJson.get_int(acc,"count",-1);
             if (Json.Has(acc,"sparse") || EditJson.text(acc,"type")!="VEC3" || !fits(bv,bvOff,accOff,stride,12,count,binLen)) {
                 return fail_result("glb: invalid position view");
             }
 
-            const px: List<float64> = List.New();
-            const py: List<float64> = List.New();
-            const pz: List<float64> = List.New();
-            var k: int32 = 0;
-            var bad = false;
-            while (k < count) {
-                const base = binStart + bvOff + accOff + k * stride;
-                if (base + 11 >= len) { bad = true; k = count; }
-                else {
-                    px.Push(BinaryFloat.read_float32_le(b, base) as float64);
-                    py.Push(BinaryFloat.read_float32_le(b, base + 4) as float64);
-                    pz.Push(BinaryFloat.read_float32_le(b, base + 8) as float64);
-                    k += 1;
-                }
-            }
-            if (bad) { return fail_result("glb: position out of bounds"); }
-
-            const idx: List<int32> = List.New();
+            // Read indexed corners on demand. A dense GLB needs neither
+            // a second position array nor a temporary identity index list.
+            var iw=0; var index_start=0; var index_stride=0; var corners=count;
             if (Json.Has(prim, "indices")) {
-                const idxAcc = Json.AsI64(Json.Get(prim, "indices"));
-                if (idxAcc < 0 || idxAcc >= Json.Len(accArr)) { continue; }
+                const idxAcc = EditJson.get_int(prim,"indices",-1);
+                if (idxAcc < 0 || idxAcc >= Json.Len(accArr)) { return fail_result("glb: invalid index accessor"); }
                 const ia = Json.Get(accArr, "[" + ToString(idxAcc) + "]");
-                const icomp = Json.AsI64(Json.Get(ia, "componentType"));
-                var iw: int32 = 0;
+                const icomp = EditJson.get_int(ia,"componentType",-1);
                 if (icomp == 5121) { iw = 1; }
                 else if (icomp == 5123) { iw = 2; }
                 else if (icomp == 5125) { iw = 4; }
-                else { continue; }
-                const ibv = Json.AsI64(Json.Get(ia, "bufferView"));
-                if (ibv < 0 || ibv >= Json.Len(bvArr)) { continue; }
+                else { return fail_result("glb: invalid index type"); }
+                const ibv = EditJson.get_int(ia,"bufferView",-1);
+                if (ibv < 0 || ibv >= Json.Len(bvArr)) { return fail_result("glb: invalid index view"); }
                 const ibvObj = Json.Get(bvArr, "[" + ToString(ibv) + "]");
-                var ibvOff: int32 = 0;
-                if (Json.Has(ibvObj, "byteOffset")) { ibvOff = Json.AsI64(Json.Get(ibvObj, "byteOffset")) as int32; }
-                var iaccOff: int32 = 0;
-                if (Json.Has(ia, "byteOffset")) { iaccOff = Json.AsI64(Json.Get(ia, "byteOffset")) as int32; }
-                var istride: int32 = iw;
-                if (Json.Has(ia, "byteStride")) { istride = Json.AsI64(Json.Get(ia, "byteStride")) as int32; }
-                var icount: int32 = Json.AsI64(Json.Get(ia, "count")) as int32;
-                if (Json.Has(ibvObj,"byteStride")) { istride=EditJson.get_int(ibvObj,"byteStride",-1); }
+                const ibvOff=glb_optional_int(ibvObj,"byteOffset",0);
+                const iaccOff=glb_optional_int(ia,"byteOffset",0);
+                const istride=glb_optional_int(ibvObj,"byteStride",glb_optional_int(ia,"byteStride",iw));
+                const icount=EditJson.get_int(ia,"count",-1);
                 if (Json.Has(ia,"sparse") || EditJson.text(ia,"type")!="SCALAR" || !fits(ibvObj,ibvOff,iaccOff,istride,iw,icount,binLen)) {
                     return fail_result("glb: invalid index view");
                 }
-                var ik: int32 = 0;
-                var ibad = false;
-                while (ik < icount) {
-                    const base = binStart + ibvOff + iaccOff + ik * istride;
-                    if (base + iw - 1 >= len) { ibad = true; ik = icount; }
-                    else {
-                        idx.Push(Binary.read_le(b, base, iw) as int32);
-                        ik += 1;
-                    }
-                }
-                if (ibad) { return fail_result("glb: indices out of bounds"); }
-            } else {
-                for kk in 0..count { idx.Push(kk); }
+                index_start=binStart+ibvOff+iaccOff; index_stride=istride; corners=icount;
             }
+            if (corners%3!=0) { return fail_result("glb: incomplete triangle"); }
 
-            const uv = read_uv(attrs,accArr,bvArr,b,binStart,count);
+            const uv = read_uv(attrs,accArr,bvArr,b,binStart,binLen,count);
             if (Json.Has(attrs,"TEXCOORD_0") && uv.Len()==0) { return fail_result("glb: cannot preserve TEXCOORD_0"); }
             const part = Core.new_mesh(partName);
             if (Json.Has(prim, "material")) {
-                const matIdx = Json.AsI64(Json.Get(prim, "material"));
-                const mats = Json.Get(doc, "materials");
-                if (matIdx >= 0 && matIdx < Json.Len(mats)) {
-                    const mat = Json.Get(mats, "[" + ToString(matIdx) + "]");
-                    if (Json.Has(mat,"name")) { part.mat_name = Json.AsString(Json.Get(mat,"name")); }
-                    if (Json.Has(mat, "pbrMetallicRoughness")) {
-                        const pbr = Json.Get(mat, "pbrMetallicRoughness");
-                        if (Json.Has(pbr, "baseColorFactor")) {
-                            const bc = Json.Get(pbr, "baseColorFactor");
-                            if (Json.Len(bc) >= 3) {
-                                part.r = Json.AsF64(Json.Get(bc, "[0]"));
-                                part.g = Json.AsF64(Json.Get(bc, "[1]"));
-                                part.b = Json.AsF64(Json.Get(bc, "[2]"));
-                            }
+                const matIdx = EditJson.get_int(prim,"material",-1);
+                if (matIdx<0 || matIdx>=Json.Len(mats)) { return fail_result("glb: invalid material reference"); }
+                const mat = Json.Get(mats, "[" + ToString(matIdx) + "]");
+                if (Json.Has(mat,"name")) { part.mat_name = EditJson.text(mat,"name"); }
+                if (Json.Has(mat, "pbrMetallicRoughness")) {
+                    const pbr = Json.Get(mat, "pbrMetallicRoughness");
+                    if (Json.Has(pbr, "baseColorFactor")) {
+                        const bc = Json.Get(pbr, "baseColorFactor");
+                        if (Json.Type(bc)!="array" || Json.Len(bc)<3 || !EditJson.number(EditJson.row(bc,0)) ||
+                            !EditJson.number(EditJson.row(bc,1)) || !EditJson.number(EditJson.row(bc,2))) {
+                            return fail_result("glb: invalid base color factor");
                         }
-                        if (Json.Has(pbr, "metallicFactor")) { part.metallic = Json.AsF64(Json.Get(pbr, "metallicFactor")); }
-                        if (Json.Has(pbr, "roughnessFactor")) { part.roughness = Json.AsF64(Json.Get(pbr, "roughnessFactor")); }
+                        part.r = Json.AsF64(Json.Get(bc, "[0]"));
+                        part.g = Json.AsF64(Json.Get(bc, "[1]"));
+                        part.b = Json.AsF64(Json.Get(bc, "[2]"));
                     }
-                    part.pbr=Pm.from_gltf(mat);
+                    if ((Json.Has(pbr,"metallicFactor") && !EditJson.number(Json.Get(pbr,"metallicFactor"))) ||
+                        (Json.Has(pbr,"roughnessFactor") && !EditJson.number(Json.Get(pbr,"roughnessFactor")))) {
+                        return fail_result("glb: invalid PBR factors");
+                    }
+                    if (Json.Has(pbr, "metallicFactor")) { part.metallic = Json.AsF64(Json.Get(pbr, "metallicFactor")); }
+                    if (Json.Has(pbr, "roughnessFactor")) { part.roughness = Json.AsF64(Json.Get(pbr, "roughnessFactor")); }
                 }
+                part.pbr=Pm.from_gltf(mat);
             }
 
             // Preserve shared source indices, not just coincident coordinates.
             // A seam may have two positions at the same point; never weld them.
-            if (idx.Len()%3!=0) { return fail_result("glb: incomplete triangle"); }
             const w=Core.v3(0,0,0);
             for v in 0..count {
-                world.point(px.Get(v),py.Get(v),pz.Get(v),w);
+                const base=binStart+bvOff+accOff+v*stride;
+                world.point(BinaryFloat.read_float32_le(b,base) as float64,BinaryFloat.read_float32_le(b,base+4) as float64,
+                            BinaryFloat.read_float32_le(b,base+8) as float64,w);
                 part.add_vert(w.x/scale,-w.z/scale,w.y/scale);
             }
-            for k in 0..idx.Len() {
+            for k in 0..corners {
                 var at=k;
                 if (mirrored && k%3==1) { at=k+1; }
                 if (mirrored && k%3==2) { at=k-1; }
-                const v=idx.Get(at);
+                var v=at;
+                if (iw>0) { v=Binary.read_le(b,index_start+at*index_stride,iw) as int32; }
                 if (v<0 || v>=count) { return fail_result("glb: invalid index"); }
                 part.tris.Push(v);
                 if (uv.Len()>0) { part.add_corner_uv(uv.Get(2*v),uv.Get(2*v+1)); }
@@ -605,7 +585,7 @@ pub fn parse_glb(b:bytes) -> FormatsResult {
         }
     }
 
-    const result=ok_result(parts,scale); result.source_scene=tree.describe(doc); return result;
+    return new FormatsResult {ok:true,err:"",parts:parts,unit_scale:scale,blend_json:"",import_note:"",source_scene:tree.describe(doc)};
 }
 
 // ---------- OBJ writer ----------
