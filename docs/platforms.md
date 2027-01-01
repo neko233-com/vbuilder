@@ -169,3 +169,17 @@ blackengine-gltf-inspect FILE.glb --skinned
 ```
 
 基础 positive 的 source/native JSON 原始字节完全相同，`blackengine.gltf-inspect/1`、`skinned:true`、1 个采样 clip `custom_gear_clip`、fingerprint `4524-2823071839`。形态变体两种运行均为明确拒绝、stdout 空，未生成 .meta；输入原始散列未改变，两边自有临时夹具已清理。普通通用 audit/inspect 不等同于显式 `--skinned` 目标验收；当前编辑和交付应保留形态，针对该读取器单独报告能力缺口，不静默剥离形态。此结果不代表渲染、GPU、真实机器的平台覆盖、Windows、旧 PowerShell 多帧脚本或整个 vbuilder stock-native 应用通过，也不是引擎真实 DrawCall 测量。
+
+
+### Direct skinned multi-clip + morph exporter fixture (stock0 Source witness · 2027-01-01)
+
+The existing `GlbRig.build` and `GltfFile.pack` were exercised directly on one original synthetic box and one rigidly weighted root joint. The checked-in fixture `tests/skinned_morph_multiclip_handoff.test.wang` generates two named skeletal clips and one uniform +X 0.25 metre POSITION target using the normal exporter (no JSON edits). Mesh default weight is 0.5. The exporter also emits a dense NORMAL target; the direct test and an independent raw float accessor read verified all 90 NORMAL components numerically zero and all 30 POSITION target triples equal to (0.25,0,0). The GLB contains 30 packed vertices, 12 triangles, one mesh/skin/joint, identity inverse bind and rigid weight 1.0, JSON 4760 bytes and BIN 2856 bytes.
+
+| Clip | Exported clock (seconds) | Genuine weights channel | Independent first-vertex CPU coordinate (glTF metres) |
+|---|---|---|---|
+| `custom_shift_x` | 0, 0.5, 1 | 0, 0, 1; authored weight motion continues after the final authored skeletal key | at 0.75 s, weight 0.5: (1.125, -1, 1) |
+| `custom_turn_z` | 0, 2 | 0.5, 0.5; no authored shape track, exporter emits a constant default channel | at 2 s, weight 0.5: (1, 1, 0.875) within 1e-6 |
+
+The exporter uses a shared union clock for both skeletal and weight channels; this does not test a file with a weight sampler ending later than its skeletal samplers. The independent check reads actual binary32 translation/quaternion/weight rows and the base vertex (-1,-1,1); it does not use or claim BlackEngine renderer or skinning-provider results. The genuine GLB raw extent was 7,644 bytes and SHA256 `7fad02ebaceff4f9123bd380feed4a26b4778d4a24ea8ed6352a2efa284045ab`. The fixture's main emits an exact bounded hex carrier of the existing packed GLB, not a hand-assembled replacement. No GLB binary is committed. The independent consumer is a separate gate.
+
+Actual macOS arm64, official Wang 1.1.0 `CWANG=0`: `wang check --ownership --json tests/skinned_morph_multiclip_handoff.test.wang` strict 1,022 functions / 39 modules / zero diagnostics; `wang test tests/skinned_morph_multiclip_handoff.test.wang --strict -j 1` one selected Source test passed; `wang run tests/skinned_morph_multiclip_handoff.test.wang` exit 0 with exact 15,289-byte hex stdout (SHA256 `dd0a4f87e311ef3b122e5a770e102c705bd58c67d83e0c1059aab8702dde4cb8`). All three stderr outputs empty. Owned compiler/log scratch removed; the small synthetic GLB was retained only for an independent consumer handoff. No full CLI, no AgentBake multi-clip support claim, no publisher, no native/WBC exporter, engine runtime, GPU or other target qualification.
