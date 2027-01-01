@@ -687,7 +687,7 @@ Example plan operation: `{"op":"mesh.brush","part":"braid","region":{"center":[-
 
 ## Panel insets
 
-`{"op":"mesh.inset_faces","part":"panel","faces":[2,3],"thickness":1,"depth":-0.5,"segments":4}`. Use exactly one of thickness, factor or distance. Only [thickness](spec.md#even-panel-insets) accepts depth and segments. Each generated vertex inherits its source boundary vertex’s skin, lock and sparse morph delta. Receipt includes cap_faces, first_new_face, first_new_vertex, boundary_edges and profile parameters.
+`{"op":"mesh.inset_faces","part":"panel","faces":[2,3],"thickness":1,"depth":-0.5,"segments":4}`. Use exactly one of thickness, factor or distance. Only [thickness](spec.md#even-panel-insets) accepts depth, segments and optional `side_chart:[u0,v0,u1,v1]`. The chart must be strictly disjoint from source UV bounds; it remaps new band corners only, requires complete finite nondegenerate source UVs and uses the bounded opt-in profile. Factor/distance reject the chart. Each generated vertex inherits its source boundary vertex’s skin, lock and sparse morph delta. Receipt includes cap_faces, first_new_face, first_new_vertex, boundary_edges and profile parameters, plus `side_chart` only on successful opt-in. The actual direct `AgentTopology.edit` bound remap has been tested; no new full CLI or publication qualification.
 
 ## Anchored UV sewing
 
@@ -978,7 +978,7 @@ See [face attributes](face-attributes.md) for quad pairing and shading. For a st
 
 ## Topology, diagnostics and protected-set preflight updates
 
-- `mesh.inset_faces` accepts `thickness` (even width), `distance` (radial distance clamped before crossing the center) or `factor`, with `individual:true` per-triangle inset.
+- `mesh.inset_faces` accepts `thickness` (even width), `distance` (radial distance clamped before crossing the center) or `factor`, with `individual:true` per-triangle inset. Optional `side_chart` is available on the thickness profile only.
 - `mesh.slide` accepts `distance` as fixed signed rail distance as well as `factor`; they are mutually exclusive and the distance must be shorter than each rail edge.
 - `mesh.knife` validates the entire explicit path before editing and supports `through:true` to split coincident disconnected layers (`cut_vertices`/`layers` receipt). `AgentTopology.bisect_preflight(mesh, op)` returns exact affected counts, ID ranges and coordinate bounds before `mesh.bisect`.
 - `mesh.bridge` accepts unequal loop counts with explicit `resample:"arc"|"index"` (up to 4096 points per loop when resampling), plus `start`, `twist` and `segments`; the receipt records those values and source/target counts.
