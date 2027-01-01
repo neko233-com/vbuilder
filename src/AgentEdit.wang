@@ -180,9 +180,106 @@ pub class Transaction {
         return "";
     }
 
-    // Vertex identity is local to a garment. Never reuse a previous mesh's
-    // row indices, even when its vertex count happened to match.
+    // A caller-supplied correspondence is authority, not an automatic
+    // geometric match. Validate the complete permutation and directed face
+    // incidence before moving any vertex. Keep the original indexed domains.
+    fn refit_map(rows:json,n:int32) -> List<int32> {
+        const result:List<int32> = List.New();
+        if (n<1 || Json.Type(rows)!="array" || Json.Len(rows)!=n) { return result; }
+        const seen=Bytes.New(n);
+        for i in 0..n {
+            const item=J.row(rows,i);
+            if (Json.Type(item)!="int") { return List.New(); }
+            const v=Json.AsI64(item);
+            if (v<0 || v>=n as int64) { return List.New(); }
+            const id=v as int32; if (seen[id]!=0) { return List.New(); }
+            seen[id]=1; result.Push(id);
+        }
+        return result;
+    }
+
+    fn garment_refit(op:json,receipt:json) -> string {
+        const bad=J.fields(op,"op action part mesh vertex_map face_map"); if (bad!="") { return bad; }
+        const d=self.after; const name=J.text(op,"part");
+        if (!d.bound()) { return "create a binding first"; }
+        if (!J.label(name) || !Snapshot.allowed_name(name)) { return "invalid garment part"; }
+        const index=J.part_index(d.parts,name);
+        if (index<0) { return "missing garment part: "+name; }
+        const prior=d.parts.Get(index);
+        if (prior.vcount()<1 || prior.vcount()>100000 || prior.tcount()<1 || prior.tcount()>200000) {
+            return "garment refit exceeds selected topology budget";
+        }
+        // Some geometry-dependent layers may refer to other parts indirectly.
+        // Refuse active links conservatively instead of carrying stale rest data.
+        for field in ["clothBakes","grooms","surfaceBindings"] {
+            const rows=Json.Get(d.links.doc,field);
+            for i in 0..Json.Len(rows) {
+                const row=J.row(rows,i);
+                if (Json.Has(row,"source") && J.text(row,"source")!=d.links.active) { continue; }
+                return "garment refit refuses active geometry-dependent "+field+" data";
+            }
+        }
+        const src=J.text(op,"mesh");
+        if (src.Len()<1 || src.Len()>8388608 || src.AsBytes().Len()>8388608) {
+            return "expected one bounded inline garment mesh";
+        }
+        const vertices=self.refit_map(Json.Get(op,"vertex_map"),prior.vcount());
+        const faces=self.refit_map(Json.Get(op,"face_map"),prior.tcount());
+        if (vertices.Len()!=prior.vcount() || faces.Len()!=prior.tcount()) {
+            return "garment refit requires exact bijective vertex_map and face_map";
+        }
+        const sc=Script.eval_part(src,name,d.unit);
+        if (!sc.ok) { return sc.err; }
+        const changed=sc.parts.Get(0);
+        if (changed.vcount()!=prior.vcount() || changed.tcount()!=prior.tcount() ||
+            prior.tris.Len()!=3*prior.tcount() || changed.tris.Len()!=3*changed.tcount()) {
+            return "garment refit requires equal topology counts";
+        }
+        for i in 0..prior.tcount() {
+            const old_corner=3*i; const new_corner=3*faces.Get(i);
+            const ia=prior.tris.Get(old_corner); const ib=prior.tris.Get(old_corner+1); const ic=prior.tris.Get(old_corner+2);
+            if (ia<0 || ib<0 || ic<0 || ia>=prior.vcount() || ib>=prior.vcount() || ic>=prior.vcount() ||
+                ia==ib || ia==ic || ib==ic) { return "garment refit source triangle is invalid"; }
+            const a=vertices.Get(ia); const b=vertices.Get(ib); const c=vertices.Get(ic);
+            var ok=false;
+            for shift in 0..3 {
+                if (changed.tris.Get(new_corner+shift)==a &&
+                    changed.tris.Get(new_corner+(shift+1)%3)==b &&
+                    changed.tris.Get(new_corner+(shift+2)%3)==c) { ok=true; }
+            }
+            if (!ok) { return "garment refit directed triangle mismatch at face "+ToString(i); }
+        }
+        const result=prior.clone(); var moved=0; var peak=0.0;
+        for i in 0..prior.vcount() {
+            const p=changed.pt(vertices.Get(i)); const q=prior.pt(i);
+            if (p.x!=p.x || p.y!=p.y || p.z!=p.z || q.x!=q.x || q.y!=q.y || q.z!=q.z ||
+                !(p.x>= -1e12 && p.x<=1e12 && p.y>= -1e12 && p.y<=1e12 && p.z>= -1e12 && p.z<=1e12 &&
+                  q.x>= -1e12 && q.x<=1e12 && q.y>= -1e12 && q.y<=1e12 && q.z>= -1e12 && q.z<=1e12)) {
+                return "garment refit contains invalid rest position";
+            }
+            const delta=Core.vLen(Core.vSub(p,q));
+            if (delta>0) { moved+=1; peak=Math.Max(peak,delta); }
+            result.set_pt(i,p);
+        }
+        const detail=Json.Object();
+        Json.Set(detail,"part",Json.FromString(name)); Json.Set(detail,"action",Json.FromString("refit"));
+        Json.Set(detail,"vertices",J.idx(prior.vcount())); Json.Set(detail,"triangles",J.idx(prior.tcount()));
+        Json.Set(detail,"vertices_moved",J.idx(moved)); Json.Set(detail,"peak_rest_displacement",Json.FromF64(peak));
+        Json.Set(detail,"topology_sha256",Json.FromString(Sets.signature(prior)));
+        Json.Set(detail,"caller_correspondence",Json.FromBool(true));
+        Json.Set(detail,"directed_topology_verified",Json.FromBool(true));
+        Json.Set(detail,"original_index_domains_preserved",Json.FromBool(true));
+        Json.Set(detail,"rest_positions_only",Json.FromBool(true));
+        Json.Set(detail,"morph_resolved",Json.FromBool(false));
+        d.put_part(index,result);
+        Json.Set(receipt,"detail",detail);
+        return "";
+    }
+
+    // Vertex identity is local to a garment. Ordinary replacement never
+    // reuses previous rows; refit is the explicitly proven exception.
     fn garment(op:json,receipt:json) -> string {
+        if (J.text(op,"action")=="refit") { return self.garment_refit(op,receipt); }
         const bad=J.fields(op,"op action part mesh bind"); if (bad!="") { return bad; }
         const d=self.after; const name=J.text(op,"part"); const action=J.text(op,"action");
         if (!d.bound()) { return "create a binding first"; }

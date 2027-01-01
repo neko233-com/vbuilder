@@ -90,7 +90,11 @@ from another part, or `skin.garment_transfer` for layer-aware surface matching.
 Replacement rejects locked weights, shape targets and linked component, face,
 UV, skin layer, material slot or surface binding data on the target. Add another
 part and use complementary costume visibility events to keep both outfits.
-Variant labels alone do not change mesh data. Dry-run the plan before publishing
+Variant labels alone do not change mesh data.
+
+For an edited garment with the same topology, use the separate `action:"refit"` with `mesh`, `vertex_map` and `face_map`, and **no** `bind`. Each array lists the incoming index for every original index, in original order; both must be exact bijections. Refit verifies equal counts and every mapped directed triangle, permitting a cyclic corner rotation but refusing reversed winding or changed incidence. It retains the original vertex/face/corner order, UVs, material, weights, locked rows, skin layers, shape deltas, animation and equipment events; only incoming rest coordinates are taken. The source may be a self-contained imported mesh snapshot, in the same author units. It does not infer a correspondence, transfer rigging to new topology, solve morphs, or establish physical fit; relative morph offsets and authored appearance may need review on the changed rest shape. Active cloth, groom or surface-binding links are conservatively refused because they can depend on rest geometry, including another part. The selected limits are 100,000 vertices, 200,000 faces and 8 MiB inline mesh. Ordinary add/replace behavior is unchanged. Refit remains an ordinary revision-pinned Agent transaction with replay and topology checks. Use the existing no-output dry-run to review changes; actual publication still requires the unchanged publisher/lock path. The stock0 full CLI native build and Source publication path are currently blocked, not qualified by this dry-run witness.
+
+Dry-run the plan before publishing
 to a fresh project and check garment/body intersections over the take.
 
 ## Desktop export
@@ -175,3 +179,19 @@ pwsh -NoProfile -File ./scripts/test-equip-pack.ps1 -Binary ./build/bin/vbuilder
 ```
 
 Actual on macOS arm64, official Wang 1.1.0, unchanged locked dependencies: strict ownership 11,150 functions / 556 modules, zero diagnostics, one hosted CWANG=1 native application build, plugins off (26,690,872 bytes, SHA-256 `c40b02e7a17f747051b21786669e1a0fd83e64964f770f83b1406ceabe1c6cb4`). All 17 targeted checks passed, including the actual two-segment export, fixed manifest pin and independently checked bytes, preflight budget/pin/tamper/forged-leaf refusals, exact three-file roster, no-replace publication, independent raw bytes/lengths for all three files, existing destination untouched, source unchanged, and a relocated package that audits after the original source directory is moved away. The two GLBs covered three frames and 13,464 bytes. No pending stage remained on success or these preflight refusals, and the selected fixture was cleaned. The existing large-file spill backend, late stage failure, concurrent hostile writers, Windows execution, full stock-native application, rendering/GPU and release are not qualified by this tiny fixture; the old audit and sweep suites were not replayed.
+
+
+### Same-topology garment refit: actual stock0 no-output Source witness (2027-01-01)
+
+The original synthetic input fixture `tests/garment_refit_dry_input.vbuilder` is 1,038 bytes, SHA256 `aee4467e8f785c9090637d0f430b8eab8eab283887f811934f391e359e94e76a`. Use a disposable copy for the independent source witness; there is no output project or publisher step:
+
+```powershell
+$env:CWANG = '0'
+wang check --ownership --json tests/garment_refit_dry_source.wang
+# Copy only the checked-in original input fixture into your own disposable folder.
+wang run tests/garment_refit_dry_source.wang -- <owned-copy-of-garment_refit_dry_input.vbuilder>
+````
+
+Actual macOS arm64 official Wang 1.1.0: strict ownership 5,194 functions / 249 modules / zero diagnostics, one selected Source process exit 0. The same original input was independently evaluated by the existing `Edit.apply(..., true, "", false)` transaction first with nine authored rig/skin-layer/lock/morph/take/equipment operations, then with the same operations plus the exact refit. The valid permuted tetra retained all four directed faces, UV corners, material, exact weight slots, locked rows, skin layers, shape offsets and authored animation/costume metadata; only the four rest positions moved by (1,2,0.5) in author units. The binding geometry pin changed only for the garment; the complete binding with geometry pins removed and the authored take remained identical in memory. Four invalid correspondences (duplicate vertex or face, reversed winding, unequal topology counts) refused in the operation stage. Original input SHA256 and sole-file roster were unchanged, two stderr outputs empty, and all owned scratch was removed. Active geometry-dependent link refusal was source-reviewed, not separately exercised by this fixture.
+
+The actual full stock0 native CLI compilation previously refused an existing `Ptr.CallI32` external FFI path, and the ordinary stock0 Source publication attempt refused at `FsUtil.lock_darwin` before refit was reached. No hosted fallback or change to publisher ownership/locking was used. The new evidence covers only the existing no-output dry-run transaction and its in-memory replay/rebuild, not publishing a new project, reopening a published result, installed/native/WBC CLI, renderer/physics, or other platforms. Full publication acceptance remains pending the approved stock0 lock/provider work.
