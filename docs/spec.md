@@ -475,10 +475,10 @@ Usable in `let` bindings or numeric expressions.
 
 ## 5. Primitives
 
-All return a new `core.Mesh`; closed primitives use CCW outward normals, and `open_panel` uses +Z orientation. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft` and `open_panel` accept the common placement kwargs
+All return a new `core.Mesh`; closed primitives use CCW outward normals, and `open_panel` / `open_polygon` use +Z orientation. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel` and `open_polygon` accept the common placement kwargs
 in fixed order: `rot=(rx,ry,rz)` → `z0=<number>` → `at=(x,y)` / `(x,y,z)` / point list.
 
-Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
+Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel`, `open_polygon` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
 given Z.
 
 | Primitive | Parameters, defaults, valid ranges |
@@ -492,6 +492,7 @@ given Z.
 | `atelier(layer)` | One string, e.g. `atelier("lune_head_porcelain")`. Loads a fresh UV-mapped layer at its authored position in mm. The [legacy fixture](../examples/characters/lune.vbuilder) enumerates legal IDs. Prefix an ID with `mini_` only for the optional miniature. Unknown or extra arguments produce E_ARGS. Apply transforms via `\|>`. |
 | `box(width, depth, height)` | Required `width`, `depth`, `height` > 0. |
 | `open_panel(width,height)` | Explicit open XY rectangle from origin to (width,height,0), two +Z-oriented triangles, no UV. Dimensions required, finite positive ≤1,000,000 scene units and product >1e-12; use pipeline transforms. |
+| `open_polygon(points,holes=[])` | Authored XY outline with optional holes, +Z orientation, outer CCW and holes CW, no repeated endpoint. 3–256 points per loop, at most 16 holes/512 points total; finite coordinates ±1,000,000. Validated triangulation retains declared vertex order; no UV; use existing `uv()`/solidification pipeline. |
 | `cylinder(radius, height, segments=32)` | Alias `cyl`. `radius > 0`, `height > 0`, `segments` integer ≥ 6. |
 | `cone(radius1, radius2, height, segments=32)` | Bottom `radius1`, top `radius2` (≥ 0; at least one > 0; `radius2=0` for pointed cone), `height > 0`, `segments` ≥ 6. |
 | `sphere(radius, segments=32, rings=16)` | `radius > 0`, `segments` ≥ 6, `rings` ≥ 3. |

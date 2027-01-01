@@ -189,3 +189,14 @@ open_panel(2,3) |> uv() |> solidify_open_uv(-0.25,0.5,charts=[(0,2,3,3,4)]) |> c
 ```
 
 Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1240 functions/51 modules, zero diagnostics, three selected Source tests passed. A panel preserved source front/back corner rows and produced 36 UV corners; a genuine synthetic embedded VBM mesh snapshot with verified script SHA identity carried an annulus through the actual two-chart script, matching all 96 UV corners and triangle/vertex rows against the direct profile and producing volume 3.6. Missing, malformed, duplicate and incompatible chart/UV controls refused. The previous geometry-only refusal remains. No full CLI, integration native/WBC, publisher, GUI, renderer, or document attribute transfer was tested.
+
+### Authored polygon panel outlines
+
+`open_polygon(points, holes=[])` constructs a planar, open +Z-oriented mesh from explicit XY pairs. Each loop has 3–256 points; at most 16 holes and 512 points total. Coordinates must be finite and within ±1,000,000 scene units. Outer points must be CCW and each hole CW, without repeated closing endpoints. The existing PolyHoles validation/triangulation handles concavity and holes and refuses crossing/touching/invalid loops without changing orientation. Declared vertex IDs are retained exactly in outer-then-hole input order; any kernel vertex removal or reordering refuses. The new constructor has no UVs. Use the existing `uv()` and explicit solidification operations when needed. The old closed `polygon` and `extrude` operators are unchanged.
+
+```text
+open_polygon([(0,0),(3,0),(3,1),(1,1),(1,3),(0,3)]) |> solidify_open(-0.2,0.3) |> check(watertight)
+open_polygon(points=[(0,0),(4,0),(4,4),(0,4)],holes=[[(1,1),(1,3),(3,3),(3,1)]]) |> uv() |> solidify_open_uv(-0.1,0.2,charts=[(0,2,3,3,4),(4,4,5,6,6)]) |> check(watertight)
+```
+
+Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1241 functions/51 modules, zero diagnostics and three selected Source tests passed. The concave L outline yielded area 5 and solid signed volume 2.5. The authored annulus yielded area 12, a two-chart thickened mesh with 16 vertices/32 triangles/96 UV corners and signed volume 3.6, preserving front/back source UV corners. Wrong outer/hole orientation, crossing/touching, repeated endpoint, out-of-range and malformed coordinate controls refused. No full CLI, native/WBC integration, renderer, GUI, publication, document transfer or user assets were tested.
