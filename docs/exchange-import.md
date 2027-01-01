@@ -200,8 +200,12 @@ and unsupported container/version/primitive cases return `ok=false` with `error`
 of:
 
 - `E_EXCHANGE_IO` — file not found;
-- `E_EXCHANGE_LIMIT` — text/part/vertex/triangle/node limits exceeded
-  (128 MiB, 256 parts, 1,000,000 vertices, 2,000,000 triangles, 12,000,000 scalar values, 4096 nodes);
+- `E_EXCHANGE_LIMIT` covers input and geometry limits. The text readers accept up to
+  128 MiB, 1,000,000 vertices per mesh, 2,000,000 triangles per mesh and 12,000,000
+  scalar values per array. COLLADA and USDA allow 256 parts. Static FBX allows
+  8,192 parts and 4,194,304 lines. Before cloning, FBX charges every model using
+  shared geometry against a 1 GiB total for positions, indices, UVs and normals.
+  Unlinked geometry is counted once. This total excludes temporary storage and metadata.
 - `E_EXCHANGE_MALFORMED` — syntax/count/index/reference error;
 - `E_EXCHANGE_UNSUPPORTED` — recognised format outside the readable subset (binary USD, `.gltf`, unsupported version/axis/primitive/object).
 
