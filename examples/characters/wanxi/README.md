@@ -37,7 +37,9 @@ try {
 } finally { $env:CWANG = $old }
 ```
 
-打开输出目录的 patrol、storm 或 workshop 对应的 .vproject。工程时间线默认是呼吸待机。多动作 GLB 由本配方从同一几何和绑定烘焙。换装按整套模型切换。每个 GLB 含 idle、walk、run、sprint、reverse、crouch、jump、land、turn_left、turn_right 和十二个 face_ 动作。移动循环以原地步态为主，实际位移由宿主控制。表情动作直接切换，避免在收纳位置间做缓慢交叉淡化。当前样件未合并材质批次，尚需在目标场景评估性能。
+打开输出目录中对应的 `.vproject`，时间线默认是呼吸待机。分件、四权重和 UV 以 `.vbuilder` 和绑定文件为准。整套换装通过切换项目或模型完成。GLB 按材质和部件用途合并播放网格，将配方的 sRGB 颜色写为线性材质因子。`{id}.parts.json` 用源部件名查播放网格 `mesh`，从零起的 `first_triangle` 开始连续取 `triangles` 个三角形。不要从合批后的网格名猜测原始分件。
+
+三套 GLB 各有 43 个剪辑。walk、run、sprint 各有前后左右与四个斜向，后退走沿用 reverse。另有 idle、crouch、jump、land、turn_left、turn_right、listen 和十二个 face_ 表情。listen 单独保存侧头倾听的站姿，不修改绑定姿势。移动循环由宿主提供根位移。表情直接切换，避免让收纳位置的几何穿过脸部。
 
 ## 对照 PDF 的局部视图
 
@@ -56,16 +58,20 @@ if ($LASTEXITCODE) { throw 'View capture failed' }
 
 三套装束保持相同的 37 关节顺序。日巡和夜潮把 `# @bind hips left_hem right_hem front` 用于前裙褶、衬里、斜带和腰包。权重由顶点高度与前后位置决定，中心线混合两侧。96 cm 及以上跟随髋部，日巡斜带已整体移到这条线以上。前摆下缘的参考高度为日巡 84 cm、夜潮 76 cm。日巡靴从 8 到 16 cm 在脚和小腿之间平滑过渡。屈髋时左右裙摆独立抬升。修造装的裤腿直接跟随腿骨。新增衣装时，从最接近的替换段开始，保留头部边界与骨名，更新 character.json 和 bake.wang 的衣装列表，给下方测试添加对应样本。
 
-在上面的构建命令之后执行以下命令。可通过 `-EngineRoot` 指向其他 BlackEngine 检出目录。已验证的引擎提交为 `771a46de5ae3d55c925fabb81dc858673bd46d73`。脚本在 build 下创建隔离目录，输出每套装束的 JSON、帧图、工具版本和源文件摘要。
+在上面的构建命令之后执行以下命令。可通过 `-EngineRoot` 指向其他 BlackEngine 检出目录。脚本会暂存依赖到 build，输出每套装束的 JSON、帧图、工具版本和源码摘要。引擎需提供 Locomotion 的 SampleFlight、LegIK 和 StockingMaterial。本次联调用的提交为 `1cc3812f554e7eabd13b7df65deb46c998b37133`。实际提交记录在 run.json。
 
 ```powershell
 & ./scripts/test-wanxi.ps1 -Character $out -EngineRoot ../BlackEngine
 ```
 
-[运行示例](../../../integration/WanxiRuntime.wang) 使用 BlackEngine 的 SkeletalAnimator、SkinPose 和 Water。示例在 60 Hz 下按有符号速度、转向、接地和蹲伏输入选择动作，步态之间用 6 个时钟步混合。跑步时额外取样表情，把十二个面部关节的局部变换叠到稳定步态，检查脚的位置不受影响。表情的触发、台词和建议时长可查 expressions.json。此处的状态选择由示例实现。尚未覆盖完整 ALS 的八向移动、地形锁足、翻越或联网预测。
+[运行示例](../../../integration/WanxiRuntime.wang) 在 60 Hz 时钟上运行 BlackEngine 的 Locomotion、SkeletalAnimator、LegIK 和 SkinPose。按位移同步步相，横向步幅系数为 0.75。逐段检验 24 个方向剪辑的原始支撑脚漂移，再测抬高 1.5 cm、踝部倾角 6° 的合成地面输入。两种结果分开记。31 个身体剪辑两两切换，每次检查交接帧和后续六个混合时刻。表情覆盖只替换十二个面部关节的局部变换。此项检查不包含连续口型、手指骨、翻越、联网预测或真实关卡地形采样。
 
-日巡与夜潮的 `left_stkg` 和 `right_stkg` 接收水滴。引擎记录碰撞，示例把接触投到 2.8 cm 内的衣料顶点，分三级改变明度和粗糙度。湿痕跟随蒙皮移动，240 步后消退。修造装作为无该材质的对照。GLB 自身包含原始材质，动态湿痕和表情叠加由宿主执行。此测试没有运行 AnimGirl 的专用着色器，也没有验证织物透射和各向异性纤维光泽。
+连续换向用两种输入分别测试。Step 接收实测速度，Drive 按加减速限制接近目标速度。双脚锁定时按腿长计算需要的骨盆高度，离地后平滑释放。起跳有可靠的地面高度、垂直速度和重力输入时，可用 SampleFlight 估算接地时间。未知地面继续用 Sample。回执保留同一段合成轨迹在两种采样下的最大单步垂直补偿，带 `_without_prediction` 后缀的是未预测对照。
 
-测试使用 BlackEngine CPU 骨骼求值与顶点取样，交给 vbuilder 计算着色器绘制，遇到软件光栅回退会失败。它只覆盖两个组件的交接。完整游戏场景、桌面窗口与目标设备帧率仍需另测。
+[接触检查](../../../integration/WanxiContact.wang) 按播放网格的三角面范围恢复分件。日巡与夜潮每个身体剪辑取 24 个时刻，检查双腿之间、手和腿与裙片及内衬之间、手与腰包之间的严格三角面相交。夜潮另查雨衣后摆与包边。每套 744 个姿势，报告写入 `{id}-contact.csv`。该检查不排除两采样时刻之间的穿插、共面重叠或整体包含，也不代表动态布料仿真。
 
-给 `test-wanxi.ps1` 加 `-Preview`，使用与 OpenSpine 共用的 wang-av 输出并逐帧解码检查两段静音 WebM。wanxi.webm 在 9 秒内展示三套衣装和 12 个表情。paired.webm 在 3 秒内从行走切换到跑步。左右两台正交相机按 0°、90° 同步取样，均为 20 fps。paired.json 每行数据对应数组中的一帧，tick60 是 60 Hz 引擎时钟，world_xyz_m 按关节名记录世界坐标，单位米，Y 轴向上。数据取自现有骨架，可作为单目重建的对照，未调用外部姿态估计服务。
+日巡与夜潮的 `left_stkg` 和 `right_stkg` 接收 Water 水滴。示例把接触投到半径 2.8 cm 内的衣料顶点，湿痕随蒙皮移动，240 步后干燥。StockingMaterial 根据变形前后面积比、蒙皮后的经线方向、视角和含水量计算织物透射与各向异性光泽。修造装作为无该材质的对照。普通 GLB 只携带基础 PBR 材质，动态响应和表情叠加由宿主执行。
+
+测试在 CPU 计算骨骼、蒙皮和织物顶点颜色，交给 vbuilder GPU 计算着色器绘制。软件光栅回退会失败。此测试验证引擎组件联动，完整游戏场景、桌面窗口和目标设备帧率仍需另测。
+
+给 `test-wanxi.ps1` 加 `-Preview`，使用与 OpenSpine 共用的 wang-av 输出并逐帧解码检查两段静音 WebM。wanxi.webm 在 9 秒内展示三套衣装和 12 个表情。paired.webm 在 3 秒内从行走切换到跑步。左右两台正交相机按 0°、90° 同步取样，均为 20 fps。paired.json 数组的每个元素对应一帧，tick60 是 60 Hz 引擎时钟，world_xyz_m 按关节名记录世界坐标，单位米，Y 轴向上。数据取自现有骨架，可作为单目重建的对照，未调用外部姿态估计服务。

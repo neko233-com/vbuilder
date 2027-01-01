@@ -4,6 +4,7 @@ import FileSystem;
 import OperatingSystem;
 import "src/animation/SkeletalAnimator.wang" as Player;
 import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+import "packages/wang-gltf/src/SkinPose.wang" as Pose;
 import "packages/wang-gltf/src/lib.wang" as Format;
 import "Water.wang" as Water;
 import "../../src/Core.wang" as C;
@@ -11,35 +12,343 @@ import "../../src/Viewport.wang" as V;
 import "../../src/GameViewport.wang" as Raster;
 import "../../src/FilmAv.wang" as Film;
 import Png;
+import "../../src/Cel.wang" as Cel;
+import "src/animation/Locomotion.wang" as ALS;
+import "src/animation/LegIK.wang" as IK;
+import "StockingMaterial.wang" as Hosiery;
 
 fn check(ok:bool,why:string) {
     if(!ok){OperatingSystem.stdio_write("stderr",why+"\n");OperatingSystem.exit(1);}
 }
 
-// Speeds are signed cm/s. Keep hysteresis across the two running thresholds.
-pub class Locomotion {
-    state:string; age:int32; airborne:bool;
-    pub fn select(speed:float64,turn:float64,ground:bool,low:bool)->string {
-        var next="idle";
-        if(!ground){next="jump";}
-        else if(self.airborne || (self.state=="land" && self.age<17)){next="land";}
-        else if(low){next="crouch";}
-        else if(speed< -5){next="reverse";}
-        else if(speed>=350 || (self.state=="sprint" && speed>=320)){next="sprint";}
-        else if(speed>=180 || (self.state=="run" && speed>=155)){next="run";}
-        else if(speed>5){next="walk";}
-        else if(turn>=60){next="turn_left";}
-        else if(turn<= -60){next="turn_right";}
-        if(next!=self.state){self.age=0;}
-        self.age+=1;self.state=next;self.airborne=!ground;
-        return next;
+fn rotateJoint(a:GL.Asset,p:Player.Player,node:int32,q:IK.Rotation) {
+    const at=node*10;const tr=p.pose.local;
+    check(p.pose.SetLocalTR(a,node,tr.Get(at),tr.Get(at+1),tr.Get(at+2),q.x,q.y,q.z,q.w),"IK rotation");
+}
+
+// Per-character 60 Hz state. Held-pose crossfades retain part of the
+// previous hip translation, so apply only the missing vertical correction.
+class Stance {
+    leg:IK.Solver; tick:int64; drop:float64; held:float64; clamped:bool;
+    fn limit(){self.clamped=true;}
+    fn adjust(p:Player.Player,loc:ALS.Controller,left:float64,right:float64)->float64 {
+        if(loc.tick!=self.tick+1){self.drop=0;self.held=0;}
+        if(p.started==p.tick){self.held=self.drop;}
+        const inherited=self.held*(1-p.weight);
+        // Accommodate contact immediately. Release by at most 1 cm per tick,
+        // tapering over the final 5 cm. Leave impossible targets to leg IK.
+        const release=Math.Min(self.drop,Math.Min(0.01,0.2*self.drop+0.0001));
+        self.drop=Math.Min(0.18,Math.Max(self.drop-release,inherited+Math.Max(left,right)));
+        const delta=self.drop-inherited;
+        self.tick=loc.tick;self.clamped=false;
+        return delta;
     }
-    pub fn time()->float64 {
-        if(self.state=="jump" || self.state=="land" || self.state.StartsWith("turn_")){
-            return ((self.age-1) as float64)/60;
+}
+
+fn stance()->Stance { return new Stance{leg:IK.New(),tick:0,drop:0,held:0,clamped:false}; }
+
+fn distance(world:List<float64>,u:int32,v:int32)->float64 {
+    const x=world.Get(u)-world.Get(v);
+    const y=world.Get(u+1)-world.Get(v+1);
+    const z=world.Get(u+2)-world.Get(v+2);
+    return Math.Sqrt(x*x+y*y+z*z);
+}
+
+// Sample each anchor exactly once, before either leg is modified. The
+// horizontal separation fixes the maximum vertical span of this leg.
+fn requiredDrop(a:GL.Asset,p:Player.Player,loc:ALS.Controller,foot:ALS.Foot,
+                planted:bool,ankle:int32,ground:float64,pitch:float64)->float64 {
+    const world=p.pose.world.data;
+    const at=ankle*16+12;
+    check(foot.Solve(loc.tick,planted,world.Get(at)-loc.travelRight,world.Get(at+1)-0.11,
+                     world.Get(at+2)+loc.travelForward,ground,pitch),"Support sample");
+    if(!foot.locked){return -1;}
+    const shin=a.nodes.Get(ankle).parent;
+    const knee=shin*16+12;
+    const hip=a.nodes.Get(shin).parent*16+12;
+    const reach=distance(world,hip,knee)+distance(world,knee,at)-0.00001;
+    const x=world.Get(at)+foot.dx-world.Get(hip);
+    const y=world.Get(hip+1)-world.Get(at+1)-foot.dy;
+    const z=world.Get(at+2)+foot.dz-world.Get(hip+2);
+    return y-Math.Sqrt(Math.Max(0,reach*reach-x*x-z*z));
+}
+
+fn support(a:GL.Asset,p:Player.Player,s:Stance,foot:ALS.Foot,ankle:int32,delta:float64,prevX:float64,prevZ:float64) {
+    if(!foot.locked && !foot.recovering && delta==0){return;}
+    const shin=a.nodes.Get(ankle).parent;
+    const thigh=a.nodes.Get(shin).parent;
+    const pelvis=a.nodes.Get(thigh).parent;
+    const solver=s.leg;
+    // In the unshifted pose frame, the target must rise by the amount
+    // the hips will descend. This also preserves swing clearance.
+    // Filter only the swing recovery, never the stance target.
+    var x=foot.dx;var z=foot.dz;
+    if(foot.recovering){x+=0.25*(prevX-x);z+=0.25*(prevZ-z);}
+    check(solver.Solve(p.pose.world.data,pelvis,thigh,shin,ankle,
+                       x,foot.dy+delta,z,foot.pitch),"Two bone solve");
+    if(foot.locked && solver.clamped){s.limit();}
+    rotateJoint(a,p,thigh,solver.upper);
+    rotateJoint(a,p,shin,solver.lower);
+    rotateJoint(a,p,ankle,solver.foot);
+}
+
+fn settle(a:GL.Asset,p:Player.Player,loc:ALS.Controller,s:Stance,f:Fabric,ground:float64,pitch:float64) {
+    const lx=loc.left.dx;const lz=loc.left.dz;
+    const rx=loc.right.dx;const rz=loc.right.dz;
+    const left=requiredDrop(a,p,loc,loc.left,loc.plantLeft,f.left,ground,pitch);
+    const right=requiredDrop(a,p,loc,loc.right,loc.plantRight,f.right,ground,pitch);
+    const delta=s.adjust(p,loc,left,right);
+    const tr=p.pose.local;
+    const pelvis=Player.Node(a,"hips");
+    check(pelvis>=0,"Missing pelvis");
+    var dx=0.0;var dy=delta;var dz=0.0;
+    const parent=a.nodes.Get(pelvis).parent;
+    if(parent>=0){
+        const at=16*parent;
+        const w=p.pose.world.data;
+        dx=delta*w.Get(at+1);dy=delta*w.Get(at+5);dz=delta*w.Get(at+9);
+    }
+    check(p.pose.Prepare(a,-1,0),"Prepare foot placement");
+    for node in a.joints {
+        const j=node*10;
+        var x=tr.Get(j);var y=tr.Get(j+1);var z=tr.Get(j+2);
+        if(node==pelvis){x-=dx;y-=dy;z-=dz;}
+        check(p.pose.SetLocalTR(a,node,x,y,z,tr.Get(j+3),tr.Get(j+4),tr.Get(j+5),tr.Get(j+6)),"Copy blended joint");
+    }
+    support(a,p,s,loc.left,f.left,delta,lx,lz);
+    support(a,p,s,loc.right,f.right,delta,rx,rz);
+    check(p.pose.Commit(a,1),"Publish stance");
+}
+// Check the GLB against the engine's distance clock, then measure each
+// planted ankle after the rig has published the corrected world matrices.
+fn coverage(a:GL.Asset,f:Fabric,out:json){
+    const clips=Json.Array();
+    const solver=stance();
+    const player=Player.TryNew(a,Player.Clip(a,"idle"),60);
+    check(player.ok,player.error);
+    var peak=0.0;var samples=0;var sloped=0;
+    for gait in [80,200,365]{
+        for octant in 0..8 {
+            const loc=ALS.New();check(loc.SetDirectional(0.75),"Stride scale");
+            const angle=(octant as float64)*45*C.deg2rad();
+            const speed=gait as float64;
+            const forward=Math.Cos(angle)*speed;const right=Math.Sin(angle)*speed;
+            var clip="";
+            for it in 0..60 {
+                check(loc.Step(loc.tick+1,forward,right,0,true,false),"Eight-way step");
+                const name=loc.DirectionalClip();
+                const id=Player.Clip(a,name);
+                check(id>=0,"Missing "+name);
+                if(it==0){clip=name;Json.Push(clips,Json.FromString(clip));}
+                check(name==clip,"Unstable direction");
+                check(player.Advance(a,player.tick+1,id,loc.Sample(a.clips.Get(id).duration),6,false,false),"Directional pose "+name);
+                // Wait for the previous crossfade before establishing a new anchor.
+                if(it<7){continue;}
+                const ground=0.015;
+                settle(a,player,loc,solver,f,ground,6);
+                var foot=loc.left;var ankle=f.left;
+                if(loc.plantRight){foot=loc.right;ankle=f.right;}
+                check(foot.locked && !solver.clamped,"Unreachable support "+name);
+                const at=ankle*16+12;
+                const m=player.pose.world.data;
+                const dx=m.Get(at)-loc.travelRight-foot.anchorX;
+                const dy=m.Get(at+1)-0.11-ground;
+                const dz=m.Get(at+2)+loc.travelForward-foot.anchorZ;
+                peak=Math.Max(peak,Math.Sqrt(dx*dx+dy*dy+dz*dz));
+                samples+=1;
+                if(m.Get(ankle*16+9)>0.09){sloped+=1;}
+            }
         }
-        return -1;
     }
+    check(peak<0.0001 && sloped==samples,"Planted ankle error "+ToString(peak)+" / "+ToString(sloped));
+    Json.Set(out,"directional_clips",clips);
+    Json.Set(out,"ankle_samples",Json.FromI64(samples as int64));
+    Json.Set(out,"ankle_max_error_m",Json.FromF64(peak));
+    Json.Set(out,"incline_degrees",Json.FromI64(6));
+}
+
+// Independently measure the exported curves, before IK hides sliding.
+// GLB axes are Y-up. Subtract nominal travel on the support half-cycle.
+fn flatSupport(a:GL.Asset,fabric:Fabric,out:json){
+    const pose=Pose.New(a);
+    const l=fabric.left;const r=fabric.right;
+    var worstXY=0.0;var worstZ=0.0;var worstTilt=0.0;var minSpace=100.0;var n=0;
+    for k in 0..a.clips.Len() {
+        const clip=a.clips.Get(k);
+        if(!clip.name.StartsWith("walk") && !clip.name.StartsWith("run") &&
+            !clip.name.StartsWith("sprint") && clip.name!="reverse"){continue;}
+        var f=1.0;var side=0.0;
+        if(clip.name.EndsWith("_back") || clip.name=="reverse" || clip.name.Contains("_back_")){f= -1;}
+        if(clip.name.EndsWith("_right") || clip.name.EndsWith("_left")){
+            if(clip.name.EndsWith("_right")){side=1;}else{side= -1;}
+            if(clip.name.Contains("_back_") || clip.name.Contains("_forward_")){f*=0.70710678118;side*=0.70710678118;}
+            else{f=0;}
+        }
+        var travel=68.0;
+        if(clip.name=="reverse"){travel=48;}
+        if(clip.name.StartsWith("run")){travel=92;}
+        if(clip.name.StartsWith("sprint")){travel=112;}
+        if(side!=0){travel*=0.75;}
+        var ax=0.0;var ay=0.0;
+        for i in 0..480 {
+            const t=(i as float64)/480;
+            check(pose.Sample(a,k,t*clip.duration,1),"Stride sample "+clip.name);
+            const m=pose.world.data;
+            minSpace=Math.Min(minSpace,(m.Get(16*l+12)-m.Get(16*r+12))*100);
+            var idx=l;
+            if(i>=240){idx=r;}
+            const j=16*idx;
+            worstZ=Math.Max(worstZ,Math.Abs(m.Get(j+13)*100-11));
+            worstTilt=Math.Max(worstTilt,Math.Max(Math.Abs(m.Get(j+1)),Math.Abs(m.Get(j+9))));
+            const x=m.Get(j+12)*100-t*travel*side;const y= -m.Get(j+14)*100-t*travel*f;
+            if(i==0 || i==240){ax=x;ay=y;}
+            worstXY=Math.Max(worstXY,Math.Sqrt((x-ax)*(x-ax)+(y-ay)*(y-ay)));
+            n+=1;
+        }
+    }
+    check(n==11520 && minSpace>14.99 && worstXY<0.05 && worstZ<0.05 && worstTilt<0.001,
+        "Support drift or spacing outside tolerance");
+    Json.Set(out,"stride_samples",Json.FromI64(n as int64));
+    Json.Set(out,"stride_max_horizontal_mm",Json.FromF64(worstXY*10));
+    Json.Set(out,"stride_max_vertical_mm",Json.FromF64(worstZ*10));
+    Json.Set(out,"stride_min_lateral_cm",Json.FromF64(minSpace));
+}
+
+// Keep one controller and one player across direction changes. Check every
+// mixed frame, including the ticks normally skipped by static gait sweeps.
+fn continuousGait(a:GL.Asset,f:Fabric,out:json,drive:bool,predict:bool) {
+    const p=Player.TryNew(a,Player.Clip(a,"idle"),60);check(p.ok,p.error);
+    const loc=ALS.New();check(loc.SetDirectional(0.75),"Stride scale");
+    const solver=stance();
+    const hip=16*Player.Node(a,"hips")+12;
+    var highDrop=0.0;var highRelease=0.0;var attack=0.0;var vertical=0.0;
+    var x=0.0;var z=0.0;
+    const priorX=[0.0,0.0];const priorZ=[0.0,0.0];
+    var supportStep=0.0;var toeOff=0.0;var peak=0.0;var error=0.0;
+    var releases=0;var contacts=0;
+    const directions:List<string> = List.New();
+    const feet=[f.left,f.right];
+    for i in 0..465 {
+        var angle=0.0;var speed=208.0;var ground=true;
+        if(i<240){angle=(i as float64)*6.283185307179586/240;}
+        else if(i<295){angle=3.141592653589793;}
+        else if(i<320){angle=0;}
+        else if(i<337){speed=0;}
+        else if(i<381){speed=80;}
+        else if(i<420){speed=0;ground=false;}
+        else if(i<440){speed=0;}
+        else {speed=130;angle=1.5707963267948966;}
+        const forward=Math.Cos(angle)*speed; const right=Math.Sin(angle)*speed;
+        const phase=loc.phase;
+        if(drive){check(loc.Drive(loc.tick+1,forward,right,0,ground,false),"Drive");}
+        else{check(loc.Step(loc.tick+1,forward,right,0,ground,false),"Step");}
+        x+=loc.rightward/6000;z+=loc.forward/6000;
+        check(Math.Abs(x-loc.travelRight)<0.000001 && Math.Abs(z-loc.travelForward)<0.000001,"Accumulated root displacement");
+        if(i<240 && loc.gait=="run" && !directions.Contains(loc.direction)){directions.Push(loc.direction);}
+        const name=loc.DirectionalClip();const id=Player.Clip(a,name);
+        check(id>=0,"Missing "+name);
+        if(i>=381 && i<420){check(name=="jump" && !loc.plantLeft && !loc.plantRight,"Airborne");}
+        if(i>=420 && i<437){check(name=="land" && loc.plantLeft && loc.plantRight,"Landing");}
+        if(i==336 || i==437){check(name=="idle" && loc.phase==0,"Stop");}
+        if(i==337 || i==440){check(loc.phase>0 && loc.plantLeft,"Restart");}
+        if(i<240){
+            var stride=68.0;
+            if(loc.gait=="run"){stride=92;}
+            if(loc.direction!="forward" && loc.direction!="back"){stride*=0.75;}
+            var delta=loc.phase-phase;if(delta<0){delta+=1;}
+            check(Math.Abs(delta-loc.speed/(60*stride))<0.000001,"Phase discontinuity");
+        }
+        const duration=a.clips.Get(id).duration;
+        var sample=loc.Sample(duration);
+        if(predict && name=="jump"){
+            // Synthetic ballistic host input. Predict from current clearance
+            // and vertical velocity without peeking at a future contact tick.
+            const time=((loc.age-1) as float64)/60;
+            const launch:float64=3.18825;
+            const height=Math.Max(0,(launch-4.905*time)*time);
+            sample=loc.SampleFlight(duration,height,launch-9.81*time,9.81);
+            check(sample>=0 && sample<=duration,"Flight sample");
+        }
+        check(p.Advance(a,p.tick+1,id,sample,6,false,false),"Continuous gait");
+        const left=loc.left.locked;const rightLock=loc.right.locked;
+        const oldLX=loc.left.anchorX;const oldLZ=loc.left.anchorZ;
+        const oldRX=loc.right.anchorX;const oldRZ=loc.right.anchorZ;
+        const oldDrop=solver.drop;const oldPhase=loc.phase;
+        const hipX=p.pose.world.data.Get(hip);const hipZ=p.pose.world.data.Get(hip+2);
+        settle(a,p,loc,solver,f,0.015,6);
+        check(!solver.clamped && oldPhase==loc.phase,"Infeasible stance or changed phase");
+        if(left && loc.left.locked){check(oldLX==loc.left.anchorX && oldLZ==loc.left.anchorZ,"Moved left anchor");}
+        if(rightLock && loc.right.locked){check(oldRX==loc.right.anchorX && oldRZ==loc.right.anchorZ,"Moved right anchor");}
+        highDrop=Math.Max(highDrop,solver.drop);
+        highRelease=Math.Max(highRelease,oldDrop-solver.drop);
+        attack=Math.Max(attack,solver.drop-oldDrop);
+        const m=p.pose.world.data;
+        check(Math.Abs(hipX-m.Get(hip))<1e-8 && Math.Abs(hipZ-m.Get(hip+2))<1e-8,"Hip drift");
+        for side in 0..2{
+            var foot=loc.left;var locked=left;
+            if(side==1){foot=loc.right;locked=rightLock;}
+            const at=feet.Get(side)*16+12;
+            const wx=m.Get(at)-x;const wz=m.Get(at+2)+z;
+            const sx=wx-priorX.Get(side);const sz=wz-priorZ.Get(side);
+            const d=Math.Sqrt(sx*sx+sz*sz);
+            if(i>0){peak=Math.Max(peak,d);}
+            if(locked && foot.locked){supportStep=Math.Max(supportStep,d);}
+            if(locked && !foot.locked){toeOff=Math.Max(toeOff,d);releases+=1;}
+            if(foot.locked){
+                vertical=Math.Max(vertical,Math.Abs(m.Get(at+1)-0.125));
+                const dx=wx-foot.anchorX;const dz=wz-foot.anchorZ;
+                error=Math.Max(error,Math.Sqrt(dx*dx+dz*dz));contacts+=1;
+            }
+            priorX.Set(side,wx);priorZ.Set(side,wz);
+        }
+    }
+    check(directions.Len()==8 && releases>20 && contacts>400,"Continuous gait coverage");
+    check(toeOff<0.08 && peak<0.18 && supportStep<0.001 && error<0.001,"Ankle discontinuity");
+    check(highRelease<=0.010001 && highDrop<=0.18,"Pelvis release or travel");
+    const receipt=Json.Object();
+    Json.Set(receipt,"pelvis_drop_m",Json.FromF64(highDrop));
+    Json.Set(receipt,"pelvis_release_m_per_tick",Json.FromF64(highRelease));
+    Json.Set(receipt,"pelvis_attack_m_per_tick",Json.FromF64(attack));
+    Json.Set(receipt,"max_vertical_lock_error_m",Json.FromF64(vertical));
+    Json.Set(receipt,"ticks",Json.FromI64(loc.tick));
+    Json.Set(receipt,"release_count",Json.FromI64(releases as int64));
+    Json.Set(receipt,"root_x_m",Json.FromF64(-x));Json.Set(receipt,"root_z_m",Json.FromF64(z));
+    Json.Set(receipt,"toe_off_step_m",Json.FromF64(toeOff));
+    Json.Set(receipt,"max_step_m",Json.FromF64(peak));
+    Json.Set(receipt,"support_step_m",Json.FromF64(supportStep));
+    Json.Set(receipt,"max_planar_lock_error_m",Json.FromF64(error));
+    var label="continuous_measured";if(drive){label="continuous_drive";}
+    if(!predict){label+="_without_prediction";}
+    else {check(attack<0.03,"Abrupt pelvis drop "+ToString(attack));}
+    Json.Set(out,label,receipt);
+}
+
+// Probe every ordered non-face cut independently. This validates the
+// animation matrices and crossfade clock, not cloth clearance.
+fn crossfades(a:GL.Asset,f:Fabric,out:json) {
+    const player=Player.TryNew(a,0,60);
+    check(player.ok,player.error);
+    var directions=0;var samples=0;
+    for i in 0..a.clips.Len() {
+        const source=a.clips.Get(i);
+        if(source.name.StartsWith("face_")){continue;}
+        for j in 0..a.clips.Len() {
+            if(i==j || a.clips.Get(j).name.StartsWith("face_")){continue;}
+            check(player.Reset(a,i) && player.Advance(a,1,i,0.37*source.duration,0,false,false),"Source sample");
+            const foot=joint(player,f.left,1);
+            var prior=0.0;
+            for k in 0..7 {
+                check(player.Advance(a,player.tick+1,j,(k as float64)/60,6,false,false),"Crossfade");
+                check(player.weight>=prior && player.weight<=1,"Blend progression");
+                if(k==0){check(Math.Abs((joint(player,f.left,1)-foot) as float64)<=1,"Abrupt handover");}
+                prior=player.weight;samples+=1;
+            }
+            check(prior>=0.999,"Incomplete mix");directions+=1;
+        }
+    }
+    check(directions==930,"Body transition coverage");
+    Json.Set(out,"transition_pairs",Json.FromI64(directions as int64));
+    Json.Set(out,"transition_samples",Json.FromI64(samples as int64));
 }
 
 fn joint(p:Player.Player,node:int32,axis:int32)->int64 {
@@ -51,6 +360,12 @@ fn joint(p:Player.Player,node:int32,axis:int32)->int64 {
 pub class Fabric {
     pool:Water.Pool; indices:List<int32>; side:List<int32>; until:List<int64>;
     cursor:List<int64>; left:int32; right:int32; touched:int32; backend:string;
+    samples:int64;oriented:int64;maxStretch:float64;maxSheen:float64;
+    pub fn recordKnit(direction:bool,ratio:float64,sheen:float64){
+        self.samples+=1;if(direction){self.oriented+=1;}
+        self.maxStretch=Math.Max(self.maxStretch,ratio);
+        self.maxSheen=Math.Max(self.maxSheen,sheen);
+    }
     pub fn record(device:string) {
         if(self.backend==""){self.backend=device;}
         check(self.backend==device,"GPU backend changed");
@@ -92,7 +407,7 @@ pub class Fabric {
     }
 }
 fn garment(a:GL.Asset,doc:Format.Document)->Fabric {
-    const f=new Fabric{pool:Water.New(96,40000),indices:List.New(),side:List.New(),until:List.New(),cursor:List.New(),
+    const f=new Fabric{samples:0,oriented:0,maxStretch:0,maxSheen:0,pool:Water.New(96,40000),indices:List.New(),side:List.New(),until:List.New(),cursor:List.New(),
         left:Player.Node(a,"left_foot"),right:Player.Node(a,"right_foot"),touched:0,backend:""};
     check(f.left>=2 && f.right>=2 && a.nodes.Get(f.left-2).name=="left_upper_leg" && a.nodes.Get(f.right-2).name=="right_upper_leg","Check leg hierarchy");
     for i in 0..16 {f.cursor.Push(-1);}
@@ -108,6 +423,63 @@ fn garment(a:GL.Asset,doc:Format.Document)->Fabric {
         start+=n;
     }
     check(start==f.until.Len(),"Mesh layout changed");return f;
+}
+
+fn knit(a:GL.Asset,p:Player.Player,f:Fabric,m:C.Mesh,base:int32,wet:bool,cel:bool,yaw:float64,s:V.Raster) {
+    // Weight the incident area ratios by each triangle's rest area. Both
+    // cross products below measure twice the area, in square centimetres.
+    const rest:List<float64> = List.New();
+    const posed:List<float64> = List.New();
+    for i in 0..m.vcount() { rest.Push(0); posed.Push(0); }
+    const xyz=a.positions;
+    for t in 0..m.tcount() {
+        const j=3*t;
+        const x=m.tris.Get(j); const y=m.tris.Get(j+1); const z=m.tris.Get(j+2);
+        const ax=3*(base+x); const ay=3*(base+y); const az=3*(base+z);
+        const ux=xyz.Get(ay)-xyz.Get(ax); const uy=xyz.Get(ay+1)-xyz.Get(ax+1); const uz=xyz.Get(ay+2)-xyz.Get(ax+2);
+        const vx=xyz.Get(az)-xyz.Get(ax); const vy=xyz.Get(az+1)-xyz.Get(ax+1); const vz=xyz.Get(az+2)-xyz.Get(ax+2);
+        const rx=uy*vz-uz*vy; const ry=uz*vx-ux*vz; const rz=ux*vy-uy*vx;
+        const before=Math.Sqrt(rx*rx+ry*ry+rz*rz)*10000.0;
+        const ix=m.x.Get(y)-m.x.Get(x); const iy=m.y.Get(y)-m.y.Get(x); const iz=m.z.Get(y)-m.z.Get(x);
+        const kx=m.x.Get(z)-m.x.Get(x); const ky=m.y.Get(z)-m.y.Get(x); const kz=m.z.Get(z)-m.z.Get(x);
+        const dx=iy*kz-iz*ky; const dy=iz*kx-ix*kz; const dz=ix*ky-iy*kx;
+        const after=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+        check(before>1e-10 && after>1e-10,"Collapsed garment triangle");
+        for corner in 0..3 {
+            const v=m.tris.Get(j+corner);
+            rest.Set(v,rest.Get(v)+before); posed.Set(v,posed.Get(v)+after);
+        }
+    }
+    const h=Hosiery.New();
+    h.Swatch(m.r,m.g,m.b,m.roughness);
+    const angle=yaw*C.deg2rad();
+    h.View(Math.Sin(angle),-Math.Cos(angle),0);
+    const matrix=p.pose.palette.data;
+    for i in 0..m.vcount() {
+        const at=base+i;
+        check(rest.Get(i)>0,"Unreferenced garment vertex");
+        const ratio=posed.Get(i)/rest.Get(i);
+        // Wanxi's joints are rigid. Apply the same four glTF influences as
+        // Coordinate(), without translation, to N and the +Y warp direction.
+        const x=a.normals.Get(3*at); const y=a.normals.Get(3*at+1); const z=a.normals.Get(3*at+2);
+        var nx=0.0; var ny=0.0; var nz=0.0;
+        var tx=0.0; var ty=0.0; var tz=0.0;
+        for k in 0..4 {
+            const id=4*at+k; const weight=a.weights.Get(id);
+            if (weight<=0) { continue; }
+            const b=a.bones.Get(id)*16;
+            nx+=weight*(x*matrix.Get(b)+y*matrix.Get(b+4)+z*matrix.Get(b+8));
+            ny+=weight*(x*matrix.Get(b+1)+y*matrix.Get(b+5)+z*matrix.Get(b+9));
+            nz+=weight*(x*matrix.Get(b+2)+y*matrix.Get(b+6)+z*matrix.Get(b+10));
+            tx+=weight*matrix.Get(b+4); ty+=weight*matrix.Get(b+5); tz+=weight*matrix.Get(b+6);
+        }
+        var moisture=0.0;
+        if (wet) { moisture=Math.Max(0,Math.Min(1,((f.until.Get(at)-f.pool.tick) as float64)/240)); }
+        h.Sample(nx,-nz,ny,tx,-tz,ty,ratio,moisture,cel);
+        check(h.valid,"Invalid knit sample");
+        f.recordKnit(h.oriented,ratio,h.sheen);
+        s.push_heat(Cel.srgb(h.r),Cel.srgb(h.g),Cel.srgb(h.b));
+    }
 }
 
 fn portrait(name:string)->bool {
@@ -126,40 +498,46 @@ fn draw(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bo
 fn pixels(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:bool,
           yaw:float64,width:int32,height:int32,shot:int32)->bytes {
     const parts:List<C.Mesh> = List.New();var base=0;var start=0;
+    const scratch=V.raster();
+    // Two disconnected fitted garments share one prelit vertex stream.
+    const garmentMesh=C.new_mesh("knit");scratch.start_heat(-1);
     for mesh in doc.Meshes {
         const q=mesh.Primitives.Get(0);const mat=doc.Materials.Get(q.Material as int32);
         const n=doc.Accessors.Get(q.Attributes.Get("POSITION") as int32).Count as int32;
         var size=n;if(q.Indices>=0){size=doc.Accessors.Get(q.Indices as int32).Count as int32;}
         if(!head || portrait(mesh.Name)){
-            const cloth=mat.Name.EndsWith("_stkg");var bins=1;if(cloth && wet){bins=4;}
-            for k in 0..bins{
-                const m=C.new_mesh(mesh.Name);
-                const dark=1-(k as float64)*0.23;
-                m.r=a.colors.Get(base*4)*dark;m.g=a.colors.Get(base*4+1)*dark;m.b=a.colors.Get(base*4+2)*dark;
-                m.roughness=mat.Pbr.RoughnessFactor-0.083*(k as float64);
-                m.metallic=mat.Pbr.MetallicFactor;
-                for i in 0..n{
-                    const at=base+i;
-                    m.add_vert(p.pose.Coordinate(a,at,0)*100,-p.pose.Coordinate(a,at,2)*100,p.pose.Coordinate(a,at,1)*100);
-                }
-                for t in 0..(size/3) {
-                    const j=start+3*t;
-                    const x=a.indices.Get(j);const y=a.indices.Get(j+1);const z=a.indices.Get(j+2);
-                    var level=0;
-                    if(bins>1){level=Math.Imax(f.level(x),Math.Imax(f.level(y),f.level(z))) as int32;}
-                    if(level==k){m.add_tri(x-base,y-base,z-base);}
-                }
-                if(m.tcount()>0){parts.Push(m);}
+            const m=C.new_mesh(mesh.Name);
+            m.r=a.colors.Get(base*4);m.g=a.colors.Get(base*4+1);m.b=a.colors.Get(base*4+2);
+            const cloth=mat.Name=="left_stkg" || mat.Name=="right_stkg";
+            if(shot!=3 || cloth){m.r=Cel.srgb(m.r);m.g=Cel.srgb(m.g);m.b=Cel.srgb(m.b);}
+            m.roughness=mat.Pbr.RoughnessFactor;m.metallic=mat.Pbr.MetallicFactor;
+            for i in 0..n{
+                const at=base+i;
+                m.add_vert(p.pose.Coordinate(a,at,0)*100,-p.pose.Coordinate(a,at,2)*100,p.pose.Coordinate(a,at,1)*100);
             }
+            for t in 0..(size/3) {
+                const j=start+3*t;
+                m.add_tri(a.indices.Get(j)-base,a.indices.Get(j+1)-base,a.indices.Get(j+2)-base);
+            }
+            if(cloth){
+                knit(a,p,f,m,base,wet,shot!=3,yaw,scratch);
+                garmentMesh.append(m);
+            } else if(m.tcount()>0){parts.Push(m);}
         }
         base+=n;start+=size;
+    }
+    if(garmentMesh.vcount()>0){
+        check(scratch.heat.Len()==garmentMesh.vcount(),"Incomplete garment stream");
+        scratch.paint_index=parts.Len();
+        parts.Push(garmentMesh);
     }
     check(start==a.indices.Len(),"Triangle count");
     const view=V.new_view();view.mode="cel";view.grid=false;view.studio_backdrop=true;
     view.perspective=false;view.yaw=yaw;view.pitch=0;view.zoom=1.18;
-    const frame=V.frame(width,height);const device=Raster.session();const scratch=V.raster();
+    const frame=V.frame(width,height);const device=Raster.session();
     device.begin_frame();
-    if(shot==0){device.paint(frame,parts,parts,view,1,false,scratch,true);}
+    if(shot==3){view.mode="material";}
+    if(shot==0 || shot==3 || shot==4){device.paint(frame,parts,parts,view,1,false,scratch,true);}
     else {
         // Fix the camera across the shot. Do not refit to animated bounds.
         const reference:List<C.Mesh> = List.New();
@@ -171,6 +549,10 @@ fn pixels(a:GL.Asset,p:Player.Player,doc:Format.Document,f:Fabric,wet:bool,head:
     const backend=device.backend;
     const rgba=Bytes.New(4*width*height);
     for i in 0..width*height {
+        if(shot==4 && Ptr.LoadI32(Ptr.Add(frame.ids,4*i))==0){
+            rgba[4*i]=255;rgba[4*i+1]=255;rgba[4*i+2]=255;rgba[4*i+3]=255;
+            continue;
+        }
         const px=Ptr.Add(frame.pixels,i*4);
         rgba[4*i]=Ptr.LoadU8(Ptr.Add(px,2)) as int32;rgba[4*i+1]=Ptr.LoadU8(Ptr.Add(px,1)) as int32;
         rgba[4*i+2]=Ptr.LoadU8(px) as int32;rgba[4*i+3]=255;
@@ -208,9 +590,16 @@ fn paired(a:GL.Asset,doc:Format.Document,f:Fabric,dir:string){
     const movie=Film.writer(".webm",640,512,20,1);
     const body=Player.TryNew(a,Player.Clip(a,"walk"),60);check(body.ok,body.error);
     const rows=Json.Array();
+    const loc=ALS.New();const solver=stance();check(loc.SetDirectional(0.75),"Stride scale");
     for i in 0..60 {
         var state="walk";if(i>=30){state="run";}
-        for t in 0..3 {check(body.Advance(a,body.tick+1,Player.Clip(a,state),-1,6,false,false),state);}
+        for t in 0..3 {
+            var speed=76.0;if(i>=30){speed=185;}
+            check(loc.Step(loc.tick+1,speed,0,0,true,false),"Drive paired capture");
+            const take=Player.Clip(a,loc.DirectionalClip());
+            check(take>=0 && body.Advance(a,body.tick+1,take,loc.Sample(a.clips.Get(take).duration),6,false,false),state);
+            settle(a,body,loc,solver,f,0,0);
+        }
         const frame=Bytes.New(640*512*4);
         for c in 0..2 {
             const src=pixels(a,body,doc,f,false,false,(90*c) as float64,320,512,1);
@@ -221,6 +610,9 @@ fn paired(a:GL.Asset,doc:Format.Document,f:Fabric,dir:string){
         const ok=movie.push(frame);check(ok,movie.error);
         const row=Json.Object();
         Json.Set(row,"tick60",Json.FromI64(body.tick));Json.Set(row,"state",Json.FromString(state));
+        Json.Set(row,"phase",Json.FromF64(loc.phase));
+        Json.Set(row,"root_travel_m",Json.FromF64(loc.travelForward));
+        Json.Set(row,"plant_left",Json.FromBool(loc.plantLeft));
         const joints=Json.Object();
         for index in a.joints {
             const xyz=Json.Array();
@@ -234,7 +626,7 @@ fn paired(a:GL.Asset,doc:Format.Document,f:Fabric,dir:string){
 }
 
 fn reel(root:string,dir:string,ids:[string]){
-    const movie=Film.writer(".webm",384,640,20,1);
+    const movie=Film.webm_reel(384,640,20,1);
     const outfits=["patrol","storm","workshop"];
     const gaits=["walk","run","reverse"];
     for k in 0..3 {
@@ -273,11 +665,11 @@ fn main(){
     const a=GL.Read(data);check(a.ok,a.error);
     const bundle=Format.ParseGlb(data);check(bundle.Ok,bundle.Error);
     const doc=bundle.Document;
-    check(a.joints.Len()==37 && a.clips.Len()==22,"Rig or animation count");
+    check(a.joints.Len()==37 && a.clips.Len()==43,"Rig or animation count");
     const p=Player.TryNew(a,Player.Clip(a,"idle"),60);check(p.ok,p.error);
     const f=garment(a,doc);const suit=f.indices.Len()>0;
     check(suit==(style!="workshop"),"Unexpected stkg assignment "+style);
-    const loc=new Locomotion{state:"",age:0,airborne:false};
+    const loc=ALS.New();check(loc.SetDirectional(0.75),"Stride scale");
     const expected=["idle","walk","run","sprint","reverse","crouch","turn_left","turn_right","jump","land","idle"];
     const speeds=[0,100,215,455,-100,0,0,0,0,0,0];
     const metrics=Json.Object();const transitions=Json.Array();const faces=Json.Array();
@@ -290,7 +682,8 @@ fn main(){
         if(i==6){turn=90;}if(i==7){turn= -90;}if(i==8){ticks=43;}if(i==9){ticks=17;}
         for j in 0..ticks {
             const prior=loc.state;
-            const state=loc.select(speeds.Get(i) as float64,turn,i!=8,i==5);
+            check(loc.Step(loc.tick+1,speeds.Get(i) as float64,0,turn,i!=8,i==5),"Locomotion tick");
+            const state=loc.DirectionalClip();
             check(state==name,"Transition "+name+" got "+state);
             check(p.Advance(a,p.tick+1,Player.Clip(a,state),loc.time(),6,false,state!=prior),"Playback "+state);
             if(j>=8){check(p.weight>=0.999,"Crossfade "+state);}
@@ -352,6 +745,31 @@ fn main(){
         }
         Json.Push(faces,Json.FromString(name));
     }
+    flatSupport(a,f,metrics);
+    coverage(a,f,metrics);
+    continuousGait(a,f,metrics,false,false);
+    continuousGait(a,f,metrics,true,false);
+    continuousGait(a,f,metrics,false,true);
+    continuousGait(a,f,metrics,true,true);
+    crossfades(a,f,metrics);
+    const pose=Player.TryNew(a,Player.Clip(a,"listen"),60);
+    check(pose.ok,pose.error);
+    draw(a,pose,doc,f,false,false,dir+"/"+style+"_listen.png",0);
+    // Resolve the print plate at 1.7 times the on-screen dimensions. The
+    // backdrop comes from part IDs, so white hair is preserved exactly.
+    const sheet=pixels(a,pose,doc,f,false,false,0,1156,2040,4);
+    const plate=Png.encode_rgba8(sheet,0,1156,2040,4624,16777216);
+    check(plate.ok,"Print snapshot");
+    FileSystem.write_byte_buf(dir+"/"+style+"_plate.png",plate.data);
+    const pbr=pixels(a,pose,doc,f,false,false,0,680,1200,3);
+    const natural=Png.encode_rgba8(pbr,0,680,1200,2720,8388608);
+    check(natural.ok,"PBR snapshot");
+    FileSystem.write_byte_buf(dir+"/"+style+"_pbr.png",natural.data);
+    check(!suit || (f.samples>0 && f.oriented>0 && f.maxSheen>0),"Unshaded knit");
+    Json.Set(metrics,"knit_samples",Json.FromI64(f.samples));
+    Json.Set(metrics,"knit_oriented",Json.FromI64(f.oriented));
+    Json.Set(metrics,"max_stretch",Json.FromF64(f.maxStretch));
+    Json.Set(metrics,"max_sheen",Json.FromF64(f.maxSheen));
     Json.Set(metrics,"states",transitions);Json.Set(metrics,"expressions",faces);
     Json.Set(metrics,"raster",Json.FromString(f.backend));
     Json.Set(metrics,"overlay_ticks",Json.FromI64(body.tick));
