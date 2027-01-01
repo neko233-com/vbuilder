@@ -9,11 +9,18 @@ import "PbrMaterial.wang" as Pm;
 fn sat(x:float64) -> float64 { return Math.Min(1.0,Math.Max(0.0,x)); }
 fn ramp(x:float64) -> float64 { const t=sat(x); return t*t*(3.0-2.0*t); }
 
+// Keep specular variations in very light locks that would otherwise
+// clip to the same white. The knee has continuous slope at its start.
+fn shoulder(x:float64) -> float64 {
+    const excess=Math.Max(0.0,x-0.959);
+    return x-excess*excess/(0.041+excess);
+}
+
 class Paint {
     style:int32;
     r:float64; g:float64; b:float64;
     skin:bool; face:bool; hair:float64; metal:bool; detail:bool; eye:bool;
-    bands:float64; ink:float64; gloss:float64;
+    bands:float64; ink:float64; gloss:float64; silk:float64;
 
     // Soft knees between discrete value steps, warm lit skin and cool cloth
     // shadows. Highlights are separate from the ramp, not posterized RGB.
@@ -60,6 +67,18 @@ class Paint {
             r=r*k+shine;
             g=g*k+shine*0.91;
             b=b*(k+0.058*(1-level))+shine*1.26+cool;
+            if (self.silk>0) {
+                // Keep the authored cel steps but carry a continuous value
+                // through them. A soft skirt surrounds the narrow glint.
+                const soft=0.54*level+0.46*sat((d+0.14)*0.96);
+                const key=0.656+0.395*soft-0.11*shade;
+                const wide=ramp((0.20-Math.Abs(y-0.40+0.12*x*x))*6.25);
+                const gleam=0.105*rim+0.68*glint+0.155*ribbon+0.078*wide*self.hair*sat(1.55*z);
+                const blue=(self.b*0.058+0.051)*(1.0-soft)+0.031*rim+0.014;
+                r+=(shoulder(self.r*key+gleam)-r)*self.silk;
+                g+=(shoulder(self.g*key+0.94*gleam)-g)*self.silk;
+                b+=(shoulder(self.b*key+1.18*gleam+blue)-b)*self.silk;
+            }
         }
         // Screen-space print marks use pane-local logical pixels. The same
         // integer lattice is used by both GPU kernels, even at Retina scale.
@@ -133,18 +152,30 @@ fn paint(m:C.Mesh) -> Paint {
         const name=Json.AsString(Json.Get(cfg,"npr_style"));
         if (name=="flat") { style=1; } else if (name=="ink") { style=2; } else if (name=="halftone") { style=3; }
     }
-    return new Paint {style:style,r:r,g:g,b:b,skin:skin,face:face,hair:hair,metal:metal,detail:detail,eye:eye,
+    var silk=0.0;
+    if (hair>0 && style==0 && !skin && !detail && !metal) {
+        silk=ramp((0.23*r+0.67*g+0.10*b-0.52)/0.36);
+    }
+    return new Paint {silk:silk,style:style,r:r,g:g,b:b,skin:skin,face:face,hair:hair,metal:metal,detail:detail,eye:eye,
         ink:ink,bands:steps-1.0,gloss:0.068*sat(1-m.roughness)};
 }
 
 // Only the nearer sheet owns a contour. Do not draw triangulation, tangential
 // seams between touching pieces or artificial borders of clipped panes.
-fn boundary(ids:ptr,depth:ptr,i:int32,id:int32,z:float64,step:float64) -> float64 {
+fn boundary(ids:ptr,depth:ptr,i:int32,id:int32,z:float64,step:float64,styles:List<Paint>,silk:float64) -> float64 {
     const other=Ptr.LoadI32(Ptr.Add(ids,i*4));
     if (other==0) { return 1.0; }
     const dz=(z-Ptr.LoadF64(Ptr.Add(depth,i*8)))/step;
     if (other==id) { return 0.72*sat((dz-6.0)*0.21); }
-    return 0.36+0.57*sat(dz*0.24);
+    const mark=0.36+0.57*sat(dz*0.24);
+    if (silk>0 && other>0 && other<=styles.Len()) {
+        const back=styles.Get((other-1) as int32);
+        if (back.hair>0 && back.style==0 && !back.detail && !back.skin && !back.metal) {
+            const seam=0.27+0.54*ramp((dz-0.75)/6.25);
+            return mark+(seam-mark)*silk;
+        }
+    }
+    return mark;
 }
 
 pub fn resolve(parts:List<C.Mesh>,pixels:ptr,ids:ptr,depth:ptr,width:int32,
@@ -170,11 +201,22 @@ pub fn resolve(parts:List<C.Mesh>,pixels:ptr,ids:ptr,depth:ptr,width:int32,
             const nz=Ptr.LoadU8(p) as float64;
             const inv=1.0/Math.Sqrt(Math.Max(1.0,nx*nx+ny*ny+nz*nz));
             const z=Ptr.LoadF64(Ptr.Add(depth,8*i));
-            var edge=0.0;
-            if (x>=left+step) { edge=boundary(ids,depth,i-step,id,z,offset); }
-            if (x+step<last) { edge=Math.Max(edge,boundary(ids,depth,i+step,id,z,offset)); }
-            if (y>=top+step) { edge=Math.Max(edge,boundary(ids,depth,i-step*width,id,z,offset)); }
-            if (y+step<bottom) { edge=Math.Max(edge,boundary(ids,depth,i+step*width,id,z,offset)); }
+            const paint=styles.Get(id-1);
+            var silk=paint.silk;
+            if (id==target) { silk=0; }
+            var edge=0.0; var exposed=0;
+            for q in 0..4 {
+                if ((q==0 && x<left+step) || (q==1 && x+step>=last) ||
+                    (q==2 && y<top+step) || (q==3 && y+step>=bottom)) { continue; }
+                var delta=step;
+                if (q>=2) { delta*=width; }
+                if (q%2==0) { delta= -delta; }
+                const mark=boundary(ids,depth,i+delta,id,z,offset,styles,silk);
+                if (mark==1.0) { exposed+=1; }
+                else { edge=Math.Max(edge,mark); }
+            }
+            // Soften the stroke on thin wisps exposed on multiple sides.
+            if (exposed>0) { edge=1.0-0.14*silk*(exposed-1) as float64; }
             var shade=0.0;
             if (x>=left+step && y>=top+3*step) {
                 const j=i-step-3*step*width;
@@ -182,7 +224,6 @@ pub fn resolve(parts:List<C.Mesh>,pixels:ptr,ids:ptr,depth:ptr,width:int32,
                     shade=sat((Ptr.LoadF64(Ptr.Add(depth,8*j))-z)/offset*0.14);
                 }
             }
-            const paint=styles.Get(id-1);
             if (id==target) {
                 const value=face.lit((nx+254)/510,(ny+254)/510);
                 Ptr.StoreI32(p,paint.rgb(0,0,1,edge,0,value,(x-left)/step,(y-top)/step));
