@@ -146,7 +146,7 @@ $plan.package.files
 
 - 默认只读，`--dry-run` 可显式声明。写入必须同时提供预览返回的 SHA-256 和全新目录 `-o`；父目录需已存在。重新检查预览、在同级临时目录逐件写入、重新审计、比对散列、复核输入后，以不可覆盖的目录更名发布。失败可能保留 .pending- 暂存目录，不会改写旧交付包或源文件。
 - 配方绑定唯一 main。kind 为 static、character、scene、animation 或 material。额外文件可用 texture（PNG）、material、animation（.timeline.json）、events（.events.json）、lod 或 collision（静态 GLB）。LOD 从 1 连续递增，distance_m 严格递增。atlas 与材质引用必须指向清单中的 texture。事件的 clip 必须匹配包内动作；若为时间轴，还核对时长和 FPS。不会自动搜索相邻文件、下载 URI、执行嵌入脚本或把候选目录中的所有文件打包。
-- 路径仅接受普通同目录文件名，不接受绝对路径、子目录、别名分隔符、符号链接或大小写同名项。最多 256 文件、总计 512 MiB，单 PNG 最大 64 MiB，JSON 资产最大 32 MiB，配方最大 1 MiB。budget 可设 bytes、triangles、vertices、joints、clips、texture_bytes 的总量上限（包括 LOD 和碰撞；texture_bytes 只计外置 PNG 解码后的 RGBA8，不含 mipmap 和内嵌贴图）。
+- 路径仅接受普通同目录文件名，不接受绝对路径、子目录、别名分隔符、符号链接或大小写同名项。最多 256 文件、总计 512 MiB，单 PNG 最大 64 MiB，JSON 资产最大 256 MiB，配方最大 1 MiB。budget 可设 bytes、triangles、vertices、joints、clips、texture_bytes 的总量上限（包括 LOD 和碰撞；texture_bytes 只计外置 PNG 解码后的 RGBA8，不含 mipmap 和内嵌贴图）。
 - target 为 gltf、blackengine、unity、ue5、godot 或 blender；unit 为 m/cm/mm；pivot 为 origin/floor/center/center_xz；forward_fix 为 0/90/180/270；root_motion 为 preserve/in_place/extract。**这些是记录的导入意图，不会在打包时二次换轴、改单位、制作碰撞或提取根运动**。导出前按目标先准备产物。package.json 内嵌配方、变更记录、目标坐标约定、文件散列和统计；verify-pack 仅从包内清单重新检查。散列用于完整性核对，不是签名或实机运行证明。
 
 ## 静态资产：先生成 LOD、碰撞体或材质批次
@@ -181,7 +181,7 @@ $plan.collision.proxies | Format-Table source, relative_volume_error, tolerance_
 
 ## 运行时选择与材质映射
 
-`delivery runtime lod FILE --distance D --coverage F [--current N]`、`delivery runtime material FILE --target unity|ue5|godot|blackengine`、`delivery runtime assemble FILE` 与 `delivery runtime losses FILE` 读取单个 JSON 文档（≤1 MiB），分别返回动态 LOD 选择（含滞回）、引擎材质槽/降级映射、运行时资产清单汇总和格式损失列表。模型与校验规则见[运行时交付](runtime-delivery.md)。
+`delivery runtime lod FILE --distance D --coverage F [--current N]`、`delivery runtime material FILE --target unity|ue5|godot|blackengine`、`delivery runtime assemble FILE` 与 `delivery runtime losses FILE` 读取单个 JSON 文档（≤256 MiB），分别返回动态 LOD 选择（含滞回）、引擎材质槽/降级映射、运行时资产清单汇总和格式损失列表。模型与校验规则见[运行时交付](runtime-delivery.md)。
 
 `RuntimeDelivery` 还提供纯函数 `edit_lod_group`（可调网格/距离/屏幕占比/滞回并重新校验）、`preview_lod`（序列采样动态预览）、`bone_colliders`（按骨架分骨生成 capsule/box/hull/aabb 碰撞体并保持独立于渲染网格）、`pose_bone_colliders`/`query_bone_colliders`/`collider_pairs`（刚体姿态挂接与碰撞查询），详见[运行时交付](runtime-delivery.md)。
 
@@ -195,7 +195,7 @@ $plan.collision.proxies | Format-Table source, relative_volume_error, tolerance_
 
 ## 共享交付模型命令：`delivery model`
 
-`delivery model FILE.json [--path static|projected_texture|skinned|animated] [--format glb|gltf|fbx|dae|usda|obj|stl|ply|bvh|timeline|material] [--json]` 读取单个 JSON 文件（最多 32 MiB / 33,554,432 字节），按[共享交付模型](delivery-model.md)校验并输出 JSON。`--path` 与 `--format` 互斥；`--json` 可出现在任意位置。
+`delivery model FILE.json [--path static|projected_texture|skinned|animated] [--format glb|gltf|fbx|dae|usda|obj|stl|ply|bvh|timeline|material] [--json]` 读取单个 JSON 文件（最多 256 MiB / 268,435,456 字节），按[共享交付模型](delivery-model.md)校验并输出 JSON。`--path` 与 `--format` 互斥；`--json` 可出现在任意位置。
 
 ```powershell
 $cli = './build/bin/vbuilder-cli'
@@ -207,7 +207,7 @@ $cli = './build/bin/vbuilder-cli'
 - 默认：返回 `vbuilder.delivery.model.validation/1`，含 `schema`、`ok`、`code`、`errors`、`counts`（meshes/materials/textures/skins/joints/animations/samples/morph_targets/triangles/vertices）与规范化模型 SHA-256 `digest`（64 位十六进制）。校验失败时 `ok=false`、`code="E_MODEL"`、`digest=""`。
 - `--path PATH`：返回 `vbuilder.delivery.model.projection/1`（即 `project(model,path)`），含 `path`、`model_digest`、`projected_digest`、`capabilities`、`retained`、`dropped`、`losses` 与投影后的有效 `model`。
 - `--format FORMAT`：返回 `vbuilder.delivery.model.losses/1`（即 `loss_report(model,format)`），含 `format`、`model_digest`、`features`、`status`、`capabilities`、`retained`、`conditional`、`lost`、`losses`、`conditional_present` 与 `scope`。
-- 错误：文件缺失、不可读、目录或超过 32 MiB 返回 `E_INPUT`；JSON 语法错误返回 `E_JSON`；模型校验失败返回 `E_MODEL`；未知导出路径返回 `E_PATH`；未知格式返回 `E_FORMAT`。这些结果均为 `ok=false`，保留对应模式的 `schema`/`code`/`errors`（投影/损失模式也保留 `path`/`format` 等基础字段），退出码 1。
+- 错误：文件缺失、不可读、目录或超过 256 MiB 返回 `E_INPUT`；JSON 语法错误返回 `E_JSON`；模型校验失败返回 `E_MODEL`；未知导出路径返回 `E_PATH`；未知格式返回 `E_FORMAT`。这些结果均为 `ok=false`，保留对应模式的 `schema`/`code`/`errors`（投影/损失模式也保留 `path`/`format` 等基础字段），退出码 1。
 - 参数错误（缺少 FILE、未知选项、`--path` 与 `--format` 同时出现或重复、选项缺值、多个 FILE）：返回 `vbuilder.delivery.usage/1`、`code="E_USAGE"`，退出码 2。
 
 | 调用 | 返回 schema |
