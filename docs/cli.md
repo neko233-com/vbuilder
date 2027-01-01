@@ -107,6 +107,8 @@ Inspect a portable AVC, system MP4, wang-av VP8 WebM, optional FFmpeg 7 VP9 WebM
 
 For refractive caustics set `"photons":16384` in a beauty look such as `examples/glass.look.json`. Check `photons_stored` in the result.
 
+Run `vbuilder-cli spec core --json` to inspect the `curve_tube` keywords. Save the [elliptical sweep example](spec.md#paths-array-and-studio-appearance) as `build/lock.vbuilder`, then run `vbuilder-cli verify build/lock.vbuilder --json` to check the capped mesh. Inspect the silhouette from several angles after changing `aspect`, `roll`, `twist` or `widths`.
+
 **[Look rendering](agent.md#look-and-brush)**: `vbuilder-cli agent look examples/curve_studio.vbuilder --look examples/curve_studio.look.json -o build/curve.png --json`. Use `--look examples/lens.look.json` on the same model for perspective and depth of field, or `--look examples/glass.look.json` for refractive glass on a hardware GPU. The example evaluates `curve_tube`, `curve_array` and `nurbs_patch`. Use `--dry-run` instead of `-o` for pixel and ray metrics without writing a file. For strict GPU tracing (Windows D3D11 or macOS arm64 Metal) use `--look examples/gpu.look.json` and inspect `result.device`, `result.gpu_name`, `result.dispatches` and `result.post_dispatches`. See `agent spec --json` → `result.look.gpu_limits` for UHD budgets.
 
 **[Agent repair protocol](agent.md)** — `vbuilder-cli agent spec|devices|import|inspect|context|measure|probe|map|sample|validate|diff|apply|bake|export-uv|export-static|texture|look|graph|scene`.
