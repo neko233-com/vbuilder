@@ -1,0 +1,303 @@
+// Revision is scoped to a document. No editor mesh references survive
+// a draw. The renderer owns its retained Metal objects and CPU scratch.
+import "Core.wang" as Core;
+import "Viewport.wang" as Vp;
+import "MetalCompute.wang" as M;
+import "OrbitKernel.wang" as Kernel;
+import "OrbitSurface.wang" as Surface;
+import "GpuRows.wang" as Rows;
+
+fn put(p:ptr,i:int32,v:float64) {
+    Ptr.StoreI32(Ptr.Add(p,i*4),Math.Float32ToBits(v as float32) as int64);
+}
+fn number(p:ptr,i:int32) -> float64 {
+    return Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,i*4)) as uint32) as float64;
+}
+fn field(o:ptr,key:string,v:int64) { Ptr.CallVoid(M.send(),o,M.sel(key),v); }
+fn attach(o:ptr,key:string,v:ptr) { Ptr.CallVoid(M.send(),o,M.sel(key),v); }
+fn color(o:ptr) -> ptr {
+    return Ptr.CallPtr(M.send(),M.get(o,"colorAttachments"),M.sel("objectAtIndexedSubscript:"),0);
+}
+fn buffer(dev:ptr,n:int32) -> ptr {
+    return Ptr.CallPtr(M.send(),dev,M.sel("newBufferWithLength:options:"),n,0);
+}
+fn texture(dev:ptr,kind:int32,w:int32,h:int32,usage:int32) -> ptr {
+    const desc=Ptr.CallPtr(M.send(),M.klass("MTLTextureDescriptor"),
+        M.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),kind,w,h,0);
+    field(desc,"setStorageMode:",2); field(desc,"setUsage:",usage);
+    return Ptr.CallPtr(M.send(),dev,M.sel("newTextureWithDescriptor:"),desc);
+}
+fn entry(lib:ptr,name:string) -> ptr {
+    return Ptr.CallPtr(M.send(),lib,M.sel("newFunctionWithName:"),M.string_obj(name));
+}
+fn compute(dev:ptr,lib:ptr,name:string,err:ptr) -> ptr {
+    const fnc=entry(lib,name);
+    if (Ptr.IsNull(fnc)) { return Ptr.Null(); }
+    const pipe=Ptr.CallPtr(M.send(),dev,M.sel("newComputePipelineStateWithFunction:error:"),fnc,err);
+    M.release(fnc); return pipe;
+}
+fn bind(enc:ptr,b:ptr,i:int32) {
+    Ptr.CallVoid(M.send(),enc,M.sel("setBuffer:offset:atIndex:"),b,0,i);
+}
+fn dispatch(enc:ptr,scratch:ptr,groups:int32,lanes:int32) {
+    const block=Ptr.Add(scratch,24);
+    Ptr.StoreI64(scratch,groups); Ptr.StoreI64(block,lanes);
+    for i in 1..3 {
+        Ptr.StoreI64(Ptr.Add(scratch,i*8),1); Ptr.StoreI64(Ptr.Add(block,i*8),1);
+    }
+    Ptr.CallVoid(M.send(),enc,M.sel("dispatchThreadgroups:threadsPerThreadgroup:"),scratch,block);
+    Ptr.CallVoid(M.send(),enc,M.sel("endEncoding"));
+}
+
+pub class Renderer {
+    pipeline:ptr; fit:ptr; light:ptr; depth_state:ptr; scratch:ptr;
+    hit:ptr; depth:ptr; output:ptr; width:int32; height:int32;
+    positions:ptr; indices:ptr; materials:ptr; rest:ptr; rects:ptr;
+    epoch:int64; generation:int64; count:int32; triangles:int32; points:int32;
+    cx:float64; cy:float64; cz:float64; floor_z:float64; span:float64;
+    off:bool; issue:string; frames:int64; uploads:int64; bytes:int64;
+    logical:int64; uploaded:int64; reused:int64; pending:bool;
+    fn fail(reason:string) -> bool { self.issue=reason; return false; }
+    fn compile(dev:ptr) -> bool {
+        if (!Ptr.IsNull(self.pipeline)) { return true; }
+        self.scratch=Ptr.Alloc(256);
+        if (Ptr.IsNull(self.scratch)) { return self.fail("orbit constants"); }
+        const err=self.scratch; Ptr.StorePtr(err,Ptr.Null());
+        const src=M.string_obj(Kernel.source()+Surface.metal());
+        const lib=Ptr.CallPtr(M.send(),dev,M.sel("newLibraryWithSource:options:error:"),src,Ptr.Null(),err);
+        if (!Ptr.IsNull(lib)) {
+            const vs=entry(lib,"orbitPoint"); const frag=entry(lib,"orbitHit");
+            if (!Ptr.IsNull(vs) && !Ptr.IsNull(frag)) {
+                const desc=M.get(M.klass("MTLRenderPipelineDescriptor"),"new");
+                attach(desc,"setVertexFunction:",vs); attach(desc,"setFragmentFunction:",frag);
+                field(color(desc),"setPixelFormat:",123); // RGBA32Uint
+                field(desc,"setDepthAttachmentPixelFormat:",252); // Depth32Float
+                self.pipeline=Ptr.CallPtr(M.send(),dev,M.sel("newRenderPipelineStateWithDescriptor:error:"),desc,err);
+                M.release(desc);
+            }
+            M.release(vs); M.release(frag);
+            self.fit=compute(dev,lib,"orbitFit",err);
+            self.light=compute(dev,lib,"orbitLight",err);
+            M.release(lib);
+        }
+        if (Ptr.IsNull(self.pipeline) || Ptr.IsNull(self.fit) || Ptr.IsNull(self.light)) {
+            return self.fail("orbit shaders: "+M.text(M.get(Ptr.LoadPtr(err),"localizedDescription")));
+        }
+        const depth=M.get(M.klass("MTLDepthStencilDescriptor"),"new");
+        field(depth,"setDepthCompareFunction:",1); field(depth,"setDepthWriteEnabled:",1);
+        self.depth_state=Ptr.CallPtr(M.send(),dev,M.sel("newDepthStencilStateWithDescriptor:"),depth);
+        M.release(depth);
+        if (Ptr.IsNull(self.depth_state)) { return self.fail("orbit depth compare"); }
+        return true;
+    }
+    fn drop_targets() {
+        M.release(self.hit); M.release(self.depth); M.release(self.output);
+        self.hit=Ptr.Null(); self.depth=Ptr.Null(); self.output=Ptr.Null();
+        self.width=0; self.height=0;
+    }
+    fn resize(dev:ptr,w:int32,h:int32) -> bool {
+        if (self.width==w && self.height==h) { return true; }
+        self.drop_targets();
+        self.hit=texture(dev,123,w,h,5);
+        self.depth=texture(dev,252,w,h,4);
+        self.output=buffer(dev,w*h*16);
+        if (Ptr.IsNull(self.hit) || Ptr.IsNull(self.depth) || Ptr.IsNull(self.output)) {
+            self.drop_targets(); return self.fail("orbit render targets");
+        }
+        self.width=w; self.height=h; return true;
+    }
+    pub fn invalidate() {
+        M.release(self.positions); M.release(self.indices); M.release(self.materials);
+        M.release(self.rects); M.release(self.rest);
+        self.positions=Ptr.Null(); self.indices=Ptr.Null(); self.materials=Ptr.Null();
+        self.rects=Ptr.Null(); self.rest=Ptr.Null();
+        self.epoch= -1; self.generation= -1; self.bytes=0; self.count=0;
+    }
+    pub fn close() {
+        self.invalidate(); self.drop_targets();
+        M.release(self.pipeline); M.release(self.fit); M.release(self.light); M.release(self.depth_state);
+        self.pipeline=Ptr.Null(); self.fit=Ptr.Null(); self.light=Ptr.Null(); self.depth_state=Ptr.Null();
+        if (!Ptr.IsNull(self.scratch)) { Ptr.Free(self.scratch); self.scratch=Ptr.Null(); }
+    }
+    fn bounds(parts:List<Core.Mesh>) -> bool {
+        var x0=1e30; var x1= -1e30; var y0=x0; var y1=x1; var z0=x0; var z1=x1;
+        var n:int64=0;
+        for m in parts {
+            n+=m.vcount();
+            if (m.y.Len()!=m.vcount() || m.z.Len()!=m.vcount() || n>134217727) { return false; }
+            for j in 0..m.vcount() {
+                const x=m.x.Get(j); const y=m.y.Get(j); const z=m.z.Get(j);
+                x0=Math.Min(x0,x); x1=Math.Max(x1,x);
+                y0=Math.Min(y0,y); y1=Math.Max(y1,y);
+                z0=Math.Min(z0,z); z1=Math.Max(z1,z);
+            }
+        }
+        if (n==0) { return false; }
+        self.points=n as int32;
+        self.cx=(x0+x1)*0.5; self.cy=(y0+y1)*0.5; self.cz=(z0+z1)*0.5; self.floor_z=z0;
+        self.span=Math.Max(1e-6,Math.Max(x1-x0,Math.Max(y1-y0,z1-z0)));
+        return self.span<1e25;
+    }
+    fn write_positions(parts:List<Core.Mesh>,dst:ptr,idx:ptr) -> bool {
+        if (Ptr.IsNull(dst)) { return false; }
+        const k=1.0/self.span;
+        var base=0; var corner=0;
+        for i in 0..parts.Len() {
+            const m=parts.Get(i); const n=m.vcount();
+            for j in 0..n {
+                const p=Ptr.Add(dst,(base+j)*16);
+                const x=(m.x.Get(j)-self.cx)*k;
+                const y=(m.y.Get(j)-self.cy)*k;
+                const z=(m.z.Get(j)-self.cz)*k;
+                if (!(Math.Abs(x)<=0.6 && Math.Abs(y)<=0.6 && Math.Abs(z)<=0.6)) { return false; }
+                put(p,0,x); put(p,1,y); put(p,2,z); Ptr.StoreI32(Ptr.Add(p,12),i+1);
+            }
+            if (!Ptr.IsNull(idx)) {
+                for j in 0..m.tris.Len() {
+                    const v=m.tris.Get(j);
+                    if (v<0 || v>=n) { return false; }
+                    Ptr.StoreI32(Ptr.Add(idx,corner*4),base+v); corner+=1;
+                }
+            }
+            base+=n;
+        }
+        return true;
+    }
+    fn upload(dev:ptr,parts:List<Core.Mesh>,fixed:List<Core.Mesh>) -> bool {
+        var verts:int64=0; var corners:int64=0;
+        const size=Surface.bytes(parts.Len());
+        for m in parts {
+            if (m.y.Len()!=m.vcount() || m.z.Len()!=m.vcount() || m.tris.Len()%3!=0) { return false; }
+            verts+=m.vcount(); corners+=m.tris.Len();
+        }
+        if (size<=0 || verts<1 || verts>134217727 || corners<3 || corners>536870911) { return false; }
+        if (fixed.Len()==0) {
+            if (!self.bounds(parts)) { return false; }
+        } else {
+            if (!self.bounds(fixed)) { return false; }
+            self.rest=buffer(dev,self.points*16);
+            if (Ptr.IsNull(self.rest) || !self.write_positions(fixed,M.get(self.rest,"contents"),Ptr.Null())) { return false; }
+            self.bytes=self.points*16;
+        }
+        self.triangles=(corners/3) as int32;
+        self.positions=buffer(dev,(verts*16) as int32);
+        self.indices=buffer(dev,(corners*4) as int32);
+        self.rects=buffer(dev,16*((self.points+1023)/1024));
+        self.materials=buffer(dev,size);
+        if (Ptr.IsNull(self.positions) || Ptr.IsNull(self.indices) || Ptr.IsNull(self.rects) ||
+            Ptr.IsNull(self.materials) || !Surface.upload(parts,M.get(self.materials,"contents"),size)) { return false; }
+        const ip=M.get(self.indices,"contents");
+        if (Ptr.IsNull(ip) || !self.write_positions(parts,M.get(self.positions,"contents"),ip)) { return false; }
+        self.bytes+=verts*16+corners*4+size;
+        self.uploads+=1; self.count=parts.Len(); self.pending=true; self.uploaded+=self.bytes;
+        return true;
+    }
+    fn complete(cmd:ptr) -> bool {
+        Ptr.CallVoid(M.send(),cmd,M.sel("commit"));
+        Ptr.CallVoid(M.send(),cmd,M.sel("waitUntilCompleted"));
+        if (Ptr.CallI64(M.send(),cmd,M.sel("status"))!=4) {
+            return self.fail("orbit submission: "+M.text(M.get(M.get(cmd,"error"),"localizedDescription")));
+        }
+        return true;
+    }
+    fn projection(queue:ptr,frame:Vp.Frame,view:Vp.View,ratio:float64) -> bool {
+        const empty:List<Core.Mesh> = List.New();
+        const p=Vp.projection(empty,view,self.width,self.height,ratio);
+        const data=self.scratch;
+        const groups=(self.points+1023)/1024;
+        const inv=0.29;
+        p.cx=self.cx; p.cy=self.cy; p.cz=self.cz; p.floor_z=self.floor_z;
+        if (view.perspective) { p.inv_dist=inv/self.span; }
+        put(data,0,p.ca); put(data,1,p.sa); put(data,2,p.cp); put(data,3,p.sp);
+        put(data,4,p.inv_dist*self.span); Ptr.StoreI32(Ptr.Add(data,20),self.points);
+        const cmd=M.get(queue,"commandBuffer"); const enc=M.get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(enc)) { return self.fail("orbit fit encoder"); }
+        attach(enc,"setComputePipelineState:",self.fit);
+        if (Ptr.IsNull(self.rest)) { bind(enc,self.positions,0); } else { bind(enc,self.rest,0); }
+        bind(enc,self.rects,1);
+        Ptr.CallVoid(M.send(),enc,M.sel("setBytes:length:atIndex:"),data,32,2);
+        dispatch(enc,Ptr.Add(data,192),groups,128);
+        if (!self.complete(cmd)) { return false; }
+        const rect=M.get(self.rects,"contents");
+        if (Ptr.IsNull(rect)) { return self.fail("orbit frame bounds"); }
+        var l= -1e30; var r=l; var t=l; var b=l;
+        for i in 0..groups {
+            const q=Ptr.Add(rect,i*16);
+            l=Math.Max(l,number(q,0)); t=Math.Max(t,number(q,1));
+            r=Math.Max(r,number(q,2)); b=Math.Max(b,number(q,3));
+        }
+        const w=self.width as float64; const h=self.height as float64;
+        p.scale=0.745*view.zoom*Math.Min(w/Math.Max(1e-6,(r+l)*self.span),h/Math.Max(1e-6,(b+t)*self.span));
+        const k=p.scale*self.span;
+        p.sx=w*0.5+view.panx*ratio-(r-l)*0.5*k;
+        p.sy=h*0.49+view.pany*ratio-(b-t)*0.5*k;
+        put(data,6,k); put(data,7,0.32);
+        put(data,8,2*p.sx/w-1); put(data,9,1-2*p.sy/h);
+        put(data,10,2*k/w); put(data,11,2*k/h);
+        if (!(k>0 && k<1e20)) { return self.fail("unsupported orbit projection"); }
+        Surface.uniform(Ptr.Add(data,64),frame,view,p,ratio,self.count);
+        return true;
+    }
+    fn draw(queue:ptr,frame:Vp.Frame,view:Vp.View,ratio:float64) -> bool {
+        if (!self.projection(queue,frame,view,ratio)) { return false; }
+        const data=self.scratch; const params=Ptr.Add(data,64);
+        const cmd=M.get(queue,"commandBuffer");
+        const desc=M.get(M.klass("MTLRenderPassDescriptor"),"renderPassDescriptor");
+        const dest=color(desc); const depth=M.get(desc,"depthAttachment");
+        attach(dest,"setTexture:",self.hit); field(dest,"setLoadAction:",2); field(dest,"setStoreAction:",1);
+        attach(depth,"setTexture:",self.depth); field(depth,"setLoadAction:",2); field(depth,"setStoreAction:",0);
+        const enc=Ptr.CallPtr(M.send(),cmd,M.sel("renderCommandEncoderWithDescriptor:"),desc);
+        if (Ptr.IsNull(enc)) { return self.fail("orbit render encoder"); }
+        attach(enc,"setRenderPipelineState:",self.pipeline);
+        attach(enc,"setDepthStencilState:",self.depth_state);
+        Ptr.CallVoid(M.send(),enc,M.sel("setVertexBuffer:offset:atIndex:"),self.positions,0,0);
+        Ptr.CallVoid(M.send(),enc,M.sel("setVertexBytes:length:atIndex:"),data,48,1);
+        Ptr.CallVoid(M.send(),enc,M.sel("setFragmentBytes:length:atIndex:"),data,48,0);
+        Ptr.CallVoid(M.send(),enc,M.sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
+            3,self.triangles*3,1,self.indices,0);
+        Ptr.CallVoid(M.send(),enc,M.sel("endEncoding"));
+        const post=M.get(cmd,"computeCommandEncoder");
+        if (Ptr.IsNull(post)) { return self.fail("orbit light encoder"); }
+        attach(post,"setComputePipelineState:",self.light);
+        Ptr.CallVoid(M.send(),post,M.sel("setTexture:atIndex:"),self.hit,0);
+        bind(post,self.materials,0); bind(post,self.output,1);
+        Ptr.CallVoid(M.send(),post,M.sel("setBytes:length:atIndex:"),params,128,2);
+        const n=frame.w*frame.h;
+        dispatch(post,Ptr.Add(data,192),(n+63)/64,64);
+        if (!self.complete(cmd)) { return false; }
+        if (!Rows.copy_planes(M.get(self.output,"contents"),n,frame.pixels,frame.ids,frame.depth,frame.bones,frame.gizmos)) {
+            return self.fail("orbit readback");
+        }
+        self.frames+=1; self.logical+=self.bytes;
+        if (!self.pending) { self.reused+=1; }
+        self.pending=false; return true;
+    }
+    // Empty fixed bounds means frame by the same vertices being drawn.
+    // Only a versioned caller may reuse geometry between camera events.
+    pub fn render(mac:M.Compute,frame:Vp.Frame,parts:List<Core.Mesh>,fixed:List<Core.Mesh>,view:Vp.View,
+                  ratio:float64,epoch:int64,generation:int64,warm:bool) -> bool {
+        if (self.off || Ptr.IsNull(mac.device) || Ptr.IsNull(mac.queue) || epoch<0 || generation<0 ||
+            frame.w<1 || frame.h<1 || frame.w>4096 || frame.h>4096 || !(ratio>0)) { return false; }
+        const pool=M.push_pool();
+        self.issue="";
+        var ok=self.compile(mac.device);
+        if (!ok) { self.close(); self.off=true; }
+        if (ok && (self.epoch!=epoch || self.generation!=generation || self.count!=parts.Len())) {
+            self.invalidate(); ok=self.upload(mac.device,parts,fixed);
+            if (ok) { self.epoch=epoch; self.generation=generation; }
+            else { self.invalidate(); self.fail("unsupported orbit geometry"); }
+        }
+        if (ok && !warm) {
+            ok=self.resize(mac.device,frame.w,frame.h) && self.draw(mac.queue,frame,view,ratio);
+        }
+        M.pop_pool(pool);
+        return ok;
+    }
+}
+pub fn create() -> Renderer {
+    return new Renderer {pipeline:Ptr.Null(),fit:Ptr.Null(),light:Ptr.Null(),depth_state:Ptr.Null(),scratch:Ptr.Null(),
+        hit:Ptr.Null(),depth:Ptr.Null(),output:Ptr.Null(),width:0,height:0,
+        positions:Ptr.Null(),indices:Ptr.Null(),materials:Ptr.Null(),rest:Ptr.Null(),rects:Ptr.Null(),
+        epoch: -1,generation: -1,count:0,triangles:0,points:0,cx:0,cy:0,cz:0,floor_z:0,span:1,
+        off:false,issue:"",frames:0,uploads:0,bytes:0,logical:0,uploaded:0,reused:0,pending:false};
+}

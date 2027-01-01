@@ -7,6 +7,7 @@ import "../build/gui-source/gui.wang" as Gui;
 import OperatingSystem;
 import "FsUtil.wang" as Fsutil;
 import "Viewport.wang" as Vp;
+import "Core.wang" as Core;
 import "GameViewport.wang" as GameView;
 import "EngineFrame.wang" as Engine;
 import "StudioUi.wang" as Ui;
@@ -288,6 +289,10 @@ pub fn run_gui(args: List<string>) -> int32 {
 
 // A prepared editor (including the state reached via its own controls) uses
 // the same native window, input loop, GPU selection and capture path.
+pub class CameraTimes {
+    samples:List<int64>;
+    pub fn record() { self.samples.Push(OperatingSystem.monotonic_ms()); }
+}
 pub class EditorWindow {
     studio:Ui.Studio;
     pub fn present(capture:string,delay:int64,as_json:bool,reload:bool) -> int32 {
@@ -296,8 +301,16 @@ pub class EditorWindow {
     // Captures must not depend on where the user's actual mouse happens to
     // be. A window journey may specify a stationary pointer, never a click.
     pub fn present_at(capture:string,delay:int64,as_json:bool,reload:bool,hover_x:int64,hover_y:int64) -> int32 {
+        return self.present_path(capture,delay,as_json,reload,hover_x,hover_y,List.New(),new CameraTimes {samples:List.New()});
+    }
+    // Replaying camera angles goes through the same desktop draw, frame
+    // upload and present as pointer input. A capture stops the replay.
+    pub fn present_path(capture:string,delay:int64,as_json:bool,reload:bool,hover_x:int64,hover_y:int64,
+                        angles:List<float64>,presented:CameraTimes) -> int32 {
         const studio=self.studio;
         const st=studio.st; const view=st.view;
+        const replay=angles.Len()>0 && capture!="";
+        if (replay && delay!=angles.Len()+1) { return fail(2,"Expected one settled frame and one frame per angle",as_json); }
         const live=Engine.live();
         if (capture != "") { Fsutil.ensure_parent(capture); }
         const w = Gui.open_native_window("vbuilder",studio.window_width(),studio.window_height());
@@ -316,7 +329,7 @@ pub class EditorWindow {
         var frames: int64 = 0; var captured = false;
         const watch = capture == "" && reload;
         var last_check: int64 = 0;
-        var hover_due:int64=0;
+        var hover_due:int64=0; var orbit_due:int64=0;
         while (!w.closed) {
             w.poll();
             if (w.closed) { break; }
@@ -449,14 +462,26 @@ pub class EditorWindow {
                 && !st.dirty && !saved && (!last_fast || studio.transport.playing || studio.creature.player.playing) && last_width == studio.view_w && last_height == studio.view_h) {
                 Time.SleepMs(8); continue;
             }
-            studio.cache_sync_if_stale();
+            // A presentation only needs the cache to be current. Avoid
+            // serializing and reparsing the whole unchanged agent report.
+            if (!studio.cache_initialized || st.generation!=studio.cache_gen || studio.cache_enabled!=studio.cache_last_enabled) {
+                studio.cache_sync();
+            } else { self.studio.cache_frames+=1; }
             var pen_sample=w.m.pen_pressure;
             if (OperatingSystem.platform()=="windows") { pen_sample=w.d.pen_pressure; }
             studio.ink_pen_sample(pen_sample,w.lbtn);
             studio.pointer_state(w.lbtn,w.shift,w.wheel);
             if (studio.transport.show_rig) { studio.prepare_cast(); }
             studio.draw_at(mx,my,clicked && !manipulating,device);
-            var fast = studio.manip.active >= 0 || studio.work.drag || rotating || panning || (in_view && w.wheel != 0) || studio.scrubbing
+            // Keep wheel bursts interactive. Delay the settled view until
+            // the burst has ended, including the last wheel event.
+            const document_orbit=(capture=="" || replay) && studio.cache_enabled && studio.viewport_gpu && raster.gpu.apple && st.tri_count>=12000 &&
+                !studio.quad_enabled && !studio.motion_ready() && !studio.preview_open() && !studio.work_active() &&
+                (view.mode=="cel" || view.mode=="studio" || view.mode=="solid");
+            if (document_orbit && in_view && w.wheel!=0 && !manipulating) { orbit_due=now+140; }
+            if (replay && frames>0) { view.yaw=angles.Get((frames-1) as int32); st.dirty=true; }
+            const orbiting=document_orbit && (rotating || panning || now<orbit_due || (replay && frames>0));
+            var fast = orbiting || studio.manip.active >= 0 || studio.work.drag || rotating || panning || (in_view && w.wheel != 0) || studio.scrubbing
                 || (studio.motion_ready() && studio.transport.playing);
             if (studio.preview_open()) { fast=studio.creature.player.playing || studio.creature.drag!=""; }
             if (studio.clip_pending!="") {
@@ -468,7 +493,7 @@ pub class EditorWindow {
                 // Up to four samples per display pixel when still. Bound memory on high-DPI displays.
                 var scale = 2.0*grid.ratio;
                 if (fast) { scale = 0.5*grid.ratio; }
-                if (studio.engine_view()) { scale=grid.ratio; }
+                if (studio.engine_view() || orbiting) { scale=grid.ratio; }
                 const max_dim = Math.Max(studio.view_w as float64,studio.view_h as float64);
                 scale = Math.Min(scale,2048.0/max_dim);
                 const rw = Math.Max(1,Math.Round((studio.view_w as float64)*scale)) as int32;
@@ -522,7 +547,10 @@ pub class EditorWindow {
                     const normal_error=scratch.normals.local(st.manifest_path,st.manifest_digest,st.src,st.generation);
                     if (normal_error!="") { st.status=normal_error; }
                     if (!studio.quad_paint(canvas,st.parts,st.parts,view,scale,fast,scratch)) {
-                        raster.paint(canvas,st.parts,st.parts,view,scale,fast,scratch,studio.viewport_gpu);
+                        if (document_orbit && (!fast || orbiting) && studio.manip.active<0) {
+                            const framing:List<Core.Mesh> = List.New();
+                            raster.paint_document(canvas,st.parts,framing,view,scale,fast,scratch,studio.viewport_gpu,st.document_epoch,st.generation);
+                        } else { raster.paint(canvas,st.parts,st.parts,view,scale,fast,scratch,studio.viewport_gpu); }
                     }
                 }
                 studio.viewport_path=raster.backend; studio.screen_path=raster.lighting;
@@ -547,6 +575,7 @@ pub class EditorWindow {
             w.region(texture,0,vy,vw,vh,0.0,0.0,1.0,1.0);
             w.region(chrome,0,0,w.width,w.height,0.0,0.0,1.0,1.0);
             w.end(); frames += 1;
+            if (replay) { presented.record(); }
             if (capture != "" && frames >= delay) {
                 captured = w.capture(capture);
                 if (captured && as_json) {

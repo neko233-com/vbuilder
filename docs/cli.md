@@ -499,6 +499,17 @@ vbuilder-cli run TRUSTED.wang [eval options]
 
 Desktop single-view rasterization prefers GPU unless `--no-viewport-gpu` is set. Capture JSON `viewport_gpu` reports the actual last backend, fallback reason, GPU frame count and submitted faces/tile references. Read `viewport_gpu.skinning` separately for animation and rig previews. Top-level `backend` describes window presentation only. [Limits](studio.md#gpu-viewport).
 
+On Apple Silicon, orbiting, panning and wheel zoom in a single Studio, Solid or Cel viewport can use `metal-render` for indexed drawing and `metal-compute` for shading. Geometry, framing vertices and materials stay resident until the editor changes the document or geometry revision. The path applies to static documents with at least 12,000 triangles. Settled frames, ordinary captures, live edits, posed actors, solo selections and custom face-light or normal layers keep their regular renderer. Use `--no-viewport-cache` to disable retention.
+
+After staging wang-gui with a normal macOS arm64 build, run the [benchmark](../scripts/bench-orbit.wang) under the desktop provider. The first invocation measures 4,096 × 2,160 drawing and readback with 2,359,297 triangles. The second records 120 native window presentation intervals, including the editor interface. Use a new BMP output. Report initial upload separately.
+
+```powershell
+$w = & ./scripts/resolve-wang.ps1
+& $w build-bin scripts/bench-orbit.wang --backend native --no-plugins -o build/orbit
+& ./build/orbit/vbuilder
+& ./build/orbit/vbuilder build/orbit/window.bmp
+```
+
 Use `--workspace uv` to inspect actual charts (select an existing UV-mapped part with `--select NAME`), or `--workspace rig` for bone inspection, pose and four-limb IK previews. See the [desktop workflows](studio.md).
 
 ### Cel preview without changing an export

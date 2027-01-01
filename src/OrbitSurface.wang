@@ -1,0 +1,218 @@
+// Resident orbit materials and the Metal resolve pass. Only the camera,
+// selection and display metrics change when the user turns a static scene.
+import "Core.wang" as C;
+import "Viewport.wang" as Vp;
+import "Cel.wang" as Cel;
+import "CelInk.wang" as Ink;
+import "CelKernel.wang" as Kernel;
+import "FaceLight.wang" as Face;
+
+pub fn bytes(count:int32) -> int32 {
+    // One reserved row, two cel rows per part, four rows of cel metadata,
+    // then a studio material row per part. All offsets use signed int32.
+    if (count<0 || count>(2147483647-80)/48) { return 0; }
+    return count*48+80;
+}
+
+fn put(data:ptr,index:int32,x:float64) {
+    Ptr.StoreI32(Ptr.Add(data,index*4),Math.Float32ToBits(x as float32) as int64);
+}
+
+pub fn upload(parts:List<C.Mesh>,data:ptr,capacity:int32) -> bool {
+    const n=parts.Len(); const size=bytes(n);
+    if (Ptr.IsNull(data) || size==0 || capacity<size) { return false; }
+    Ptr.StoreI64(data,0); Ptr.StoreI64(Ptr.Add(data,8),0);
+    // The frame rectangle, gap and row stride come from light[] at draw time.
+    const end=Ink.upload(parts,data,1,capacity/16,0,0,1,1,1,-1,Face.empty());
+    if (end!=5+2*n) { return false; }
+    for i in 0..n {
+        const m=parts.Get(i);
+        const row=Ptr.Add(data,16*(end+i));
+        put(row,0,m.metallic); put(row,1,m.roughness);
+        Ptr.StoreI32(Ptr.Add(row,8),Cel.surface(m.mat_name));
+        var glass=0; if (m.mat_name=="glass") { glass=1; }
+        Ptr.StoreI32(Ptr.Add(row,12),glass);
+    }
+    return true;
+}
+
+// 128 bytes. Use the editor's grid spacing, logical-pixel stroke and ink gap.
+pub fn uniform(data:ptr,frame:Vp.Frame,view:Vp.View,p:Vp.Projection,ratio:float64,part_count:int32) {
+    var mode=0;
+    if (view.mode=="cel") { mode=1; } else if (view.mode=="solid") { mode=2; }
+    var flags=0;
+    if (view.grid) { flags+=1; }
+    if (view.studio_backdrop) { flags+=2; }
+    Ptr.StoreI32(data,frame.w); Ptr.StoreI32(Ptr.Add(data,4),frame.h);
+    Ptr.StoreI32(Ptr.Add(data,8),part_count); Ptr.StoreI32(Ptr.Add(data,12),mode);
+    Ptr.StoreI32(Ptr.Add(data,16),view.selected+1); Ptr.StoreI32(Ptr.Add(data,20),flags);
+    Ptr.StoreI32(Ptr.Add(data,24),Math.Max(1.0,Math.Round(1.5*ratio)) as int32);
+    Ptr.StoreI32(Ptr.Add(data,28),Math.Max(1.0,Math.Min(4.0,Math.Round(ratio))) as int32);
+    put(data,8,p.ca); put(data,9,p.sa); put(data,10,p.cp); put(data,11,p.sp);
+    put(data,12,p.sx); put(data,13,p.sy); put(data,14,p.scale); put(data,15,p.inv_dist);
+    put(data,16,p.cx); put(data,17,p.cy); put(data,18,p.cz); put(data,19,p.floor_z-p.cz);
+    var cell=1.0;
+    while (cell*p.scale<32.0*ratio && cell<1e24) { cell*=2; }
+    while (cell*p.scale>64.0*ratio && cell>1e-24) { cell*=0.5; }
+    put(data,20,cell); put(data,21,cell*p.scale/(1.2*ratio));
+    put(data,22,Math.Sqrt(p.ca*p.ca*p.sp*p.sp+p.sa*p.sa));
+    put(data,23,Math.Sqrt(p.sa*p.sa*p.sp*p.sp+p.ca*p.ca));
+    for i in 12..16 { Ptr.StoreI64(Ptr.Add(data,i*8),0); }
+}
+
+pub fn metal() -> string {
+    return r#"
+inline float3 vec3bits(uint3 v) { return as_type<float3>(v); }
+inline float4 vec4bits(uint4 v) { return as_type<float4>(v); }
+inline uint orbitCel(texture2d<uint,access::read> hits,device const uint4* rows,
+                     constant uint4* light,uint2 xy,uint4 surface) {
+    uint lightOffset=3u+2u*light[0].z;
+"# + Kernel.orbit() + r#"
+}
+
+// Match the flat-shaded interactive view. Colors are in display space,
+// including the cel swatches converted by CelInk.upload.
+inline uint orbitLit(uint4 hit,device const uint4* rows,uint count,uint mode) {
+    float3 n=float3(float((hit.x>>16u)&255u)*2.0f-254.0f,
+                    float((hit.x>>8u)&255u)*2.0f-254.0f,float(hit.x&255u));
+    n*=rsqrt(max(dot(n,n),1.0f));
+    float key=saturate(dot(n,float3(-0.49f,0.65f,0.58f)));
+    float fill=saturate(dot(n,float3(0.80f,0.33f,0.30f)));
+    float sky=0.5f+0.5f*n.y, fres=(1.0f-n.z)*(1.0f-n.z);
+    float3 rgb;
+    if(mode==2u) {
+        rgb=float3(0.91f,0.95f,1.0f)*(0.2f+0.54f*key+0.17f*fill+0.18f*sky+0.1f*fres);
+    } else {
+        float3 base=as_type<float3>(rows[2u*hit.y-1u].xyz);
+        uint4 attr=rows[4u+2u*count+hit.y];
+        float metalness=saturate(as_type<float>(attr.x)), rough=saturate(as_type<float>(attr.y));
+        uint style=attr.z;
+        if(style>0u) {
+            float light=saturate(dot(n,float3(-0.45f,0.61f,0.65f)));
+            float lit=saturate(7.0f*(light-0.23f));
+            float rim=saturate(1.0f-3.8f*n.z)*saturate(0.61f+0.55f*n.y+0.39f*n.x);
+            float shine=saturate(dot(n,float3(-0.17f,0.36f,0.91f)));
+            rgb=base;
+            if(style==2u) {
+                float k=0.13f*light+0.87f*saturate(5.2f*(light+0.024f));
+                rgb*=float3(0.91f,0.73f,0.76f)+k*float3(0.09f,0.29f,0.31f);
+            } else if(style>2u) {
+                float l=0.60f+0.27f*lit+0.18f*light;
+                float spec=0.13f*rim+0.026f*powr(shine,14.0f);
+                if(metalness>0.1f) {
+                    l=0.56f+0.38f*lit+0.21f*light;
+                    spec+=0.55f*powr(shine,18.0f)+0.34f*saturate(1.0f-abs(n.y+0.35f)*6.0f);
+                }
+                if(style==3u) {
+                    l+=0.05f;
+                    spec+=0.08f*saturate(1.0f-abs(n.y-0.36f)*7.0f)+0.04f*rim;
+                }
+                rgb=base*l+float3(1.0f,0.95f,1.0f)*spec;
+                rgb.z+=(base.z*0.11f+0.035f)*(1.0f-lit);
+            }
+        } else {
+            float h=saturate(dot(n,float3(-0.277f,0.366f,0.888f)));
+            float glint=powr(h,9.0f+110.0f*(1.0f-rough)*(1.0f-rough));
+            float2 refl=2.0f*n.z*n.xy;
+            float strip=saturate(1.0f-abs(refl.y-0.68f)/(0.18f+rough*0.48f));
+            float side=saturate(1.0f-abs(refl.x-0.87f)/(0.12f+rough*0.28f));
+            float env=(0.68f*strip*strip+0.48f*side*side)*(1.0f-rough);
+            float l=0.22f+0.67f*key+0.19f*fill+0.21f*sky+metalness*(env*0.67f-0.065f);
+            float shine=(0.56f*glint+0.12f*env)*(1.0f-rough)+fres*(0.08f+0.16f*metalness);
+            float warm=saturate(dot(n,float3(-0.88f,0.44f,-0.24f)))*(0.12f+0.24f*metalness);
+            float cool=saturate(dot(n,float3(0.92f,0.29f,-0.3f)))*(0.14f+0.26f*metalness);
+            float glass=attr.w==0u ? 0.0f : saturate(1.0f-abs(refl.y-0.42f-0.32f*refl.x)*4.5f)*0.34f+fres*0.22f;
+            rgb=base*l+shine*(1.0f-metalness*0.66f*(1.0f-base))+float3(1.0f,0.78f,0.56f)*warm+
+                float3(0.44f,0.68f,1.0f)*cool+float3(0.5f,0.94f,1.0f)*glass;
+            rgb=select(rgb,1.0f-0.0676f/max(rgb-0.48f,0.26f),rgb>=0.74f);
+        }
+    }
+    uint3 color=uint3(saturate(rgb)*255.0f);
+    return 0xff000000u|(color.x<<16u)|(color.y<<8u)|color.z;
+}
+
+inline uint orbitBackdrop(uint2 xy,constant uint4* light) {
+    uint flags=light[1].y;
+    float2 uv=float2(xy)/float2(light[0].xy);
+    float fx=uv.x-0.5f, fy=uv.y;
+    bool studio=(flags&2u)!=0u;
+    float3 rgb=float3(52.0f,56.0f,63.0f)+12.0f*fy-42.0f*fx*fx;
+    if(studio) {
+        float pool=saturate(1.0f-2.5f*fx*fx-2.25f*(fy-0.435f)*(fy-0.435f));
+        rgb=float3(19.0f,19.0f,21.0f+pool)+40.0f*pool*pool;
+    }
+    if((flags&1u)!=0u) {
+        float4 rot=as_type<float4>(light[2]), proj=as_type<float4>(light[3]);
+        float4 center=as_type<float4>(light[4]), g=as_type<float4>(light[5]);
+        float u=(float(xy.x)+0.5f-proj.x)/proj.z;
+        float v=(proj.y-float(xy.y)-0.5f)/proj.z;
+        float denom=rot.w-v*proj.w*rot.z;
+        float q=0.0f, f=1.0f;
+        bool top=abs(rot.w)>0.02f;
+        if(top && abs(denom)>1.0e-7f) {
+            q=(rot.z*center.w-v*(1.0f-rot.w*center.w*proj.w))/denom;
+            f=1.0f-(rot.z*q+rot.w*center.w)*proj.w;
+        }
+        float fade=saturate(1.45f-abs(q)/(g.x*22.0f));
+        if(f>0.01f && fade>0.0f) {
+            float2 t=float2(u+dot(rot.xy,center.xy),v+center.z)/g.x;
+            float2 k=float2(g.y);
+            if(top) {
+                t=(center.xy+q*float2(rot.y,-rot.x)+u*f*rot.xy)/g.x;
+                k*=abs(rot.w)/max(g.zw*f,0.01f);
+            }
+            float2 d=abs(t-round(t))*k;
+            float line=saturate(1.0f-min(d.x,d.y))*fade;
+            float3 tint=float3(studio ? 10.0f : 16.0f);
+            if(abs(t.y)<0.5f && d.y<1.0f) tint=float3(67.0f,11.0f,8.0f);
+            else if(abs(t.x)<0.5f && d.x<1.0f) tint=float3(4.0f,53.0f,23.0f);
+            rgb+=line*tint;
+        }
+    }
+    uint3 c=uint3(rgb);
+    return 0xff000000u|(c.x<<16u)|(c.y<<8u)|c.z;
+}
+
+// Widen the projected depth exactly, including signed zero and subnormals.
+inline uint2 orbitDouble(uint bits) {
+    uint e=(bits>>23u)&255u, m=bits&0x7fffffu;
+    if(e==0u) {
+        if(m!=0u) {
+            uint shift=clz(m)-8u;
+            e=897u-shift; m=(m<<shift)&0x7fffffu;
+        }
+    } else e=e==255u ? 2047u : e+896u;
+    return uint2(m<<29u,(bits&0x80000000u)|(e<<20u)|(m>>3u));
+}
+
+kernel void orbitLight(texture2d<uint,access::read> hits [[texture(0)]],
+                       device const uint4* rows [[buffer(0)]],device uint* dst [[buffer(1)]],
+                       constant uint4* light [[buffer(2)]],uint pixel [[thread_position_in_grid]]) {
+    uint w=light[0].x, h=light[0].y, count=light[0].z, mode=light[0].w;
+    uint pixels=w*h;
+    if(pixel>=pixels) return;
+    uint2 xy=uint2(pixel%w,pixel/w);
+    uint4 hit=hits.read(xy);
+    uint id=hit.y, stroke=light[1].z;
+    uint color;
+    uint2 depth;
+    if(id==0u || id>count) {
+        id=0u; color=orbitBackdrop(xy,light); depth=uint2(0x39a08ceau,0xc6293e59u);
+    } else {
+        depth=orbitDouble(hit.z);
+        if(id==light[1].x && all(xy>=stroke) && all(xy+stroke<uint2(w,h)) &&
+            (hits.read(xy-uint2(stroke,0u)).y!=id || hits.read(xy+uint2(stroke,0u)).y!=id ||
+             hits.read(xy-uint2(0u,stroke)).y!=id || hits.read(xy+uint2(0u,stroke)).y!=id)) {
+            color=0xffffac48u;
+        } else if(mode==1u) {
+            color=orbitCel(hits,rows,light,xy,hit);
+        } else {
+            color=orbitLit(hit,rows,count,mode);
+        }
+    }
+    dst[pixel]=color; dst[pixels+pixel]=id;
+    dst[2u*(pixels+pixel)]=depth.x;
+    dst[2u*(pixels+pixel)+1u]=depth.y;
+}
+"#;
+}
