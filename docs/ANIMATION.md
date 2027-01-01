@@ -25,6 +25,8 @@ $vb = "./build/bin/vbuilder-cli"
 
 Open a bound project and use the Animation workspace's Motion panel. Choose **动作合成** in the Chinese UI, search the actor's clips, then choose **接续动作** to append a section or **叠加动作** to layer a gesture. Under **时序** and **混合**, adjust the span, speed, fades and mask. Set the lower layer to `body` and a blink or smile to `face` to keep locomotion running. Check the overlap with **预览合成**. Save a `.performance.json` to keep the layers editable. Use **转为可编辑动作** for an editable take with sampled keys. Layer undo and redo are separate from edits to that take.
 
+Drag a colored bar to move a layer. Drag either end to change its first or last destination frame. The source range stays intact. The diagonal edges show fades. Blue bars affect the body or the whole rig, purple bars affect the face and teal bars use other masks. Scroll over the rows to select another layer. Drag the ruler to preview a specific frame. Press Esc during a drag to cancel. Releasing the mouse commits a single undo step and refreshes the pose at the playhead. Use the timing controls for short bars or small windows.
+
 For a complete example build [Wanxi](../examples/characters/wanxi/README.md) first. Use its output folder for `$out`. The [nine layers](../examples/characters/wanxi/patrol.performance.json) combine walking, running, jumping, landing, crouching and listening with three expression cues. The output covers 4.8 seconds at 30 fps.
 
 ```powershell
