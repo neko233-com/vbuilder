@@ -1,0 +1,163 @@
+// Read-only equipment delivery byte custody; never follow manifest paths.
+// Retain original export glb/project strings for compatibility, but audit
+// only canonical sibling leaves, held bytes and contiguous frame coverage.
+import "FsUtil.wang" as Files;
+import "MovieFile.wang" as Disk;
+import "EditJson.wang" as J;
+import Binary;
+import Utf8;
+
+const SCHEMA:string="vbuilder.equip-delivery-audit/1";
+const MANIFEST_LIMIT:int64=8388608;
+const GLB_LIMIT:int64=1073741824;
+const TOTAL_LIMIT:int64=8589934592;
+
+pub class EquipAssetPin {
+    bytes:int64; sha256:string; error:string;
+}
+pub class EquipManifestPin {
+    bytes:int64; sha256:string; text:string; error:string;
+}
+fn size_of(path:string) -> int64 {
+    const s=Sys.FsStat(Files.to_fs_path(path),false); Files.restore_cwd_root();
+    if (!J.flag(s,"ok") || !J.flag(s,"value.is_file") || J.flag(s,"value.is_symlink")) { return -1; }
+    return Json.AsI64(Json.Get(s,"value.size"));
+}
+pub fn hex_digest(s:string) -> bool {
+    if (s.Len()!=64) { return false; }
+    for k in 0..64 {
+        const c=s.Substr(k,1);
+        if ((c<"0" || c>"9") && (c<"a" || c>"f")) { return false; }
+    }
+    return true;
+}
+// Digest exact verified in-memory bytes without a 2x hex allocation.
+pub fn bytes_digest(data:bytes) -> string {
+    const total=data.Len() as int64;
+    const h=Result.UnwrapOr(Crypto.Sha256Begin(total),-1 as int64);
+    if (h<0) { return ""; }
+    var p:int64=0;
+    while (p<total) {
+        var n=1048576; if (total-p<n) { n=(total-p) as int32; }
+        const block=data.Slice(p as int32,(p+n) as int32);
+        if (block.Len()!=n || Result.UnwrapOr(Crypto.Sha256Append(h,p,block),-1 as int64)!=p+n) {
+            Crypto.Sha256Abort(h); return "";
+        }
+        p+=n;
+    }
+    return Result.UnwrapOr(Crypto.Sha256Finish(h),"");
+}
+pub fn asset(path:string,limit:int64) -> EquipAssetPin {
+    const out=new EquipAssetPin {bytes:0,sha256:"",error:""};
+    const n=size_of(path);
+    if (n<12 || n>GLB_LIMIT || n>limit) { out.error="missing, nonregular or out-of-budget GLB"; return out; }
+    const r=Disk.reader();
+    if (!r.open(path)) { out.error="cannot open GLB"; return out; }
+    if (r.size!=n) { r.close(); out.error="GLB size changed"; return out; }
+    const head=r.read_at(0,12);
+    if (head.Len()!=12 || Binary.read_le(head,0,4)!=1179937895 || Binary.read_le(head,4,4)!=2 ||
+        Binary.read_le(head,8,4)!=n) { r.close(); out.error="invalid GLB envelope"; return out; }
+    const sha=r.digest(); r.close();
+    if (r.error!="" || !hex_digest(sha) || size_of(path)!=n) { out.error="GLB changed or could not be read"; return out; }
+    out.bytes=n; out.sha256=sha;
+    return out;
+}
+pub fn manifest(path:string) -> EquipManifestPin {
+    const out=new EquipManifestPin {bytes:0,sha256:"",text:"",error:""};
+    const n=size_of(path);
+    if (n<2 || n>MANIFEST_LIMIT) { out.error="expected regular manifest up to 8 MiB"; return out; }
+    const r=Disk.reader();
+    if (!r.open(path)) { out.error="cannot open manifest"; return out; }
+    if (r.size!=n) { r.close(); out.error="manifest size changed"; return out; }
+    const raw=r.read_at(0,n as int32);
+    r.close();
+    if (r.error!="" || raw.Len()!=n as int32 || size_of(path)!=n || !Utf8.valid(raw)) {
+        out.error="manifest changed or is not UTF-8"; return out;
+    }
+    const sha=bytes_digest(raw);
+    if (!hex_digest(sha)) { out.error="manifest checksum failed"; return out; }
+    out.text=raw.AsString(); out.bytes=n; out.sha256=sha;
+    return out;
+}
+fn leaf(path:string) -> string { return Files.normalize_sep(path).Split("/").Last(); }
+pub fn sibling_leaf(path:string) -> string { return leaf(path); }
+fn valid_leaf(name:string) -> bool {
+    if (!J.label(name) || name=="." || name==".." || name.EndsWith(".") ||
+        name.AsBytes().Len()>256) { return false; }
+    const invalid=r#"<>:"/\|?*"#;
+    for i in 0..invalid.Len() { if (name.Contains(invalid.Substr(i,1))) { return false; } }
+    return true;
+}
+fn refusal(code:string,reason:string) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString(SCHEMA)); Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"error",Json.FromString(reason));
+    return out;
+}
+pub fn usage(reason:string) -> json { return refusal("E_USAGE",reason); }
+pub fn verify(path:string,pin:string,limit:int64) -> json {
+    if (path.Len()>512 || !Disk.clean(path) || !path.ToLower().EndsWith(".equip.json") || path.Len()<=11 ||
+        limit<1 || limit>TOTAL_LIMIT || (pin!="" && !hex_digest(pin))) {
+        return usage("expected .equip.json, optional lowercase SHA-256 and byte limit 1..8589934592");
+    }
+    const absolute=Files.abs_path(path);
+    const name=leaf(absolute); if (!valid_leaf(name) || name.Len()<=11) { return usage("invalid manifest leaf"); }
+    const stem=absolute.Substr(0,absolute.Len()-11);
+    const rec=manifest(absolute);
+    if (rec.error!="") { return refusal("E_READ",rec.error); }
+    if (pin!="" && pin!=rec.sha256) { return refusal("E_PIN","manifest SHA-256 differs from expected pin"); }
+    if (!J.object(rec.text)) { return refusal("E_SCHEMA","malformed manifest"); }
+    const m=Json.Parse(rec.text); const rows=Json.Get(m,"segments");
+    if (J.text(m,"schema")!="vbuilder.equip-delivery/1" || !J.flag(m,"ok") ||
+        !hex_digest(J.text(m,"revision")) || Json.Type(rows)!="array" || Json.Len(rows)<1 ||
+        Json.Len(rows)>8193) { return refusal("E_SCHEMA","expected a complete equipment manifest"); }
+    const last=J.get_int(m,"frames",-1);
+    if (last<0 || last>=1000000 || J.get_int(m,"covered_frames",0)!=last+1 ||
+        J.get_int(m,"fps_num",0)<1 || J.get_int(m,"fps_den",0)<1) {
+        return refusal("E_COVERAGE","invalid frame coverage or clock");
+    }
+    // Validate the entire manifest and declared total before opening a
+    // single GLB. Legacy paths never authorize a filesystem read.
+    var next=0; var total:int64=0;
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i);
+        if (!Json.Has(row,"glb_leaf") || !Json.Has(row,"glb_bytes") || !Json.Has(row,"glb_sha256")) {
+            return refusal("E_CUSTODY_UNSUPPORTED","legacy manifest has no equipment byte custody; export again");
+        }
+        const stop=J.get_int(row,"to",-1);
+        if (J.get_int(row,"segment",-1)!=i || J.get_int(row,"from",-1)!=next || stop<next || stop>last) {
+            return refusal("E_COVERAGE","invalid or overlapping segment frame interval");
+        }
+        const want=leaf(stem+"-seg"+ToString(i)+".glb");
+        if (!valid_leaf(want) || J.text(row,"glb_leaf")!=want ||
+            leaf(J.text(row,"glb"))!=want || !hex_digest(J.text(row,"glb_sha256")) ||
+            Json.Type(Json.Get(row,"glb_bytes"))!="int") {
+            return refusal("E_SCHEMA","invalid canonical sibling custody row");
+        }
+        const n=Json.AsI64(Json.Get(row,"glb_bytes"));
+        if (n<12 || n>GLB_LIMIT) { return refusal("E_LIMIT","invalid segment byte extent"); }
+        if (n>limit-total) { return refusal("E_LIMIT","declared GLB bytes exceed audit budget"); }
+        total+=n; next=stop+1;
+    }
+    if (next!=last+1) { return refusal("E_COVERAGE","incomplete segment coverage"); }
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i); const file=stem+"-seg"+ToString(i)+".glb";
+        const n=Json.AsI64(Json.Get(row,"glb_bytes"));
+        const held=asset(file,n);
+        if (held.error!="" || held.bytes!=n || held.sha256!=J.text(row,"glb_sha256")) {
+            return refusal("E_CUSTODY","segment "+ToString(i)+" failed sibling GLB byte custody");
+        }
+    }
+    const again=manifest(absolute);
+    if (again.error!="" || again.sha256!=rec.sha256 || again.bytes!=rec.bytes) {
+        return refusal("E_PIN","manifest changed during audit");
+    }
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString(SCHEMA)); Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"manifest_sha256",Json.FromString(rec.sha256)); Json.Set(out,"manifest_bytes",Json.FromI64(rec.bytes));
+    Json.Set(out,"expected_sha256_bound",Json.FromBool(pin!="")); Json.Set(out,"revision_claimed",Json.Get(m,"revision"));
+    Json.Set(out,"segments_verified",J.idx(Json.Len(rows))); Json.Set(out,"covered_frames",J.idx(last+1));
+    Json.Set(out,"glb_bytes_verified",Json.FromI64(total)); Json.Set(out,"byte_limit",Json.FromI64(limit));
+    Json.Set(out,"legacy_paths_authoritative",Json.FromBool(false)); Json.Set(out,"pose_reverified",Json.FromBool(false));
+    return out;
+}

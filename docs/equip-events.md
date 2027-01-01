@@ -119,6 +119,7 @@ vbuilder-cli equip eval     FILE.vproject --frame N [--part NAME] [--json]
 vbuilder-cli equip check    FILE.vproject [--step N] [--limit N] [--pairs a:b,... | --pairs JSON] [--json]
 vbuilder-cli equip sweep    FILE.vproject --from N --to N --pairs JSON [--limit N] [--json]
 vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
+vbuilder-cli equip audit    FILE.equip.json [--expect-sha256 HASH --byte-limit N] [--json]
 ```
 
 - `timeline` and `export` split at the union of socket, visibility and variant changes.
@@ -140,7 +141,8 @@ vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
   per-segment position errors.
   Every segment GLB is decoded and compared against posed vertices by `AgentBake` before
   publication. A single GLB holds one evaluated state; the engine switches attachment at the
-  manifest's event frames.
+  manifest's event frames. Each segment also records `glb_leaf`, raw `glb_bytes` and `glb_sha256` from the verified output; the export result gives the raw `manifest_sha256` and `manifest_bytes`.
+- `audit` verifies a complete `vbuilder.equip-delivery/1` manifest with the new byte-custody fields, contiguous frame coverage and exact canonical sibling filename per segment. It validates the entire manifest and byte budget before opening any asset, rejects missing/nonregular/symlink sibling files, and compares the held GLB header, size and raw streaming SHA-256. It never reads the manifest's source/project paths or follows its legacy GLB parent paths. A moved delivery can be checked using its canonical sibling leaves; legacy paths are not authoritative for this audit. Optional `--expect-sha256` binds the exact raw manifest; without it the audit checks self-described consistency, not provenance. Default cumulative budget 4 GiB, explicit cap 8 GiB, per-GLB cap 1 GiB and manifest cap 8 MiB. Legacy manifests without complete custody fields return `E_CUSTODY_UNSUPPORTED` and must be re-exported. This is read-only held-file evidence, not a concurrent directory snapshot (including concurrent same-size writes), an all-ancestor no-symlink guarantee, pose re-verification, or atomic multi-file publication. Existing manifest-last output behavior and legacy fields are unchanged.
 
 ### Focused macOS arm64 witness (2027-01-01)
 
@@ -154,3 +156,11 @@ pwsh -NoProfile -File ./scripts/test-equip-sweep.ps1 -Binary ./build/bin/vbuilde
 
 Actual on official Wang 1.1.0 and the unchanged wang-gui v0.7.0 / `946c36be976a566874c49dea9a332193668d8904` lock: strict CLI ownership check 11,129 functions / 555 modules, zero diagnostics. Source CLI spec discovery passed. The native application built with its declared **CWANG=1**, plugins off (26,641,912 bytes, SHA-256 `9703ca5945f08fb31b7f991ac0fb289c41196d009d5c2e655823cc2b0a351b5b`).
 The ten native CLI checks passed: discrete control clear at every frame, a real crossing at alpha 0.4 / 0.016666666666666666 seconds, repeated pose clear, discrete visibility gap, continuously hidden pair, atomic total-budget refusal, reversed duplicate refusal, int32 overflow refusal, CLI spec discovery, and byte-identical read-only fixture. The crossing visited 144 triangle pairs, `cpu-direct`. Actual operation registry discovery reports effect `read` and required `file/from/to/pairs`. The separate **CWANG=0 source** query reproduced alpha 0.4 / 144 pairs and read-only fixture (2/2); fixture creation still used the native application. No full stock-native application, physical GPU, Windows, render, release or curved-path guarantee is claimed. The owned fixture is removed after the script.
+
+### Equipment custody witness (2027-01-01)
+
+```powershell
+pwsh -NoProfile -File ./scripts/test-equip-audit.ps1 -Binary ./build/bin/vbuilder-cli -StockSourceWang (./scripts/resolve-wang.ps1)
+```
+
+Actual on macOS arm64, official Wang 1.1.0, unchanged locked dependencies: strict ownership 11,142 functions / 556 modules, zero diagnostics; one hosted CWANG=1 native build, plugins off, 26,668,424 bytes, SHA-256 `1e367430ce3578fa671232ed7a7575d6e9095fe4d9263264b58133247f9612d6`. The tiny owned two-GLB fixture covered three frames and 13,464 raw GLB bytes. All 15 hosted checks passed: export pin, both independent raw digests and lengths, pinned audit, read-only snapshots, total budget, same-size tamper, missing and symlink sibling, forged leaf, gap, legacy refusal, wrong pin and registry effect. A separate CWANG=0 source query matched raw custody and read-only behavior (2/2), using the hosted application to create the fixture. No old sweep suite, rendering, physical GPU, other platform, full stock-native application or release validation rerun. Fixture cleanup completed; no user artwork was used.
