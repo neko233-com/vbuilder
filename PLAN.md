@@ -557,7 +557,7 @@ Blender 工程导入见 [P11](#tool-p) 和[静态网格可编辑原生工程](do
 
 - [ ] **C03** 布尔对象拾取器 — 已有 union/cut/intersect；在视口点选运算体和刀具，不手写脚本即可运算。
 - [ ] **C04** 线性 / 环形阵列面板 — 已有 array/radial；在视口配置数量、间距和半径，看到阵列结果。
-- [ ] **C05** 开放曲面加厚 Solidify — 已有闭壳空心化；要能为衣片加厚、封侧边并控制内外偏移。 已新增独立纯几何开壳加厚、定向边界封闭及显式偏移（Source/WBC/native 9/9）；单边界带 UV 纯几何衣片已支持显式侧面图表与前后角属性保留（Source/WBC/native 9/9）；另新增多边界显式每环 UV 图表、精确周长缝与独立图表防重叠（Source/WBC/native 9/9，单环兼容）；已接入建模脚本 open_panel/solidify_open（直接 Script.eval_script Source 3/3，旧 solidify 别名不变）；文档属性映射、交互 UI 与完整发布仍待验证。
+- [ ] **C05** 开放曲面加厚 Solidify — 已有闭壳空心化；要能为衣片加厚、封侧边并控制内外偏移。 已新增独立纯几何开壳加厚、定向边界封闭及显式偏移（Source/WBC/native 9/9）；单边界带 UV 纯几何衣片已支持显式侧面图表与前后角属性保留（Source/WBC/native 9/9）；另新增多边界显式每环 UV 图表、精确周长缝与独立图表防重叠（Source/WBC/native 9/9，单环兼容）；已接入建模脚本 open_panel/solidify_open（直接 Script.eval_script Source 3/3，旧 solidify 别名不变）；已接入显式固化 UV 脚本 solidify_open_uv（直接 Script.eval_script Source 3/3，真实嵌入式双环快照与单环流程）；文档属性映射、交互 UI 与完整发布仍待验证。
 - [ ] **C08** 晶格变形 Lattice — 以少量控制点整体调整脸宽、发型和躯干比例。Agent/纯 CPU 已支持原线性与显式 cubic（纯采样器 Source/WBC/native 9/9，SculptTools 直接 Source 2/2）；交互 UI/发布及完整 CLI 验证仍待完成。
 - [ ] **C09** 简易形变 Simple Deform — 沿指定轴完成弯曲、扭转、锥化和拉伸，可限制生效范围。
 - [ ] **C10** 曲线变形 Curve Deform — 让已经建好的腰带、发辫或链条沿曲线弯曲，而不是重新扫掠。

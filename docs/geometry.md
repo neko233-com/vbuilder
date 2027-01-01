@@ -179,3 +179,13 @@ open_panel(2,3) |> solidify_open(lower=-0.25,upper=0.5) |> check(watertight)
 ```
 
 Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script` direct fixture: strict ownership 1230 functions/50 modules, zero diagnostics, three selected Source tests all passed. Pipeline/direct expressions produced identical 8 vertices and 12 triangles with signed volume 4.5; the previous closed aliases remained identical and invalid arguments, existing closed geometry and UV-bearing panel refused. No full CLI, native/WBC integration, GUI, renderer, publication or document attribute transfer was tested.
+
+### UV modeling script entry
+
+`solidify_open_uv(lower, upper, charts=[(seam,u0,v0,u1,v1),...])` explicitly opts into the multi-boundary UV geometry profile. The `charts` keyword is required and admits 1–64 numeric five-tuples; each seam must be an integer original vertex ID in range. The same exact loop coverage, caller rectangles, per-loop arclength and source/rectangle separation checks apply. The script does not infer charts, pack UVs, or transfer document attributes. Geometry-only `solidify_open` still refuses UV. A panel can be authored, unwrapped and thickened entirely within the modeling script:
+
+```text
+open_panel(2,3) |> uv() |> solidify_open_uv(-0.25,0.5,charts=[(0,2,3,3,4)]) |> check(watertight)
+```
+
+Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script`: strict ownership 1240 functions/51 modules, zero diagnostics, three selected Source tests passed. A panel preserved source front/back corner rows and produced 36 UV corners; a genuine synthetic embedded VBM mesh snapshot with verified script SHA identity carried an annulus through the actual two-chart script, matching all 96 UV corners and triangle/vertex rows against the direct profile and producing volume 3.6. Missing, malformed, duplicate and incompatible chart/UV controls refused. The previous geometry-only refusal remains. No full CLI, integration native/WBC, publisher, GUI, renderer, or document attribute transfer was tested.
