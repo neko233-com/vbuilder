@@ -5,6 +5,7 @@ import "FsUtil.wang" as Files;
 import "ProjectCapacity.wang" as Capacity;
 import "StudioMotion.wang" as Motion;
 import "Anim.wang" as Anim;
+import "MixSources.wang" as Sources;
 import "Performance.wang" as Performance;
 import "Timeline.wang" as Tl;
 
@@ -70,6 +71,7 @@ pub class Desk {
     active:bool; epoch:int64; generation:int64;
     before:int32; joint:int32; time:float64; playing:bool;
     tab:string; query:string; page:int32; source:int32; selected:int32;
+    shelf:Sources.Shelf;
     first:int32; drag:string; dragIndex:int32; anchor:int64; delta:int32;
     recipe:json; undo:List<Revision>; redo:List<Revision>;
     path:string; saved:string; baseline:json; dirty:bool; status:string;
@@ -115,16 +117,55 @@ pub class Desk {
         const index=from.Len()-1; const old=from.Get(index);
         to.Push(self.snapshot()); self.recipe=copy_doc(old.doc); self.selected=old.selected;
         self.dirty=Json.Stringify(self.recipe)!=Json.Stringify(self.baseline); self.status=""; from.Remove(index);
+        if (self.shelf.reconcile(self.recipe)) { self.source= -1; self.page=0; self.query=""; }
         if (self.count()==0) { self.tab="Clips"; }
         return true;
     }
     pub fn discard() {
         self.recipe=copy_doc(self.baseline); self.selected=0; self.tab="Clips";
+        if (self.shelf.reconcile(self.recipe)) { self.source= -1; self.page=0; self.query=""; }
         self.undo.Clear(); self.redo.Clear(); self.dirty=false; self.status="";
     }
     pub fn rename(name:string) {
         const old=self.snapshot();
         Json.Set(self.recipe,"name",Json.FromString(name)); self.changed(old);
+    }
+    fn reset_browser(t:Motion.Transport) {
+        self.page=0; self.source= -1; self.query="";
+        if (self.shelf.id!="") {
+            if (self.shelf.bank.clips.Len()>0) { self.source=0; }
+            return;
+        }
+        for i in 0..t.clips.Len() {
+            if (i!=t.slot && i!=t.stack_slot) { self.source=i; return; }
+        }
+    }
+    pub fn switch_bank(t:Motion.Transport) {
+        t.end_preview();
+        self.status=self.shelf.next(self.recipe,t.skeleton);
+        self.reset_browser(t);
+    }
+    pub fn link(path:string,t:Motion.Transport) -> bool {
+        const old=self.snapshot(); self.status=self.shelf.link(self.recipe,path,t.skeleton);
+        if (self.status!="") { return false; }
+        self.changed(old); t.end_preview(); self.reset_browser(t);
+        return true;
+    }
+    pub fn unlink(t:Motion.Transport) -> bool {
+        const old=self.snapshot(); self.status=self.shelf.unlink(self.recipe);
+        if (self.status!="") { return false; }
+        self.changed(old); t.end_preview(); self.reset_browser(t);
+        return true;
+    }
+    pub fn audition(t:Motion.Transport,index:int32) {
+        if (self.shelf.id!="") {
+            if (index<0 || index>=self.shelf.bank.clips.Len()) { return; }
+            t.audition_clip(self.shelf.bank.clips.Get(index));
+        } else {
+            if (index<0 || index>=t.clips.Len() || index==t.slot || index==t.stack_slot) { return; }
+            t.audition_local(index);
+        }
+        self.source=index; self.status="";
     }
     pub fn add(c:Anim.Clip,overlay:bool) -> bool {
         const n=self.count();
@@ -135,6 +176,7 @@ pub class Desk {
         const length=clamp(Math.Round(c.duration*self.rate()) as int32,1,3600);
         const item=Json.Object();
         Json.Set(item,"clip",Json.FromString(c.name));
+        if (self.shelf.id!="") { Json.Set(item,"source",Json.FromString(self.shelf.id)); }
         Json.Set(item,"repeat",Json.FromBool(c.loop));
         var start=0; var end=length; var rise=0; var fall=0;
         if (overlay) {
@@ -167,28 +209,54 @@ pub class Desk {
         if (self.count()==0) { self.status="Append a base clip first"; return false; }
         const old=self.snapshot();
         const item=copy_doc(self.row());
-        if (J.text(item,"clip")==c.name) { return false; }
+        if (J.text(item,"clip")==c.name && J.text(item,"source")==self.shelf.id) { return false; }
+        if (self.shelf.id!="") { Json.Set(item,"source",Json.FromString(self.shelf.id)); }
+        else { Json.Remove(item,"source"); }
         Json.Set(item,"clip",Json.FromString(c.name));
         Json.Set(item,"repeat",Json.FromBool(c.loop));
-        Json.Remove(item,"offset"); Json.Remove(item,"limit");
+        Json.Remove(item,"offset"); Json.Remove(item,"limit"); Json.Remove(item,"hold");
         const check=copy_doc(self.recipe);
         const candidate=copy_doc(item);
         Json.Set(candidate,"mute",Json.FromBool(false));
         Json.Set(candidate,"weight",Json.FromF64(1));
         const test=Json.Array(); Json.Push(test,candidate);
         Json.Set(check,"layers",test);
-        const result=self.evaluate(check,t,false);
+        const result=self.evaluate(check,t,false,false);
         if (!J.flag(result,"ok")) { self.status=J.text(result,"error"); return false; }
         Json.Set(self.recipe,"layers"+J.at(self.selected),item);
         return self.changed(old);
     }
 
     pub fn duration(t:Motion.Transport) -> float64 {
-        const name=J.text(self.row(),"clip");
+        const item=self.row();
+        if (Json.Has(item,"source")) { return self.shelf.duration(self.recipe,item); }
+        const name=J.text(item,"clip");
         for i in 0..t.clips.Len() {
             if (i!=t.slot && i!=t.stack_slot && t.clips.Get(i).name==name) { return t.clips.Get(i).duration; }
         }
         return 0;
+    }
+
+    // Freeze the actual source sample under the playhead, including a
+    // reversed repeat. Keeping the other controls lets Resume undo the hold.
+    fn pose_time(t:Motion.Transport,item:json,duration:float64) -> float64 {
+        const lo=seconds(item,"offset",0); const hi=seconds(item,"limit",duration);
+        var elapsed=0.0;
+        if (t.previewing_mix()) {
+            const start=J.get_int(item,"start",0);
+            const f=clamp(t.frame_number(),start,J.get_int(item,"end",self.frames()))-start;
+            const rate=Tl.parse_rate_value(Json.Get(self.recipe,"fps")).rate;
+            elapsed=Tl.seconds_at(f,rate)*seconds(item,"speed",1);
+            if (J.flag(item,"repeat")) {
+                elapsed-=Math.Floor(elapsed/(hi-lo)+1e-10)*(hi-lo);
+            }
+        } else if (t.active>=0 && t.active<t.clips.Len() && t.clips.Get(t.active).name==J.text(item,"clip")) {
+            if ((!t.audition && !Json.Has(item,"source")) ||
+                (t.audition && self.shelf.id==J.text(item,"source"))) { return Math.Min(duration,t.time); }
+        }
+        elapsed=Math.Max(0,Math.Min(hi-lo,elapsed));
+        if (J.flag(item,"reverse")) { return hi-elapsed; }
+        return lo+elapsed;
     }
 
     // Trim in seconds on the project frame grid. A slip moves both points
@@ -202,7 +270,13 @@ pub class Desk {
         const rate=self.rate(); const shift=(delta as float64)/rate;
         const span=hi-lo; const minimum=Math.Min(1/rate,span);
         const old=self.snapshot();
-        if (op=="offset") {
+        if (op=="pose") {
+            if (Json.Has(item,"hold")) { Json.Remove(item,"hold"); }
+            else { Json.Set(item,"hold",Json.FromF64(self.pose_time(t,item,duration))); }
+        } else if (op=="hold" && Json.Has(item,"hold")) {
+            const x=Math.Max(0,Math.Min(duration,seconds(item,"hold",0)+shift));
+            Json.Set(item,"hold",Json.FromF64(x));
+        } else if (op=="offset") {
             const x=Math.Max(0,Math.Min(lo+shift,hi-minimum));
             if (Math.Abs(x-lo)<1e-10) { return false; }
             Json.Set(item,"offset",Json.FromF64(x));
@@ -294,29 +368,38 @@ pub class Desk {
 
     // A preview or editable copy may have the same name as a source motion.
     // Avoid cloning a character's entire library to exclude those two slots.
-    fn evaluate(doc:json,t:Motion.Transport,bake:bool) -> json {
+    fn evaluate(doc:json,t:Motion.Transport,bake:bool,interactive:bool) -> json {
         const rows=Json.Get(doc,"layers");
         const names:Map<string,bool> = Map.New();
         if (Json.Type(rows)=="array") {
-            for i in 0..Json.Len(rows) { names.Set(J.text(J.row(rows,i),"clip"),true); }
+            for i in 0..Json.Len(rows) {
+                const item=J.row(rows,i);
+                if (!Json.Has(item,"source")) { names.Set(J.text(item,"clip"),true); }
+            }
         }
+        var clips=t.clips;
         if ((t.slot>=0 && names.Has(t.clips.Get(t.slot).name)) ||
             (t.stack_slot>=0 && names.Has(t.clips.Get(t.stack_slot).name))) {
-            const clips:List<Anim.Clip> = List.New();
+            clips=List.New();
             for i in 0..t.clips.Len() {
                 if (i!=t.slot && i!=t.stack_slot && names.Has(t.clips.Get(i).name)) {
                     clips.Push(Anim.time_scale(t.clips.Get(i),1));
                 }
             }
-            if (bake) { return Performance.compose(doc,clips,t.skeleton); }
-            return Performance.validate(doc,clips,t.skeleton);
         }
-        if (bake) { return Performance.compose(doc,t.clips,t.skeleton); }
-        return Performance.validate(doc,t.clips,t.skeleton);
+        if (!bake) { return Performance.validate(doc,clips,t.skeleton); }
+        if (!Json.Has(doc,"sources")) { return Performance.compose(doc,clips,t.skeleton); }
+        const why=self.shelf.prepare(doc,t.skeleton,interactive);
+        if (why!="") {
+            const failure=Json.Object(); Json.Set(failure,"error",Json.FromString(why));
+            return failure;
+        }
+        return Performance.preview(doc,clips,t.skeleton,self.shelf.selected);
     }
-    pub fn compose(t:Motion.Transport) -> string {
+    pub fn compose(t:Motion.Transport) -> string { return self.render(t,false); }
+    pub fn render(t:Motion.Transport,interactive:bool) -> string {
         if (self.count()==0) { self.status="Append a base clip first"; return ""; }
-        const result=self.evaluate(self.recipe,t,true);
+        const result=self.evaluate(self.recipe,t,true,interactive);
         if (!J.flag(result,"ok")) { self.status=J.text(result,"error"); return ""; }
         return Json.Stringify(Json.Get(result,"timeline"));
     }
@@ -328,14 +411,18 @@ pub class Desk {
         const rec=Files.read_text_record(path);
         if (!rec.ok || !J.object(rec.data)) { self.status="Cannot open mix"; return false; }
         const doc=Json.Parse(rec.data);
-        const result=self.evaluate(doc,t,false);
+        const result=self.evaluate(doc,t,false,false);
         if (!J.flag(result,"ok")) { self.status=J.text(result,"error"); return false; }
+        self.shelf=Sources.create(); self.shelf.receive(doc,Json.Get(result,"sources"));
+        self.reset_browser(t);
         // Resolve implicit ends before an append changes the total duration.
         const rows=Json.Get(doc,"layers");
         for i in 0..Json.Len(rows) {
             const item=J.row(rows,i);
             if (!Json.Has(item,"end")) { Json.Set(item,"end",Json.Get(doc,"frames")); }
-            if (!Json.Has(item,"repeat")) {
+            if (!Json.Has(item,"repeat") && Json.Has(item,"source")) {
+                Json.Set(item,"repeat",Json.FromBool(self.shelf.repeats(doc,item)));
+            } else if (!Json.Has(item,"repeat")) {
                 for j in 0..t.clips.Len() {
                     if (j!=t.slot && j!=t.stack_slot && t.clips.Get(j).name==J.text(item,"clip")) {
                         Json.Set(item,"repeat",Json.FromBool(t.clips.Get(j).loop)); break;
@@ -351,8 +438,8 @@ pub class Desk {
     }
     pub fn save(path:string,t:Motion.Transport) -> bool {
         if (t.bank.path!="" && !t.bank.current()) { self.status="Reload the changed action library"; return false; }
-        const validation=self.evaluate(self.recipe,t,false);
-        if (!J.flag(validation,"ok")) { self.status=J.text(validation,"error"); return false; }
+        const validation=self.evaluate(self.recipe,t,false,false);
+        if (!J.flag(validation,"ok")) { self.shelf.forget(); self.status=J.text(validation,"error"); return false; }
         if (!Files.ends_with(path.ToLower(),".performance.json")) { self.status="Use a .performance.json filename"; return false; }
         const text=Json.Pretty(self.recipe)+"\n";
         const issue=Capacity.text_error("Performance",text);
@@ -378,6 +465,7 @@ pub class Desk {
         self.epoch=epoch; self.generation=t.bound; self.active=true; self.cancel_drag();
         self.page= -1;
         self.before=t.active; self.joint=t.track; self.time=t.time; self.playing=t.playing;
+        self.shelf.local();
         self.source=t.active;
         if (t.on_timeline()) {
             self.source= -1;
@@ -390,7 +478,7 @@ pub class Desk {
 pub fn create() -> Desk {
     const doc=initial();
     return new Desk { active:false,epoch: -1,generation: -1,before: -1,joint:0,time:0,playing:false,
-        tab:"Clips",query:"",page:0,source: -1,selected:0,recipe:doc,
+        tab:"Clips",query:"",page:0,source: -1,selected:0,recipe:doc,shelf:Sources.create(),
         first:0,drag:"",dragIndex: -1,anchor:0,delta:0,
         undo:List.New(),redo:List.New(),path:"",saved:"",baseline:copy_doc(doc),dirty:false,status:"" };
 }

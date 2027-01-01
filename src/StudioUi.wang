@@ -4217,7 +4217,8 @@ pub class Studio {
         if (self.dialog == "Search motions") {
             self.query = path.ToLower(); self.page = 0; self.group = -1; self.dialog = ""; return;
         }
-        if (self.dialog=="Mix name" || self.dialog=="Filter mix clips" || self.dialog=="Save mix" || self.dialog=="Open mix") {
+        if (self.dialog=="Mix name" || self.dialog=="Filter mix clips" || self.dialog=="Save mix" ||
+            self.dialog=="Open mix" || self.dialog=="Link project") {
             self.mix_commit(path); return;
         }
         if (path == "") { self.dialog = ""; return; }
@@ -4414,6 +4415,9 @@ pub class Studio {
         if (self.dialog == "Save As") { hint = "Enter a new .vbuilder filename. Existing files will not be replaced."; }
         if (self.dialog == "Search objects" || self.dialog == "Search motions") { hint = "Filter by name or ID"; }
         if (self.dialog=="Filter mix clips") { hint="Filter by name or ID"; }
+        if (self.dialog=="Link project") {
+            hint="Source .vproject with saved actions"; if (self.notice!="") { hint=self.notice; }
+        }
         if (self.dialog=="Mix name") { hint="Use 1 to 48 lowercase letters, digits or underscores"; }
         if (self.dialog=="Save mix" || self.dialog=="Open mix") {
             hint="Path to .performance.json"; if (self.notice!="") { hint=self.notice; }
@@ -4533,6 +4537,22 @@ pub class Studio {
         } else { Json.Set(q,"action",Json.FromString("spec")); }
         return q;
     }
+    // Keep the default response compact even when a part has a giant inline
+    // mesh. Budget the selected declaration only. The full pipeline remains
+    // available on demand through scene_state with stages enabled.
+    fn inline_pipeline(source:string,part:string) -> bool {
+        if (part=="") { return false; }
+        if (source.Len()<=32768) { return true; }
+        const lines=ScriptLines.lines_from(source); const first=ScriptLines.find_part(lines,part);
+        if (first<0) { return false; }
+        var n=0;
+        for i in first..(ScriptLines.stmt_end(lines,first)+1) {
+            if (i>first) { n+=1; }
+            n+=lines.get(i).Len();
+            if (n>32768) { return false; }
+        }
+        return true;
+    }
     // Copy arguments only. Names, paths and recipes are data, never spliced
     // into executable text. A stale clipboard cannot silently change targets.
     pub fn code_request() -> json {
@@ -4546,27 +4566,52 @@ pub class Studio {
         if (J.text(self.inspect_request(),"action")=="inspect" && st.source_path.ToLower().EndsWith(".vbuilder")) {
             Json.Set(input,"path",Json.FromString(Fsutil.abs_path(st.source_path)));
             Json.Set(input,"sha256",Json.FromString(Crypto.Sha256(st.saved)));
-            program=r#"const s=vb.scene_state({path:input.path,compact:true,part:input.part,limit:1,expect_sha256:input.sha256});
+            Json.Set(input,"pipeline",Json.FromBool(self.inline_pipeline(st.saved,selected)));
+            program=r#"const s=vb.scene_state({path:input.path,compact:true,part:input.part,stages:input.pipeline,limit:1,expect_sha256:input.sha256});
 var selection=null;
 if(input.part!="") {
     for p in s.parts {
-        if(p.name==input.part) { selection={name:p.name,line:p.line,stages:p.stage_count}; }
+        if(p.name==input.part) {
+            var pipeline=null;
+            if(has(p,"stages")) { pipeline=p.stages; }
+            selection={name:p.name,line:p.line,stages:p.stage_count,pipeline:pipeline};
+        }
     }
 }
 var motion=null;
 if(has(input,"recipe")) {
     const take=vb.motion_compose({project:input.project,recipe:input.recipe});
     assert(take.bank_sha256==input.bank,"Action bank has changed since copy");
-    motion={frame:input.frame,layers:take.active_layers,tracks:take.tracks,keys:take.keys,sha256:take.timeline_sha256};
+    var pose=null;
+    var partPose=null;
+    if(has(input,"bone")) {
+        var joints=[input.bone];
+        if(has(input,"part_bone") && input.part_bone!=input.bone) { joints=push(joints,input.part_bone); }
+        const sample=vb.motion_sample({project:input.project,project_revision:take.project_revision,bank_sha256:input.bank,timeline:take.timeline,frames:[input.frame],bones:joints});
+        pose=sample.poses[0].bones[0];
+        if(has(input,"part_bone")) {
+            partPose=pose;
+            if(len(joints)>1) { partPose=sample.poses[0].bones[1]; }
+        }
+    }
+    motion={frame:input.frame,layers:take.active_layers,tracks:take.tracks,keys:take.keys,sha256:take.timeline_sha256,pose:pose,part_pose:partPose};
 }
 return {workspace:input.workspace,parts:s.total,part:input.part,selection:selection,sha256:s.sha256,motion:motion};"#;
             const t=self.transport;
             if (self.mix.active && self.mix.path!="" && st.manifest_path!="" &&
-                t.stack_slot>=0 && t.active==t.stack_slot && self.mix.generation==t.bound) {
+                t.previewing_mix() && self.mix.generation==t.bound) {
                 Json.Set(input,"project",Json.FromString(Fsutil.abs_path(st.manifest_path)));
                 Json.Set(input,"recipe",self.mix.recipe);
                 Json.Set(input,"bank",Json.FromString(t.bank.digest));
                 Json.Set(input,"frame",J.idx(t.frame_number()));
+                var bone=t.joint();
+                const id=self.brush.strongest_joint(st,t);
+                if (id>=0) {
+                    const part_bone=t.skeleton.bones.Get(id).name;
+                    Json.Set(input,"part_bone",Json.FromString(part_bone));
+                    if (bone=="") { bone=part_bone; }
+                }
+                if (bone!="") { Json.Set(input,"bone",Json.FromString(bone)); }
             }
         }
         Json.Set(args,"code",Json.FromString(program)); Json.Set(args,"input",input);
@@ -12339,8 +12384,8 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         if (!(seconds>=0 && seconds<=(d.frames() as float64)/d.rate()+1e-9)) {
             self.exit_mix(); return "Requested time is outside this performance";
         }
-        self.mix_render(false);
-        if (d.status!="" || t.stack_slot<0 || t.active!=t.stack_slot) {
+        self.mix_render(false,false);
+        if (d.status!="" || !t.previewing_mix()) {
             self.exit_mix(); return "Cannot preview performance "+d.status;
         }
         t.playing=false; t.seek(seconds); return "";
@@ -12348,7 +12393,7 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
     fn exit_mix() {
         const d=self.mix; const t=self.transport;
         if (!d.active) { return; }
-        d.cancel_drag();self.scrubbing=false;d.active=false;
+        d.cancel_drag();d.shelf.local();self.scrubbing=false;d.active=false;
         if (d.generation==t.bound && d.epoch==self.st.document_epoch) {
             t.close_stack();
             if (d.before>=0 && d.before<t.clips.Len()) {
@@ -12378,7 +12423,8 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
             d.rename(path); t.close_stack(); t.playing=false;
         } else if (path!="") {
             var ok=false;
-            if (self.dialog=="Save mix") {
+            if (self.dialog=="Link project") { ok=d.link(path,t); }
+            else if (self.dialog=="Save mix") {
                 var dest=path;
                 if (!dest.ToLower().EndsWith(".performance.json")) { dest+=".performance.json"; }
                 ok=d.save(dest,t);
@@ -12393,34 +12439,38 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
     }
     fn mix_edit(op:string,delta:int32) {
         const t=self.transport; const d=self.mix;
-        const restore=t.stack_slot>=0 && t.active==t.stack_slot && op!="discard";
+        const restore=t.previewing_mix() && op!="discard";
         const frame=t.frame_number();
         var changed=false;
         if (op=="undo" || op=="redo") { changed=d.history(op=="redo"); }
         else if (op=="append" || op=="overlay" || op=="replace") {
-            if (d.source>=0 && d.source<t.clips.Len() && d.source!=t.slot && d.source!=t.stack_slot) {
-                if (op=="replace") { changed=d.replace(t.clips.Get(d.source),t); }
-                else { changed=d.add(t.clips.Get(d.source),op=="overlay"); }
+            const linked=d.shelf.id!="";
+            var clips=t.clips; if (linked) { clips=d.shelf.bank.clips; }
+            if (d.source>=0 && d.source<clips.Len() && (linked || (d.source!=t.slot && d.source!=t.stack_slot))) {
+                if (op=="replace") { changed=d.replace(clips.Get(d.source),t); }
+                else { changed=d.add(clips.Get(d.source),op=="overlay"); }
                 if (changed && op=="overlay") { d.tab="Blend"; }
                 if (changed && op=="replace") { d.tab="Trim"; }
             }
-        } else if (op=="offset" || op=="limit" || op=="slip" || op=="fit" || op=="reset") {
+        } else if (op=="offset" || op=="limit" || op=="slip" || op=="fit" || op=="reset" || op=="pose" || op=="hold") {
             changed=d.trim(op,delta,t);
         } else if (op=="discard") { d.discard(); changed=true; }
         else { changed=d.edit(op,delta); }
         if (changed) {
             t.close_stack(); t.playing=false;
+            if (d.source<0 && d.shelf.id=="" && !t.on_timeline()) { d.source=t.active; }
             if (restore && d.count()>0 && d.tab!="Clips") { self.mix_seek(frame); }
+            else if (op=="pose" || op=="hold") { self.mix_seek(J.get_int(d.row(),"start",0)); }
         }
         self.st.dirty=true;
     }
-    fn mix_render(apply:bool) {
+    fn mix_render(apply:bool,interactive:bool) {
         const t=self.transport; const d=self.mix; const doc=t.document;
         if (!self.motion_ready() || !d.active || d.generation!=t.bound) { return; }
         if (apply && doc.pending()) { d.status="Save this timeline before switching"; return; }
         if (apply && t.bank.path!="" && !t.bank.current()) { d.status="Reload the changed action library"; return; }
-        const text=d.compose(t);
-        if (text=="") { return; }
+        const text=d.render(t,interactive && !apply);
+        if (text=="") { t.end_preview(); self.st.dirty=true; return; }
         if (!apply) {
             d.status=t.preview_stack(text,self.prefs.packs);
             if (d.status=="") { t.go(0); t.playing=true; }
@@ -12439,48 +12489,76 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         t.close_stack(); t.present(true); t.playing=false; t.track=0; t.go(0);
         // Baking the take does not persist the layer settings. Keep the
         // recipe's saved baseline so reopening Compose can save or undo it.
-        d.active=false;
+        d.active=false; d.shelf.local();
         self.scene_timeline_path=""; self.ik_frame= -1; self.page= -1; self.st.view.selected= -1;
         self.st.status=doc.notice; self.st.dirty=true;
     }
     fn mix_library(x:int64,bottom:int64) {
         const d=self.mix; const t=self.transport; const p=self.prefs;
+        const shelf=d.shelf; const linked=shelf.id!="";
+        var clips=t.clips; var title=p.tr("Local clips");
+        if (linked) { clips=shelf.bank.clips; title=shelf.id; }
+        if (Json.Len(Json.Get(d.recipe,"sources"))>0) { title+="  ›"; }
+        if (self.control_label("Switch library",title,"",x,129,103,linked,false)) {
+            if (Json.Len(Json.Get(d.recipe,"sources"))>0) { d.switch_bank(t); self.st.dirty=true; return; }
+            self.source_dialog("Link project","");
+        }
+        var mode="Strict"; if (shelf.partial) { mode="Mapped"; }
+        if (self.button(mode,x+108,129,74,shelf.partial)) { shelf.partial=!shelf.partial; }
+        self.tip(p.tr("Allow unmapped tracks on next link"),"",x+108,129,74,28,false);
+        if (self.button("Link project",x+187,129,101,false)) { self.source_dialog("Link project",""); }
+        if (linked) { self.tip(J.text(shelf.bank.report,"project"),"",x,129,103,28,false); }
+        else { self.tip(p.tr("Switch library"),"",x,129,103,28,false); }
         const matches:List<int32> = List.New(); var pos=0;
-        for i in 0..t.clips.Len() {
-            if (i==t.slot || i==t.stack_slot) { continue; }
-            const c=t.clips.Get(i);
+        for i in 0..clips.Len() {
+            if (!linked && (i==t.slot || i==t.stack_slot)) { continue; }
+            const c=clips.Get(i);
             if (d.query!="" && !Shelves.match_clip(p.packs,c,self.clip_label(c),d.query)) { continue; }
             if (i==d.source) { pos=matches.Len(); }
             matches.Push(i);
         }
-        const count=bound(((bottom-266)/33) as int32,1,128)*2;
+        const count=bound(((bottom-299)/33) as int32,1,128)*2;
         const pages=bound((matches.Len()+count-1)/count,1,2147483647);
         if (d.page<0) { d.page=pos/count; }
-        if (self.over(x,161,288,bottom-231)) { d.page-=self.wheel as int32; }
+        if (self.over(x,194,288,bottom-264)) { d.page-=self.wheel as int32; }
         d.page=bound(d.page,0,pages-1);
         var query=p.tr("Search");
         if (d.query!="") { query=d.query; }
-        if (self.control_label("Filter mix clips",query,"",x,129,147,d.query!="",false)) {
+        if (self.control_label("Filter mix clips",query,"",x,162,85,d.query!="",false)) {
             self.source_dialog("Filter mix clips",d.query);
         }
-        if (self.button("Clear",x+152,129,57,false)) { d.query=""; d.page=0; }
-        if (self.button("<",x+214,129,35,false)) { d.page=(d.page+pages-1)%pages; }
-        if (self.button(">",x+253,129,35,false)) { d.page=(d.page+1)%pages; }
+        if (self.button("Clear",x+90,162,51,false)) { d.query=""; d.page=0; }
+        if (self.button("Foot IK",x+146,162,63,shelf.feet)) { shelf.feet=!shelf.feet; }
+        self.tip(p.tr("Scale by leg length and correct foot contacts on next link"),"",x+146,162,63,28,false);
+        if (self.button("<",x+214,162,35,false)) { d.page=(d.page+pages-1)%pages; }
+        if (self.button(">",x+253,162,35,false)) { d.page=(d.page+1)%pages; }
         for i in 0..count {
             const n=d.page*count+i; if (n>=matches.Len()) { break; }
-            const k=matches.Get(n); const c=t.clips.Get(k);
+            const k=matches.Get(n); const c=clips.Get(k);
             var name=self.clip_label(c);
-            if (k<t.bank.clips.Len()) { name="•  "+name; }
-            if (self.control_label("mix_clip_"+c.name,name,"",x+147*(i%2),163+33*(i/2),141,d.source==k,false)) {
-                t.close_stack(); d.source=k; t.choose(k); t.playing=true; d.status=""; self.st.dirty=true;
+            if (!linked && k<t.bank.clips.Len()) { name="•  "+name; }
+            if (self.control_label("mix_clip_"+c.name,name,"",x+147*(i%2),196+33*(i/2),141,d.source==k,false)) {
+                d.audition(t,k); self.st.dirty=true;
             }
         }
-        if (matches.Len()==0) { self.text("No matching clips",x+8,171,270,0xe0c094,0x151517); }
+        if (matches.Len()==0) { self.text("No matching clips",x+8,204,270,0xe0c094,0x151517); }
         var totals=ToString(d.page+1)+" / "+ToString(pages)+"    ·    "+ToString(matches.Len())+" "+p.tr("Clips");
-        if (t.bank.clips.Len()>0) { totals+="    •  "+p.tr("Project clips"); }
-        self.raw(totals,x+5,bottom-99,282,0xadb7c4,0x151517);
-        if (d.source>=0 && d.source<t.clips.Len()) {
-            const c=t.clips.Get(d.source);
+        if (linked) {
+            const report=shelf.bank.report;
+            const skipped=Json.Len(Json.Get(report,"skipped_clips"));
+            const omitted=Json.Len(Json.Get(report,"omitted"));
+            if (skipped+omitted>0) {
+                totals+="   −"+ToString(skipped)+" / "+ToString(omitted);
+                self.tip(p.tr("Skipped clips and joints"),"",x,bottom-102,195,28,false);
+            } else { totals+="   "+ToString(J.get_int(report,"matched",0))+" "+p.tr("joints"); }
+            self.raw(totals,x+5,bottom-99,195,0xadb7c4,0x151517);
+            if (self.button("Unlink",x+202,bottom-102,86,false)) { d.unlink(t); self.st.dirty=true; return; }
+        } else {
+            if (t.bank.clips.Len()>0) { totals+="    •  "+p.tr("Project clips"); }
+            self.raw(totals,x+5,bottom-99,282,0xadb7c4,0x151517);
+        }
+        if (d.source>=0 && d.source<clips.Len()) {
+            const c=clips.Get(d.source);
             const name=self.clip_label(c)+"   ·   "+ToString(Math.Round(c.duration*100)/100.0)+" s";
             var width:int64=288;
             if (d.count()>0) {
@@ -12488,8 +12566,9 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
                 if (self.button("Replace clip",x+190,bottom-70,98,false)) { self.mix_edit("replace",0); return; }
                 self.tip(p.tr("Replace source"),"",x+190,bottom-70,98,28,false);
             }
-            if (self.control_label("Audition clip",name,"",x,bottom-70,width,t.active==d.source && t.playing,true)) {
-                t.close_stack(); t.choose(d.source); t.playing=true; self.st.dirty=true;
+            const live=t.playing && ((!linked && t.active==d.source) || (linked && t.audition));
+            if (self.control_label("Audition clip",name,"",x,bottom-70,width,live,true)) {
+                d.audition(t,d.source); self.st.dirty=true;
             }
             if (self.button("Append",x,bottom-36,141,true)) { self.mix_edit("append",0); }
             if (self.button("Overlay",x+147,bottom-36,141,false)) { self.mix_edit("overlay",0); }
@@ -12504,20 +12583,26 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
     }
     fn mix_lane_count(height:int64) -> int32 {
         const d=self.mix;
-        if (!d.active || height<540 || self.view_w<456 || (d.tab=="Clips" && self.transport.stack_slot<0)) { return 0; }
+        if (!d.active || height<540 || self.view_w<456 || (d.tab=="Clips" && !self.transport.previewing_mix())) { return 0; }
         const n=d.count(); if (n<1) { return 0; }
         return bound(((height-360)/55) as int32,1,bound(n,1,10));
     }
 
     fn mix_seek(frame:int32) {
         const t=self.transport;
-        if (t.stack_slot<0 || t.active!=t.stack_slot) { self.mix_render(false); }
-        if (t.stack_slot>=0 && t.active==t.stack_slot) {
+        if (!t.previewing_mix()) { self.mix_render(false,true); }
+        if (t.previewing_mix()) {
             t.playing=false; t.go(bound(frame,0,self.mix.frames()));
         }
         self.st.dirty=true;
     }
 
+    fn mix_caption(row:json) -> string {
+        var name=self.prefs.named("clip",J.text(row,"clip"));
+        if (Json.Has(row,"hold")) { name="Ⅱ "+name; }
+        if (Json.Has(row,"source")) { name+=" · "+J.text(row,"source"); }
+        return name;
+    }
     fn mix_bar(row:json,id:int32,left:int64,top:int64,span:int64,frames:int32) {
         const d=self.mix;
         const key=ToString(id);const selected=d.selected==id;
@@ -12532,7 +12617,7 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         const width=b-a;
         const active=self.over(a,top,width,24);
         const muted=J.flag(row,"mute");
-        var name=self.prefs.named("clip",J.text(row,"clip"));
+        var name=self.mix_caption(row);
         if (muted) { name="− "+name; } else if (J.flag(row,"solo")) { name="S  "+name; }
         var bar:int64=0x234774; var tint:int64=0x81bfff;
         const mask=MixDesk.option(row,"mask");
@@ -12598,7 +12683,7 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
             if (!self.held) {
                 const delta=d.delta; const op=d.drag;d.cancel_drag();
                 if (delta!=0) {
-                    const preview=t.stack_slot>=0 && t.active==t.stack_slot;
+                    const preview=t.previewing_mix();
                     const frame=t.frame_number();
                     self.mix_edit(op,delta);
                     if (!preview) { self.mix_seek(frame); }
@@ -12652,7 +12737,7 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
             self.mix_seek(Math.Round(((self.mx-left) as float64)*(frames as float64)/(span as float64)) as int32);
             if (!self.held) { self.scrubbing=false; }
         }
-        if (t.stack_slot>=0 && t.active==t.stack_slot) {
+        if (t.previewing_mix()) {
             const x=left+t.frame_number()*span/frames;
             self.rect(x-1,top-5,2,bottom-top+5,0xff8766);
             self.rounded(x-5,top-10,10,8,0xff8766);
@@ -12666,8 +12751,9 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         if (self.button("Layer >",x+220,129,68,false)) { d.selected=(d.selected+1)%n; }
         if (self.over(x,129,288,bottom-129)) { d.selected=bound(d.selected-self.wheel as int32,0,n-1); }
         const item=d.row();
-        const caption=ToString(d.selected+1)+"/"+ToString(n)+"  "+p.named("clip",J.text(item,"clip"));
+        const caption=ToString(d.selected+1)+"/"+ToString(n)+"  "+self.mix_caption(item);
         self.letter(caption,x+71,129,146,28,0xf7f9ff,-2);
+        self.tip(caption,"",x+71,129,146,28,false);
         if (self.button("Move up",x,162,69,false)) { self.mix_edit("order",-1); return; }
         if (self.button("Move down",x+73,162,77,false)) { self.mix_edit("order",1); return; }
         if (self.button("Loop",x+154,162,60,J.flag(d.recipe,"loop"))) { self.mix_edit("loop",0); return; }
@@ -12678,7 +12764,7 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         for i in 0..count {
             const index=first+i; const row=J.row(rows,index);
             const y=195+i*31; const start=J.get_int(row,"start",0); const end=J.get_int(row,"end",d.frames());
-            var name=ToString(index+1)+"   "+p.named("clip",J.text(row,"clip"));
+            var name=ToString(index+1)+"   "+self.mix_caption(row);
             if (J.flag(row,"mute")) { name="− "+name; } else if (J.flag(row,"solo")) { name="S "+name; }
             if (self.control_label("mix_layer_"+ToString(index),name,"",x,y,288,d.selected==index,true)) { d.selected=index; }
             const a=x+6+276*start/frames; const b=x+6+276*end/frames;
@@ -12696,14 +12782,25 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         const d=self.mix; const item=d.row(); const duration=d.duration(self.transport);
         if (duration<=0) { self.text("No matching clips",x+5,y,270,0xe0c094,0x151517); return; }
         const lo=MixDesk.seconds(item,"offset",0); const hi=MixDesk.seconds(item,"limit",duration);
-        const a=x+4+Math.Round(280*lo/duration) as int64;
-        const b=x+4+Math.Round(280*hi/duration) as int64;
         const span=ToString(Math.Round((hi-lo)*1000)/1000.0)+" / "+ToString(Math.Round(duration*1000)/1000.0)+" s";
-        self.letter(span,x+4,y,196,19,0xcad1db,-4);
-        self.letter(ToString(MixDesk.percent(item,"speed"))+"%",x+202,y,82,19,0x93bef7,-2);
-        self.rect(x+4,y+22,280,4,0x33373c); self.rect(a,y+22,Math.Imax(1,b-a),4,0x5aabff);
-        self.rect(a-1,y+19,3,10,0xa1d4ff); self.rect(b-1,y+19,3,10,0xa1d4ff);
+        self.letter(span,x+4,y,162,19,0xcad1db,-4);
+        var toggle="Hold pose"; const frozen=Json.Has(item,"hold");
+        if (frozen) { toggle="Resume clip"; }
+        if (self.button(toggle,x+173,y,115,frozen)) { self.mix_edit("pose",0); return; }
+        const left=x+4+Math.Round(156*lo/duration) as int64;
+        const right=x+4+Math.Round(156*hi/duration) as int64;
+        self.rect(x+4,y+22,156,4,0x33373c); self.rect(left,y+22,Math.Imax(1,right-left),4,0x5aabff);
+        self.rect(left-1,y+19,3,10,0xa1d4ff); self.rect(right-1,y+19,3,10,0xa1d4ff);
         var step=1; if (self.shift_down) { step=10; }
+        if (frozen) {
+            const hold=MixDesk.seconds(item,"hold",0);
+            self.rect(x+3+Math.Round(156*hold/duration) as int64,y+18,3,12,0xff8766);
+            self.mix_step("hold","Pose time",ToString(Math.Round(hold*1000)/1000.0)+" s",x,y+33,step);
+            self.mix_step("weight","Weight",ToString(MixDesk.percent(item,"weight"))+"%",x,y+66,5);
+            self.mix_step("mask","Bone mask",self.prefs.named("mask",MixDesk.option(item,"mask")),x,y+99,1);
+            self.mix_step("length","Length",ToString(J.get_int(item,"end",d.frames())-J.get_int(item,"start",0)),x,y+132,step);
+            return;
+        }
         self.mix_step("offset","In point",ToString(Math.Round(lo*1000)/1000.0)+" s",x,y+33,step);
         self.mix_step("limit","Out point",ToString(Math.Round(hi*1000)/1000.0)+" s",x,y+66,step);
         self.mix_step("slip","Slip",ToString(step)+" "+self.prefs.tr("frames"),x,y+99,step);
@@ -12765,8 +12862,8 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
         if (self.button("Open mix",x,bottom+6,93,false)) { self.mix_file(false); }
         if (self.button("Save mix",x+98,bottom+6,93,false)) { self.mix_file(true); }
         if (self.button("Discard",x+196,bottom+6,92,false)) { self.mix_edit("discard",0); }
-        if (self.button("Preview mix",x,bottom+39,130,t.stack_slot>=0)) { self.mix_render(false); }
-        if (self.button("Edit as take",x+136,bottom+39,152,true)) { self.mix_render(true); }
+        if (self.button("Preview mix",x,bottom+39,130,t.previewing_mix())) { self.mix_render(false,false); }
+        if (self.button("Edit as take",x+136,bottom+39,152,true)) { self.mix_render(true,false); }
         var note=ToString(d.count())+" "+p.tr("Layers")+"   ·   "+ToString(d.frames())+" "+p.tr("frames")+"   ·   "+ToString(Math.Round(d.rate()*100)/100.0)+" fps";
         var color:int64=0xadc5e5;
         if (d.status!="") { note=p.tr(d.status); color=0xe4c498; }
@@ -13762,12 +13859,14 @@ return {workspace:input.workspace,parts:s.total,part:input.part,selection:select
             if (a=="save" || a=="save_as") { self.mix_file(true); return; }
             if (a=="prev_clip" || a=="next_clip") {
                 const t=self.transport; const d=self.mix;
-                t.close_stack(); const n=t.clips.Len();
+                t.close_stack(); var n=t.clips.Len();
+                const linked=d.shelf.id!=""; if (linked) { n=d.shelf.bank.clips.Len(); }
+                if (n==0) { return; }
                 var delta=1; if (a=="prev_clip") { delta= -1; }
                 var next=(d.source+n+delta)%n;
-                if (next==t.slot) { next=(next+n+delta)%n; }
+                if (!linked && next==t.slot) { next=(next+n+delta)%n; }
                 d.source=next; d.page= -1; d.query=""; d.tab="Clips";
-                t.choose(next); t.playing=true; st.dirty=true; return;
+                d.audition(t,next); st.dirty=true; return;
             }
         }
         if (a=="commands") { self.commands(); return; }
