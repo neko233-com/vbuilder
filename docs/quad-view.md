@@ -23,7 +23,7 @@ schema 为 `vbuilder.quad-view/1`。`quad.defaults()`（别名 `quad.workspace()
 ```
 
 - 四个窗格 ID 固定为 `front`、`side`、`top`、`perspective`。前三者是正交相机，最后一个是透视相机。
-- `center` 是全部四个窗格共享的对齐中心，坐标采用项目默认 Z 向上、模型单位。`selection` 是共享的、无重复的对象 ID 列表，最多 256 项。新工作区初始 `selection` 为空；解析报告前必须设置非空选择，否则会被拒绝。
+- `center` 是全部四个窗格共享的对齐中心，坐标采用项目默认 Z 向上、模型单位。`selection` 是共享的、无重复的对象 ID 列表，最多 10,000 项，单个 ID 最长 256 个 UTF-8 字节。新工作区初始 `selection` 为空；解析报告前必须设置非空选择，否则会被拒绝。
 - 每个窗格只保存自己的 `zoom`（0.01–1000，正数）和 `axis_lock`（`x`、`y`、`z`、`locked` 之一）。默认锁轴取正交视图法线轴，透视窗格默认 `locked`。修改共享选区或中心只更新工作区根字段，不会重置各窗格的缩放与锁轴。
 - `axis_lock` 是传给桌面/操作层的约束数据：x/y/z 只允许沿对应世界轴移动，`locked` 冻结移动。可用 `axis_delta(axis, delta)` / `filter_axis_delta` 获得过滤后的位移；模块本身不拦截交互输入。
 - `maximized` 为空或单个窗格 ID。最大化只改变这一个字段，不修改 `panes`、共享字段或任何已存书签。`restore_maximized()`（别名 `restore_layout()`、`unmaximize()`）恢复四窗格布局。
@@ -133,7 +133,7 @@ vbuilder-cli viewport quad build/quad-request.json --apply --json
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `schema` | 是 | 固定为 `vbuilder.viewport-quad-request/1`。 |
-| `bounds` / `scene` / `parts` | 三选一 | 几何包围盒来源，必须且只能提供一个。`bounds` 为 `{"min":[x,y,z],"max":[x,y,z]}`（可带只读的 `center`/`radius`/`frame_radius`）；`scene` 为完整 `vbuilder.scene-doc/1` 文档，按对象 ID 选区解析；`parts` 为 1–1000 项 `{"name":"part","min":[x,y,z],"max":[x,y,z]}`，名称唯一，选区 ID 必须匹配部件名。 |
+| `bounds` / `scene` / `parts` | 三选一 | 几何包围盒来源，必须且只能提供一个。`bounds` 为 `{"min":[x,y,z],"max":[x,y,z]}`（可带只读的 `center`/`radius`/`frame_radius`）；`scene` 为完整 `vbuilder.scene-doc/1` 文档，按对象 ID 选区解析；`parts` 为 1–10,000 项 `{"name":"part","min":[x,y,z],"max":[x,y,z]}`，名称唯一，选区 ID 必须匹配部件名。 |
 | `selection` | 否 | 共享选区对象/部件 ID 数组；解析报告前必须非空。 |
 | `center` | 否 | 共享对齐中心 `[x,y,z]`，默认 `[0,0,0]`。 |
 | `size` | 否 | `[width,height]` 整数，范围 8–8192，默认 `[640,480]`。 |
