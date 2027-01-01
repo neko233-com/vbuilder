@@ -1,11 +1,13 @@
 // CPU projection and vertex shading are shared with the software path.
 // Material mode can run a second screen-space lighting pass on compute.
-// Interleaved uint4 rows: header, fine and 4x4 heads per tile, then six rows per
-// face interspersed with {previous,face,0,0} screen-tile references.
+// Interleaved uint4 rows: header, fine and 4x4 heads per tile, optional
+// backdrop runs, then six rows per face (four for uniform flat color)
+// interspersed with {previous,face,atlas,opacity} screen-tile references.
 import "Core.wang" as C;
 import "ProbeGrid.wang" as Probes;
 import "PaintView.wang" as Paint;
 import "RasterLimits.wang" as Limits;
+import "RasterPlanes.wang" as Planes;
 
 fn vertex(data:ptr,v:C.V3,id:int32) {
     Ptr.StoreI32(data,Math.Float32ToBits(v.x as float32) as int64);
@@ -26,6 +28,14 @@ fn axis(p:ptr,split:float64) -> int32 {
     return -1;
 }
 pub class Batch {
+    planar:bool; flat:bool; studio:bool; background_row:int32; space_error:bool;
+    pub fn flat_color(enabled:bool) { self.flat=enabled; }
+    pub fn request_planes(enabled:bool,studio:bool) {
+        if (enabled!=self.planar || (enabled && studio!=self.studio)) {
+            self.retained=false; self.background_row=0;
+        }
+        self.planar=enabled; self.studio=studio;
+    }
     retained:bool; pending:bool; recycled:bool; submitted:int32;
     // Only a full opaque frame may keep its tile heads. A static cel
     // table is eligible when the viewport has no active face profile.
@@ -48,6 +58,55 @@ pub class Batch {
         const wire=self.wire_bits;
         self.begin(self.width,self.height,self.submitted);
         self.wire_bits=wire;
+    }
+    // split() reverses each of five disjoint streams. Merge them by row
+    // number to recover the original newest-first links below the cut.
+    // Rebuilding a suffix must preserve submission order on depth ties.
+    fn restore_split(head:ptr,children:int32,cut:int32) {
+        const p=Ptr.Add(self.data,children*16);
+        const streams=[Ptr.LoadI32(head) as int32,Ptr.LoadI32(p) as int32,
+            Ptr.LoadI32(Ptr.Add(p,4)) as int32,Ptr.LoadI32(Ptr.Add(p,8)) as int32,Ptr.LoadI32(Ptr.Add(p,12)) as int32];
+        var link=0; var count=0;
+        while (true) {
+            var row=cut; var selected= -1;
+            for i in 0..5 {
+                const k=streams.Get(i);
+                if (k>0 && k<row) { selected=i; row=k; }
+            }
+            if (selected<0) { break; }
+            const next=Ptr.Add(self.data,16*row);
+            streams.Set(selected,Ptr.LoadI32(next) as int32);
+            Ptr.StoreI32(next,link); link=row; count+=1;
+        }
+        Ptr.StoreI32(head,link); Ptr.StoreI32(Ptr.Add(head,4),count);
+    }
+    fn trim(head:ptr,cut:int32) {
+        var n=Ptr.LoadI32(Ptr.Add(head,4)) as int32;
+        if (n<0) { self.restore_split(head,-n,cut); return; }
+        var link=Ptr.LoadI32(head) as int32;
+        if (link<cut) { return; }
+        while (link>=cut) {
+            link=Ptr.LoadI32(Ptr.Add(self.data,16*link)) as int32;
+            n-=1;
+        }
+        Ptr.StoreI32(head,link); Ptr.StoreI32(Ptr.Add(head,4),n);
+    }
+    // Only a previously retained opaque frame with a matching camera is
+    // eligible. Keep all verified part rows and discard every later link
+    // before allowing the caller to overwrite the old suffix.
+    pub fn rewind(cut:int32,faces:int32,refs:int32,wide:int32,fine_peak:int32,wide_peak:int32) -> bool {
+        if (!self.pending || !self.planar || !self.lighting || cut<=0 || cut>self.used ||
+            faces<=0 || faces>self.faces || refs>self.refs) { return false; }
+        const heads=1+self.across*((self.height+self.tile-1)/self.tile);
+        for i in 1..heads {
+            const head=Ptr.Add(self.data,16*i);
+            self.trim(head,cut);
+            if (self.coarse>0) { self.trim(Ptr.Add(head,8),cut); }
+        }
+        self.pending=false; self.lighting=false; self.refined=false;
+        self.used=cut; self.faces=faces; self.refs=refs;
+        self.coarse=wide; self.fine_max=fine_peak; self.coarse_max=wide_peak;
+        return true;
     }
     active:bool; data:ptr; capacity:int32; used:int32; refs:int32; faces:int32;
     width:int32; height:int32; across:int32; tile:int32; error:string;
@@ -116,7 +175,7 @@ pub class Batch {
         self.retained=false; self.pending=false; self.recycled=false;
         self.active=false;
         if (!Ptr.IsNull(self.data)) { Ptr.Free(self.data); self.data=Ptr.Null(); }
-        self.capacity=0; self.used=0;
+        self.capacity=0; self.used=0; self.background_row=0;
     }
     // Only row indices survive a growth. Callers must finish writing their
     // current rows before requesting more space. Keep the old allocation
@@ -124,22 +183,33 @@ pub class Batch {
     pub fn reserve(rows:int32) -> bool {
         if (self.error!="") { return false; }
         if (rows<0 || rows>Limits.rows()-self.used) {
+            self.space_error=true;
             self.error="viewport input exceeds 512 MiB at "+ToString(self.faces)+" faces / "+ToString(self.refs)+" tile references";
             return false;
         }
         const end=self.used+rows;
         if (end<=self.capacity) { return true; }
         var target=self.capacity+self.capacity/2;
+        // Estimate the rest only after observing a sizeable visible prefix.
+        // Bound speculation when later meshes might all be off-screen.
+        if (self.faces>=131072 && self.faces<self.submitted && self.submitted<=self.width*self.height) {
+            const heads=1+self.across*((self.height+self.tile-1)/self.tile);
+            var n=self.faces*6;
+            if (n>self.submitted) { n=self.submitted; }
+            const estimate=heads+((self.used-heads) as int64)*n*105/(self.faces*100);
+            if (estimate>target && estimate<=Limits.rows()) { target=estimate as int32; }
+        }
         if (target<end) { target=end; }
         if (target>Limits.rows()) { target=Limits.rows(); }
         const next=Ptr.Alloc(target*16);
-        if (Ptr.IsNull(next)) { self.error="cannot allocate "+ToString(target*16)+" viewport bytes"; return false; }
+        if (Ptr.IsNull(next)) { self.space_error=true; self.error="cannot allocate "+ToString(target*16)+" viewport bytes"; return false; }
         for k in 0..self.used {
             const src=Ptr.Add(self.data,16*k); const dst=Ptr.Add(next,16*k);
             Ptr.StoreI64(dst,Ptr.LoadI64(src));
             Ptr.StoreI64(Ptr.Add(dst,8),Ptr.LoadI64(Ptr.Add(src,8)));
         }
         if (!Ptr.IsNull(self.data)) { Ptr.Free(self.data); }
+        if (self.used==0) { self.background_row=0; }
         self.data=next; self.capacity=target;
         return true;
     }
@@ -156,6 +226,8 @@ pub class Batch {
     }
     pub fn begin(w:int32,h:int32,count:int32) -> bool {
         self.active=false;
+        self.flat=false; self.space_error=false;
+        if (w!=self.width || h!=self.height) { self.background_row=0; }
         self.retained=false; self.pending=false; self.recycled=false; self.submitted=count;
         self.error=""; self.refs=0; self.faces=0;
         self.indirect=0; self.mist=0; self.textured=0; self.atlas.select(0,false);
@@ -179,7 +251,9 @@ pub class Batch {
         const heads=1+self.across*((h+t-1)/t);
         var hint=count; if (hint>262144) { hint=262144; }
         if (hint>w*h) { hint=w*h; }
-        const needed=heads+self.atlas.reserve(0)+8*hint+4096;
+        var backdrop=0;
+        if (self.planar) { backdrop=Planes.stride(self.studio)*h; }
+        const needed=heads+backdrop+self.atlas.reserve(0)+8*hint+4096;
         if (self.capacity>1048576 && self.used<self.capacity/4 && needed<self.capacity/4) { self.close(); }
         self.used=0;
         if (!self.reserve(needed)) { return false; }
@@ -188,7 +262,14 @@ pub class Batch {
             Ptr.StoreI64(Ptr.Add(self.data,k*16),0); Ptr.StoreI64(Ptr.Add(self.data,k*16+8),0);
         }
         Ptr.StoreI32(self.data,w); Ptr.StoreI32(Ptr.Add(self.data,4),self.across);
-        Ptr.StoreI32(Ptr.Add(self.data,12),t);
+        if (self.planar) {
+            if (self.background_row!=heads && !Planes.background(Ptr.Add(self.data,16*heads),w,h,self.studio)) {
+                self.error="invalid cel backdrop table"; return false;
+            }
+            self.background_row=heads;
+            self.used+=backdrop;
+        }
+        Ptr.StoreI32(Ptr.Add(self.data,12),t+self.background_row*128);
         self.active=true; return true;
     }
     // Rewire fine references in place. One extra uint4 gives the four
@@ -273,12 +354,18 @@ pub class Batch {
         }
         const refs=(x1-x0)*(y1-y0);
         var extra=0; if (self.atlas.current!=0) { extra=2; }
-        const required=6+extra+refs;
+        var rows=6; if (self.flat) { rows=4; }
+        const required=rows+extra+refs;
         if (required>self.capacity-self.used && !self.reserve(required)) { return; }
         const face=self.used; const p=Ptr.Add(self.data,16*face);
         vertex(p,a,id); vertex(Ptr.Add(p,16),b,0); vertex(Ptr.Add(p,32),d,0);
-        vertex(Ptr.Add(p,48),r,0); vertex(Ptr.Add(p,64),s,0); vertex(Ptr.Add(p,80),t,0);
-        if (self.wire_bits!=0) {
+        vertex(Ptr.Add(p,48),r,0);
+        if (!self.flat) { vertex(Ptr.Add(p,64),s,0); vertex(Ptr.Add(p,80),t,0); }
+        if (self.flat) {
+            // Same color at all three corners. Keep the interpolator's
+            // original arithmetic and read a single color row three times.
+            Ptr.StoreI32(Ptr.Add(p,28),-2);
+        } else if (self.wire_bits!=0) {
             // Wire and material preview are exclusive. Reserve a non-finite
             // metallic bit pattern as an integer tag, never a shader float.
             Ptr.StoreI32(Ptr.Add(p,28),-1);
@@ -289,7 +376,7 @@ pub class Batch {
             Ptr.StoreI32(Ptr.Add(p,76),Math.Float32ToBits(self.base.y as float32) as int64);
             Ptr.StoreI32(Ptr.Add(p,92),Math.Float32ToBits(self.base.z as float32) as int64);
         }
-        self.used+=6; self.faces+=1; self.refs+=refs;
+        self.used+=rows; self.faces+=1; self.refs+=refs;
         if (extra>0) {
             self.atlas.corners(Ptr.Add(p,96)); self.used+=extra; self.textured+=1;
         }
@@ -311,6 +398,6 @@ pub class Batch {
     }
 }
 pub fn batch() -> Batch {
-    return new Batch {retained:false,pending:false,recycled:false,submitted:0,opacity:0,layers:false,atlas:Paint.cache(),textured:0,grid:Probes.grid(),volume:false,indirect:0,mist:0,active:false,data:Ptr.Null(),capacity:0,used:0,refs:0,faces:0,
+    return new Batch {planar:false,studio:false,background_row:0,space_error:false,flat:false,retained:false,pending:false,recycled:false,submitted:0,opacity:0,layers:false,atlas:Paint.cache(),textured:0,grid:Probes.grid(),volume:false,indirect:0,mist:0,active:false,data:Ptr.Null(),capacity:0,used:0,refs:0,faces:0,
         width:0,height:0,across:0,tile:16,error:"",metal:0,rough:-1,wire_bits:0,base:C.v3(0,0,0),lighting:false,reflected:0,bounced:0,coarse:0,fine_max:0,coarse_max:0,refined:false};
 }

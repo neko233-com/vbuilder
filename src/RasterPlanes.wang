@@ -1,0 +1,119 @@
+// Opaque full-frame cel draws can reuse the first GPU plane once the
+// material pass has finished. The final kernel groups four adjacent
+// pixels and writes contiguous BGRA8, ID32 and depth64 planes, ready to
+// copy directly into a Frame. Interleaved callers keep the original ABI.
+import "RasterLimits.wang" as Limits;
+
+// Preserve the exact float64 background used by Viewport.backdrop.
+// Each half scanline is monotone, with at most 11 integer transitions
+// per RGB channel (studio: 40 for R=G, 41 for B). Two runs per uint4.
+pub fn stride(studio:bool) -> int32 {
+    if (studio) { return 84; }
+    return 36;
+}
+
+// The extra pass is permitted only on the cel channel with an in-range
+// run table, four pixels per output group and no probe or paint trailer.
+pub fn valid(data:ptr,entries:int32,pixels:int32) -> bool {
+    if (Ptr.IsNull(data) || entries<4 || entries>Limits.rows() || pixels<4 || pixels%4!=0 ||
+        Ptr.LoadI32(Ptr.Add(data,8))!=0 || Ptr.LoadI32(Ptr.Add(data,entries*16-4))!=2 ||
+        Ptr.LoadI32(Ptr.Add(data,entries*16-8))!=0) { return false; }
+    const w=Ptr.LoadI32(data) as int32;
+    const first=(Ptr.LoadI32(Ptr.Add(data,12))/128) as int32;
+    if (w<1 || w>Limits.side() || pixels%w!=0 || pixels/w>Limits.side() || first<1 || first>=entries) { return false; }
+    const table=Ptr.Add(data,16*first);
+    const size=Ptr.LoadI32(table) as int32;
+    if ((size!=stride(true) && size!=stride(false)) || pixels/w>(entries-first-4)/size) { return false; }
+    for y in 0..pixels/w {
+        const n=Ptr.LoadI32(Ptr.Add(table,16*size*y+4));
+        if (n<1 || n>=size*2) { return false; }
+    }
+    return true;
+}
+
+fn color(x:int32,w:int32,fy:float64,studio:bool) -> int64 {
+    const fx=x as float64/(w as float64)-0.5;
+    if (studio) {
+        const pool=Math.Min(1.0,Math.Max(0.0,1.0-2.5*fx*fx-2.25*(fy-0.435)*(fy-0.435)));
+        const level=19+40*pool*pool;
+        return (level as int64)*65792+((level+2+pool) as int64)-16777216;
+    }
+    const base=52.0+12.0*fy-42.0*fx*fx;
+    return (base as int64)*65536+((base+4.0) as int64)*256+((base+11.0) as int64)-16777216;
+}
+
+pub fn background(data:ptr,w:int32,h:int32,studio:bool) -> bool {
+    const size=stride(studio);
+    for y in 0..h {
+        const row=Ptr.Add(data,16*size*y);
+        const fy=y as float64/(h as float64);
+        var i=0; var x=0;
+        for half in 0..2 {
+            var end=w; if (half==0) { end=(w+1)/2; }
+            while (x<end) {
+                const rgb=color(x,w,fy,studio);
+                var lo=x+1; var hi=end;
+                while (lo<hi) {
+                    const mid=(lo+hi)/2;
+                    if (color(mid,w,fy,studio)==rgb) { lo=mid+1; }
+                    else { hi=mid; }
+                }
+                i+=1; if (i>=2*size) { return false; }
+                Ptr.StoreI32(Ptr.Add(row,8*i),lo);
+                Ptr.StoreI32(Ptr.Add(row,8*i+4),rgb);
+                x=lo;
+            }
+        }
+        Ptr.StoreI32(row,size); Ptr.StoreI32(Ptr.Add(row,4),i);
+        for j in i+1..2*size { Ptr.StoreI64(Ptr.Add(row,8*j),0); }
+    }
+    return true;
+}
+
+pub fn pack() -> string {
+    return r#"
+    if (lightOffset==0xffffffffu) {
+        uint width=rows[0].x, firstRow=rows[0].w>>7u;
+        uint strideRows=rows[firstRow].x;
+        uint4 rgb=uint4(0u,0u,0u,0u), ids=rgb, depthA=rgb, depthB=rgb;
+        for(uint j=0u;j<4u;++j) {
+            uint pos=4u*pixel+j;
+            uint4 hit=result[lightPixels+pos];
+            ids[j]=hit.y;
+            uint loBits=0x39a08ceau, hiBits=0xc6293e59u; // double -1e30
+            if(hit.y==0u){
+                uint rowBase=firstRow+(pos/width)*strideRows;
+                uint x=pos%width, lo=1u, hi=rows[rowBase].y;
+                [loop] while(lo<hi){
+                    uint mid=(lo+hi)>>1u;
+                    uint edge=rows[rowBase+mid/2u][(mid&1u)*2u];
+                    if(x<edge) hi=mid; else lo=mid+1u;
+                }
+                rgb[j]=rows[rowBase+lo/2u][(lo&1u)*2u+1u];
+            } else {
+                rgb[j]=hit.x;
+                // Float32 -> float64 exactly, also on GPUs without FP64.
+                // Preserve signed zero and renormalize subnormals.
+                uint exponent=(hit.z>>23u)&255u, mantissa=hit.z&0x7fffffu;
+                if(exponent==0u) {
+                    if(mantissa!=0u){
+                        exponent=897u;
+                        [loop] while(mantissa<0x800000u){ mantissa<<=1u; --exponent; }
+                        mantissa&=0x7fffffu;
+                    }
+                } else { exponent=exponent==255u?2047u:exponent+896u; }
+                loBits=mantissa<<29u;
+                hiBits=(hit.z&0x80000000u)|(exponent<<20u)|(mantissa>>3u);
+            }
+            uint k=2u*(j&1u);
+            if(j<2u) { depthA[k]=loBits; depthA[k+1u]=hiBits; }
+            else { depthB[k]=loBits; depthB[k+1u]=hiBits; }
+        }
+        result[pixel]=rgb;
+        result[lightPixels/4u+pixel]=ids;
+        result[lightPixels/2u+2u*pixel]=depthA;
+        result[lightPixels/2u+2u*pixel+1u]=depthB;
+        return;
+    }
+"#;
+}
