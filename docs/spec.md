@@ -475,10 +475,10 @@ Usable in `let` bindings or numeric expressions.
 
 ## 5. Primitives
 
-All return a new `core.Mesh` with CCW outward normals. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile` and `profile_loft` accept the common placement kwargs
+All return a new `core.Mesh`; closed primitives use CCW outward normals, and `open_panel` uses +Z orientation. All except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft` and `open_panel` accept the common placement kwargs
 in fixed order: `rot=(rx,ry,rz)` → `z0=<number>` → `at=(x,y)` / `(x,y,z)` / point list.
 
-Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
+Except `curve_tube`, `nurbs_patch`, `mesh_snapshot`, `atelier`, `panel_profile`, `ring_profile`, `profile_loft`, `open_panel` and `extrude`, primitives are centered at local `(0,0,0)`; `z0` shifts the bottom to the
 given Z.
 
 | Primitive | Parameters, defaults, valid ranges |
@@ -491,6 +491,7 @@ given Z.
 | `profile_loft(sections, segments=48, pins=[], wall=0)` | 2..1024 numeric tuples `(z,xmin,xmax,ymin,ymax)` in **strictly increasing Z**, with positive width and depth. Segments 8..256, multiple of four. Coordinates and pin values within ±1e6 in scene units. At `wall=0` the solid has a +X seam and two cap islands. Up to 64 optional `(x,z,target_y,radius)` pins of positive radius affect only front vertices, keeping X/Z and the end rings fixed. A positive `wall` creates a [hollow profile](#hollow-profiles). Use keyword arguments for pins and wall, and pipeline operators for placement. |
 | `atelier(layer)` | One string, e.g. `atelier("lune_head_porcelain")`. Loads a fresh UV-mapped layer at its authored position in mm. The [legacy fixture](../examples/characters/lune.vbuilder) enumerates legal IDs. Prefix an ID with `mini_` only for the optional miniature. Unknown or extra arguments produce E_ARGS. Apply transforms via `\|>`. |
 | `box(width, depth, height)` | Required `width`, `depth`, `height` > 0. |
+| `open_panel(width,height)` | Explicit open XY rectangle from origin to (width,height,0), two +Z-oriented triangles, no UV. Dimensions required, finite positive ≤1,000,000 scene units and product >1e-12; use pipeline transforms. |
 | `cylinder(radius, height, segments=32)` | Alias `cyl`. `radius > 0`, `height > 0`, `segments` integer ≥ 6. |
 | `cone(radius1, radius2, height, segments=32)` | Bottom `radius1`, top `radius2` (≥ 0; at least one > 0; `radius2=0` for pointed cone), `height > 0`, `segments` ≥ 6. |
 | `sphere(radius, segments=32, rings=16)` | `radius > 0`, `segments` ≥ 6, `rings` ≥ 3. |
@@ -543,6 +544,7 @@ Operators work both as pipe stage `a |> op(...)` and as function `op(a, ...)`.
 | `flip()` | — | Reverse every triangle's winding and reorder corner UVs accordingly. |
 | `recalc()` | `recalc_normals` | BFS consistent-orientation repair over welded-edge adjacency, then outward orientation via positive signed volume. |
 | `hollow(thickness=1.0)` | `solidify` | Closed-solid shelling: offsets an inverted inner skin inward along welded vertex normals and joins it with the outer skin (watertight 2-component shell with positive volume). Falls back unchanged if the offset self-intersects. |
+| `solidify_open(lower,upper)` | — | Explicit open, oriented indexed geometry-only shelling, lower≤0≤upper in scene units. Required finite offsets within ±10,000; thickness >1e-6. Reverses back and stitches boundary, refuses UV/malformed/closed geometry with E_VALUE. See [geometry limits](geometry.md#open-surface-solidification-direct-geometry-api). No collision or physical-fit guarantee. |
 | `material(preset="plastic", color="", metallic=..., roughness=...)` | — | Preset material; also positional `material("steel")`. `color=` overrides base color as hex `"#rrggbb"` or `(r,g,b)` floats 0..1. `metallic=` / `roughness=` override preset values in 0..1. Extended Principled/glTF keywords are stored on the part and snapshot: `emission=(r,g,b)`, `emission_strength`, `alpha`, `alpha_mode="opaque|cutout|blend"`, `alpha_cutoff`, `double_sided`, `ior`, `transmission`, `thickness`, `attenuation_color`, `attenuation_distance`, `clearcoat`, `clearcoat_roughness`, `sheen`, `sheen_roughness`, `sheen_color`, `specular`, `specular_color`, `anisotropy`, `anisotropy_rotation` (radians), `iridescence`, `iridescence_ior`, `iridescence_thickness`, `subsurface`, `subsurface_color`, `normal=(x,y,z)`, `normal_scale`, `occlusion`, `cel_bands`, `face_shadow_mask`, `hair_highlight` and `outline_width`. Unknown preset without explicit color → `E_VALUE` listing presets. |
 | `color(r, g, b)` / `color("#rrggbb")` / `color((r,g,b))` | — | Sets RGB color 0..1 on material; keeps metallic/roughness. |
 

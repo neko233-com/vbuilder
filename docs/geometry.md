@@ -169,3 +169,13 @@ Actual Apple ARM64 Wang 1.1.0 `CWANG=0`: strict ownership 79 functions/4 modules
 The same geometry validation and finite/extent limits apply. The original front/back corner chart is copied exactly with reversed back winding; each side strip follows its own source boundary arclength, with exact seam endpoints and upper/lower V. Loop reports are returned in ascending seam ID order independent of chart submission order. No automatic atlas packing, source-chart overlap test, physical fit, collision or document attribute mapping is provided.
 
 Actual Apple ARM64 Wang 1.1.0 `CWANG=0`: strict ownership 88 functions/5 modules, zero diagnostics; three synthetic tests each in Source, WBC and native (9/9). A square annulus produced outer/inner boundary lengths 16/8, eight stitched edges, signed volume 3.6 and all 96 verified output UV corners. The two charts were supplied in reverse report order. Missing/duplicate/touching/extra chart controls refused and the new one-loop case matched the previous single profile's vertices, triangles, UV corners, volume and counts exactly. No full CLI, publisher, GUI, renderer or user assets were tested.
+
+### Modeling script entry
+
+The verified geometry-only profile is available in vbuilder-pipe as explicit `open_panel(width, height)` and `solidify_open(lower, upper)`. The first creates a two-triangle rectangle from (0,0,0) to (width,height,0), oriented +Z with no UVs. Dimensions must be finite, positive, at most 1,000,000 scene units, and their product must exceed 1e-12. The latter calls the bounded geometry proof described above, with required signed offsets. It refuses UVs and returns `E_VALUE` on invalid geometry instead of falling back silently. The legacy closed `hollow` / `solidify` spellings are unchanged. For example:
+
+```text
+open_panel(2,3) |> solidify_open(lower=-0.25,upper=0.5) |> check(watertight)
+```
+
+Actual Apple ARM64 Wang 1.1.0 `CWANG=0` production `Script.eval_script` direct fixture: strict ownership 1230 functions/50 modules, zero diagnostics, three selected Source tests all passed. Pipeline/direct expressions produced identical 8 vertices and 12 triangles with signed volume 4.5; the previous closed aliases remained identical and invalid arguments, existing closed geometry and UV-bearing panel refused. No full CLI, native/WBC integration, GUI, renderer, publication or document attribute transfer was tested.
