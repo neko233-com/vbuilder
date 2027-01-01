@@ -363,6 +363,108 @@ fn split(src:Core.Mesh,max_pieces:int32,tolerance:float64,report:json) -> ProxyR
     return new ProxyRes { items:items, error:"" };
 }
 
+// First bounded convex-hull decomposition profile. Work is a conservative
+// search score charged before each clip cohort, not a wall-clock guarantee.
+class HullPiece {
+    source:Core.Mesh; proxy:Core.Mesh; source_volume:float64; volume:float64;
+    enclosure_epsilon:float64; maximum_outside:float64; ok:bool;
+}
+fn no_piece() -> HullPiece {
+    return new HullPiece {source:Core.new_mesh(""),proxy:Core.new_mesh(""),source_volume:0,volume:0,
+        enclosure_epsilon:0,maximum_outside:0,ok:false};
+}
+fn hull_piece(src:Core.Mesh) -> HullPiece {
+    if (src.tcount()<4 || src.tcount()>256 || src.vcount()>1024 || Diag.preflight(src)!="") { return no_piece(); }
+    for i in 0..src.vcount() {
+        const p=src.pt(i);
+        if (Math.Abs(p.x)>10000 || Math.Abs(p.y)>10000 || Math.Abs(p.z)>10000) { return no_piece(); }
+    }
+    const d=Diag.diagnose(src);
+    if (!d.watertight || !(d.signed_volume>1e-12)) { return no_piece(); }
+    const proxy=hull(src); const h=Diag.diagnose(proxy);
+    if (!h.watertight || !(h.signed_volume>1e-12)) { return no_piece(); }
+    const base=src.pt(src.tris.Get(0)); var far=0.0;
+    for id in src.tris { far=Math.Max(far,Core.vLen(Core.vSub(src.pt(id),base))); }
+    const epsilon=far*2e-9;
+    var maximum=0.0;
+    for f in 0..proxy.tcount() {
+        const normal=proxy.fnormal(f); const origin=proxy.pt(proxy.tris.Get(f*3));
+        for id in src.tris {
+            const outside=Core.vDot(normal,Core.vSub(src.pt(id),origin));
+            maximum=Math.Max(maximum,outside);
+            if (outside>epsilon) { return no_piece(); }
+        }
+    }
+    if (h.signed_volume+Math.Max(1e-10,d.signed_volume*1e-6)<d.signed_volume) { return no_piece(); }
+    return new HullPiece {source:src.clone(),proxy:proxy,source_volume:d.signed_volume,volume:h.signed_volume,
+        enclosure_epsilon:epsilon,maximum_outside:maximum,ok:true};
+}
+fn hull_refusal(message:string) -> ProxyRes {
+    return new ProxyRes {items:List.New(),error:message};
+}
+fn split_hulls(src:Core.Mesh,opt:json,report:json) -> ProxyRes {
+    const e=Json.Get(opt,"tolerance");
+    if (J.fields(opt,"type max_pieces tolerance")!="" || !J.integer(Json.Get(opt,"max_pieces"),1,8) ||
+        !J.number(e) || Json.AsF64(e)<0 || Json.AsF64(e)>1) { return hull_refusal("decompose_hulls requires max_pieces 1..8 and tolerance 0..1"); }
+    const max_pieces=J.get_int(opt,"max_pieces",1); const tolerance=Json.AsF64(e);
+    const initial=hull_piece(src);
+    if (!initial.ok) { return hull_refusal("decompose_hulls needs a verified closed positive solid within 256 triangles, 1024 vertices and coordinate limits"); }
+    const source_volume=initial.source_volume; const initial_volume=initial.volume;
+    const pieces:List<HullPiece> = List.New(); pieces.Push(initial);
+    var total=initial_volume; var work:int64=0; var attempts=0;
+    var stopped="tolerance";
+    while (pieces.Len()<max_pieces && Math.Abs(total/source_volume-1)>tolerance+1e-8) {
+        var best_index=-1; var best_gain=0.0;
+        var best_a=no_piece(); var best_b=no_piece();
+        for pi in 0..pieces.Len() {
+            const m=pieces.Get(pi).source; const parent=pieces.Get(pi).volume; const volume=pieces.Get(pi).source_volume;
+            const box=bounds(m); const n=m.tcount() as int64;
+            for k in 0..3 {
+                for f in 1..6 {
+                    // Size-based cubic charge for the bounded clip cohort;
+                    // this is a deterministic search score, not an operation count.
+                    work+=2*n*n*n+64*n*n;
+                    if (work>64000000) { return hull_refusal("decompose_hulls search work budget exceeded"); }
+                    attempts+=1;
+                    const cut=axis(Core.vLerp(box.lo,box.hi,(f as float64)/6.0),k);
+                    const ca=clip(m,k,cut,true); const cb=clip(m,k,cut,false);
+                    const a=hull_piece(ca); if (!a.ok) { continue; }
+                    const b=hull_piece(cb); if (!b.ok) { continue; }
+                    if (Math.Abs(a.source_volume+b.source_volume-volume)>Math.Max(1e-10,volume*1e-6)) { continue; }
+                    const gain=parent-a.volume-b.volume;
+                    if (gain>Math.Max(1e-10,parent*1e-8) && (best_index<0 || gain>best_gain+1e-10)) {
+                        best_index=pi; best_gain=gain; best_a=a; best_b=b;
+                    }
+                }
+            }
+        }
+        if (best_index<0) { stopped="no_verified_improvement"; break; }
+        total-=best_gain; pieces.Set(best_index,best_a); pieces.Push(best_b);
+    }
+    const items:List<Core.Mesh> = List.New(); const witnesses=Json.Array();
+    // Recompute final totals from committed piece witnesses, never from the
+    // floating-point accumulation of discarded candidate gains.
+    total=0; var split_volume=0.0;
+    for p in pieces {
+        total+=p.volume; split_volume+=p.source_volume;
+        const row=Json.Object();
+        Json.Set(row,"clipped_volume",Json.FromF64(p.source_volume)); Json.Set(row,"hull_volume",Json.FromF64(p.volume));
+        Json.Set(row,"max_outside",Json.FromF64(p.maximum_outside)); Json.Set(row,"enclosure_epsilon",Json.FromF64(p.enclosure_epsilon));
+        Json.Push(witnesses,row); items.Push(p.proxy.clone());
+    }
+    if (Math.Abs(split_volume-source_volume)>Math.Max(1e-10,source_volume*1e-6)) {
+        return hull_refusal("decompose_hulls cumulative clipped volume mismatch");
+    }
+    const relative=Math.Abs(total/source_volume-1); const met=relative<=tolerance+1e-8;
+    if (!met && stopped=="tolerance") { stopped="piece_limit"; }
+    Json.Set(report,"initial_volume",Json.FromF64(initial_volume)); Json.Set(report,"source_volume",Json.FromF64(source_volume));
+    Json.Set(report,"proxy_volume",Json.FromF64(total)); Json.Set(report,"clipped_volume",Json.FromF64(split_volume));
+    Json.Set(report,"relative_volume_error",Json.FromF64(relative)); Json.Set(report,"tolerance_met",Json.FromBool(met));
+    Json.Set(report,"stopped",Json.FromString(stopped)); Json.Set(report,"search_attempts",J.idx(attempts));
+    Json.Set(report,"search_work",Json.FromI64(work)); Json.Set(report,"hull_witnesses",witnesses);
+    return new ProxyRes {items:items,error:""};
+}
+
 pub fn generate(src:Core.Mesh,opt:json,reports:json) -> ProxyRes {
     return generate_at(src,opt,reports,0);
 }
@@ -374,6 +476,11 @@ pub fn generate_at(src:Core.Mesh,opt:json,reports:json,offset:int32) -> ProxyRes
     if (kind=="box") { items.Push(bounds(src).box()); }
     else if (kind=="sphere" || kind=="capsule") { items.Push(rounded(src,kind,report)); }
     else if (kind=="hull") { items.Push(hull(src)); }
+    else if (kind=="decompose_hulls") {
+        const sr=split_hulls(src,opt,report);
+        if (sr.error!="") { return sr; }
+        for p in sr.items { items.Push(p.clone()); }
+    }
     else {
         const sr=split(src,J.get_int(opt,"max_pieces",4),Json.AsF64(Json.Get(opt,"tolerance")),report);
         if (sr.error!="") { return sr; }
