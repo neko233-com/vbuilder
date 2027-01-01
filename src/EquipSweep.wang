@@ -1,0 +1,166 @@
+// Read-only final posed-part contact query. The existing CCD kernel owns
+// swept broadphase and exact linear-triangle narrowphase. Never interpolate
+// a socket/visibility/variant switch as if it were physical motion.
+import "AgentDoc.wang" as Doc;
+import "Core.wang" as Core;
+import "EditJson.wang" as J;
+import "EquipEvents.wang" as Equip;
+import "ClothTriCCD.wang" as Ccd;
+
+const SCHEMA:string = "vbuilder.equip-sweep/1";
+
+class SweepPartPair {
+    a:int32; b:int32; part_a:string; part_b:string;
+}
+fn refusal(code:string,reason:string) -> json {
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString(SCHEMA)); Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"passed",Json.FromBool(false)); Json.Set(out,"coverage_complete",Json.FromBool(false));
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"error",Json.FromString(reason));
+    return out;
+}
+pub fn usage(reason:string) -> json { return refusal("E_USAGE",reason); }
+
+fn select_id(ids:List<int32>,id:int32) -> int32 {
+    for k in 0..ids.Len() { if (ids.Get(k)==id) { return k; } }
+    return -1;
+}
+fn poses(d:Doc.Document,frame:int32,ids:List<int32>) -> List<Core.Mesh> {
+    const posed=Equip.posed(d,frame);
+    const result:List<Core.Mesh> = List.New();
+    const scale=Core.unit_scale(d.unit);
+    for k in 0..ids.Len() {
+        const p=posed.Get(ids.Get(k)); const m=Core.new_mesh(p.name);
+        // Detached indexed positions only; the CCD kernel uses metres.
+        for v in 0..p.vcount() {
+            const q=p.pt(v); m.add_vert(q.x*scale,q.y*scale,q.z*scale);
+        }
+        for f in 0..p.tcount() { m.add_tri(p.tris.Get(3*f),p.tris.Get(3*f+1),p.tris.Get(3*f+2)); }
+        result.Push(m);
+    }
+    return result;
+}
+fn state_changed(plan:Equip.Plan,part:string,first:int32,last:int32) -> bool {
+    for i in 0..plan.tracks.Len() {
+        const t=plan.tracks.Get(i);
+        if (t.part!=part) { continue; }
+        if (t.event_states.Get(t.state_at(first))!=t.event_states.Get(t.state_at(last))) { return true; }
+    }
+    return false;
+}
+fn costume_changed(a:json,b:json) -> bool {
+    return J.flag(a,"visible")!=J.flag(b,"visible") || J.text(a,"variant")!=J.text(b,"variant");
+}
+fn pair_row(pair:SweepPartPair,frame:int32) -> json {
+    const row=Json.Object();
+    Json.Set(row,"part_a",Json.FromString(pair.part_a)); Json.Set(row,"part_b",Json.FromString(pair.part_b));
+    Json.Set(row,"from",J.idx(frame)); Json.Set(row,"to",J.idx(frame+1));
+    return row;
+}
+
+pub fn scan(d:Doc.Document,rows:json,first:int32,last:int32,limit:int32) -> json {
+    if (!d.animated() || first<0 || last<=first || last>d.frames() || last-first>256) {
+        return usage("expected an animated project and 1..256 adjacent intervals with 0 <= from < to <= frames");
+    }
+    if (limit<1 || limit>2000000 || Json.Type(rows)!="array" || Json.Len(rows)<1 ||
+        Json.Len(rows)>64 || (last-first)*Json.Len(rows)>4096) {
+        return usage("expected 1..64 explicit part pairs, at most 4096 pair intervals and limit 1..2000000");
+    }
+    if (d.parts.Len()>4096 || !d.current()) { return refusal("E_INPUT","too many parts or project revision changed"); }
+    const plan=Equip.read(d);
+    if (plan.error!="") { return refusal("E_EVENTS",plan.error); }
+    const ids:List<int32> = List.New(); const pairs:List<SweepPartPair> = List.New();
+    const seen:List<string> = List.New();
+    for i in 0..Json.Len(rows) {
+        const row=J.row(rows,i);
+        if (Json.Type(row)!="array" || Json.Len(row)!=2 || Json.Type(J.row(row,0))!="string" ||
+            Json.Type(J.row(row,1))!="string") { return usage("expected [part_a,part_b]"); }
+        const a=Json.AsString(J.row(row,0)); const b=Json.AsString(J.row(row,1));
+        const ai=J.part_index(d.parts,a); const bi=J.part_index(d.parts,b);
+        if (ai<0 || bi<0 || ai==bi) { return usage("unknown or identical part pair"); }
+        var key=ToString(ai)+":"+ToString(bi);
+        if (bi<ai) { key=ToString(bi)+":"+ToString(ai); }
+        if (seen.Contains(key)) { return usage("duplicate part pair"); }
+        seen.Push(key);
+        if (!ids.Contains(ai)) { ids.Push(ai); }
+        if (!ids.Contains(bi)) { ids.Push(bi); }
+        pairs.Push(new SweepPartPair {a:select_id(ids,ai),b:select_id(ids,bi),part_a:a,part_b:b});
+    }
+    var size:int64=0;
+    for i in 0..d.parts.Len() {
+        const m=d.parts.Get(i); size+=m.vcount() as int64+m.tcount() as int64;
+        if (size>2000000) { return refusal("E_LIMIT","pose geometry limit exceeded"); }
+    }
+    if (size*((last-first+1) as int64)>16000000) { return refusal("E_LIMIT","pose sample work limit exceeded"); }
+    for k in 0..ids.Len() {
+        const m=d.parts.Get(ids.Get(k));
+        if (m.vcount()<3 || m.tcount()<1 || m.vcount()>100000 || m.tcount()>200000) {
+            return refusal("E_LIMIT","selected part exceeds CCD mesh bounds or has no triangles");
+        }
+    }
+
+    var prior=poses(d,first,ids);
+    const contacts=Json.Array(); const gaps=Json.Array(); const broadphase=Json.Array();
+    const backends:List<string> = List.New();
+    var tested:int64=0; var cpu_rows:int64=0;
+    var checked=0; var hidden=0; var discontinuous=0; var hits=0;
+    var earliest=1e300; var first_contact=Json.Object();
+    for f in first..last {
+        const next=poses(d,f+1,ids);
+        for k in 0..pairs.Len() {
+            const pair=pairs.Get(k);
+            const ca0=Equip.costume_at(d,pair.part_a,f); const ca1=Equip.costume_at(d,pair.part_a,f+1);
+            const cb0=Equip.costume_at(d,pair.part_b,f); const cb1=Equip.costume_at(d,pair.part_b,f+1);
+            // Integer-frame event tracks cannot make a part visible between
+            // two adjacent hidden endpoints.
+            if ((!J.flag(ca0,"visible") && !J.flag(ca1,"visible")) ||
+                (!J.flag(cb0,"visible") && !J.flag(cb1,"visible"))) { hidden+=1; continue; }
+            if (costume_changed(ca0,ca1) || costume_changed(cb0,cb1) ||
+                state_changed(plan,pair.part_a,f,f+1) || state_changed(plan,pair.part_b,f,f+1)) {
+                discontinuous+=1;
+                if (Json.Len(gaps)<256) {
+                    const gap=pair_row(pair,f); Json.Set(gap,"reason",Json.FromString("discrete equipment/costume state changed"));
+                    Json.Push(gaps,gap);
+                }
+                continue;
+            }
+            if (tested>=limit as int64) { return refusal("E_LIMIT","total triangle-pair limit exhausted"); }
+            const con=Ccd.detect_mode(prior.Get(pair.a),next.Get(pair.a),prior.Get(pair.b),next.Get(pair.b),
+                (limit as int64-tested) as int32,false);
+            if (con.error!="") {
+                var code="E_SWEEP"; if (con.error=="triangle-pair limit exceeded") { code="E_LIMIT"; }
+                return refusal(code,pair.part_a+"/"+pair.part_b+": "+con.error);
+            }
+            tested+=con.pairs_tested; checked+=1;
+            const backend=J.text(con.report,"broadphase");
+            if (backend!="" && !backends.Contains(backend)) { backends.Push(backend); Json.Push(broadphase,Json.FromString(backend)); }
+            cpu_rows+=J.get_int(con.report,"cpu_rows",0) as int64;
+            if (!con.hit) { continue; }
+            hits+=1;
+            const row=pair_row(pair,f); const at=(f as float64)+con.time;
+            Json.Set(row,"alpha",Json.FromF64(con.time)); Json.Set(row,"frame",Json.FromF64(at));
+            Json.Set(row,"seconds",Json.FromF64(d.time(f)+(d.time(f+1)-d.time(f))*con.time));
+            Json.Set(row,"face_a",J.idx(con.face_a)); Json.Set(row,"face_b",J.idx(con.face_b));
+            Json.Set(row,"point_m",J.xyz(con.point));
+            Json.Set(row,"broadphase",Json.FromString(backend));
+            if (Json.Len(contacts)<256) { Json.Push(contacts,row); }
+            if (at<earliest) { earliest=at; first_contact=row; }
+        }
+        prior=next;
+    }
+    if (!d.current()) { return refusal("E_INPUT","project revision changed during sweep"); }
+    const out=Json.Object();
+    Json.Set(out,"schema",Json.FromString(SCHEMA)); Json.Set(out,"ok",Json.FromBool(true));
+    Json.Set(out,"error",Json.FromString("")); Json.Set(out,"revision_sha256",Json.FromString(d.revision));
+    Json.Set(out,"method",Json.FromString("adjacent-frame linear posed vertices")); d.report_rate(out);
+    Json.Set(out,"from",J.idx(first)); Json.Set(out,"to",J.idx(last));
+    Json.Set(out,"pairs",J.idx(pairs.Len())); Json.Set(out,"pair_intervals_checked",J.idx(checked));
+    Json.Set(out,"hidden_pair_intervals",J.idx(hidden)); Json.Set(out,"discontinuous_pair_intervals",J.idx(discontinuous));
+    Json.Set(out,"coverage_complete",Json.FromBool(discontinuous==0));
+    Json.Set(out,"pairs_tested",Json.FromI64(tested)); Json.Set(out,"cpu_rows",Json.FromI64(cpu_rows));
+    Json.Set(out,"broadphase",broadphase); Json.Set(out,"contact_pair_intervals",J.idx(hits));
+    Json.Set(out,"contacts",contacts); Json.Set(out,"gaps",gaps);
+    Json.Set(out,"first_contact",first_contact);
+    Json.Set(out,"passed",Json.FromBool(hits==0 && discontinuous==0));
+    return out;
+}

@@ -1132,11 +1132,11 @@ Use `"fps":[24000,1001]` in `anim.create` for 23.976 fps. Agent key edits, marke
 
 `agent apply` accepts [`equip.garment`](equip-events.md#garment-meshes) with a single inline mesh and a full-part binding. Use `agent spec --json` to list binding methods.
 
-`vbuilder-cli equip timeline|anchors|eval|check|export FILE.vproject` evaluates
+`vbuilder-cli equip timeline|anchors|eval|check|sweep|export FILE.vproject` evaluates
 `vbuilder.equip-events/1` tracks stored on the project manifest. `timeline` lists contiguous
 state segments and switches; `anchors` lists canonical socket anchors; `eval` reports one
 frame's active state, costume, geometry counts and pose checksum; `check` scans posed part pairs across the take
-for triangle intersections and reports the worst frame and pair; `export` writes one verified,
+for triangle intersections and reports the worst frame and pair; `sweep --from N --to N --pairs JSON` checks between adjacent poses with bounded linear CCD, reports exact earliest contact and marks discrete state switches as coverage gaps; `export` writes one verified,
 revision-pinned segment GLB per state combination plus a `vbuilder.equip-delivery/1` manifest
 mapping frame ranges, active states, targets and owner bones. A change in visibility or
 variant starts a new segment even in projects with only costume tracks. See

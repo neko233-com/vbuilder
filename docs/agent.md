@@ -639,7 +639,7 @@ For rigid equipment already aligned to the skeleton in the bind pose, bind the p
  "edit":{"op":"skin.set","all":true,"weights":["right_hand",1]}}
 ```
 
-To switch sockets **during** playback (for example stow on the back at frame 0, draw in the right hand at frame 8, stow again at frame 18), author `equip.anchors` and `equip.events` in a normal transaction. Unlike a static weight layer, events evaluate per frame in desktop playback, headless viewport rendering and `equip check`, and `equip export` delivers one verified GLB per state segment plus the frame-range manifest. See [event-driven equipment sockets](equip-events.md).
+To switch sockets **during** playback (for example stow on the back at frame 0, draw in the right hand at frame 8, stow again at frame 18), author `equip.anchors` and `equip.events` in a normal transaction. Unlike a static weight layer, events evaluate per frame in desktop playback, headless viewport rendering and `equip check`; `equip sweep --from N --to N --pairs JSON` reports linear between-frame contact and explicitly refuses to certify discrete switch intervals; `equip export` delivers one verified GLB per state segment plus the frame-range manifest. See [event-driven equipment sockets](equip-events.md).
 
 Use [`equip.garment`](equip-events.md#garment-meshes) to add or replace a garment on a bound character. The same transaction can set costume events and check the result against the original project revision.
 

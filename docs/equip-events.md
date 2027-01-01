@@ -117,6 +117,7 @@ vbuilder-cli equip timeline FILE.vproject [--json]
 vbuilder-cli equip anchors  FILE.vproject [--json]
 vbuilder-cli equip eval     FILE.vproject --frame N [--part NAME] [--json]
 vbuilder-cli equip check    FILE.vproject [--step N] [--limit N] [--pairs a:b,... | --pairs JSON] [--json]
+vbuilder-cli equip sweep    FILE.vproject --from N --to N --pairs JSON [--limit N] [--json]
 vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
 ```
 
@@ -131,6 +132,7 @@ vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
   `--pairs` restricts the check to specific part pairs; AABB culling and a pair budget
   (`--limit`) keep it bounded. This is the garment/body and equipment penetration check during
   animation.
+- `sweep` checks final posed triangle pairs over each adjacent integer-frame interval in an explicit range. It reuses the linear triangle CCD kernel on endpoint vertices converted to metres and returns the first contact per part-pair interval, including face IDs, alpha, fractional frame, seconds and `point_m`. Require explicit JSON pairs (1..64), a 1..256 interval range, at most 4,096 pair intervals, and a shared 1..2,000,000 triangle-pair budget. The report bounds pose work and witnesses (256 each), records actual broadphase backends/CPU rows, and is read-only with revision checks. It never sweeps across a socket, visibility or costume variant switch: these intervals are reported as gaps, `coverage_complete:false`, `passed:false`. A part hidden at both adjacent endpoints is inactive. A completed query is `ok:true` (exit 0) even if contact or a gap makes `passed:false`; limits/invalid inputs refuse with exit 1 and no partial contacts. This is piecewise linear endpoint geometry, not continuous curved interpolation, response, or packed-export parity. Use `check` for discrete switch poses. Small triangle counts use CPU direct; large meshes use the existing GPU-preferred broadphase with reported fallback.
 - `export` writes one verified, revision-pinned segment GLB per distinct state combination
   (`PREFIX-segN.glb`), derived `.vproject` files where the rest alignment or rigid binding
   changed, and a `vbuilder.equip-delivery/1` manifest (`PREFIX.equip.json`) with exact
@@ -139,3 +141,16 @@ vbuilder-cli equip export   FILE.vproject --out PREFIX.glb [--step N] [--json]
   Every segment GLB is decoded and compared against posed vertices by `AgentBake` before
   publication. A single GLB holds one evaluated state; the engine switches attachment at the
   manifest's event frames.
+
+### Focused macOS arm64 witness (2027-01-01)
+
+Run against the built headless CLI:
+
+```powershell
+pwsh -NoProfile -File ./scripts/test-equip-sweep.ps1 -Binary ./build/bin/vbuilder-cli
+# Optional independent stock-only source query (native binary creates the synthetic fixture).
+pwsh -NoProfile -File ./scripts/test-equip-sweep.ps1 -Binary ./build/bin/vbuilder-cli -StockSourceWang (./scripts/resolve-wang.ps1)
+```
+
+Actual on official Wang 1.1.0 and the unchanged wang-gui v0.7.0 / `946c36be976a566874c49dea9a332193668d8904` lock: strict CLI ownership check 11,129 functions / 555 modules, zero diagnostics. Source CLI spec discovery passed. The native application built with its declared **CWANG=1**, plugins off (26,641,912 bytes, SHA-256 `9703ca5945f08fb31b7f991ac0fb289c41196d009d5c2e655823cc2b0a351b5b`).
+The ten native CLI checks passed: discrete control clear at every frame, a real crossing at alpha 0.4 / 0.016666666666666666 seconds, repeated pose clear, discrete visibility gap, continuously hidden pair, atomic total-budget refusal, reversed duplicate refusal, int32 overflow refusal, CLI spec discovery, and byte-identical read-only fixture. The crossing visited 144 triangle pairs, `cpu-direct`. Actual operation registry discovery reports effect `read` and required `file/from/to/pairs`. The separate **CWANG=0 source** query reproduced alpha 0.4 / 144 pairs and read-only fixture (2/2); fixture creation still used the native application. No full stock-native application, physical GPU, Windows, render, release or curved-path guarantee is claimed. The owned fixture is removed after the script.
