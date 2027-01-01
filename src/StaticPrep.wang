@@ -12,6 +12,8 @@ import "EditJson.wang" as J;
 import "MovieFile.wang" as Disk;
 import "AgentPublish.wang" as Writer;
 import Binary;
+import Utf8;
+import "MeshSnapshot.wang" as Snap;
 
 // Flat static GLBs expand one triangle into three 32-byte corners at
 // most. Four million triangles keep both the 512 MiB container and
@@ -126,13 +128,19 @@ fn options(doc:json) -> string {
     }
     if (Json.Has(doc,"collision")) {
         const opt=Json.Get(doc,"collision"); const kind=J.text(opt,"type");
-        if (kind=="decompose") {
+        if (kind=="decompose_hulls") {
+            const e=Json.Get(opt,"tolerance");
+            if (J.fields(doc,"collision")!="" || J.fields(opt,"type max_pieces tolerance")!="" ||
+                !J.integer(Json.Get(opt,"max_pieces"),1,8) || !J.number(e) || Json.AsF64(e)<0 || Json.AsF64(e)>1) {
+                return "decompose_hulls preview requires collision only, max_pieces 1..8 and tolerance 0..1";
+            }
+        } else if (kind=="decompose") {
             const e=Json.Get(opt,"tolerance");
             if (J.fields(opt,"type max_pieces tolerance")!="" || !J.integer(Json.Get(opt,"max_pieces"),1,16) ||
                 !J.number(e) || Json.AsF64(e)<0 || Json.AsF64(e)>1) { return "decompose requires max_pieces 1..16 and tolerance 0..1"; }
         } else {
             const supported=["box","sphere","capsule","hull"];
-            if (J.fields(opt,"type")!="" || !supported.Contains(kind)) { return "choose box, sphere, capsule, hull or decompose"; }
+            if (J.fields(opt,"type")!="" || !supported.Contains(kind)) { return "choose box, sphere, capsule, hull, decompose or preview-only decompose_hulls"; }
         }
     }
     if (Json.Has(doc,"batch")) {
@@ -236,7 +244,16 @@ fn capacity(count:int32,vertices:int32,faces:int32) -> string {
     return "";
 }
 
-fn load(path:string) -> LoadRes {
+// Preview uses the same bounded held bytes for hashing and decoding.
+fn preview_digest(data:bytes) -> string {
+    if (data.Len()<1 || data.Len()>1048576) { return ""; }
+    return Crypto.Sha256Hex(Snap.hex_bytes(data));
+}
+fn input_digest(path:string,hull_preview:bool) -> string {
+    if (hull_preview) { return preview_digest(Files.bounded_bytes(path,1,1048576)); }
+    return Disk.sha256(path);
+}
+fn load(path:string,hull_preview:bool) -> LoadRes {
     const parts:List<Core.Mesh> = List.New(); const report=Json.Object(); var scale=1.0;
     const ext=Files.ext_lower(path);
     if (ext!=".vbuilder" && ext!=".glb") { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a static .vbuilder script or .glb" }; }
@@ -244,12 +261,22 @@ fn load(path:string) -> LoadRes {
     if (!J.flag(stat,"ok") || J.flag(stat,"value.is_symlink") || !J.flag(stat,"value.is_file")) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a regular file" }; }
     const n=Json.AsI64(Json.Get(stat,"value.size"));
     var max_size=MAX_GLB; if (ext==".vbuilder") { max_size=MAX_SCRIPT; }
+    if (hull_preview) { max_size=1048576; }
     if (n<1 || n>max_size) {
         return new LoadRes { parts:parts, report:report, scale:scale, error:"expected 1.."+ToString(max_size)+" bytes for static "+ext+", got "+ToString(n) };
     }
-    const hash=Disk.sha256(path); if (hash.Len()!=64) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot fingerprint input" }; }
+    var held=Bytes.New(0); var hash="";
+    if (hull_preview) {
+        held=Files.bounded_bytes(path,1,max_size);
+        if (held.Len() as int64!=n) { return new LoadRes { parts:parts, report:report, scale:scale, error:"preview input changed or exceeds bounded extent" }; }
+        hash=preview_digest(held);
+    } else { hash=Disk.sha256(path); }
+    if (hash.Len()!=64) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot fingerprint input" }; }
     if (ext==".glb") {
-        const data=Files.bounded_bytes(path,32,MAX_GLB); const r=Audit.asset_profile(data,"static");
+        var data=Bytes.New(0);
+        if (hull_preview) { data=held; }
+        else { data=Files.bounded_bytes(path,32,MAX_GLB); }
+        const r=Audit.asset_profile(data,"static");
         if (r.errors.Len()>0) { return new LoadRes { parts:parts, report:report, scale:scale, error:r.errors.Get(0) }; }
         const err=capacity(r.primitives,r.vertices,r.triangles);
         if (err!="") { return new LoadRes { parts:parts, report:report, scale:scale, error:err }; }
@@ -262,9 +289,16 @@ fn load(path:string) -> LoadRes {
         for i in 0..decoded.parts.Len() { parts.Push(decoded.parts.Get(i).clone()); }
         Json.Set(report,"source_scene",decoded.source_scene);
     } else {
-        const text=Files.read_text_record(path);
-        if (!text.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot read script" }; }
-        const sc=Script.eval_script(text.data,false);
+        var text="";
+        if (hull_preview) {
+            if (!Utf8.valid(held)) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid UTF-8 preview script" }; }
+            text=held.AsString();
+        } else {
+            const record=Files.read_text_record(path);
+            if (!record.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot read script" }; }
+            text=record.data;
+        }
+        const sc=Script.eval_script(text,false);
         if (!sc.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid scene: "+sc.err }; }
         scale=Core.unit_scale(sc.unit);
         var faces=0; var verts=0;
@@ -299,7 +333,7 @@ fn load(path:string) -> LoadRes {
             if (Core.vLen(normal)<0.99) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot rebuild a normal for a degenerate face" }; }
         }
     }
-    if (Disk.sha256(path)!=hash) { return new LoadRes { parts:parts, report:report, scale:scale, error:"source changed during import" }; }
+    if (input_digest(path,hull_preview)!=hash) { return new LoadRes { parts:parts, report:report, scale:scale, error:"source changed during import" }; }
     Json.Set(report,"input_sha256",Json.FromString(hash)); Json.Set(report,"unit_scale",Json.FromF64(scale));
     Json.Set(report,"input_triangles",J.idx(count)); Json.Set(report,"input_batches",J.idx(parts.Len()));
     return new LoadRes { parts:parts, report:report, scale:scale, error:"" };
@@ -400,6 +434,33 @@ fn simplify(src:Core.Mesh,budget:int32,max_error:float64,regions:json,part:json,
     return reduced;
 }
 
+// Additional typed metrics for the read-only first hull decomposition profile.
+// Volumes are sums of the reported pieces, not a geometric union measurement.
+fn hull_preview_report(row:json,reports:json,settings:json,scale:float64) {
+    var source=0.0; var initial=0.0; var proxy=0.0; var clipped=0.0; var met=true;
+    var work:int64=0;
+    for i in 0..Json.Len(reports) {
+        const p=J.row(reports,i);
+        source+=Json.AsF64(Json.Get(p,"source_volume"));
+        initial+=Json.AsF64(Json.Get(p,"initial_volume"));
+        proxy+=Json.AsF64(Json.Get(p,"proxy_volume"));
+        clipped+=Json.AsF64(Json.Get(p,"clipped_volume"));
+        work+=Json.AsI64(Json.Get(p,"search_work"));
+        if (!J.flag(p,"tolerance_met")) { met=false; }
+    }
+    const unit3=scale*scale*scale;
+    Json.Set(row,"profile",Json.FromString("decompose_hulls"));
+    Json.Set(row,"preview_only",Json.FromBool(true)); Json.Set(row,"published",Json.FromBool(false));
+    Json.Set(row,"max_pieces_per_part",Json.Get(settings,"max_pieces"));
+    Json.Set(row,"requested_tolerance",Json.Get(settings,"tolerance"));
+    Json.Set(row,"all_tolerance_met",Json.FromBool(met)); Json.Set(row,"search_work",Json.FromI64(work));
+    const volumes=Json.Object();
+    Json.Set(volumes,"source_model3",Json.FromF64(source)); Json.Set(volumes,"initial_hull_model3",Json.FromF64(initial));
+    Json.Set(volumes,"final_hull_sum_model3",Json.FromF64(proxy)); Json.Set(volumes,"clipped_sum_model3",Json.FromF64(clipped));
+    Json.Set(volumes,"source_m3",Json.FromF64(source*unit3)); Json.Set(volumes,"initial_hull_m3",Json.FromF64(initial*unit3));
+    Json.Set(volumes,"final_hull_sum_m3",Json.FromF64(proxy*unit3)); Json.Set(volumes,"clipped_sum_m3",Json.FromF64(clipped*unit3));
+    Json.Set(row,"volumes",volumes);
+}
 fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
     const scale=Json.AsF64(Json.Get(out,"unit_scale")); const input=triangle_count(parts);
     const s_protect=selection(opt,"protect",parts); const s_keep=selection(opt,"batch.keep",parts);
@@ -413,6 +474,11 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
     if (Json.Type(lock_regions)=="array") { Json.Set(out,"protect_regions",lock_regions); }
     var size=0.0; if (Json.Has(opt,"batch")) { size=Json.AsF64(Json.Get(opt,"batch.cell_size")); }
     if (Json.Has(opt,"collision")) {
+        const collision=Json.Get(opt,"collision");
+        const hull_preview=J.text(collision,"type")=="decompose_hulls";
+        if (hull_preview && (dir!="" || parts.Len()>4 || input>512)) {
+            return "decompose_hulls requires read-only preview of at most 4 parts and 512 total triangles";
+        }
         const colliders:List<Core.Mesh> = List.New(); const reports=Json.Array(); const row=Json.Object();
         var faces=0; var vertices=0;
         for i in 0..parts.Len() {
@@ -428,6 +494,7 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
         }
         Json.Set(row,"proxies",reports);
         if (!emit(dir,"collision.glb",colliders,scale,row)) { return "cannot publish collision mesh"; }
+        if (hull_preview) { hull_preview_report(row,reports,collision,scale); }
         Json.Set(out,"collision",row);
     }
     if (size>0 || Json.Len(levels)>0) {
@@ -573,8 +640,10 @@ pub fn evaluate(args:List<string>) -> json {
         (target!="" && (dry || expected.Len()!=64))) { return failure("E_USAGE",usage); }
     const opt=Json.Parse(settings); const invalid=options(opt);
     if (invalid!="") { return failure("E_SETTINGS",invalid); }
+    const hull_preview=J.text(opt,"collision.type")=="decompose_hulls";
+    if (hull_preview && (target!="" || expected!="")) { return failure("E_SETTINGS","decompose_hulls is a read-only preview; no output or source token is accepted"); }
     const report=Json.Parse(r#"{"schema":"vbuilder.delivery.optimize/1","ok":true,"errors":[],"up":"Z","normals":"flat","space":"baked-world"}"#);
-    const loaded=load(path);
+    const loaded=load(path,hull_preview);
     if (loaded.error!="") { return failure("E_INPUT",loaded.error); }
     const parts=loaded.parts;
     const extra=loaded.report; const extra_keys=Json.Keys(extra);
@@ -582,6 +651,7 @@ pub fn evaluate(args:List<string>) -> json {
     const source=J.text(report,"input_sha256");
     const token=Crypto.Sha256("vbuilder.delivery.optimize/1:"+source+":"+Json.Stringify(opt));
     Json.Set(report,"settings",opt); Json.Set(report,"source_sha256",Json.FromString(token)); Json.Set(report,"dry_run",Json.FromBool(target==""));
+    if (hull_preview) { Json.Set(report,"preview_only",Json.FromBool(true)); }
     var stage="";
     if (target!="") {
         if (token!=expected) { return failure("E_CONFLICT","preview the current input and settings first"); }
@@ -595,7 +665,7 @@ pub fn evaluate(args:List<string>) -> json {
     }
     const error=prepare(parts,opt,stage,report);
     if (error!="") { return failure("E_OPTIMIZE",error); }
-    if (Disk.sha256(path)!=source) { return failure("E_CONFLICT","input changed during optimization"); }
+    if (input_digest(path,hull_preview)!=source) { return failure("E_CONFLICT","input changed during optimization"); }
     if (target!="") {
         const manifest=stage+"/optimization.json"; const body=Json.Pretty(report)+"\n";
         if (!Writer.write_new_bytes(manifest,body.AsBytes()) || Disk.sha256(manifest)!=Crypto.Sha256(body) ||
