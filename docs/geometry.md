@@ -122,3 +122,12 @@ vbuilder-cli geometry retopo build/draft.json --reference build/actor.vbuilder -
 - 草稿首次成功吸附时记录参考身份（`name`、`vertices`、`triangles`、`sha256 = SHA-256(MeshSnapshot.encode(ref, 1))`）；每个点按 ID 顺序记录 `vbuilder.retopo-correspondence/1` 对应行（参考面/三顶点、重心权重、参考位置/法向、原始偏差/偏移、最终有符号距离、对称投影与夹紧标记）。`save()` 将 `reference` 与 `correspondence` 写入 `vbuilder.retopo-draft/1`，`reopen()` 完整校验并在无对应元数据的旧草稿上保持兼容。`build_mesh(ref)` 在提供非空参考时校验参考指纹，不匹配返回 `reference mesh does not match draft correspondence`，成功结果的 `EmitResult.correspondence` / `correspondence_sha256` 携带同一元数据。
 - 写入 `NEW.vbuilder` 时仍生成并回读校验单部件 `retopo` 脚本（`mesh_snapshot` 哈希一致），同时附加惰性注释行 `#@retopo1 <correspondence_sha256> <hex(Json(Stringify(correspondence)))>`；`RetopoDraft.snapshot_correspondence(text)` 可提取并校验该记录。CLI 成功结果除既有字段外返回 `options`、`correspondence`、`correspondence_sha256`、`symmetry`（`correspondence.symmetry` 别名）与 `penetration`（`correspondence.limits` 别名）。参考缺失/选件错误/多部件未指定 `--part`、畸形草稿/对应关系、参考指纹不匹配等仍按原有 `E_READ`/`E_USAGE`/`E_INPUT`/`E_EXISTS` 规则失败。
 - 本扩展只做局部最近面有符号距离带与对称平面约束，不是全局连续碰撞/自相交求解，也不自动镜像另一侧拓扑；几何极限与字段详见 `docs/retopo-draft.md`。`tests/retopo_chain.test.wang`（4 个原生测试）覆盖高模球面吸附与对称四边面、穿透/外侧夹紧、对应元数据 save/reopen/build 与快照提取、CLI 标志及畸形/参考错误。
+
+
+## 诊断输入预检（定向 stock0 验收 · 2027-01-01）
+
+`Diagnostics.preflight(mesh)` 是纯 Wang 数据层的输入预检，返回空字符串表示可以执行原有焊接拓扑诊断；非空字符串具体说明坐标数组长度不一致、三角形索引数组不完整、非有限坐标、焊接量化超出 int64 可表示范围或索引越界。检查先于顶点访问、焊接量化转换及几何计算；不修改网格。接受的有效输入仍按原来的焊接精度、拓扑与几何公式计算。
+
+`Diagnostics.diagnose(mesh).input_error` 非空时，几何统计尚未计算；此时 `finite=false` 表示输入未通过诊断预检，而不是断言每个坐标都是非有限值，`watertight=false` 也不是开放曲面的结论。不得把未计算的零值当作面积、体积或边数结果。命名拓扑 profile 直接返回失败和该输入原因，不进入后续面审计；警告汇总记录 `W_MESH_INPUT`，不把无效输入当作一个开放网格或参与相邻部件间隙计算。单独调用旧有低层 `audit_faces`、`closed_components`、`mesh_hash` 或 Core 统计仍须由调用者确保输入有效；此项不是整套 CLI、导入发布或所有调用路径的异常安全保证。
+
+实际证据：官方 Wang 1.1.0、macOS arm64、`CWANG=0`，直接测试模块 `tests/diagnostics_input.test.wang`（不经 AgentPublish）。所有权严格检查 87 函数 / 3 模块 / 0 诊断；新增 4 例在 Source、WBC、native 各 4/4 通过，共 12/12，无 unsupported，四次命令 stderr 均空，独立临时目录已清理。小四面体验证 4 顶点、4 面、6 边、1 连通分量及解析面积/体积；合成 NaN、正负无穷、有限超范围、数组长度/尾索引/越界、输入警告等均按预期拒绝。未重跑旧套件；未验证整套原生 CLI、Agent 工程发布、GPU、Windows 或其他平台。
