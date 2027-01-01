@@ -9,6 +9,8 @@ import "SurfaceMap.wang" as Surface;
 import "SelfCollision.wang" as Collision;
 import "SeamAlignment.wang" as Alignment;
 import "Bvh.wang" as Bvh;
+import "Rig.wang" as R;
+import "SkinRebind.wang" as Rebind;
 
 fn lengths(m:V.Mesh,ids:List<int32>,reverse:bool) -> List<float64> {
     const out:List<float64> = List.New(); const edges=Ix.index(m);
@@ -58,6 +60,12 @@ fn closest_on_triangle(p:V.V3,a:V.V3,b:V.V3,c:V.V3) -> V.V3 {
     return V.vAdd(a,V.vAdd(V.vMul(ab,vv),V.vMul(ac,ww)));
 }
 
+class PatternTrace {
+    enabled:bool; vertices:List<int32>; faces:List<int32>; error:string;
+}
+fn pattern_trace(enabled:bool) -> PatternTrace {
+    return new PatternTrace {enabled:enabled,vertices:List.New(),faces:List.New(),error:""};
+}
 pub class Panel {
     mesh:V.Mesh; detail:json; error:string;
 
@@ -118,25 +126,33 @@ pub class Panel {
     }
 
     fn pattern_candidate(src:V.Mesh,op:json) -> string {
-        const s=Sel.indices(Json.Get(op,"faces"),src.tcount()); if (s.error!="") { return s.error; }
-        if (!J.number(Json.Get(op,"offset"))) { return "expected offset"; }
+        const trace=self.pattern_candidate_traced(src,op,false);
+        return trace.error.AsBytes().AsString();
+    }
+
+    fn pattern_candidate_traced(src:V.Mesh,op:json,enabled:bool) -> PatternTrace {
+        const trace=pattern_trace(enabled);
+        const s=Sel.indices(Json.Get(op,"faces"),src.tcount()); if (s.error!="") { trace.error=s.error;return trace; }
+        if (!J.number(Json.Get(op,"offset"))) { trace.error="expected offset";return trace; }
         const offset=Json.AsF64(Json.Get(op,"offset")); const normals=Surface.normals(src);
         self.mesh.copy_material_from(src);
         const ids:Map<int32,int32> = Map.New();
         for f in 0..src.tcount() {
             if (!s.active.Get(f)) { continue; }
+            if (trace.enabled) { trace.faces.Push(f); }
             for k in 0..3 {
                 const c=f*3+k; const a=src.tris.Get(c);
                 if (!ids.Has(a)) {
-                    if (offset!=0 && V.vLen(normals.Get(a))<0.5) { return "pattern needs valid source normals"; }
+                    if (offset!=0 && V.vLen(normals.Get(a))<0.5) { trace.error="pattern needs valid source normals";return trace; }
                     const p=V.vAdd(src.pt(a),V.vMul(normals.Get(a),offset));
                     ids.Set(a,self.mesh.add_vert(p.x,p.y,p.z));
+                    if (trace.enabled) { trace.vertices.Push(a); }
                 }
                 self.mesh.tris.Push(ids.Get(a));
                 if (src.has_uv) { self.mesh.add_corner_uv(src.uvu.Get(c),src.uvv.Get(c)); }
             }
         }
-        return "";
+        return trace;
     }
 
     fn sew(a:V.Mesh,b:V.Mesh,op:json) -> string {
@@ -724,6 +740,82 @@ pub fn mark_intersections_frames(g:Garment,d:Doc.Document,frames:List<int32>,lim
     Json.Set(out,"first_collision_frame",J.idx(first));Json.Set(out,"worst_frame",J.idx(worst));
     Json.Set(out,"worst_hits",J.idx(worst_hits));
     return out;
+}
+
+// Read-only exact topology subset with source-to-output row provenance.
+// We reuse the same pattern candidate loop and the same validated skin rebind
+// (identity maps, no spatial transfer). Morphs, animation and documents are
+// deliberately not copied; the result is two detached data objects.
+pub class BoundPattern {
+    mesh:V.Mesh; skin:R.Skin; source_vertices:List<int32>; source_faces:List<int32>;
+    morph_transferred:bool; error:string;
+}
+fn bound_pattern_error(msg:string) -> BoundPattern {
+    return new BoundPattern {mesh:V.new_mesh(""),skin:R.skin(""),source_vertices:List.New(),source_faces:List.New(),
+        morph_transferred:false,error:msg};
+}
+pub fn extract_bound_pattern(src:V.Mesh,rig:R.Rig,target:string,faces:List<int32>,offset:float64) -> BoundPattern {
+    if (!J.label(src.name) || !J.label(target) || src.name==target || src.name.Len()>128 || target.Len()>128 ||
+        src.vcount()<1 || src.vcount()>65536 || src.tris.Len()>393216 || src.tcount()<1 ||
+        faces.Len()<1 || faces.Len()>src.tcount() || rig.count()<1 || rig.count()>4096 || rig.skins.Len()>4096 ||
+        !(offset==offset) || Math.Abs(offset)>1000000) { return bound_pattern_error("invalid bound pattern extent"); }
+    if (!sampled_mesh_valid(src)) { return bound_pattern_error("invalid bound pattern source geometry"); }
+    if ((src.has_uv && (src.uvu.Len()!=src.tris.Len() || src.uvv.Len()!=src.tris.Len())) ||
+        (!src.has_uv && (src.uvu.Len()!=0 || src.uvv.Len()!=0))) {
+        return bound_pattern_error("invalid bound pattern UV extent");
+    }
+    if (src.has_uv) {
+        for i in 0..src.uvu.Len() {
+            const u=src.uvu.Get(i);const v=src.uvv.Get(i);
+            if (!(u==u) || !(v==v) || Math.Abs(u)>1000000 || Math.Abs(v)>1000000) {
+                return bound_pattern_error("invalid bound pattern UV values");
+            }
+        }
+    }
+    // Every source face is used by the existing area-weighted normals.
+    const projection=Bvh.closest();
+    for f in 0..src.tcount() {
+        if (!projection.face(src,f,src.pt(src.tris.Get(3*f)))) { return bound_pattern_error("invalid bound pattern triangle"); }
+    }
+    const selected:Map<int32,bool> = Map.New();const q=Json.Object();const rows=Json.Array();
+    for i in 0..faces.Len() {
+        const f=faces.Get(i);
+        if (f<0 || f>=src.tcount() || selected.Has(f)) { return bound_pattern_error("invalid bound pattern face selection"); }
+        selected.Set(f,true);Json.Push(rows,J.idx(f));
+    }
+    Json.Set(q,"faces",rows);Json.Set(q,"offset",Json.FromF64(offset));
+    var found=0;
+    for i in 0..rig.skins.Len() {
+        const s=rig.skins.Get(i);
+        if (s.part==target) { return bound_pattern_error("bound pattern target skin already exists"); }
+        if (s.part==src.name) {
+            found+=1;
+            if (s.weights.Len()!=src.vcount() || s.locks.Len()!=src.vcount()) { return bound_pattern_error("invalid bound pattern source skin extent"); }
+        }
+    }
+    if (found!=1) { return bound_pattern_error("expected one bound pattern source skin"); }
+    const vertex_identity:List<int32> = List.New();const joint_identity:List<int32> = List.New();
+    for i in 0..src.vcount() { vertex_identity.Push(i); }
+    for i in 0..rig.count() { joint_identity.Push(i); }
+    const checked=Rebind.rebind(rig,rig,src.name,target,vertex_identity,joint_identity);
+    if (checked.error!="") { return bound_pattern_error(checked.error); }
+    const panel=new Panel {mesh:V.new_mesh(""),detail:Json.Object(),error:""};
+    const trace=panel.pattern_candidate_traced(src,q,true);
+    if (trace.error!="") { return bound_pattern_error(trace.error); }
+    if (panel.mesh.vcount()!=trace.vertices.Len() || panel.mesh.tcount()!=trace.faces.Len() ||
+        panel.mesh.tcount()!=faces.Len() || !sampled_mesh_valid(panel.mesh)) {
+        return bound_pattern_error("invalid bound pattern candidate");
+    }
+    const out=R.skin(target);out.mush.copy(checked.skin.mush);
+    const vertex_map:List<int32> = List.New();const face_map:List<int32> = List.New();
+    for i in 0..trace.vertices.Len() {
+        const j=trace.vertices.Get(i);
+        out.append(checked.skin.weights.Get(j),checked.skin.locks.Get(j));
+        vertex_map.Push(j);
+    }
+    for i in 0..trace.faces.Len() { face_map.Push(trace.faces.Get(i)); }
+    const mesh=panel.mesh.clone();mesh.name=target;
+    return new BoundPattern {mesh:mesh,skin:out,source_vertices:vertex_map,source_faces:face_map,morph_transferred:false,error:""};
 }
 
 pub fn make(d:Doc.Document,op:json) -> Panel {
