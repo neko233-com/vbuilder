@@ -13,6 +13,15 @@ import "MovieFile.wang" as Disk;
 import "AgentPublish.wang" as Writer;
 import Binary;
 
+// Flat static GLBs expand one triangle into three 32-byte corners at
+// most. Four million triangles keep both the 512 MiB container and
+// 128 Mi component audit limits within reach, even with UVs.
+const MAX_PARTS:int32=10000;
+const MAX_FACES:int32=4000000;
+const MAX_VERTICES:int32=12000000;
+const MAX_SCRIPT:int32=134217728;
+const MAX_GLB:int32=536870912;
+
 fn failure(code:string,reason:string) -> json {
     const out=Json.Parse(r#"{"schema":"vbuilder.delivery.optimize/1","ok":false}"#);
     const errors=Json.Array(); Json.Push(errors,Json.FromString(reason));
@@ -54,7 +63,7 @@ fn protect_regions_error(rows:json) -> string {
         } else { return "protect_regions"+J.at(i)+": expected center/radius or min/max"; }
         if (Json.Has(row,"parts")) {
             const parts=Json.Get(row,"parts");
-            if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>256) {
+            if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>MAX_PARTS) {
                 return "protect_regions"+J.at(i)+": parts must be a nonempty string array";
             }
             const seen:Map<string,bool> = Map.New();
@@ -91,7 +100,7 @@ fn options(doc:json) -> string {
     if (Json.Has(doc,"lod")) {
         const rows=Json.Get(doc,"lod");
         if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>6) { return "expected 1..6 LODs"; }
-        var prior=100001; var have_prior=false; var distance=0.0;
+        var prior=MAX_FACES+1; var distance=0.0;
         for i in 0..Json.Len(rows) {
             const row=J.row(rows,i); const at=Json.Get(row,"distance_m");
             const bad=J.fields(row,"triangles distance_m screen_error_px");
@@ -104,7 +113,7 @@ fn options(doc:json) -> string {
             if (has_tri) {
                 const n=J.get_int(row,"triangles",-1);
                 if (n<1 || n>=prior) { return "decrease triangle budgets and increase positive LOD distances"; }
-                prior=n; have_prior=true;
+                prior=n;
             }
             if (has_err) {
                 const e=Json.Get(row,"screen_error_px");
@@ -134,18 +143,20 @@ fn options(doc:json) -> string {
 }
 
 class SelectionRes {
-    ok:bool; names:List<string>;
+    ok:bool; names:Map<string,bool>;
 }
 
 fn selection(doc:json,key:string,parts:List<Core.Mesh>) -> SelectionRes {
-    const names:List<string> = List.New();
+    const names:Map<string,bool> = Map.New();
     if (!Json.Has(doc,key)) { return new SelectionRes { ok:true, names:names }; }
     const rows=Json.Get(doc,key);
     if (Json.Type(rows)!="array" || Json.Len(rows)>parts.Len()) { return new SelectionRes { ok:false, names:names }; }
+    const available:Map<string,bool> = Map.New();
+    for i in 0..parts.Len() { available.Set(parts.Get(i).name,true); }
     for i in 0..Json.Len(rows) {
         const name=J.text(rows,J.at(i));
-        if (names.Contains(name) || J.part_index(parts,name)<0) { return new SelectionRes { ok:false, names:names }; }
-        names.Push(name);
+        if (names.Has(name) || !available.Has(name)) { return new SelectionRes { ok:false, names:names }; }
+        names.Set(name,true);
     }
     return new SelectionRes { ok:true, names:names };
 }
@@ -163,12 +174,14 @@ fn regions(opt:json) -> json {
 fn regions_error(opt:json,parts:List<Core.Mesh>) -> string {
     if (!Json.Has(opt,"protect_regions")) { return ""; }
     const rows=Json.Get(opt,"protect_regions");
+    const available:Map<string,bool> = Map.New();
+    for i in 0..parts.Len() { available.Set(parts.Get(i).name,true); }
     for i in 0..Json.Len(rows) {
         const row=J.row(rows,i);
         if (!Json.Has(row,"parts")) { continue; }
         const names=Json.Get(row,"parts");
         for k in 0..Json.Len(names) {
-            if (J.part_index(parts,J.text(names,J.at(k)))<0) { return "protect_regions"+J.at(i)+": unknown part"; }
+            if (!available.Has(J.text(names,J.at(k)))) { return "protect_regions"+J.at(i)+": unknown part"; }
         }
     }
     return "";
@@ -185,7 +198,7 @@ fn subset(data:bytes) -> bool {
     const doc=Json.Parse(data.Slice(20,20+n).AsString());
     if (Json.Has(doc,"cameras") ||
         Json.Len(Json.Get(doc,"images"))!=0 || Json.Len(Json.Get(doc,"scenes"))!=1 ||
-        Json.Len(Json.Get(doc,"nodes"))>1024) { return false; }
+        Json.Len(Json.Get(doc,"nodes"))>65536) { return false; }
     if (!Pm.gltf_static_ok(Json.Get(doc,"materials"),Json.Get(doc,"extensionsUsed"))) { return false; }
     if (Json.Has(doc,"extensionsRequired")) {
         const req=Json.Get(doc,"extensionsRequired");
@@ -216,6 +229,13 @@ class LoadRes {
     parts:List<Core.Mesh>; report:json; scale:float64; error:string;
 }
 
+fn capacity(count:int32,vertices:int32,faces:int32) -> string {
+    if (count>MAX_PARTS) { return "static part limit "+ToString(MAX_PARTS)+", got "+ToString(count); }
+    if (faces>MAX_FACES) { return "static triangle limit "+ToString(MAX_FACES)+", got "+ToString(faces); }
+    if (vertices>MAX_VERTICES) { return "static vertex limit "+ToString(MAX_VERTICES)+", got "+ToString(vertices); }
+    return "";
+}
+
 fn load(path:string) -> LoadRes {
     const parts:List<Core.Mesh> = List.New(); const report=Json.Object(); var scale=1.0;
     const ext=Files.ext_lower(path);
@@ -223,12 +243,17 @@ fn load(path:string) -> LoadRes {
     const stat=Sys.FsStat(Files.to_fs_path(path),false); Files.restore_cwd_root();
     if (!J.flag(stat,"ok") || J.flag(stat,"value.is_symlink") || !J.flag(stat,"value.is_file")) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a regular file" }; }
     const n=Json.AsI64(Json.Get(stat,"value.size"));
-    if (n<1 || n>33554432 || (ext==".vbuilder" && n>1048576)) { return new LoadRes { parts:parts, report:report, scale:scale, error:"input exceeds the static tool limit" }; }
+    var max_size=MAX_GLB; if (ext==".vbuilder") { max_size=MAX_SCRIPT; }
+    if (n<1 || n>max_size) {
+        return new LoadRes { parts:parts, report:report, scale:scale, error:"expected 1.."+ToString(max_size)+" bytes for static "+ext+", got "+ToString(n) };
+    }
     const hash=Disk.sha256(path); if (hash.Len()!=64) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot fingerprint input" }; }
     if (ext==".glb") {
-        const data=Files.read_bytes(path); const r=Audit.asset_profile(data,"static");
+        const data=Files.bounded_bytes(path,32,MAX_GLB); const r=Audit.asset_profile(data,"static");
         if (r.errors.Len()>0) { return new LoadRes { parts:parts, report:report, scale:scale, error:r.errors.Get(0) }; }
-        if (r.textures!=0 || r.max_targets!=0 || r.vertices>300000 || r.triangles>100000 || r.primitives>256 || !subset(data)) {
+        const err=capacity(r.primitives,r.vertices,r.triangles);
+        if (err!="") { return new LoadRes { parts:parts, report:report, scale:scale, error:err }; }
+        if (r.textures!=0 || r.max_targets!=0 || !subset(data)) {
             return new LoadRes { parts:parts, report:report, scale:scale, error:"use a static GLB with PBR factors or supported PBR extensions, one UV set and no skin, shapes or textures" };
         }
         const decoded=Fmt.parse_glb(data);
@@ -242,22 +267,36 @@ fn load(path:string) -> LoadRes {
         const sc=Script.eval_script(text.data,false);
         if (!sc.ok) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid scene: "+sc.err }; }
         scale=Core.unit_scale(sc.unit);
-        for i in 0..sc.parts.Len() { parts.Push(sc.parts.Get(i).clone()); }
+        var faces=0; var verts=0;
+        for i in 0..sc.parts.Len() {
+            const item=sc.parts.Get(i);
+            faces+=item.tcount(); verts+=item.vcount();
+            const issue=capacity(sc.parts.Len(),verts,faces);
+            if (issue!="") { return new LoadRes { parts:parts, report:report, scale:scale, error:issue }; }
+            parts.Push(item.clone());
+        }
     }
-    if (parts.Len()>256 || J.distinct(parts)!="" || scale<0.000001 || scale>1000000) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected 1..256 uniquely named parts at a supported unit scale" }; }
-    var count=0;
+    if (parts.Len()==0 || scale<0.000001 || scale>1000000) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected uniquely named parts at a supported unit scale" }; }
+    const names:Map<string,bool> = Map.New();
+    var count=0; var vertices=0;
     for i in 0..parts.Len() {
         const p=parts.Get(i);
-        if (p.tcount()==0 || p.tcount()>100000-count || !J.label(p.mat_name) ||
-            (p.has_uv && (p.uvu.Len()!=p.tris.Len() || p.uvv.Len()!=p.tris.Len()))) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid or oversized primitive" }; }
-        count+=p.tcount();
+        count+=p.tcount(); vertices+=p.vcount();
+        const issue=capacity(parts.Len(),vertices,count);
+        if (issue!="") { return new LoadRes { parts:parts, report:report, scale:scale, error:issue }; }
+        if (!J.label(p.name) || names.Has(p.name)) { return new LoadRes { parts:parts, report:report, scale:scale, error:"expected a unique, named part: "+p.name }; }
+        names.Set(p.name,true);
+        if (p.tcount()==0 || !J.label(p.mat_name) ||
+            (p.has_uv && (p.uvu.Len()!=p.tris.Len() || p.uvv.Len()!=p.tris.Len()))) { return new LoadRes { parts:parts, report:report, scale:scale, error:"invalid primitive: "+p.name }; }
         for v in 0..p.vcount() {
             const q=p.pt(v);
             if (!Audit.valid_number(q.x) || !Audit.valid_number(q.y) || !Audit.valid_number(q.z) ||
                 Math.Abs(q.x)>1e9 || Math.Abs(q.y)>1e9 || Math.Abs(q.z)>1e9) { return new LoadRes { parts:parts, report:report, scale:scale, error:"vertex out of range" }; }
         }
+        const normal=Core.v3(0,0,0);
         for tt in 0..p.tcount() {
-            if (Core.vLen(p.fnormal(tt))<0.99) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot rebuild a normal for a degenerate face" }; }
+            p.fnormal_into(tt,normal);
+            if (Core.vLen(normal)<0.99) { return new LoadRes { parts:parts, report:report, scale:scale, error:"cannot rebuild a normal for a degenerate face" }; }
         }
     }
     if (Disk.sha256(path)!=hash) { return new LoadRes { parts:parts, report:report, scale:scale, error:"source changed during import" }; }
@@ -282,29 +321,41 @@ fn cell(p:Core.Mesh,size:float64) -> string {
     return ToString(Math.Floor(q.x/size))+","+ToString(Math.Floor(q.y/size))+","+ToString(Math.Floor(q.z/size));
 }
 
-fn group(parts:List<Core.Mesh>,size:float64,keep:List<string>,ranges:json) -> List<Core.Mesh> {
-    const out:List<Core.Mesh> = List.New(); const cells:List<string> = List.New();
+fn add_range(ranges:json,src:Core.Mesh,i:int32,batch:string,first:int32,key:string) {
+    const row=Json.Object();
+    Json.Set(row,"source_index",J.idx(i)); Json.Set(row,"source",Json.FromString(src.name));
+    Json.Set(row,"batch",Json.FromString(batch)); Json.Set(row,"material",Json.FromString(src.mat_name));
+    Json.Set(row,"first_triangle",J.idx(first)); Json.Set(row,"triangles",J.idx(src.tcount()));
+    Json.Set(row,"uv",Json.FromBool(src.has_uv)); Json.Set(row,"cell",Json.FromString(key)); Json.Push(ranges,row);
+}
+
+fn group(parts:List<Core.Mesh>,size:float64,keep:Map<string,bool>,ranges:json) -> List<Core.Mesh> {
+    const out:List<Core.Mesh> = List.New();
+    const names:Map<string,bool> = Map.New(); const heads:Map<string,int32> = Map.New();
+    const links:List<int32> = List.New();
+    for i in 0..parts.Len() { names.Set(parts.Get(i).name,true); }
     for i in 0..parts.Len() {
-        const src=parts.Get(i); var id=-1; var key="";
-        if (size>0 && !keep.Contains(src.name)) {
+        const src=parts.Get(i); var id=-1; var key=""; var bucket=""; var head=-1;
+        if (!keep.Has(src.name)) {
             key=cell(src,size);
-            for k in 0..out.Len() {
-                if (cells.Get(k)==key && same(out.Get(k),src)) { id=k; break; }
-            }
+            // Narrow the search without treating formatted values as equal.
+            bucket=key+"|"+ToString(src.has_uv)+"|"+ToString(src.r+0.0)+"|"+ToString(src.g+0.0)+"|"+
+                   ToString(src.b+0.0)+"|"+ToString(src.metallic+0.0)+"|"+ToString(src.roughness+0.0)+"|"+src.mat_name+"|"+src.pbr;
+            if (heads.Has(bucket)) { head=heads.Get(bucket); }
+            id=head;
+            while (id>=0 && !same(out.Get(id),src)) { id=links.Get(id); }
         }
         if (id<0) {
             id=out.Len(); var name=src.name;
             if (key!="") {
                 name="batch_"+ToString(i+1);
-                while (J.part_index(parts,name)>=0) { name+="_"; }
+                while (names.Has(name)) { name+="_"; }
+                heads.Set(bucket,id);
             }
-            const dst=Core.new_mesh(name); dst.copy_material_from(src); out.Push(dst); cells.Push(key);
+            const dst=Core.new_mesh(name); dst.copy_material_from(src); out.Push(dst); links.Push(head);
         }
-        const batch=out.Get(id); const row=Json.Object();
-        Json.Set(row,"source_index",J.idx(i)); Json.Set(row,"source",Json.FromString(src.name));
-        Json.Set(row,"batch",Json.FromString(batch.name)); Json.Set(row,"material",Json.FromString(src.mat_name));
-        Json.Set(row,"first_triangle",J.idx(batch.tcount())); Json.Set(row,"triangles",J.idx(src.tcount()));
-        Json.Set(row,"uv",Json.FromBool(src.has_uv)); Json.Set(row,"cell",Json.FromString(key)); Json.Push(ranges,row);
+        const batch=out.Get(id);
+        add_range(ranges,src,i,batch.name,batch.tcount(),key);
         batch.append(src);
         if (src.has_uv) { for c in 0..src.tris.Len() { batch.add_corner_uv(src.uvu.Get(c),src.uvv.Get(c)); } }
     }
@@ -324,15 +375,29 @@ fn emit(dir:string,name:string,parts:List<Core.Mesh>,scale:float64,row:json) -> 
     if (dir=="") { return true; }
     const path=dir+"/"+name;
     if (Files.exists(path) || !Fmt.write_glb(parts,path,scale)) { return false; }
-    const r=Audit.asset_profile(Files.read_bytes(path),"static");
+    const r=Audit.asset_profile(Files.bounded_bytes(path,32,MAX_GLB),"static");
     if (r.errors.Len()!=0 || r.triangles!=count || r.primitives!=parts.Len()) { return false; }
     const hash=Disk.sha256(path); if (hash.Len()!=64) { return false; }
     Json.Set(row,"sha256",Json.FromString(hash)); return true;
 }
 
-fn render_level(dir:string,name:string,parts:List<Core.Mesh>,size:float64,keep:List<string>,scale:float64,row:json) -> bool {
-    const ranges=Json.Array(); const batches=group(parts,size,keep,ranges);
+fn render_level(dir:string,name:string,parts:List<Core.Mesh>,size:float64,keep:Map<string,bool>,scale:float64,row:json) -> bool {
+    const ranges=Json.Array();
+    if (size<=0) {
+        for i in 0..parts.Len() { add_range(ranges,parts.Get(i),i,parts.Get(i).name,0,""); }
+        Json.Set(row,"ranges",ranges); return emit(dir,name,parts,scale,row);
+    }
+    const batches=group(parts,size,keep,ranges);
     Json.Set(row,"ranges",ranges); return emit(dir,name,batches,scale,row);
+}
+
+fn simplify(src:Core.Mesh,budget:int32,max_error:float64,regions:json,part:json,
+            scale:float64,focal:float64,distance:float64) -> Core.Mesh {
+    const reduced=Lod.reduce_budget(src,budget,max_error,regions,part);
+    const err_m=Json.AsF64(Json.Get(part,"displacement_bound"))*scale;
+    Json.Set(part,"error_m",Json.FromF64(err_m)); Json.Set(part,"screen_error_px",Json.FromF64(err_m*focal/distance));
+    Json.Set(part,"face_target",Json.FromBool(budget>0));
+    return reduced;
 }
 
 fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
@@ -349,11 +414,17 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
     var size=0.0; if (Json.Has(opt,"batch")) { size=Json.AsF64(Json.Get(opt,"batch.cell_size")); }
     if (Json.Has(opt,"collision")) {
         const colliders:List<Core.Mesh> = List.New(); const reports=Json.Array(); const row=Json.Object();
+        var faces=0; var vertices=0;
         for i in 0..parts.Len() {
-            const pr=Proxies.generate(parts.Get(i),Json.Get(opt,"collision"),reports);
+            const pr=Proxies.generate_at(parts.Get(i),Json.Get(opt,"collision"),reports,colliders.Len());
             if (pr.error!="") { return pr.error+": "+parts.Get(i).name; }
-            for k in 0..pr.items.Len() { colliders.Push(pr.items.Get(k).clone()); }
-            if (colliders.Len()>512 || triangle_count(colliders)>150000) { return "collision output limit exceeded"; }
+            for k in 0..pr.items.Len() {
+                const p=pr.items.Get(k);
+                faces+=p.tcount(); vertices+=p.vcount();
+                const issue=capacity(colliders.Len()+1,vertices,faces);
+                if (issue!="") { return "collision output: "+issue; }
+                colliders.Push(p.clone());
+            }
         }
         Json.Set(row,"proxies",reports);
         if (!emit(dir,"collision.glb",colliders,scale,row)) { return "cannot publish collision mesh"; }
@@ -364,11 +435,12 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
         if (!render_level(dir,"render.glb",parts,size,keep,scale,main)) { return "cannot publish render mesh"; }
         Json.Set(out,"render",main);
     }
+    if (Json.Len(levels)==0) { Json.Set(out,"lod",rows); return ""; }
     var current:List<Core.Mesh> = List.New();
     var locked=0;
     for i in 0..parts.Len() {
         const m=parts.Get(i); current.Push(m.clone());
-        if (protect.Contains(m.name)) { locked+=m.tcount(); }
+        if (protect.Has(m.name)) { locked+=m.tcount(); }
     }
     var prev_triangles=input; var prev_vbytes:int64=0;
     for l in 0..Json.Len(levels) {
@@ -380,11 +452,15 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
         if (has_err) { max_error_model=(screen_limit*distance/focal)/scale; }
         const row=Json.Object(); const detail=Json.Array(); const before=triangle_count(current);
         const next:List<Core.Mesh> = List.New();
+        // Allocate against the remaining geometry. A locked edge in an
+        // earlier part can leave work for later parts, and vice versa.
+        var remaining=before-locked; var allowance=target-locked;
+        var spare=0; const flexible:List<bool> = List.New();
         for k in 0..current.Len() {
             const m=current.Get(k); const part=Json.Object();
             Json.Set(part,"name",Json.FromString(m.name)); Json.Set(part,"previous_triangles",J.idx(m.tcount()));
-            if (protect.Contains(m.name)) {
-                next.Push(m.clone()); Json.Set(part,"protected",Json.FromBool(true)); Json.Set(part,"triangles",J.idx(m.tcount()));
+            if (protect.Has(m.name)) {
+                flexible.Push(false); next.Push(m.clone()); Json.Set(part,"protected",Json.FromBool(true)); Json.Set(part,"triangles",J.idx(m.tcount()));
                 Json.Set(part,"locked_vertices",J.idx(0)); Json.Set(part,"collapses",J.idx(0));
                 Json.Set(part,"displacement_bound",Json.FromF64(0)); Json.Set(part,"seam_locked_vertices",J.idx(0));
                 Json.Set(part,"region_locked_vertices",J.idx(0)); Json.Set(part,"error_m",Json.FromF64(0));
@@ -392,18 +468,40 @@ fn prepare(parts:List<Core.Mesh>,opt:json,dir:string,out:json) -> string {
             } else {
                 var budget=0;
                 if (has_tri) {
-                    const available=target-locked; const previous=before-locked;
-                    const fraction=Math.Max(0.0,available as float64)/(previous as float64);
-                    budget=Math.Max(1.0,Math.Floor(fraction*(m.tcount() as float64))) as int32;
+                    budget=1;
+                    if (allowance>=remaining) { budget=m.tcount(); }
+                    else if (allowance>0) {
+                        budget=((allowance as int64)*(m.tcount() as int64)/(remaining as int64)) as int32;
+                        if (budget<1) { budget=1; }
+                    }
                 }
-                const reduced=Lod.reduce_budget(m,budget,max_error_model,lock_regions,part);
-                const err_model=Json.AsF64(Json.Get(part,"displacement_bound")); const err_m=err_model*scale;
-                var err_px=0.0; if (distance>0) { err_px=err_m*focal/distance; }
-                Json.Set(part,"error_m",Json.FromF64(err_m)); Json.Set(part,"screen_error_px",Json.FromF64(err_px));
-                Json.Set(part,"face_target",Json.FromBool(has_tri));
+                const reduced=simplify(m,budget,max_error_model,lock_regions,part,scale,focal,distance);
+                remaining-=m.tcount(); allowance-=reduced.tcount();
+                const can_try=has_tri && reduced.tcount()<=budget && reduced.tcount()>4;
+                flexible.Push(can_try);
+                if (can_try) { spare+=reduced.tcount()-4; }
                 next.Push(reduced);
             }
             Json.Push(detail,part);
+        }
+        // A protected tail can still miss the total. Retry only pieces
+        // which reached their quota, always from the previous level so
+        // topology, error bounds and the 24-pass limit still apply.
+        if (has_tri && allowance<0 && spare>0) {
+            for k in 0..current.Len() {
+                if (allowance>=0 || spare==0) { break; }
+                if (!flexible.Get(k)) { continue; }
+                const count=next.Get(k).tcount(); const weight=count-4;
+                const share=(((-allowance as int64)*(weight as int64)+(spare as int64)-1)/(spare as int64)) as int32;
+                spare-=weight;
+                var goal=count-share; if (goal<4) { goal=4; }
+                const src=current.Get(k); const part=Json.Object();
+                Json.Set(part,"name",Json.FromString(src.name)); Json.Set(part,"previous_triangles",J.idx(src.tcount()));
+                const retried=simplify(src,goal,max_error_model,lock_regions,part,scale,focal,distance);
+                if (retried.tcount()<count) {
+                    allowance+=count-retried.tcount(); next.Set(k,retried); Json.Set(detail,J.at(k),part);
+                }
+            }
         }
         current=next;
         var max_disp_model=0.0; var max_disp_m=0.0; var max_px=0.0; var seam_locks=0; var region_locks=0; var part_locked=0;
@@ -499,7 +597,9 @@ pub fn evaluate(args:List<string>) -> json {
     if (error!="") { return failure("E_OPTIMIZE",error); }
     if (Disk.sha256(path)!=source) { return failure("E_CONFLICT","input changed during optimization"); }
     if (target!="") {
-        if (!Writer.write_new(stage+"/optimization.json",Json.Pretty(report)+"\n") || !Disk.promote(stage,Files.abs_path(target))) {
+        const manifest=stage+"/optimization.json"; const body=Json.Pretty(report)+"\n";
+        if (!Writer.write_new_bytes(manifest,body.AsBytes()) || Disk.sha256(manifest)!=Crypto.Sha256(body) ||
+            !Disk.promote(stage,Files.abs_path(target))) {
             return failure("E_WRITE","cannot publish new directory");
         }
     }

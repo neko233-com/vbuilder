@@ -9,12 +9,17 @@ fn key(p:Core.V3) -> string { return ToString(p.x)+","+ToString(p.y)+","+ToStrin
 fn indexed(src:Core.Mesh) -> Core.Mesh {
     const dst=Core.new_mesh(src.name); dst.copy_material_from(src);
     const index:Map<string,int32> = Map.New();
+    const remap:List<int32> = List.New();
+    if (src.vcount()<src.tris.Len()) { for i in 0..src.vcount() { remap.Push(-1); } }
     for c in 0..src.tris.Len() {
-        const p=src.pt(src.tris.Get(c)); const k=key(p);
+        const id=src.tris.Get(c);
+        if (remap.Len()>0 && remap.Get(id)>=0) { dst.tris.Push(remap.Get(id)); continue; }
+        const p=src.pt(id); const k=key(p);
         if (!index.Has(k)) { index.Set(k,dst.add_vert(p.x,p.y,p.z)); }
         const v=index.Get(k);
         // A formatted-number collision must not silently move a vertex.
         if (p.x!=dst.x.Get(v) || p.y!=dst.y.Get(v) || p.z!=dst.z.Get(v)) { return src.clone(); }
+        if (remap.Len()>0) { remap.Set(id,v); }
         dst.tris.Push(v);
     }
     dst.copy_uv_from(src); return dst;
@@ -27,9 +32,14 @@ fn uv_area(m:Core.Mesh,a:int32,b:int32,c:int32) -> float64 {
            (m.uvu.Get(c)-m.uvu.Get(a))*(m.uvv.Get(b)-m.uvv.Get(a));
 }
 
-fn in_region(m:Core.Mesh,regions:json,name:string,v:int32) -> bool {
-    if (Json.Type(regions)!="array") { return false; }
-    const p=m.pt(v);
+// Parse and filter once per mesh, not once per vertex of every pass.
+class Region {
+    sphere:bool; x:float64; y:float64; z:float64; xx:float64; yy:float64; zz:float64;
+}
+
+fn applicable(regions:json,name:string) -> List<Region> {
+    const out:List<Region> = List.New();
+    if (Json.Type(regions)!="array") { return out; }
     for r in 0..Json.Len(regions) {
         const row=J.row(regions,r);
         if (Json.Type(row)!="object") { continue; }
@@ -45,15 +55,26 @@ fn in_region(m:Core.Mesh,regions:json,name:string,v:int32) -> bool {
             J.vector(Json.Get(row,"center"),3) && J.number(Json.Get(row,"radius"))) {
             const c=J.point(Json.Get(row,"center"));
             const rad=Json.AsF64(Json.Get(row,"radius"));
-            const dx=p.x-c.x; const dy=p.y-c.y; const dz=p.z-c.z;
-            if (dx*dx+dy*dy+dz*dz<=rad*rad+1e-12) { return true; }
+            out.Push(new Region {sphere:true,x:c.x,y:c.y,z:c.z,xx:rad*rad+1e-12,yy:0,zz:0});
         }
         if (Json.Has(row,"min") && Json.Has(row,"max") &&
             J.vector(Json.Get(row,"min"),3) && J.vector(Json.Get(row,"max"),3)) {
             const lo=J.point(Json.Get(row,"min")); const hi=J.point(Json.Get(row,"max"));
-            if (p.x>=lo.x-1e-12 && p.x<=hi.x+1e-12 && p.y>=lo.y-1e-12 && p.y<=hi.y+1e-12 &&
-                p.z>=lo.z-1e-12 && p.z<=hi.z+1e-12) { return true; }
+            out.Push(new Region {sphere:false,x:lo.x-1e-12,y:lo.y-1e-12,z:lo.z-1e-12,
+                                 xx:hi.x+1e-12,yy:hi.y+1e-12,zz:hi.z+1e-12});
         }
+    }
+    return out;
+}
+
+fn in_region(m:Core.Mesh,regions:List<Region>,v:int32) -> bool {
+    const x=m.x.Get(v); const y=m.y.Get(v); const z=m.z.Get(v);
+    for r in 0..regions.Len() {
+        const a=regions.Get(r);
+        if (a.sphere) {
+            const dx=x-a.x; const dy=y-a.y; const dz=z-a.z;
+            if (dx*dx+dy*dy+dz*dz<=a.xx) { return true; }
+        } else if (x>=a.x && x<=a.xx && y>=a.y && y<=a.yy && z>=a.z && z<=a.zz) { return true; }
     }
     return false;
 }
@@ -67,12 +88,13 @@ class Ring {
         self.fixed.Set(m.tris.Get(c),true); self.fixed.Set(m.tris.Get(after(c)),true);
     }
 
-    fn build(m:Core.Mesh,regions:json) {
+    fn build(m:Core.Mesh,regions:List<Region>) {
         const n=m.vcount(); const degree:List<int32> = List.New();
         self.seams=0; self.region_locked=0;
         for v in 0..n {
             self.head.Push(-1); self.fixed.Push(false); self.blocked.Push(false); self.remap.Push(v); degree.Push(0);
         }
+        const left=Core.v3(0,0,0); const right=Core.v3(0,0,0);
         for c in 0..m.tris.Len() {
             const a=m.tris.Get(c); const b=m.tris.Get(after(c)); const first=self.head.Get(a);
             if (first>=0 && m.has_uv && (m.uvu.Get(first)!=m.uvu.Get(c) || m.uvv.Get(first)!=m.uvv.Get(c))) {
@@ -86,7 +108,11 @@ class Ring {
             if (!self.edges.Has(id)) { self.edges.Set(id,c); }
             else {
                 const other=self.edges.Get(id);
-                if (other<0 || m.tris.Get(other)==a || Core.vDot(m.fnormal(c/3),m.fnormal(other/3))<0.75) { self.lock(c,m); }
+                if (other<0 || m.tris.Get(other)==a) { self.lock(c,m); }
+                else {
+                    m.fnormal_into(c/3,left); m.fnormal_into(other/3,right);
+                    if (Core.vDot(left,right)<0.75) { self.lock(c,m); }
+                }
                 self.edges.Set(id,-1);
             }
         }
@@ -100,15 +126,15 @@ class Ring {
             const axis=Core.v3(x as float64,y as float64,z as float64);
             var top=-1; var score=-1e30;
             for v in 0..n {
-                const dot=Core.vDot(axis,m.pt(v));
+                const dot=axis.x*m.x.Get(v)+axis.y*m.y.Get(v)+axis.z*m.z.Get(v);
                 if (dot>score) { score=dot; top=v; }
             }
             if (top>=0) { self.fixed.Set(top,true); }
         }
-        if (Json.Type(regions)=="array") {
+        if (regions.Len()>0) {
             for v in 0..n {
                 if (self.fixed.Get(v)) { continue; }
-                if (in_region(m,regions,m.name,v)) { self.fixed.Set(v,true); self.region_locked+=1; }
+                if (in_region(m,regions,v)) { self.fixed.Set(v,true); self.region_locked+=1; }
             }
         }
     }
@@ -181,13 +207,14 @@ class Ring {
 // filtered by part/parts; UV seams, boundaries, sharp edges and support points
 // are always locked by Ring.build.
 pub fn reduce_budget(src:Core.Mesh,target:int32,max_error:float64,regions:json,info:json) -> Core.Mesh {
-    const before=Diag.diagnose(src); var current=indexed(src);
+    const before=Diag.diagnose(src); var current=indexed(src); var area=before.area;
+    const filtered=applicable(regions,src.name);
     var error=0.0; var changed=0; var locked=0; var seam_locks=0; var region_locks=0;
     for pass in 0..24 {
         if ((target>0 && current.tcount()<=target) || current.tcount()<=4 || before.degenerate>0 ||
             before.non_manifold_edges>0 || before.inconsistent_edges>0) { break; }
         const ring=new Ring {head:List.New(),next:List.New(),fixed:List.New(),blocked:List.New(),edges:Map.New(),remap:List.New(),seams:0,region_locked:0};
-        ring.build(current,regions);
+        ring.build(current,filtered);
         if (pass==0) { seam_locks=ring.seams; region_locks=ring.region_locked; }
         var taken=0; var longest=0.0;
         for v in 0..current.vcount() {
@@ -202,11 +229,11 @@ pub fn reduce_budget(src:Core.Mesh,target:int32,max_error:float64,regions:json,i
         if (!d.finite || d.degenerate!=0 || d.boundary_edges!=before.boundary_edges || d.non_manifold_edges!=0 ||
             d.inconsistent_edges!=0 || d.components!=before.components || d.euler!=before.euler ||
             d.watertight!=before.watertight || (before.watertight && d.signed_volume*before.signed_volume<=0)) { break; }
-        current=next; error+=longest; changed+=taken;
+        current=next; area=d.area; error+=longest; changed+=taken;
     }
     Json.Set(info,"locked_vertices",J.idx(locked)); Json.Set(info,"collapses",J.idx(changed));
     Json.Set(info,"displacement_bound",Json.FromF64(error)); Json.Set(info,"triangles",J.idx(current.tcount()));
-    Json.Set(info,"area_before",Json.FromF64(before.area)); Json.Set(info,"area_after",Json.FromF64(Diag.diagnose(current).area));
+    Json.Set(info,"area_before",Json.FromF64(before.area)); Json.Set(info,"area_after",Json.FromF64(area));
     Json.Set(info,"seam_locked_vertices",J.idx(seam_locks));
     Json.Set(info,"region_locked_vertices",J.idx(region_locks));
     return current;
