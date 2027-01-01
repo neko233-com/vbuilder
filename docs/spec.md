@@ -8,6 +8,8 @@ With `compact:true`, set `stages:true` to add pipeline strings to the selected r
 
 [Hair guides](cli.md#hair-guides) use `vbuilder.hair-guides/1`. The document has a `palette` of named `#RRGGBB` colors and an array of `groups`. Each group has a unique `id`, a `locks` array and an optional common `pivot` or `normal`. Each lock has a unique part `id`, a palette key in `tone`, 2–256 `steps` and at least two `guide` rows of `[x,y,z,half_width]` in model units. For the default `blade`, an optional fifth number rolls that section in degrees. Supply either a scalp `pivot` or a fixed `normal` at lock or group scope. Adjust `arch`, `thickness` and `across` for a curved solid ribbon. For `kind:"filament"`, adjust `aspect`, `roll` and `twist` instead. The resulting scene remains editable without its guide file.
 
+[Detail views](../examples/characters/wanxi/README.md#对照-pdf-的局部视图) accept an optional thirteenth column, a sample grid from 1 to 4. For grids above 1, each view record adds `sample_grid` and `visible_pixels` records fractional coverage in output pixels. Part masks require grid 1.
+
 [Brush operations](agent.md#style-selected-hair-guides) use `vb.hair_edit` with inline `guides`, 1–256 ordered `ops` and optional `expect_sha256`. Select a `lock` or `group` for each `comb`, `width`, `roll`, `smooth` or `tone` operation. `vbuilder.hair-edit/1` returns `guides`, the original and resulting guide digests (`base_sha256`, `sha256`), changed lock IDs in source order (`changed`), their `count` and the number of `ops`. Any failure rejects the batch.
 
 The host action [agent pdf](cli.md#pdf-references) returns reference data. It introduces no file reads, execution or grammar changes in a scene.

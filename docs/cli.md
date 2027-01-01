@@ -642,6 +642,8 @@ See [docs/mcp.md](mcp.md) for the protocol, tool tables, result shapes and clien
 
 ### Hair guides
 
+For [multisampled plates](../examples/characters/wanxi/README.md#对照-pdf-的局部视图), use `scripts/DetailViews.wang` with a view table such as `examples/characters/wanxi/hair-views.txt`. The extra column selects a per-axis sample grid for each image.
+
 Generate solid ribbons or filaments with [GenerateHair.wang](../scripts/GenerateHair.wang). Its header includes a complete [guide](spec.md) example. Run these commands at the repository root with a new output name.
 
 ```powershell

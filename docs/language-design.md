@@ -6,6 +6,8 @@
 
 [Hair edits](agent.md#style-selected-hair-guides) apply sequentially to named guides in memory. The first point stays fixed. Rebuild the affected template sections using the returned guide document.
 
+Detail view grids belong to the camera table. Supersampling retains subpixel part coverage and leaves the authored geometry and scene grammar unchanged.
+
 [Body capture](spec.md#body-capture) keeps the platform media reader separate from skeleton fitting. The solver accepts numeric observations and returns a validated project timeline. Saved scenes can use the result without invoking the detector.
 
 [Hair guides](cli.md#hair-guides) are authoring data. Each station gives a center, width and optional roll. The generator orients sections around a scalp pivot or a fixed direction. It emits solid patches and tubes with stable part names, so normal script editing and skin bindings continue to work.

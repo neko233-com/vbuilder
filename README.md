@@ -19,6 +19,7 @@ Start [Code Mode](docs/agent.md#code-mode) with `vbuilder-cli mcp --code-mode` t
 Use `compact:true` in `vb.scene_state` to page through large part inventories.
 Use [hair guides and motion takes](docs/agent.md#code-mode) to generate editable locks, transfer clips, check bone poses and preview an export before writing it.
 [Style a ponytail](examples/code/wanxi-groom.vbcode) by group with `vb.hair_edit` while pinning each root.
+[Render eight body angles and ten close-ups](examples/characters/wanxi/hair-views.txt) with supersampled hair and per-part pixel coverage.
 [Solve 3D body motion](docs/agent.md#solve-body-motion-from-a-local-recording) from joint samples or detect one subject in local video on macOS 14+.
 Try [the lip-sync example](docs/lipsync.md) to layer mouth cues over a walk and export a Blender Action.
 
