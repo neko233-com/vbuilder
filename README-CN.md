@@ -231,6 +231,10 @@ pwsh -NoProfile -File ./scripts/build.ps1
 
 旧造型仅用作[兼容测试样本](demo/README.md)，不替代正式演示。
 
+## 动作合成
+
+在动画工作区的「动作合成」中接续动作、分部位叠加、镜像或倒放，保存编排或转成可编辑时间轴。CLI 的 `anim compose` 和 MCP 的 `motion_compose` 共用[同一套编排](docs/ANIMATION.md#compose-a-performance)。[万汐工程](examples/characters/wanxi/README.md)提供 43 个角色动作、九层巡检示例和 BlackEngine 运动场景。
+
 ## 骨骼与动画（v0.3.0）
 
 [角色绑定](docs/agent.md)可用 `retarget_height` 保留模型单位下的动作参考身高，保存重开或增减骨骼不再按骨架半径改变动作库位移。

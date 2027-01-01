@@ -1,0 +1,241 @@
+// CLI and MCP share one read-only project snapshot and the desktop action
+// resolver. Compositions are portable timeline sidecars, never project edits.
+import "ActionBank.wang" as Bank;
+import "AgentDoc.wang" as Docs;
+import "AgentPublish.wang" as Publish;
+import "EditJson.wang" as J;
+import "FsUtil.wang" as Files;
+import "MovieFile.wang" as Native;
+import "Performance.wang" as Performance;
+import "ProjectCapacity.wang" as Capacity;
+import "StudioPacks.wang" as Packs;
+import "Timeline.wang" as Timeline;
+import Utf8;
+
+pub fn usage() -> string {
+    return "anim compose HERO.vproject (--list | RECIPE.json [-o NEW.timeline.json]) [--json]";
+}
+
+pub fn tool() -> json {
+    return Json.Parse(r#"{
+        "name":"motion_compose",
+        "description":"List resolved project and library actions with list=true, or compose an inline vbuilder.performance/1 recipe. Preview returns a validated vbuilder.timeline/1. Only out creates a new timeline. The source project and existing files are preserved.",
+        "inputSchema":{
+            "type":"object","required":["project"],"additionalProperties":false,
+            "properties":{
+                "project":{"type":"string","description":"Path to the target .vproject"},
+                "list":{"type":"boolean","description":"List actions without recipe or out"},
+                "recipe":{
+                    "type":"object","additionalProperties":false,
+                    "required":["schema","name","fps","frames","layers"],
+                    "properties":{
+                        "schema":{"const":"vbuilder.performance/1"},
+                        "name":{"type":"string","pattern":"^[a-z0-9_]{1,48}$"},
+                        "fps":{"description":"Integer fps or [numerator,denominator]","oneOf":[
+                            {"type":"integer","minimum":1,"maximum":120},
+                            {"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2}
+                        ]},
+                        "frames":{"type":"integer","minimum":1,"maximum":3600,"description":"Last frame, including both frame 0 and this endpoint."},
+                        "loop":{"type":"boolean"},
+                        "markers":{"type":"array","items":{
+                            "type":"object","required":["name","time"],"additionalProperties":false,
+                            "properties":{"name":{"type":"string"},"time":{"type":"number","description":"Seconds at a whole frame, ascending."}}
+                        }},
+                        "layers":{"type":"array","minItems":1,"items":{
+                            "type":"object","required":["clip"],"additionalProperties":false,
+                            "properties":{
+                                "clip":{"type":"string","description":"Exact name returned by list=true."},
+                                "start":{"type":"integer","minimum":0,"description":"First frame, default 0."},
+                                "end":{"type":"integer","minimum":1,"description":"Inclusive last frame, default frames."},
+                                "fadeIn":{"type":"integer","minimum":0,"description":"Frames"},
+                                "fadeOut":{"type":"integer","minimum":0,"description":"Frames"},
+                                "offset":{"type":"number","minimum":0,"description":"Source start in seconds."},
+                                "limit":{"type":"number","exclusiveMinimum":0,"description":"Source end in seconds."},
+                                "speed":{"type":"number","exclusiveMinimum":0,"maximum":16},
+                                "weight":{"type":"number","minimum":0,"maximum":1},
+                                "mask":{"oneOf":[
+                                    {"enum":["all","body","face","upper","lower","root","head","hands","left_hand","right_hand","left_arm","right_arm"]},
+                                    {"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true}
+                                ]},
+                                "mode":{"enum":["override","add"]},"root":{"enum":["source","match","lock"]},
+                                "repeat":{"type":"boolean"},"reverse":{"type":"boolean"},"mirror":{"type":"boolean"},
+                                "mute":{"type":"boolean"},"solo":{"type":"boolean"}
+                            }
+                        }}
+                    }
+                },
+                "out":{"type":"string","description":"Optional new .timeline.json path. Omit for read-only preview."}
+            }
+        }
+    }"#);
+}
+
+fn failure(code:string,message:string) -> json {
+    const r=Json.Object();
+    Json.Set(r,"schema",Json.FromString("vbuilder.performance-report/1"));
+    Json.Set(r,"ok",Json.FromBool(false)); Json.Set(r,"code",Json.FromString(code));
+    Json.Set(r,"message",Json.FromString(message));
+    return r;
+}
+
+// Validate the exact serialized sidecar that will be read by the editor.
+// Release the compiled sampling buffers before any file I/O or RPC encoding.
+fn verify(data:string,d:Docs.Document,store:Packs.Store,result:json) -> string {
+    const seq=Timeline.compile_with(data,d.r,store);
+    if (!seq.ok) { return seq.error; }
+    if (seq.frames!=J.get_int(result,"frames",-1) || seq.tracks.Len()!=J.get_int(result,"tracks",-1) ||
+        seq.clip.shapes.items.Len()!=J.get_int(result,"shapes",-1)) {
+        return "frame or channel count changed during timeline compilation";
+    }
+    return "";
+}
+
+fn publish(path:string,data:string) -> string {
+    const made=Sys.FsMkdirAll(Files.to_fs_path(Publish.parent(path))); Files.restore_cwd_root();
+    if (!J.flag(made,"ok")) { return "cannot create output directory for "+path; }
+    if (!Publish.write_new_bytes(path,data.AsBytes())) { return "cannot create new timeline "+path; }
+    const readback=Files.read_text_record(path);
+    if (!readback.ok || readback.data!=data) { return "timeline readback mismatch: "+path; }
+    return "";
+}
+
+fn execute(project:string,listing:bool,recipe:json,out:string,recipe_path:string,recipe_text:string) -> json {
+    if (!Native.clean(project)) { return failure("E_USAGE","expected a local project path"); }
+    if (out!="") {
+        if (!Native.clean(out) || !out.ToLower().EndsWith(".timeline.json")) {
+            return failure("E_USAGE","choose a new .timeline.json output path");
+        }
+        if (Files.exists(out)) { return failure("E_EXISTS","refusing to replace existing output: "+out); }
+    }
+    const d=Docs.read(project);
+    if (d.error!="") { return failure(d.code,d.error); }
+    if (d.r.count()==0) { d.r=d.fitted("humanoid"); }
+    const store=Packs.store(Packs.home());
+    const bank=Bank.load(d.links.binding,d.r);
+    if (bank.error!="") { return failure("E_ACTION_BANK",bank.error); }
+    const clips=Bank.library(d.r,store,bank);
+    const report=Json.Object();
+    Json.Set(report,"schema",Json.FromString("vbuilder.performance-report/1"));
+    Json.Set(report,"ok",Json.FromBool(true));
+    Json.Set(report,"project",Json.FromString(project));
+    Json.Set(report,"project_revision",Json.FromString(d.revision));
+    Json.Set(report,"rig",Json.FromString(d.r.kind)); Json.Set(report,"bones",J.idx(d.r.count()));
+    Json.Set(report,"project_clips",J.idx(bank.clips.Len()));
+    Json.Set(report,"bank_sha256",Json.FromString(bank.digest));
+    if (listing) {
+        const rows=Json.Array();
+        for i in 0..clips.Len() {
+            const clip=clips.Get(i);
+            var source="library"; if (i<bank.clips.Len()) { source="project"; }
+            const row=Json.Object();
+            Json.Set(row,"name",Json.FromString(clip.name)); Json.Set(row,"source",Json.FromString(source));
+            Json.Set(row,"duration",Json.FromF64(clip.duration)); Json.Set(row,"loop",Json.FromBool(clip.loop));
+            Json.Set(row,"tracks",J.idx(clip.tracks.Len()));
+            Json.Push(rows,row);
+        }
+        Json.Set(report,"operation",Json.FromString("list"));
+        Json.Set(report,"count",J.idx(clips.Len())); Json.Set(report,"clips",rows);
+        return report;
+    }
+    const result=Performance.compose(recipe,clips,d.r);
+    if (!J.flag(result,"ok")) { return failure("E_PERFORMANCE",J.text(result,"error")); }
+    const timeline=Json.Get(result,"timeline");
+    const data=Json.Stringify(timeline)+"\n";
+    const why=verify(data,d,store,result);
+    if (why!="") { return failure("E_TIMELINE",why); }
+    const fields=["frames","tracks","shapes","keys","active_layers"];
+    for i in 0..fields.Len() {
+        const name=fields.Get(i);
+        Json.Set(report,name,J.idx(J.get_int(result,name,0)));
+    }
+    Json.Set(report,"timeline_sha256",Json.FromString(Crypto.Sha256(data)));
+    if (out=="") {
+        Json.Set(report,"operation",Json.FromString("preview"));
+        Json.Set(report,"timeline",timeline);
+        return report;
+    }
+    // Never publish against a stale input, including a changed clip bank
+    // when this same server has already handled an earlier preview.
+    if (recipe_path!="") {
+        const rec=Files.read_text_record(recipe_path);
+        if (!rec.ok || rec.data!=recipe_text) { return failure("E_CONFLICT","recipe changed during composition"); }
+    }
+    if (!d.current() || !bank.current() || store.refresh()) {
+        return failure("E_CONFLICT","project or action library changed during composition");
+    }
+    const err=publish(out,data);
+    if (err!="") { return failure("E_WRITE",err); }
+    Json.Set(report,"operation",Json.FromString("write")); Json.Set(report,"out",Json.FromString(out));
+    return report;
+}
+
+pub fn dispatch(args:json) -> json {
+    const issue=J.fields(args,"project list recipe out");
+    if (issue!="") { return failure("E_USAGE",issue); }
+    if (Json.Has(args,"list") && Json.Type(Json.Get(args,"list"))!="bool") {
+        return failure("E_USAGE","list must be a boolean");
+    }
+    const listing=J.flag(args,"list");
+    if (listing && (Json.Has(args,"recipe") || Json.Has(args,"out"))) {
+        return failure("E_USAGE","list cannot be combined with recipe or out");
+    }
+    const out=J.text(args,"out");
+    if (Json.Has(args,"out") && out=="") { return failure("E_USAGE","out must be a non-empty path"); }
+    const recipe=Json.Get(args,"recipe");
+    if (!listing && Json.Type(recipe)!="object") { return failure("E_USAGE","expected an inline recipe object or list=true"); }
+    return execute(J.text(args,"project"),listing,recipe,out,"","");
+}
+
+pub fn command(args:List<string>) -> json {
+    const pos:List<string> = List.New();
+    var listing=false; var out=""; var i=0;
+    while (i<args.Len()) {
+        const a=args.Get(i); i+=1;
+        if (a=="--json") { continue; }
+        if (a=="--list") {
+            if (listing) { return failure("E_USAGE","duplicate --list"); }
+            listing=true; continue;
+        }
+        if (a=="-o" || a=="--out") {
+            if (out!="" || i>=args.Len() || args.Get(i).StartsWith("-") || args.Get(i).Trim()=="") {
+                return failure("E_USAGE","expected a single output path after -o");
+            }
+            out=args.Get(i); i+=1; continue;
+        }
+        if (a.StartsWith("-")) { return failure("E_USAGE","unknown option "+a); }
+        pos.Push(a);
+    }
+    if (listing) {
+        if (pos.Len()!=1 || out!="") { return failure("E_USAGE","--list accepts only a project"); }
+        return execute(pos.Get(0),true,Json.Null(),"","","");
+    }
+    if (pos.Len()!=2 || !Native.clean(pos.Get(1))) { return failure("E_USAGE",usage()); }
+    const path=pos.Get(1);
+    const size=Capacity.path_error(path);
+    if (size!="") { return failure("E_READ",size); }
+    const bytes_in=Files.bounded_bytes(path,1,Capacity.file_bytes());
+    if (bytes_in.Len()==0) { return failure("E_READ","cannot read non-empty recipe "+path); }
+    if (!Utf8.valid(bytes_in)) { return failure("E_PERFORMANCE","recipe must be UTF-8"); }
+    const raw=bytes_in.AsString();
+    if (!J.object(raw)) { return failure("E_PERFORMANCE","expected a JSON recipe object in "+path); }
+    return execute(pos.Get(0),false,Json.Parse(raw),out,path,raw);
+}
+
+pub fn summary(report:json) -> string {
+    const action=J.text(report,"operation");
+    var line=action+" "+J.text(report,"project")+" rig="+J.text(report,"rig");
+    if (action=="list") {
+        const rows=Json.Get(report,"clips");
+        const lines:List<string> = List.New();
+        lines.Push(line+" clips="+ToString(Json.Len(rows)));
+        for i in 0..Json.Len(rows) {
+            const c=J.row(rows,i);
+            lines.Push(J.text(c,"name")+"  "+J.text(c,"source")+"  "+Json.Stringify(Json.Get(c,"duration"))+"s");
+        }
+        return lines.Join("\n");
+    }
+    line+=" frames="+ToString(J.get_int(report,"frames",0))+" tracks="+ToString(J.get_int(report,"tracks",0))
+        +" shapes="+ToString(J.get_int(report,"shapes",0))+" keys="+ToString(J.get_int(report,"keys",0));
+    if (action=="write") { line+=" -> "+J.text(report,"out"); }
+    return line;
+}

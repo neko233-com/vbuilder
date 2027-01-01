@@ -1,0 +1,141 @@
+// Headless integration, exercising both user entry points without opening a UI.
+import "../src/ActionBank.wang" as Bank;
+import "../src/AgentDoc.wang" as Docs;
+import "../src/Anim.wang" as Anim;
+import "../src/AnimCli.wang" as Cli;
+import "../src/Binding.wang" as Binding;
+import "../src/EditJson.wang" as J;
+import "../src/FsUtil.wang" as Files;
+import "../src/Mcp.wang" as Mcp;
+import "../src/Rig.wang" as Rig;
+import "../src/SpecInfo.wang" as Spec;
+
+fn fixture(label:string) -> string {
+    const dir="build/compose-cli/"+label+"-"+ToString(Time.NowMs())+"/";
+    Files.write_text(dir+"hero.vproject",r#"{"schema":"vbuilder.project/1","sceneSources":["hero.vbuilder"]}"#);
+    Files.write_text(dir+"hero.vbuilder","units(\"mm\")\npart \"body\" = box(380,250,1700)\n");
+    Files.write_text(dir+"take.json",r#"{
+        "schema":"vbuilder.performance/1","name":"stride","fps":30,"frames":30,
+        "layers":[{"clip":"walk","end":18,"root":"match"},
+                  {"clip":"run","start":12,"fadeIn":6,"root":"match"}]
+    }"#);
+    return dir;
+}
+
+fn rpc(args:json,expect_error:bool) -> json {
+    const req=Json.Parse(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call"}"#);
+    const params=Json.Parse(r#"{"name":"motion_compose"}"#);
+    Json.Set(params,"arguments",args); Json.Set(req,"params",params);
+    const response=Json.Parse(Mcp.handle_rpc_line(Json.Stringify(req)));
+    Assert(J.flag(response,"result.isError")==expect_error);
+    const body=J.text(response,"result.content[0].text");
+    Assert(J.object(body));
+    return Json.Parse(body);
+}
+
+@Test
+fn project_action_overrides_builtin_and_mcp_reloads_edited_bank() {
+    const dir=fixture("local"); const path=dir+"hero.vproject"; const bank=dir+"actor.actions.json";
+    const source=Docs.read(path); const r=source.fitted("humanoid");
+    const m=source.parts.Get(0); const skin=Rig.skin(m.name);
+    const weights=Rig.bind_weights(r,m,0);
+    for i in 0..weights.Len() { skin.append(weights.Get(i),false); }
+    r.skins.Push(skin);
+    Files.write_text(dir+"actor.binding.json",Json.Stringify(Binding.document(r,source.parts,source.unit)));
+    Files.write_text(path,r#"{"schema":"vbuilder.project/1","sceneSources":["hero.vbuilder"],"binding":"actor.binding.json"}"#);
+    const walk=Anim.blank_clip("walk",1,false);
+    const tr=walk.new_track("head"); tr.append_rotation(0,0,0,0); tr.append_rotation(1,15,0,0);
+    const before=Bank.encode(r,[walk]); Assert(before!="");
+    Files.write_text(bank,before);
+    const local=Cli.eval_tool("compose",[path,"--list"]);
+    Assert(local.ok && J.get_int(local.report,"project_clips",-1)==1);
+    Assert(J.text(local.report,"clips[0].name")=="walk" && J.text(local.report,"clips[0].source")=="project");
+    Assert(J.text(local.report,"bank_sha256")==Crypto.Sha256(before));
+    const q=Json.Parse(r#"{"recipe":{"schema":"vbuilder.performance/1","name":"nod","fps":30,"frames":30,"layers":[{"clip":"walk"}]}}"#);
+    Json.Set(q,"project",Json.FromString(path));
+    const first=rpc(q,false); Assert(J.get_int(first,"tracks",0)==1);
+    const last=tr.keys.Get(1); last.rx=32;
+    const after=Bank.encode(r,[walk]); Assert(after!="" && before!=after);
+    Files.write_text(bank,after);
+    const second=rpc(q,false);
+    Assert(J.text(second,"bank_sha256")==Crypto.Sha256(after));
+    Assert(J.text(first,"timeline_sha256")!=J.text(second,"timeline_sha256"));
+    Files.write_text(bank,r#"{}"#);
+    Assert(J.text(rpc(q,true),"code")=="E_ACTION_BANK");
+}
+
+@Test
+fn preview_and_new_sidecar_agree_and_compile_when_linked() {
+    const dir=fixture("cli");
+    const path=dir+"hero.vproject"; const recipe=dir+"take.json";
+    const original=Files.read_text(path);
+    const out=dir+"shots/run.timeline.json";
+    const list=Cli.eval_tool("compose",[path,"--list","--json"]);
+    Assert(list.ok && J.text(list.report,"operation")=="list" && list.text.Contains("walk"));
+    Assert(J.get_int(list.report,"count",-1)==Json.Len(Json.Get(list.report,"clips")));
+    const preview=Cli.eval_tool("compose",[path,recipe]);
+    Assert(preview.ok && J.text(preview.report,"timeline.schema")=="vbuilder.timeline/1");
+    Assert(J.text(preview.report,"schema")=="vbuilder.performance-report/1");
+    Assert(J.get_int(preview.report,"frames",-1)==30 && J.get_int(preview.report,"active_layers",-1)==2);
+    Assert(J.get_int(preview.report,"tracks",0)>0 && J.get_int(preview.report,"keys",0)>0);
+    Assert(!Files.exists(out));
+    const saved=Cli.eval_tool("compose",[path,recipe,"-o",out]);
+    Assert(saved.ok && J.text(saved.report,"out")==out && !Json.Has(saved.report,"timeline"));
+    const bytes_on_disk=Files.read_text(out);
+    Assert(Crypto.Sha256(bytes_on_disk)==J.text(preview.report,"timeline_sha256"));
+    Assert(Crypto.Sha256(bytes_on_disk)==J.text(saved.report,"timeline_sha256"));
+    Assert(bytes_on_disk==Json.Stringify(Json.Get(preview.report,"timeline"))+"\n");
+    const again=Cli.eval_tool("compose",[path,recipe,"--out",out]);
+    Assert(!again.ok && again.code=="E_EXISTS" && Files.read_text(out)==bytes_on_disk);
+    Assert(Files.read_text(path)==original);
+    Files.write_text(dir+"play.vproject",r#"{"schema":"vbuilder.project/1","sceneSources":["hero.vbuilder"],"timeline":"shots/run.timeline.json"}"#);
+    const playback=Docs.read(dir+"play.vproject");
+    Assert(playback.error=="" && playback.animated() && playback.frames()==30);
+}
+
+@Test
+fn mcp_resolves_the_same_actions_and_cannot_overwrite_files() {
+    const spec=Json.Parse(Spec.spec_json("cli"));
+    Assert(J.text(spec,"cli.motion_schemas.performance")=="vbuilder.performance/1");
+    Assert(J.text(spec,"cli.motion_schemas.performance_report")=="vbuilder.performance-report/1");
+    Assert(Json.Stringify(Json.Get(spec,"cli.mcp_tools")).Contains(r#""motion_compose""#));
+    const malformed=Mcp.handle_rpc_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"motion_compose","arguments":{"recipe":{"layers":[{},]}}}}"#);
+    Assert(J.get_int(Json.Parse(malformed),"error.code",0)== -32700);
+    const tools=Mcp.handle_rpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+    Assert(tools.Contains(r#""name":"motion_compose""#));
+    const dir=fixture("rpc");
+    const path=dir+"hero.vproject"; const out=dir+"take.timeline.json";
+    const args=Json.Object();
+    Json.Set(args,"project",Json.FromString(path)); Json.Set(args,"list",Json.FromBool(true));
+    const library=rpc(args,false);
+    Assert(J.get_int(library,"count",0)>1 && J.get_int(library,"project_clips",-1)==0);
+    Json.Set(args,"out",Json.FromString(out)); Assert(J.text(rpc(args,true),"code")=="E_USAGE");
+    Assert(!Files.exists(out));
+    const query=Json.Object(); Json.Set(query,"project",Json.FromString(path));
+    Json.Set(query,"recipe",Json.Parse(Files.read_text(dir+"take.json")));
+    const peek=rpc(query,false);
+    Assert(J.text(peek,"operation")=="preview" && J.text(peek,"timeline.name")=="stride");
+    Assert(!Files.exists(out));
+    Json.Set(query,"out",Json.FromString(out)); const saved=rpc(query,false);
+    Assert(J.text(saved,"operation")=="write" && J.text(saved,"timeline_sha256")==J.text(peek,"timeline_sha256"));
+    Files.write_text(out,"keep this file");
+    Assert(J.text(rpc(query,true),"code")=="E_EXISTS"); Assert(Files.read_text(out)=="keep this file");
+}
+
+@Test
+fn reject_bad_inputs_before_publishing() {
+    const dir=fixture("bad"); const path=dir+"hero.vproject";
+    const out=dir+"none.timeline.json"; const recipe=dir+"take.json";
+    Assert(Cli.eval_tool("compose",[path,"--list",recipe]).code=="E_USAGE");
+    Assert(Cli.eval_tool("compose",[path,"--list","-o",out]).code=="E_USAGE");
+    Assert(Cli.eval_tool("compose",[path,recipe,"--out"]).code=="E_USAGE");
+    Assert(Cli.eval_tool("compose",[path,recipe,"-o",dir+"bad.json"]).code=="E_USAGE");
+    Assert(Cli.eval_tool("compose",[path,dir+"missing.json","-o",out]).code=="E_READ");
+    Files.write_text(recipe,r#"{"layers":[}"#);
+    Assert(Cli.eval_tool("compose",[path,recipe,"-o",out]).code=="E_PERFORMANCE");
+    Files.write_text(recipe,r#"{"schema":"vbuilder.performance/1","name":"failed","fps":30,"frames":4,"layers":[{"clip":"absent_clip_127"}]}"#);
+    Assert(Cli.eval_tool("compose",[path,recipe,"-o",out]).code=="E_PERFORMANCE");
+    Assert(!Files.exists(out));
+}
+
+fn main() {}

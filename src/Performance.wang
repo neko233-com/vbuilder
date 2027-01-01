@@ -1,0 +1,567 @@
+// Non-destructive vbuilder.performance/1 edits become native timeline curves.
+// Clips are already retargeted to the destination rig. Source trims are in
+// seconds. Destination windows and fades use inclusive frame numbers.
+import "Anim.wang" as Anim;
+import "EditJson.wang" as J;
+import "PoseMath.wang" as Pose;
+import "Rig.wang" as Rig;
+import "StudioPacks.wang" as Packs;
+import "Timeline.wang" as Tl;
+
+fn failed(reason:string) -> json {
+    const out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(false));
+    Json.Set(out,"error",Json.FromString(reason));
+    return out;
+}
+
+fn number(q:json,k:string,fallback:float64) -> float64 {
+    if (!Json.Has(q,k)) { return fallback; }
+    return Json.AsF64(Json.Get(q,k));
+}
+
+fn option(q:json,k:string,fallback:string) -> string {
+    if (!Json.Has(q,k)) { return fallback; }
+    return J.text(q,k);
+}
+
+fn face_joint(n:string) -> bool {
+    return n=="face" || n.StartsWith("face_") || n=="jaw" || n.StartsWith("jaw_")
+        || n=="eye" || n=="left_eye" || n=="right_eye" || n.StartsWith("eye_")
+        || n.StartsWith("lip_") || n=="mouth" || n.StartsWith("mouth_")
+        || n.StartsWith("left_brow") || n.StartsWith("right_brow")
+        || n.StartsWith("left_eyelid") || n.StartsWith("right_eyelid");
+}
+
+// Children such as fingers, ponytails and armour inherit their region.
+fn accepts(r:Rig.Rig,index:int32,mask:string) -> bool {
+    if (mask=="all") { return true; }
+    if (mask=="root") { return r.bones.Get(index).parent<0; }
+    var p=index;
+    var upper=false; var head=false; var left=false; var right=false;
+    var lh=false; var rh=false;
+    for depth in 0..r.count() {
+        if (p<0 || p>=r.count()) { break; }
+        const b=r.bones.Get(p);
+        const n=b.name.ToLower();
+        if (face_joint(n)) { return mask=="face"; }
+        if (n=="head" || n=="neck") { head=true; }
+        if (n=="spine" || n.StartsWith("spine_") || n=="chest" || n=="upper_chest") { upper=true; }
+        if (n=="left_hand" || n=="left_wrist") { lh=true; }
+        if (n=="right_hand" || n=="right_wrist") { rh=true; }
+        if (n=="left_shoulder" || n=="left_upper_arm" || n=="left_lower_arm" || n=="left_clavicle"
+            || n=="left_arm" || n=="left_forearm") { left=true; }
+        if (n=="right_shoulder" || n=="right_upper_arm" || n=="right_lower_arm" || n=="right_clavicle"
+            || n=="right_arm" || n=="right_forearm") { right=true; }
+        p=b.parent;
+    }
+    if (mask=="body") { return true; }
+    if (mask=="head") { return head; }
+    if (mask=="hands") { return lh || rh; }
+    if (mask=="left_hand") { return lh; }
+    if (mask=="right_hand") { return rh; }
+    if (mask=="left_arm") { return left || lh; }
+    if (mask=="right_arm") { return right || rh; }
+    upper=upper || head || left || right || lh || rh;
+    if (mask=="lower") { return !upper; }
+    return mask=="upper" && upper;
+}
+
+fn valid_key(k:Anim.Key) -> bool {
+    return Math.Abs(k.rx)<1000000 && Math.Abs(k.ry)<1000000 && Math.Abs(k.rz)<1000000
+        && Math.Abs(k.tx)<1000000 && Math.Abs(k.ty)<1000000 && Math.Abs(k.tz)<1000000;
+}
+
+fn check_track(t:Anim.Track) -> string {
+    if (t.keys.Len()==0) { return "empty key track on "+t.bone; }
+    var prior= -1.0;
+    for i in 0..t.keys.Len() {
+        const k=t.keys.Get(i);
+        if (!(k.u>=0 && k.u<=1 && k.u>prior) || !valid_key(k)) {
+            return t.bone+".keys"+J.at(i)+": invalid transform or source time (expected strictly increasing u in 0..1)";
+        }
+        prior=k.u;
+    }
+    return "";
+}
+
+class Layer {
+    source:int32; first:int32; last:int32;
+    lo:float64; hi:float64; speed:float64; weight:float64;
+    fade_in:int32; fade_out:int32; reverse:bool; repeat:bool;
+    add:bool; mirror:bool; mute:bool; solo:bool; root:string;
+    bones:Map<int32,int32>; shapes:Map<int32,int32>;
+    face_pose:bool;
+
+    pub fn read(q:json,clips:List<Anim.Clip>,rig:Rig.Rig,frames:int32,
+                indices:Map<string,int32>,sources:Map<string,int32>) -> string {
+        const why=J.fields(q,"clip start end offset limit speed reverse repeat fadeIn fadeOut weight mode root mirror mask mute solo");
+        if (why!="") { return why; }
+        const name=J.text(q,"clip");
+        if (!J.label(name)) { return "clip: expected a non-empty source name"; }
+        if (!sources.Has(name)) { return "unknown clip: "+name; }
+        self.source=sources.Get(name);
+        if (self.source<0) { return "ambiguous clip: "+name; }
+        const c=clips.Get(self.source);
+        if (!(c.duration>0 && c.duration<=1e9)) { return "invalid source duration: "+name; }
+        for k in ["start","end","fadeIn","fadeOut"] {
+            if (Json.Has(q,k) && !J.integer(Json.Get(q,k),0,frames)) { return k+": expected an integer frame within the shot"; }
+        }
+        self.first=J.get_int(q,"start",0);
+        self.last=J.get_int(q,"end",frames);
+        if (self.last<=self.first) { return "end must be after start"; }
+        self.fade_in=J.get_int(q,"fadeIn",0);
+        self.fade_out=J.get_int(q,"fadeOut",0);
+        if (self.fade_in+self.fade_out>self.last-self.first) { return "fadeIn + fadeOut exceeds layer length"; }
+        for k in ["speed","offset","limit","weight"] {
+            if (Json.Has(q,k) && !J.number(Json.Get(q,k))) { return k+": expected a finite number"; }
+        }
+        self.lo=number(q,"offset",0);
+        self.hi=number(q,"limit",c.duration);
+        self.speed=number(q,"speed",1);
+        self.weight=number(q,"weight",1);
+        if (self.speed<=0 || self.speed>16) { return "speed must be >0 and <=16"; }
+        if (self.weight<0 || self.weight>1) { return "weight must be 0..1"; }
+        if (self.lo<0 || self.hi>c.duration || self.hi-self.lo<1e-9) {
+            return "expected 0 <= offset < limit <= "+ToString(c.duration)+" seconds";
+        }
+        for k in ["reverse","repeat","mirror","mute","solo"] {
+            if (Json.Has(q,k) && Json.Type(Json.Get(q,k))!="bool") { return k+": expected a boolean"; }
+        }
+        self.reverse=J.flag(q,"reverse"); self.mirror=J.flag(q,"mirror");
+        self.repeat=c.loop;
+        if (Json.Has(q,"repeat")) { self.repeat=J.flag(q,"repeat"); }
+        self.mute=J.flag(q,"mute"); self.solo=J.flag(q,"solo");
+        self.root=option(q,"root","source");
+        if (self.root!="source" && self.root!="match" && self.root!="lock") {
+            return "root: expected source, match or lock";
+        }
+        const mode=option(q,"mode","override");
+        if (mode!="override" && mode!="add") { return "mode: expected override or add"; }
+        self.add=mode=="add";
+        var mask=option(q,"mask","all");
+        const selected:Map<string,int32> = Map.New();
+        const raw=Json.Get(q,"mask");
+        if (Json.Type(raw)=="array") {
+            if (Json.Len(raw)<1) { return "mask: expected at least one bone"; }
+            for i in 0..Json.Len(raw) {
+                const v=J.row(raw,i);
+                if (Json.Type(v)!="string") { return "mask"+J.at(i)+": expected a bone name"; }
+                const bone=Json.AsString(v);
+                if (!indices.Has(bone) || selected.Has(bone)) { return "mask"+J.at(i)+": unknown or duplicate bone "+bone; }
+                selected.Set(bone,i);
+            }
+            mask="custom";
+        } else {
+            const masks=["all","body","lower","upper","root","head","face","hands","left_hand","right_hand","left_arm","right_arm"];
+            if (!masks.Contains(mask)) { return "mask: unknown body region or invalid bone list"; }
+        }
+        var count=0;
+        for i in 0..c.tracks.Len() {
+            const t=c.tracks.Get(i);
+            var bone=t.bone;
+            if (self.mirror) { bone=Anim.mirror_name(bone); }
+            if (!indices.Has(bone)) { return "clip "+name+" is not mapped to bone "+bone; }
+            const bi=indices.Get(bone);
+            if (mask=="custom") {
+                if (!selected.Has(bone)) { continue; }
+            } else if (!accepts(rig,bi,mask)) { continue; }
+            if (self.bones.Has(bi)) { return "duplicate track on "+bone; }
+            const problem=check_track(t);
+            if (problem!="") { return problem; }
+            self.bones.Set(bi,i); count+=1;
+            if (!self.add && (mask=="all" || mask=="face") && name.StartsWith("face_") && bone==name) {
+                self.face_pose=true;
+            }
+        }
+        if (mask=="all" || mask=="face") {
+            for i in 0..c.shapes.items.Len() {
+                const t=c.shapes.items.Get(i);
+                var shape=t.name; var part=t.part;
+                if (self.mirror) { part=Anim.mirror_name(t.part); shape=Anim.mirror_name(t.name); }
+                const si=rig.shapes.find(part,shape);
+                if (si<0 || self.shapes.Has(si) || rig.shapes.parent_of(part,shape)>=0) {
+                    return "unknown, duplicate or inbetween shape: "+part+"/"+shape;
+                }
+                if (c.shapes.frames<1 || t.curve.x.Len()<1 || t.curve.x.Len()!=t.curve.y.Len()) {
+                    return "invalid shape curve: "+part+"/"+shape;
+                }
+                var prev= -1.0;
+                for j in 0..t.curve.x.Len() {
+                    const f=t.curve.x.Get(j);
+                    if (!(f>=0 && f<=c.shapes.frames as float64 && f>prev && Math.Abs(t.curve.y.Get(j))<=4)) {
+                        return part+"/"+shape+".keys"+J.at(j)+": invalid shape time or weight";
+                    }
+                    prev=f;
+                }
+                self.shapes.Set(si,i); count+=1;
+            }
+        }
+        if (count==0) { return "mask selects no tracks in clip "+name; }
+        return "";
+    }
+
+    pub fn active(soloing:bool) -> bool {
+        return !self.mute && (!soloing || self.solo) && self.weight>0;
+    }
+
+    pub fn gain(f:int32,paired:bool) -> float64 {
+        if (paired && f>=self.last-self.fade_out) { return self.weight; }
+        return Tl.envelope(self.weight,(f-self.first) as float64,(self.last-self.first) as float64,
+            self.fade_in as float64,self.fade_out as float64);
+    }
+
+    pub fn cycles(f:int32,rate:Tl.Rate) -> float64 {
+        if (!self.repeat) { return 0; }
+        const x=Tl.seconds_at(f-self.first,rate)*self.speed/(self.hi-self.lo);
+        return Math.Floor(x+1e-10);
+    }
+
+    pub fn time(f:int32,rate:Tl.Rate,turns:float64,duration:float64) -> float64 {
+        const span=self.hi-self.lo;
+        const elapsed=Tl.seconds_at(f-self.first,rate)*self.speed-turns*span;
+        const step=Math.Min(span,Math.Max(0,elapsed));
+        if (self.reverse) { return (self.hi-step)/duration; }
+        return (self.lo+step)/duration;
+    }
+}
+
+fn layer() -> Layer {
+    return new Layer {source:-1,first:0,last:0,lo:0,hi:0,speed:1,weight:1,fade_in:0,fade_out:0,
+        reverse:false,repeat:false,add:false,mirror:false,mute:false,solo:false,root:"source",
+        bones:Map.New(),shapes:Map.New(),face_pose:false};
+}
+
+// For two complementary full-weight overrides, the incoming mix already
+// multiplies the outgoing pose by (1-w). Fading that pose a second time
+// would pull the character towards the origin halfway through the overlap.
+fn crossfade(layers:List<Layer>,i:int32,index:int32,shape:bool) -> bool {
+    const l=layers.Get(i);
+    if (l.fade_out==0 || l.add || l.weight!=1) { return false; }
+    for j in (i+1)..layers.Len() {
+        const next=layers.Get(j);
+        if (shape && !next.shapes.Has(index)) { continue; }
+        if (!shape && !next.bones.Has(index)) { continue; }
+        return !next.add && next.weight==1 && next.first==l.last-l.fade_out && next.fade_in==l.fade_out;
+    }
+    return false;
+}
+
+// Scratch pose data only. Neither input curves nor input keys are rewritten.
+// Keeping one destination joint in flight bounds scratch memory to O(frames).
+class Sample {
+    rx:float64; ry:float64; rz:float64; tx:float64; ty:float64; tz:float64;
+    live:bool;
+
+    // Source u=1 is a real endpoint even on looping clips. In particular
+    // its displacement relative to u=0 must not wrap to zero.
+    pub fn read(t:Anim.Track,u:float64,mirror:bool) {
+        var a=0; var b=t.keys.Len()-1;
+        while (b-a>1) {
+            const mid=a+(b-a)/2;
+            if (t.keys.Get(mid).u<=u) { a=mid; } else { b=mid; }
+        }
+        const x=t.keys.Get(a); const y=t.keys.Get(b);
+        var f=0.0;
+        if (b>a) { f=Math.Min(1.0,Math.Max(0.0,(u-x.u)/(y.u-x.u))); }
+        var side=1.0;
+        if (mirror) { side= -1; }
+        self.rx=x.rx+(Pose.near(x.rx,y.rx)-x.rx)*f;
+        self.ry=side*(x.ry+(Pose.near(x.ry,y.ry)-x.ry)*f);
+        self.rz=side*(x.rz+(Pose.near(x.rz,y.rz)-x.rz)*f);
+        self.tx=side*(x.tx+(y.tx-x.tx)*f);
+        self.ty=x.ty+(y.ty-x.ty)*f;
+        self.tz=x.tz+(y.tz-x.tz)*f;
+    }
+
+    // Keep the relative rotation on the same branch through +/-180, even
+    // at partial weights. Re-wrapping every frame would reverse the blend.
+    pub fn delta(k:Sample,base:Sample,add:bool) {
+        var m=1.0; if (add) { m=0; }
+        self.rx=Pose.near(self.rx,k.rx-m*base.rx);
+        self.ry=Pose.near(self.ry,k.ry-m*base.ry);
+        self.rz=Pose.near(self.rz,k.rz-m*base.rz);
+        self.tx=k.tx-m*base.tx; self.ty=k.ty-m*base.ty; self.tz=k.tz-m*base.tz;
+    }
+
+    pub fn apply(d:Sample,w:float64) {
+        self.rx+=d.rx*w; self.ry+=d.ry*w; self.rz+=d.rz*w;
+        self.tx+=d.tx*w; self.ty+=d.ty*w; self.tz+=d.tz*w;
+        self.live=true;
+    }
+
+    pub fn nearest(prev:Sample) {
+        self.rx=Pose.near(prev.rx,self.rx); self.ry=Pose.near(prev.ry,self.ry); self.rz=Pose.near(prev.rz,self.rz);
+    }
+
+    pub fn valid() -> bool {
+        return Math.Abs(self.rx)<1000000 && Math.Abs(self.ry)<1000000 && Math.Abs(self.rz)<1000000
+            && Math.Abs(self.tx)<1000000 && Math.Abs(self.ty)<1000000 && Math.Abs(self.tz)<1000000;
+    }
+
+    pub fn same(b:Sample) -> bool {
+        return self.rx==b.rx && self.ry==b.ry && self.rz==b.rz && self.tx==b.tx && self.ty==b.ty && self.tz==b.tz;
+    }
+
+    pub fn row(t:float64,translate:bool) -> json {
+        const a=Json.Array();
+        Json.Push(a,Json.FromF64(t));
+        Json.Push(a,Json.FromF64(self.rx)); Json.Push(a,Json.FromF64(self.ry)); Json.Push(a,Json.FromF64(self.rz));
+        if (translate) {
+            Json.Push(a,Json.FromF64(self.tx)); Json.Push(a,Json.FromF64(self.ty)); Json.Push(a,Json.FromF64(self.tz));
+        }
+        return a;
+    }
+}
+
+fn blank() -> Sample {
+    return new Sample { rx:0,ry:0,rz:0,tx:0,ty:0,tz:0,live:false };
+}
+
+fn joint_keys(index:int32,joint:Rig.Bone,layers:List<Layer>,clips:List<Anim.Clip>,rate:Tl.Rate,frames:int32,loop:bool) -> json {
+    const poses:List<Sample> = List.New();
+    for i in 0..(frames+1) { poses.Push(blank()); }
+    var written=false;
+    for i in 0..layers.Len() {
+        const l=layers.Get(i);
+        if (!l.bones.Has(index)) {
+            // A sparse, mutually exclusive expression rig raises a single
+            // face plate. Reset previous plates when switching expressions.
+            if (written && l.face_pose && joint.name.StartsWith("face_")) {
+                const rest=blank(); const d=blank();
+                for f in l.first..(l.last+1) {
+                    const base=poses.Get(f);
+                    d.delta(rest,base,false); base.apply(d,l.gain(f,false));
+                }
+            }
+            continue;
+        }
+        const c=clips.Get(l.source);
+        const t=c.tracks.Get(l.bones.Get(index));
+        const k=blank(); const d=blank();
+        const first=blank(); const last=blank();
+        const paired=crossfade(layers,i,index,false);
+        const anchored=joint.parent<0 && l.root!="source";
+        const hold=blank();
+        var x=0.0; var y=0.0; var z=0.0;
+        if (anchored) {
+            var entry=l.lo/c.duration; var exit=l.hi/c.duration;
+            if (l.reverse) { entry=l.hi/c.duration; exit=l.lo/c.duration; }
+            first.read(t,entry,l.mirror); last.read(t,exit,l.mirror);
+            if (!l.add) {
+                var at=l.first;
+                if (!poses.Get(at).live && at>0 && poses.Get(at-1).live) { at-=1; }
+                const base=poses.Get(at);
+                if (base.live) {
+                    x=base.tx; y=base.ty; z=base.tz;
+                    hold.tx=x; hold.ty=y; hold.tz=z; hold.live=true;
+                }
+                else { x=first.tx; y=first.ty; z=first.tz; }
+            }
+        }
+        for f in l.first..(l.last+1) {
+            const turns=l.cycles(f,rate);
+            k.read(t,l.time(f,rate,turns,c.duration),l.mirror);
+            if (anchored) {
+                if (l.root=="lock") { k.tx=x; k.ty=y; }
+                else {
+                    k.tx+=x-first.tx+turns*(last.tx-first.tx);
+                    k.ty+=y-first.ty+turns*(last.ty-first.ty);
+                    k.tz+=z-first.tz+turns*(last.tz-first.tz);
+                }
+            }
+            const base=poses.Get(f);
+            // Across an adjacent cut there may be no underlying key for the
+            // first fade-in frame. Blend from the previous root.
+            if (hold.live) {
+                if (base.live) { hold.tx=base.tx; hold.ty=base.ty; hold.tz=base.tz; }
+                else { base.tx=hold.tx; base.ty=hold.ty; base.tz=hold.tz; }
+            }
+            d.delta(k,base,l.add); base.apply(d,l.gain(f,paired));
+        }
+        written=true;
+    }
+    const keys=Json.Array();
+    if (loop) {
+        // Own the closing key. Euler unwrapping it against the penultimate
+        // key must not alter frame 0 of a clip containing a full turn.
+        const closing=blank(); closing.apply(poses.Get(0),1);
+        poses.Set(frames,closing);
+    }
+    var translate=false;
+    for f in 0..(frames+1) {
+        const k=poses.Get(f);
+        if (f>0) { k.nearest(poses.Get(f-1)); }
+        if (!k.valid()) { return keys; }
+        if (k.tx!=0 || k.ty!=0 || k.tz!=0) { translate=true; }
+    }
+    for f in 0..(frames+1) {
+        const k=poses.Get(f);
+        // Keep both ends of a hold, including the last frame before a cut.
+        if (f>0 && f<frames && k.same(poses.Get(f-1)) && k.same(poses.Get(f+1))) { continue; }
+        Json.Push(keys,k.row(Tl.seconds_at(f,rate),translate));
+    }
+    return keys;
+}
+
+fn shape_keys(index:int32,rig:Rig.Rig,layers:List<Layer>,clips:List<Anim.Clip>,rate:Tl.Rate,frames:int32,loop:bool) -> json {
+    const target=rig.shapes.items.Get(index);
+    const values:List<float64> = List.New();
+    for f in 0..(frames+1) { values.Push(target.initial); }
+    for i in 0..layers.Len() {
+        const l=layers.Get(i);
+        if (!l.shapes.Has(index)) { continue; }
+        const paired=crossfade(layers,i,index,true);
+        const c=clips.Get(l.source);
+        const curve=c.shapes.items.Get(l.shapes.Get(index)).curve;
+        for f in l.first..(l.last+1) {
+            const u=l.time(f,rate,l.cycles(f,rate),c.duration);
+            const k=curve.sample(u*c.shapes.frames as float64);
+            const base=values.Get(f);
+            var delta=k-base;
+            if (l.add) { delta=k-target.initial; }
+            values.Set(f,target.clamp_weight(base+l.gain(f,paired)*delta));
+        }
+    }
+    const keys=Json.Array();
+    if (loop) { values.Set(frames,values.Get(0)); }
+    for f in 0..(frames+1) {
+        const v=values.Get(f);
+        if (f>0 && f<frames && v==values.Get(f-1) && v==values.Get(f+1)) { continue; }
+        const pair=Json.Array();
+        Json.Push(pair,J.idx(f)); Json.Push(pair,Json.FromF64(v));
+        Json.Push(keys,pair);
+    }
+    return keys;
+}
+
+fn markers_error(a:json,rate:Tl.Rate,frames:int32) -> string {
+    if (Json.Type(a)!="array" || Json.Len(a)>128) { return "markers: expected up to 128 events"; }
+    var prev=0;
+    for i in 0..Json.Len(a) {
+        const q=J.row(a,i); const at="markers"+J.at(i)+": ";
+        const reason=J.fields(q,"name time"); if (reason!="") { return at+reason; }
+        const name=J.text(q,"name");
+        if (!J.label(name) || name.Len()>64) { return at+"expected a name of 1..64 characters"; }
+        const raw=Json.Get(q,"time");
+        if (!J.number(raw) || Json.AsF64(raw)>Tl.seconds_at(frames,rate)+0.0001) { return at+"time must be in seconds within the shot"; }
+        const f=Tl.frame_at(Json.AsF64(raw),rate);
+        if (f<prev || f>frames) { return at+"marker times must be whole frames in ascending order"; }
+        prev=f;
+    }
+    return "";
+}
+
+fn build(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig,bake:bool) -> json {
+    const err=J.fields(recipe,"schema name fps frames loop layers markers");
+    if (err!="") { return failed(err); }
+    if (J.text(recipe,"schema")!="vbuilder.performance/1") { return failed("expected schema vbuilder.performance/1"); }
+    const name=J.text(recipe,"name");
+    if (!Packs.safe_id(name) || name.ToLower()!=name || name.Contains("-")) {
+        return failed("name must have 1..48 lowercase letters, digits or underscores");
+    }
+    const fps=Json.Get(recipe,"fps");
+    if (Json.Type(fps)=="array" && (!J.vector(fps,2) || Json.AsF64(J.row(fps,0))>120000 || Json.AsF64(J.row(fps,1))>1001)) {
+        return failed("fps: invalid rational rate");
+    }
+    const parsed=Tl.parse_rate_value(fps);
+    if (!parsed.ok) { return failed(parsed.error); }
+    const rate=parsed.rate;
+    if (!J.integer(Json.Get(recipe,"frames"),1,3600)) { return failed("frames must be an integer in 1..3600"); }
+    const frames=J.get_int(recipe,"frames",0);
+    if (Json.Has(recipe,"loop") && Json.Type(Json.Get(recipe,"loop"))!="bool") { return failed("loop: expected a boolean"); }
+    const loop=J.flag(recipe,"loop");
+    if (Json.Has(recipe,"markers")) {
+        const why=markers_error(Json.Get(recipe,"markers"),rate,frames);
+        if (why!="") { return failed(why); }
+    }
+    if (rig.count()<1) { return failed("empty target rig"); }
+    if (rig.count()>1048576/(frames+1)) { return failed("timeline exceeds 1,048,576 joint samples"); }
+    const indices:Map<string,int32> = Map.New();
+    for i in 0..rig.count() {
+        const bone=rig.bones.Get(i);
+        if (bone.name=="" || indices.Has(bone.name)) { return failed("empty or duplicate bone name: "+bone.name); }
+        indices.Set(bone.name,i);
+    }
+    const rows=Json.Get(recipe,"layers");
+    if (Json.Type(rows)!="array" || Json.Len(rows)==0) { return failed("layers: expected a non-empty array"); }
+    // Resolve repeats in constant time. Unreferenced previews may share
+    // names, so only diagnose duplicates when a layer selects a source.
+    const sources:Map<string,int32> = Map.New();
+    for i in 0..clips.Len() {
+        const id=clips.Get(i).name;
+        if (sources.Has(id)) { sources.Set(id,-1); }
+        else { sources.Set(id,i); }
+    }
+    const layers:List<Layer> = List.New();
+    var soloing=false;
+    for i in 0..Json.Len(rows) {
+        const l=layer();
+        const reason=l.read(J.row(rows,i),clips,rig,frames,indices,sources);
+        if (reason!="") { return failed("layers"+J.at(i)+": "+reason); }
+        if (l.solo && !l.mute) { soloing=true; }
+        layers.Push(l);
+    }
+    const active:List<Layer> = List.New();
+    for i in 0..layers.Len() {
+        if (layers.Get(i).active(soloing)) { active.Push(layers.Get(i)); }
+    }
+    if (active.Len()==0) { return failed("layers: no active layer with positive weight"); }
+    const bones:List<int32> = List.New();
+    for i in 0..rig.count() {
+        for j in 0..active.Len() {
+            if (active.Get(j).bones.Has(i)) { bones.Push(i); break; }
+        }
+    }
+    const targets:List<int32> = List.New();
+    for i in 0..rig.shapes.items.Len() {
+        for j in 0..active.Len() {
+            if (active.Get(j).shapes.Has(i)) { targets.Push(i); break; }
+        }
+    }
+    if (bones.Len()>1024 || targets.Len()>512) { return failed("timeline permits up to 1024 bone and 512 shape tracks"); }
+    const out=Json.Object();
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"active_layers",J.idx(active.Len())); Json.Set(out,"frames",J.idx(frames));
+    Json.Set(out,"tracks",J.idx(bones.Len())); Json.Set(out,"shapes",J.idx(targets.Len()));
+    if (!bake) { return out; }
+    const doc=Json.Object();
+    Json.Set(doc,"schema",Json.FromString("vbuilder.timeline/1"));
+    Json.Set(doc,"name",Json.FromString(name));
+    Json.Set(doc,"fps",Json.Parse(Tl.rate_json(rate)));
+    Json.Set(doc,"duration",Json.FromF64(Tl.seconds_at(frames,rate)));
+    Json.Set(doc,"loop",Json.FromBool(loop));
+    if (Json.Has(recipe,"markers")) { Json.Set(doc,"markers",Json.Parse(Json.Stringify(Json.Get(recipe,"markers")))); }
+    var total=0;
+    const tracks=Json.Array();
+    for i in 0..bones.Len() {
+        const index=bones.Get(i); const joint=rig.bones.Get(index);
+        const keys=joint_keys(index,joint,active,clips,rate,frames,loop);
+        if (Json.Len(keys)==0) { return failed("transform outside timeline range on "+joint.name); }
+        const row=Json.Object();
+        Json.Set(row,"bone",Json.FromString(joint.name)); Json.Set(row,"mode",Json.FromString("replace"));
+        Json.Set(row,"curve",Json.FromString("linear")); Json.Set(row,"keys",keys);
+        Json.Push(tracks,row); total+=Json.Len(keys);
+    }
+    Json.Set(doc,"tracks",tracks);
+    const shapes=Json.Array();
+    for i in 0..targets.Len() {
+        const index=targets.Get(i); const target=rig.shapes.items.Get(index);
+        const keys=shape_keys(index,rig,active,clips,rate,frames,loop);
+        const row=Json.Object();
+        Json.Set(row,"part",Json.FromString(target.part)); Json.Set(row,"name",Json.FromString(target.name));
+        Json.Set(row,"curve",Json.FromString("linear")); Json.Set(row,"keys",keys);
+        Json.Push(shapes,row); total+=Json.Len(keys);
+    }
+    if (targets.Len()>0) { Json.Set(doc,"shapes",shapes); }
+    Json.Set(out,"keys",J.idx(total)); Json.Set(out,"timeline",doc);
+    return out;
+}
+
+pub fn validate(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig) -> json {
+    return build(recipe,clips,rig,false);
+}
+
+pub fn compose(recipe:json,clips:List<Anim.Clip>,rig:Rig.Rig) -> json {
+    return build(recipe,clips,rig,true);
+}

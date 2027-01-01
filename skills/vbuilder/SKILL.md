@@ -13,6 +13,8 @@ Use `delivery surfaces MODEL.glb --json` for BlackEngine-PBR. Check `ok` and `cl
 
 Author PBR and NPR together with `material("steel", npr_style="ink")` or `material.set`. Compare `agent viewport --shading cel` with `--shading material` on the same frame. Styles are `cel` (default), `flat`, `ink`, `halftone`. Engine shaders must interpret GLB `extras.vbuilder_pbr`.
 
+For layered action editing, resolve names with `anim compose HERO.vproject --list --json`. Read [the recipe schema](../../docs/spec.md#project-actions-and-layered-performances). Keep the body and facial cues on separate masks. Preview the recipe without `-o`, then create a fresh timeline and check it with `timeline check TAKE.timeline.json --model HERO.vproject --json`. MCP `motion_compose` accepts the same recipe inline. Preserve the binding and its matching project actions together.
+
 Use [`anim lip-sync TIMING.json FACE.json BODY.json --offset-frames 0 -o NEW.timeline.json`](../../docs/lipsync.md) for timestamped mouth cues. Validate the merged take against the character binding. Never infer phoneme alignment from the presence of audio.
 
 Use `compare blender|maya|plugins --json` for separate [workflow inventories](../../docs/blender-replacement.md). Report total, native, partial, missing and `area_percent.not_native` for each. A `related_test` path points to source. Verify the case separately before claiming a pass.

@@ -744,6 +744,29 @@ The avian rigs `eagle`, `owl`, `raven`, `parrot` include `left_primary_00` … `
 
 Four-legged mammals use `left_` / `right_` + `fore_` / `hind_` + `upper`, `lower`, `heel`, `paw`; e.g. `beast_horse_trot` has a `left_fore_paw` track. Actions are in place, not world trajectories.
 
+### Project actions and layered performances
+
+A binding named `hero.binding.json` may have a sibling `hero.actions.json`. The latter uses `vbuilder.motion-library/1` with group ID `project`, authored joint names and original scene units. Its version is the SHA-256 of the canonical rest skeleton from `ActionBank.signature`. The fingerprint includes the kind, height and ordered bones, with named parents and joint endpoints. Height and endpoint components round to 0.000001 author units for identity only. Editing a skin does not change the skeleton fingerprint. A malformed or mismatched bank fails binding and composition. Project clips take precedence over same-named defaults. Installed groups retain their qualified names.
+
+`project status` can include `actionBank` on the active source and selected entries in `sources`. A linked file reports its path, SHA-256 and clip count. Invalid format produces a repair notice. Snapshots validate the rest skeleton and store the exact bytes as an animation asset of kind `actions`. A timeline strip can carry a single local action in `projectAction` with that same schema and matching clip name. An absent field preserves ordinary strip resolution.
+
+A `vbuilder.performance/1` recipe produces a `vbuilder.timeline/1` document. Only the recipe holds layer settings. Layer order is evaluation order. The output contains the evaluated curves. This is a document operation with no new vbuilder-pipe syntax.
+
+| Field | Meaning |
+|---|---|
+| `name`, `fps`, `frames` | 1–48 lowercase ASCII letters, digits or underscores. Use a timeline frame rate or rational pair. Frame zero and the endpoint `frames` (1–3600) are both sampled. |
+| `layers`, `loop`, `markers` | Nonempty array of layers, optional timeline loop flag and ascending `{name,time}` markers. Marker time is in seconds on whole frames. |
+| Layer `clip`, `start`, `end` | Exact resolved name and inclusive destination frames. Defaults are 0 and the last frame. End must exceed start. |
+| `offset`, `limit`, `speed`, `reverse`, `repeat` | Source range in seconds, defaulting to the whole clip. Speed is greater than zero and at most 16. Reverse and repeat are boolean. |
+| `mask` | `all`, `body`, `upper`, `lower`, `root`, `head`, `face`, `hands`, `left_hand`, `right_hand`, `left_arm`, `right_arm` or a nonempty array of unique destination joint names. Shape tracks use `face` or `all`. |
+| `mode`, `weight`, `fadeIn`, `fadeOut` | `override` or `add`, weight in [0,1], two nonnegative fade lengths in frames whose sum cannot exceed the layer span. |
+| `mirror`, `mute`, `solo` | Boolean flags. Mirroring exchanges left and right before applying the target mask. |
+| `root` | `source` retains authored root motion. `match` aligns entry to earlier motion and carries loop displacement. `lock` fixes horizontal root position and keeps vertical motion. |
+
+Desktop `--performance` resolves the same recipe in the animation workspace. The `vbuilder.gui.capture/1` report for a mix includes the `performance` path, `layers` count, current `frame` and `bank_sha256`.
+
+The command and MCP tool return `vbuilder.performance-report/1` on success. It includes the operation, project revision, bank digest, number of project clips and rig identity. List results include resolved clip records. Preview and write report frames, active layers, tracks, shapes, keys and the timeline SHA-256. Preview returns the document, write returns the new path. See the [animation walkthrough](ANIMATION.md#compose-a-performance).
+
 ### Motion groups
 
 `source_format` can also be `glb` or `gltf`. The importer validates the default TRS hierarchy, dense float streams and samplers for 1–512 animations. It uses one skin or derives the rest transforms of an unskinned hierarchy (up to 1024 joints). Skin deltas must be rigid. GLB export writes `asset.extras.motion_height_m` for translation retargeting; import estimates height when absent. `sources` rows contain `index`, `source_name`, `name`, `id`, `samples`, `fps` and `omitted_weights`. Missing names become `action_N`; collisions gain numeric suffixes in file order. Mixed takes import only skeletal motion; shape-only actions reject the group. The source pin covers the original file, or the glTF composite fingerprint for explicit external buffers. The converted manifest still has a 16 MiB limit.

@@ -1,0 +1,273 @@
+// BlackEngine AOT acceptance for the nine-layer Wanxi harbour performance.
+// Arguments: baked GLB, source timeline JSON. stdout is one result object.
+// The oracle expands sparse Euler keys without vbuilder or glTF sampling code.
+import FileSystem;
+import OperatingSystem;
+import "src/animation/SkeletalAnimator.wang" as Player;
+import "packages/wang-gltf/src/SkinnedAsset.wang" as GL;
+
+fn check(ok:bool,why:string) {
+    if (!ok) { OperatingSystem.stdio_write("stderr",why+"\n"); OperatingSystem.exit(1); }
+}
+fn buffer(n:int32)->List<float64> {
+    const out:List<float64> = List.New();
+    for i in 0..n { out.Push(0.0); }
+    return out;
+}
+fn item(array:json,i:int32)->json { return Json.Get(array,"["+ToString(i)+"]"); }
+fn number(row:json,i:int32)->float64 {
+    const v=item(row,i);
+    check((Json.Type(v)=="float" || Json.Type(v)=="int") && Math.Abs(Json.AsF64(v))<1000000,"Non-numeric key");
+    return Json.AsF64(v);
+}
+
+// The exported rig is parent-first. Unkeyed joints remain in bind pose.
+fn reference(a:GL.Asset,take:json)->List<float64> {
+    const dense=buffer(145*37*6);
+    const tracks=Json.Get(take,"tracks");
+    const names:List<string> = List.New();
+    check(Json.Len(tracks)==26,"Expected 26 sparse source tracks");
+    for i in 0..Json.Len(tracks) {
+        const tr=item(tracks,i);
+        const bone=Json.AsString(Json.Get(tr,"bone"));
+        const id=Player.Node(a,bone);
+        check(id>=0 && id<37 && !names.Contains(bone) && Json.AsString(Json.Get(tr,"curve"))=="linear","Source track "+bone);
+        names.Push(bone);
+        const keys=Json.Get(tr,"keys");
+        var left:int32= -1;
+        const width=Json.Len(item(keys,0));
+        check(width==4 || width==7,"Source key width "+bone);
+        for k in 0..Json.Len(keys) {
+            const row=item(keys,k);
+            const time=number(row,0)*30;
+            const right=(time+0.5) as int32;
+            check(Json.Len(row)==width && Math.Abs(time-right as float64)<1e-6 && right>left &&
+                right<=144 && (k!=0 || right==0),"Source key times "+bone);
+            for col in 1..width {
+                const at=id*6+col-1;
+                const stop=number(row,col);
+                dense.Set(right*222+at,stop);
+                if (left>=0) {
+                    const start=dense.Get(left*222+at);
+                    var f=left+1;
+                    while (f<right) {
+                        const u=(f-left) as float64 / (right-left) as float64;
+                        dense.Set(f*222+at,start+u*(stop-start));
+                        f+=1;
+                    }
+                }
+            }
+            left=right;
+        }
+        check(left==144,"Missing final key "+bone);
+    }
+    return dense;
+}
+
+// Independent 3x4 affine matrices, column-major. Compute Rz Ry Rx in
+// vbuilder's Z-up frame, conjugate by (x,y,z) -> (x,z,-y), then apply FK.
+class Oracle {
+    local:List<float64>; world:List<float64>;
+    fn forward(a:GL.Asset,keys:List<float64>,f:int32,n:int32) {
+        const deg=0.017453292519943295;
+        const k=f*222+n*6;
+        const x=keys.Get(k)*deg; const y=keys.Get(k+1)*deg; const z=keys.Get(k+2)*deg;
+        const sx=Math.Sin(x);const sy=Math.Sin(y);const sz=Math.Sin(z);
+        const cx=Math.Cos(x);const cy=Math.Cos(y);const cz=Math.Cos(z);
+        self.local.Set(0,cy*cz); self.local.Set(1,-sy); self.local.Set(2,-cy*sz);
+        self.local.Set(3,cx*sy*cz+sx*sz); self.local.Set(4,cx*cy); self.local.Set(5,sx*cz-cx*sy*sz);
+        self.local.Set(6,cx*sz-sx*sy*cz); self.local.Set(7,-sx*cy); self.local.Set(8,sx*sy*sz+cx*cz);
+        const node=a.nodes.Get(n);
+        self.local.Set(9,node.trs.Get(0)+keys.Get(k+3)*0.01);
+        self.local.Set(10,node.trs.Get(1)+keys.Get(k+5)*0.01);
+        self.local.Set(11,node.trs.Get(2)-keys.Get(k+4)*0.01);
+        const parent=node.parent*12;
+        for col in 0..4 {
+            const b=col*3;
+            for axis in 0..3 {
+                var value=self.local.Get(b+axis);
+                if (parent>=0) {
+                    const m=parent+axis;
+                    value=self.world.Get(m)*self.local.Get(b)+self.world.Get(m+3)*self.local.Get(b+1)+self.world.Get(m+6)*self.local.Get(b+2);
+                    if (col==3) { value+=self.world.Get(m+9); }
+                }
+                self.world.Set(n*12+b+axis,value);
+            }
+        }
+    }
+}
+
+fn distance(x:float64,y:float64,z:float64)->float64 { return Math.Sqrt(x*x+y*y+z*z); }
+
+// A rigid vertex on each switched expression and both feet verifies actual
+// skinning including the imported inverse binds, independently of pose.world.
+fn probes(a:GL.Asset)->List<int32> {
+    const out:List<int32> = List.New();
+    for n in 0..37 {out.Push(-1);}
+    for i in 0..a.weights.Len() {
+        const n=a.bones.Get(i);
+        if (a.weights.Get(i)>0.999999 && out.Get(n)<0) {out.Set(n,i/4);}
+    }
+    return out;
+}
+
+class Errors {
+    localM:float64; worldM:float64; basis:float64; skinM:float64;
+    fn compare(a:GL.Asset,p:Player.Player,f:int32,n:int32,local:List<float64>,world:List<float64>,bind:List<float64>,vertex:int32) {
+        const matrix=p.pose.world.data;
+        const pos=p.pose.local;
+        const b=n*10;
+        const err=distance(pos.Get(b)-local.Get(9),pos.Get(b+1)-local.Get(10),pos.Get(b+2)-local.Get(11));
+        self.localM=Math.Max(self.localM,err);
+        for col in 0..4 {
+            const actual=n*16+col*4;
+            const want=n*12+col*3;
+            const diff=distance(matrix.Get(actual)-world.Get(want),matrix.Get(actual+1)-world.Get(want+1),matrix.Get(actual+2)-world.Get(want+2));
+            if (col==3) {self.worldM=Math.Max(self.worldM,diff);} else {self.basis=Math.Max(self.basis,diff);}
+        }
+        if (vertex>=0) {
+            const x=a.positions.Get(vertex*3)-bind.Get(n*3);
+            const y=a.positions.Get(vertex*3+1)-bind.Get(n*3+1);
+            const z=a.positions.Get(vertex*3+2)-bind.Get(n*3+2);
+            var sum=0.0;
+            for axis in 0..3 {
+                const m=n*12+axis;
+                const expected=x*world.Get(m)+y*world.Get(m+3)+z*world.Get(m+6)+world.Get(m+9);
+                const delta=p.pose.Coordinate(a,vertex,axis)-expected;
+                sum+=delta*delta;
+            }
+            self.skinM=Math.Max(self.skinM,Math.Sqrt(sum));
+        }
+        if (!(self.localM<0.00001 && self.worldM<0.00001 && self.basis<0.00002 && self.skinM<0.00001)) {
+            check(false,"Frame "+ToString(f)+" "+a.nodes.Get(n).name+" local="+ToString(self.localM)+
+                " world="+ToString(self.worldM)+" basis="+ToString(self.basis)+" skin="+ToString(self.skinM));
+        }
+    }
+}
+
+// Remove head motion before evaluating the actual deformed face vertex.
+fn faceShift(a:GL.Asset,p:Player.Player,bind:List<float64>,head:int32,vertex:int32,axis:int32)->float64 {
+    const m=p.pose.world.data;
+    const b=head*16;
+    var shift=bind.Get(head*3+axis)-a.positions.Get(vertex*3+axis);
+    for k in 0..3 {
+        shift+=m.Get(b+axis*4+k)*(p.pose.Coordinate(a,vertex,k)-m.Get(b+12+k));
+    }
+    return shift;
+}
+
+fn main() {
+    const args=OperatingSystem.args();
+    check(args.Len()==2,"Usage: TakeCheck harbour.glb harbour.timeline.json");
+    const data=FileSystem.read_byte_buf(args.Get(0));
+    const a=GL.Read(data);
+    check(a.ok,a.error);
+    const src=FileSystem.read_text_record(args.Get(1));
+    const take=Json.Parse(src.data);
+    check(Json.AsString(Json.Get(take,"schema"))=="vbuilder.timeline/1" &&
+        Json.AsF64(Json.Get(take,"fps"))==30 && Math.Abs(Json.AsF64(Json.Get(take,"duration"))-4.8)<1e-6 &&
+        !Json.AsBool(Json.Get(take,"loop")),"Expected 144 nonlooping frame intervals at 30 Hz");
+    const name="custom_"+Json.AsString(Json.Get(take,"name"));
+    const id=Player.Clip(a,name);
+    check(a.clips.Len()==1 && id>=0 && a.joints.Len()==37,"Expected 37 joints and one "+name+" clip");
+    const clip=a.clips.Get(id);
+    check(Math.Abs(clip.duration-4.8)<1e-6 && clip.tracks.Len()==44,"Unexpected duration or channel count");
+    for i in 0..clip.tracks.Len() {
+        const track=clip.tracks.Get(i);
+        check(track.times.Len()==145,"Expected dense channels");
+        for f in 0..145 {
+            check(Math.Abs(track.times.Get(f)-(f as float64)/30)<0.000001,"Incorrect key timestamp");
+        }
+    }
+    const p=Player.TryNew(a,id,30); check(p.ok,p.error);
+    const keys=reference(a,take);
+    const oracle=new Oracle{local:buffer(12),world:buffer(37*12)};const bind=buffer(37*3);
+    const ids=probes(a);
+    const bones=["hips","spine","chest","neck","head","left_shoulder","left_upper_arm","left_lower_arm","left_hand","left_upper_leg","left_lower_leg","left_foot","left_toe","right_shoulder","right_upper_arm","right_lower_arm","right_hand","right_upper_leg","right_lower_leg","right_foot","right_toe","pony_root","pony_end","left_hem","right_hem","face_smile","face_laugh","face_wink","face_star","face_pout","face_cry","face_dizzy","face_shock","face_sleepy","face_smug","face_shy","face_heart"];
+    var sampleCount:int32=0;
+    for n in 0..37 {
+        const node=a.nodes.Get(n);
+        check(a.joints.Get(n)==n && Player.Node(a,bones.Get(n))==n && node.parent<n && node.trs.Len()==10,"Unexpected joint "+ToString(n));
+        for axis in 0..3 {
+            var value=node.trs.Get(axis);
+            if (node.parent>=0) {value+=bind.Get(node.parent*3+axis);}
+            bind.Set(n*3+axis,value);
+        }
+        if (ids.Get(n)>=0) {sampleCount+=1;}
+    }
+    const faces=["smile","wink","shock","smug"];
+    const faceNodes:List<int32> = List.New();
+    for i in 0..4 {
+        const n=Player.Node(a,"face_"+faces.Get(i));
+        check(ids.Get(n)>=0 && a.nodes.Get(n).parent==4,"No direct head-driven vertex for "+faces.Get(i));
+        faceNodes.Push(n);
+    }
+    const counts:List<int32> = List.New();
+    for i in 0..4 {counts.Push(0);}
+    const maxZ=buffer(4);
+    const errors=new Errors{localM:0,worldM:0,basis:0,skinM:0};
+    var walk=0.0;var run=0.0;var prev=0.0;
+    var peak=0.0;var jumpFrame:int32=0;var crouch=0.0;var land=0.0;var air=0.0;
+    for f in 0..145 {
+        const t=(f as float64)/30;
+        if (f>0) {check(p.Advance(a,f as int64,id,t,0,false,false),"Advance "+ToString(f));}
+        check(p.tick==f && Math.Abs(p.seconds-t)<1e-8,"Fixed step clock");
+        for n in 0..37 {
+            oracle.forward(a,keys,f,n);
+            errors.compare(a,p,f,n,oracle.local,oracle.world,bind,ids.Get(n));
+        }
+        var active:int32=0;
+        if (f>=14 && f<=21) {active=1;}
+        if (f>=71 && f<=88) {active=2;}
+        if (f>=126) {active=3;}
+        for j in 0..4 {
+            const v=ids.Get(faceNodes.Get(j));
+            const z=faceShift(a,p,bind,4,v,2);
+            const y=faceShift(a,p,bind,4,v,1);
+            var w=0.0;
+            if (j==active && j!=0) {w=1;}
+            if (j==0 && active!=0) {w= -1;}
+            check(Math.Abs(z-0.06*w)<0.00001 && Math.Abs(y+0.028*w)<0.00001,
+                "Face skin mismatch "+faces.Get(j)+" at "+ToString(f));
+            if (j==active) {counts.Set(j,counts.Get(j)+1);}
+            maxZ.Set(j,Math.Max(maxZ.Get(j),Math.Abs(z)));
+        }
+        const m=p.pose.world.data;
+        const spread=m.Get(11*16+14)-m.Get(19*16+14);
+        if (f>0 && f<=30) {walk+=Math.Abs(spread-prev);}
+        if (f>36 && f<=66) {run+=Math.Abs(spread-prev);}
+        prev=spread;
+        const hip=m.Get(13)-bind.Get(1);
+        if (f>=66 && f<=88) {
+            if (hip>peak) {peak=hip;jumpFrame=f;}
+            air=Math.Max(air,Math.Min(m.Get(11*16+13)-bind.Get(11*3+1),m.Get(19*16+13)-bind.Get(19*3+1)));
+        }
+        if (f>=88 && f<=94) {land=Math.Max(land,-hip);}
+        if (f>=97 && f<=116) {crouch=Math.Max(crouch,-hip);}
+    }
+    check(walk>0.5 && run>walk*1.1,"No distinct walk/run foot movement: "+ToString(walk)+" vs "+ToString(run));
+    check(peak>0.2 && air>0.1 && land>0.03 && crouch>0.1,"No distinct jump/landing/crouch");
+    const report=Json.Object();
+    Json.Set(report,"ok",Json.FromBool(true));
+    Json.Set(report,"clip",Json.FromString(name));
+    Json.Set(report,"frames",Json.FromI64(p.tick+1));
+    Json.Set(report,"joints",Json.FromI64(a.joints.Len()));
+    Json.Set(report,"joint_samples",Json.FromI64(37*(p.tick+1)));
+    Json.Set(report,"rigid_vertex_samples",Json.FromI64(sampleCount*(p.tick+1)));
+    Json.Set(report,"max_local_m",Json.FromF64(errors.localM));
+    Json.Set(report,"max_world_m",Json.FromF64(errors.worldM));
+    Json.Set(report,"max_basis_error",Json.FromF64(errors.basis));
+    Json.Set(report,"max_skin_m",Json.FromF64(errors.skinM));
+    for j in 0..4 {
+        Json.Set(report,faces.Get(j)+"_frames",Json.FromI64(counts.Get(j)));
+        Json.Set(report,faces.Get(j)+"_max_abs_z_m",Json.FromF64(maxZ.Get(j)));
+    }
+    Json.Set(report,"walk_ankle_separation_travel_m_per_s",Json.FromF64(walk));
+    Json.Set(report,"run_ankle_separation_travel_m_per_s",Json.FromF64(run));
+    Json.Set(report,"jump_hip_rise_m",Json.FromF64(peak));
+    Json.Set(report,"jump_frame",Json.FromI64(jumpFrame));
+    Json.Set(report,"both_ankles_rise_m",Json.FromF64(air));
+    Json.Set(report,"landing_hip_drop_m",Json.FromF64(land));
+    Json.Set(report,"crouch_hip_drop_m",Json.FromF64(crouch));
+    Io.Println(Json.Stringify(report));
+}

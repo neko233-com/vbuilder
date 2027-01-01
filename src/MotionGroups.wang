@@ -3,6 +3,7 @@
 // network. A whole group validates before any of its clips become visible.
 import "EditJson.wang" as J;
 import "FsUtil.wang" as Files;
+import "ProjectCapacity.wang" as Capacity;
 
 pub fn slug(id:string) -> bool {
     if (id.Len()<1 || id.Len()>48) { return false; }
@@ -34,27 +35,141 @@ pub fn matches(index:string,query:string) -> bool {
     return true;
 }
 
+// Json.Get copies the entire selected subtree. Project captures can contain
+// millions of keys. After JsonGuard validates the wire syntax, retain dense
+// key arrays as byte ranges and give the normal metadata reader only their
+// indices. Both track rows and bone-keyed objects share the same decoder.
+class KeyRanges {
+    data:bytes; start:List<int32>; stop:List<int32>; claimed:List<bool>; count:int32;
+
+    fn compact(raw:string) -> string {
+        self.data=raw.AsBytes();
+        const chunks:List<string> = List.New();
+        var depth=0; var level4=0; var level5=0; var opened= -1;
+        var i=0; var last=0;
+        while (i<self.data.Len()) {
+            const c=self.data[i] as int32;
+            if (c==34) {
+                i+=1;
+                while (i<self.data.Len() && self.data[i]!=34) {
+                    if (self.data[i]==92) { i+=1; }
+                    i+=1;
+                }
+            } else if (c==91 || c==123) {
+                // Only an array directly in a tracks object (depth 4) or a
+                // track row (depth 5) can carry key data. Unknown fields and
+                // invalid nesting are still rejected by the metadata reader.
+                if (c==91 && opened<0 && ((depth==4 && level4==123) || (depth==5 && level5==123))) {
+                    chunks.Push(self.data.Slice(last,i).AsString());
+                    chunks.Push(ToString(self.start.Len()));
+                    self.start.Push(i); self.claimed.Push(false); opened=depth;
+                }
+                depth+=1;
+                if (depth==4) { level4=c; }
+                if (depth==5) { level5=c; }
+            } else if (c==93 || c==125) {
+                depth-=1;
+                if (depth==opened) { self.stop.Push(i); last=i+1; opened= -1; }
+            }
+            i+=1;
+        }
+        if (last==0) { return raw; }
+        chunks.Push(self.data.Slice(last,self.data.Len()).AsString());
+        return chunks.Join("");
+    }
+
+    fn claim(index:int32) -> bool {
+        if (index<0 || index>=self.stop.Len() || self.claimed.Get(index)) { return false; }
+        self.claimed.Set(index,true); self.count+=1;
+        return true;
+    }
+}
+
+fn ranges() -> KeyRanges {
+    return new KeyRanges {data:Bytes.New(0),start:List.New(),stop:List.New(),claimed:List.New(),count:0};
+}
+
 pub class Channel {
     // Fixed stride for playback, with the original row length for re-export.
     name:string; source:string; samples:List<float64>; lengths:List<int32>;
+
+    fn dense(src:KeyRanges,slot:int32) -> string {
+        if (!src.claim(slot)) { return "invalid key array: "+self.source; }
+        var i=src.start.Get(slot)+1;
+        const stop=src.stop.Get(slot);
+        const data=src.data;
+        var width= -1; var prev= -1.0;
+        while (i<stop) {
+            const c=data[i] as int32;
+            if (c<=32 || c==44) { i+=1; continue; }
+            if (c==91 && width<0) { width=0; i+=1; continue; }
+            if (c==93 && (width==4 || width==7)) {
+                self.lengths.Push(width);
+                for k in width..7 { self.samples.Push(0); }
+                width= -1; i+=1; continue;
+            }
+            if (width<0 || width>=7 || (c!=45 && (c<48 || c>57))) {
+                return "expected [phase,rx,ry,rz,tx?,ty?,tz?] at "+self.source+J.at(self.lengths.Len());
+            }
+            const from=i;
+            // As in FbxArray, keep ordinary decimals in registers. Delegate
+            // long mantissas and exponents to the same guarded JSON parser
+            // used by the ordinary reader (ToF64 truncates some exponents).
+            if (c==45) { i+=1; }
+            var n:int64=0; var scale:int64=1; var dot=false; var digits=0;
+            while (i<stop && digits<18) {
+                const ch=data[i] as int32;
+                if (ch==46) { dot=true; }
+                else if (ch>=48 && ch<=57) {
+                    n=n*10+ch-48; digits+=1;
+                    if (dot) { scale*=10; }
+                } else { break; }
+                i+=1;
+            }
+            var value=0.0;
+            if (n<=9007199254740991 && (i==stop || data[i]<=32 || data[i]==44 || data[i]==93)) {
+                value=(n as float64)/(scale as float64);
+                if (c==45) { value= -value; }
+            } else {
+                while (i<stop && data[i]>32 && data[i]!=44 && data[i]!=93) { i+=1; }
+                value=Json.AsF64(Json.Parse(data.Slice(from,i).AsString()));
+            }
+            if (!(Math.Abs(value)<=1e9)) { return "invalid key value: "+self.source; }
+            if (width==0) {
+                if (value<=prev || value>1 || (self.lengths.Len()==0 && value!=0)) { return "keys must increase from 0 to 1: "+self.source; }
+                prev=value;
+            }
+            self.samples.Push(value); width+=1;
+        }
+        if (self.lengths.Len()<2) { return "expected at least two keys: "+self.source; }
+        if (prev!=1) { return "last key must be at 1: "+self.source; }
+        return "";
+    }
 }
 pub class Motion {
     id:string; name:string; key:string; tags:List<string>; rig:string;
     height:float64; duration:float64; loop:bool; num:int32; den:int32;
     tracks:List<Channel>; search:string; count:int32; used:Map<string,bool>; sources:Map<string,bool>;
 
-    fn channel(source:string,keys:json,mapping:Map<string,string>) -> string {
+    fn channel(source:string,keys:json,mapping:Map<string,string>,project:bool,blocks:KeyRanges) -> string {
         if (!J.label(source) || self.sources.Has(source)) { return "invalid or duplicate joint name: "+source; }
         self.sources.Set(source,true);
         var name=source; if (mapping.Has(name)) { name=mapping.Get(name); }
         if (self.used.Has(name)) { return "duplicate destination joint: "+name; }
         self.used.Set(name,true);
-        if (Json.Type(keys)!="array" || Json.Len(keys)<2 || Json.Len(keys)>3601) {
+        const channel=new Channel {name:name,source:source,samples:List.New(),lengths:List.New()};
+        if (project && blocks.start.Len()>0 && J.integer(keys,0,blocks.start.Len()-1)) {
+            const err=channel.dense(blocks,Json.AsI64(keys) as int32);
+            if (err!="") { return err; }
+            self.count+=channel.lengths.Len(); self.tracks.Push(channel);
+            self.search+=" "+source+" "+name; return "";
+        }
+        if (Json.Type(keys)!="array" || Json.Len(keys)<2 || (!project && Json.Len(keys)>3601)) {
+            if (project) { return "expected at least two keys: "+source; }
             return "expected 2..3601 keys: "+source;
         }
         self.count+=Json.Len(keys);
-        if (self.count>262144) { return "too many keys in one motion"; }
-        const channel=new Channel {name:name,source:source,samples:List.New(),lengths:List.New()};
+        if (!project && self.count>262144) { return "too many keys in one motion"; }
         var prev= -1.0;
         for i in 0..Json.Len(keys) {
             const row=J.row(keys,i);
@@ -76,17 +191,24 @@ pub class Motion {
         self.search+=" "+source+" "+name; return "";
     }
 
-    fn read(entry:json) -> string {
+    fn read(entry:json,project:bool,blocks:KeyRanges) -> string {
         const bad=J.fields(entry,"id name duration loop tracks tags rig height fps map");
         if (bad!="") { return bad; }
+        if (project) {
+            if (!Json.Has(entry,"height") || !Json.Has(entry,"rig") || Json.Has(entry,"map")) { return "project actions require rig and height without a joint map"; }
+            if (self.name=="bind_pose" || self.name.Contains("/") || self.name.Contains(r#"\"#)) { return "expected an unqualified action name other than bind_pose"; }
+            self.num=0; self.den=0;
+        }
         if (!slug(self.id) || !J.label(self.name) || self.name.Len()>96) { return "invalid motion id or name"; }
         if (Json.Type(Json.Get(entry,"loop"))!="bool" || !J.number(Json.Get(entry,"duration"))) { return "expected loop and duration"; }
         self.duration=Json.AsF64(Json.Get(entry,"duration")); self.loop=J.flag(entry,"loop");
-        if (self.duration<=0.01 || self.duration>600) { return "motion duration must be in (0.01,600]"; }
+        if (project) {
+            if (self.duration<0.000001 || self.duration>=1000000) { return "invalid project action duration"; }
+        } else if (self.duration<=0.01 || self.duration>600) { return "motion duration must be in (0.01,600]"; }
         if (Json.Has(entry,"height")) {
             if (!J.number(Json.Get(entry,"height"))) { return "expected source rig height"; }
             self.height=Json.AsF64(Json.Get(entry,"height"));
-            if (self.height<0.0001 || self.height>10000000) { return "invalid source rig height"; }
+            if (self.height<=0 || (!project && (self.height<0.0001 || self.height>10000000))) { return "invalid source rig height"; }
         }
         if (Json.Has(entry,"rig")) {
             self.rig=J.text(entry,"rig"); if (!J.label(self.rig)) { return "invalid rig label"; }
@@ -128,13 +250,13 @@ pub class Motion {
             for i in 0..names.Len() {
                 const key=names.Get(i);
                 if (key.Contains(".") || key.Contains("[") || key.Contains("]")) { return "use track rows for joints with dots or brackets"; }
-                const err=self.channel(key,Json.Get(data,key),mapping);
+                const err=self.channel(key,Json.Get(data,key),mapping,project,blocks);
                 if (err!="") { return err; }
             }
         } else if (Json.Type(data)=="array" && Json.Len(data)<=1024) {
             for i in 0..Json.Len(data) {
                 const tr=J.row(data,i); const why=J.fields(tr,"bone keys"); if (why!="") { return why; }
-                const err=self.channel(J.text(tr,"bone"),Json.Get(tr,"keys"),mapping);
+                const err=self.channel(J.text(tr,"bone"),Json.Get(tr,"keys"),mapping,project,blocks);
                 if (err!="") { return err; }
             }
         }
@@ -149,7 +271,7 @@ pub class Group {
     id:string; name:string; version:string; raw:string; sha:string; error:string;
     items:List<Motion>; slots:Map<string,int32>; total:int32;
 
-    fn load(doc:json) -> string {
+    fn load(doc:json,project:bool,blocks:KeyRanges) -> string {
         const bad=J.fields(doc,"schema id name version clips"); if (bad!="") { return bad; }
         if (J.text(doc,"schema")!="vbuilder.motion-library/1") { return "expected vbuilder.motion-library/1"; }
         self.id=J.text(doc,"id"); self.name=J.text(doc,"name");
@@ -160,7 +282,16 @@ pub class Group {
             if (!J.label(self.version) || self.version.Len()>64) { return "invalid motion group version"; }
         }
         const rows=Json.Get(doc,"clips"); const names:Map<string,bool> = Map.New();
-        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || Json.Len(rows)>512) { return "a group needs 1..512 motions"; }
+        if (project) {
+            if (self.id!="project" || self.version.Len()!=64) { return "expected project id and skeleton digest"; }
+            for i in 0..64 {
+                if (!"0123456789abcdef".Contains(self.version.Substr(i,1))) { return "invalid skeleton digest"; }
+            }
+        }
+        if (Json.Type(rows)!="array" || Json.Len(rows)<1 || (!project && Json.Len(rows)>512)) {
+            if (project) { return "a project needs at least one motion"; }
+            return "a group needs 1..512 motions";
+        }
         for i in 0..Json.Len(rows) {
             const row=J.row(rows,i); const id=J.text(row,"id"); const name=J.text(row,"name");
             if (self.slots.Has(id)) { return "duplicate motion id: "+id; }
@@ -168,19 +299,45 @@ pub class Group {
             const key=self.id+"/"+id;
             const motion=new Motion {id:id,name:name,key:key,tags:List.New(),rig:"humanoid",height:1800,
                 duration:0,loop:false,num:30,den:1,tracks:List.New(),search:key+" "+self.name+" "+name,count:0,used:Map.New(),sources:Map.New()};
-            const issue=motion.read(row); if (issue!="") { return "clips"+J.at(i)+": "+issue; }
-            self.total+=motion.count; if (self.total>524288) { return "too many keys in one group"; }
+            const issue=motion.read(row,project,blocks); if (issue!="") { return "clips"+J.at(i)+": "+issue; }
+            self.total+=motion.count; if (!project && self.total>524288) { return "too many keys in one group"; }
             names.Set(name.ToLower(),true); self.slots.Set(id,i); self.items.Push(motion);
         }
+        if (blocks.count!=blocks.start.Len()) { return "unexpected or duplicate key arrays"; }
         return "";
     }
 }
 
-pub fn parse(raw:string) -> Group {
-    const group=new Group {id:"",name:"",version:"1",raw:raw,sha:"",error:"",items:List.New(),slots:Map.New(),total:0};
-    if (raw.AsBytes().Len()>limit()) { group.error="motion library exceeds 16 MiB"; return group; }
+pub fn parse(raw:string) -> Group { return decode(raw,false); }
+// Installed groups keep their existing budgets. Local captures share the
+// project's byte ceiling and may contain long, densely sampled channels.
+pub fn parse_project(raw:string) -> Group { return decode(raw,true); }
+
+fn group_of(raw:string) -> Group {
+    return new Group {id:"",name:"",version:"1",raw:raw,sha:"",error:"",items:List.New(),slots:Map.New(),total:0};
+}
+
+// A strip embeds one independent motion. Its enclosing timeline has already
+// passed syntax and byte checks, so no intermediate text or second JSON parse.
+pub fn project_action(doc:json) -> Group {
+    const group=group_of("");
+    if (Json.Type(doc)!="object" || Json.Len(Json.Get(doc,"clips"))!=1) {
+        group.error="expected exactly one embedded project action"; return group;
+    }
+    group.error=group.load(doc,true,ranges());
+    return group;
+}
+
+fn decode(raw:string,project:bool) -> Group {
+    const group=group_of(raw);
+    if (project) {
+        group.error=Capacity.text_error("Project actions",raw);
+        if (group.error!="") { return group; }
+    } else if (!Capacity.text_fits(raw,limit() as int32)) { group.error="motion library exceeds 16 MiB"; return group; }
     if (!J.object(raw)) { group.error="invalid motion library JSON"; return group; }
-    group.error=group.load(Json.Parse(raw));
+    const blocks=ranges(); var metadata=raw;
+    if (project) { metadata=blocks.compact(raw); }
+    group.error=group.load(Json.Parse(metadata),project,blocks);
     if (group.error!="") { group.items.Clear(); group.slots=Map.New(); return group; }
     group.sha=Crypto.Sha256(raw); return group;
 }

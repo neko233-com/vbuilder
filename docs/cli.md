@@ -59,6 +59,12 @@ Use `uv.pack` with [`lock_groups` and `keep_overlap`](uv-tools.md#uv-锁定组) 
 
 **[XYZ rotation filtering](curve-edit.md)**: `anim curve-edit CURVE.json OPS.json --out FILE --json` accepts `[{"op":"euler_filter","channels":["rx","ry","rz"]}]`. For timeline tracks use Agent `anim.unwrap` with `joint_xyz:true`.
 
+Open an editable mix with `vbuilder HERO.vproject --performance TAKE.performance.json --time 2.5`. The animation workspace starts paused at that second. Use one of `--anim`, `--timeline` or `--performance`. Capture JSON for a performance includes the recipe path in `performance`, its `layers` count, `frame` and `bank_sha256`.
+
+For an explicit timeline, `--model HERO.vproject` resolves the active scene, binding and art review. Omit `--binding` and use a JSON take as the first argument. Passing a project as the take itself continues to select its linked timeline.
+
+MCP `motion_compose` takes `project` and either `list:true` or an inline `recipe` object with optional `out`. Compare `project_revision`, `bank_sha256` and `timeline_sha256` when promoting a preview. The [walkthrough](ANIMATION.md#compose-a-performance) includes sampling and export.
+
 `timeline check`, `sample` and `bake` read [graph tracks](timeline.md) directly. No conversion flag is needed for per-axis step, linear or Bézier keys. Check frames on both sides of a held key.
 The same commands honor sliced strips' source phase, fade windows and exclusive end frames.
 
@@ -474,7 +480,7 @@ Exits 2 if no `-o` given.
 ```text
 vbuilder [scene.vproject|file.vbuilder|model] [--preset camera|character|chibi|weapon|prop|level|bracket|flange|parts]
          [--lang ID] [--keymap ID] [--preferences] [--tool select|move|rotate|scale]
-         [--run TRUSTED.wang] [--anim CLIP | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
+         [--run TRUSTED.wang] [--anim CLIP | --performance FILE.performance.json | --timeline FILE.timeline.json] [--time SECONDS] [--bones] [--no-reload]
          [--reference FILE.png|FILE.views.json [--overlay wipe|ghost|only|off]]
          [--shading studio|cel|material|solid|wire|blackengine] [--select NAME] [--ortho] [--no-grid]
          [--yaw D] [--pitch D] [--zoom F] [--tab 0..5] [--workspace modeling|level|uv|rig|animation|curves|sculpt|weights|nodes|render] [--ui-scale N]
@@ -805,6 +811,8 @@ Character animation without a DCC tool. Full naming spec and pipeline details:
 
 | Command | What it does |
 |---|---|
+| `anim compose HERO.vproject --list --json` | List the actor's resolved actions with source, exact name, duration, loop flag and track count. |
+| `anim compose HERO.vproject RECIPE.json [-o NEW.timeline.json] [--json]` | Evaluate [ordered layers](spec.md#project-actions-and-layered-performances). Omit `-o` to preview. Output creation refuses existing files and detects changed inputs. |
 | `anim names` / `anim list` | print 128 built-ins plus installed clips (name, length, loop/once, track count); `--json` adds rigs and the naming rule |
 | `anim dynamics [INPUT] [--settings FILE] [--hair ID] [--cloth ID] [--surface-ccd] [--drift ID] -o NEW.vproject\|NEW.glb` | [Secondary motion](#secondary-motion): wind, costumes, hair and flying particles as portable skeletal keys. |
 | `anim creature list` / `anim creature SPECIES [--motion ID] [--size MM] -o NEW.vproject\|NEW.glb\|motions.json` | [Rigged creatures](#rigged-creatures) with deformable meshes and editable actions. |

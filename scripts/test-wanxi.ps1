@@ -8,9 +8,14 @@ param(
     [string]$EngineRoot='../BlackEngine',
     [string]$WangExe=$env:WANG_EXE,
     [ValidateSet('patrol','storm')][string]$Scene,
-    [switch]$Play
+    [switch]$Play,
+    [switch]$Compose,
+    [string]$Cli
 )
 $ErrorActionPreference='Stop'
+if ($Compose -and ($Scene -or $Knit -or $Play -or $Preview -or $WindowFrames)) {
+    throw 'Run -Compose separately from the scene and garment tests'
+}
 if ($Scene -and $Knit) { throw 'Run -Scene separately from -Knit' }
 if ($Play -and (!$Scene -or $Preview -or $WindowFrames)) {
     throw 'Use -Play with -Scene alone. Omit -Preview and -WindowFrames for interactive play.'
@@ -50,7 +55,8 @@ try {
         throw 'Wanxi requires macOS arm64 or Windows x64'
     }
     $w=& ./scripts/resolve-wang.ps1 -WangExe $WangExe
-    $env:CWANG=& ./scripts/wang-mode.ps1 -Profile Application
+    $profileName=if ($Compose) { 'Core' } else { 'Application' }
+    $env:CWANG=& ./scripts/wang-mode.ps1 -Profile $profileName
     $e=(Resolve-Path -LiteralPath $EngineRoot).Path
     $rev=git -C $e rev-parse HEAD
     if ($LASTEXITCODE) { throw 'Cannot identify BlackEngine checkout' }
@@ -73,6 +79,44 @@ try {
     } })
     & ./scripts/stage-imports.ps1 -WangExe $w -EngineFiles $inputs
     if ($LASTEXITCODE) { throw 'Engine imports failed' }
+    if ($Compose) {
+        $exe=if ($IsWindows) { 'vbuilder.exe' } else { 'vbuilder' }
+        if (!$Cli) { $Cli=if ($IsWindows) { './build/bin/vbuilder-cli.exe' } else { './build/bin/vbuilder-cli' } }
+        $Cli=(Resolve-Path -LiteralPath $Cli).Path
+        $actor="$Character/patrol.vproject"
+        $recipe="$Character/patrol.performance.json"
+        $take="$d/harbour.timeline.json"
+        $asset="$d/harbour.glb"
+        Copy-Item integration/TakeCheck.wang $d
+        & $w check "$d/TakeCheck.wang"
+        if ($LASTEXITCODE) { throw 'Playback ownership check failed' }
+        & $w build-bin "$d/TakeCheck.wang" --backend native --no-plugins -o "$d/check"
+        if ($LASTEXITCODE) { throw 'Playback AOT build failed' }
+        & $Cli anim compose $actor $recipe -o $take --json > "$d/composition.json"
+        if ($LASTEXITCODE) { throw "Composition failed. See $d/composition.json" }
+        $mix=Get-Content "$d/composition.json" -Raw | ConvertFrom-Json
+        if (!$mix.ok -or $mix.project_clips -ne 43 -or $mix.active_layers -ne 9 -or
+            $mix.timeline_sha256 -ne (Get-FileHash $take).Hash -or
+            $mix.bank_sha256 -ne (Get-FileHash "$Character/patrol.actions.json").Hash) {
+            throw 'Unexpected action bank, layer count or output digest'
+        }
+        & $Cli timeline bake $take --model $actor -o $asset --json > "$d/export.json"
+        if ($LASTEXITCODE) { throw "Timeline export failed. See $d/export.json" }
+        & "$d/check/$exe" $asset $take > "$d/playback.json"
+        if ($LASTEXITCODE) { throw "BlackEngine did not reproduce the take in $asset" }
+        $result=Get-Content "$d/playback.json" -Raw | ConvertFrom-Json
+        if (!$result.ok -or $result.joint_samples -ne 5365) { throw 'Incomplete animation playback' }
+        [ordered]@{
+            engine=$rev; sources=$hashes; wang=(& $w --version | Out-String).Trim()
+            host=[Runtime.InteropServices.RuntimeInformation]::OSDescription; cwang=$env:CWANG
+            driver=(Get-FileHash "$d/TakeCheck.wang").Hash; cli=(Get-FileHash $Cli).Hash
+            recipe=(Get-FileHash $recipe).Hash; bank=$mix.bank_sha256; project_revision=$mix.project_revision
+            timeline=$mix.timeline_sha256; glb=(Get-FileHash $asset).Hash
+            receipt=(Get-FileHash "$d/playback.json").Hash
+        } | ConvertTo-Json -Depth 5 | Set-Content "$d/run.json"
+        Write-Output $d
+        return
+    }
     Copy-Item integration/WanxiRuntime.wang,integration/KnitFit.wang $d
     if ($Scene) {
         $Scene=$Scene.ToLowerInvariant()

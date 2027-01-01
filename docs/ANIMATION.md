@@ -21,6 +21,30 @@ $vb = "./build/bin/vbuilder-cli"
 & $vb anim retarget --anim walk,attack,death --from humanoid --to animal_humanoid --json
 ```
 
+## Compose a performance
+
+Open a bound project and use the Animation workspace's Motion panel. Choose **动作合成** in the Chinese UI, search the actor's clips, then choose **接续动作** to append a section or **叠加动作** to layer a gesture. Under **时序** and **混合**, adjust the span, speed, fades and mask. Set the lower layer to `body` and a blink or smile to `face` to keep locomotion running. Check the overlap with **预览合成**. Save a `.performance.json` to keep the layers editable. Use **转为可编辑动作** for an editable take with sampled keys. Layer undo and redo are separate from edits to that take.
+
+For a complete example build [Wanxi](../examples/characters/wanxi/README.md) first. Use its output folder for `$out`. The [nine layers](../examples/characters/wanxi/patrol.performance.json) combine walking, running, jumping, landing, crouching and listening with three expression cues. The output covers 4.8 seconds at 30 fps.
+
+```powershell
+$vb = "./build/bin/vbuilder-cli"
+$actor = "$out/patrol.vproject"
+$mix = "$out/patrol.performance.json"
+$take = "$out/harbour.timeline.json"
+& ./build/bin/vbuilder $actor --performance $mix --time 2.5
+& $vb anim compose $actor --list --json
+& $vb anim compose $actor $mix --json
+& $vb anim compose $actor $mix -o $take --json
+& $vb timeline check $take --model $actor --json
+& $vb timeline sample $take --model $actor --frame 17 --bone face_wink --json
+& $vb timeline bake $take --model $actor -o "$out/harbour.glb" --json
+```
+
+A project's optional `.actions.json` sits next to its matching `.binding.json`. Project actions keep the character's original bone names and units. For another rig, first use the motion library mapping and retargeting tools. Changing the rest skeleton requires regenerating the local bank. The list operation reports each resolved action's origin. Composition checks the requested target, layer names, timing, masks, joint and shape tracks. Wang evaluates the layers on the CPU. The viewport can run skinning and rasterization on the GPU.
+
+`--model HERO.vproject` applies the project's active model, binding and art review rules to the explicit take. This leaves its linked timeline intact. The exported curves can play independently of the recipe and motion library. Keep the source recipe and bank to revise the mix. [Layer reference](spec.md#project-actions-and-layered-performances)
+
 ## Catalog and preview
 
 The first 20 entries are the core set below. Another 108 procedural clips cover Travel

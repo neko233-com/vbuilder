@@ -1,0 +1,290 @@
+// Project actions use the library wire format but their keys already belong
+// to the destination skeleton and units. Never retarget or synthesize tracks.
+import "Anim.wang" as Anim;
+import "Binding.wang" as Binding;
+import "Core.wang" as Core;
+import "EditJson.wang" as J;
+import "FaunaMotion.wang" as Fauna;
+import "FsUtil.wang" as Files;
+import "MotionGroups.wang" as Groups;
+import "ProjectCapacity.wang" as Capacity;
+import "Rig.wang" as Rig;
+import "StudioPacks.wang" as Packs;
+
+pub fn path(binding:string) -> string {
+    const suffix=".binding.json";
+    if (!binding.ToLower().EndsWith(suffix)) { return ""; }
+    return binding.Substr(0,binding.Len()-suffix.Len())+".actions.json";
+}
+
+fn stat(file:string) -> json {
+    const res=Sys.FsStat(Files.to_fs_path(file),false);
+    Files.restore_cwd_root();
+    return Json.Get(res,"value");
+}
+
+// Absence (-1) is optional, a link or non-file (-2) is an error. Preserve
+// the original byte size so snapshot tools can explain a capacity violation.
+pub fn file_state(file:string) -> int64 {
+    if (file=="") { return -1; }
+    const full=Files.abs_path(file);
+    var dir=Files.parent_of(full);
+    while (dir!="" && dir!="/" && !dir.EndsWith(":/")) {
+        const meta=stat(dir);
+        if (J.flag(meta,"is_symlink") || J.flag(meta,"is_file")) { return -2; }
+        dir=Files.parent_of(dir);
+    }
+    const leaf=stat(full);
+    if (J.flag(leaf,"is_symlink")) { return -2; }
+    if (Json.Type(leaf)!="object") { return -1; }
+    if (!J.flag(leaf,"is_file")) { return -2; }
+    return Capacity.stat_size(leaf);
+}
+
+pub class Bank {
+    path:string; digest:string; version:string; error:string; clips:List<Anim.Clip>;
+    // Content check on explicit bind/commit only, never during playback.
+    pub fn current() -> bool {
+        if (self.error!="") { return false; }
+        const size=file_state(self.path);
+        if (self.digest=="") { return size== -1; }
+        if (size<=0 || size>Capacity.file_bytes()) { return false; }
+        const raw=Files.bounded_bytes(self.path,1,Capacity.file_bytes());
+        return raw.Len()==size && Crypto.Sha256(raw.AsString())==self.digest;
+    }
+}
+
+pub fn empty() -> Bank {
+    return new Bank {path:"",digest:"",version:"",error:"",clips:List.New()};
+}
+
+// JSON round trips can shift an endpoint by one ULP (e.g. -119.00000000000001
+// to -119). Canonicalize the identity only, never the stored animation keys.
+fn canonical(x:float64) -> float64 {
+    const n=Math.Round(x*1000000) as int64;
+    return (n as float64)/1000000;
+}
+
+fn point(p:Core.V3) -> json {
+    return J.xyz(Core.v3(canonical(p.x),canonical(p.y),canonical(p.z)));
+}
+
+fn valid_point(p:Core.V3) -> bool {
+    return Math.Abs(p.x)<=1e9 && Math.Abs(p.y)<=1e9 && Math.Abs(p.z)<=1e9;
+}
+
+pub fn signature(r:Rig.Rig) -> string {
+    if ((r.kind!="custom" && !Rig.known_kind(r.kind)) || Binding.rest_error(r)!="" || !(r.height>0 && r.height<=1e9)) { return ""; }
+    const doc=Json.Object();
+    Json.Set(doc,"kind",Json.FromString(r.kind));
+    Json.Set(doc,"height",Json.FromF64(canonical(r.height)));
+    const bones=Json.Array();
+    for i in 0..r.count() {
+        const b=r.bones.Get(i); const row=Json.Object();
+        if (!valid_point(b.head) || !valid_point(b.tail)) { return ""; }
+        Json.Set(row,"name",Json.FromString(b.name));
+        if (b.parent>=0) { Json.Set(row,"parent",Json.FromString(Binding.parent_name(r,b))); }
+        Json.Set(row,"head",point(b.head)); Json.Set(row,"tail",point(b.tail));
+        Json.Push(bones,row);
+    }
+    Json.Set(doc,"bones",bones);
+    return Crypto.Sha256(Json.Stringify(doc));
+}
+
+pub fn validate(g:Groups.Group,r:Rig.Rig) -> string {
+    if (g.error!="") { return g.error; }
+    if (g.id!="project" || g.version!=signature(r)) { return "project actions do not match the binding rest skeleton"; }
+    for i in 0..g.items.Len() {
+        const m=g.items.Get(i);
+        if (Math.Abs(m.height-r.height)>r.height*1e-12 || m.rig!=r.kind) { return m.name+": wrong binding kind or height"; }
+        for k in 0..m.tracks.Len() {
+            const ch=m.tracks.Get(k);
+            if (ch.name!=ch.source || r.index_of(ch.name)<0) { return m.name+": unknown binding joint: "+ch.source; }
+        }
+    }
+    return "";
+}
+
+fn source(text:string,doc:json) -> Groups.Group {
+    if (text!="") { return Groups.parse_project(text); }
+    return Groups.project_action(doc);
+}
+
+fn decode(text:string,doc:json,r:Rig.Rig) -> Bank {
+    const bank=empty();
+    const g=source(text,doc);
+    bank.error=validate(g,r);
+    if (bank.error!="") { return bank; }
+    bank.digest=g.sha; bank.version=g.version;
+    for i in 0..g.items.Len() {
+        const m=g.items.Get(i);
+        const c=Anim.blank_clip(m.name,m.duration,m.loop);
+        c.source="project"; c.version=g.version; c.target=Anim.skeleton_label(r);
+        c.fps_num=m.num; c.fps_den=m.den;
+        for j in 0..m.tags.Len() { c.tags.Push(m.tags.Get(j)); }
+        for j in 0..m.tracks.Len() { c.tracks.Push(Anim.decode_track(m.tracks.Get(j),1)); }
+        if (c.loop) { c.loop_point=c.duration; }
+        c.root_motion=Anim.root_motion_of(c);
+        bank.clips.Push(c);
+        m.tracks.Clear();
+    }
+    return bank;
+}
+
+pub fn parse(text:string,r:Rig.Rig) -> Bank {
+    return decode(text,Json.Null(),r);
+}
+
+pub fn embedded(doc:json,r:Rig.Rig) -> Bank {
+    return decode("",doc,r);
+}
+
+pub fn load(binding:string,r:Rig.Rig) -> Bank {
+    const bank=empty(); bank.path=path(binding);
+    const size=file_state(bank.path);
+    if (size== -1) { return bank; }
+    if (size<=0) { bank.error="expected a regular, nonempty action file: "+bank.path; return bank; }
+    bank.error=Capacity.size_error(bank.path,size);
+    if (bank.error!="") { return bank; }
+    const data=Files.bounded_bytes(bank.path,1,Capacity.file_bytes());
+    if (data.Len()!=size) { bank.error="cannot read project actions: "+bank.path; return bank; }
+    const out=parse(data.AsString(),r); out.path=bank.path;
+    return out;
+}
+
+pub fn clip_record(id:string,name:string,tags:json,clip:Anim.Clip,r:Rig.Rig) -> json {
+    const row=Json.Object(); const tracks=Json.Array();
+    Json.Set(row,"id",Json.FromString(id)); Json.Set(row,"name",Json.FromString(name));
+    Json.Set(row,"loop",Json.FromBool(clip.loop)); Json.Set(row,"duration",Json.FromF64(clip.duration));
+    Json.Set(row,"tags",tags);
+    if (clip.fps_num>0 && clip.fps_den>0) {
+        const rate=Json.Array(); Json.Push(rate,J.idx(clip.fps_num)); Json.Push(rate,J.idx(clip.fps_den));
+        Json.Set(row,"fps",rate);
+    }
+    Json.Set(row,"height",Json.FromF64(r.height)); Json.Set(row,"rig",Json.FromString(r.kind));
+    for i in 0..clip.tracks.Len() {
+        const src=clip.tracks.Get(i); const tr=Json.Object(); const keys=Json.Array();
+        if (src.keys.Len()==0) { continue; }
+        Json.Set(tr,"bone",Json.FromString(src.bone));
+        // Procedural follow-through tracks can stop before phase 1. Extend
+        // the held value rather than resampling (and losing subframe knots).
+        for n in 0..src.keys.Len()+2 {
+            var k=n-1;
+            if (k<0) { if (src.keys.Get(0).u==0) { continue; } k=0; }
+            if (k==src.keys.Len()) { k-=1; if (src.keys.Get(k).u==1) { continue; } }
+            const key=src.keys.Get(k); const point=Json.Array(); var u=key.u;
+            if (n==0) { u=0; } else if (n==src.keys.Len()+1) { u=1; }
+            Json.Push(point,Json.FromF64(u)); Json.Push(point,Json.FromF64(key.rx));
+            Json.Push(point,Json.FromF64(key.ry)); Json.Push(point,Json.FromF64(key.rz));
+            if (key.tx!=0 || key.ty!=0 || key.tz!=0) {
+                Json.Push(point,Json.FromF64(key.tx)); Json.Push(point,Json.FromF64(key.ty)); Json.Push(point,Json.FromF64(key.tz));
+            }
+            Json.Push(keys,point);
+        }
+        Json.Set(tr,"keys",keys); Json.Push(tracks,tr);
+    }
+    Json.Set(row,"tracks",tracks);
+    return row;
+}
+
+fn valid_curve(t:Anim.Track) -> bool {
+    if (t.keys.Len()==0) { return false; }
+    var last= -1.0;
+    for i in 0..t.keys.Len() {
+        const k=t.keys.Get(i);
+        if (!(k.u>last && k.u>=0 && k.u<=1 &&
+            Math.Abs(k.rx)<=1e9 && Math.Abs(k.ry)<=1e9 && Math.Abs(k.rz)<=1e9 &&
+            Math.Abs(k.tx)<=1e9 && Math.Abs(k.ty)<=1e9 && Math.Abs(k.tz)<=1e9)) { return false; }
+        last=k.u;
+    }
+    return true;
+}
+
+fn header(version:string) -> json {
+    const doc=Json.Parse(r#"{"schema":"vbuilder.motion-library/1","id":"project","name":"Project actions"}"#);
+    Json.Set(doc,"version",Json.FromString(version));
+    return doc;
+}
+
+fn record(c:Anim.Clip,r:Rig.Rig) -> json {
+    // Skeletal curves only. Do not silently discard shape keys, empty
+    // channels or invalid optional source rates.
+    if (c.shapes.items.Len()!=0 || !(c.duration>0 && c.duration<=1e9)) { return Json.Null(); }
+    if ((c.fps_num!=0 || c.fps_den!=0) && (c.fps_num<=0 || c.fps_den<=0)) { return Json.Null(); }
+    for k in 0..c.tracks.Len() { if (!valid_curve(c.tracks.Get(k))) { return Json.Null(); } }
+    const tags=Json.Array();
+    for k in 0..c.tags.Len() { Json.Push(tags,Json.FromString(c.tags.Get(k))); }
+    var id=c.name;
+    if (!Groups.slug(id)) { id="action_"+Crypto.Sha256(c.name).Substr(0,32); }
+    return clip_record(id,c.name,tags,c,r);
+}
+
+pub fn encode(r:Rig.Rig,clips:List<Anim.Clip>) -> string {
+    const version=signature(r);
+    if (version=="" || clips.Len()==0) { return ""; }
+    // Avoid duplicating a complete JSON tree in the enclosing clips array.
+    const rows:List<string> = List.New();
+    var total:int64=0;
+    for i in 0..clips.Len() {
+        const row=Json.Stringify(record(clips.Get(i),r));
+        total+=row.Len();
+        if (row=="null" || total>Capacity.file_bytes()) { return ""; }
+        rows.Push(row);
+    }
+    const head=Json.Stringify(header(version));
+    const text=r#"{"clips":["#+rows.Join(",")+"],"+head.Substr(1,head.Len()-1);
+    if (validate(Groups.parse_project(text),r)!="") { return ""; }
+    return text;
+}
+
+// A saved strip must survive library removal, reordering or a colliding
+// built-in name. Its normal clip label remains human-readable.
+pub fn pin(row:json,clip:Anim.Clip,r:Rig.Rig,duration:float64) -> bool {
+    if (clip.source!="project") { return true; }
+    if (clip.version=="" || signature(r)!=clip.version || duration<=0) { return false; }
+    const doc=header(clip.version); const item=record(clip,r);
+    if (Json.Type(item)!="object") { return false; }
+    const rows=Json.Array(); Json.Push(rows,item); Json.Set(doc,"clips",rows);
+    Json.Set(row,"projectAction",doc);
+    // Keep the exact normalized curve over the chosen whole-frame span.
+    Json.Set(row,"speed",Json.FromF64(clip.duration/duration));
+    return true;
+}
+
+// Project names win even over built-ins. Preserve the original indices and
+// keep an independent source for rebuilding after changing installed packs.
+pub fn library(r:Rig.Rig,store:Packs.Store,bank:Bank) -> List<Anim.Clip> {
+    const clips:List<Anim.Clip> = List.New();
+    const seen:Map<string,bool> = Map.New();
+    if (bank.error=="" && bank.clips.Len()>0 && bank.version==signature(r)) {
+        for i in 0..bank.clips.Len() {
+            const c=bank.clips.Get(i);
+            clips.Push(Anim.time_scale(c,1)); seen.Set(c.name,true);
+        }
+    }
+    if (r.kind=="custom") {
+        const rest=Anim.rest_clip(r);
+        if (!seen.Has(rest.name)) { clips.Push(rest); seen.Set(rest.name,true); }
+    }
+    const local=Fauna.library(r);
+    for i in 0..local.Len() {
+        const c=local.Get(i);
+        if (!seen.Has(c.name)) { clips.Push(Anim.retarget(c,r)); seen.Set(c.name,true); }
+    }
+    const base=Anim.base_library(store);
+    for i in 0..base.Len() {
+        const c=base.Get(i); if (seen.Has(c.name)) { continue; }
+        const clip=Anim.retarget(c,r);
+        if (clip.tracks.Len()!=0) { clips.Push(clip); seen.Set(c.name,true); }
+    }
+    for i in 0..store.library.groups.Len() {
+        const group=store.library.groups.Get(i);
+        for k in 0..group.items.Len() {
+            const item=group.items.Get(k); if (seen.Has(item.key)) { continue; }
+            const clip=Anim.retarget(Anim.group_clip(group,item),r);
+            if (clip.tracks.Len()!=0) { clips.Push(clip); seen.Set(item.key,true); }
+        }
+    }
+    if (clips.Len()==0) { clips.Push(Anim.rest_clip(r)); }
+    return clips;
+}

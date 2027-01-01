@@ -42,6 +42,22 @@ try {
 
 三套 GLB 各有 43 个剪辑。walk、run、sprint 各有前后左右与四个斜向，后退走沿用 reverse。另有 idle、crouch、jump、land、turn_left、turn_right、listen 和十二个 face_ 表情。listen 单独保存侧头倾听的站姿，不修改绑定姿势。移动循环由宿主提供根位移。表情直接切换，避免让收纳位置的几何穿过脸部。
 
+## 动画编排
+
+每套装束包含一个项目、一个绑定和一个同名的 `.actions.json`。在动画工作区打开已构建的 `patrol.vproject`，进入「动作合成」，读取 [patrol.performance.json](patrol.performance.json)。前六层用于走、跑、跳、落地、蹲下和听取，另三层用于眨眼、惊讶和得意。只改眉眼时保持 `mask` 为 `face`。调整动作时先看淡入区间和脚底接触，再检查马尾与衣领。
+
+```powershell
+$cli = './build/bin/vbuilder-cli'
+& ./build/bin/vbuilder "$out/patrol.vproject" --performance "$out/patrol.performance.json" --time 2.5
+& $cli anim compose "$out/patrol.vproject" --list --json
+& $cli anim compose "$out/patrol.vproject" "$out/patrol.performance.json" -o "$out/harbour.timeline.json" --json
+& $cli timeline bake "$out/harbour.timeline.json" --model "$out/patrol.vproject" -o "$out/harbour.glb" --json
+```
+
+运行 `& ./scripts/test-wanxi.ps1 -Character $out -Compose` 单独验证这份示例。它用本机已有的 CLI 生成时间轴和 GLB，再用 BlackEngine 逐帧回读骨骼、刚性蒙皮点及三个表情切换。测试将第 0 至 144 帧的骨骼位置与源时间轴推算的世界坐标对照。它针对随附的九层示例，修改镜头节奏或骨架后请同步调整 [TakeCheck.wang](../../../integration/TakeCheck.wang)。该检查默认以 `CWANG=0` 编译独立读取器。
+
+[编排字段](../../../docs/spec.md#project-actions-and-layered-performances)使用整数帧指定区间，源动作裁剪和标记时间用秒。生成的时间轴可独立编辑。修改骨骼名称、父子关系或静置关节位置后，请重新运行 `bake.wang`，保留同批生成的绑定和动作库。
+
 ## 对照 PDF 的局部视图
 
 [取景表](detail-views.txt)每行指定一次正交投影。保留和排除列接受逗号分隔的部件名，末尾的星号匹配前缀。角度用度，中心和视场高度用 cm。[插页表](plates.txt)按原页编号关联四个机位。例如 `X51a` 至 `X51d` 对应 `X51` 的四幅睫毛图。用以下命令在上方构建脚本的 try 块内复拍。

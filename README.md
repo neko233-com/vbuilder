@@ -244,6 +244,10 @@ Rendered directly by the built-in zero-GPU software rasterizer. Source scripts a
 
 The earlier blockouts remain [regression fixtures](demo/README.md), not alternate lead characters.
 
+## Layered animation
+
+Use the Motion panel to combine project actions, body regions and facial cues. Save an editable recipe or transfer the result to the timeline. The same [workflow](docs/ANIMATION.md#compose-a-performance) is available through `anim compose` and MCP `motion_compose`. [Wanxi](examples/characters/wanxi/README.md) includes 43 actions and a nine-layer example.
+
 ## Character rigs and animation (v0.3.0)
 
 Any scene becomes a skinned, animated glTF character without leaving the CLI. Rigs are generated

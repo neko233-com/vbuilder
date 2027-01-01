@@ -126,6 +126,10 @@ A desktop preview is a separate actor and playback cache, not a script mutation.
 
 [Creature templates](cli.md#rigged-creatures) expand once to ordinary named `mesh_snapshot` parts, authored vertex weights, custom bones and a keyed take. No live dependency on the generator, network or a second scene evaluator. Timeline strips may reference matching family keys; converting the result to independent keys freezes it. A portable motion group normalizes translations using the rest span and shares the same single rescaling step as human retargeting.
 
+## Project performances
+
+The animation workspace, CLI and MCP resolve the active binding's actions before the retargeted library. A `vbuilder.performance/1` document describes ordered clip placement in destination frames with independent source-time trims. Composition evaluates it against one target skeleton and emits editable timeline tracks. Local strips can also pin one action in `projectAction` so a same-named built-in cannot change playback after transfer. Geometry scripts remain independent of motion library installation. See [project actions](spec.md#project-actions-and-layered-performances).
+
 ## Motion identities
 
 Only a user-requested import may contact an HTTP(S) endpoint or fetch Git objects. Git reads a regular blob from a single commit without checking out a working tree; a directory, symlink or script is not a manifest. HTTP reads one response without following links. A preview does not publish. A confirmed import validates the whole group and can pin the source digest separately from the current installed revision.
