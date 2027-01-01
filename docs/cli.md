@@ -272,6 +272,7 @@ region probe SCENE --recipe BRUSH.json [--vertices] [--max-vertices N]
 region apply SCENE --recipe BRUSH.json [--expect HASH] [--expect-source SHA256]
    [--max-vertices N] [--vertices] (--dry-run | -o NEW.vbuilder)
 timeline check TAKE [--model SCENE]
+timeline loop-audit FILE.vproject --parts JSON --position-m X --velocity-mps X [--vertex-limit N] [--json]
 timeline sample TAKE [--model SCENE] [--time T | --frame F] [--since T] [--bone JOINT]
 timeline key TAKE [--model SCENE] --frame F --bone JOINT (--axis x|y|z --degrees D | --erase)
    [--radius-frames R] [--expect-source SHA256] (--dry-run | -o NEW.timeline.json)

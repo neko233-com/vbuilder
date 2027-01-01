@@ -1,0 +1,162 @@
+// Read-only authored seam QA. The compiled looping take aliases end to zero;
+// recompile an exact detached keyframe document with loop=false before sampling.
+import "AgentDoc.wang" as Doc;
+import "Anim.wang" as Anim;
+import "Core.wang" as Core;
+import "Timeline.wang" as Timeline;
+import "EquipEvents.wang" as Equip;
+import "EditJson.wang" as J;
+import "JsonGuard.wang" as Guard;
+import OperatingSystem;
+
+const SCHEMA:string="vbuilder.timeline-loop-audit/1";
+fn fail(code:string,reason:string) -> json {
+    const out=Json.Object(); Json.Set(out,"schema",Json.FromString(SCHEMA));
+    Json.Set(out,"ok",Json.FromBool(false)); Json.Set(out,"passed",Json.FromBool(false));
+    Json.Set(out,"code",Json.FromString(code)); Json.Set(out,"error",Json.FromString(reason)); return out;
+}
+fn finite(v:float64) -> bool { return v==v && v>= -1e12 && v<=1e12; }
+fn point_ok(p:Core.V3) -> bool { return finite(p.x) && finite(p.y) && finite(p.z); }
+fn peak_row(part:string,vertex:int32,value:float64) -> json {
+    const out=Json.Object(); Json.Set(out,"part",Json.FromString(part));
+    Json.Set(out,"vertex",J.idx(vertex)); Json.Set(out,"value",Json.FromF64(value)); return out;
+}
+pub fn scan(d:Doc.Document,parts:json,pos_limit:float64,vel_limit:float64,vertex_limit:int32) -> json {
+    if (!d.animated() || !d.bound() || !d.seq.clip.loop || d.frames()<2) {
+        return fail("E_UNSUPPORTED","expected a bound looping take with at least two frame intervals");
+    }
+    if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>32 ||
+        !finite(pos_limit) || pos_limit<0 || pos_limit>1000 ||
+        !finite(vel_limit) || vel_limit<0 || vel_limit>1000 || vertex_limit<1 || vertex_limit>100000) {
+        return fail("E_USAGE","expected 1..32 explicit parts, finite thresholds 0..1000 and vertex limit 1..100000");
+    }
+    if (Equip.has_events(d) || d.take_text=="" || d.parts.Len()>4096 || !d.current()) {
+        return fail("E_INPUT","equipment events, stale project or unsupported source");
+    }
+    // Refuse anything whose raw end may need a distinct graph/IK/scene
+    // evaluator. Scope is a self-contained authored skeleton-key take.
+    const raw=Json.Parse(d.take_text);
+    if (J.text(raw,"schema")!="vbuilder.timeline/1" || !J.flag(raw,"loop") ||
+        Json.Len(Json.Get(raw,"strips"))>0 || Json.Has(raw,"ik") || Json.Has(raw,"objects") || Json.Has(raw,"camera") ||
+        Json.Len(Json.Get(raw,"tracks"))<1 || d.r.shapes.items.Len()>0 || Json.Has(raw,"shapes")) {
+        return fail("E_UNSUPPORTED","loop audit currently requires self-contained skeleton keys without strips, IK, scene or morph targets");
+    }
+    if (d.r.count()<1 || d.r.count()>131072/(d.frames()+1)) { return fail("E_LIMIT","authored evaluation joint-sample budget exceeded"); }
+    const indices:List<int32> = List.New();
+    var vertices=0; var tris:int64=0;
+    for k in 0..Json.Len(parts) {
+        const item=J.row(parts,k); const name=Json.AsString(item);
+        if (Json.Type(item)!="string" || !J.label(name)) { return fail("E_USAGE","expected valid part name"); }
+        const idx=J.part_index(d.parts,name);
+        if (idx<0 || indices.Contains(idx)) { return fail("E_PART","missing or duplicate requested part"); }
+        const m=d.parts.Get(idx);
+        if (m.vcount()<1 || m.vcount()>vertex_limit-vertices || m.tcount() as int64>200000-tris) {
+            return fail("E_LIMIT","selected surface budget exceeded");
+        }
+        vertices+=m.vcount(); tris+=m.tcount() as int64; indices.Push(idx);
+    }
+    // The original compiler wraps the final frame while baking a loop.
+    // Changing the in-memory flag before compiling preserves authored end
+    // values and the same skeleton channels/interpolation for this scope.
+    Json.Set(raw,"loop",Json.FromBool(false));
+    const seq=Timeline.compile(Json.Stringify(raw),d.r);
+    const original=d.rate(); const rate=Timeline.rate_of(seq);
+    if (!seq.ok || seq.clip.loop || seq.frames!=d.frames() || original.num!=rate.num || original.den!=rate.den) {
+        return fail("E_EVAL","detached authored take could not be compiled");
+    }
+    const scale=Core.unit_scale(d.unit); const frequency=rate.value();
+    if (!finite(scale) || scale<=0 || !finite(frequency) || frequency<=0) { return fail("E_EVAL","invalid unit or frame clock"); }
+    const step=1.0/(seq.frames as float64);
+    const start=Anim.sampler(d.r,seq.clip); start.tick_phase(d.r,seq.clip,0.0);
+    const next=Anim.sampler(d.r,seq.clip); next.tick_phase(d.r,seq.clip,step);
+    const prev=Anim.sampler(d.r,seq.clip); prev.tick_phase(d.r,seq.clip,1.0-step);
+    const end=Anim.sampler(d.r,seq.clip); end.tick_phase(d.r,seq.clip,1.0);
+    const a=Core.v3(0,0,0); const b=Core.v3(0,0,0); const c=Core.v3(0,0,0); const e=Core.v3(0,0,0);
+    const rows=Json.Array(); var max_pose= -1.0; var max_vel= -1.0;
+    var pose_max=peak_row("",-1,0); var vel_max=peak_row("",-1,0);
+    for k in 0..indices.Len() {
+        const idx=indices.Get(k); const m=d.parts.Get(idx); const weights=d.vertex_weights(idx);
+        if (weights.Len()!=m.vcount()) { return fail("E_EVAL","selected vertex weights incomplete"); }
+        var pp= -1.0; var pv= -1.0; var ip=0; var iv=0;
+        for v in 0..m.vcount() {
+            start.surface_point(d.r,m,weights,v,a); next.surface_point(d.r,m,weights,v,b);
+            prev.surface_point(d.r,m,weights,v,c); end.surface_point(d.r,m,weights,v,e);
+            if (!point_ok(a) || !point_ok(b) || !point_ok(c) || !point_ok(e)) { return fail("E_EVAL","nonfinite or excessive evaluated position"); }
+            const gap=Core.vLen(Core.vSub(e,a))*scale;
+            const incoming=Core.vSub(e,c); const outgoing=Core.vSub(b,a);
+            const vel=Core.vLen(Core.vSub(outgoing,incoming))*scale*frequency;
+            if (!finite(gap) || !finite(vel)) { return fail("E_EVAL","nonfinite or excessive seam metric"); }
+            if (gap>pp) { pp=gap; ip=v; }
+            if (vel>pv) { pv=vel; iv=v; }
+        }
+        const row=Json.Object(); Json.Set(row,"part",Json.FromString(m.name)); Json.Set(row,"vertices",J.idx(m.vcount()));
+        Json.Set(row,"position_gap_m",Json.FromF64(pp)); Json.Set(row,"position_vertex",J.idx(ip));
+        Json.Set(row,"velocity_jump_mps",Json.FromF64(pv)); Json.Set(row,"velocity_vertex",J.idx(iv));
+        Json.Push(rows,row);
+        if (pp>max_pose) { max_pose=pp; pose_max=peak_row(m.name,ip,pp); }
+        if (pv>max_vel) { max_vel=pv; vel_max=peak_row(m.name,iv,pv); }
+    }
+    if (!d.current()) { return fail("E_STALE","project changed during seam audit"); }
+    const out=Json.Object(); Json.Set(out,"schema",Json.FromString(SCHEMA));
+    Json.Set(out,"ok",Json.FromBool(true)); Json.Set(out,"error",Json.FromString(""));
+    Json.Set(out,"passed",Json.FromBool(max_pose<=pos_limit && max_vel<=vel_limit));
+    Json.Set(out,"position_passed",Json.FromBool(max_pose<=pos_limit)); Json.Set(out,"velocity_passed",Json.FromBool(max_vel<=vel_limit));
+    Json.Set(out,"position_limit_m",Json.FromF64(pos_limit)); Json.Set(out,"velocity_limit_mps",Json.FromF64(vel_limit));
+    Json.Set(out,"worst_position",pose_max); Json.Set(out,"worst_velocity",vel_max); Json.Set(out,"parts",rows);
+    Json.Set(out,"vertices",J.idx(vertices)); Json.Set(out,"surface_samples",J.idx(4*vertices));
+    Json.Set(out,"frames",J.idx(seq.frames)); d.report_rate(out);
+    Json.Set(out,"revision_sha256",Json.FromString(d.revision));
+    Json.Set(out,"authored_endpoint_unwrapped",Json.FromBool(true));
+    Json.Set(out,"continuous_derivative_proven",Json.FromBool(false));
+    return out;
+}
+fn decimal(value:string) -> float64 {
+    if (value.Len()<1 || value.Len()>24) { return -1; }
+    var dots=0; var digits=0;
+    for k in 0..value.Len() {
+        const c=value.Substr(k,1);
+        if (c=="." && dots==0) { dots+=1; }
+        else if (c>="0" && c<="9") { digits+=1; }
+        else { return -1; }
+    }
+    if (digits<1) { return -1; }
+    return value.ToF64();
+}
+fn integer(value:string) -> int32 {
+    if (value.Len()<1 || value.Len()>6) { return -1; }
+    for k in 0..value.Len() { const c=value.Substr(k,1); if (c<"0" || c>"9") { return -1; } }
+    return value.ToInt() as int32;
+}
+fn emit(out:json,as_json:bool) {
+    if (as_json) { OperatingSystem.stdio_write("stdout",Json.Stringify(out)+"\n"); }
+    else { OperatingSystem.stdio_write("stdout",Json.Pretty(out)+"\n"); }
+    if (!J.flag(out,"ok")) { OperatingSystem.exit(1 as int64); }
+}
+pub fn run(args:List<string>,as_json:bool) {
+    if (args.Len()<1 || args.Get(0).StartsWith("-")) {
+        emit(fail("E_USAGE","usage: timeline loop-audit FILE.vproject --parts JSON --position-m X --velocity-mps X [--vertex-limit N]"),as_json); return;
+    }
+    var parts=Json.Array(); var p= -1.0; var v= -1.0; var cap=100000;
+    const seen:List<string> = List.New(); var i=1;
+    while (i<args.Len()) {
+        const opt=args.Get(i); i+=1;
+        if (opt=="--json") { continue; }
+        if (!["--parts","--position-m","--velocity-mps","--vertex-limit"].Contains(opt) || seen.Contains(opt) || i>=args.Len()) {
+            emit(fail("E_USAGE","unknown, repeated or missing loop-audit option"),as_json); return;
+        }
+        seen.Push(opt); const value=args.Get(i); i+=1;
+        if (opt=="--parts") {
+            if (value.Len()>8192 || value.AsBytes().Len()>8192 || !Guard.valid(value)) { emit(fail("E_USAGE","expected bounded parts JSON"),as_json); return; }
+            parts=Json.Parse(value);
+        } else if (opt=="--position-m") { p=decimal(value); }
+        else if (opt=="--velocity-mps") { v=decimal(value); }
+        else { cap=integer(value); }
+    }
+    if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>32 ||
+        !finite(p) || p<0 || p>1000 || !finite(v) || v<0 || v>1000 || cap<1 || cap>100000) {
+        emit(fail("E_USAGE","explicit valid parts, thresholds and vertex cap required"),as_json); return;
+    }
+    const d=Doc.read(args.Get(0));
+    if (d.error!="") { emit(fail("E_READ",d.error),as_json); return; }
+    emit(scan(d,parts,p,v,cap),as_json);
+}
